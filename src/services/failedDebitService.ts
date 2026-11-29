@@ -13,6 +13,7 @@ export interface FailedDebitMember {
   id: string;
   nrp: string;
   nama: string;
+  pangkat?: string | null;
   tanggal_lahir?: string | null;
 }
 
@@ -133,6 +134,7 @@ function normalizeMemberRelation(raw: any): FailedDebitMember | null {
     id: String(row.id),
     nrp: String(row.nrp || ''),
     nama: String(row.nama || ''),
+    pangkat: row.pangkat ?? null,
     tanggal_lahir: row.tanggal_lahir ?? null,
   };
 }
@@ -165,13 +167,24 @@ function normalizeTransactionRow(raw: any): FailedDebitTransaction {
   };
 }
 
+const TX_TYPE_SORT_PRIORITY: Record<FailedDebitTxType, number> = {
+  disbursement: 0,
+  topup: 1,
+  note_adjustment: 2,
+  payment: 3,
+};
+
 function sortTransactionsChronologically(
   txs: FailedDebitTransaction[]
 ): FailedDebitTransaction[] {
   return [...txs].sort((a, b) => {
     const dateCmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
     if (dateCmp !== 0) return dateCmp;
-    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    if (createdCmp !== 0) return createdCmp;
+    const prioA = TX_TYPE_SORT_PRIORITY[a.tx_type] ?? 99;
+    const prioB = TX_TYPE_SORT_PRIORITY[b.tx_type] ?? 99;
+    return prioA - prioB;
   });
 }
 
@@ -430,7 +443,7 @@ export async function recordOrTopupFailedDebit(
   let cashFlowRecorded = false;
   let cashFlowWarning: string | undefined;
 
-  if (cleanAmount > 0 && payload.recordCashOut !== false) {
+  if (cleanAmount > 0) {
     const cfRes = await insertCashFlowEntrySafe({
       direction: 'out',
       category: 'TALANGAN_GAGAL_DEBET',
@@ -439,6 +452,12 @@ export async function recordOrTopupFailedDebit(
       description: `Dana Talangan Gagal Debet — ${memberLabel} (${cleanDesc})`,
       created_at: resolveCashFlowTimestamp(normalizedTxDate),
     });
+    if (!cfRes.recorded) {
+      throw new Error(
+        cfRes.warning ||
+          'Gagal mencatat pengeluaran kas Gagal Debet ke Laporan Keuangan.'
+      );
+    }
     cashFlowRecorded = cfRes.recorded;
     cashFlowWarning = cfRes.warning;
   }
@@ -545,7 +564,7 @@ export async function recordFailedDebitPayment(
   let cashFlowRecorded = false;
   let cashFlowWarning: string | undefined;
 
-  if (payload.recordCashIn !== false) {
+  if (cleanAmount > 0) {
     const cfRes = await insertCashFlowEntrySafe({
       direction: 'in',
       category: 'PELUNASAN_GAGAL_DEBET',
@@ -554,6 +573,12 @@ export async function recordFailedDebitPayment(
       description: `Pelunasan Gagal Debet (${receiptNumber}) — ${memberLabel} (Sisa: Rp ${newRemaining.toLocaleString('id-ID')})`,
       created_at: resolveCashFlowTimestamp(normalizedPaymentDate),
     });
+    if (!cfRes.recorded) {
+      throw new Error(
+        cfRes.warning ||
+          'Gagal mencatat pemasukan kas pelunasan Gagal Debet ke Laporan Keuangan.'
+      );
+    }
     cashFlowRecorded = cfRes.recorded;
     cashFlowWarning = cfRes.warning;
   }
@@ -690,16 +715,19 @@ export async function getAllFailedDebitDataForExport(
   };
 }
 
+export type FailedDebitImportMode = 'overwrite' | 'append';
+
 export interface FailedDebitImportBatchRow {
   rowNumber: number;
   memberId: string;
   nrp: string;
   nama: string;
-  tanggal: string;
-  jenis_transaksi: 'TALANGAN' | 'PEMBAYARAN';
-  nominal: number;
-  metode_bayar?: string;
-  keterangan: string;
+  pangkat?: string;
+  totalTalangan: number;
+  sudahDibayar: number;
+  sisaHutang: number;
+  status: FailedDebitStatus;
+  catatan: string;
 }
 
 export interface FailedDebitImportBatchError {
@@ -715,11 +743,145 @@ export interface FailedDebitImportBatchResult {
   errors: FailedDebitImportBatchError[];
 }
 
+async function recordImportCashFlowEntries(params: {
+  referenceId: string;
+  nrp: string;
+  nama: string;
+  totalTalangan: number;
+  sudahDibayar: number;
+  remainingAfter: number;
+  catatan: string;
+  todayYmd: string;
+}): Promise<void> {
+  const memberLabel = `${params.nrp} - ${params.nama}`;
+  const cfTimestamp = resolveCashFlowTimestamp(params.todayYmd);
+
+  if (params.totalTalangan > 0) {
+    const cfOut = await insertCashFlowEntrySafe({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: Math.round(params.totalTalangan),
+      reference_id: params.referenceId,
+      description: `Dana Talangan Gagal Debet (Import) — ${memberLabel} (${params.catatan})`,
+      created_at: cfTimestamp,
+    });
+    if (!cfOut.recorded) {
+      throw new Error(
+        cfOut.warning ||
+          'Gagal mencatat pengeluaran kas Gagal Debet (Import) ke Laporan Keuangan.'
+      );
+    }
+  }
+
+  if (params.sudahDibayar > 0) {
+    const cfIn = await insertCashFlowEntrySafe({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: Math.round(params.sudahDibayar),
+      reference_id: params.referenceId,
+      description: `Pelunasan Gagal Debet (Import) — ${memberLabel} (Sisa: Rp ${Math.round(params.remainingAfter).toLocaleString('id-ID')})`,
+      created_at: cfTimestamp,
+    });
+    if (!cfIn.recorded) {
+      throw new Error(
+        cfIn.warning ||
+          'Gagal mencatat pemasukan kas pelunasan Gagal Debet (Import) ke Laporan Keuangan.'
+      );
+    }
+  }
+}
+
+async function createImportedFailedDebitRecord(params: {
+  memberId: string;
+  nrp: string;
+  nama: string;
+  totalTalangan: number;
+  sudahDibayar: number;
+  sisaHutang: number;
+  status: FailedDebitStatus;
+  catatan: string;
+  todayYmd: string;
+  nowIso: string;
+  recordCashFlow?: boolean;
+  userId?: string;
+}): Promise<void> {
+  const { data: insertedRow, error: insErr } = await supabase
+    .from('failed_debits')
+    .insert({
+      member_id: params.memberId,
+      total_principal: params.totalTalangan,
+      total_paid: params.sudahDibayar,
+      remaining_balance: params.sisaHutang,
+      status: params.status,
+      notes: params.catatan,
+      created_by: params.userId || null,
+      created_at: params.nowIso,
+      updated_at: params.nowIso,
+    })
+    .select('id')
+    .single();
+
+  if (insErr || !insertedRow) {
+    throw new Error(insErr?.message || 'Gagal menyimpan data Gagal Debet hasil import.');
+  }
+
+  const { error: txDisbErr } = await supabase
+    .from('failed_debit_transactions')
+    .insert({
+      failed_debit_id: insertedRow.id,
+      member_id: params.memberId,
+      tx_type: 'disbursement',
+      amount: params.totalTalangan,
+      balance_after: params.totalTalangan,
+      tx_date: params.todayYmd,
+      description: params.catatan,
+      created_by: params.userId || null,
+    });
+
+  if (txDisbErr) {
+    throw new Error(txDisbErr.message || 'Gagal mencatat log awal Gagal Debet hasil import.');
+  }
+
+  if (params.sudahDibayar > 0) {
+    const balanceAfterPayment = Math.max(0, params.totalTalangan - params.sudahDibayar);
+    const { error: txPayErr } = await supabase
+      .from('failed_debit_transactions')
+      .insert({
+        failed_debit_id: insertedRow.id,
+        member_id: params.memberId,
+        tx_type: 'payment',
+        amount: params.sudahDibayar,
+        balance_after: balanceAfterPayment,
+        tx_date: params.todayYmd,
+        description: 'Pembayaran Terakumulasi (Import)',
+        created_by: params.userId || null,
+      });
+
+    if (txPayErr) {
+      throw new Error(txPayErr.message || 'Gagal mencatat log pembayaran terakumulasi hasil import.');
+    }
+  }
+
+  await recordImportCashFlowEntries({
+    referenceId: String(insertedRow.id),
+    nrp: params.nrp,
+    nama: params.nama,
+    totalTalangan: params.totalTalangan,
+    sudahDibayar: params.sudahDibayar,
+    remainingAfter: params.sisaHutang,
+    catatan: params.catatan,
+    todayYmd: params.todayYmd,
+  });
+}
+
 export async function importFailedDebitsBatch(
   validRows: FailedDebitImportBatchRow[],
-  options: { recordCashFlow: boolean; userId?: string },
+  options: { importMode?: FailedDebitImportMode; recordCashFlow?: boolean; userId?: string },
   onProgress?: (current: number, total: number, label: string) => void
 ): Promise<FailedDebitImportBatchResult> {
+  const importMode: FailedDebitImportMode = options.importMode ?? 'overwrite';
+  const shouldRecordCash = true;
+  const clearedMemberIds = new Set<string>();
   let successCount = 0;
   let failedCount = 0;
   const errors: FailedDebitImportBatchError[] = [];
@@ -729,52 +891,182 @@ export async function importFailedDebitsBatch(
     onProgress?.(i + 1, validRows.length, `${row.nrp} - ${row.nama}`);
 
     try {
-      if (row.jenis_transaksi === 'TALANGAN') {
-        const cleanAmount = Math.max(0, Math.round(Number(row.nominal) || 0));
-        await recordOrTopupFailedDebit({
+      const totalTalangan = Math.max(0, Math.round(Number(row.totalTalangan) || 0));
+      const sudahDibayar = Math.max(0, Math.round(Number(row.sudahDibayar) || 0));
+      const sisaHutang = Math.max(0, Math.round(Number(row.sisaHutang) || 0));
+      const rowStatus: FailedDebitStatus = row.status === 'paid_off' ? 'paid_off' : 'active';
+      const catatan = String(row.catatan || '').trim() || 'Import Data Gagal Debet';
+      const todayYmd = getTodayYmd();
+      const nowIso = new Date().toISOString();
+
+      if (importMode === 'overwrite') {
+        if (!clearedMemberIds.has(row.memberId)) {
+          const { data: oldRecords, error: fetchOldErr } = await supabase
+            .from('failed_debits')
+            .select('id')
+            .eq('member_id', row.memberId);
+
+          if (fetchOldErr) {
+            throw new Error(fetchOldErr.message || 'Gagal mengambil daftar rekening Gagal Debet lama.');
+          }
+
+          const oldRecordIds = (oldRecords || []).map((r: any) => String(r.id)).filter(Boolean);
+          if (oldRecordIds.length > 0) {
+            const { error: delCfErr } = await supabase
+              .from('cash_flow')
+              .delete()
+              .in('reference_id', oldRecordIds)
+              .in('category', ['TALANGAN_GAGAL_DEBET', 'PELUNASAN_GAGAL_DEBET']);
+
+            if (delCfErr) {
+              throw new Error(delCfErr.message || 'Gagal membersihkan mutasi arus kas Gagal Debet lama.');
+            }
+          }
+
+          const { error: delTxErr } = await supabase
+            .from('failed_debit_transactions')
+            .delete()
+            .eq('member_id', row.memberId);
+
+          if (delTxErr) {
+            throw new Error(delTxErr.message || 'Gagal membersihkan riwayat mutasi Gagal Debet lama.');
+          }
+
+          const { error: delRecErr } = await supabase
+            .from('failed_debits')
+            .delete()
+            .eq('member_id', row.memberId);
+
+          if (delRecErr) {
+            throw new Error(delRecErr.message || 'Gagal membersihkan saldo Gagal Debet lama.');
+          }
+
+          clearedMemberIds.add(row.memberId);
+        }
+
+        await createImportedFailedDebitRecord({
           memberId: row.memberId,
-          amount: cleanAmount,
-          txDate: row.tanggal,
-          description: row.keterangan,
-          recordCashOut: cleanAmount > 0 ? options.recordCashFlow : false,
+          nrp: row.nrp,
+          nama: row.nama,
+          totalTalangan,
+          sudahDibayar,
+          sisaHutang,
+          status: rowStatus,
+          catatan,
+          todayYmd,
+          nowIso,
+          recordCashFlow: shouldRecordCash,
           userId: options.userId,
         });
         successCount += 1;
-      } else if (row.jenis_transaksi === 'PEMBAYARAN') {
-        const { data: activeRow, error: findErr } = await supabase
+      } else {
+        const { data: existingActive, error: findErr } = await supabase
           .from('failed_debits')
-          .select('id, remaining_balance, status')
+          .select('id, total_principal, total_paid, remaining_balance, status')
           .eq('member_id', row.memberId)
           .eq('status', 'active')
           .maybeSingle();
 
         if (findErr) {
-          throw new Error(findErr.message || 'Gagal memeriksa saldo Gagal Debet aktif.');
+          throw new Error(findErr.message || 'Gagal memeriksa rekening Gagal Debet aktif anggota.');
         }
 
-        const currentRemaining = Math.round(Number(activeRow?.remaining_balance || 0));
-        if (!activeRow || currentRemaining <= 0) {
-          throw new Error('Anggota tidak memiliki saldo Gagal Debet aktif.');
-        }
+        if (existingActive) {
+          const newPrincipal =
+            Math.round(Number(existingActive.total_principal || 0)) + totalTalangan;
+          const newPaid = Math.round(Number(existingActive.total_paid || 0)) + sudahDibayar;
+          const newRemaining = Math.max(0, newPrincipal - newPaid);
+          const balanceAfterTopup =
+            Math.round(Number(existingActive.remaining_balance || 0)) + totalTalangan;
+          const newStatus: FailedDebitStatus = newRemaining === 0 ? 'paid_off' : 'active';
 
-        const requestedAmount = Math.round(Number(row.nominal) || 0);
-        const effectiveAmount = Math.min(requestedAmount, currentRemaining);
-        if (effectiveAmount <= 0) {
-          throw new Error('Nominal pembayaran harus lebih besar dari Rp 0.');
-        }
+          const { error: updErr } = await supabase
+            .from('failed_debits')
+            .update({
+              total_principal: newPrincipal,
+              total_paid: newPaid,
+              remaining_balance: newRemaining,
+              status: newStatus,
+              notes: catatan,
+              updated_at: nowIso,
+            })
+            .eq('id', existingActive.id)
+            .select('id')
+            .single();
 
-        await recordFailedDebitPayment({
-          failedDebitId: String(activeRow.id),
-          amount: effectiveAmount,
-          paymentDate: row.tanggal,
-          paymentMethod: row.metode_bayar || 'tunai',
-          notes: row.keterangan || 'Pembayaran Gagal Debet (Import Excel)',
-          recordCashIn: options.recordCashFlow,
-          userId: options.userId,
-        });
-        successCount += 1;
-      } else {
-        throw new Error(`Jenis transaksi tidak dikenal: ${row.jenis_transaksi}`);
+          if (updErr) {
+            throw new Error(updErr.message || 'Gagal memperbarui saldo Gagal Debet anggota.');
+          }
+
+          if (totalTalangan > 0 || sudahDibayar === 0) {
+            const { error: txErr } = await supabase
+              .from('failed_debit_transactions')
+              .insert({
+                failed_debit_id: existingActive.id,
+                member_id: row.memberId,
+                tx_type: totalTalangan > 0 ? 'topup' : 'note_adjustment',
+                amount: totalTalangan,
+                balance_after: balanceAfterTopup,
+                tx_date: todayYmd,
+                description: catatan,
+                created_by: options.userId || null,
+              });
+
+            if (txErr) {
+              throw new Error(txErr.message || 'Gagal mencatat mutasi penambahan Gagal Debet.');
+            }
+          }
+
+          if (sudahDibayar > 0) {
+            const { error: txPayErr } = await supabase
+              .from('failed_debit_transactions')
+              .insert({
+                failed_debit_id: existingActive.id,
+                member_id: row.memberId,
+                tx_type: 'payment',
+                amount: sudahDibayar,
+                balance_after: newRemaining,
+                tx_date: todayYmd,
+                description: 'Pembayaran Terakumulasi (Import)',
+                created_by: options.userId || null,
+              });
+
+            if (txPayErr) {
+              throw new Error(txPayErr.message || 'Gagal mencatat mutasi pembayaran Gagal Debet.');
+            }
+          }
+
+          if (shouldRecordCash) {
+            await recordImportCashFlowEntries({
+              referenceId: String(existingActive.id),
+              nrp: row.nrp,
+              nama: row.nama,
+              totalTalangan,
+              sudahDibayar,
+              remainingAfter: newRemaining,
+              catatan,
+              todayYmd,
+            });
+          }
+
+          successCount += 1;
+        } else {
+          await createImportedFailedDebitRecord({
+            memberId: row.memberId,
+            nrp: row.nrp,
+            nama: row.nama,
+            totalTalangan,
+            sudahDibayar,
+            sisaHutang,
+            status: rowStatus,
+            catatan,
+            todayYmd,
+            nowIso,
+            recordCashFlow: shouldRecordCash,
+            userId: options.userId,
+          });
+          successCount += 1;
+        }
       }
     } catch (err: any) {
       failedCount += 1;
@@ -792,4 +1084,31 @@ export async function importFailedDebitsBatch(
     failedCount,
     errors,
   };
+}
+
+export async function resetAllFailedDebitsData(): Promise<{ success: true }> {
+  const DUMMY_UUID = '00000000-0000-0000-0000-000000000000';
+
+  // 1. Hapus seluruh mutasi riwayat gagal debet
+  const { error: txErr } = await supabase
+    .from('failed_debit_transactions')
+    .delete()
+    .neq('id', DUMMY_UUID);
+  if (txErr) throw txErr;
+
+  // 2. Hapus seluruh rekening induk gagal debet
+  const { error: fdErr } = await supabase
+    .from('failed_debits')
+    .delete()
+    .neq('id', DUMMY_UUID);
+  if (fdErr) throw fdErr;
+
+  // 3. Bersihkan jurnal arus kas khusus Gagal Debet di laporan keuangan agar tetap sinkron
+  const { error: cfErr } = await supabase
+    .from('cash_flow')
+    .delete()
+    .in('category', ['TALANGAN_GAGAL_DEBET', 'PELUNASAN_GAGAL_DEBET']);
+  if (cfErr) throw cfErr;
+
+  return { success: true };
 }

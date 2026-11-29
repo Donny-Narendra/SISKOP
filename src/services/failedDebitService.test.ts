@@ -7,6 +7,7 @@ import {
   getFailedDebitHistory,
   getAllFailedDebitDataForExport,
   importFailedDebitsBatch,
+  resetAllFailedDebitsData,
   type FailedDebitRecord,
 } from './failedDebitService';
 import { supabase } from '../lib/supabaseClient';
@@ -144,6 +145,28 @@ function createInMemorySupabaseMock(initial?: Partial<MockDbState>) {
         };
         return updChain;
       },
+      delete: () => {
+        const filters: Array<(r: any) => boolean> = [];
+        const delChain: any = {
+          eq(col: string, val: any) {
+            filters.push((r) => r[col] === val);
+            return delChain;
+          },
+          neq(col: string, val: any) {
+            filters.push((r) => r[col] !== val);
+            return delChain;
+          },
+          in(col: string, vals: any[]) {
+            filters.push((r) => Array.isArray(vals) && vals.includes(r[col]));
+            return delChain;
+          },
+          then: (resolve: any, reject: any) => {
+            db[table] = db[table].filter((r) => !filters.every((fn) => fn(r)));
+            return Promise.resolve({ data: null, error: null }).then(resolve, reject);
+          },
+        };
+        return delChain;
+      },
     };
   });
 
@@ -241,7 +264,7 @@ describe('failedDebitService', () => {
     expect(db.cash_flow).toHaveLength(1);
   });
 
-  it('skips cash_flow out when recordCashOut is false', async () => {
+  it('always records cash_flow out on disbursement even when recordCashOut is false', async () => {
     const db = createInMemorySupabaseMock();
 
     const res = await recordOrTopupFailedDebit({
@@ -253,8 +276,13 @@ describe('failedDebitService', () => {
     });
 
     expect(res.mode).toBe('created');
-    expect(res.cashFlowRecorded).toBe(false);
-    expect(db.cash_flow).toHaveLength(0);
+    expect(res.cashFlowRecorded).toBe(true);
+    expect(db.cash_flow).toHaveLength(1);
+    expect(db.cash_flow[0]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 300000,
+    });
   });
 
   it('processes partial payments and transitions to paid_off when remaining reaches 0', async () => {
@@ -397,7 +425,7 @@ describe('failedDebitService', () => {
     });
   });
 
-  it('skips cash_flow in when recordCashIn is false on payment', async () => {
+  it('always records cash_flow in on payment even when recordCashIn is false', async () => {
     const db = createInMemorySupabaseMock();
 
     const created = await recordOrTopupFailedDebit({
@@ -416,9 +444,14 @@ describe('failedDebitService', () => {
       recordCashIn: false,
     });
 
-    expect(pay.cashFlowRecorded).toBe(false);
+    expect(pay.cashFlowRecorded).toBe(true);
     expect(pay.record.remaining_balance).toBe(300000);
-    expect(db.cash_flow).toHaveLength(0);
+    expect(db.cash_flow).toHaveLength(2);
+    expect(db.cash_flow[1]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 200000,
+    });
   });
 
   it('fetches full paginated export records and transactions', async () => {
@@ -477,9 +510,150 @@ describe('failedDebitService', () => {
     expect(exportAllExplicit.transactions).toHaveLength(3);
   });
 
-  it('processes batch import sequentially with accumulation, cap on overpayment, and per-row error reporting', async () => {
+  it('overwrites existing failed_debits cleanly in overwrite mode and records mandatory cash_flow idempotently', async () => {
     const db = createInMemorySupabaseMock();
     const progressCalls: Array<{ current: number; total: number; label: string }> = [];
+
+    // Seed data lama milik mem-1 (sekaligus menghasilkan 1 entri cash_flow lama sebesar 900000)
+    await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 900000,
+      txDate: '2026-10-01',
+      description: 'Saldo Lama',
+      recordCashOut: false,
+    });
+    expect(db.cash_flow).toHaveLength(1);
+
+    const importRows = [
+      {
+        rowNumber: 2,
+        memberId: 'mem-1',
+        nrp: '112233',
+        nama: 'Budi Santoso',
+        pangkat: 'AIPDA',
+        totalTalangan: 500000,
+        sudahDibayar: 150000,
+        sisaHutang: 350000,
+        status: 'active' as const,
+        catatan: 'Hasil Rekonsiliasi Export',
+      },
+      {
+        rowNumber: 3,
+        memberId: 'mem-1',
+        nrp: '112233',
+        nama: 'Budi Santoso',
+        pangkat: 'AIPDA',
+        totalTalangan: 200000,
+        sudahDibayar: 200000,
+        sisaHutang: 0,
+        status: 'paid_off' as const,
+        catatan: 'Riwayat Lunas',
+      },
+      {
+        rowNumber: 4,
+        memberId: 'mem-2',
+        nrp: '445566',
+        nama: 'Siti Aminah',
+        totalTalangan: 400000,
+        sudahDibayar: 0,
+        sisaHutang: 400000,
+        status: 'active' as const,
+        catatan: 'Talangan Baru',
+      },
+    ];
+
+    const result = await importFailedDebitsBatch(
+      importRows,
+      { importMode: 'overwrite', recordCashFlow: false, userId: 'admin-1' },
+      (current, total, label) => {
+        progressCalls.push({ current, total, label });
+      }
+    );
+
+    expect(progressCalls).toHaveLength(3);
+    expect(result.successCount).toBe(3);
+    expect(result.failedCount).toBe(0);
+
+    expect(db.failed_debits).toHaveLength(3);
+    const mem1Records = db.failed_debits.filter((r) => r.member_id === 'mem-1');
+    expect(mem1Records).toHaveLength(2);
+    expect(mem1Records[0]).toMatchObject({
+      total_principal: 500000,
+      total_paid: 150000,
+      remaining_balance: 350000,
+      status: 'active',
+      notes: 'Hasil Rekonsiliasi Export',
+    });
+    expect(mem1Records[1]).toMatchObject({
+      total_principal: 200000,
+      total_paid: 200000,
+      remaining_balance: 0,
+      status: 'paid_off',
+      notes: 'Riwayat Lunas',
+    });
+
+    // 2 tx untuk baris 1 mem-1 (disbursement + payment), 2 tx untuk baris 2 mem-1, 1 tx untuk mem-2
+    expect(db.failed_debit_transactions).toHaveLength(5);
+
+    const row1Txs = db.failed_debit_transactions.filter(
+      (t) => t.failed_debit_id === mem1Records[0].id
+    );
+    expect(row1Txs.map((t) => ({ tx_type: t.tx_type, amount: t.amount, balance_after: t.balance_after }))).toEqual([
+      { tx_type: 'disbursement', amount: 500000, balance_after: 500000 },
+      { tx_type: 'payment', amount: 150000, balance_after: 350000 },
+    ]);
+
+    const row2Txs = db.failed_debit_transactions.filter(
+      (t) => t.failed_debit_id === mem1Records[1].id
+    );
+    expect(row2Txs.map((t) => ({ tx_type: t.tx_type, amount: t.amount, balance_after: t.balance_after }))).toEqual([
+      { tx_type: 'disbursement', amount: 200000, balance_after: 200000 },
+      { tx_type: 'payment', amount: 200000, balance_after: 0 },
+    ]);
+
+    // Entri cash_flow lama milik mem-1 (900000) terhapus dan diganti 5 entri wajib dari 3 baris impor
+    expect(db.cash_flow).toHaveLength(5);
+    expect(db.cash_flow.find((c) => c.amount === 900000)).toBeUndefined();
+
+    const outEntries = db.cash_flow.filter((c) => c.direction === 'out');
+    const inEntries = db.cash_flow.filter((c) => c.direction === 'in');
+    expect(outEntries).toHaveLength(3);
+    expect(outEntries.map((e) => e.amount)).toEqual([500000, 200000, 400000]);
+    expect(outEntries.every((e) => e.category === 'TALANGAN_GAGAL_DEBET')).toBe(true);
+
+    expect(inEntries).toHaveLength(2);
+    expect(inEntries[0]).toMatchObject({
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 150000,
+    });
+    expect(inEntries[0].description).toContain('Pelunasan Gagal Debet (Import)');
+    expect(inEntries[0].description).toContain('Sisa: Rp 350.000');
+    expect(inEntries[1]).toMatchObject({
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 200000,
+    });
+    expect(inEntries[1].description).toContain('Sisa: Rp 0');
+
+    // Re-import dengan mode overwrite harus tetap idempoten (tidak menggandakan cash_flow)
+    const reimportResult = await importFailedDebitsBatch(importRows, {
+      importMode: 'overwrite',
+      recordCashFlow: false,
+      userId: 'admin-1',
+    });
+    expect(reimportResult.successCount).toBe(3);
+    expect(db.cash_flow).toHaveLength(5);
+  });
+
+  it('accumulates balances into active record in append mode, transitions to paid_off, and always records cash_flow', async () => {
+    const db = createInMemorySupabaseMock();
+
+    await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 500000,
+      txDate: '2026-11-01',
+      description: 'Talangan Awal',
+      recordCashOut: false,
+    });
 
     const result = await importFailedDebitsBatch(
       [
@@ -488,60 +662,31 @@ describe('failedDebitService', () => {
           memberId: 'mem-1',
           nrp: '112233',
           nama: 'Budi Santoso',
-          tanggal: '2026-11-01',
-          jenis_transaksi: 'TALANGAN',
-          nominal: 500000,
-          keterangan: 'Talangan Awal',
+          totalTalangan: 200000,
+          sudahDibayar: 700000,
+          sisaHutang: 0,
+          status: 'paid_off',
+          catatan: 'Top-up & Pelunasan Sekaligus',
         },
         {
           rowNumber: 3,
-          memberId: 'mem-1',
-          nrp: '112233',
-          nama: 'Budi Santoso',
-          tanggal: '2026-11-10',
-          jenis_transaksi: 'TALANGAN',
-          nominal: 200000,
-          keterangan: 'Top-up Talangan',
-        },
-        {
-          rowNumber: 4,
-          memberId: 'mem-1',
-          nrp: '112233',
-          nama: 'Budi Santoso',
-          tanggal: '2026-11-25',
-          jenis_transaksi: 'PEMBAYARAN',
-          nominal: 900000, // melebihi sisa 700.000 -> dibatasi 700.000 hingga paid_off
-          metode_bayar: 'potong_gaji',
-          keterangan: 'Pelunasan Potong Gaji',
-        },
-        {
-          rowNumber: 5,
           memberId: 'mem-2',
           nrp: '445566',
           nama: 'Siti Aminah',
-          tanggal: '2026-11-25',
-          jenis_transaksi: 'PEMBAYARAN',
-          nominal: 100000,
-          metode_bayar: 'tunai',
-          keterangan: 'Tidak ada saldo aktif',
+          totalTalangan: 300000,
+          sudahDibayar: 100000,
+          sisaHutang: 200000,
+          status: 'active',
+          catatan: 'Anggota Belum Punya Rekening Aktif',
         },
       ],
-      { recordCashFlow: false, userId: 'admin-1' },
-      (current, total, label) => {
-        progressCalls.push({ current, total, label });
-      }
+      { importMode: 'append', recordCashFlow: false, userId: 'admin-1' }
     );
 
-    expect(progressCalls).toHaveLength(4);
-    expect(result.successCount).toBe(3);
-    expect(result.failedCount).toBe(1);
-    expect(result.errors[0]).toMatchObject({
-      rowNumber: 5,
-      nrp: '445566',
-    });
-    expect(result.errors[0].reason).toContain('tidak memiliki saldo Gagal Debet aktif');
+    expect(result.successCount).toBe(2);
+    expect(result.failedCount).toBe(0);
 
-    expect(db.failed_debits).toHaveLength(1);
+    expect(db.failed_debits).toHaveLength(2);
     expect(db.failed_debits[0]).toMatchObject({
       member_id: 'mem-1',
       total_principal: 700000,
@@ -549,6 +694,120 @@ describe('failedDebitService', () => {
       remaining_balance: 0,
       status: 'paid_off',
     });
-    expect(db.cash_flow).toHaveLength(0);
+    expect(db.failed_debits[1]).toMatchObject({
+      member_id: 'mem-2',
+      total_principal: 300000,
+      total_paid: 100000,
+      remaining_balance: 200000,
+      status: 'active',
+    });
+
+    const mem1Txs = db.failed_debit_transactions.filter(
+      (t) => t.failed_debit_id === db.failed_debits[0].id
+    );
+    expect(mem1Txs.map((t) => ({ tx_type: t.tx_type, amount: t.amount, balance_after: t.balance_after }))).toEqual([
+      { tx_type: 'disbursement', amount: 500000, balance_after: 500000 },
+      { tx_type: 'topup', amount: 200000, balance_after: 700000 },
+      { tx_type: 'payment', amount: 700000, balance_after: 0 },
+    ]);
+
+    const mem2Txs = db.failed_debit_transactions.filter(
+      (t) => t.failed_debit_id === db.failed_debits[1].id
+    );
+    expect(mem2Txs.map((t) => ({ tx_type: t.tx_type, amount: t.amount, balance_after: t.balance_after }))).toEqual([
+      { tx_type: 'disbursement', amount: 300000, balance_after: 300000 },
+      { tx_type: 'payment', amount: 100000, balance_after: 200000 },
+    ]);
+
+    // 1 entri seed mem-1 (500000 out) + 2 entri append mem-1 (200000 out, 700000 in) + 2 entri mem-2 (300000 out, 100000 in)
+    expect(db.cash_flow).toHaveLength(5);
+    expect(db.cash_flow[1]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 200000,
+    });
+    expect(db.cash_flow[2]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 700000,
+    });
+    expect(db.cash_flow[3]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 300000,
+    });
+    expect(db.cash_flow[4]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 100000,
+    });
+  });
+
+  it('throws an error when cash_flow insert fails during disbursement', async () => {
+    createInMemorySupabaseMock();
+    const originalFrom = (supabase.from as any).getMockImplementation();
+
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'cash_flow') {
+        return {
+          insert: async () => ({
+            data: null,
+            error: { message: 'RLS policy violation on cash_flow' },
+          }),
+        };
+      }
+      return originalFrom(table);
+    });
+
+    await expect(
+      recordOrTopupFailedDebit({
+        memberId: 'mem-1',
+        amount: 250000,
+        txDate: '2026-11-29',
+        description: 'Talangan gagal insert kas',
+      })
+    ).rejects.toThrow(/RLS policy violation on cash_flow/i);
+  });
+
+  it('resetAllFailedDebitsData clears failed_debits, failed_debit_transactions, and Gagal Debet cash_flow entries while preserving other cash_flow categories', async () => {
+    const db = createInMemorySupabaseMock({
+      cash_flow: [
+        {
+          id: 'cf-other-1',
+          direction: 'in',
+          category: 'SIMPANAN_WAJIB',
+          amount: 100000,
+          description: 'Setoran Simpanan Wajib',
+        },
+      ],
+    });
+
+    const created = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 500000,
+      txDate: '2026-11-01',
+      description: 'Talangan untuk direset',
+    });
+
+    await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 200000,
+      paymentDate: '2026-11-10',
+      paymentMethod: 'tunai',
+    });
+
+    expect(db.failed_debits).toHaveLength(1);
+    expect(db.failed_debit_transactions).toHaveLength(2);
+    expect(db.cash_flow).toHaveLength(3);
+
+    const res = await resetAllFailedDebitsData();
+    expect(res).toEqual({ success: true });
+    expect(db.failed_debit_transactions).toHaveLength(0);
+    expect(db.failed_debits).toHaveLength(0);
+    expect(db.cash_flow).toHaveLength(1);
+    expect(db.cash_flow[0]).toMatchObject({
+      id: 'cf-other-1',
+      category: 'SIMPANAN_WAJIB',
+    });
   });
 });

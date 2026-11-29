@@ -412,6 +412,49 @@ export interface SyncApprovedLoansToCashFlowResult {
   skippedCount: number;
 }
 
+export interface SyncFailedDebitsToCashFlowResult {
+  syncedCount: number;
+  skippedCount: number;
+}
+
+export interface FailedDebitDetailTransaction {
+  id: string;
+  failed_debit_id: string;
+  member_id: string;
+  tx_type: 'disbursement' | 'topup' | 'note_adjustment' | 'payment' | string;
+  amount: number;
+  balance_after: number;
+  payment_method?: string | null;
+  receipt_number?: string | null;
+  tx_date: string;
+  description: string;
+  created_at: string;
+}
+
+export interface FailedDebitDetailBreakdown {
+  direction: 'in' | 'out';
+  transactionAmount: number;
+  failedDebit: {
+    id: string;
+    member_id: string;
+    total_principal: number;
+    total_paid: number;
+    remaining_balance: number;
+    status: 'active' | 'paid_off' | string;
+    notes?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  };
+  member: {
+    id: string;
+    nrp: string;
+    nama: string;
+    pangkat?: string | null;
+    tanggal_lahir?: string | null;
+  } | null;
+  transactions: FailedDebitDetailTransaction[];
+}
+
 export type CashFlowReferenceBreakdown =
   | {
       kind: 'opening_savings';
@@ -472,6 +515,11 @@ export type CashFlowReferenceBreakdown =
       kind: 'MEMBER_CLEARANCE';
       journal: JournalMetadata;
       memberClearance: MemberClearanceBreakdown;
+    }
+  | {
+      kind: 'FAILED_DEBIT_DETAIL';
+      journal: JournalMetadata;
+      failedDebitDetail: FailedDebitDetailBreakdown;
     }
   | {
       kind: 'journal_only';
@@ -1623,6 +1671,62 @@ export function isMemberDepositBatchCategory(category?: string | null): boolean 
   return normalized === 'SETORAN_ANGGOTA';
 }
 
+export function isFailedDebitCategory(
+  category?: string | null,
+  description?: string | null
+): boolean {
+  const catRaw = String(category || '').trim();
+  const catUpper = catRaw.toUpperCase().replace(/[\s-]+/g, '_');
+  if (
+    catUpper === 'TALANGAN_GAGAL_DEBET' ||
+    catUpper === 'PELUNASAN_GAGAL_DEBET'
+  ) {
+    return true;
+  }
+  const catLower = catRaw.toLowerCase();
+  const descLower = String(description || '').trim().toLowerCase();
+  return catLower.includes('gagal debet') || descLower.includes('gagal debet');
+}
+
+async function safeFetchMemberForFailedDebit(by: {
+  id?: string;
+  nrp?: string;
+}): Promise<{
+  id: string;
+  nrp: string;
+  nama: string;
+  pangkat?: string | null;
+  tanggal_lahir?: string | null;
+} | null> {
+  const col = by.id ? 'id' : by.nrp ? 'nrp' : '';
+  const val = by.id || by.nrp || '';
+  if (!col || !val) return null;
+
+  let res = await safeFetchSingleByEq<any>(
+    'anggota',
+    'id, nrp, nama, pangkat, tanggal_lahir',
+    col,
+    val
+  );
+  if (res.error && isPostgrestColumnError(res.error)) {
+    res = await safeFetchSingleByEq<any>(
+      'anggota',
+      'id, nrp, nama, tanggal_lahir',
+      col,
+      val
+    );
+  }
+  const row = res.data;
+  if (!row?.id) return null;
+  return {
+    id: String(row.id),
+    nrp: String(row.nrp || '-'),
+    nama: String(row.nama || '-'),
+    pangkat: row.pangkat ?? null,
+    tanggal_lahir: row.tanggal_lahir ?? null,
+  };
+}
+
 export function isLoanInstallmentCategory(category?: string | null): boolean {
   const lower = String(category || '').trim().toLowerCase();
   if (!lower) return false;
@@ -2550,6 +2654,124 @@ export async function getCashFlowReferenceBreakdown(
   };
 
   const catUpper = String(cashFlowRow.category || '').trim().toUpperCase();
+
+  // ── Cabang 0: Gagal Debet (Dana Talangan & Pelunasan) ───────────────────────
+  if (isFailedDebitCategory(cashFlowRow.category, cashFlowRow.description)) {
+    const failedDebitCols =
+      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at';
+
+    let failedDebitRecord: any | null = null;
+    let resolvedMember: {
+      id: string;
+      nrp: string;
+      nama: string;
+      pangkat?: string | null;
+      tanggal_lahir?: string | null;
+    } | null = null;
+
+    if (cashFlowRow.reference_id) {
+      const fdRes = await safeFetchSingleById<any>(
+        'failed_debits',
+        failedDebitCols,
+        String(cashFlowRow.reference_id)
+      );
+      if (fdRes.data?.id) {
+        failedDebitRecord = fdRes.data;
+      }
+    }
+
+    if (!failedDebitRecord) {
+      const descText = String(cashFlowRow.description || '');
+      const nrpMatch = descText.match(/(\d{5,})/);
+      if (nrpMatch?.[1]) {
+        resolvedMember = await safeFetchMemberForFailedDebit({
+          nrp: nrpMatch[1],
+        });
+        if (resolvedMember?.id) {
+          const listRes = await safeFetchListByEq<any>(
+            'failed_debits',
+            failedDebitCols,
+            'member_id',
+            resolvedMember.id
+          );
+          if (listRes.data.length > 0) {
+            const sorted = [...listRes.data].sort((a, b) => {
+              const ua = String(a?.updated_at || a?.created_at || '');
+              const ub = String(b?.updated_at || b?.created_at || '');
+              return ub.localeCompare(ua);
+            });
+            failedDebitRecord = sorted[0];
+          }
+        }
+      }
+    }
+
+    if (failedDebitRecord?.id) {
+      if (!resolvedMember && failedDebitRecord.member_id) {
+        resolvedMember = await safeFetchMemberForFailedDebit({
+          id: String(failedDebitRecord.member_id),
+        });
+      }
+
+      const txRes = await safeFetchListByEq<any>(
+        'failed_debit_transactions',
+        'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_at',
+        'failed_debit_id',
+        String(failedDebitRecord.id)
+      );
+
+      const transactions: FailedDebitDetailTransaction[] = [...(txRes.data || [])]
+        .sort((a, b) => {
+          const da = String(a?.tx_date || '');
+          const db = String(b?.tx_date || '');
+          if (da !== db) return da.localeCompare(db);
+          return String(a?.created_at || '').localeCompare(
+            String(b?.created_at || '')
+          );
+        })
+        .map((tx: any) => ({
+          id: String(tx?.id || ''),
+          failed_debit_id: String(tx?.failed_debit_id || failedDebitRecord.id),
+          member_id: String(tx?.member_id || failedDebitRecord.member_id || ''),
+          tx_type: String(tx?.tx_type || 'disbursement'),
+          amount: Math.round(Number(tx?.amount) || 0),
+          balance_after: Math.round(Number(tx?.balance_after) || 0),
+          payment_method: tx?.payment_method ?? null,
+          receipt_number: tx?.receipt_number ?? null,
+          tx_date: String(tx?.tx_date || ''),
+          description: String(tx?.description || '-'),
+          created_at: String(tx?.created_at || ''),
+        }));
+
+      return {
+        kind: 'FAILED_DEBIT_DETAIL',
+        journal,
+        failedDebitDetail: {
+          direction: journal.direction,
+          transactionAmount: journal.amount,
+          failedDebit: {
+            id: String(failedDebitRecord.id),
+            member_id: String(failedDebitRecord.member_id || ''),
+            total_principal: Math.round(
+              Number(failedDebitRecord.total_principal) || 0
+            ),
+            total_paid: Math.round(Number(failedDebitRecord.total_paid) || 0),
+            remaining_balance: Math.round(
+              Number(failedDebitRecord.remaining_balance) || 0
+            ),
+            status: String(failedDebitRecord.status || 'active'),
+            notes: failedDebitRecord.notes ?? null,
+            created_at: failedDebitRecord.created_at ?? null,
+            updated_at: failedDebitRecord.updated_at ?? null,
+          },
+          member: resolvedMember,
+          transactions,
+        },
+      };
+    }
+
+    return { kind: 'journal_only', journal };
+  }
 
   // ── Cabang A: Saldo Awal Simpanan Cut-Off ───────────────────────────────────
   if (catUpper === 'SALDO_AWAL_SIMPANAN') {
@@ -7094,6 +7316,358 @@ export async function syncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansTo
     }
   });
   activeApprovedLoanSyncPromise = runPromise;
+  return runPromise;
+}
+
+let activeFailedDebitSyncPromise: Promise<SyncFailedDebitsToCashFlowResult> | null = null;
+
+async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFlowResult> {
+  const emptyResult: SyncFailedDebitsToCashFlowResult = { syncedCount: 0, skippedCount: 0 };
+
+  try {
+    if (!supabase || typeof supabase.from !== 'function') {
+      return emptyResult;
+    }
+
+    let fdRes = await safeFetchAllPaged<any>(
+      'failed_debits',
+      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at'
+    );
+    if (fdRes.error && isPostgrestColumnError(fdRes.error)) {
+      fdRes = await safeFetchAllPaged<any>(
+        'failed_debits',
+        'id, member_id, total_principal, total_paid, remaining_balance, notes, created_at'
+      );
+    }
+    if (fdRes.error) {
+      console.warn('[syncFailedDebitsToCashFlow] Query failed_debits gagal:', fdRes.error);
+      return emptyResult;
+    }
+
+    const allFailedDebits = fdRes.data || [];
+    const candidateFailedDebits = allFailedDebits.filter(
+      (fd: any) =>
+        fd?.id &&
+        (Math.round(Number(fd.total_principal || 0)) > 0 ||
+          Math.round(Number(fd.total_paid || 0)) > 0)
+    );
+    if (candidateFailedDebits.length === 0) {
+      return emptyResult;
+    }
+
+    let cfRes = await safeFetchAllPaged<any>(
+      'cash_flow',
+      'id, direction, category, amount, reference_id, description, created_at'
+    );
+    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
+      cfRes = await safeFetchAllPaged<any>(
+        'cash_flow',
+        'id, direction, category, amount, reference_id, created_at'
+      );
+    }
+    if (cfRes.error) {
+      return emptyResult;
+    }
+
+    let txRes = await safeFetchAllPaged<any>(
+      'failed_debit_transactions',
+      'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, description, created_at'
+    );
+    if (txRes.error && isPostgrestColumnError(txRes.error)) {
+      txRes = await safeFetchAllPaged<any>(
+        'failed_debit_transactions',
+        'id, failed_debit_id, tx_type, amount, tx_date, description, created_at'
+      );
+    }
+
+    const outflowTxByFdId = new Map<string, any[]>();
+    const paymentTxByFdId = new Map<string, any[]>();
+    if (!txRes.error) {
+      const sortByTxDateAsc = (a: any, b: any) => {
+        const da = String(a?.tx_date || '');
+        const db = String(b?.tx_date || '');
+        if (da !== db) return da.localeCompare(db);
+        return String(a?.created_at || '').localeCompare(String(b?.created_at || ''));
+      };
+
+      for (const tx of txRes.data || []) {
+        const txType = String(tx?.tx_type || '').trim().toLowerCase();
+        const fdId = String(tx?.failed_debit_id || '').trim();
+        if (!fdId) continue;
+
+        if (txType === 'disbursement' || txType === 'topup') {
+          const list = outflowTxByFdId.get(fdId) || [];
+          list.push(tx);
+          outflowTxByFdId.set(fdId, list);
+        } else if (txType === 'payment') {
+          const list = paymentTxByFdId.get(fdId) || [];
+          list.push(tx);
+          paymentTxByFdId.set(fdId, list);
+        }
+      }
+      for (const [, list] of outflowTxByFdId) {
+        list.sort(sortByTxDateAsc);
+      }
+      for (const [, list] of paymentTxByFdId) {
+        list.sort(sortByTxDateAsc);
+      }
+    }
+
+    const talanganCashFlowRows = (cfRes.data || []).filter((row: any) => {
+      const catUpper = String(row?.category || '').trim().toUpperCase();
+      if (catUpper !== 'TALANGAN_GAGAL_DEBET') return false;
+      const dir = String(row?.direction ?? row?.type ?? 'out').trim().toLowerCase();
+      return dir === 'out';
+    });
+
+    const pelunasanCashFlowRows = (cfRes.data || []).filter((row: any) => {
+      const catUpper = String(row?.category || '').trim().toUpperCase();
+      if (catUpper !== 'PELUNASAN_GAGAL_DEBET') return false;
+      const dir = String(row?.direction ?? row?.type ?? 'in').trim().toLowerCase();
+      return dir === 'in';
+    });
+
+    const memberIds = Array.from(
+      new Set(
+        candidateFailedDebits
+          .map((fd: any) => String(fd?.member_id || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const memberRows = await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds);
+    const memberMap = new Map<string, any>();
+    for (const m of memberRows) {
+      if (m?.id) memberMap.set(String(m.id), m);
+    }
+
+    const allFailedDebitIdSet = new Set(
+      allFailedDebits.map((r: any) => String(r?.id || '')).filter(Boolean)
+    );
+
+    type FailedDebitCashFlowPayload = {
+      direction: 'in' | 'out';
+      category: string;
+      amount: number;
+      reference_id: string;
+      description: string;
+      created_at: string;
+    };
+
+    const cashFlowPayloads: FailedDebitCashFlowPayload[] = [];
+    const inflowReconciliations: Array<{
+      idsToDelete: string[];
+      replacementPayload: FailedDebitCashFlowPayload | null;
+    }> = [];
+    let skippedCount = 0;
+
+    for (const fd of candidateFailedDebits) {
+      const fdId = String(fd.id);
+      const totalPrincipal = Math.round(Number(fd.total_principal || 0));
+      const expectedPaid = Math.max(0, Math.round(Number(fd.total_paid || 0)));
+      const member = fd?.member_id ? memberMap.get(String(fd.member_id)) : undefined;
+      const nrpStr = String(member?.nrp || '').trim();
+      const namaStr = String(member?.nama || '').trim();
+      const memberLabel =
+        [nrpStr, namaStr].filter(Boolean).join(' - ') ||
+        (fd?.member_id ? `Anggota (${String(fd.member_id).slice(0, 8)})` : 'Anggota');
+
+      const matchesFailedDebitRow = (row: any): boolean => {
+        const refId = String(row?.reference_id || '').trim();
+        const matchesByRef = refId === fdId;
+        const matchesByNrpFallback =
+          (!refId || !allFailedDebitIdSet.has(refId)) &&
+          Boolean(nrpStr) &&
+          String(row?.description || '').includes(nrpStr);
+        return matchesByRef || matchesByNrpFallback;
+      };
+
+      let recordedOutflowSum = 0;
+      for (const row of talanganCashFlowRows) {
+        if (matchesFailedDebitRow(row)) {
+          recordedOutflowSum += Math.round(Math.abs(Number(row?.amount || 0)));
+        }
+      }
+
+      const missingOutflow = totalPrincipal - recordedOutflowSum;
+      const needsOutflowSync = missingOutflow > 0;
+      if (needsOutflowSync) {
+        const outflowTxs = outflowTxByFdId.get(fdId) || [];
+        const txNote =
+          outflowTxs.map((t) => String(t?.description || '').trim()).find(Boolean) || '';
+        const noteText = String(fd?.notes || '').trim() || txNote || 'Talangan Angsuran';
+        const description = `Dana Talangan Gagal Debet — ${memberLabel} (${noteText})`;
+
+        const createdAt =
+          String(fd?.created_at || '').trim() ||
+          (outflowTxs[0]?.tx_date
+            ? `${String(outflowTxs[0].tx_date).trim()}T12:00:00.000Z`
+            : new Date().toISOString());
+
+        cashFlowPayloads.push({
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: missingOutflow,
+          reference_id: fdId,
+          description,
+          created_at: createdAt,
+        });
+      }
+
+      const matchedInflows = pelunasanCashFlowRows.filter(matchesFailedDebitRow);
+      const recordedInflowSum = matchedInflows.reduce(
+        (sum, row) => sum + Math.round(Math.abs(Number(row?.amount || 0))),
+        0
+      );
+      const needsInflowReconcile = recordedInflowSum !== expectedPaid;
+
+      if (needsInflowReconcile) {
+        const idsToDelete = matchedInflows
+          .map((r: any) => String(r?.id || '').trim())
+          .filter(Boolean);
+
+        let replacementPayload: FailedDebitCashFlowPayload | null = null;
+        if (expectedPaid > 0) {
+          const paymentTxs = paymentTxByFdId.get(fdId) || [];
+          const latestPaymentTx =
+            paymentTxs.length > 0 ? paymentTxs[paymentTxs.length - 1] : undefined;
+          let receiptNo = 'KW-GD-SYNC';
+          for (let i = paymentTxs.length - 1; i >= 0; i -= 1) {
+            const candidateReceipt = String(paymentTxs[i]?.receipt_number || '').trim();
+            if (candidateReceipt) {
+              receiptNo = candidateReceipt;
+              break;
+            }
+          }
+
+          const remainingBalance = Math.max(
+            0,
+            Math.round(
+              Number(fd.remaining_balance ?? Math.max(0, totalPrincipal - expectedPaid))
+            )
+          );
+          const inflowCreatedAt =
+            String(fd?.updated_at || '').trim() ||
+            String(latestPaymentTx?.created_at || '').trim() ||
+            (latestPaymentTx?.tx_date
+              ? `${String(latestPaymentTx.tx_date).trim()}T12:00:00.000Z`
+              : '') ||
+            String(fd?.created_at || '').trim() ||
+            new Date().toISOString();
+
+          replacementPayload = {
+            direction: 'in',
+            category: 'PELUNASAN_GAGAL_DEBET',
+            amount: expectedPaid,
+            reference_id: fdId,
+            description: `Pelunasan Gagal Debet (${receiptNo}) — ${memberLabel} (Sisa: Rp ${remainingBalance.toLocaleString('id-ID')})`,
+            created_at: inflowCreatedAt,
+          };
+        }
+
+        inflowReconciliations.push({
+          idsToDelete,
+          replacementPayload,
+        });
+      }
+
+      if (!needsOutflowSync && !needsInflowReconcile) {
+        skippedCount += 1;
+      }
+    }
+
+    if (cashFlowPayloads.length === 0 && inflowReconciliations.length === 0) {
+      return { syncedCount: 0, skippedCount };
+    }
+
+    let syncedCount = 0;
+    const CHUNK_SIZE = 100;
+
+    for (const reconciliation of inflowReconciliations) {
+      let deleteSucceeded = true;
+
+      if (reconciliation.idsToDelete.length > 0) {
+        for (let i = 0; i < reconciliation.idsToDelete.length; i += CHUNK_SIZE) {
+          const chunk = reconciliation.idsToDelete.slice(i, i + CHUNK_SIZE);
+          const delTable: any = supabase?.from?.('cash_flow');
+          if (!delTable || typeof delTable.delete !== 'function') {
+            deleteSucceeded = false;
+            break;
+          }
+          const delQuery: any = delTable.delete();
+          if (!delQuery || typeof delQuery.in !== 'function') {
+            deleteSucceeded = false;
+            break;
+          }
+          const delRes: any = await delQuery.in('id', chunk);
+          if (delRes?.error) {
+            console.error(
+              '[syncFailedDebitsToCashFlow] Delete PELUNASAN_GAGAL_DEBET gagal:',
+              delRes.error
+            );
+            deleteSucceeded = false;
+            break;
+          }
+        }
+      }
+
+      if (!deleteSucceeded) {
+        continue;
+      }
+
+      if (reconciliation.replacementPayload) {
+        cashFlowPayloads.push(reconciliation.replacementPayload);
+      } else if (reconciliation.idsToDelete.length > 0) {
+        syncedCount += 1;
+      }
+    }
+
+    if (cashFlowPayloads.length === 0) {
+      return { syncedCount, skippedCount };
+    }
+
+    const cfTable: any = supabase?.from?.('cash_flow');
+    if (!cfTable || typeof cfTable.insert !== 'function') {
+      return { syncedCount, skippedCount };
+    }
+
+    for (let i = 0; i < cashFlowPayloads.length; i += CHUNK_SIZE) {
+      const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
+      let res: any = await cfTable.insert(chunk);
+      if (res?.error && isPostgrestColumnError(res.error)) {
+        const fallbackChunk = chunk.map(({ description: _desc, ...rest }) => rest);
+        res = await cfTable.insert(fallbackChunk);
+      }
+      if (res?.error) {
+        console.error('[syncFailedDebitsToCashFlow] Insert gagal:', res.error);
+      } else {
+        syncedCount += chunk.length;
+      }
+    }
+
+    return { syncedCount, skippedCount };
+  } catch (err) {
+    console.warn('Warning syncFailedDebitsToCashFlow:', err);
+    return emptyResult;
+  }
+}
+
+/**
+ * Menyinkronkan (backfill & rekonsiliasi idempoten) transaksi Dana Talangan Gagal Debet
+ * terhadap `public.cash_flow`, baik Kas Keluar `TALANGAN_GAGAL_DEBET` (`total_principal`)
+ * maupun Kas Masuk `PELUNASAN_GAGAL_DEBET` (`total_paid`),
+ * dengan in-flight promise lock anti-duplikasi.
+ */
+export async function syncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFlowResult> {
+  if (activeFailedDebitSyncPromise) {
+    return activeFailedDebitSyncPromise;
+  }
+
+  const runPromise = runSyncFailedDebitsToCashFlow().finally(() => {
+    if (activeFailedDebitSyncPromise === runPromise) {
+      activeFailedDebitSyncPromise = null;
+    }
+  });
+  activeFailedDebitSyncPromise = runPromise;
   return runPromise;
 }
 

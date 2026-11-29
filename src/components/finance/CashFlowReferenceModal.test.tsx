@@ -1446,4 +1446,106 @@ describe('CashFlowReferenceModal Component', () => {
     expect(disbHtml).toContain('title="Buka Detail Kontrak Pinjaman di /admin/approval (Semua Riwayat)"');
     expect(disbHtml).toContain('SALDO-AWAL-84110801-GAJISIPA');
   });
+
+  it('renders FAILED_DEBIT_DETAIL summary card, transaction history table, and audit navigation button', () => {
+    const fdItem: CashFlowReferenceModalItem = {
+      id: 'cf-fd-9001',
+      tanggal: '10/3/2026',
+      referensi: 'CF-FD900100',
+      deskripsi: 'Pelunasan Gagal Debet (KW-GD-001) — 87051234 - Agus Setiawan',
+      kategori: 'PELUNASAN_GAGAL_DEBET',
+      unit_usaha: 'Umum',
+      kas_masuk: 500000,
+      kas_keluar: 0,
+      reference_id: 'fd-100',
+      direction: 'in',
+      created_at: '2026-03-10T09:00:00.000Z',
+    };
+
+    const fdBreakdown: CashFlowReferenceBreakdown = {
+      kind: 'FAILED_DEBIT_DETAIL',
+      journal: {
+        id: fdItem.id,
+        refCode: 'CF-FD900100',
+        category: 'PELUNASAN_GAGAL_DEBET',
+        direction: 'in',
+        amount: 500000,
+        description: fdItem.deskripsi,
+        unitUsaha: 'Umum',
+        referenceId: 'fd-100',
+        createdAt: '2026-03-10T09:00:00.000Z',
+      },
+      failedDebitDetail: {
+        direction: 'in',
+        transactionAmount: 500000,
+        failedDebit: {
+          id: 'fd-100',
+          member_id: 'm-100',
+          total_principal: 1500000,
+          total_paid: 500000,
+          remaining_balance: 1000000,
+          status: 'active',
+          notes: 'Talangan gaji Maret',
+        },
+        member: {
+          id: 'm-100',
+          nrp: '87051234',
+          nama: 'Agus Setiawan',
+          pangkat: 'Sertu',
+          tanggal_lahir: '1987-05-12',
+        },
+        transactions: [
+          {
+            id: 'fdtx-1',
+            failed_debit_id: 'fd-100',
+            member_id: 'm-100',
+            tx_type: 'disbursement',
+            amount: 1500000,
+            balance_after: 1500000,
+            payment_method: null,
+            receipt_number: null,
+            tx_date: '2026-03-05',
+            description: 'Talangan Angsuran Pinjaman',
+            created_at: '2026-03-05T08:00:00.000Z',
+          },
+          {
+            id: 'fdtx-2',
+            failed_debit_id: 'fd-100',
+            member_id: 'm-100',
+            tx_type: 'payment',
+            amount: 500000,
+            balance_after: 1000000,
+            payment_method: 'tunai',
+            receipt_number: 'KW-GD-001',
+            tx_date: '2026-03-10',
+            description: 'Cicilan pertama',
+            created_at: '2026-03-10T09:00:00.000Z',
+          },
+        ],
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/admin/laporan-keuangan']}>
+        <CashFlowReferenceModal
+          cashFlowItem={fdItem}
+          onClose={() => {}}
+          initialBreakdown={fdBreakdown}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Bukti Mutasi Dana Talangan Gagal Debet');
+    expect(html).toContain('Aktif / Belum Lunas');
+    expect(html).toContain('Agus Setiawan (87051234)');
+    expect(html).toContain('Sertu');
+    expect(html).toContain('1.500.000');
+    expect(html).toContain('500.000');
+    expect(html).toContain('1.000.000');
+    expect(html).toContain('Talangan Baru');
+    expect(html).toContain('Pembayaran');
+    expect(html).toContain('KW-GD-001');
+    expect(html).toContain('data-testid="btn-trace-gagal-debet"');
+    expect(html).toContain('Telusuri di Menu Gagal Debet →');
+  });
 });

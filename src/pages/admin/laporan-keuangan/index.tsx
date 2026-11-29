@@ -22,6 +22,7 @@ import {
   enrichStoreCreditCashFlowDescriptions,
   enrichWithdrawalCashFlowDescriptions,
   syncApprovedLoansToCashFlow,
+  syncFailedDebitsToCashFlow,
   syncMatrixDepositsToCashFlow,
   syncPosCashSalesToCashFlow,
   syncResignedMemberClearanceToCashFlow,
@@ -846,6 +847,9 @@ export async function getCashFlowReport(
   await syncResignedMemberClearanceToCashFlow().catch(() => { });
   await syncApprovedLoansToCashFlow().catch((err) => {
     console.error('[LaporanKeuangan] syncApprovedLoansToCashFlow gagal:', err);
+  });
+  await syncFailedDebitsToCashFlow().catch((err) => {
+    console.error('[LaporanKeuangan] syncFailedDebitsToCashFlow gagal:', err);
   });
   const memberDepositEnrichRes = await enrichMemberDepositCashFlowDescriptions().catch(() => ({
     updatedCount: 0,

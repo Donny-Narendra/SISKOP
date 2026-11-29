@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
 import {
   AlertTriangle,
@@ -17,6 +18,7 @@ import {
   Info,
   Receipt,
   FileSpreadsheet,
+  RotateCcw,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { fetchAllPaginatedSafe } from '../../utils/supabasePagination';
@@ -31,6 +33,7 @@ import {
   computeFailedDebitSummary,
   recordOrTopupFailedDebit,
   recordFailedDebitPayment,
+  resetAllFailedDebitsData,
   type FailedDebitRecord,
 } from '../../services/failedDebitService';
 
@@ -73,8 +76,18 @@ function parseNumericInput(raw: string): number {
   return Math.max(0, Number(digits) || 0);
 }
 
+type FailedDebitStatusTab = 'active' | 'paid_off' | 'all';
+
+function parseStatusParam(raw: string | null): FailedDebitStatusTab | null {
+  if (raw === 'active' || raw === 'paid_off' || raw === 'all') {
+    return raw;
+  }
+  return null;
+}
+
 export default function GagalDebet() {
   const { showToast } = useFeedback();
+  const [searchParams] = useSearchParams();
 
   // Core data states
   const [allRecords, setAllRecords] = useState<FailedDebitRecord[]>([]);
@@ -83,9 +96,23 @@ export default function GagalDebet() {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
 
-  // Filters
-  const [statusFilter, setStatusFilter] = useState<'active' | 'paid_off' | 'all'>('active');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  // Filters (initialized from URL query if present for audit drill-down)
+  const [statusFilter, setStatusFilter] = useState<FailedDebitStatusTab>(
+    () => parseStatusParam(searchParams.get('status')) ?? 'active'
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => searchParams.get('search') || ''
+  );
+
+  useEffect(() => {
+    if (searchParams.has('search')) {
+      setSearchQuery(searchParams.get('search') || '');
+    }
+    const urlStatus = parseStatusParam(searchParams.get('status'));
+    if (urlStatus) {
+      setStatusFilter(urlStatus);
+    }
+  }, [searchParams]);
 
   // Modal 1: Catat / Tambah Gagal Debet
   const [isFormModalOpen, setIsFormModalOpen] = useState<boolean>(false);
@@ -95,7 +122,6 @@ export default function GagalDebet() {
   const [txDate, setTxDate] = useState<string>(getLocalTodayYmd());
   const [amountInput, setAmountInput] = useState<string>('');
   const [descriptionInput, setDescriptionInput] = useState<string>('');
-  const [recordCashOut, setRecordCashOut] = useState<boolean>(true);
   const [isSubmittingForm, setIsSubmittingForm] = useState<boolean>(false);
 
   // Modal 2: Terima Pembayaran
@@ -111,6 +137,11 @@ export default function GagalDebet() {
 
   // Modal 4: Export & Import Data Excel
   const [isExportImportModalOpen, setIsExportImportModalOpen] = useState<boolean>(false);
+
+  // Modal 5: Konfirmasi Reset Data Gagal Debet
+  const [isResetModalOpen, setIsResetModalOpen] = useState<boolean>(false);
+  const [resetConfirmText, setResetConfirmText] = useState<string>('');
+  const [isResettingData, setIsResettingData] = useState<boolean>(false);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -246,7 +277,6 @@ export default function GagalDebet() {
     setTxDate(getLocalTodayYmd());
     setAmountInput('');
     setDescriptionInput('');
-    setRecordCashOut(true);
     setIsFormModalOpen(true);
   };
 
@@ -287,7 +317,6 @@ export default function GagalDebet() {
         amount: numericFormAmount,
         txDate,
         description: cleanDesc,
-        recordCashOut: numericFormAmount > 0 ? recordCashOut : false,
         userId: currentUserId,
       });
 
@@ -390,6 +419,41 @@ export default function GagalDebet() {
     ? Math.max(0, paymentTarget.remaining_balance - numericPaymentAmount)
     : 0;
 
+  const openResetModal = () => {
+    setResetConfirmText('');
+    setIsResetModalOpen(true);
+  };
+
+  const closeResetModal = () => {
+    if (isResettingData) return;
+    setIsResetModalOpen(false);
+    setResetConfirmText('');
+  };
+
+  const handleConfirmResetData = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (resetConfirmText.trim() !== 'RESET GAGAL DEBET') {
+      showToast('Ketik RESET GAGAL DEBET persis untuk melanjutkan.', 'warning');
+      return;
+    }
+
+    setIsResettingData(true);
+    try {
+      await resetAllFailedDebitsData();
+      showToast(
+        'Seluruh data Gagal Debet dan jurnal kas terkait berhasil dikosongkan.',
+        'success'
+      );
+      setIsResetModalOpen(false);
+      setResetConfirmText('');
+      await loadData(true);
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mereset data Gagal Debet.', 'error');
+    } finally {
+      setIsResettingData(false);
+    }
+  };
+
   return (
     <AdminLayout>
       <div className="space-y-6">
@@ -428,6 +492,14 @@ export default function GagalDebet() {
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
               Export &amp; Import Data
+            </button>
+            <button
+              type="button"
+              onClick={openResetModal}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs sm:text-sm font-semibold shadow-2xs transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              Reset Data
             </button>
             <button
               type="button"
@@ -869,25 +941,19 @@ export default function GagalDebet() {
                 />
               </div>
 
-              {/* Cash Flow Checkbox */}
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={numericFormAmount > 0 ? recordCashOut : false}
-                    disabled={numericFormAmount <= 0}
-                    onChange={(e) => setRecordCashOut(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                  />
-                  <span className="text-xs text-slate-700 leading-relaxed">
-                    <span className="font-semibold">
-                      Catat pengeluaran kas otomatis ke Laporan Keuangan (Kas Keluar)
-                    </span>
-                    <span className="block text-[11px] text-slate-500 mt-0.5">
-                      Hapus centang jika pencatatan ini hanya merupakan saldo historis tanpa mengeluarkan uang kas baru.
-                    </span>
-                  </span>
-                </label>
+              {/* Mandatory Cash Flow Notice */}
+              <div className="p-3.5 rounded-xl bg-blue-50/80 border border-blue-200 flex items-start gap-3">
+                <Info className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-bold text-blue-950">
+                    Otomatis Tercatat di Laporan Keuangan (/admin/laporan-keuangan)
+                  </p>
+                  <p className="text-xs text-blue-800 mt-0.5 leading-relaxed">
+                    Setiap pencatatan pengeluaran dana talangan Gagal Debet otomatis dicatat sebagai{' '}
+                    <strong>Kas Keluar</strong>, dan setiap pembayaran pelunasannya otomatis dicatat sebagai{' '}
+                    <strong>Kas Masuk</strong> di halaman Laporan Keuangan.
+                  </p>
+                </div>
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2.5 border-t border-slate-200">
@@ -1101,6 +1167,84 @@ export default function GagalDebet() {
         members={members}
         currentUserId={currentUserId}
       />
+
+      {/* Modal 5: Konfirmasi Reset Data Gagal Debet */}
+      {isResetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-reset-gagal-debet-title"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden">
+            <div className="px-6 py-4 bg-rose-700 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-100" />
+                <h2 id="modal-reset-gagal-debet-title" className="text-base font-bold">
+                  Reset Data Gagal Debet
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={closeResetModal}
+                disabled={isResettingData}
+                aria-label="Tutup modal reset data"
+                className="p-1.5 rounded-lg text-rose-100 hover:text-white hover:bg-rose-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmResetData} className="p-6 space-y-4">
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+                <p className="font-bold">
+                  Tindakan ini akan mengosongkan seluruh data Gagal Debet secara permanen!
+                </p>
+                <p>
+                  Seluruh data rekening Gagal Debet, riwayat mutasi pembayaran/top-up, serta catatan jurnal kas Gagal Debet (<code>TALANGAN_GAGAL_DEBET</code> &amp; <code>PELUNASAN_GAGAL_DEBET</code>) di Laporan Keuangan akan dihapus.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Ketik <span className="font-mono font-bold text-rose-700">RESET GAGAL DEBET</span> untuk konfirmasi:
+                </label>
+                <input
+                  type="text"
+                  value={resetConfirmText}
+                  onChange={(e) => setResetConfirmText(e.target.value)}
+                  placeholder="RESET GAGAL DEBET"
+                  autoComplete="off"
+                  disabled={isResettingData}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2.5 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={closeResetModal}
+                  disabled={isResettingData}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isResettingData ||
+                    resetConfirmText.trim() !== 'RESET GAGAL DEBET'
+                  }
+                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {isResettingData && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Ya, Kosongkan Sekarang
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </AdminLayout>
   );
 }

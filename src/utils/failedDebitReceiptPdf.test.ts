@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { saveSpy, autoPrintSpy, outputSpy } = vi.hoisted(() => ({
+const { saveSpy, autoPrintSpy, outputSpy, textSpy } = vi.hoisted(() => ({
   saveSpy: vi.fn((..._args: any[]) => {}),
   autoPrintSpy: vi.fn((..._args: any[]) => {}),
   outputSpy: vi.fn((..._args: any[]) => 'blob:http://localhost/mock-receipt-pdf'),
+  textSpy: vi.fn((..._args: any[]) => {}),
 }));
 
 vi.mock('jspdf', async () => {
@@ -12,6 +13,11 @@ vi.mock('jspdf', async () => {
 
   function WrappedJsPDF(...args: any[]) {
     const instance = new ActualJsPDF(...args);
+    const originalText = instance.text.bind(instance);
+    vi.spyOn(instance, 'text').mockImplementation((...textArgs: any[]) => {
+      textSpy(...textArgs);
+      return originalText(...textArgs);
+    });
     vi.spyOn(instance, 'save').mockImplementation((...saveArgs: any[]) => {
       saveSpy(...saveArgs);
       return instance;
@@ -64,6 +70,7 @@ describe('failedDebitReceiptPdf', () => {
     saveSpy.mockClear();
     autoPrintSpy.mockClear();
     outputSpy.mockClear();
+    textSpy.mockClear();
   });
 
   afterEach(() => {
@@ -182,5 +189,28 @@ describe('failedDebitReceiptPdf', () => {
     expect(saveSpy).toHaveBeenCalledWith(
       'Kwitansi_Gagal_Debet_KW-GD-FF001122_88010203.pdf'
     );
+  });
+
+  it('does not render auto-printed footer text in the receipt PDF', () => {
+    generateFailedDebitReceiptPdf({
+      transaction: basePaymentTx,
+      member: {
+        nrp: '88010203',
+        nama: 'Budi Santoso',
+        pangkat: 'AIPDA',
+      },
+      mode: 'download',
+    });
+
+    const renderedStrings = textSpy.mock.calls.flatMap((args) => {
+      const first = args[0];
+      return Array.isArray(first) ? first.map(String) : [String(first ?? '')];
+    });
+
+    expect(renderedStrings.length).toBeGreaterThan(0);
+    for (const line of renderedStrings) {
+      expect(line).not.toContain('Dicetak otomatis oleh SIMKOP');
+      expect(line).not.toContain('Bukti Pembayaran Gagal Debet');
+    }
   });
 });

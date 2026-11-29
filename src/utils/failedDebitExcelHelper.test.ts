@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import * as XLSX from 'xlsx';
 import {
+  FAILED_DEBIT_EXCEL_HEADERS,
   exportFailedDebitsToExcel,
   downloadFailedDebitImportTemplate,
   parseFailedDebitImportFile,
@@ -17,7 +18,7 @@ function buildWorkbookBuffer(sheetName: string, rows: unknown[][]): ArrayBuffer 
 }
 
 describe('failedDebitExcelHelper', () => {
-  it('exports 2 sheets (Rekap_Gagal_Debet and Riwayat_Mutasi) with TOTAL row', async () => {
+  it('exports 1 clean sheet (Data_Gagal_Debet) with 8 uniform headers and no TOTAL row', async () => {
     const records: FailedDebitRecord[] = [
       {
         id: 'fd-1',
@@ -29,46 +30,8 @@ describe('failedDebitExcelHelper', () => {
         notes: 'Talangan Simpanan',
         created_at: '2026-11-01T08:00:00Z',
         updated_at: '2026-11-10T08:00:00Z',
-        anggota: { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso' },
-        latest_transaction: {
-          id: 'tx-2',
-          failed_debit_id: 'fd-1',
-          member_id: 'mem-1',
-          tx_type: 'payment',
-          amount: 250000,
-          balance_after: 500000,
-          payment_method: 'potong_gaji',
-          receipt_number: 'KW-GD-100001',
-          tx_date: '2026-11-10',
-          description: 'Cicilan Potong Gaji',
-          created_at: '2026-11-10T08:00:00Z',
-        },
-        transactions: [
-          {
-            id: 'tx-1',
-            failed_debit_id: 'fd-1',
-            member_id: 'mem-1',
-            tx_type: 'disbursement',
-            amount: 750000,
-            balance_after: 750000,
-            tx_date: '2026-11-01',
-            description: 'Talangan Simpanan',
-            created_at: '2026-11-01T08:00:00Z',
-          },
-          {
-            id: 'tx-2',
-            failed_debit_id: 'fd-1',
-            member_id: 'mem-1',
-            tx_type: 'payment',
-            amount: 250000,
-            balance_after: 500000,
-            payment_method: 'potong_gaji',
-            receipt_number: 'KW-GD-100001',
-            tx_date: '2026-11-10',
-            description: 'Cicilan Potong Gaji',
-            created_at: '2026-11-10T08:00:00Z',
-          },
-        ],
+        anggota: { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso', pangkat: 'AIPDA' },
+        transactions: [],
       },
       {
         id: 'fd-2',
@@ -92,85 +55,144 @@ describe('failedDebitExcelHelper', () => {
       autoSave: false,
     });
 
-    expect(wb.worksheets.map((ws) => ws.name)).toEqual([
-      'Rekap_Gagal_Debet',
-      'Riwayat_Mutasi',
+    expect(wb.worksheets.map((ws) => ws.name)).toEqual(['Data_Gagal_Debet']);
+
+    const ws = wb.getWorksheet('Data_Gagal_Debet')!;
+    const headerValues = (ws.getRow(1).values as unknown[]).slice(1);
+    expect(headerValues).toEqual([...FAILED_DEBIT_EXCEL_HEADERS]);
+    expect(ws.rowCount).toBe(3); // 1 header + 2 data rows (tanpa kop & tanpa TOTAL)
+
+    const row1 = (ws.getRow(2).values as unknown[]).slice(1);
+    expect(row1).toEqual([
+      '112233',
+      'Budi Santoso',
+      'AIPDA',
+      750000,
+      250000,
+      500000,
+      'AKTIF',
+      'Talangan Simpanan',
     ]);
 
-    const wsSummary = wb.getWorksheet('Rekap_Gagal_Debet')!;
-    const headerValues = wsSummary.getRow(1).values as unknown[];
-    expect(headerValues.slice(1)).toEqual([
-      'NO',
-      'NRP',
-      'NAMA ANGGOTA',
-      'TOTAL TALANGAN (RP)',
-      'SUDAH DIBAYAR (RP)',
-      'SISA HUTANG TALANGAN (RP)',
-      'STATUS',
-      'CATATAN TERAKHIR',
+    const row2 = (ws.getRow(3).values as unknown[]).slice(1);
+    expect(row2).toEqual([
+      '445566',
+      'Siti Aminah',
+      '',
+      300000,
+      300000,
+      0,
+      'LUNAS',
+      'Lunas',
     ]);
-
-    // Row 2 & 3 = data, Row 4 = TOTAL
-    const totalRowValues = wsSummary.getRow(4).values as unknown[];
-    expect(totalRowValues[1]).toBe('TOTAL');
-    expect(totalRowValues[4]).toBe(1050000);
-    expect(totalRowValues[5]).toBe(550000);
-    expect(totalRowValues[6]).toBe(500000);
-
-    const wsHistory = wb.getWorksheet('Riwayat_Mutasi')!;
-    const historyHeaderValues = wsHistory.getRow(1).values as unknown[];
-    expect(historyHeaderValues.slice(1)).toEqual([
-      'NO',
-      'TANGGAL',
-      'NRP',
-      'NAMA ANGGOTA',
-      'JENIS MUTASI',
-      'NOMINAL (RP)',
-      'SALDO SESUDAH (RP)',
-      'METODE BAYAR',
-      'NO. KWITANSI',
-      'KETERANGAN',
-    ]);
-    expect(wsHistory.rowCount).toBe(3); // header + 2 tx
-    const histRow2 = wsHistory.getRow(3).values as unknown[];
-    expect(histRow2[5]).toBe('Pembayaran');
-    expect(histRow2[6]).toBe(250000);
-    expect(histRow2[8]).toBe('Potong Gaji');
   });
 
-  it('generates import template with Template_Gagal_Debet and Panduan_Pengisian sheets', async () => {
+  it('generates import template with identical 8-column header in Data_Gagal_Debet sheet', async () => {
     const wb = await downloadFailedDebitImportTemplate(false);
     expect(wb.worksheets.map((ws) => ws.name)).toEqual([
-      'Template_Gagal_Debet',
+      'Data_Gagal_Debet',
       'Panduan_Pengisian',
     ]);
 
-    const wsTemplate = wb.getWorksheet('Template_Gagal_Debet')!;
+    const wsTemplate = wb.getWorksheet('Data_Gagal_Debet')!;
     const headers = (wsTemplate.getRow(1).values as unknown[]).slice(1);
-    expect(headers).toEqual([
-      'nrp',
-      'nama',
-      'tanggal',
-      'jenis_transaksi',
-      'nominal',
-      'metode_bayar',
-      'keterangan',
-    ]);
-    expect(wsTemplate.rowCount).toBe(3);
+    expect(headers).toEqual([...FAILED_DEBIT_EXCEL_HEADERS]);
+    expect(wsTemplate.rowCount).toBe(2); // 1 header + 1 sample row
   });
 
-  it('parses valid TALANGAN and PEMBAYARAN rows and flags invalid rows', async () => {
+  it('supports seamless round-trip from exportFailedDebitsToExcel directly into parseFailedDebitImportFile', async () => {
     const memberMap = new Map<string, FailedDebitMemberLookup>([
       ['112233', { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso' }],
       ['445566', { id: 'mem-2', nrp: '445566', nama: 'Siti Aminah' }],
     ]);
 
-    const buffer = buildWorkbookBuffer('Template_Gagal_Debet', [
-      ['nrp', 'nama', 'tanggal', 'jenis_transaksi', 'nominal', 'metode_bayar', 'keterangan'],
-      ['112233', 'Budi Santoso', '2026-11-29', 'TALANGAN', 500000, '', 'Talangan Simpanan'],
-      ['445566', 'Siti Aminah', '29/11/2026', 'PEMBAYARAN', 'Rp 250.000', 'potong gaji', 'Potong gaji Nov'],
-      ['999999', 'Tidak Terdaftar', '2026-11-29', 'TALANGAN', 100000, '', 'Test'],
-      ['112233', 'Budi Santoso', '2026-11-29', 'PINJAMAN', 100000, '', 'Salah jenis'],
+    const records: FailedDebitRecord[] = [
+      {
+        id: 'fd-1',
+        member_id: 'mem-1',
+        total_principal: 800000,
+        total_paid: 200000,
+        remaining_balance: 600000,
+        status: 'active',
+        notes: 'Talangan Simpanan & Pinjaman',
+        created_at: '2026-11-01T08:00:00Z',
+        updated_at: '2026-11-10T08:00:00Z',
+        anggota: { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso', pangkat: 'AIPDA' },
+      },
+      {
+        id: 'fd-2',
+        member_id: 'mem-2',
+        total_principal: 300000,
+        total_paid: 300000,
+        remaining_balance: 0,
+        status: 'paid_off',
+        notes: 'Pelunasan Potong Gaji',
+        created_at: '2026-11-02T08:00:00Z',
+        updated_at: '2026-11-15T08:00:00Z',
+        anggota: { id: 'mem-2', nrp: '445566', nama: 'Siti Aminah' },
+      },
+    ];
+
+    const wb = await exportFailedDebitsToExcel({
+      summaryRows: records,
+      autoSave: false,
+    });
+    const buffer = await wb.xlsx.writeBuffer();
+
+    const parsed = await parseFailedDebitImportFile(buffer, memberMap);
+    expect(parsed.totalRows).toBe(2);
+    expect(parsed.invalidRows).toHaveLength(0);
+    expect(parsed.validRows).toHaveLength(2);
+
+    expect(parsed.validRows[0]).toMatchObject({
+      rowNumber: 2,
+      nrp: '112233',
+      memberId: 'mem-1',
+      pangkat: 'AIPDA',
+      totalTalangan: 800000,
+      sudahDibayar: 200000,
+      sisaHutang: 600000,
+      debitStatus: 'active',
+      catatan: 'Talangan Simpanan & Pinjaman',
+      status: 'valid',
+    });
+
+    expect(parsed.validRows[1]).toMatchObject({
+      rowNumber: 3,
+      nrp: '445566',
+      memberId: 'mem-2',
+      totalTalangan: 300000,
+      sudahDibayar: 300000,
+      sisaHutang: 0,
+      debitStatus: 'paid_off',
+      catatan: 'Pelunasan Potong Gaji',
+      status: 'valid',
+    });
+  });
+
+  it('tolerates legacy export headers, skips title & TOTAL rows, preserves Belum Lunas as active, and flags invalid rows', async () => {
+    const memberMap = new Map<string, FailedDebitMemberLookup>([
+      ['112233', { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso' }],
+      ['445566', { id: 'mem-2', nrp: '445566', nama: 'Siti Aminah' }],
+    ]);
+
+    const buffer = buildWorkbookBuffer('Rekap_Gagal_Debet', [
+      ['LAPORAN GAGAL DEBET KOPERASI'],
+      [
+        'NO',
+        'NRP',
+        'NAMA ANGGOTA',
+        'TOTAL TALANGAN (RP)',
+        'SUDAH DIBAYAR (RP)',
+        'SISA HUTANG TALANGAN (RP)',
+        'STATUS',
+        'CATATAN TERAKHIR',
+      ],
+      [1, '112233', 'Budi Santoso', 'Rp 500.000', 100000, 400000, 'Belum Lunas (Aktif)', 'Angsuran Nov'],
+      [2, '445566', 'Siti Aminah', 300000, 300000, '', 'Sudah Lunas', '-'],
+      [3, '999999', 'Tidak Terdaftar', 100000, 0, 100000, 'AKTIF', 'Test'],
+      [4, '112233', 'Budi Santoso', -50000, 0, 0, 'AKTIF', 'Nominal negatif'],
+      ['TOTAL', '', '', 900000, 400000, 500000, '4 Rekening', ''],
     ]);
 
     const parsed = await parseFailedDebitImportFile(buffer, memberMap);
@@ -179,24 +201,27 @@ describe('failedDebitExcelHelper', () => {
     expect(parsed.invalidRows).toHaveLength(2);
 
     expect(parsed.validRows[0]).toMatchObject({
-      rowNumber: 2,
+      nrp: '112233',
       memberId: 'mem-1',
-      jenis_transaksi: 'TALANGAN',
-      nominal: 500000,
-      tanggal: '2026-11-29',
+      totalTalangan: 500000,
+      sudahDibayar: 100000,
+      sisaHutang: 400000,
+      debitStatus: 'active',
+      catatan: 'Angsuran Nov',
     });
 
     expect(parsed.validRows[1]).toMatchObject({
-      rowNumber: 3,
+      nrp: '445566',
       memberId: 'mem-2',
-      jenis_transaksi: 'PEMBAYARAN',
-      nominal: 250000,
-      metode_bayar: 'potong_gaji',
-      tanggal: '2026-11-29',
+      totalTalangan: 300000,
+      sudahDibayar: 300000,
+      sisaHutang: 0,
+      debitStatus: 'paid_off',
+      catatan: 'Import Data Gagal Debet',
     });
 
     expect(parsed.invalidRows[0].errorReason).toContain('NRP tidak ditemukan');
-    expect(parsed.invalidRows[1].errorReason).toContain('TALANGAN atau PEMBAYARAN');
+    expect(parsed.invalidRows[1].errorReason).toContain('total_talangan harus berupa angka >= 0');
   });
 
   it('rejects savings, loan, and product templates with clear error messages', async () => {

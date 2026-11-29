@@ -75,6 +75,7 @@ const SAVINGS_LEDGER_ROUTE = '/admin/compliance-matrix';
 const LOAN_LEDGER_ROUTE = '/admin/loan-matrix';
 const FINANCE_REPORT_ROUTE = '/admin/laporan-keuangan';
 const LOAN_APPROVAL_ROUTE = '/admin/approval';
+const FAILED_DEBIT_ROUTE = '/admin/gagal-debet';
 
 const buildLoanApprovalDetailUrl = (loanNumber: string): string => {
   const params = new URLSearchParams();
@@ -202,6 +203,13 @@ const formatPaymentMethodLabel = (method?: string | null): string => {
 };
 
 const formatHeaderCategoryLabel = (category?: string | null): string => {
+  const catUpper = String(category || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (catUpper === 'TALANGAN_GAGAL_DEBET') {
+    return 'Talangan Gagal Debet';
+  }
+  if (catUpper === 'PELUNASAN_GAGAL_DEBET') {
+    return 'Pelunasan Gagal Debet';
+  }
   if (isPosCashSaleCategory(category)) {
     return 'Penjualan POS';
   }
@@ -2935,6 +2943,234 @@ function CashFlowReferenceModalContent({
                       </div>
                     </div>
                   </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* ── KONTEN E2c: RINCIAN DANA TALANGAN GAGAL DEBET ── */}
+          {!loading && !error && breakdown?.kind === 'FAILED_DEBIT_DETAIL' && (() => {
+            const fdDetail = breakdown.failedDebitDetail;
+            const fd = fdDetail.failedDebit;
+            const member = fdDetail.member;
+            const isActiveStatus = fd.status === 'active';
+            const isOutTx = fdDetail.direction === 'out';
+            const traceQuery = encodeURIComponent(member?.nrp || member?.nama || '');
+            const failedDebitUrl = `${FAILED_DEBIT_ROUTE}?search=${traceQuery}&status=all`;
+
+            const getTxBadge = (txType: string) => {
+              switch (txType) {
+                case 'disbursement':
+                  return {
+                    label: 'Talangan Baru',
+                    className: 'bg-rose-50 text-rose-700 border-rose-200',
+                  };
+                case 'topup':
+                  return {
+                    label: 'Top-Up',
+                    className: 'bg-amber-50 text-amber-800 border-amber-200',
+                  };
+                case 'note_adjustment':
+                  return {
+                    label: 'Catatan',
+                    className: 'bg-sky-50 text-sky-700 border-sky-200',
+                  };
+                case 'payment':
+                  return {
+                    label: 'Pembayaran',
+                    className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                  };
+                default:
+                  return {
+                    label: txType,
+                    className: 'bg-slate-50 text-slate-700 border-slate-200',
+                  };
+              }
+            };
+
+            return (
+              <div className="space-y-4">
+                {/* Kartu Ringkasan Talangan Anggota */}
+                <div className="bg-white rounded-xl border border-amber-200 shadow-xs overflow-hidden">
+                  <div className="px-5 py-3.5 bg-amber-50/70 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <h4 className="text-sm font-bold text-slate-900">
+                        Bukti Mutasi Dana Talangan Gagal Debet
+                      </h4>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                          isActiveStatus
+                            ? 'bg-amber-100 text-amber-800 border-amber-300'
+                            : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        }`}
+                      >
+                        {isActiveStatus ? (
+                          <>
+                            <Clock className="w-3 h-3" />
+                            Aktif / Belum Lunas
+                          </>
+                        ) : (
+                          <>
+                            <CheckCircle2 className="w-3 h-3" />
+                            Sudah Lunas
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-xs font-extrabold tabular-nums px-2.5 py-1 rounded-lg border ${
+                        isOutTx
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {isOutTx ? 'Kas Keluar' : 'Kas Masuk'}: {formatRp(fdDetail.transactionAmount)}
+                    </span>
+                  </div>
+
+                  <div className="p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+                    <div>
+                      <p className="text-slate-500">Nama Anggota &amp; NRP</p>
+                      <p className="font-bold text-slate-900 mt-0.5">
+                        {member ? `${member.nama} (${member.nrp})` : '-'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Pangkat</p>
+                      <p className="font-semibold text-slate-800 mt-0.5">
+                        {member?.pangkat || '-'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Total Dana Talangan</p>
+                      <p className="font-bold text-slate-900 mt-0.5 tabular-nums">
+                        {formatRp(fd.total_principal)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Sudah Dibayar</p>
+                      <p className="font-bold text-emerald-700 mt-0.5 tabular-nums">
+                        {formatRp(fd.total_paid)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Sisa Hutang Talangan</p>
+                      <p
+                        className={`font-extrabold mt-0.5 tabular-nums ${
+                          fd.remaining_balance > 0 ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatRp(fd.remaining_balance)}
+                      </p>
+                    </div>
+                    {fd.notes && (
+                      <div>
+                        <p className="text-slate-500">Catatan Rekening</p>
+                        <p className="font-medium text-slate-700 mt-0.5">{fd.notes}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Tabel Kronologi Mutasi Rekening Gagal Debet */}
+                <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-800">
+                      Riwayat Mutasi Rekening Gagal Debet
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {fdDetail.transactions.length} mutasi tercatat
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead className="bg-slate-100 text-slate-600 border-b border-slate-200">
+                        <tr>
+                          <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap">TANGGAL</th>
+                          <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap">JENIS MUTASI</th>
+                          <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap">NO. KWITANSI</th>
+                          <th className="px-3.5 py-2.5 font-semibold">KETERANGAN</th>
+                          <th className="px-3.5 py-2.5 font-semibold text-right whitespace-nowrap">NOMINAL (RP)</th>
+                          <th className="px-3.5 py-2.5 font-semibold text-right whitespace-nowrap">SISA SALDO (RP)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {fdDetail.transactions.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="py-6 text-center text-slate-500">
+                              Belum ada rincian riwayat mutasi pada rekening ini.
+                            </td>
+                          </tr>
+                        ) : (
+                          fdDetail.transactions.map((tx, idx) => {
+                            const badge = getTxBadge(tx.tx_type);
+                            const isPaymentTx = tx.tx_type === 'payment';
+                            return (
+                              <tr
+                                key={tx.id || idx}
+                                className={idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'}
+                              >
+                                <td className="px-3.5 py-2.5 whitespace-nowrap text-slate-700">
+                                  {formatDateLongId(tx.tx_date || tx.created_at)}
+                                </td>
+                                <td className="px-3.5 py-2.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${badge.className}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                </td>
+                                <td className="px-3.5 py-2.5 whitespace-nowrap font-mono text-slate-700">
+                                  {tx.receipt_number || '-'}
+                                </td>
+                                <td className="px-3.5 py-2.5 text-slate-800">
+                                  {tx.description || '-'}
+                                  {tx.payment_method ? (
+                                    <span className="ml-1.5 text-[11px] text-slate-500">
+                                      ({formatPaymentMethodLabel(tx.payment_method)})
+                                    </span>
+                                  ) : null}
+                                </td>
+                                <td
+                                  className={`px-3.5 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap ${
+                                    isPaymentTx ? 'text-emerald-700' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {isPaymentTx ? `-${formatRp(tx.amount)}` : formatRp(tx.amount)}
+                                </td>
+                                <td className="px-3.5 py-2.5 text-right font-bold tabular-nums whitespace-nowrap text-slate-900">
+                                  {formatRp(tx.balance_after)}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Panel Audit Dua Arah */}
+                <div
+                  data-testid="failed-debit-audit-bar"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50/70 border border-amber-200/80"
+                >
+                  <div className="text-xs text-slate-700">
+                    <span className="font-bold text-slate-900">Audit Dua Arah:</span>{' '}
+                    Telusuri dan kelola rekening talangan anggota ini langsung di menu Gagal Debet
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-trace-gagal-debet"
+                    onClick={() => {
+                      onClose();
+                      navigateTo(failedDebitUrl);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-amber-50 text-amber-800 border border-amber-300 text-xs font-semibold shadow-2xs transition-colors cursor-pointer shrink-0"
+                  >
+                    <span>Telusuri di Menu Gagal Debet →</span>
+                  </button>
                 </div>
               </div>
             );

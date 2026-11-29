@@ -15,6 +15,7 @@ import {
   findCashFlowByLoanInstallment,
   getTraceBackDepositRows,
   syncApprovedLoansToCashFlow,
+  syncFailedDebitsToCashFlow,
   syncMatrixDepositsToCashFlow,
   syncPosCashSalesToCashFlow,
   syncResignedMemberClearanceToCashFlow,
@@ -4557,5 +4558,673 @@ describe('cashFlowAuditService - Loan Installment & Disbursement Breakdown', () 
     ]);
     expect(results[0].kas_keluar).toBe(5000000);
     expect(results[1].kas_masuk).toBe(550000);
+  });
+
+  it('resolves TALANGAN_GAGAL_DEBET by reference_id into FAILED_DEBIT_DETAIL with chronological transactions', async () => {
+    const failedDebitRow = {
+      id: 'fd-100',
+      member_id: 'm-100',
+      total_principal: 1500000,
+      total_paid: 500000,
+      remaining_balance: 1000000,
+      status: 'active',
+      notes: 'Talangan gaji bulan Maret',
+      created_at: '2026-03-05T08:00:00.000Z',
+      updated_at: '2026-03-10T09:00:00.000Z',
+    };
+    const memberRow = {
+      id: 'm-100',
+      nrp: '87051234',
+      nama: 'Agus Setiawan',
+      pangkat: 'Sertu',
+      tanggal_lahir: '1987-05-12',
+    };
+    const txRows = [
+      {
+        id: 'fdtx-2',
+        failed_debit_id: 'fd-100',
+        member_id: 'm-100',
+        tx_type: 'payment',
+        amount: 500000,
+        balance_after: 1000000,
+        payment_method: 'tunai',
+        receipt_number: 'KW-GD-001',
+        tx_date: '2026-03-10',
+        description: 'Cicilan pertama',
+        created_at: '2026-03-10T09:00:00.000Z',
+      },
+      {
+        id: 'fdtx-1',
+        failed_debit_id: 'fd-100',
+        member_id: 'm-100',
+        tx_type: 'disbursement',
+        amount: 1500000,
+        balance_after: 1500000,
+        payment_method: null,
+        receipt_number: null,
+        tx_date: '2026-03-05',
+        description: 'Talangan Angsuran Pinjaman',
+        created_at: '2026-03-05T08:00:00.000Z',
+      },
+    ];
+
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'failed_debits') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              maybeSingle: vi.fn().mockResolvedValue({ data: failedDebitRow, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'anggota') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              maybeSingle: vi.fn().mockResolvedValue({ data: memberRow, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'failed_debit_transactions') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockResolvedValue({ data: txRows, error: null }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    const res = await getCashFlowReferenceBreakdown({
+      id: 'cf-fd-1',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 1500000,
+      direction: 'out',
+      reference_id: 'fd-100',
+      description: 'Dana Talangan Gagal Debet — 87051234 - Agus Setiawan',
+      created_at: '2026-03-05T08:00:00.000Z',
+    });
+
+    expect(res.kind).toBe('FAILED_DEBIT_DETAIL');
+    if (res.kind === 'FAILED_DEBIT_DETAIL') {
+      expect(res.failedDebitDetail.direction).toBe('out');
+      expect(res.failedDebitDetail.transactionAmount).toBe(1500000);
+      expect(res.failedDebitDetail.failedDebit.remaining_balance).toBe(1000000);
+      expect(res.failedDebitDetail.member?.nrp).toBe('87051234');
+      expect(res.failedDebitDetail.member?.pangkat).toBe('Sertu');
+      expect(res.failedDebitDetail.transactions.map((t) => t.id)).toEqual(['fdtx-1', 'fdtx-2']);
+    }
+  });
+
+  it('resolves PELUNASAN_GAGAL_DEBET via NRP fallback when reference_id lookup misses and falls back when pangkat column is missing', async () => {
+    const memberRow = {
+      id: 'm-200',
+      nrp: '89019999',
+      nama: 'Bambang Pamungkas',
+      tanggal_lahir: '1989-01-10',
+    };
+    const failedDebitRows = [
+      {
+        id: 'fd-old',
+        member_id: 'm-200',
+        total_principal: 500000,
+        total_paid: 500000,
+        remaining_balance: 0,
+        status: 'paid_off',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-10T00:00:00.000Z',
+      },
+      {
+        id: 'fd-latest',
+        member_id: 'm-200',
+        total_principal: 1000000,
+        total_paid: 1000000,
+        remaining_balance: 0,
+        status: 'paid_off',
+        created_at: '2026-03-01T00:00:00.000Z',
+        updated_at: '2026-03-20T00:00:00.000Z',
+      },
+    ];
+    const txRows = [
+      {
+        id: 'fdtx-latest-1',
+        failed_debit_id: 'fd-latest',
+        member_id: 'm-200',
+        tx_type: 'disbursement',
+        amount: 1000000,
+        balance_after: 1000000,
+        tx_date: '2026-03-01',
+        description: 'Talangan Import',
+        created_at: '2026-03-01T00:00:00.000Z',
+      },
+      {
+        id: 'fdtx-latest-2',
+        failed_debit_id: 'fd-latest',
+        member_id: 'm-200',
+        tx_type: 'payment',
+        amount: 1000000,
+        balance_after: 0,
+        receipt_number: 'KW-GD-099',
+        payment_method: 'transfer',
+        tx_date: '2026-03-20',
+        description: 'Pelunasan penuh',
+        created_at: '2026-03-20T00:00:00.000Z',
+      },
+    ];
+
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'failed_debits') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockImplementation((col: string) => {
+              if (col === 'id') {
+                return {
+                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                };
+              }
+              return Promise.resolve({ data: failedDebitRows, error: null });
+            }),
+          }),
+        };
+      }
+      if (table === 'anggota') {
+        return {
+          select: vi.fn().mockImplementation((cols: string) => ({
+            eq: vi.fn().mockReturnValue({
+              maybeSingle: vi.fn().mockImplementation(async () => {
+                if (cols.includes('pangkat')) {
+                  return {
+                    data: null,
+                    error: { code: '42703', message: 'column anggota.pangkat does not exist' },
+                  };
+                }
+                return { data: memberRow, error: null };
+              }),
+            }),
+          })),
+        };
+      }
+      if (table === 'failed_debit_transactions') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockResolvedValue({ data: txRows, error: null }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    const res = await getCashFlowReferenceBreakdown({
+      id: 'cf-fd-2',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 1000000,
+      direction: 'in',
+      reference_id: 'deleted-id',
+      description: 'Pelunasan Gagal Debet (KW-GD-099) — 89019999 - Bambang Pamungkas',
+      created_at: '2026-03-20T08:00:00.000Z',
+    });
+
+    expect(res.kind).toBe('FAILED_DEBIT_DETAIL');
+    if (res.kind === 'FAILED_DEBIT_DETAIL') {
+      expect(res.failedDebitDetail.failedDebit.id).toBe('fd-latest');
+      expect(res.failedDebitDetail.failedDebit.status).toBe('paid_off');
+      expect(res.failedDebitDetail.member?.nama).toBe('Bambang Pamungkas');
+      expect(res.failedDebitDetail.transactions).toHaveLength(2);
+    }
+  });
+});
+
+describe('cashFlowAuditService - syncFailedDebitsToCashFlow', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function setupSyncFailedDebitsMocks(params: {
+    failedDebits: any[];
+    failedDebitTransactions?: any[];
+    anggota: any[];
+    initialCashFlows?: any[];
+    deleteError?: any;
+  }) {
+    const cashFlowRows = [...(params.initialCashFlows || [])];
+    const insertMock = vi.fn().mockImplementation(async (rows: any[]) => {
+      const items = Array.isArray(rows) ? rows : [rows];
+      for (const r of items) {
+        cashFlowRows.push({ id: `cf-fd-${cashFlowRows.length + 1}`, ...r });
+      }
+      return { data: items, error: null };
+    });
+    const deleteInMock = vi.fn().mockImplementation(async (_col: string, ids: string[]) => {
+      if (params.deleteError) {
+        return { data: null, error: params.deleteError };
+      }
+      const idSet = new Set(ids.map((id) => String(id)));
+      for (let i = cashFlowRows.length - 1; i >= 0; i -= 1) {
+        if (idSet.has(String(cashFlowRows[i]?.id || ''))) {
+          cashFlowRows.splice(i, 1);
+        }
+      }
+      return { data: null, error: null };
+    });
+    const deleteMock = vi.fn().mockReturnValue({ in: deleteInMock });
+
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'failed_debits') {
+        return {
+          select: vi.fn().mockReturnValue({
+            range: vi.fn().mockResolvedValue({
+              data: params.failedDebits,
+              error: null,
+            }),
+          }),
+        };
+      }
+      if (table === 'failed_debit_transactions') {
+        return {
+          select: vi.fn().mockReturnValue({
+            range: vi.fn().mockResolvedValue({
+              data: params.failedDebitTransactions || [],
+              error: null,
+            }),
+          }),
+        };
+      }
+      if (table === 'anggota') {
+        return {
+          select: vi.fn().mockReturnValue({
+            in: vi.fn().mockImplementation(async (_col: string, ids: string[]) => ({
+              data: params.anggota.filter((m) => ids.includes(String(m.id))),
+              error: null,
+            })),
+          }),
+        };
+      }
+      if (table === 'cash_flow') {
+        return {
+          select: vi.fn().mockReturnValue({
+            range: vi.fn().mockResolvedValue({
+              data: cashFlowRows,
+              error: null,
+            }),
+          }),
+          insert: insertMock,
+          delete: deleteMock,
+        };
+      }
+      return {};
+    });
+
+    return { cashFlowRows, insertMock, deleteMock, deleteInMock };
+  }
+
+  it('inserts missing TALANGAN_GAGAL_DEBET outflow for 05040232 - ADITYA YUDHA (Rp 500.000) and is idempotent on second call', async () => {
+    const { cashFlowRows, insertMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-aditya-1',
+          member_id: 'mem-aditya-1',
+          total_principal: 500000,
+          notes: 'Talangan Angsuran Pihak Luar',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      failedDebitTransactions: [
+        {
+          id: 'fdtx-aditya-1',
+          failed_debit_id: 'fd-aditya-1',
+          tx_type: 'disbursement',
+          amount: 500000,
+          tx_date: '2026-03-10',
+          description: 'Talangan Angsuran Pihak Luar',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      anggota: [
+        { id: 'mem-aditya-1', nrp: '05040232', nama: 'ADITYA YUDHA' },
+      ],
+      initialCashFlows: [],
+    });
+
+    const firstRes = await syncFailedDebitsToCashFlow();
+    expect(firstRes).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(1);
+    expect(cashFlowRows[0]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 500000,
+      reference_id: 'fd-aditya-1',
+      description: 'Dana Talangan Gagal Debet — 05040232 - ADITYA YUDHA (Talangan Angsuran Pihak Luar)',
+      created_at: '2026-03-10T09:00:00.000Z',
+    });
+
+    const secondRes = await syncFailedDebitsToCashFlow();
+    expect(secondRes).toEqual({ syncedCount: 0, skippedCount: 1 });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(1);
+  });
+
+  it('inserts only the missing top-up outflow delta when partial TALANGAN_GAGAL_DEBET already exists', async () => {
+    const { cashFlowRows, insertMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-topup-1',
+          member_id: 'mem-topup-1',
+          total_principal: 750000,
+          notes: 'Top-up Talangan Mei',
+          created_at: '2026-05-02T10:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-topup-1', nrp: '11223344', nama: 'Siti Rahma' }],
+      initialCashFlows: [
+        {
+          id: 'cf-existing-1',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: 'fd-topup-1',
+          description: 'Dana Talangan Gagal Debet — 11223344 - Siti Rahma (Awal)',
+          created_at: '2026-04-01T10:00:00.000Z',
+        },
+      ],
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(2);
+    expect(cashFlowRows[1]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 250000,
+      reference_id: 'fd-topup-1',
+    });
+  });
+
+  it('skips inserting when legacy TALANGAN_GAGAL_DEBET row has null reference_id but matches member NRP in description', async () => {
+    const { cashFlowRows, insertMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-legacy-1',
+          member_id: 'mem-legacy-1',
+          total_principal: 500000,
+          notes: 'Talangan Lama',
+          created_at: '2026-02-01T08:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-legacy-1', nrp: '05040232', nama: 'ADITYA YUDHA' }],
+      initialCashFlows: [
+        {
+          id: 'cf-legacy-1',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: null,
+          description: 'Dana Talangan Gagal Debet — 05040232 - ADITYA YUDHA (Manual)',
+          created_at: '2026-02-01T08:00:00.000Z',
+        },
+      ],
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 0, skippedCount: 1 });
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(cashFlowRows).toHaveLength(1);
+  });
+
+  it('prevents duplicate cash_flow inserts when syncFailedDebitsToCashFlow is called concurrently (in-flight lock)', async () => {
+    const { cashFlowRows, insertMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-concurrent-1',
+          member_id: 'mem-aditya-1',
+          total_principal: 500000,
+          notes: 'Talangan Angsuran Pihak Luar',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-aditya-1', nrp: '05040232', nama: 'ADITYA YUDHA' }],
+      initialCashFlows: [],
+    });
+
+    const [res1, res2] = await Promise.all([
+      syncFailedDebitsToCashFlow(),
+      syncFailedDebitsToCashFlow(),
+    ]);
+
+    expect(res1).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(res2).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(1);
+  });
+
+  it('reconciles mismatched PELUNASAN_GAGAL_DEBET inflows (300 + 400.000 = 400.300) for 05040232 - ADITYA YUDHA into single Rp 500.000 entry idempotently', async () => {
+    const { cashFlowRows, insertMock, deleteMock, deleteInMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-aditya-1',
+          member_id: 'mem-aditya-1',
+          total_principal: 500000,
+          total_paid: 500000,
+          remaining_balance: 0,
+          status: 'paid_off',
+          notes: 'Talangan Angsuran',
+          created_at: '2026-03-10T09:00:00.000Z',
+          updated_at: '2026-04-15T14:30:00.000Z',
+        },
+      ],
+      failedDebitTransactions: [
+        {
+          id: 'fdtx-pay-1',
+          failed_debit_id: 'fd-aditya-1',
+          tx_type: 'payment',
+          amount: 500000,
+          receipt_number: 'KW-GD-202604-001',
+          tx_date: '2026-04-15',
+          description: 'Pelunasan penuh',
+          created_at: '2026-04-15T14:30:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-aditya-1', nrp: '05040232', nama: 'ADITYA YUDHA' }],
+      initialCashFlows: [
+        {
+          id: 'cf-out-1',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: 'fd-aditya-1',
+          description: 'Dana Talangan Gagal Debet — 05040232 - ADITYA YUDHA (Talangan Angsuran)',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+        {
+          id: 'cf-in-old-1',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 300,
+          reference_id: 'fd-aditya-1',
+          description: 'Pelunasan Gagal Debet (KW-TEST-1) — 05040232 - ADITYA YUDHA',
+          created_at: '2026-04-01T10:00:00.000Z',
+        },
+        {
+          id: 'cf-in-old-2',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 400000,
+          reference_id: null,
+          description: 'Pelunasan Gagal Debet (KW-TEST-2) — 05040232 - ADITYA YUDHA',
+          created_at: '2026-04-05T10:00:00.000Z',
+        },
+      ],
+    });
+
+    const firstRes = await syncFailedDebitsToCashFlow();
+    expect(firstRes).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteInMock).toHaveBeenCalledWith('id', ['cf-in-old-1', 'cf-in-old-2']);
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(2);
+
+    const pelunasanRows = cashFlowRows.filter((r) => r.category === 'PELUNASAN_GAGAL_DEBET');
+    expect(pelunasanRows).toHaveLength(1);
+    expect(pelunasanRows[0]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 500000,
+      reference_id: 'fd-aditya-1',
+      created_at: '2026-04-15T14:30:00.000Z',
+    });
+    expect(pelunasanRows[0].description).toContain('KW-GD-202604-001');
+    expect(pelunasanRows[0].description).toContain('05040232 - ADITYA YUDHA');
+    expect(pelunasanRows[0].description).toContain('(Sisa: Rp 0)');
+    expect((pelunasanRows[0] as any).transaction_date).toBeUndefined();
+
+    const secondRes = await syncFailedDebitsToCashFlow();
+    expect(secondRes).toEqual({ syncedCount: 0, skippedCount: 1 });
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(2);
+  });
+
+  it('preserves matching multi-installment PELUNASAN_GAGAL_DEBET rows when sum equals total_paid', async () => {
+    const { cashFlowRows, insertMock, deleteMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-multi-1',
+          member_id: 'mem-multi-1',
+          total_principal: 500000,
+          total_paid: 500000,
+          remaining_balance: 0,
+          status: 'paid_off',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-multi-1', nrp: '09876543', nama: 'Budi Santoso' }],
+      initialCashFlows: [
+        {
+          id: 'cf-multi-out',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: 'fd-multi-1',
+          description: 'Dana Talangan Gagal Debet — 09876543 - Budi Santoso',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+        {
+          id: 'cf-multi-in-1',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 200000,
+          reference_id: 'fd-multi-1',
+          description: 'Pelunasan 1',
+          created_at: '2026-04-01T09:00:00.000Z',
+        },
+        {
+          id: 'cf-multi-in-2',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 300000,
+          reference_id: 'fd-multi-1',
+          description: 'Pelunasan 2',
+          created_at: '2026-04-10T09:00:00.000Z',
+        },
+      ],
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 0, skippedCount: 1 });
+    expect(deleteMock).not.toHaveBeenCalled();
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(cashFlowRows).toHaveLength(3);
+  });
+
+  it('deletes stale PELUNASAN_GAGAL_DEBET rows without inserting replacement when total_paid is 0', async () => {
+    const { cashFlowRows, insertMock, deleteMock, deleteInMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-unpaid-1',
+          member_id: 'mem-unpaid-1',
+          total_principal: 500000,
+          total_paid: 0,
+          remaining_balance: 500000,
+          status: 'active',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-unpaid-1', nrp: '22334455', nama: 'Rina Wijaya' }],
+      initialCashFlows: [
+        {
+          id: 'cf-unpaid-out',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: 'fd-unpaid-1',
+          description: 'Dana Talangan Gagal Debet — 22334455 - Rina Wijaya',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+        {
+          id: 'cf-unpaid-stale-in',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 100000,
+          reference_id: 'fd-unpaid-1',
+          description: 'Pelunasan Gagal Debet uji coba',
+          created_at: '2026-03-15T09:00:00.000Z',
+        },
+      ],
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 1, skippedCount: 0 });
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteInMock).toHaveBeenCalledWith('id', ['cf-unpaid-stale-in']);
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(cashFlowRows).toHaveLength(1);
+    expect(cashFlowRows[0].id).toBe('cf-unpaid-out');
+  });
+
+  it('does not insert replacement PELUNASAN_GAGAL_DEBET row if deleting mismatched rows fails', async () => {
+    const { cashFlowRows, insertMock, deleteMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-err-1',
+          member_id: 'mem-err-1',
+          total_principal: 500000,
+          total_paid: 500000,
+          remaining_balance: 0,
+          status: 'paid_off',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-err-1', nrp: '05040232', nama: 'ADITYA YUDHA' }],
+      initialCashFlows: [
+        {
+          id: 'cf-err-out',
+          direction: 'out',
+          category: 'TALANGAN_GAGAL_DEBET',
+          amount: 500000,
+          reference_id: 'fd-err-1',
+          description: 'Dana Talangan Gagal Debet — 05040232 - ADITYA YUDHA',
+          created_at: '2026-03-10T09:00:00.000Z',
+        },
+        {
+          id: 'cf-err-in-old',
+          direction: 'in',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          amount: 400300,
+          reference_id: 'fd-err-1',
+          description: 'Pelunasan lama',
+          created_at: '2026-04-01T09:00:00.000Z',
+        },
+      ],
+      deleteError: { message: 'RLS delete denied' },
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 0, skippedCount: 0 });
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(cashFlowRows).toHaveLength(2);
   });
 });

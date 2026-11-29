@@ -450,21 +450,7 @@ export function generateFailedDebitReceiptPdf(
     align: 'center',
   });
 
-  // 6. Footer Timestamp
-  const printTimestamp = new Date().toLocaleString('id-ID', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  });
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7);
-  doc.setTextColor(148, 163, 184);
-  doc.text(
-    `Dicetak otomatis oleh SIMKOP pada ${printTimestamp} | Bukti Pembayaran Gagal Debet`,
-    margin,
-    pageHeight - 5.5
-  );
-
-  // 7. Output
+  // 6. Output
   if (mode === 'print') {
     doc.autoPrint();
     if (typeof window !== 'undefined' && typeof window.open === 'function') {

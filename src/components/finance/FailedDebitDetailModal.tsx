@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   X,
@@ -59,6 +59,43 @@ function formatPaymentMethodLabel(method?: string | null): string {
   if (m === 'transfer' || m === 'transfer_bank') return 'Transfer Bank';
   if (m === 'potong_gaji') return 'Potong Gaji';
   return method || '';
+}
+
+const TX_TYPE_SORT_PRIORITY: Record<FailedDebitTxType, number> = {
+  disbursement: 0,
+  topup: 1,
+  note_adjustment: 2,
+  payment: 3,
+};
+
+interface TransactionWithRunningBalance {
+  tx: FailedDebitTransaction;
+  runningBalance: number;
+}
+
+function buildChronologicalLedger(
+  txs: FailedDebitTransaction[]
+): TransactionWithRunningBalance[] {
+  const sorted = [...txs].sort((a, b) => {
+    const dateCmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    if (createdCmp !== 0) return createdCmp;
+    const prioA = TX_TYPE_SORT_PRIORITY[a.tx_type] ?? 99;
+    const prioB = TX_TYPE_SORT_PRIORITY[b.tx_type] ?? 99;
+    return prioA - prioB;
+  });
+
+  let runningBalance = 0;
+  return sorted.map((tx) => {
+    const amount = Math.round(Number(tx.amount) || 0);
+    if (tx.tx_type === 'payment') {
+      runningBalance = Math.max(0, runningBalance - amount);
+    } else if (tx.tx_type === 'disbursement' || tx.tx_type === 'topup') {
+      runningBalance += amount;
+    }
+    return { tx, runningBalance };
+  });
 }
 
 function getTxTypeBadge(txType: FailedDebitTxType): {
@@ -167,6 +204,11 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
     };
   }, [isOpen, failedDebit]);
 
+  const ledgerRows = useMemo(
+    () => buildChronologicalLedger(transactions),
+    [transactions]
+  );
+
   if (!isOpen || !failedDebit) return null;
 
   const isActive = failedDebit.status === 'active';
@@ -174,11 +216,12 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
   const memberNrp = failedDebit.anggota?.nrp || '-';
   const memberPangkat = (failedDebit.anggota as { pangkat?: string | null } | null | undefined)?.pangkat ?? null;
 
-  const paymentTransactions = transactions.filter((tx) => tx.tx_type === 'payment');
-  const latestPaymentTx =
-    paymentTransactions.length > 0
-      ? paymentTransactions[paymentTransactions.length - 1]
-      : null;
+  const paymentRows = ledgerRows.filter((row) => row.tx.tx_type === 'payment');
+  const latestPaymentRow =
+    paymentRows.length > 0 ? paymentRows[paymentRows.length - 1] : null;
+  const latestPaymentTx = latestPaymentRow
+    ? { ...latestPaymentRow.tx, balance_after: latestPaymentRow.runningBalance }
+    : null;
 
   const handleReceiptAction = (
     tx: FailedDebitTransaction,
@@ -319,11 +362,15 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {transactions.map((tx) => {
+                    {ledgerRows.map(({ tx, runningBalance }) => {
                       const badge = getTxTypeBadge(tx.tx_type);
                       const isPayment = tx.tx_type === 'payment';
                       const isNoteOnly = tx.tx_type === 'note_adjustment' || tx.amount === 0;
                       const methodLabel = formatPaymentMethodLabel(tx.payment_method);
+                      const txWithRunningBalance: FailedDebitTransaction = {
+                        ...tx,
+                        balance_after: runningBalance,
+                      };
 
                       return (
                         <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
@@ -367,14 +414,14 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                             )}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs font-bold text-slate-900 whitespace-nowrap align-top">
-                            {formatRp(tx.balance_after)}
+                            {formatRp(runningBalance)}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap align-top">
                             {isPayment ? (
                               <div className="inline-flex items-center justify-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleReceiptAction(tx, 'print')}
+                                  onClick={() => handleReceiptAction(txWithRunningBalance, 'print')}
                                   title="Cetak Bukti / Kwitansi Pembayaran"
                                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold transition-colors cursor-pointer"
                                 >
@@ -383,7 +430,7 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleReceiptAction(tx, 'download')}
+                                  onClick={() => handleReceiptAction(txWithRunningBalance, 'download')}
                                   title="Unduh PDF Kwitansi"
                                   aria-label="Unduh PDF Kwitansi"
                                   className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 transition-colors cursor-pointer"

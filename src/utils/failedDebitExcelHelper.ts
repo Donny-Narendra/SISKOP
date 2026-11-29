@@ -2,9 +2,20 @@ import * as XLSX from 'xlsx';
 import type ExcelJSType from 'exceljs';
 import type {
   FailedDebitRecord,
+  FailedDebitStatus,
   FailedDebitTransaction,
-  FailedDebitTxType,
 } from '../services/failedDebitService';
+
+export const FAILED_DEBIT_EXCEL_HEADERS = [
+  'nrp',
+  'nama',
+  'pangkat',
+  'total_talangan',
+  'sudah_dibayar',
+  'sisa_hutang',
+  'status',
+  'catatan',
+] as const;
 
 export interface FailedDebitExportTransactionRow extends FailedDebitTransaction {
   nrp: string;
@@ -25,20 +36,19 @@ export interface FailedDebitMemberLookup {
   nama: string;
 }
 
-export type FailedDebitImportTxType = 'TALANGAN' | 'PEMBAYARAN';
-
 export interface ParsedFailedDebitImportRow {
   rowNumber: number;
   nrp: string;
   namaExcel: string;
   namaAnggota: string;
+  pangkat: string;
   memberId: string | null;
-  tanggal: string;
-  jenis_transaksi: FailedDebitImportTxType | null;
-  rawJenisTransaksi: string;
-  nominal: number;
-  metode_bayar: string;
-  keterangan: string;
+  totalTalangan: number;
+  sudahDibayar: number;
+  sisaHutang: number;
+  debitStatus: FailedDebitStatus;
+  rawStatus: string;
+  catatan: string;
   status: 'valid' | 'invalid';
   errorReason?: string;
 }
@@ -55,46 +65,6 @@ function getLocalTodayYmd(d: Date = new Date()): string {
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
-}
-
-function formatDateIdDisplay(raw?: string | null): string {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '-';
-  const ymd = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (ymd) {
-    return `${ymd[3]}/${ymd[2]}/${ymd[1]}`;
-  }
-  const d = new Date(trimmed);
-  if (Number.isNaN(d.getTime())) return trimmed;
-  return d.toLocaleDateString('id-ID', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  });
-}
-
-function mapTxTypeLabel(txType: FailedDebitTxType): string {
-  switch (txType) {
-    case 'disbursement':
-      return 'Talangan Baru';
-    case 'topup':
-      return 'Top-Up Talangan';
-    case 'note_adjustment':
-      return 'Catatan Tambahan';
-    case 'payment':
-      return 'Pembayaran';
-    default:
-      return String(txType);
-  }
-}
-
-function mapPaymentMethodLabel(method?: string | null): string {
-  const clean = String(method || '').trim().toLowerCase();
-  if (!clean) return '-';
-  if (clean === 'tunai') return 'Tunai';
-  if (clean === 'transfer') return 'Transfer Bank';
-  if (clean === 'potong_gaji') return 'Potong Gaji';
-  return String(method);
 }
 
 async function triggerWorkbookDownload(wb: ExcelJSType.Workbook, filename: string): Promise<void> {
@@ -144,18 +114,14 @@ function applyDataRowBorders(row: ExcelJSType.Row): void {
 }
 
 /**
- * Menghasilkan workbook Excel (.xlsx) 2 sheet untuk data Gagal Debet:
- * 1. Rekap_Gagal_Debet
- * 2. Riwayat_Mutasi
+ * Menghasilkan workbook Excel (.xlsx) 1 sheet bersih (`Data_Gagal_Debet`)
+ * dengan 8 kolom baku seragam pada baris ke-1 (tanpa kop laporan dan tanpa baris TOTAL)
+ * sehingga file hasil ekspor dapat langsung diunggah kembali untuk import.
  */
 export async function exportFailedDebitsToExcel(
   options: ExportFailedDebitsOptions
 ): Promise<ExcelJSType.Workbook> {
-  const {
-    summaryRows,
-    transactionRows,
-    autoSave = true,
-  } = options;
+  const { summaryRows, autoSave = true } = options;
 
   const ExcelJS = (await import('exceljs')).default;
   const wb: ExcelJSType.Workbook = new ExcelJS.Workbook();
@@ -164,54 +130,39 @@ export async function exportFailedDebitsToExcel(
 
   const todayYmd = getLocalTodayYmd();
 
-  // ── Sheet 1: Rekap_Gagal_Debet ───────────────────────────────────────────
-  const wsSummary = wb.addWorksheet('Rekap_Gagal_Debet', {
+  const ws = wb.addWorksheet('Data_Gagal_Debet', {
     views: [{ showGridLines: true }],
   });
 
-  const summaryHeaderRow = wsSummary.addRow([
-    'NO',
-    'NRP',
-    'NAMA ANGGOTA',
-    'TOTAL TALANGAN (RP)',
-    'SUDAH DIBAYAR (RP)',
-    'SISA HUTANG TALANGAN (RP)',
-    'STATUS',
-    'CATATAN TERAKHIR',
-  ]);
-  styleTableHeaderRow(summaryHeaderRow);
+  const headerRow = ws.addRow([...FAILED_DEBIT_EXCEL_HEADERS]);
+  styleTableHeaderRow(headerRow);
 
-  let sumPrincipal = 0;
-  let sumPaid = 0;
-  let sumRemaining = 0;
+  summaryRows.forEach((rec) => {
+    const totalTalangan = Math.round(Number(rec.total_principal) || 0);
+    const sudahDibayar = Math.round(Number(rec.total_paid) || 0);
+    const sisaHutang =
+      rec.remaining_balance !== undefined && rec.remaining_balance !== null
+        ? Math.round(Number(rec.remaining_balance) || 0)
+        : Math.max(0, totalTalangan - sudahDibayar);
+    const statusText = rec.status === 'paid_off' ? 'LUNAS' : 'AKTIF';
+    const catatan = String(rec.notes || '');
 
-  summaryRows.forEach((rec, idx) => {
-    const principal = Math.round(Number(rec.total_principal) || 0);
-    const paid = Math.round(Number(rec.total_paid) || 0);
-    const remaining = Math.round(Number(rec.remaining_balance) || 0);
-    sumPrincipal += principal;
-    sumPaid += paid;
-    sumRemaining += remaining;
-
-    const statusText = rec.status === 'paid_off' ? 'Sudah Lunas' : 'Belum Lunas (Aktif)';
-    const lastNote = rec.latest_transaction?.description || rec.notes || '-';
-
-    const row = wsSummary.addRow([
-      idx + 1,
-      String(rec.anggota?.nrp || '-'),
-      String(rec.anggota?.nama || 'Anggota'),
-      principal,
-      paid,
-      remaining,
+    const row = ws.addRow([
+      String(rec.anggota?.nrp || ''),
+      String(rec.anggota?.nama || ''),
+      String(rec.anggota?.pangkat || ''),
+      totalTalangan,
+      sudahDibayar,
+      sisaHutang,
       statusText,
-      lastNote,
+      catatan,
     ]);
     row.height = 20;
     row.font = { name: 'Calibri', size: 10 };
 
     row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(2).numFmt = '@';
+    row.getCell(1).numFmt = '@';
+    row.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
     row.getCell(3).alignment = { horizontal: 'left', vertical: 'middle' };
     row.getCell(4).alignment = { horizontal: 'right', vertical: 'middle' };
     row.getCell(4).numFmt = '#,##0';
@@ -231,131 +182,15 @@ export async function exportFailedDebitsToExcel(
     applyDataRowBorders(row);
   });
 
-  const totalRow = wsSummary.addRow([
-    'TOTAL',
-    '',
-    '',
-    sumPrincipal,
-    sumPaid,
-    sumRemaining,
-    `${summaryRows.length} Rekening`,
-    '',
-  ]);
-  totalRow.height = 22;
-  totalRow.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-  totalRow.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
-  totalRow.getCell(4).alignment = { horizontal: 'right', vertical: 'middle' };
-  totalRow.getCell(4).numFmt = '#,##0';
-  totalRow.getCell(5).alignment = { horizontal: 'right', vertical: 'middle' };
-  totalRow.getCell(5).numFmt = '#,##0';
-  totalRow.getCell(6).alignment = { horizontal: 'right', vertical: 'middle' };
-  totalRow.getCell(6).numFmt = '#,##0';
-  totalRow.getCell(7).alignment = { horizontal: 'center', vertical: 'middle' };
-
-  totalRow.eachCell((cell) => {
-    cell.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: 'FFF1F5F9' },
-    };
-    cell.border = {
-      top: { style: 'medium', color: { argb: 'FF0F172A' } },
-      bottom: { style: 'double', color: { argb: 'FF0F172A' } },
-      left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-      right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-    };
-  });
-
-  wsSummary.columns = [
-    { width: 6 },
+  ws.columns = [
     { width: 16 },
     { width: 28 },
-    { width: 22 },
-    { width: 22 },
-    { width: 25 },
-    { width: 22 },
-    { width: 38 },
-  ];
-
-  // ── Sheet 2: Riwayat_Mutasi ──────────────────────────────────────────────
-  const wsHistory = wb.addWorksheet('Riwayat_Mutasi', {
-    views: [{ showGridLines: true }],
-  });
-
-  const resolvedTransactions: FailedDebitExportTransactionRow[] = transactionRows
-    ? [...transactionRows]
-    : summaryRows
-        .flatMap((rec) =>
-          (rec.transactions || []).map((tx) => ({
-            ...tx,
-            nrp: rec.anggota?.nrp || '-',
-            nama: rec.anggota?.nama || 'Anggota',
-          }))
-        )
-        .sort((a, b) => {
-          const dateCmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
-          if (dateCmp !== 0) return dateCmp;
-          return String(a.created_at || '').localeCompare(String(b.created_at || ''));
-        });
-
-  const historyHeaderRow = wsHistory.addRow([
-    'NO',
-    'TANGGAL',
-    'NRP',
-    'NAMA ANGGOTA',
-    'JENIS MUTASI',
-    'NOMINAL (RP)',
-    'SALDO SESUDAH (RP)',
-    'METODE BAYAR',
-    'NO. KWITANSI',
-    'KETERANGAN',
-  ]);
-  styleTableHeaderRow(historyHeaderRow);
-
-  resolvedTransactions.forEach((tx, idx) => {
-    const row = wsHistory.addRow([
-      idx + 1,
-      formatDateIdDisplay(tx.tx_date),
-      String(tx.nrp || '-'),
-      String(tx.nama || 'Anggota'),
-      mapTxTypeLabel(tx.tx_type),
-      Math.round(Number(tx.amount) || 0),
-      Math.round(Number(tx.balance_after) || 0),
-      mapPaymentMethodLabel(tx.payment_method),
-      tx.receipt_number || '-',
-      tx.description || '-',
-    ]);
-    row.height = 20;
-    row.font = { name: 'Calibri', size: 10 };
-
-    row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(3).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(3).numFmt = '@';
-    row.getCell(4).alignment = { horizontal: 'left', vertical: 'middle' };
-    row.getCell(5).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(6).alignment = { horizontal: 'right', vertical: 'middle' };
-    row.getCell(6).numFmt = '#,##0';
-    row.getCell(7).alignment = { horizontal: 'right', vertical: 'middle' };
-    row.getCell(7).numFmt = '#,##0';
-    row.getCell(8).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(9).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(10).alignment = { horizontal: 'left', vertical: 'middle' };
-
-    applyDataRowBorders(row);
-  });
-
-  wsHistory.columns = [
-    { width: 6 },
+    { width: 16 },
+    { width: 20 },
+    { width: 20 },
+    { width: 20 },
     { width: 14 },
-    { width: 16 },
-    { width: 28 },
-    { width: 20 },
-    { width: 18 },
-    { width: 20 },
-    { width: 16 },
-    { width: 18 },
-    { width: 40 },
+    { width: 42 },
   ];
 
   if (autoSave) {
@@ -366,7 +201,8 @@ export async function exportFailedDebitsToExcel(
 }
 
 /**
- * Menghasilkan dan mengunduh template Excel (.xlsx) untuk Import Data Gagal Debet.
+ * Menghasilkan dan mengunduh template Excel (.xlsx) untuk Import Data Gagal Debet
+ * dengan 8 header baku yang identik dengan file Export.
  */
 export async function downloadFailedDebitImportTemplate(
   autoSave: boolean = true
@@ -376,62 +212,50 @@ export async function downloadFailedDebitImportTemplate(
   wb.creator = 'SIMKOP Enterprise';
   wb.created = new Date();
 
-  const wsTemplate = wb.addWorksheet('Template_Gagal_Debet', {
+  const wsTemplate = wb.addWorksheet('Data_Gagal_Debet', {
     views: [{ showGridLines: true }],
   });
 
-  const headerRow = wsTemplate.addRow([
-    'nrp',
-    'nama',
-    'tanggal',
-    'jenis_transaksi',
-    'nominal',
-    'metode_bayar',
-    'keterangan',
-  ]);
+  const headerRow = wsTemplate.addRow([...FAILED_DEBIT_EXCEL_HEADERS]);
   styleTableHeaderRow(headerRow);
 
-  const todayYmd = getLocalTodayYmd();
-
-  const sample1 = wsTemplate.addRow([
+  const sampleRow = wsTemplate.addRow([
     '11223344',
     'CONTOH: BUDI SANTOSO',
-    todayYmd,
-    'TALANGAN',
+    'AIPDA',
     500000,
-    '',
-    'Talangan Angsuran Simpanan & Pinjaman Bulan Ini',
+    100000,
+    400000,
+    'AKTIF',
+    'Talangan Angsuran Simpanan & Pinjaman',
   ]);
-  sample1.height = 20;
-  sample1.getCell(1).numFmt = '@';
-  sample1.getCell(5).numFmt = '#,##0';
-  applyDataRowBorders(sample1);
-
-  const sample2 = wsTemplate.addRow([
-    '55667788',
-    'CONTOH: SITI AMINAH',
-    todayYmd,
-    'PEMBAYARAN',
-    250000,
-    'potong_gaji',
-    'Pelunasan Gagal Debet via Potong Gaji',
-  ]);
-  sample2.height = 20;
-  sample2.getCell(1).numFmt = '@';
-  sample2.getCell(5).numFmt = '#,##0';
-  applyDataRowBorders(sample2);
+  sampleRow.height = 20;
+  sampleRow.font = { name: 'Calibri', size: 10 };
+  sampleRow.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+  sampleRow.getCell(1).numFmt = '@';
+  sampleRow.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
+  sampleRow.getCell(3).alignment = { horizontal: 'left', vertical: 'middle' };
+  sampleRow.getCell(4).alignment = { horizontal: 'right', vertical: 'middle' };
+  sampleRow.getCell(4).numFmt = '#,##0';
+  sampleRow.getCell(5).alignment = { horizontal: 'right', vertical: 'middle' };
+  sampleRow.getCell(5).numFmt = '#,##0';
+  sampleRow.getCell(6).alignment = { horizontal: 'right', vertical: 'middle' };
+  sampleRow.getCell(6).numFmt = '#,##0';
+  sampleRow.getCell(7).alignment = { horizontal: 'center', vertical: 'middle' };
+  sampleRow.getCell(8).alignment = { horizontal: 'left', vertical: 'middle' };
+  applyDataRowBorders(sampleRow);
 
   wsTemplate.columns = [
-    { width: 18 },
+    { width: 16 },
     { width: 28 },
+    { width: 16 },
+    { width: 20 },
+    { width: 20 },
+    { width: 20 },
     { width: 14 },
-    { width: 18 },
-    { width: 16 },
-    { width: 16 },
-    { width: 44 },
+    { width: 42 },
   ];
 
-  // ── Sheet 2: Panduan_Pengisian ───────────────────────────────────────────
   const wsGuide = wb.addWorksheet('Panduan_Pengisian', {
     views: [{ showGridLines: true }],
   });
@@ -440,14 +264,15 @@ export async function downloadFailedDebitImportTemplate(
   styleTableHeaderRow(guideHeader);
 
   const guideRows: Array<[string, string, string]> = [
-    ['nrp', 'Wajib', 'NRP anggota yang terdaftar di Master Anggota (disarankan format Teks agar angka 0 di depan tidak hilang).'],
-    ['nama', 'Opsional', 'Nama anggota untuk memudahkan verifikasi visual (pencocokan sistem tetap menggunakan NRP).'],
-    ['tanggal', 'Opsional', 'Format YYYY-MM-DD (misal 2026-11-29) atau DD/MM/YYYY. Jika kosong, menggunakan tanggal hari ini.'],
-    ['jenis_transaksi', 'Wajib', 'Isi TALANGAN (mencatat talangan baru / top-up saldo aktif) atau PEMBAYARAN (angsuran / pelunasan).'],
-    ['nominal', 'Wajib', 'Angka Rupiah tanpa titik/koma teks (contoh: 500000). Boleh 0 khusus TALANGAN jika hanya menambah catatan pada akun aktif.'],
-    ['metode_bayar', 'Opsional', 'Khusus PEMBAYARAN: tunai, transfer, atau potong_gaji (default: tunai). Abaikan/kosongkan untuk TALANGAN.'],
-    ['keterangan', 'Wajib (TALANGAN)', 'Alasan talangan atau catatan pembayaran (contoh: Talangan Angsuran Simpanan / Potong Gaji).'],
-    ['Catatan Penting', '-', 'Hapus 2 baris CONTOH pada sheet Template_Gagal_Debet sebelum mengunggah file ke sistem.'],
+    ['nrp', 'Wajib', 'NRP anggota yang terdaftar di Master Anggota (format Teks agar angka 0 di depan tidak hilang).'],
+    ['nama', 'Opsional', 'Nama anggota untuk verifikasi visual (pencocokan sistem tetap menggunakan NRP).'],
+    ['pangkat', 'Opsional', 'Pangkat anggota untuk referensi (boleh dikosongkan).'],
+    ['total_talangan', 'Wajib', 'Total nilai talangan (angka >= 0 tanpa simbol mata uang).'],
+    ['sudah_dibayar', 'Wajib', 'Total nominal yang sudah dibayarkan anggota (angka >= 0).'],
+    ['sisa_hutang', 'Wajib', 'Sisa tanggungan gagal debet (jika dikosongkan otomatis dihitung: total_talangan - sudah_dibayar).'],
+    ['status', 'Opsional', 'Isi AKTIF atau LUNAS. Jika kosong, otomatis LUNAS bila sisa_hutang = 0 dan total_talangan > 0.'],
+    ['catatan', 'Opsional', 'Catatan/keterangan gagal debet untuk anggota terkait.'],
+    ['Catatan Penting', '-', 'Hapus baris CONTOH sebelum mengunggah. File hasil Export Data juga dapat langsung diedit dan diunggah kembali.'],
   ];
 
   guideRows.forEach(([col, req, desc]) => {
@@ -463,7 +288,7 @@ export async function downloadFailedDebitImportTemplate(
   wsGuide.columns = [
     { width: 22 },
     { width: 18 },
-    { width: 76 },
+    { width: 78 },
   ];
 
   if (autoSave) {
@@ -487,44 +312,6 @@ function normalizeNrp(raw: unknown): string {
   return String(raw ?? '')
     .trim()
     .replace(/\s+/g, '');
-}
-
-function parseExcelDateToYmd(raw: unknown): string {
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    return getLocalTodayYmd(raw);
-  }
-
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const parsed = XLSX.SSF.parse_date_code(raw);
-    if (parsed && parsed.y && parsed.m && parsed.d) {
-      const yyyy = String(parsed.y).padStart(4, '0');
-      const mm = String(parsed.m).padStart(2, '0');
-      const dd = String(parsed.d).padStart(2, '0');
-      return `${yyyy}-${mm}-${dd}`;
-    }
-  }
-
-  const str = String(raw ?? '').trim();
-  if (!str) return getLocalTodayYmd();
-
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-  if (isoMatch) {
-    const [, y, m, d] = isoMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-  if (dmyMatch) {
-    const [, d, m, y] = dmyMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  const fallback = new Date(str);
-  if (!Number.isNaN(fallback.getTime())) {
-    return getLocalTodayYmd(fallback);
-  }
-
-  return getLocalTodayYmd();
 }
 
 function parseNumericAmount(raw: unknown): number | null {
@@ -554,54 +341,6 @@ function parseNumericAmount(raw: unknown): number | null {
   return Number.isFinite(num) ? Math.round(num) : null;
 }
 
-function normalizeImportTxType(raw: unknown): FailedDebitImportTxType | null {
-  const token = String(raw ?? '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_');
-
-  if (
-    token === 'TALANGAN' ||
-    token === 'TOPUP' ||
-    token === 'TOP_UP' ||
-    token === 'BARU' ||
-    token === 'DISBURSEMENT'
-  ) {
-    return 'TALANGAN';
-  }
-
-  if (
-    token === 'PEMBAYARAN' ||
-    token === 'BAYAR' ||
-    token === 'PELUNASAN' ||
-    token === 'CICILAN' ||
-    token === 'PAYMENT'
-  ) {
-    return 'PEMBAYARAN';
-  }
-
-  return null;
-}
-
-function normalizePaymentMethod(raw: unknown): string {
-  const token = String(raw ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-
-  if (!token) return 'tunai';
-  if (token === 'potong_gaji' || token === 'gaji' || token === 'payroll') {
-    return 'potong_gaji';
-  }
-  if (token === 'transfer' || token === 'transfer_bank' || token === 'bank' || token === 'tf') {
-    return 'transfer';
-  }
-  if (token === 'tunai' || token === 'cash') {
-    return 'tunai';
-  }
-  return token;
-}
-
 async function readFileAsArrayBuffer(file: File | ArrayBuffer | Uint8Array): Promise<ArrayBuffer> {
   if (file instanceof ArrayBuffer) return file;
   if (ArrayBuffer.isView(file)) {
@@ -613,7 +352,67 @@ async function readFileAsArrayBuffer(file: File | ArrayBuffer | Uint8Array): Pro
   throw new Error('Format input file Excel tidak valid.');
 }
 
-function validateImportHeaders(normalizedHeaders: string[]): void {
+const HEADER_ALIAS_MAP: Record<(typeof FAILED_DEBIT_EXCEL_HEADERS)[number], string[]> = {
+  nrp: ['nrp'],
+  nama: ['nama', 'nama_anggota'],
+  pangkat: ['pangkat'],
+  total_talangan: ['total_talangan', 'total_talangan_rp', 'total_talangan__rp_', 'total_principal'],
+  sudah_dibayar: ['sudah_dibayar', 'sudah_dibayar_rp', 'sudah_dibayar__rp_', 'total_paid'],
+  sisa_hutang: [
+    'sisa_hutang',
+    'sisa_hutang_rp',
+    'sisa_hutang_talangan_rp',
+    'sisa_hutang_talangan__rp_',
+    'remaining_balance',
+  ],
+  status: ['status'],
+  catatan: ['catatan', 'catatan_terakhir', 'keterangan', 'notes'],
+};
+
+function findHeaderRowIndex(rawMatrix: unknown[][]): number {
+  const maxScan = Math.min(rawMatrix.length, 20);
+  for (let i = 0; i < maxScan; i++) {
+    const row = rawMatrix[i];
+    if (!Array.isArray(row)) continue;
+    const normalized = row.map(normalizeHeaderKey);
+    if (normalized.includes('nrp')) {
+      return i;
+    }
+  }
+  for (let i = 0; i < maxScan; i++) {
+    const row = rawMatrix[i];
+    if (Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== '')) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+function buildCanonicalColumnIndexMap(normalizedHeaders: string[]): Map<string, number> {
+  const rawIdxMap = new Map<string, number>();
+  normalizedHeaders.forEach((h, idx) => {
+    if (h && !rawIdxMap.has(h)) {
+      rawIdxMap.set(h, idx);
+    }
+  });
+
+  const canonicalMap = new Map<string, number>();
+  for (const [canonicalKey, aliases] of Object.entries(HEADER_ALIAS_MAP)) {
+    for (const alias of aliases) {
+      const idx = rawIdxMap.get(alias);
+      if (idx !== undefined) {
+        canonicalMap.set(canonicalKey, idx);
+        break;
+      }
+    }
+  }
+  return canonicalMap;
+}
+
+function validateImportHeaders(
+  normalizedHeaders: string[],
+  canonicalColMap: Map<string, number>
+): void {
   const headerSet = new Set(normalizedHeaders.filter(Boolean));
 
   const hasSavingsSignature =
@@ -650,8 +449,8 @@ function validateImportHeaders(normalizedHeaders: string[]): void {
     );
   }
 
-  const requiredCols = ['nrp', 'jenis_transaksi', 'nominal', 'keterangan'];
-  const missingCols = requiredCols.filter((col) => !headerSet.has(col));
+  const requiredCols = ['nrp', 'total_talangan', 'sudah_dibayar', 'sisa_hutang'] as const;
+  const missingCols = requiredCols.filter((col) => !canonicalColMap.has(col));
   if (missingCols.length > 0) {
     throw new Error(
       `Struktur kolom Excel tidak sesuai template Gagal Debet. Kolom wajib yang tidak ditemukan: ${missingCols.join(', ')}.`
@@ -660,8 +459,8 @@ function validateImportHeaders(normalizedHeaders: string[]): void {
 }
 
 /**
- * Membaca file Excel Import Gagal Debet, memvalidasi header secara ketat,
- * dan memetakan setiap baris terhadap daftar master anggota (berdasarkan NRP).
+ * Membaca file Excel Import Gagal Debet (mendukung file hasil Export maupun Template Import),
+ * memvalidasi struktur 8 kolom baku, dan memetakan setiap baris terhadap master anggota berdasarkan NRP.
  */
 export async function parseFailedDebitImportFile(
   file: File | ArrayBuffer | Uint8Array,
@@ -686,16 +485,11 @@ export async function parseFailedDebitImportFile(
     throw new Error('Lembar kerja Excel kosong.');
   }
 
-  const rawHeaderRow = Array.isArray(rawMatrix[0]) ? rawMatrix[0] : [];
+  const headerRowIndex = findHeaderRowIndex(rawMatrix);
+  const rawHeaderRow = Array.isArray(rawMatrix[headerRowIndex]) ? rawMatrix[headerRowIndex] : [];
   const normalizedHeaders = rawHeaderRow.map(normalizeHeaderKey);
-  validateImportHeaders(normalizedHeaders);
-
-  const colIndexMap = new Map<string, number>();
-  normalizedHeaders.forEach((h, idx) => {
-    if (h && !colIndexMap.has(h)) {
-      colIndexMap.set(h, idx);
-    }
-  });
+  const colIndexMap = buildCanonicalColumnIndexMap(normalizedHeaders);
+  validateImportHeaders(normalizedHeaders, colIndexMap);
 
   const getCell = (row: unknown[], colName: string): unknown => {
     const idx = colIndexMap.get(colName);
@@ -705,21 +499,27 @@ export async function parseFailedDebitImportFile(
 
   const rows: ParsedFailedDebitImportRow[] = [];
 
-  for (let i = 1; i < rawMatrix.length; i++) {
+  for (let i = headerRowIndex + 1; i < rawMatrix.length; i++) {
     const rawRow = rawMatrix[i];
     if (!Array.isArray(rawRow)) continue;
 
     const isEmptyRow = rawRow.every((cell) => String(cell ?? '').trim() === '');
     if (isEmptyRow) continue;
 
-    const rowNumber = i + 1;
+    const firstCellText = String(rawRow[0] ?? '').trim().toUpperCase();
     const nrp = normalizeNrp(getCell(rawRow, 'nrp'));
+    if (firstCellText === 'TOTAL' || nrp.toUpperCase() === 'TOTAL') {
+      continue;
+    }
+
+    const rowNumber = i + 1;
     const namaExcel = String(getCell(rawRow, 'nama') ?? '').trim();
-    const rawTanggal = getCell(rawRow, 'tanggal');
-    const rawJenis = String(getCell(rawRow, 'jenis_transaksi') ?? '').trim();
-    const rawNominal = getCell(rawRow, 'nominal');
-    const rawMethod = getCell(rawRow, 'metode_bayar');
-    const rawKeterangan = String(getCell(rawRow, 'keterangan') ?? '').trim();
+    const pangkat = String(getCell(rawRow, 'pangkat') ?? '').trim();
+    const rawTotalTalangan = getCell(rawRow, 'total_talangan');
+    const rawSudahDibayar = getCell(rawRow, 'sudah_dibayar');
+    const rawSisaHutang = getCell(rawRow, 'sisa_hutang');
+    const rawStatus = String(getCell(rawRow, 'status') ?? '').trim();
+    const rawCatatan = String(getCell(rawRow, 'catatan') ?? '').trim();
 
     const errors: string[] = [];
 
@@ -730,27 +530,44 @@ export async function parseFailedDebitImportFile(
       errors.push('NRP tidak ditemukan di master anggota');
     }
 
-    const jenisTransaksi = normalizeImportTxType(rawJenis);
-    if (!jenisTransaksi) {
-      errors.push('Jenis transaksi harus TALANGAN atau PEMBAYARAN');
+    const parsedTotalTalangan = parseNumericAmount(rawTotalTalangan);
+    if (parsedTotalTalangan === null || parsedTotalTalangan < 0) {
+      errors.push('total_talangan harus berupa angka >= 0');
     }
 
-    const parsedAmount = parseNumericAmount(rawNominal);
-    if (parsedAmount === null || parsedAmount < 0) {
-      errors.push('Nominal harus berupa angka >= 0');
-    } else if (jenisTransaksi === 'PEMBAYARAN' && parsedAmount <= 0) {
-      errors.push('Nominal PEMBAYARAN harus lebih besar dari Rp 0');
+    const isPaidBlank = String(rawSudahDibayar ?? '').trim() === '';
+    const parsedSudahDibayar = isPaidBlank ? 0 : parseNumericAmount(rawSudahDibayar);
+    if (parsedSudahDibayar === null || parsedSudahDibayar < 0) {
+      errors.push('sudah_dibayar harus berupa angka >= 0');
     }
 
-    let finalKeterangan = rawKeterangan;
-    if (jenisTransaksi === 'TALANGAN' && !finalKeterangan) {
-      errors.push('Keterangan wajib diisi untuk transaksi TALANGAN');
-    } else if (jenisTransaksi === 'PEMBAYARAN' && !finalKeterangan) {
-      finalKeterangan = 'Pembayaran Gagal Debet (Import Excel)';
+    const totalTalangan = parsedTotalTalangan ?? 0;
+    const sudahDibayar = parsedSudahDibayar ?? 0;
+
+    const isRemainingBlank = String(rawSisaHutang ?? '').trim() === '';
+    const parsedSisaHutang = isRemainingBlank
+      ? Math.max(0, totalTalangan - sudahDibayar)
+      : parseNumericAmount(rawSisaHutang);
+    if (parsedSisaHutang === null || parsedSisaHutang < 0) {
+      errors.push('sisa_hutang harus berupa angka >= 0');
     }
 
-    const tanggal = parseExcelDateToYmd(rawTanggal);
-    const metodeBayar = normalizePaymentMethod(rawMethod);
+    const sisaHutang = parsedSisaHutang ?? 0;
+
+    const upperStatus = rawStatus.toUpperCase();
+    const isExplicitPaidOff =
+      upperStatus === 'LUNAS' ||
+      upperStatus === 'PAID_OFF' ||
+      upperStatus === 'SUDAH LUNAS' ||
+      (upperStatus.includes('LUNAS') && !upperStatus.includes('BELUM'));
+
+    const debitStatus: FailedDebitStatus =
+      (sisaHutang === 0 && totalTalangan > 0) || isExplicitPaidOff
+        ? 'paid_off'
+        : 'active';
+
+    const catatan =
+      rawCatatan && rawCatatan !== '-' ? rawCatatan : 'Import Data Gagal Debet';
 
     const status: 'valid' | 'invalid' = errors.length === 0 ? 'valid' : 'invalid';
 
@@ -759,13 +576,14 @@ export async function parseFailedDebitImportFile(
       nrp,
       namaExcel,
       namaAnggota: member?.nama || namaExcel || '-',
+      pangkat,
       memberId: member?.id || null,
-      tanggal,
-      jenis_transaksi: jenisTransaksi,
-      rawJenisTransaksi: rawJenis,
-      nominal: parsedAmount ?? 0,
-      metode_bayar: metodeBayar,
-      keterangan: finalKeterangan,
+      totalTalangan,
+      sudahDibayar,
+      sisaHutang,
+      debitStatus,
+      rawStatus,
+      catatan,
       status,
       errorReason: errors.length > 0 ? errors.join('; ') : undefined,
     });
