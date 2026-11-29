@@ -78,6 +78,7 @@ export interface RecordFailedDebitPaymentPayload {
   paymentDate: string;
   paymentMethod: string;
   notes?: string;
+  recordCashIn?: boolean;
   userId?: string;
 }
 
@@ -541,14 +542,21 @@ export async function recordFailedDebitPayment(
   const memberInfo = normalizeMemberRelation((current as any).anggota);
   const memberLabel = formatMemberLabel(memberInfo, String(current.member_id));
 
-  const cfRes = await insertCashFlowEntrySafe({
-    direction: 'in',
-    category: 'PELUNASAN_GAGAL_DEBET',
-    amount: cleanAmount,
-    reference_id: failedDebitId,
-    description: `Pelunasan Gagal Debet (${receiptNumber}) — ${memberLabel} (Sisa: Rp ${newRemaining.toLocaleString('id-ID')})`,
-    created_at: resolveCashFlowTimestamp(normalizedPaymentDate),
-  });
+  let cashFlowRecorded = false;
+  let cashFlowWarning: string | undefined;
+
+  if (payload.recordCashIn !== false) {
+    const cfRes = await insertCashFlowEntrySafe({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: cleanAmount,
+      reference_id: failedDebitId,
+      description: `Pelunasan Gagal Debet (${receiptNumber}) — ${memberLabel} (Sisa: Rp ${newRemaining.toLocaleString('id-ID')})`,
+      created_at: resolveCashFlowTimestamp(normalizedPaymentDate),
+    });
+    cashFlowRecorded = cfRes.recorded;
+    cashFlowWarning = cfRes.warning;
+  }
 
   const savedTx = normalizeTransactionRow(txRow);
   const savedRecord = normalizeFailedDebitRow({
@@ -562,8 +570,8 @@ export async function recordFailedDebitPayment(
     transaction: savedTx,
     receiptNumber,
     isPaidOff: newStatus === 'paid_off',
-    cashFlowRecorded: cfRes.recorded,
-    cashFlowWarning: cfRes.warning,
+    cashFlowRecorded,
+    cashFlowWarning,
   };
 }
 
@@ -586,4 +594,202 @@ export async function getFailedDebitHistory(
   }
 
   return sortTransactionsChronologically((data || []).map(normalizeTransactionRow));
+}
+
+export interface FailedDebitExportTransaction extends FailedDebitTransaction {
+  nrp: string;
+  nama: string;
+}
+
+export interface FailedDebitExportDataResult {
+  records: FailedDebitRecord[];
+  transactions: FailedDebitExportTransaction[];
+}
+
+export async function getAllFailedDebitDataForExport(
+  statusFilter: 'active' | 'paid_off' | 'all' = 'all'
+): Promise<FailedDebitExportDataResult> {
+  const selectRecordCols =
+    'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_by, created_at, updated_at, anggota:member_id(id, nrp, nama, tanggal_lahir)';
+
+  const { data: rawRecords, error: recErr } = await fetchAllPaginatedSafe<any>(() => {
+    let q: any = supabase.from('failed_debits').select(selectRecordCols);
+    if (statusFilter !== 'all' && typeof q.eq === 'function') {
+      q = q.eq('status', statusFilter);
+    }
+    if (typeof q.order === 'function') {
+      q = q.order('updated_at', { ascending: false });
+    }
+    return q;
+  });
+
+  if (recErr) {
+    throw new Error(recErr.message || 'Gagal memuat data Gagal Debet untuk ekspor.');
+  }
+
+  const selectTxCols =
+    'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_by, created_at';
+
+  const { data: rawTxs, error: txErr } = await fetchAllPaginatedSafe<any>(() => {
+    let q: any = supabase.from('failed_debit_transactions').select(selectTxCols);
+    if (typeof q.order === 'function') {
+      q = q.order('tx_date', { ascending: true });
+      if (typeof q.order === 'function') {
+        q = q.order('created_at', { ascending: true });
+      }
+    }
+    return q;
+  });
+
+  if (txErr) {
+    throw new Error(txErr.message || 'Gagal memuat riwayat mutasi Gagal Debet untuk ekspor.');
+  }
+
+  const recordIdsSet = new Set<string>((rawRecords || []).map((r: any) => String(r.id)));
+  const txsByRecordId = new Map<string, FailedDebitTransaction[]>();
+  const memberByRecordId = new Map<string, { nrp: string; nama: string }>();
+
+  for (const r of rawRecords || []) {
+    const member = normalizeMemberRelation(r.anggota);
+    memberByRecordId.set(String(r.id), {
+      nrp: member?.nrp || '-',
+      nama: member?.nama || 'Anggota',
+    });
+  }
+
+  const normalizedTxs: FailedDebitExportTransaction[] = [];
+  const allNormalized = sortTransactionsChronologically(
+    (rawTxs || [])
+      .filter((t: any) => recordIdsSet.has(String(t.failed_debit_id)))
+      .map(normalizeTransactionRow)
+  );
+
+  for (const tx of allNormalized) {
+    const list = txsByRecordId.get(tx.failed_debit_id) || [];
+    list.push(tx);
+    txsByRecordId.set(tx.failed_debit_id, list);
+
+    const memberInfo = memberByRecordId.get(tx.failed_debit_id);
+    normalizedTxs.push({
+      ...tx,
+      nrp: memberInfo?.nrp || '-',
+      nama: memberInfo?.nama || 'Anggota',
+    });
+  }
+
+  const records = (rawRecords || []).map((r: any) =>
+    normalizeFailedDebitRow({
+      ...r,
+      transactions: txsByRecordId.get(String(r.id)) || [],
+    })
+  );
+
+  return {
+    records,
+    transactions: normalizedTxs,
+  };
+}
+
+export interface FailedDebitImportBatchRow {
+  rowNumber: number;
+  memberId: string;
+  nrp: string;
+  nama: string;
+  tanggal: string;
+  jenis_transaksi: 'TALANGAN' | 'PEMBAYARAN';
+  nominal: number;
+  metode_bayar?: string;
+  keterangan: string;
+}
+
+export interface FailedDebitImportBatchError {
+  rowNumber: number;
+  nrp: string;
+  nama: string;
+  reason: string;
+}
+
+export interface FailedDebitImportBatchResult {
+  successCount: number;
+  failedCount: number;
+  errors: FailedDebitImportBatchError[];
+}
+
+export async function importFailedDebitsBatch(
+  validRows: FailedDebitImportBatchRow[],
+  options: { recordCashFlow: boolean; userId?: string },
+  onProgress?: (current: number, total: number, label: string) => void
+): Promise<FailedDebitImportBatchResult> {
+  let successCount = 0;
+  let failedCount = 0;
+  const errors: FailedDebitImportBatchError[] = [];
+
+  for (let i = 0; i < validRows.length; i++) {
+    const row = validRows[i];
+    onProgress?.(i + 1, validRows.length, `${row.nrp} - ${row.nama}`);
+
+    try {
+      if (row.jenis_transaksi === 'TALANGAN') {
+        const cleanAmount = Math.max(0, Math.round(Number(row.nominal) || 0));
+        await recordOrTopupFailedDebit({
+          memberId: row.memberId,
+          amount: cleanAmount,
+          txDate: row.tanggal,
+          description: row.keterangan,
+          recordCashOut: cleanAmount > 0 ? options.recordCashFlow : false,
+          userId: options.userId,
+        });
+        successCount += 1;
+      } else if (row.jenis_transaksi === 'PEMBAYARAN') {
+        const { data: activeRow, error: findErr } = await supabase
+          .from('failed_debits')
+          .select('id, remaining_balance, status')
+          .eq('member_id', row.memberId)
+          .eq('status', 'active')
+          .maybeSingle();
+
+        if (findErr) {
+          throw new Error(findErr.message || 'Gagal memeriksa saldo Gagal Debet aktif.');
+        }
+
+        const currentRemaining = Math.round(Number(activeRow?.remaining_balance || 0));
+        if (!activeRow || currentRemaining <= 0) {
+          throw new Error('Anggota tidak memiliki saldo Gagal Debet aktif.');
+        }
+
+        const requestedAmount = Math.round(Number(row.nominal) || 0);
+        const effectiveAmount = Math.min(requestedAmount, currentRemaining);
+        if (effectiveAmount <= 0) {
+          throw new Error('Nominal pembayaran harus lebih besar dari Rp 0.');
+        }
+
+        await recordFailedDebitPayment({
+          failedDebitId: String(activeRow.id),
+          amount: effectiveAmount,
+          paymentDate: row.tanggal,
+          paymentMethod: row.metode_bayar || 'tunai',
+          notes: row.keterangan || 'Pembayaran Gagal Debet (Import Excel)',
+          recordCashIn: options.recordCashFlow,
+          userId: options.userId,
+        });
+        successCount += 1;
+      } else {
+        throw new Error(`Jenis transaksi tidak dikenal: ${row.jenis_transaksi}`);
+      }
+    } catch (err: any) {
+      failedCount += 1;
+      errors.push({
+        rowNumber: row.rowNumber,
+        nrp: row.nrp,
+        nama: row.nama,
+        reason: err?.message || 'Gagal memproses baris impor.',
+      });
+    }
+  }
+
+  return {
+    successCount,
+    failedCount,
+    errors,
+  };
 }

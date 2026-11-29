@@ -16,6 +16,7 @@ import {
   Loader2,
   Info,
   Receipt,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabaseClient';
 import { fetchAllPaginatedSafe } from '../../utils/supabasePagination';
@@ -24,6 +25,7 @@ import MemberSearchAutocomplete, {
   type MemberAutocompleteItem,
 } from '../../components/common/MemberSearchAutocomplete';
 import FailedDebitDetailModal from '../../components/finance/FailedDebitDetailModal';
+import FailedDebitExportImportModal from '../../components/finance/FailedDebitExportImportModal';
 import {
   getAllFailedDebits,
   computeFailedDebitSummary,
@@ -106,6 +108,9 @@ export default function GagalDebet() {
 
   // Modal 3: Buku Bantu Riwayat Mutasi
   const [detailTarget, setDetailTarget] = useState<FailedDebitRecord | null>(null);
+
+  // Modal 4: Export & Import Data Excel
+  const [isExportImportModalOpen, setIsExportImportModalOpen] = useState<boolean>(false);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -406,7 +411,7 @@ export default function GagalDebet() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
             <button
               type="button"
               onClick={() => loadData(true)}
@@ -415,6 +420,14 @@ export default function GagalDebet() {
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
               Muat Ulang
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsExportImportModalOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs sm:text-sm font-semibold hover:bg-slate-50 shadow-2xs transition-colors cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+              Export &amp; Import Data
             </button>
             <button
               type="button"
@@ -1077,6 +1090,16 @@ export default function GagalDebet() {
         onClose={() => setDetailTarget(null)}
         onOpenTopUp={(rec) => openCreateModal(rec)}
         onOpenPayment={(rec) => openPaymentModal(rec)}
+      />
+
+      {/* Modal 4: Export & Import Data Excel (.xlsx) */}
+      <FailedDebitExportImportModal
+        isOpen={isExportImportModalOpen}
+        onClose={() => setIsExportImportModalOpen(false)}
+        onSuccess={() => loadData(true)}
+        currentStatusFilter={statusFilter}
+        members={members}
+        currentUserId={currentUserId}
       />
     </AdminLayout>
   );

@@ -5,6 +5,8 @@ import {
   recordOrTopupFailedDebit,
   recordFailedDebitPayment,
   getFailedDebitHistory,
+  getAllFailedDebitDataForExport,
+  importFailedDebitsBatch,
   type FailedDebitRecord,
 } from './failedDebitService';
 import { supabase } from '../lib/supabaseClient';
@@ -393,5 +395,124 @@ describe('failedDebitService', () => {
       totalPaidAmount: 800000,
       paidOffCount: 1,
     });
+  });
+
+  it('skips cash_flow in when recordCashIn is false on payment', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const created = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 500000,
+      txDate: '2026-11-01',
+      description: 'Migrasi saldo awal',
+      recordCashOut: false,
+    });
+
+    const pay = await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 200000,
+      paymentDate: '2026-11-15',
+      paymentMethod: 'potong_gaji',
+      recordCashIn: false,
+    });
+
+    expect(pay.cashFlowRecorded).toBe(false);
+    expect(pay.record.remaining_balance).toBe(300000);
+    expect(db.cash_flow).toHaveLength(0);
+  });
+
+  it('fetches full paginated export records and transactions', async () => {
+    createInMemorySupabaseMock();
+
+    await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 400000,
+      txDate: '2026-11-01',
+      description: 'Talangan 1',
+    });
+
+    const exportData = await getAllFailedDebitDataForExport('active');
+    expect(exportData.records).toHaveLength(1);
+    expect(exportData.transactions).toHaveLength(1);
+    expect(exportData.transactions[0]).toMatchObject({
+      nrp: '112233',
+      nama: 'Budi Santoso',
+      amount: 400000,
+    });
+  });
+
+  it('processes batch import sequentially with accumulation, cap on overpayment, and per-row error reporting', async () => {
+    const db = createInMemorySupabaseMock();
+    const progressCalls: Array<{ current: number; total: number; label: string }> = [];
+
+    const result = await importFailedDebitsBatch(
+      [
+        {
+          rowNumber: 2,
+          memberId: 'mem-1',
+          nrp: '112233',
+          nama: 'Budi Santoso',
+          tanggal: '2026-11-01',
+          jenis_transaksi: 'TALANGAN',
+          nominal: 500000,
+          keterangan: 'Talangan Awal',
+        },
+        {
+          rowNumber: 3,
+          memberId: 'mem-1',
+          nrp: '112233',
+          nama: 'Budi Santoso',
+          tanggal: '2026-11-10',
+          jenis_transaksi: 'TALANGAN',
+          nominal: 200000,
+          keterangan: 'Top-up Talangan',
+        },
+        {
+          rowNumber: 4,
+          memberId: 'mem-1',
+          nrp: '112233',
+          nama: 'Budi Santoso',
+          tanggal: '2026-11-25',
+          jenis_transaksi: 'PEMBAYARAN',
+          nominal: 900000, // melebihi sisa 700.000 -> dibatasi 700.000 hingga paid_off
+          metode_bayar: 'potong_gaji',
+          keterangan: 'Pelunasan Potong Gaji',
+        },
+        {
+          rowNumber: 5,
+          memberId: 'mem-2',
+          nrp: '445566',
+          nama: 'Siti Aminah',
+          tanggal: '2026-11-25',
+          jenis_transaksi: 'PEMBAYARAN',
+          nominal: 100000,
+          metode_bayar: 'tunai',
+          keterangan: 'Tidak ada saldo aktif',
+        },
+      ],
+      { recordCashFlow: false, userId: 'admin-1' },
+      (current, total, label) => {
+        progressCalls.push({ current, total, label });
+      }
+    );
+
+    expect(progressCalls).toHaveLength(4);
+    expect(result.successCount).toBe(3);
+    expect(result.failedCount).toBe(1);
+    expect(result.errors[0]).toMatchObject({
+      rowNumber: 5,
+      nrp: '445566',
+    });
+    expect(result.errors[0].reason).toContain('tidak memiliki saldo Gagal Debet aktif');
+
+    expect(db.failed_debits).toHaveLength(1);
+    expect(db.failed_debits[0]).toMatchObject({
+      member_id: 'mem-1',
+      total_principal: 700000,
+      total_paid: 700000,
+      remaining_balance: 0,
+      status: 'paid_off',
+    });
+    expect(db.cash_flow).toHaveLength(0);
   });
 });
