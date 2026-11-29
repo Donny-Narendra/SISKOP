@@ -9,6 +9,8 @@ import {
   PlusCircle,
   Banknote,
   Receipt,
+  Printer,
+  Download,
 } from 'lucide-react';
 import {
   getFailedDebitHistory,
@@ -16,6 +18,11 @@ import {
   type FailedDebitTransaction,
   type FailedDebitTxType,
 } from '../../services/failedDebitService';
+import {
+  getKoperasiProfile,
+  type KoperasiProfile,
+} from '../../services/settingsService';
+import { generateFailedDebitReceiptPdf } from '../../utils/failedDebitReceiptPdf';
 
 export interface FailedDebitDetailModalProps {
   isOpen: boolean;
@@ -23,6 +30,7 @@ export interface FailedDebitDetailModalProps {
   onClose: () => void;
   onOpenTopUp?: (record: FailedDebitRecord) => void;
   onOpenPayment?: (record: FailedDebitRecord) => void;
+  koperasiProfile?: Partial<KoperasiProfile> | null;
 }
 
 const formatRp = (amount: number = 0): string =>
@@ -92,10 +100,36 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
   onClose,
   onOpenTopUp,
   onOpenPayment,
+  koperasiProfile,
 }) => {
   const [transactions, setTransactions] = useState<FailedDebitTransaction[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [resolvedProfile, setResolvedProfile] =
+    useState<Partial<KoperasiProfile> | null>(koperasiProfile ?? null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (koperasiProfile) {
+      setResolvedProfile(koperasiProfile);
+      return;
+    }
+
+    let cancelled = false;
+    getKoperasiProfile()
+      .then((profile) => {
+        if (!cancelled) {
+          setResolvedProfile(profile);
+        }
+      })
+      .catch(() => {
+        // Fallback default profil koperasi ditangani oleh generator PDF
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, koperasiProfile]);
 
   useEffect(() => {
     if (!isOpen || !failedDebit?.id) {
@@ -138,6 +172,29 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
   const isActive = failedDebit.status === 'active';
   const memberName = failedDebit.anggota?.nama || 'Anggota';
   const memberNrp = failedDebit.anggota?.nrp || '-';
+  const memberPangkat = (failedDebit.anggota as { pangkat?: string | null } | null | undefined)?.pangkat ?? null;
+
+  const paymentTransactions = transactions.filter((tx) => tx.tx_type === 'payment');
+  const latestPaymentTx =
+    paymentTransactions.length > 0
+      ? paymentTransactions[paymentTransactions.length - 1]
+      : null;
+
+  const handleReceiptAction = (
+    tx: FailedDebitTransaction,
+    mode: 'print' | 'download'
+  ) => {
+    generateFailedDebitReceiptPdf({
+      transaction: tx,
+      member: {
+        nrp: memberNrp,
+        nama: memberName,
+        pangkat: memberPangkat,
+      },
+      koperasiProfile: resolvedProfile,
+      mode,
+    });
+  };
 
   return (
     <div
@@ -258,6 +315,7 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                       <th className="px-4 py-3">Keterangan &amp; No. Kwitansi / Metode</th>
                       <th className="px-4 py-3 text-right whitespace-nowrap">Mutasi (+ / -)</th>
                       <th className="px-4 py-3 text-right whitespace-nowrap">Saldo Berjalan</th>
+                      <th className="px-4 py-3 text-center whitespace-nowrap">Bukti / Kwitansi</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
@@ -311,6 +369,32 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                           <td className="px-4 py-3 text-right font-mono text-xs font-bold text-slate-900 whitespace-nowrap align-top">
                             {formatRp(tx.balance_after)}
                           </td>
+                          <td className="px-4 py-3 text-center whitespace-nowrap align-top">
+                            {isPayment ? (
+                              <div className="inline-flex items-center justify-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleReceiptAction(tx, 'print')}
+                                  title="Cetak Bukti / Kwitansi Pembayaran"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold transition-colors cursor-pointer"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  <span>Kwitansi</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleReceiptAction(tx, 'download')}
+                                  title="Unduh PDF Kwitansi"
+                                  aria-label="Unduh PDF Kwitansi"
+                                  className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 transition-colors cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-slate-300">-</span>
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
@@ -352,13 +436,25 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer ml-auto"
-          >
-            Tutup
-          </button>
+          <div className="flex items-center gap-2 flex-wrap ml-auto">
+            {latestPaymentTx && (
+              <button
+                type="button"
+                onClick={() => handleReceiptAction(latestPaymentTx, 'print')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                <Printer className="w-4 h-4" />
+                Cetak Kwitansi Pembayaran Terakhir
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
         </div>
       </div>
     </div>
