@@ -1,7 +1,66 @@
 import { supabase } from '../lib/supabaseClient';
 import { getShiftHistory, CashierShift } from './cashierShiftService';
+import type { ParsedSalesInvoice } from '../utils/retailImporter';
 
 export type { CashierShift };
+
+const PAGE_SIZE = 1000;
+const CHUNK_SIZE = 100;
+
+const yieldToBrowser = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+/**
+ * Mengambil seluruh baris dari kueri Supabase menggunakan paginasi .range(from, from + 999)
+ * agar tidak terpotong batas max_rows = 1000 PostgREST.
+ * Tetap kompatibel dengan mock unit test yang tidak menyediakan method .range().
+ */
+export async function fetchAllPaged<T = any>(
+  buildQuery: () => any
+): Promise<T[]> {
+  const probeQuery = buildQuery();
+  if (!probeQuery || typeof probeQuery.range !== 'function') {
+    const { data, error } = await probeQuery;
+    if (error) throw error;
+    return (data ?? []) as T[];
+  }
+
+  const allRows: T[] = [];
+  let from = 0;
+
+  while (true) {
+    const q = buildQuery().range(from, from + PAGE_SIZE - 1);
+    const { data, error } = await q;
+    if (error) throw error;
+
+    const rows = (data ?? []) as T[];
+    allRows.push(...rows);
+
+    if (rows.length < PAGE_SIZE) {
+      break;
+    }
+    from += PAGE_SIZE;
+  }
+
+  return allRows;
+}
+
+/**
+ * Memecah array ID/nilai menjadi potongan maksimal CHUNK_SIZE (100) untuk kueri .in()
+ * agar tidak memicu error URL terlalu panjang (400/414) dan tetap dipaginasi per chunk.
+ */
+export async function fetchInChunks<T = any, V = string>(
+  values: V[],
+  buildChunkQuery: (chunk: V[]) => any
+): Promise<T[]> {
+  if (!values || values.length === 0) return [];
+  const results: T[] = [];
+  for (let i = 0; i < values.length; i += CHUNK_SIZE) {
+    const chunk = values.slice(i, i + CHUNK_SIZE);
+    const rows = await fetchAllPaged<T>(() => buildChunkQuery(chunk));
+    results.push(...rows);
+  }
+  return results;
+}
 
 export interface EndOfDayReport {
   totalOmzet: number;
@@ -178,11 +237,11 @@ export const getEndOfDayReport = async (
     return q;
   };
 
-  let { data: sales, error: salesError } = await buildSalesQuery('*, sale_items(*)');
-  if (salesError) {
-    const fallbackRes = await buildSalesQuery('*');
-    if (fallbackRes.error) throw fallbackRes.error;
-    sales = fallbackRes.data;
+  let sales: any[] = [];
+  try {
+    sales = await fetchAllPaged(() => buildSalesQuery('*, sale_items(*)'));
+  } catch {
+    sales = await fetchAllPaged(() => buildSalesQuery('*'));
   }
   if (!sales || sales.length === 0) {
     return { totalOmzet: 0, totalDiscount: 0, totalSubtotal: 0, paidCash: 0, paidDeposit: 0, paidCredit: 0, transactions: [], shifts };
@@ -192,24 +251,22 @@ export const getEndOfDayReport = async (
   const cashierIds = [...new Set(sales.map((s: any) => s.cashier_id).filter(Boolean))];
   const memberIds = [...new Set(sales.map((s: any) => s.member_id).filter(Boolean))];
 
-  // Step 3: Fetch pengelola (cashiers) separately
+  // Step 3: Fetch pengelola (cashiers) separately in chunks of 100
   const cashierMap: Record<string, any> = {};
   if (cashierIds.length > 0) {
-    const { data: pengelola } = await supabase
-      .from('pengelola')
-      .select('id, nama')
-      .in('id', cashierIds);
-    pengelola?.forEach(p => { cashierMap[p.id] = p; });
+    const pengelola = await fetchInChunks(cashierIds, (chunk) =>
+      supabase.from('pengelola').select('id, nama').in('id', chunk)
+    );
+    pengelola.forEach(p => { cashierMap[p.id] = p; });
   }
 
-  // Step 4: Fetch anggota (members) separately
+  // Step 4: Fetch anggota (members) separately in chunks of 100
   const memberMap: Record<string, any> = {};
   if (memberIds.length > 0) {
-    const { data: anggota } = await supabase
-      .from('anggota')
-      .select('id, nrp, nama')
-      .in('id', memberIds);
-    anggota?.forEach(a => { memberMap[a.id] = a; });
+    const anggota = await fetchInChunks(memberIds, (chunk) =>
+      supabase.from('anggota').select('id, nrp, nama').in('id', chunk)
+    );
+    anggota.forEach(a => { memberMap[a.id] = a; });
   }
 
   // Step 5: Aggregate + enrich
@@ -256,53 +313,49 @@ export const getFastMovingProducts = async (
   const startIso = startDate ? `${startDate}T00:00:00+07:00` : undefined;
   const endIso = endDate ? `${endDate}T23:59:59.999+07:00` : undefined;
 
-  // Step 1: Get qualifying completed sale IDs from the WIB date range
-  let salesQuery = supabase
-    .from('sales')
-    .select('id');
-  if (typeof (salesQuery as any).eq === 'function') {
-    salesQuery = salesQuery.eq('sale_status', 'completed');
-  }
-  if (startIso) salesQuery = salesQuery.gte('created_at', startIso);
-  if (endIso) salesQuery = salesQuery.lte('created_at', endIso);
+  // Step 1: Get qualifying completed sale IDs from the WIB date range (paged per 1,000 rows)
+  const buildSalesIdQuery = () => {
+    let salesQuery = supabase
+      .from('sales')
+      .select('id');
+    if (typeof (salesQuery as any).eq === 'function') {
+      salesQuery = salesQuery.eq('sale_status', 'completed');
+    }
+    if (startIso) salesQuery = salesQuery.gte('created_at', startIso);
+    if (endIso) salesQuery = salesQuery.lte('created_at', endIso);
+    return salesQuery;
+  };
 
-  const { data: salesData, error: salesError } = await salesQuery;
-  if (salesError) throw salesError;
+  const salesData = await fetchAllPaged(buildSalesIdQuery);
   if (!salesData || salesData.length === 0) return [];
 
   const saleIds = salesData.map(s => s.id);
 
-  // Step 2: Fetch sale_items for those sale IDs
-  const { data: items, error: itemsError } = await supabase
-    .from('sale_items')
-    .select('*')
-    .in('sale_id', saleIds);
-
-  if (itemsError) throw itemsError;
+  // Step 2: Fetch sale_items for those sale IDs in chunks of 100 (and paged per chunk)
+  const items = await fetchInChunks(saleIds, (chunk) =>
+    supabase.from('sale_items').select('*').in('sale_id', chunk)
+  );
   if (!items || items.length === 0) return [];
 
-  // Step 3: Get unique product IDs and fetch product details
+  // Step 3: Get unique product IDs and fetch product details in chunks of 100
   const productIds = [...new Set(items.map(i => i.product_id).filter(Boolean))];
-  let products: any[] = [];
-  if (productIds.length > 0) {
-    const { data: prodData, error: productsError } = await supabase
-      .from('products')
-      .select('id, sku, name, buy_price, sell_price, category_id')
-      .in('id', productIds);
+  const products = productIds.length > 0
+    ? await fetchInChunks(productIds, (chunk) =>
+        supabase
+          .from('products')
+          .select('id, sku, name, buy_price, sell_price, category_id')
+          .in('id', chunk)
+      )
+    : [];
 
-    if (productsError) throw productsError;
-    products = prodData || [];
-  }
-
-  // Step 4: Fetch categories for those products
+  // Step 4: Fetch categories for those products in chunks of 100
   const categoryIds = [...new Set(products.map(p => p.category_id).filter(Boolean))];
   const categoryMap: Record<string, string> = {};
   if (categoryIds.length > 0) {
-    const { data: cats } = await supabase
-      .from('product_categories')
-      .select('id, name')
-      .in('id', categoryIds);
-    cats?.forEach(c => { categoryMap[c.id] = c.name; });
+    const cats = await fetchInChunks(categoryIds, (chunk) =>
+      supabase.from('product_categories').select('id, name').in('id', chunk)
+    );
+    cats.forEach(c => { categoryMap[c.id] = c.name; });
   }
 
   const productMap: Record<string, any> = {};
@@ -373,33 +426,29 @@ export const getStockValuation = async (
     if (categoryId && categoryId !== 'all') {
       q = q.eq('category_id', categoryId);
     }
-    if (typeof q.range === 'function') {
-      q = q.range(0, 9999);
-    }
     return q;
   };
 
-  let { data: products, error }: { data: any[] | null; error: any } = await buildProductsQuery(
-    'id, sku, name, stock, min_stock_alert, buy_price, sell_price, unit, category_id, is_active'
-  );
-  if (error) {
-    // Fallback if schema does not include is_active
-    const fallbackRes = await buildProductsQuery(
-      'id, sku, name, stock, min_stock_alert, buy_price, sell_price, unit, category_id'
+  let products: any[] = [];
+  try {
+    products = await fetchAllPaged(() =>
+      buildProductsQuery('id, sku, name, stock, min_stock_alert, buy_price, sell_price, unit, category_id, is_active')
     );
-    if (fallbackRes.error) throw fallbackRes.error;
-    products = fallbackRes.data;
+  } catch {
+    // Fallback if schema does not include is_active
+    products = await fetchAllPaged(() =>
+      buildProductsQuery('id, sku, name, stock, min_stock_alert, buy_price, sell_price, unit, category_id')
+    );
   }
 
-  // Fetch categories
+  // Fetch categories in chunks of 100
   const categoryIds = [...new Set((products || []).map(p => p.category_id).filter(Boolean))];
   const catMap: Record<string, string> = {};
   if (categoryIds.length > 0) {
-    const { data: cats } = await supabase
-      .from('product_categories')
-      .select('id, name')
-      .in('id', categoryIds);
-    cats?.forEach(c => { catMap[c.id] = c.name; });
+    const cats = await fetchInChunks(categoryIds, (chunk) =>
+      supabase.from('product_categories').select('id, name').in('id', chunk)
+    );
+    cats.forEach(c => { catMap[c.id] = c.name; });
   }
 
   let totalValuasiAset = 0;
@@ -491,3 +540,314 @@ export const getStockValuation = async (
     items,
   };
 };
+
+// ─── Historical Sales Batch Importer (5,000+ Rows) ───────────────────────────
+export interface HistoricalSalesImportOptions {
+  syncToCashFlow?: boolean;
+}
+
+export interface HistoricalSalesImportProgress {
+  stage: 'products' | 'cleanup' | 'sales' | 'done';
+  stageLabel: string;
+  processedRows: number;
+  totalRows: number;
+  currentBatch: number;
+  totalBatches: number;
+}
+
+export interface HistoricalSalesImportResult {
+  importedInvoices: number;
+  importedItems: number;
+  createdProducts: number;
+  replacedInvoices: number;
+  syncedCashFlowCount: number;
+}
+
+async function insertSaleItemsChunkSafe(rows: any[]): Promise<void> {
+  if (rows.length === 0) return;
+  const { error } = await supabase.from('sale_items').insert(rows);
+  if (!error) return;
+
+  const msg = String(error.message || '').toLowerCase();
+  if (msg.includes('subtotal') && (msg.includes('generated') || msg.includes('default'))) {
+    const withoutSubtotal = rows.map(({ subtotal: _omit, ...rest }) => rest);
+    const retry = await supabase.from('sale_items').insert(withoutSubtotal);
+    if (retry.error) throw retry.error;
+    return;
+  }
+
+  throw error;
+}
+
+/**
+ * Mengimpor 5.000+ baris riwayat penjualan retail secara bertahap (CHUNK_SIZE = 100)
+ * tanpa memotong stok produk saat ini dan tanpa terpotong batas 1.000 baris PostgREST.
+ */
+export async function importHistoricalSalesBatch(
+  invoices: ParsedSalesInvoice[],
+  options: HistoricalSalesImportOptions = {},
+  onProgress?: (progress: HistoricalSalesImportProgress) => void
+): Promise<HistoricalSalesImportResult> {
+  if (!invoices || invoices.length === 0) {
+    return {
+      importedInvoices: 0,
+      importedItems: 0,
+      createdProducts: 0,
+      replacedInvoices: 0,
+      syncedCashFlowCount: 0,
+    };
+  }
+
+  const totalItemRows = invoices.reduce((sum, inv) => sum + inv.items.length, 0);
+  const nowIso = new Date().toISOString();
+
+  // ── Tahap 1: Resolusi & Auto-Create Produk Referensi (per 100 SKU) ─────────
+  onProgress?.({
+    stage: 'products',
+    stageLabel: 'Memuat katalog produk & menyiapkan SKU referensi...',
+    processedRows: 0,
+    totalRows: totalItemRows,
+    currentBatch: 0,
+    totalBatches: Math.ceil(invoices.length / CHUNK_SIZE),
+  });
+
+  const existingProducts = await fetchAllPaged<any>(() =>
+    supabase.from('products').select('id, sku, name, buy_price, sell_price')
+  );
+
+  const skuMap = new Map<string, any>();
+  for (const p of existingProducts) {
+    if (p?.sku) {
+      skuMap.set(String(p.sku).trim().toLowerCase(), p);
+    }
+  }
+
+  const missingProductsMap = new Map<string, any>();
+  for (const inv of invoices) {
+    for (const item of inv.items) {
+      const skuKey = item.sku.trim().toLowerCase();
+      if (!skuKey || skuMap.has(skuKey) || missingProductsMap.has(skuKey)) continue;
+      missingProductsMap.set(skuKey, {
+        sku: item.sku.trim(),
+        name: item.name.trim() || item.sku.trim(),
+        unit: 'pcs',
+        buy_price: Math.max(0, sanitizeNumber(item.buyPrice, 0)),
+        sell_price: Math.max(0, sanitizeNumber(item.salePrice, 0)),
+        stock: 0,
+        min_stock_alert: 0,
+        is_active: true,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  const missingProducts = Array.from(missingProductsMap.values());
+  let createdProducts = 0;
+
+  if (missingProducts.length > 0) {
+    const totalProdBatches = Math.ceil(missingProducts.length / CHUNK_SIZE);
+    for (let i = 0; i < missingProducts.length; i += CHUNK_SIZE) {
+      const batch = missingProducts.slice(i, i + CHUNK_SIZE);
+      const { error: prodErr } = await supabase
+        .from('products')
+        .upsert(batch, { onConflict: 'sku' });
+      if (prodErr) throw prodErr;
+
+      createdProducts += batch.length;
+      onProgress?.({
+        stage: 'products',
+        stageLabel: `Menyimpan SKU referensi baru (${Math.floor(i / CHUNK_SIZE) + 1}/${totalProdBatches})...`,
+        processedRows: 0,
+        totalRows: totalItemRows,
+        currentBatch: Math.floor(i / CHUNK_SIZE) + 1,
+        totalBatches: totalProdBatches,
+      });
+      await yieldToBrowser();
+    }
+
+    // Reload SKU -> product_id map
+    const refreshedProducts = await fetchAllPaged<any>(() =>
+      supabase.from('products').select('id, sku, name, buy_price, sell_price')
+    );
+    skuMap.clear();
+    for (const p of refreshedProducts) {
+      if (p?.sku) {
+        skuMap.set(String(p.sku).trim().toLowerCase(), p);
+      }
+    }
+  }
+
+  // ── Tahap 2: Pembersihan Idempoten Nota Impor Lama (Chunked .in() per 100) ──
+  const uniqueSaleNumbers = Array.from(new Set(invoices.map((inv) => inv.notaNo)));
+  onProgress?.({
+    stage: 'cleanup',
+    stageLabel: 'Memeriksa duplikasi nomor nota impor sebelumnya...',
+    processedRows: 0,
+    totalRows: totalItemRows,
+    currentBatch: 0,
+    totalBatches: Math.ceil(uniqueSaleNumbers.length / CHUNK_SIZE),
+  });
+
+  const existingImportedSales = await fetchInChunks<any>(uniqueSaleNumbers, (chunk) =>
+    supabase
+      .from('sales')
+      .select('id, sale_number, cashier_id, shift_id')
+      .in('sale_number', chunk)
+  );
+
+  // Hanya hapus faktur historis hasil impor (cashier_id & shift_id null), jangan sentuh transaksi POS kasir
+  const oldImportedIds = existingImportedSales
+    .filter((s) => s.cashier_id == null && s.shift_id == null)
+    .map((s) => s.id)
+    .filter(Boolean);
+
+  if (oldImportedIds.length > 0) {
+    for (let i = 0; i < oldImportedIds.length; i += CHUNK_SIZE) {
+      const idChunk = oldImportedIds.slice(i, i + CHUNK_SIZE);
+      const { error: delItemsErr } = await supabase
+        .from('sale_items')
+        .delete()
+        .in('sale_id', idChunk);
+      if (delItemsErr) throw delItemsErr;
+
+      // Bersihkan cash_flow terkait jika ada
+      await supabase
+        .from('cash_flow')
+        .delete()
+        .in('reference_id', idChunk);
+
+      const { error: delSalesErr } = await supabase
+        .from('sales')
+        .delete()
+        .in('id', idChunk);
+      if (delSalesErr) throw delSalesErr;
+
+      await yieldToBrowser();
+    }
+  }
+
+  // ── Tahap 3: Penyisipan Bertahap Faktur & Rincian Item (per 100 baris) ──────
+  const totalBatches = Math.ceil(invoices.length / CHUNK_SIZE);
+  let importedInvoices = 0;
+  let importedItems = 0;
+  let syncedCashFlowCount = 0;
+  let processedRows = 0;
+
+  for (let b = 0; b < totalBatches; b++) {
+    const invoiceBatch = invoices.slice(b * CHUNK_SIZE, (b + 1) * CHUNK_SIZE);
+
+    const salesPayload = invoiceBatch.map((inv) => {
+      const timestamp = `${inv.saleDate}T12:00:00+07:00`;
+      return {
+        sale_number: inv.notaNo,
+        member_id: null,
+        cashier_id: null,
+        shift_id: null,
+        subtotal: inv.totalAmount,
+        discount: 0,
+        total_amount: inv.totalAmount,
+        paid_amount: inv.totalAmount,
+        paid_cash: inv.totalAmount,
+        paid_deposit: 0,
+        paid_credit: 0,
+        payment_scheme: 'cash',
+        sale_status: 'completed',
+        created_at: timestamp,
+      };
+    });
+
+    const { data: insertedSales, error: salesErr } = await supabase
+      .from('sales')
+      .insert(salesPayload)
+      .select('id, sale_number');
+
+    if (salesErr) throw salesErr;
+
+    const saleIdByNumber = new Map<string, string>();
+    for (const s of insertedSales ?? []) {
+      if (s?.sale_number && s?.id) {
+        saleIdByNumber.set(String(s.sale_number), String(s.id));
+      }
+    }
+
+    importedInvoices += (insertedSales ?? []).length;
+
+    const batchItemsPayload: any[] = [];
+    const batchCashFlowPayload: any[] = [];
+
+    for (const inv of invoiceBatch) {
+      const saleId = saleIdByNumber.get(inv.notaNo);
+      if (!saleId) continue;
+
+      for (const item of inv.items) {
+        const prod = skuMap.get(item.sku.trim().toLowerCase());
+        batchItemsPayload.push({
+          sale_id: saleId,
+          product_id: prod?.id ?? null,
+          product_name: item.name,
+          quantity: item.quantity,
+          qty: item.quantity,
+          unit_price: item.salePrice,
+          price: item.salePrice,
+          subtotal: item.subtotal,
+        });
+      }
+
+      if (options.syncToCashFlow && inv.totalAmount > 0) {
+        batchCashFlowPayload.push({
+          direction: 'in',
+          amount: inv.totalAmount,
+          category: 'penjualan_tunai',
+          reference_id: saleId,
+          created_at: `${inv.saleDate}T12:00:00+07:00`,
+        });
+      }
+    }
+
+    // Pecah pengiriman sale_items ke sub-batch maksimal 100 baris per request
+    for (let j = 0; j < batchItemsPayload.length; j += CHUNK_SIZE) {
+      const itemSubBatch = batchItemsPayload.slice(j, j + CHUNK_SIZE);
+      await insertSaleItemsChunkSafe(itemSubBatch);
+      importedItems += itemSubBatch.length;
+      processedRows += itemSubBatch.length;
+
+      onProgress?.({
+        stage: 'sales',
+        stageLabel: `Menyimpan batch ${b + 1}/${totalBatches} — ${processedRows.toLocaleString('id-ID')} / ${totalItemRows.toLocaleString('id-ID')} baris item...`,
+        processedRows,
+        totalRows: totalItemRows,
+        currentBatch: b + 1,
+        totalBatches,
+      });
+    }
+
+    // Opsional: sinkronisasi ke cash_flow per 100 baris
+    if (batchCashFlowPayload.length > 0) {
+      for (let k = 0; k < batchCashFlowPayload.length; k += CHUNK_SIZE) {
+        const cfSubBatch = batchCashFlowPayload.slice(k, k + CHUNK_SIZE);
+        const { error: cfErr } = await supabase.from('cash_flow').insert(cfSubBatch);
+        if (cfErr) throw cfErr;
+        syncedCashFlowCount += cfSubBatch.length;
+      }
+    }
+
+    await yieldToBrowser();
+  }
+
+  onProgress?.({
+    stage: 'done',
+    stageLabel: 'Impor riwayat penjualan selesai.',
+    processedRows: totalItemRows,
+    totalRows: totalItemRows,
+    currentBatch: totalBatches,
+    totalBatches,
+  });
+
+  return {
+    importedInvoices,
+    importedItems,
+    createdProducts,
+    replacedInvoices: oldImportedIds.length,
+    syncedCashFlowCount,
+  };
+}

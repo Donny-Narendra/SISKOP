@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient';
+import { fetchAllPaged, fetchInChunks } from './retail-report.service';
 
 export type MutationType =
   | 'KELUAR_PENJUALAN'
@@ -280,16 +281,13 @@ export async function getAllProductsForFilter(): Promise<ProductOption[]> {
       return getMockProducts();
     }
 
-    const { data, error } = await builder
-      .select('id, name, sku, stock, unit')
-      .order('name', { ascending: true });
-
-    if (error) {
-      if (shouldFallback(error)) {
-        return getMockProducts();
-      }
-      throw error;
-    }
+    const data = await fetchAllPaged(() =>
+      supabase
+        .from('products')
+        .select('id, name, sku, stock, unit')
+        .order('name', { ascending: true })
+        .order('id', { ascending: true })
+    );
 
     return (data || []).map(p => ({
       id: p.id,
@@ -328,33 +326,43 @@ export async function getInventoryMutations(filters: MutationFilter): Promise<{
       return getMockInventoryMutationsWithFilter(filters, startDate, endDate);
     }
 
-    let query = baseQuery
-      .select('*')
-      .gte('mutation_date', startDate.toISOString())
-      .lte('mutation_date', endDate.toISOString())
-      .order('mutation_date', { ascending: true });
+    const mutationData = await fetchAllPaged(() => {
+      let query = supabase
+        .from('v_inventory_mutations')
+        .select('*')
+        .gte('mutation_date', startDate.toISOString())
+        .lte('mutation_date', endDate.toISOString())
+        .order('mutation_date', { ascending: true })
+        .order('mutation_id', { ascending: true });
 
-    if (filters.productId && filters.productId !== 'all') {
-      query = query.eq('product_id', filters.productId);
-    }
-
-    if (filters.mutationType && filters.mutationType !== 'all') {
-      query = query.eq('mutation_type', filters.mutationType);
-    }
-
-    const { data: mutationData, error: mutationError } = await query;
-
-    if (mutationError) {
-      if (shouldFallback(mutationError)) {
-        return getMockInventoryMutationsWithFilter(filters, startDate, endDate);
+      if (filters.productId && filters.productId !== 'all') {
+        query = query.eq('product_id', filters.productId);
       }
-      throw mutationError;
-    }
 
-    // Ambil metadata produk untuk enrich data
-    const { data: productsData } = await supabase
-      .from('products')
-      .select('id, name, sku, unit, stock');
+      if (filters.mutationType && filters.mutationType !== 'all') {
+        query = query.eq('mutation_type', filters.mutationType);
+      }
+
+      return query;
+    });
+
+    // Ambil metadata produk secara chunked (.in() max 100 ID) untuk enrich data
+    const uniqueProductIds = Array.from(
+      new Set((mutationData || []).map((item: any) => item.product_id).filter(Boolean))
+    );
+    let productsData: any[] = [];
+    if (uniqueProductIds.length > 0) {
+      try {
+        productsData = await fetchInChunks(uniqueProductIds, (chunk) =>
+          supabase
+            .from('products')
+            .select('id, name, sku, unit, stock')
+            .in('id', chunk)
+        );
+      } catch {
+        productsData = [];
+      }
+    }
 
     const productMap = new Map<string, any>(
       (productsData || []).map(p => [p.id, p])
@@ -393,14 +401,18 @@ export async function getInventoryMutations(filters: MutationFilter): Promise<{
 
     // Hitung running balance
     if (filters.productId && filters.productId !== 'all') {
-      // Ambil saldo awal sebelum startDate
+      // Ambil saldo awal sebelum startDate dengan paginasi penuh
       let initialBalance = 0;
       try {
-        const { data: priorData } = await supabase
-          .from('v_inventory_mutations')
-          .select('qty_in, qty_out')
-          .eq('product_id', filters.productId)
-          .lt('mutation_date', startDate.toISOString());
+        const priorData = await fetchAllPaged(() =>
+          supabase
+            .from('v_inventory_mutations')
+            .select('qty_in, qty_out')
+            .eq('product_id', filters.productId)
+            .lt('mutation_date', startDate.toISOString())
+            .order('mutation_date', { ascending: true })
+            .order('mutation_id', { ascending: true })
+        );
 
         if (priorData && priorData.length > 0) {
           initialBalance = priorData.reduce(
@@ -585,20 +597,20 @@ export async function getProductStockLedger(
       stock: 0,
     };
 
-    // 2. Hitung Saldo Awal (sebelum startDate)
+    // 2. Hitung Saldo Awal (sebelum startDate) dengan paginasi penuh
     let initialBalance = 0;
     if (initialBalanceOverride !== undefined) {
       initialBalance = initialBalanceOverride;
     } else {
-      const { data: priorMutations, error: priorError } = await supabase
-        .from('v_inventory_mutations')
-        .select('qty_in, qty_out')
-        .eq('product_id', productId)
-        .lt('mutation_date', startDate.toISOString());
-
-      if (priorError && shouldFallback(priorError)) {
-        return getMockProductStockLedger(productId, startDate, endDate, initialBalanceOverride);
-      }
+      const priorMutations = await fetchAllPaged(() =>
+        supabase
+          .from('v_inventory_mutations')
+          .select('qty_in, qty_out')
+          .eq('product_id', productId)
+          .lt('mutation_date', startDate.toISOString())
+          .order('mutation_date', { ascending: true })
+          .order('mutation_id', { ascending: true })
+      );
 
       if (priorMutations && priorMutations.length > 0) {
         initialBalance = priorMutations.reduce(
@@ -608,18 +620,17 @@ export async function getProductStockLedger(
       }
     }
 
-    // 3. Ambil mutasi dalam periode
-    const { data: periodData, error: periodError } = await supabase
-      .from('v_inventory_mutations')
-      .select('*')
-      .eq('product_id', productId)
-      .gte('mutation_date', startDate.toISOString())
-      .lte('mutation_date', endDate.toISOString())
-      .order('mutation_date', { ascending: true });
-
-    if (periodError && shouldFallback(periodError)) {
-      return getMockProductStockLedger(productId, startDate, endDate, initialBalanceOverride);
-    }
+    // 3. Ambil mutasi dalam periode dengan paginasi penuh
+    const periodData = await fetchAllPaged(() =>
+      supabase
+        .from('v_inventory_mutations')
+        .select('*')
+        .eq('product_id', productId)
+        .gte('mutation_date', startDate.toISOString())
+        .lte('mutation_date', endDate.toISOString())
+        .order('mutation_date', { ascending: true })
+        .order('mutation_id', { ascending: true })
+    );
 
     // 4. Hitung Running Balance kronologis
     let running = initialBalance;

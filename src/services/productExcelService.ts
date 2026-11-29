@@ -1,17 +1,26 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
-import { getProduk } from './koperasiService';
+import { getProductCategories, ProductCategory } from './koperasiService';
+import {
+  fetchAllProductsPaged,
+  importProductsFromExcel,
+  ImportProgress,
+  ImportProductsResult,
+} from './productService';
 
 /**
- * 1. Generate and download template for Products
+ * 1. Generate and download template for Products (including kategori column & Daftar Kategori sheet)
  */
-export async function exportProductTemplate() {
+export async function exportProductTemplate(categories: ProductCategory[] = []) {
+  const resolvedCategories =
+    categories.length > 0 ? categories : await getProductCategories().catch(() => []);
+
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Template Produk');
 
   sheet.columns = [
     { header: 'sku', key: 'sku', width: 20 },
     { header: 'nama_produk', key: 'nama_produk', width: 40 },
+    { header: 'kategori', key: 'kategori', width: 25 },
     { header: 'satuan', key: 'satuan', width: 15 },
     { header: 'harga_beli', key: 'harga_beli', width: 20 },
     { header: 'harga_jual', key: 'harga_jual', width: 20 },
@@ -19,10 +28,14 @@ export async function exportProductTemplate() {
     { header: 'min_stok_alert', key: 'min_stok_alert', width: 15 }
   ];
 
+  const sampleCat1 = resolvedCategories[0]?.name || '';
+  const sampleCat2 = resolvedCategories[1]?.name || sampleCat1;
+
   // Placeholder data
   sheet.addRow({ 
     sku: '1234567890123', 
     nama_produk: 'Minyak Cengkeh 50ml', 
+    kategori: sampleCat1,
     satuan: 'botol', 
     harga_beli: 15000, 
     harga_jual: 20000, 
@@ -32,6 +45,7 @@ export async function exportProductTemplate() {
   sheet.addRow({ 
     sku: '0987654321098', 
     nama_produk: 'Minyak Seree 100ml', 
+    kategori: sampleCat2,
     satuan: 'botol', 
     harga_beli: 25000, 
     harga_jual: 35000, 
@@ -50,6 +64,23 @@ export async function exportProductTemplate() {
     fgColor: { argb: 'FFE0E0E0' }
   };
 
+  // Sheet referensi Daftar Kategori
+  const catSheet = workbook.addWorksheet('Daftar Kategori');
+  catSheet.columns = [{ header: 'nama_kategori_terdaftar', key: 'name', width: 35 }];
+  catSheet.getRow(1).font = { bold: true };
+  catSheet.getRow(1).fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFE0E0E0' }
+  };
+  if (resolvedCategories.length > 0) {
+    resolvedCategories.forEach((cat) => {
+      catSheet.addRow({ name: cat.name });
+    });
+  } else {
+    catSheet.addRow({ name: '(Belum ada kategori terdaftar)' });
+  }
+
   const buffer = await workbook.xlsx.writeBuffer();
   
   // Trigger download
@@ -65,6 +96,7 @@ export async function exportProductTemplate() {
 export interface ParsedProduct {
   sku: string;
   name: string;
+  category_id?: string | null;
   categoryName?: string | null;
   unit: string;
   buy_price: number;
@@ -78,6 +110,7 @@ export interface ProductParseResult {
   newProducts: ParsedProduct[];
   updatedProducts: ParsedProduct[];
   newCategoriesToCreate: string[];
+  unmatchedCategories?: string[];
   totalRows: number;
 }
 
@@ -109,7 +142,19 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
     if (!colIdx[c]) throw new Error(`Kolom wajib '${c}' tidak ditemukan pada template Excel.`);
   }
 
+  // Fetch registered categories and existing products (paged)
+  const [existingProducts, registeredCategories] = await Promise.all([
+    fetchAllProductsPaged(),
+    getProductCategories(),
+  ]);
+
+  const categoryMap = new Map<string, ProductCategory>();
+  for (const cat of registeredCategories) {
+    categoryMap.set(cat.name.trim().toLowerCase(), cat);
+  }
+
   const rawProductsMap = new Map<string, ParsedProduct>();
+  const unmatchedCategorySet = new Set<string>();
 
   sheet.eachRow((row, rowNumber) => {
     if (rowNumber > 1) { // Skip header
@@ -133,32 +178,40 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
       const name = String(rawName).trim();
       if (!sku || !name) return;
 
-      rawProductsMap.set(sku, {
+      const rawCategoryVal = getVal('kategori') ?? getVal('category');
+      const rawCategory = rawCategoryVal ? String(rawCategoryVal).trim() : '';
+      let matchedCategory: ProductCategory | undefined;
+      if (rawCategory) {
+        matchedCategory = categoryMap.get(rawCategory.toLowerCase());
+        if (!matchedCategory) {
+          unmatchedCategorySet.add(rawCategory);
+        }
+      }
+
+      rawProductsMap.set(sku.toLowerCase(), {
         sku,
         name,
-        categoryName: null,
-        unit: String(getVal('satuan') || 'pcs').trim(),
+        category_id: matchedCategory ? matchedCategory.id : undefined,
+        categoryName: matchedCategory ? matchedCategory.name : null,
+        unit: String(getVal('satuan') || 'pcs').trim() || 'pcs',
         buy_price: Math.min(Math.max(0, Number(getVal('harga_beli')) || 0), 100000000),
         sell_price: Math.min(Math.max(0, Number(getVal('harga_jual')) || 0), 100000000),
-        stock: Math.min(Math.max(0, parseInt(getVal('stok_awal')) || 0), 100000),
-        min_stock_alert: Math.min(Math.max(0, parseInt(getVal('min_stok_alert')) || 5), 100000),
+        stock: Math.min(Math.max(0, Math.round(Number(getVal('stok_awal')) || 0)), 100000),
+        min_stock_alert: Math.min(Math.max(0, Math.round(Number(getVal('min_stok_alert')) || 5)), 100000),
         is_active: true
       });
     }
   });
 
   const rawProducts = Array.from(rawProductsMap.values());
-
-  // Fetch existing products
-  const existingProducts = await getProduk();
-  const existingSkus = new Set(existingProducts.map(p => p.sku));
+  const existingSkus = new Set(existingProducts.map(p => p.sku.trim().toLowerCase()));
 
   const newProducts: ParsedProduct[] = [];
   const updatedProducts: ParsedProduct[] = [];
 
   // Determine new vs update products
   for (const p of rawProducts) {
-    if (existingSkus.has(p.sku)) {
+    if (existingSkus.has(p.sku.toLowerCase())) {
       updatedProducts.push(p);
     } else {
       newProducts.push(p);
@@ -169,37 +222,19 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
     newProducts,
     updatedProducts,
     newCategoriesToCreate: [],
+    unmatchedCategories: Array.from(unmatchedCategorySet),
     totalRows: rawProducts.length
   };
 }
 
 /**
- * 3. Batch upsert products
+ * 3. Batch upsert products using chunked SKU upsert (100 rows/batch)
  */
-export async function batchUpsertProducts(parseResult: ProductParseResult) {
+export async function batchUpsertProducts(
+  parseResult: ProductParseResult,
+  onProgress?: (progress: ImportProgress) => void
+): Promise<ImportProductsResult> {
   const { newProducts, updatedProducts } = parseResult;
   const allProducts = [...newProducts, ...updatedProducts];
-  if (allProducts.length === 0) return;
-
-  // Prepare payload for upsert with category_id: null
-  const payload = allProducts.map(p => ({
-    sku: p.sku,
-    name: p.name,
-    category_id: null,
-    unit: p.unit || 'pcs',
-    buy_price: p.buy_price,
-    sell_price: p.sell_price,
-    stock: p.stock,
-    min_stock_alert: p.min_stock_alert,
-    is_active: p.is_active
-  }));
-
-  // Batch upsert to Supabase
-  const { error } = await supabase
-    .from('products')
-    .upsert(payload, { onConflict: 'sku' });
-
-  if (error) {
-    throw new Error(`Gagal menyimpan produk batch: ${error.message}`);
-  }
+  return importProductsFromExcel(allProducts, onProgress);
 }

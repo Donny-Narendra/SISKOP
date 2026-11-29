@@ -394,17 +394,21 @@ describe('inventoryMutationService', () => {
 
       (supabase.from as any).mockImplementation((tableName: string) => {
         if (tableName === 'v_inventory_mutations') {
-          return {
-            select: vi.fn().mockReturnThis(),
-            gte: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockDbMutations, error: null }),
+          const query: any = {
+            select: vi.fn(() => query),
+            gte: vi.fn(() => query),
+            lte: vi.fn(() => query),
+            order: vi.fn(() => query),
+            then: (resolve: any) => resolve({ data: mockDbMutations, error: null }),
           };
+          return query;
         }
         if (tableName === 'products') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockDbProducts, error: null }),
+          const query: any = {
+            select: vi.fn(() => query),
+            in: vi.fn().mockResolvedValue({ data: mockDbProducts, error: null }),
           };
+          return query;
         }
         return {
           select: vi.fn().mockResolvedValue({ data: [], error: null }),
@@ -440,6 +444,95 @@ describe('inventoryMutationService', () => {
 
       expect(res.mutations.length).toBeGreaterThan(0);
       expect(res.kpi.totalTransaksi).toBe(res.mutations.length);
+    });
+
+    it('should paginate beyond 1,000 rows and chunk product lookups by max 100 IDs', async () => {
+      const totalRows = 2350;
+      const uniqueProductsCount = 250;
+      const allDbMutations = Array.from({ length: totalRows }, (_, i) => ({
+        mutation_id: `mut-${i + 1}`,
+        mutation_date: `2026-10-15T${String(Math.floor(i / 3600) % 24).padStart(2, '0')}:00:00.000Z`,
+        product_id: `prod-${(i % uniqueProductsCount) + 1}`,
+        mutation_type: i % 5 === 0 ? 'MASUK_PEMBELIAN' : 'KELUAR_PENJUALAN',
+        type_label: i % 5 === 0 ? 'Restock Pembelian' : 'Penjualan Kasir',
+        reference_number: `REF-${i + 1}`,
+        qty_in: i % 5 === 0 ? 10 : 0,
+        qty_out: i % 5 === 0 ? 0 : 2,
+        unit_price: 1000,
+        notes: 'Paged test',
+      }));
+
+      const mutationRanges: Array<[number, number]> = [];
+      const productChunkSizes: number[] = [];
+
+      (supabase.from as any).mockImplementation((tableName: string) => {
+        if (tableName === 'v_inventory_mutations') {
+          const q: any = {
+            select: vi.fn(() => q),
+            gte: vi.fn(() => q),
+            lte: vi.fn(() => q),
+            order: vi.fn(() => q),
+            range: vi.fn((from: number, to: number) => {
+              mutationRanges.push([from, to]);
+              return Promise.resolve({
+                data: allDbMutations.slice(from, to + 1),
+                error: null,
+              });
+            }),
+          };
+          return q;
+        }
+        if (tableName === 'products') {
+          const q: any = {
+            select: vi.fn(() => q),
+            in: vi.fn((_col: string, chunk: string[]) => {
+              return {
+                range: vi.fn((from: number, to: number) => {
+                  productChunkSizes.push(chunk.length);
+                  return Promise.resolve({
+                    data: chunk
+                      .map((id) => ({
+                        id,
+                        name: `Produk ${id}`,
+                        sku: `SKU-${id}`,
+                        unit: 'pcs',
+                        stock: 10,
+                      }))
+                      .slice(from, to + 1),
+                    error: null,
+                  });
+                }),
+              };
+            }),
+          };
+          return q;
+        }
+        return {
+          select: vi.fn().mockResolvedValue({ data: [], error: null }),
+        };
+      });
+
+      const res = await getInventoryMutations({
+        startDate: '2026-10-01',
+        endDate: '2026-10-31',
+      });
+
+      // 2350 rows -> 3 pages: [0,999], [1000,1999], [2000,2999]
+      expect(mutationRanges).toEqual([
+        [0, 999],
+        [1000, 1999],
+        [2000, 2999],
+      ]);
+      // 250 unique products -> 3 chunks: 100, 100, 50
+      expect(productChunkSizes).toEqual([100, 100, 50]);
+
+      expect(res.mutations).toHaveLength(totalRows);
+      expect(res.kpi.totalTransaksi).toBe(totalRows);
+      // 470 rows with qty_in = 10 -> 4700; 1880 rows with qty_out = 2 -> 3760
+      expect(res.kpi.totalMasuk).toBe(4700);
+      expect(res.kpi.totalKeluar).toBe(3760);
+      expect(res.kpi.netPerubahan).toBe(4700 - 3760);
+      expect(res.mutations[0].product_name).toBe('Produk prod-1');
     });
   });
 });

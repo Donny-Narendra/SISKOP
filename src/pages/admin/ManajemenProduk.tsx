@@ -1,9 +1,14 @@
 import React, { useEffect, useState, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { Produk, getProduk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
-import { bulkSetAllProductStock } from '../../services/productService';
+import { Produk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
+import {
+  bulkSetAllProductStock,
+  deleteAllProductsInventory,
+  fetchAllProductsPaged,
+  ImportProgress,
+  resetAllProductStockToZero,
+} from '../../services/productService';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
-import ProductImportModal from '../../components/products/ProductImportModal';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts, ProductParseResult } from '../../services/productExcelService';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -33,12 +38,20 @@ export default function ManajemenProduk() {
   const [minStockAlert, setMinStockAlert] = useState(0);
   const [unit, setUnit] = useState('pcs');
 
-  // Import states
+  // Import & Template modal states
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
+  const [selectedImportFileName, setSelectedImportFileName] = useState('');
   const [parseResult, setParseResult] = useState<ProductParseResult | null>(null);
   const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [isSettingBulkStock, setIsSettingBulkStock] = useState(false);
+
+  // Reset Inventory states
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  const [resetMode, setResetMode] = useState<'zero_stock' | 'delete_all'>('zero_stock');
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [isResettingInventory, setIsResettingInventory] = useState(false);
 
   // Sorting states
   type SortField = 'name' | 'buy_price' | 'sell_price' | 'stock' | '';
@@ -61,7 +74,7 @@ export default function ManajemenProduk() {
     try {
       setLoading(true);
       const [data, catData] = await Promise.all([
-        getProduk(),
+        fetchAllProductsPaged(),
         getProductCategories()
       ]);
       setProducts(data);
@@ -197,15 +210,37 @@ export default function ManajemenProduk() {
     }
   };
 
+  const resetImportModalState = () => {
+    setSelectedImportFileName('');
+    setParseResult(null);
+    setImportProgress(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const openTemplateImportModal = () => {
+    resetImportModalState();
+    setIsTemplateModalOpen(true);
+  };
+
+  const closeTemplateImportModal = () => {
+    if (isImporting) return;
+    setIsTemplateModalOpen(false);
+    resetImportModalState();
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     try {
       const result = await parseProductUpload(file);
+      setSelectedImportFileName(file.name);
       setParseResult(result);
-      setIsImportModalOpen(true);
     } catch (error: any) {
+      setSelectedImportFileName('');
+      setParseResult(null);
       showToast(error.message || 'Gagal memproses file Excel', 'error');
     }
 
@@ -218,15 +253,23 @@ export default function ManajemenProduk() {
     if (!parseResult) return;
 
     setIsImporting(true);
+    setImportProgress(null);
     try {
-      await batchUpsertProducts(parseResult);
-      setIsImportModalOpen(false);
-      fetchProducts();
-      showToast(`Berhasil mengimpor ${parseResult.newProducts.length} produk baru. Kategori produk dapat diatur kemudian melalui menu edit produk.`, 'success');
+      const result = await batchUpsertProducts(parseResult, (progress) => {
+        setImportProgress(progress);
+      });
+      setIsTemplateModalOpen(false);
+      resetImportModalState();
+      await fetchProducts();
+      showToast(
+        `Berhasil memproses ${result.totalCount} produk (SKU lama diperbarui & SKU baru ditambahkan).`,
+        'success'
+      );
     } catch (error: any) {
       showToast(error.message || 'Gagal mengimpor produk', 'error');
     } finally {
       setIsImporting(false);
+      setImportProgress(null);
     }
   };
 
@@ -249,8 +292,13 @@ export default function ManajemenProduk() {
     }
   };
 
-  const handleExportExcel = () => {
-    exportToExcel(products, 'Data_Produk');
+  const handleExportExcel = async () => {
+    try {
+      const allProducts = await fetchAllProductsPaged();
+      exportToExcel(allProducts, 'Data_Produk');
+    } catch (error: any) {
+      showToast(error?.message || 'Gagal mengekspor data produk', 'error');
+    }
   };
 
   const handleExportPDF = () => {
@@ -295,6 +343,32 @@ export default function ManajemenProduk() {
     }
   };
 
+  const handleResetInventory = async () => {
+    if (resetMode === 'delete_all' && resetConfirmText.trim().toUpperCase() !== 'RESET INVENTORY') {
+      showToast('Ketik tepat "RESET INVENTORY" untuk mengonfirmasi penghapusan seluruh barang.', 'error');
+      return;
+    }
+
+    setIsResettingInventory(true);
+    try {
+      if (resetMode === 'zero_stock') {
+        await resetAllProductStockToZero();
+        showToast('Stok seluruh barang di inventory berhasil direset menjadi 0.', 'success');
+      } else {
+        const deletedCount = await deleteAllProductsInventory();
+        showToast(`Berhasil menghapus ${deletedCount} barang dari katalog inventory.`, 'success');
+      }
+      setIsResetModalOpen(false);
+      setResetConfirmText('');
+      await fetchProducts();
+    } catch (error: any) {
+      console.error('Error resetting inventory', error);
+      showToast(error?.message || 'Gagal mereset barang inventory', 'error');
+    } finally {
+      setIsResettingInventory(false);
+    }
+  };
+
   const handleSort = (field: SortField) => {
     if (sortField === field) {
       setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc');
@@ -332,25 +406,12 @@ export default function ManajemenProduk() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={exportProductTemplate}
+              type="button"
+              onClick={openTemplateImportModal}
               className="flex items-center gap-2 bg-surface-container-lowest border border-outline text-primary px-4 py-2 rounded-lg font-label-lg shadow-sm hover:bg-surface-container-low transition-colors"
             >
-              <span className="material-symbols-outlined text-[20px]">download</span>
-              Unduh Template
-            </button>
-            <input
-              type="file"
-              accept=".xlsx"
-              className="hidden"
-              ref={fileInputRef}
-              onChange={handleFileUpload}
-            />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-2 bg-secondary text-on-secondary px-4 py-2 rounded-lg font-label-lg shadow hover:bg-secondary/90 transition-colors"
-            >
               <span className="material-symbols-outlined text-[20px]">upload_file</span>
-              Import
+              Template &amp; Import
             </button>
             <button
               type="button"
@@ -360,6 +421,19 @@ export default function ManajemenProduk() {
             >
               <span className="material-symbols-outlined text-[20px]">inventory_2</span>
               {isSettingBulkStock ? 'Memperbarui Stok...' : 'Set Stok = 100 (Uji Coba)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setResetMode('zero_stock');
+                setResetConfirmText('');
+                setIsResetModalOpen(true);
+              }}
+              disabled={loading || products.length === 0}
+              className="flex items-center gap-2 bg-error/10 border border-error/30 text-error px-4 py-2 rounded-lg font-label-lg shadow-sm hover:bg-error/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[20px]">restart_alt</span>
+              Reset Inventory
             </button>
             <div className="w-px h-6 bg-outline-variant/50 mx-1"></div>
             <button
@@ -891,13 +965,289 @@ export default function ManajemenProduk() {
           </div>
         </div>
       )}
-      <ProductImportModal
-        isOpen={isImportModalOpen}
-        parseResult={parseResult}
-        onClose={() => setIsImportModalOpen(false)}
-        onConfirm={handleImportConfirm}
-        isSubmitting={isImporting}
-      />
+      {/* Modal Terpadu Template & Import Katalog Produk (.xlsx) */}
+      {isTemplateModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+          <div className="bg-surface rounded-2xl w-full max-w-2xl overflow-hidden shadow-lg border border-outline-variant/30 flex flex-col max-h-[90vh]">
+            <div className="p-6 border-b border-outline-variant/30 flex items-center justify-between bg-surface-container-lowest">
+              <div className="flex items-center gap-3">
+                <span className="material-symbols-outlined text-primary text-[28px]">table_view</span>
+                <div>
+                  <h2 className="text-title-lg font-title-lg text-on-surface">Template &amp; Import Katalog Produk (.xlsx)</h2>
+                  <p className="text-label-sm text-on-surface-variant mt-0.5">Unduh template, lihat daftar kategori, atau unggah file Excel hasil pengisian</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeTemplateImportModal}
+                disabled={isImporting}
+                className="text-on-surface-variant hover:text-on-surface disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <div className="p-6 flex flex-col gap-4 overflow-y-auto">
+              <div className="bg-surface-container-low rounded-lg p-4 text-body-md text-on-surface-variant flex flex-col gap-2">
+                <p className="font-medium text-on-surface">Kolom pada Template Excel:</p>
+                <p className="text-label-sm">
+                  <code className="font-mono text-primary">sku</code>,{' '}
+                  <code className="font-mono text-primary">nama_produk</code>,{' '}
+                  <code className="font-mono text-primary">kategori</code> (opsional),{' '}
+                  <code className="font-mono text-primary">satuan</code>,{' '}
+                  <code className="font-mono text-primary">harga_beli</code>,{' '}
+                  <code className="font-mono text-primary">harga_jual</code>,{' '}
+                  <code className="font-mono text-primary">stok_awal</code>,{' '}
+                  <code className="font-mono text-primary">min_stok_alert</code>
+                </p>
+              </div>
+
+              <div className="bg-primary/5 border border-primary/20 rounded-lg p-4 flex flex-col gap-2">
+                <div className="flex items-start gap-2">
+                  <span className="material-symbols-outlined text-primary text-[20px] shrink-0 mt-0.5">category</span>
+                  <div className="text-label-sm text-on-surface">
+                    <p className="font-semibold">Catatan Pilihan Kategori Terdaftar:</p>
+                    <p className="text-on-surface-variant mt-0.5">
+                      Isi kolom <code className="font-mono text-on-surface">kategori</code> dengan salah satu nama kategori di bawah ini (tidak peka huruf besar/kecil). Daftar ini juga disertakan pada sheet <strong>Daftar Kategori</strong> di file Excel.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="max-h-28 overflow-y-auto rounded-lg bg-white/80 border border-slate-200/80 p-2.5 text-xs leading-relaxed text-slate-700 select-all">
+                  {categories.length > 0
+                    ? categories.map((c) => c.name).join(', ')
+                    : 'Belum ada kategori terdaftar.'}
+                </div>
+              </div>
+
+              {/* Bagian 2: Upload File Excel (.xlsx) untuk Import Produk */}
+              <div className="bg-surface-container-low border border-outline-variant/40 rounded-lg p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-body-md font-semibold text-on-surface">Upload File Excel (.xlsx)</p>
+                    <p className="text-label-sm text-on-surface-variant">Pilih berkas template yang sudah diisi untuk dipratinjau dan diimpor</p>
+                  </div>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls"
+                    className="hidden"
+                    ref={fileInputRef}
+                    onChange={handleFileUpload}
+                    disabled={isImporting}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isImporting}
+                    className="flex items-center gap-2 bg-surface-container-lowest border border-outline text-primary px-3.5 py-2 rounded-lg text-label-md font-medium shadow-sm hover:bg-surface-container transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">upload_file</span>
+                    {selectedImportFileName ? 'Ganti File' : 'Pilih File (.xlsx)'}
+                  </button>
+                </div>
+
+                {selectedImportFileName && parseResult && (
+                  <div className="rounded-lg bg-surface-container-lowest border border-outline-variant/40 p-3 flex flex-col gap-2 text-label-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-on-surface truncate">{selectedImportFileName}</span>
+                      <span className="font-semibold text-primary shrink-0">
+                        {parseResult.newProducts.length + parseResult.updatedProducts.length} / {parseResult.totalRows} baris siap impor
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-4 text-on-surface-variant">
+                      <span>Produk Baru: <strong className="text-primary">{parseResult.newProducts.length}</strong></span>
+                      <span>Produk Lama (Update): <strong className="text-secondary">{parseResult.updatedProducts.length}</strong></span>
+                    </div>
+                    {(parseResult.unmatchedCategories?.length ?? 0) > 0 && (
+                      <div className="bg-amber-50 border border-amber-300 rounded-md p-2 text-amber-900 text-xs">
+                        <span className="font-medium">{parseResult.unmatchedCategories!.length} kategori belum terdaftar (dilewati):</span>{' '}
+                        {parseResult.unmatchedCategories!.join(', ')}
+                      </div>
+                    )}
+                    {parseResult.newProducts.length + parseResult.updatedProducts.length === 0 && (
+                      <div className="text-amber-700 text-xs font-medium">
+                        Tidak ada baris produk valid yang siap diimpor dari file ini.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isImporting && importProgress && (
+                  <div className="bg-primary/5 border border-primary/20 rounded-lg p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-label-sm font-medium text-primary">
+                      <span>
+                        Menyimpan batch {importProgress.currentBatch}/{importProgress.totalBatches} ({importProgress.processedCount} / {importProgress.totalCount} produk)...
+                      </span>
+                      <span>
+                        {Math.round((importProgress.processedCount / Math.max(1, importProgress.totalCount)) * 100)}%
+                      </span>
+                    </div>
+                    <div className="w-full h-2 bg-surface-container-highest rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-primary transition-all duration-200"
+                        style={{
+                          width: `${Math.min(100, Math.round((importProgress.processedCount / Math.max(1, importProgress.totalCount)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="p-5 border-t border-outline-variant/30 flex flex-wrap items-center justify-between gap-3 bg-surface-container-lowest">
+              <button
+                type="button"
+                onClick={closeTemplateImportModal}
+                disabled={isImporting}
+                className="px-5 py-2.5 rounded-lg text-primary font-label-lg hover:bg-primary/5 transition-colors disabled:opacity-50"
+              >
+                Tutup
+              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await exportProductTemplate(categories);
+                  }}
+                  disabled={isImporting}
+                  className="flex items-center gap-2 bg-surface-container-lowest border border-outline text-primary px-4 py-2.5 rounded-lg font-label-lg shadow-sm hover:bg-surface-container-low transition-colors disabled:opacity-50"
+                >
+                  <span className="material-symbols-outlined text-[18px]">download</span>
+                  Download Template (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleImportConfirm}
+                  disabled={
+                    isImporting ||
+                    !parseResult ||
+                    parseResult.newProducts.length + parseResult.updatedProducts.length === 0
+                  }
+                  className="flex items-center gap-2 bg-primary text-on-primary px-5 py-2.5 rounded-lg font-label-lg shadow hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:bg-surface-container-highest disabled:text-outline"
+                >
+                  {isImporting ? (
+                    <>
+                      <span className="material-symbols-outlined text-[18px] animate-spin">refresh</span>
+                      Mengimpor...
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-[18px]">upload_file</span>
+                      Import Produk (.xlsx)
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Reset Barang Inventory */}
+      {isResetModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+          <div className="bg-surface rounded-2xl w-full max-w-md overflow-hidden shadow-lg border border-outline-variant/30 flex flex-col">
+            <div className="p-6 border-b border-outline-variant/30 flex items-center gap-3 bg-surface-container-lowest">
+              <span className="material-symbols-outlined text-error text-[28px]">restart_alt</span>
+              <div>
+                <h2 className="text-title-lg font-title-lg text-on-surface">Reset Barang Inventory</h2>
+                <p className="text-label-sm text-on-surface-variant mt-0.5">Pilih jenis reset untuk {products.length} produk</p>
+              </div>
+            </div>
+
+            <div className="p-6 flex flex-col gap-3">
+              <label
+                className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                  resetMode === 'zero_stock'
+                    ? 'border-primary bg-primary/5'
+                    : 'border-outline-variant/50 hover:bg-surface-container-low'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="resetMode"
+                  value="zero_stock"
+                  checked={resetMode === 'zero_stock'}
+                  onChange={() => setResetMode('zero_stock')}
+                  className="mt-1"
+                />
+                <div>
+                  <p className="font-medium text-body-md text-on-surface">Reset Stok Menjadi 0</p>
+                  <p className="text-label-sm text-on-surface-variant mt-0.5">
+                    Mengubah stok seluruh barang menjadi 0. Daftar produk, SKU, harga, dan kategori tetap dipertahankan.
+                  </p>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                  resetMode === 'delete_all'
+                    ? 'border-error bg-error/5'
+                    : 'border-outline-variant/50 hover:bg-surface-container-low'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="resetMode"
+                  value="delete_all"
+                  checked={resetMode === 'delete_all'}
+                  onChange={() => setResetMode('delete_all')}
+                  className="mt-1"
+                />
+                <div>
+                  <p className="font-medium text-body-md text-error">Hapus Seluruh Barang di Katalog</p>
+                  <p className="text-label-sm text-on-surface-variant mt-0.5">
+                    Menghapus semua data produk dari inventory. Hanya dapat dilakukan jika produk tidak terikat riwayat transaksi.
+                  </p>
+                </div>
+              </label>
+
+              {resetMode === 'delete_all' && (
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <label className="text-label-sm font-medium text-error">
+                    Ketik <code className="font-mono font-bold">RESET INVENTORY</code> untuk konfirmasi:
+                  </label>
+                  <input
+                    type="text"
+                    value={resetConfirmText}
+                    onChange={(e) => setResetConfirmText(e.target.value)}
+                    placeholder="RESET INVENTORY"
+                    className="w-full px-3 py-2 rounded-lg border border-error/40 bg-surface text-body-md text-on-surface outline-none focus:border-error"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="p-5 border-t border-outline-variant/30 flex items-center justify-end gap-3 bg-surface-container-lowest">
+              <button
+                type="button"
+                onClick={() => setIsResetModalOpen(false)}
+                disabled={isResettingInventory}
+                className="px-5 py-2.5 rounded-lg text-primary font-label-lg hover:bg-primary/5 transition-colors disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleResetInventory}
+                disabled={
+                  isResettingInventory ||
+                  (resetMode === 'delete_all' && resetConfirmText.trim().toUpperCase() !== 'RESET INVENTORY')
+                }
+                className={`flex items-center gap-2 px-5 py-2.5 rounded-lg font-label-lg shadow transition-colors disabled:opacity-50 ${
+                  resetMode === 'delete_all'
+                    ? 'bg-error text-white hover:bg-error/90'
+                    : 'bg-primary text-on-primary hover:bg-primary/90'
+                }`}
+              >
+                {isResettingInventory ? 'Memproses...' : resetMode === 'delete_all' ? 'Hapus Semua Barang' : 'Reset Stok ke 0'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
     </AdminLayout>
   );
 }

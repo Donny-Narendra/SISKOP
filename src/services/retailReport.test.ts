@@ -535,7 +535,7 @@ describe('Retail Report Service', () => {
       expect(stock.items[0].valuasiAset).toBe(1000000000);
     });
 
-    it('should request range(0, 9999), exclude inactive products, and fallback when is_active column is absent', async () => {
+    it('should request paged range(0, 999), exclude inactive products, and fallback when is_active column is absent', async () => {
       const rangeMock = vi.fn().mockReturnThis();
       let callCount = 0;
 
@@ -574,7 +574,7 @@ describe('Retail Report Service', () => {
 
       const stock = await getStockValuation();
 
-      expect(rangeMock).toHaveBeenCalledWith(0, 9999);
+      expect(rangeMock).toHaveBeenCalledWith(0, 999);
       expect(callCount).toBe(2);
       expect(stock.items).toHaveLength(1);
       expect(stock.items[0].id).toBe('p-active-zero');

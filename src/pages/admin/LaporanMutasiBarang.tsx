@@ -517,7 +517,11 @@ export default function LaporanMutasiBarang() {
                 <span className="text-xs font-normal text-slate-500">pcs</span>
               </div>
               <div className="text-xs text-slate-500 font-medium mt-1">
-                {kpi.netPerubahan >= 0 ? 'Arus Bersih: Surplus Akumulasi' : 'Arus Bersih: Berkurang'}
+                {kpi.netPerubahan > 0
+                  ? 'Arus Bersih: Bertambah'
+                  : kpi.netPerubahan < 0
+                  ? 'Arus Bersih: Berkurang'
+                  : 'Arus Bersih: Seimbang'}
               </div>
             </div>
           </div>

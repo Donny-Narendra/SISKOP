@@ -18,19 +18,28 @@ import {
   Clock,
   CheckCircle2,
   Receipt,
-  X
+  X,
+  Upload,
+  Download
 } from 'lucide-react';
 import {
   getEndOfDayReport,
   getFastMovingProducts,
   getStockValuation,
   getShiftReconciliationReport,
+  importHistoricalSalesBatch,
   type EndOfDayReport,
   type FastMovingProduct,
   type StockValuation,
-  type CashierShift
+  type CashierShift,
+  type HistoricalSalesImportProgress
 } from '../../../services/retail-report.service';
 import { exportRetailToExcel, exportRetailReportToPdf, exportSalesLogToExcel } from '../../../utils/retailExporter';
+import {
+  parseHistoricalSalesExcel,
+  downloadHistoricalSalesTemplate,
+  type ParsedHistoricalSalesResult
+} from '../../../utils/retailImporter';
 import { getKoperasiProfile, KoperasiProfile, DEFAULT_KOPERASI_PROFILE } from '../../../services/settingsService';
 import { useFeedback } from '../../../context/FeedbackContext';
 
@@ -166,6 +175,16 @@ export default function LaporanRetail() {
   const [isExportingSalesExcel, setIsExportingSalesExcel] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Import Excel Riwayat Penjualan state
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [parsedImportData, setParsedImportData] = useState<ParsedHistoricalSalesResult | null>(null);
+  const [importFileName, setImportFileName] = useState('');
+  const [isParsingImport, setIsParsingImport] = useState(false);
+  const [isImportingSales, setIsImportingSales] = useState(false);
+  const [syncImportToCashFlow, setSyncImportToCashFlow] = useState(false);
+  const [importProgress, setImportProgress] = useState<HistoricalSalesImportProgress | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
   // Pagination for out-of-stock products table
   const [outOfStockPage, setOutOfStockPage] = useState<number>(1);
   const [outOfStockPageSize, setOutOfStockPageSize] = useState<number>(10);
@@ -273,6 +292,78 @@ export default function LaporanRetail() {
       showToast(err?.message || 'Gagal mengekspor log transaksi ke Excel.', 'error');
     } finally {
       setIsExportingSalesExcel(false);
+    }
+  };
+
+  const handleOpenImportModal = () => {
+    setParsedImportData(null);
+    setImportFileName('');
+    setImportError(null);
+    setImportProgress(null);
+    setSyncImportToCashFlow(false);
+    setIsImportModalOpen(true);
+  };
+
+  const handleCloseImportModal = () => {
+    if (isImportingSales) return;
+    setIsImportModalOpen(false);
+  };
+
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsParsingImport(true);
+    setImportError(null);
+    setParsedImportData(null);
+    setImportFileName(file.name);
+
+    try {
+      const parsed = await parseHistoricalSalesExcel(file);
+      setParsedImportData(parsed);
+    } catch (err: any) {
+      setImportError(err?.message || 'Gagal membaca file Excel. Pastikan format sesuai template.');
+    } finally {
+      setIsParsingImport(false);
+    }
+  };
+
+  const handleConfirmImportSales = async () => {
+    if (!parsedImportData || parsedImportData.invoices.length === 0 || isImportingSales) return;
+
+    setIsImportingSales(true);
+    setImportError(null);
+    setImportProgress({
+      stage: 'products',
+      stageLabel: 'Memulai proses impor...',
+      processedRows: 0,
+      totalRows: parsedImportData.totalItemRows,
+      currentBatch: 0,
+      totalBatches: Math.ceil(parsedImportData.invoices.length / 100),
+    });
+
+    try {
+      const result = await importHistoricalSalesBatch(
+        parsedImportData.invoices,
+        { syncToCashFlow: syncImportToCashFlow },
+        (prog) => setImportProgress(prog)
+      );
+
+      showToast(
+        `Impor berhasil: ${result.importedInvoices.toLocaleString('id-ID')} nota (${result.importedItems.toLocaleString('id-ID')} baris item) disimpan.`,
+        'success'
+      );
+      setIsImportModalOpen(false);
+      setParsedImportData(null);
+      await loadRetailReport(false);
+    } catch (err: any) {
+      console.error('Error importing historical sales:', err);
+      const msg = err?.message || 'Gagal mengimpor riwayat penjualan.';
+      setImportError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsImportingSales(false);
     }
   };
   const handlePrintPDF = async () => {
@@ -572,10 +663,18 @@ export default function LaporanRetail() {
                       <ShoppingCart className="w-4 h-4 text-[#0D9488]" />
                       Log Transaksi Penjualan
                     </h3>
-                    <div className="flex items-center gap-3">
-                      <span className="text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="text-xs text-slate-500 mr-1">
                         {eodData?.transactions.length ?? 0} record ditemukan
                       </span>
+                      <button
+                        type="button"
+                        onClick={handleOpenImportModal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D9488] hover:bg-[#0B7A70] text-white text-xs font-semibold transition-colors shadow-xs cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Import Excel (.xlsx)</span>
+                      </button>
                       <button
                         type="button"
                         onClick={handleExportSalesLogExcel}
@@ -1082,6 +1181,208 @@ export default function LaporanRetail() {
                 }
               }
             `}} />
+          </div>
+        )}
+
+        {/* ═══════════════════════════════════════
+            MODAL: IMPORT RIWAYAT PENJUALAN (.XLSX)
+        ═══════════════════════════════════════ */}
+        {isImportModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 print:hidden">
+            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]">
+              {/* Header */}
+              <div className="px-6 py-4 border-b border-slate-200 bg-[#F8FAFC] flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#0D9488]/10 text-[#0D9488] flex items-center justify-center">
+                    <FileSpreadsheet className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-semibold text-[#0F2942] text-base">
+                      Import Riwayat Penjualan (.xlsx)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Mendukung skala 5.000+ baris transaksi secara bertahap
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseImportModal}
+                  disabled={isImportingSales}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                  title="Tutup"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="p-6 space-y-4 overflow-y-auto text-sm">
+                {/* Template info & download */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-700">
+                      Format 7 Kolom Wajib / Pendukung
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => downloadHistoricalSalesTemplate()}
+                      disabled={isImportingSales}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-medium transition disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#0D9488]" />
+                      <span>Download Template (.xlsx)</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed font-mono bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    sku, name, no. nota, sale date, Sale Quantity, sale price, buy price
+                  </p>
+                </div>
+
+                {/* File input */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+                    Pilih File Excel (.xlsx)
+                  </label>
+                  <label className={`flex flex-col items-center justify-center border-2 border-dashed rounded-xl p-5 transition ${
+                    isImportingSales
+                      ? 'border-slate-200 bg-slate-50 cursor-not-allowed opacity-60'
+                      : 'border-slate-300 hover:border-[#0D9488] bg-white cursor-pointer'
+                  }`}>
+                    <Upload className="w-6 h-6 text-[#0D9488] mb-1.5" />
+                    <span className="text-xs font-medium text-slate-700">
+                      {isParsingImport
+                        ? 'Membaca & mengelompokkan baris Excel...'
+                        : importFileName || 'Klik untuk memilih file .xlsx / .xls / .csv'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      onChange={handleImportFileChange}
+                      disabled={isImportingSales || isParsingImport}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {/* Error */}
+                {importError && (
+                  <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl p-3 text-xs flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{importError}</span>
+                  </div>
+                )}
+
+                {/* Parsed summary */}
+                {parsedImportData && (
+                  <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-4 space-y-2.5">
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-slate-600">Total Baris Item</span>
+                      <span className="font-bold text-[#0F2942]">
+                        {parsedImportData.totalItemRows.toLocaleString('id-ID')} baris
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-slate-600">Total Nomor Nota</span>
+                      <span className="font-bold text-[#0F2942]">
+                        {parsedImportData.totalInvoices.toLocaleString('id-ID')} nota
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-slate-600">Rentang Tanggal</span>
+                      <span className="font-semibold text-slate-800">
+                        {parsedImportData.minDate} s/d {parsedImportData.maxDate}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center text-xs border-t border-emerald-200/80 pt-2">
+                      <span className="text-slate-700 font-medium">Total Nilai Penjualan</span>
+                      <span className="font-bold text-[#0D9488] text-sm">
+                        {formatRp(parsedImportData.totalOmzet)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Cash flow checkbox */}
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={syncImportToCashFlow}
+                    onChange={(e) => setSyncImportToCashFlow(e.target.checked)}
+                    disabled={isImportingSales}
+                    className="mt-0.5 rounded border-slate-300 text-[#0D9488] focus:ring-[#0D9488]"
+                  />
+                  <div className="text-xs">
+                    <div className="font-medium text-slate-800">
+                      Catat juga sebagai Kas Masuk di Arus Kas Keuangan (Cash Flow)
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Catatan: Stok fisik gudang saat ini tidak akan dipotong karena data merupakan penjualan historis.
+                    </div>
+                  </div>
+                </label>
+
+                {/* Live Progress Bar */}
+                {isImportingSales && importProgress && (
+                  <div className="bg-[#0D9488]/5 border border-[#0D9488]/25 rounded-xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#0D9488]">
+                      <span className="truncate pr-2">{importProgress.stageLabel}</span>
+                      <span>
+                        {Math.min(
+                          100,
+                          Math.round(
+                            (importProgress.processedRows / Math.max(1, importProgress.totalRows)) * 100
+                          )
+                        )}%
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#0D9488] transition-all duration-150"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round(
+                              (importProgress.processedRows / Math.max(1, importProgress.totalRows)) * 100
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Footer */}
+              <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCloseImportModal}
+                  disabled={isImportingSales}
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed transition"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmImportSales}
+                  disabled={!parsedImportData || isImportingSales || isParsingImport}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0B7A70] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold transition shadow-sm cursor-pointer"
+                >
+                  {isImportingSales ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Mengimpor...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Mulai Import Data</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
