@@ -70,6 +70,7 @@ describe('Sidebar Nested Accordion Navigation Hierarchy', () => {
     expect(allHrefs).toContain('/admin/approval');
     expect(allHrefs).toContain('/admin/loan-matrix');
     expect(allHrefs).toContain('/admin/laporan-pinjaman-lunas');
+    expect(allHrefs).toContain('/admin/gagal-debet');
     expect(allHrefs).toContain('/admin/import-gaji');
     expect(allHrefs).toContain('/admin/batch-update');
     expect(allHrefs).toContain('/admin/clearance');
@@ -84,6 +85,7 @@ describe('Sidebar Nested Accordion Navigation Hierarchy', () => {
 
   it('auto-detects the active parent group from pathname', () => {
     expect(findActiveGroupId('/admin/approval')).toBe('pinjaman');
+    expect(findActiveGroupId('/admin/gagal-debet')).toBe('pinjaman');
     expect(findActiveGroupId('/admin/kasir')).toBe('retail');
     expect(findActiveGroupId('/admin/rekening-koran-simpanan')).toBe('simpanan');
     expect(findActiveGroupId('/admin/clearance')).toBe('gaji');

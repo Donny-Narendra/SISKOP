@@ -36,6 +36,7 @@ import {
   ShieldAlert,
   ClipboardCheck,
   CalendarCheck2,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   scanAllOrphanRecords,
@@ -161,6 +162,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: 'Approval Pinjaman', icon: CheckSquare, href: '/admin/approval', adminOnly: true },
       { label: 'Matriks Pinjaman', icon: BarChart, href: '/admin/loan-matrix' },
       { label: 'Laporan Pinjaman Lunas', icon: CheckCircle2, href: '/admin/laporan-pinjaman-lunas' },
+      { label: 'Gagal Debet', icon: AlertTriangle, href: '/admin/gagal-debet' },
     ],
   },
   {

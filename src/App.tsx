@@ -37,6 +37,7 @@ import MonthlyClosing from './pages/admin/MonthlyClosing';
 import TutupBuku from './pages/admin/TutupBuku';
 import PengaturanKoperasi from './pages/admin/PengaturanKoperasi';
 import PengaturanKasir from './pages/admin/PengaturanKasir';
+import GagalDebet from './pages/admin/GagalDebet';
 import { FeedbackProvider } from './context/FeedbackContext';
 
 function RedirectToKasir() {
@@ -376,6 +377,15 @@ export default function App() {
               <RekeningKoranSimpanan />
             </ProtectedRoute>
           } 
+        />
+
+        <Route
+          path="/admin/gagal-debet"
+          element={
+            <ProtectedRoute>
+              <GagalDebet />
+            </ProtectedRoute>
+          }
         />
         
         {/* Fallback routing */}

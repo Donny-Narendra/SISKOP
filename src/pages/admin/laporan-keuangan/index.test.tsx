@@ -5543,4 +5543,9 @@ describe('getShuEstimation Full Pagination & ID Chunking', () => {
       }
     }
   });
+
+  it('normalizes TALANGAN_GAGAL_DEBET and PELUNASAN_GAGAL_DEBET category badges', () => {
+    expect(getNormalizedCategoryLabel('TALANGAN_GAGAL_DEBET')).toBe('Talangan Gagal Debet');
+    expect(getNormalizedCategoryLabel('PELUNASAN_GAGAL_DEBET')).toBe('Pelunasan Gagal Debet');
+  });
 });

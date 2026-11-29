@@ -1,0 +1,397 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  getAllFailedDebits,
+  computeFailedDebitSummary,
+  recordOrTopupFailedDebit,
+  recordFailedDebitPayment,
+  getFailedDebitHistory,
+  type FailedDebitRecord,
+} from './failedDebitService';
+import { supabase } from '../lib/supabaseClient';
+
+vi.mock('../lib/supabaseClient', () => ({
+  supabase: {
+    from: vi.fn(),
+  },
+}));
+
+interface MockDbState {
+  anggota: any[];
+  failed_debits: any[];
+  failed_debit_transactions: any[];
+  cash_flow: any[];
+}
+
+function createInMemorySupabaseMock(initial?: Partial<MockDbState>) {
+  const db: MockDbState = {
+    anggota: initial?.anggota ?? [
+      { id: 'mem-1', nrp: '112233', nama: 'Budi Santoso', tanggal_lahir: '1985-04-12' },
+      { id: 'mem-2', nrp: '445566', nama: 'Siti Aminah', tanggal_lahir: '1990-08-20' },
+    ],
+    failed_debits: initial?.failed_debits ?? [],
+    failed_debit_transactions: initial?.failed_debit_transactions ?? [],
+    cash_flow: initial?.cash_flow ?? [],
+  };
+
+  let idSeq = 1;
+  const nextId = (prefix: string) => `${prefix}-${idSeq++}`;
+
+  (supabase.from as any).mockImplementation((table: keyof MockDbState) => {
+    const applySelectRelation = (row: any) => {
+      if (table === 'failed_debits') {
+        const member = db.anggota.find((m) => m.id === row.member_id) || null;
+        const txs = db.failed_debit_transactions.filter((t) => t.failed_debit_id === row.id);
+        return { ...row, anggota: member, transactions: txs };
+      }
+      return { ...row };
+    };
+
+    const buildQueryChain = (initialRows: any[]) => {
+      let rows = [...initialRows];
+      const filters: Array<(r: any) => boolean> = [];
+      const orderSpecs: Array<{ col: string; ascending: boolean }> = [];
+
+      const execute = () => {
+        let out = rows.filter((r) => filters.every((fn) => fn(r))).map(applySelectRelation);
+        if (orderSpecs.length > 0) {
+          out.sort((a, b) => {
+            for (const spec of orderSpecs) {
+              const av = String(a[spec.col] ?? '');
+              const bv = String(b[spec.col] ?? '');
+              const cmp = av.localeCompare(bv);
+              if (cmp !== 0) return spec.ascending ? cmp : -cmp;
+            }
+            return 0;
+          });
+        }
+        return out;
+      };
+
+      const chain: any = {
+        eq(col: string, val: any) {
+          filters.push((r) => r[col] === val);
+          return chain;
+        },
+        order(col: string, opts?: { ascending?: boolean }) {
+          orderSpecs.push({ col, ascending: opts?.ascending !== false });
+          return chain;
+        },
+        range: async (from: number, to: number) => {
+          const out = execute();
+          return { data: out.slice(from, to + 1), error: null };
+        },
+        maybeSingle: async () => {
+          const out = execute();
+          return { data: out[0] ?? null, error: null };
+        },
+        single: async () => {
+          const out = execute();
+          if (!out[0]) {
+            return { data: null, error: { message: 'Row not found' } };
+          }
+          return { data: out[0], error: null };
+        },
+        then: (resolve: any, reject: any) => {
+          return Promise.resolve({ data: execute(), error: null }).then(resolve, reject);
+        },
+      };
+      return chain;
+    };
+
+    return {
+      select: (_cols?: string) => buildQueryChain(db[table] || []),
+      insert: (payload: any) => {
+        const items = Array.isArray(payload) ? payload : [payload];
+        const inserted = items.map((item) => {
+          const row = {
+            id: item.id || nextId(table),
+            created_at: item.created_at || new Date().toISOString(),
+            updated_at: item.updated_at || new Date().toISOString(),
+            ...item,
+          };
+          db[table].push(row);
+          return { ...row };
+        });
+
+        const resultObj = {
+          data: inserted,
+          error: null,
+          select: (_cols?: string) => ({
+            single: async () => ({ data: inserted[0], error: null }),
+          }),
+          then: (resolve: any, reject: any) =>
+            Promise.resolve({ data: inserted, error: null }).then(resolve, reject),
+        };
+        return resultObj;
+      },
+      update: (patch: Record<string, any>) => {
+        const filters: Array<(r: any) => boolean> = [];
+        const updChain: any = {
+          eq(col: string, val: any) {
+            filters.push((r) => r[col] === val);
+            return updChain;
+          },
+          select: (_cols?: string) => ({
+            single: async () => {
+              const target = db[table].find((r) => filters.every((fn) => fn(r)));
+              if (!target) return { data: null, error: { message: 'Not found' } };
+              Object.assign(target, patch);
+              return { data: { ...target }, error: null };
+            },
+          }),
+        };
+        return updChain;
+      },
+    };
+  });
+
+  return db;
+}
+
+describe('failedDebitService', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('creates a new failed debit account (disbursement) and records cash_flow out', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const result = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 500000,
+      txDate: '2026-11-29',
+      description: 'Talangan Angsuran Simpanan & Pihak Luar',
+      userId: 'admin-1',
+    });
+
+    expect(result.mode).toBe('created');
+    expect(result.cashFlowRecorded).toBe(true);
+    expect(result.record.total_principal).toBe(500000);
+    expect(result.record.total_paid).toBe(0);
+    expect(result.record.remaining_balance).toBe(500000);
+    expect(result.record.status).toBe('active');
+    expect(result.transaction.tx_type).toBe('disbursement');
+    expect(result.transaction.balance_after).toBe(500000);
+
+    expect(db.failed_debits).toHaveLength(1);
+    expect(db.failed_debit_transactions).toHaveLength(1);
+    expect(db.cash_flow).toHaveLength(1);
+    expect(db.cash_flow[0]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 500000,
+      reference_id: result.record.id,
+    });
+    expect(db.cash_flow[0].description).toContain('112233 - Budi Santoso');
+  });
+
+  it('accumulates top-up into existing active account without creating a duplicate active row', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const first = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 500000,
+      txDate: '2026-11-01',
+      description: 'Talangan Angsuran Simpanan',
+    });
+
+    const second = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 250000,
+      txDate: '2026-11-15',
+      description: 'Tambahan Talangan Bulan Berikutnya',
+    });
+
+    expect(second.mode).toBe('topup');
+    expect(second.record.id).toBe(first.record.id);
+    expect(second.record.total_principal).toBe(750000);
+    expect(second.record.remaining_balance).toBe(750000);
+    expect(second.transaction.tx_type).toBe('topup');
+    expect(second.transaction.balance_after).toBe(750000);
+
+    expect(db.failed_debits).toHaveLength(1);
+    expect(db.failed_debit_transactions).toHaveLength(2);
+    expect(db.cash_flow).toHaveLength(2);
+  });
+
+  it('records note-only adjustment (amount = 0) on active account without cash_flow entry', async () => {
+    const db = createInMemorySupabaseMock();
+
+    await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 400000,
+      txDate: '2026-11-01',
+      description: 'Talangan Awal',
+    });
+
+    const noteRes = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 0,
+      txDate: '2026-11-10',
+      description: 'Catatan: anggota minta penjadwalan ulang bulan depan',
+    });
+
+    expect(noteRes.mode).toBe('note_adjustment');
+    expect(noteRes.transaction.tx_type).toBe('note_adjustment');
+    expect(noteRes.transaction.amount).toBe(0);
+    expect(noteRes.transaction.balance_after).toBe(400000);
+    expect(noteRes.cashFlowRecorded).toBe(false);
+    expect(db.cash_flow).toHaveLength(1);
+  });
+
+  it('skips cash_flow out when recordCashOut is false', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const res = await recordOrTopupFailedDebit({
+      memberId: 'mem-2',
+      amount: 300000,
+      txDate: '2026-11-05',
+      description: 'Saldo historis gagal debet',
+      recordCashOut: false,
+    });
+
+    expect(res.mode).toBe('created');
+    expect(res.cashFlowRecorded).toBe(false);
+    expect(db.cash_flow).toHaveLength(0);
+  });
+
+  it('processes partial payments and transitions to paid_off when remaining reaches 0', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const created = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 750000,
+      txDate: '2026-11-01',
+      description: 'Talangan Pinjaman',
+    });
+
+    const pay1 = await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 300000,
+      paymentDate: '2026-11-12',
+      paymentMethod: 'tunai',
+      notes: 'Cicilan 1',
+    });
+
+    expect(pay1.isPaidOff).toBe(false);
+    expect(pay1.receiptNumber).toMatch(/^KW-GD-\d{6}$/);
+    expect(pay1.record.total_paid).toBe(300000);
+    expect(pay1.record.remaining_balance).toBe(450000);
+    expect(pay1.record.status).toBe('active');
+    expect(pay1.cashFlowRecorded).toBe(true);
+
+    const pay2 = await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 450000,
+      paymentDate: '2026-11-20',
+      paymentMethod: 'transfer',
+    });
+
+    expect(pay2.isPaidOff).toBe(true);
+    expect(pay2.record.total_paid).toBe(750000);
+    expect(pay2.record.remaining_balance).toBe(0);
+    expect(pay2.record.status).toBe('paid_off');
+
+    const inflowEntries = db.cash_flow.filter((c) => c.direction === 'in');
+    expect(inflowEntries).toHaveLength(2);
+    expect(inflowEntries[0].category).toBe('PELUNASAN_GAGAL_DEBET');
+    expect(inflowEntries[1].category).toBe('PELUNASAN_GAGAL_DEBET');
+
+    const history = await getFailedDebitHistory(created.record.id);
+    expect(history).toHaveLength(3);
+    expect(history.map((h) => h.tx_type)).toEqual(['disbursement', 'payment', 'payment']);
+    expect(history.map((h) => h.balance_after)).toEqual([750000, 450000, 0]);
+  });
+
+  it('rejects invalid inputs and overpayments', async () => {
+    const db = createInMemorySupabaseMock();
+
+    await expect(
+      recordOrTopupFailedDebit({
+        memberId: 'mem-1',
+        amount: 0,
+        txDate: '2026-11-29',
+        description: 'Harus gagal karena belum ada akun aktif',
+      })
+    ).rejects.toThrow(/lebih besar dari Rp 0/i);
+
+    const created = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 200000,
+      txDate: '2026-11-29',
+      description: 'Talangan',
+    });
+
+    await expect(
+      recordFailedDebitPayment({
+        failedDebitId: created.record.id,
+        amount: 0,
+        paymentDate: '2026-11-29',
+        paymentMethod: 'tunai',
+      })
+    ).rejects.toThrow(/lebih besar dari Rp 0/i);
+
+    await expect(
+      recordFailedDebitPayment({
+        failedDebitId: created.record.id,
+        amount: 250000,
+        paymentDate: '2026-11-29',
+        paymentMethod: 'tunai',
+      })
+    ).rejects.toThrow(/melebihi sisa hutang/i);
+
+    // Bayar lunas lalu pastikan pembayaran ulang ditolak
+    await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 200000,
+      paymentDate: '2026-11-29',
+      paymentMethod: 'tunai',
+    });
+
+    await expect(
+      recordFailedDebitPayment({
+        failedDebitId: created.record.id,
+        amount: 10000,
+        paymentDate: '2026-11-30',
+        paymentMethod: 'tunai',
+      })
+    ).rejects.toThrow(/sudah berstatus lunas/i);
+
+    const allList = await getAllFailedDebits('all');
+    expect(allList).toHaveLength(1);
+    expect(allList[0].anggota?.nama).toBe('Budi Santoso');
+    expect(db.failed_debits[0].status).toBe('paid_off');
+  });
+
+  it('computes KPI summary accurately', () => {
+    const sample: FailedDebitRecord[] = [
+      {
+        id: '1',
+        member_id: 'm1',
+        total_principal: 750000,
+        total_paid: 300000,
+        remaining_balance: 450000,
+        status: 'active',
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: '2',
+        member_id: 'm2',
+        total_principal: 500000,
+        total_paid: 500000,
+        remaining_balance: 0,
+        status: 'paid_off',
+        created_at: '',
+        updated_at: '',
+      },
+    ];
+
+    expect(computeFailedDebitSummary(sample)).toEqual({
+      totalActiveBalance: 450000,
+      activeMemberCount: 1,
+      totalPaidAmount: 800000,
+      paidOffCount: 1,
+    });
+  });
+});

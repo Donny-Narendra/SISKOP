@@ -233,6 +233,12 @@ const KATEGORI_BADGE: Record<string, { bg: string; text: string; label: string }
   KOREKSI_TAHUN_LALU: { bg: 'bg-purple-50 border border-purple-200', text: 'text-purple-800', label: 'Koreksi Tahun Lalu (Pasca-RAT)' },
   koreksi_tahun_lalu: { bg: 'bg-purple-50 border border-purple-200', text: 'text-purple-800', label: 'Koreksi Tahun Lalu (Pasca-RAT)' },
   'Koreksi Tahun Lalu (Pasca-RAT)': { bg: 'bg-purple-50 border border-purple-200', text: 'text-purple-800', label: 'Koreksi Tahun Lalu (Pasca-RAT)' },
+  TALANGAN_GAGAL_DEBET: { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Talangan Gagal Debet' },
+  talangan_gagal_debet: { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Talangan Gagal Debet' },
+  'Talangan Gagal Debet': { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Talangan Gagal Debet' },
+  PELUNASAN_GAGAL_DEBET: { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Gagal Debet' },
+  pelunasan_gagal_debet: { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Gagal Debet' },
+  'Pelunasan Gagal Debet': { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Gagal Debet' },
   beban_operasional: { bg: 'bg-red-50', text: 'text-red-800', label: 'Beban Operasional' },
 };
 
