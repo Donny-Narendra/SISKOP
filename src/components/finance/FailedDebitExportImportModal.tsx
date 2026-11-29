@@ -73,7 +73,7 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
   const [activeTab, setActiveTab] = useState<ModalTab>('export');
 
   // Export states
-  const [exportScope, setExportScope] = useState<ExportScopeChoice>('current');
+  const [exportScope, setExportScope] = useState<ExportScopeChoice>('all');
   const [isExporting, setIsExporting] = useState<boolean>(false);
 
   // Import states
@@ -110,7 +110,7 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
 
   useEffect(() => {
     if (!isOpen) return;
-    setExportScope('current');
+    setExportScope('all');
     setSelectedFileName('');
     setParseError(null);
     setParsedResult(null);
@@ -364,6 +364,11 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                   {(
                     [
                       {
+                        id: 'all',
+                        title: 'Semua Data Gagal Debet (Aktif & Lunas)',
+                        desc: 'Seluruh rekening aktif maupun yang sudah lunas penuh',
+                      },
+                      {
                         id: 'current',
                         title: 'Sesuai Filter Halaman Saat Ini',
                         desc: `Mengikuti tab aktif: ${getStatusFilterLabel(currentStatusFilter)}`,
@@ -372,11 +377,6 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                         id: 'active',
                         title: 'Hanya Belum Lunas (Aktif)',
                         desc: 'Hanya rekening dengan sisa hutang talangan berjalan',
-                      },
-                      {
-                        id: 'all',
-                        title: 'Semua Data (Aktif & Lunas)',
-                        desc: 'Seluruh rekening aktif maupun yang sudah lunas penuh',
                       },
                     ] as const
                   ).map((opt) => {

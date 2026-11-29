@@ -98,8 +98,7 @@ describe('failedDebitExcelHelper', () => {
     ]);
 
     const wsSummary = wb.getWorksheet('Rekap_Gagal_Debet')!;
-    expect(wsSummary.getCell('A1').value).toBe('KOPERASI TEST');
-    const headerValues = wsSummary.getRow(5).values as unknown[];
+    const headerValues = wsSummary.getRow(1).values as unknown[];
     expect(headerValues.slice(1)).toEqual([
       'NO',
       'NRP',
@@ -111,14 +110,27 @@ describe('failedDebitExcelHelper', () => {
       'CATATAN TERAKHIR',
     ]);
 
-    // Row 6 & 7 = data, Row 8 = TOTAL
-    const totalRowValues = wsSummary.getRow(8).values as unknown[];
+    // Row 2 & 3 = data, Row 4 = TOTAL
+    const totalRowValues = wsSummary.getRow(4).values as unknown[];
     expect(totalRowValues[1]).toBe('TOTAL');
     expect(totalRowValues[4]).toBe(1050000);
     expect(totalRowValues[5]).toBe(550000);
     expect(totalRowValues[6]).toBe(500000);
 
     const wsHistory = wb.getWorksheet('Riwayat_Mutasi')!;
+    const historyHeaderValues = wsHistory.getRow(1).values as unknown[];
+    expect(historyHeaderValues.slice(1)).toEqual([
+      'NO',
+      'TANGGAL',
+      'NRP',
+      'NAMA ANGGOTA',
+      'JENIS MUTASI',
+      'NOMINAL (RP)',
+      'SALDO SESUDAH (RP)',
+      'METODE BAYAR',
+      'NO. KWITANSI',
+      'KETERANGAN',
+    ]);
     expect(wsHistory.rowCount).toBe(3); // header + 2 tx
     const histRow2 = wsHistory.getRow(3).values as unknown[];
     expect(histRow2[5]).toBe('Pembayaran');

@@ -5,7 +5,6 @@ import type {
   FailedDebitTransaction,
   FailedDebitTxType,
 } from '../services/failedDebitService';
-import { DEFAULT_KOPERASI_PROFILE } from '../services/settingsService';
 
 export interface FailedDebitExportTransactionRow extends FailedDebitTransaction {
   nrp: string;
@@ -155,8 +154,6 @@ export async function exportFailedDebitsToExcel(
   const {
     summaryRows,
     transactionRows,
-    statusLabel = 'Semua Data',
-    koperasiName = DEFAULT_KOPERASI_PROFILE.nama_koperasi,
     autoSave = true,
   } = options;
 
@@ -166,32 +163,11 @@ export async function exportFailedDebitsToExcel(
   wb.created = new Date();
 
   const todayYmd = getLocalTodayYmd();
-  const printDateDisplay = formatDateIdDisplay(todayYmd);
 
   // ── Sheet 1: Rekap_Gagal_Debet ───────────────────────────────────────────
   const wsSummary = wb.addWorksheet('Rekap_Gagal_Debet', {
     views: [{ showGridLines: true }],
   });
-
-  wsSummary.mergeCells('A1:H1');
-  const title1 = wsSummary.getCell('A1');
-  title1.value = koperasiName || DEFAULT_KOPERASI_PROFILE.nama_koperasi;
-  title1.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF0F172A' } };
-  title1.alignment = { horizontal: 'left', vertical: 'middle' };
-
-  wsSummary.mergeCells('A2:H2');
-  const title2 = wsSummary.getCell('A2');
-  title2.value = 'REKAPITULASI DANA TALANGAN GAGAL DEBET ANGGOTA';
-  title2.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF1E293B' } };
-  title2.alignment = { horizontal: 'left', vertical: 'middle' };
-
-  wsSummary.mergeCells('A3:H3');
-  const title3 = wsSummary.getCell('A3');
-  title3.value = `Filter Status: ${statusLabel} | Tanggal Cetak: ${printDateDisplay}`;
-  title3.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF475569' } };
-  title3.alignment = { horizontal: 'left', vertical: 'middle' };
-
-  wsSummary.addRow([]); // Row 4 kosong
 
   const summaryHeaderRow = wsSummary.addRow([
     'NO',

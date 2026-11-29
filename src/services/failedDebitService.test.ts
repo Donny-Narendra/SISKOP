@@ -441,6 +441,42 @@ describe('failedDebitService', () => {
     });
   });
 
+  it('exports all failed debit records (both active and paid_off) and all transactions when scope is all or omitted', async () => {
+    createInMemorySupabaseMock();
+
+    // Active record for mem-1
+    await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 400000,
+      txDate: '2026-11-01',
+      description: 'Talangan Aktif',
+    });
+
+    // Paid-off record for mem-2
+    const created2 = await recordOrTopupFailedDebit({
+      memberId: 'mem-2',
+      amount: 300000,
+      txDate: '2026-11-02',
+      description: 'Talangan Lunas',
+    });
+    await recordFailedDebitPayment({
+      failedDebitId: created2.record.id,
+      amount: 300000,
+      paymentDate: '2026-11-10',
+      paymentMethod: 'potong_gaji',
+      notes: 'Pelunasan Penuh',
+    });
+
+    const exportAllDefault = await getAllFailedDebitDataForExport();
+    expect(exportAllDefault.records).toHaveLength(2);
+    expect(exportAllDefault.records.map((r) => r.status).sort()).toEqual(['active', 'paid_off']);
+    expect(exportAllDefault.transactions).toHaveLength(3);
+
+    const exportAllExplicit = await getAllFailedDebitDataForExport('all');
+    expect(exportAllExplicit.records).toHaveLength(2);
+    expect(exportAllExplicit.transactions).toHaveLength(3);
+  });
+
   it('processes batch import sequentially with accumulation, cap on overpayment, and per-row error reporting', async () => {
     const db = createInMemorySupabaseMock();
     const progressCalls: Array<{ current: number; total: number; label: string }> = [];
