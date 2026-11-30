@@ -145,6 +145,10 @@ export default function ManajemenAnggota({
   initialSuspensionMember = null,
   initialLebaranRateMember = null,
 }: ManajemenAnggotaProps = {}) {
+  const isLocalhost =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+
   const { showToast } = useFeedback();
   const [anggotaList, setAnggotaList] = useState<Anggota[]>([]);
   const [loading, setLoading] = useState(true);
@@ -847,12 +851,19 @@ export default function ManajemenAnggota({
 
               <button
                 type="button"
+                disabled={!isLocalhost}
+                title={
+                  !isLocalhost
+                    ? 'Sementara dinonaktifkan di akses online (hanya aktif di localhost)'
+                    : 'Impor Saldo Simpanan (.xlsx)'
+                }
                 onClick={() => {
+                  if (!isLocalhost) return;
                   if (!initialSavingsDate) setInitialSavingsDate('2026-03-01');
                   setSavingsImportProgress(null);
                   setIsInitialSavingsModalOpen(true);
                 }}
-                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer shadow-xs"
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
                 <span>Impor Saldo Simpanan</span>
@@ -860,8 +871,17 @@ export default function ManajemenAnggota({
 
               <button
                 type="button"
-                onClick={() => setIsBulkLebaranModalOpen(true)}
-                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                disabled={!isLocalhost}
+                title={
+                  !isLocalhost
+                    ? 'Sementara dinonaktifkan di akses online (hanya aktif di localhost)'
+                    : 'Atur Tarif Lebaran Massal'
+                }
+                onClick={() => {
+                  if (!isLocalhost) return;
+                  setIsBulkLebaranModalOpen(true);
+                }}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Sliders className="w-3.5 h-3.5 shrink-0" />
                 <span>Atur Tarif Lebaran</span>
@@ -869,8 +889,17 @@ export default function ManajemenAnggota({
 
               <button
                 type="button"
-                onClick={handleOpenInitialLoansModal}
-                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                disabled={!isLocalhost}
+                title={
+                  !isLocalhost
+                    ? 'Sementara dinonaktifkan di akses online (hanya aktif di localhost)'
+                    : 'Impor Saldo Pinjaman (.xlsx)'
+                }
+                onClick={() => {
+                  if (!isLocalhost) return;
+                  handleOpenInitialLoansModal();
+                }}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
                 <span>Impor Saldo Pinjaman</span>
