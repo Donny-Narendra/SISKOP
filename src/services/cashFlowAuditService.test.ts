@@ -1854,6 +1854,7 @@ describe('cashFlowAuditService - getCashFlowReferenceBreakdown', () => {
       amount: 30000,
       reference_id: 'sale-missing-4',
       description: 'Penjualan Tunai (INV-1795078441004) — Pelanggan Umum (Rp 30.000)',
+      transaction_date: '2026-11-19',
       created_at: '2026-11-19T09:30:00.000Z',
     });
   });

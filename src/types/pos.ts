@@ -22,12 +22,14 @@ export interface PosCheckoutRpcPayload {
   p_paid_deposit: number;
   p_paid_credit: number;
   p_items: PosCheckoutItem[];
+  p_transaction_date?: string;
 }
 
 export interface PosCheckoutRpcResponse {
   success: boolean;
   sale_id?: string;
   sale_number?: string;
+  transaction_date?: string;
   message?: string;
 }
 

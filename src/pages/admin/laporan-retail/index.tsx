@@ -695,7 +695,7 @@ export default function LaporanRetail() {
                       <table className="w-full text-sm text-left">
                         <thead className="bg-white text-slate-500 text-xs uppercase font-semibold border-b border-[#CBD5E1]">
                           <tr>
-                            <th className="px-4 py-3">Waktu</th>
+                            <th className="px-4 py-3">Tgl Pembukuan / Waktu</th>
                             <th className="px-4 py-3">No. Nota</th>
                             <th className="px-4 py-3">Kasir</th>
                             <th className="px-4 py-3">Pembeli</th>
@@ -711,9 +711,39 @@ export default function LaporanRetail() {
                             const waktu = waktuSource
                               ? new Date(waktuSource).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
                               : '-';
+                            const txDateYmd = String(t.transaction_date || '').match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
+                            const createdLocalYmd = waktuSource
+                              ? (() => {
+                                  const d = new Date(waktuSource);
+                                  if (Number.isNaN(d.getTime())) return '';
+                                  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                                })()
+                              : '';
+                            const formattedTxDate = txDateYmd
+                              ? (() => {
+                                  const [y, m, d] = txDateYmd.split('-').map(Number);
+                                  return new Date(y, m - 1, d).toLocaleDateString('id-ID', {
+                                    day: '2-digit',
+                                    month: 'short',
+                                    year: 'numeric',
+                                  });
+                                })()
+                              : waktuSource
+                                ? new Date(waktuSource).toLocaleDateString('id-ID', {
+                                    day: '2-digit',
+                                    month: 'short',
+                                    year: 'numeric',
+                                  })
+                                : '-';
+                            const isBackdated = Boolean(txDateYmd && createdLocalYmd && txDateYmd !== createdLocalYmd);
                             return (
                               <tr key={t.id} className="hover:bg-slate-50">
-                                <td className="px-4 py-3 text-slate-500">{waktu}</td>
+                                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                                  <div className="font-medium text-slate-800">{formattedTxDate}</div>
+                                  <div className="text-[11px] text-slate-400">
+                                    {isBackdated ? `Diinput: ${formatDateTime(waktuSource)}` : `${waktu} WIB`}
+                                  </div>
+                                </td>
                                 <td className="px-4 py-3 font-mono text-xs">{t.sale_number}</td>
                                 <td className="px-4 py-3">{t.pengelola?.nama ?? '-'}</td>
                                 <td className="px-4 py-3">{t.anggota?.nama ?? 'Non-Anggota'}</td>

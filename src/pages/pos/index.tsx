@@ -442,6 +442,7 @@ export default function POSPage() {
     paidCredit: number;
     scheme: string;
     storeCreditTenor?: number;
+    transactionDate?: string;
   }) => {
     if (!activeShift) {
       showToast('Shift kasir belum aktif! Harap buka shift kasir terlebih dahulu.', 'error');
@@ -464,7 +465,8 @@ export default function POSPage() {
       paidDeposit: payload.paidDeposit,
       paidCredit: payload.paidCredit,
       paymentScheme: payload.scheme,
-      storeCreditTenor: payload.storeCreditTenor
+      storeCreditTenor: payload.storeCreditTenor,
+      transactionDate: payload.transactionDate,
     });
 
     if (res.success) {

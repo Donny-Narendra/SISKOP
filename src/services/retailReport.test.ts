@@ -125,7 +125,7 @@ describe('Retail Report Service', () => {
       expect(report.transactions).toHaveLength(0);
     });
 
-    it('should query using WIB (+07:00) date bounds, filter completed sales, fallback paid_cash for cash scheme, and populate completed_at', async () => {
+    it('should query using transaction_date bounds as primary, filter completed sales, fallback paid_cash for cash scheme, and populate completed_at', async () => {
       const gteMock = vi.fn().mockReturnThis();
       const lteMock = vi.fn().mockReturnThis();
       const eqMock = vi.fn().mockReturnThis();
@@ -144,6 +144,7 @@ describe('Retail Report Service', () => {
           sale_status: 'completed',
           cashier_id: 'user-1',
           member_id: null,
+          transaction_date: '2026-11-14',
           created_at: '2026-11-13T23:30:00.000Z', // 2026-11-14T06:30:00+07:00
         },
       ];
@@ -174,13 +175,72 @@ describe('Retail Report Service', () => {
       const report = await getEndOfDayReport('2026-11-14', '2026-11-14');
 
       expect(eqMock).toHaveBeenCalledWith('sale_status', 'completed');
-      expect(gteMock).toHaveBeenCalledWith('created_at', '2026-11-14T00:00:00+07:00');
-      expect(lteMock).toHaveBeenCalledWith('created_at', '2026-11-14T23:59:59.999+07:00');
+      expect(gteMock).toHaveBeenCalledWith('transaction_date', '2026-11-14');
+      expect(lteMock).toHaveBeenCalledWith('transaction_date', '2026-11-14');
       expect(report.totalOmzet).toBe(45000);
       expect(report.paidCash).toBe(45000);
       expect(report.transactions[0].paid_cash).toBe(45000);
+      expect(report.transactions[0].transaction_date).toBe('2026-11-14');
       expect(report.transactions[0].completed_at).toBe('2026-11-13T23:30:00.000Z');
       expect(report.transactions[0].pengelola?.nama).toBe('Kasir Pagi');
+    });
+
+    it('should fall back to WIB (+07:00) created_at bounds when transaction_date column is missing', async () => {
+      const gteCalls: any[] = [];
+      const lteCalls: any[] = [];
+      let callCount = 0;
+
+      const mockFrom = supabase.from as any;
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'sales') {
+          const chain: any = {
+            select: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            gte: vi.fn((col: string, val: any) => {
+              gteCalls.push([col, val]);
+              return chain;
+            }),
+            lte: vi.fn((col: string, val: any) => {
+              lteCalls.push([col, val]);
+              return chain;
+            }),
+            eq: vi.fn().mockReturnThis(),
+            then: (resolve: any) => {
+              callCount += 1;
+              if (callCount === 1) {
+                return resolve({ data: null, error: { code: '42703', message: 'column sales.transaction_date does not exist' } });
+              }
+              return resolve({
+                data: [
+                  {
+                    id: 'sale-fb-wib',
+                    sale_number: 'INV-FB-001',
+                    total_amount: 20000,
+                    discount: 0,
+                    subtotal: 20000,
+                    paid_cash: 20000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-11-14T10:00:00.000Z',
+                  },
+                ],
+                error: null,
+              });
+            },
+          };
+          return chain;
+        }
+        return {};
+      });
+
+      const report = await getEndOfDayReport('2026-11-14', '2026-11-14');
+      expect(callCount).toBe(2);
+      expect(gteCalls[0]).toEqual(['transaction_date', '2026-11-14']);
+      expect(gteCalls[1]).toEqual(['created_at', '2026-11-14T00:00:00+07:00']);
+      expect(lteCalls[1]).toEqual(['created_at', '2026-11-14T23:59:59.999+07:00']);
+      expect(report.totalOmzet).toBe(20000);
     });
   });
 
@@ -294,8 +354,8 @@ describe('Retail Report Service', () => {
       const fastMoving = await getFastMovingProducts('2026-09-01', '2026-09-30');
 
       expect(fastMoving).toHaveLength(2);
-      expect(gteMock).toHaveBeenCalledWith('created_at', '2026-09-01T00:00:00+07:00');
-      expect(lteMock).toHaveBeenCalledWith('created_at', '2026-09-30T23:59:59.999+07:00');
+      expect(gteMock).toHaveBeenCalledWith('transaction_date', '2026-09-01');
+      expect(lteMock).toHaveBeenCalledWith('transaction_date', '2026-09-30');
       expect(eqMock).toHaveBeenCalledWith('sale_status', 'completed');
       // Both had qty: prod-1 has 2+3=5, prod-2 has 5.
       // For prod-1: qty = 5, omzet = 5 * 65,000 = 325,000, hpp = 5 * 55,000 = 275,000, labaKotor = 50,000

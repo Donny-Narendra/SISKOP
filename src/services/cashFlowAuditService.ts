@@ -5645,8 +5645,14 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
 
     let salesRes = await safeFetchAllPaged<any>(
       'sales',
-      'id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, created_at'
+      'id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, transaction_date, created_at'
     );
+    if (salesRes.error && isPostgrestColumnError(salesRes.error)) {
+      salesRes = await safeFetchAllPaged<any>(
+        'sales',
+        'id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, created_at'
+      );
+    }
     if (salesRes.error && isPostgrestColumnError(salesRes.error)) {
       salesRes = await safeFetchAllPaged<any>(
         'sales',
@@ -5658,10 +5664,18 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
     }
 
     let hasDescriptionCol = true;
+    let hasTxDateCol = true;
     let cfRes = await safeFetchAllPaged<any>(
       'cash_flow',
-      'id, category, direction, amount, reference_id, description, created_at'
+      'id, category, direction, amount, reference_id, description, transaction_date, created_at'
     );
+    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
+      hasTxDateCol = false;
+      cfRes = await safeFetchAllPaged<any>(
+        'cash_flow',
+        'id, category, direction, amount, reference_id, description, created_at'
+      );
+    }
     if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
       hasDescriptionCol = false;
       cfRes = await safeFetchAllPaged<any>(
@@ -5672,6 +5686,23 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
     if (cfRes.error) {
       return emptyResult;
     }
+
+    const resolveSaleTxDateYmd = (sale: any): string => {
+      const txMatch = String(sale?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+      if (txMatch) return txMatch[1];
+      const createdRaw = String(sale?.created_at || '').trim();
+      if (createdRaw) {
+        const parsed = new Date(createdRaw);
+        if (!Number.isNaN(parsed.getTime())) {
+          const jakarta = new Date(parsed.getTime() + 7 * 60 * 60 * 1000);
+          return jakarta.toISOString().slice(0, 10);
+        }
+        const rawMatch = createdRaw.match(/^(\d{4}-\d{2}-\d{2})/);
+        if (rawMatch) return rawMatch[1];
+      }
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    };
 
     const validSales = (salesRes.data || []).filter((sale: any) => {
       if (!sale?.id) return false;
@@ -5692,14 +5723,16 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
       existingRowsByRef.set(refKey, list);
     }
 
-    const rowsToUpdate: Array<{ cfRow: any; sale: any }> = [];
-    if (hasDescriptionCol) {
-      for (const sale of validSales) {
-        const existingRows = existingRowsByRef.get(String(sale.id)) || [];
-        for (const cfRow of existingRows) {
-          if (needsPosDescriptionEnrichment(cfRow?.description)) {
-            rowsToUpdate.push({ cfRow, sale });
-          }
+    const rowsToUpdate: Array<{ cfRow: any; sale: any; updateDesc: boolean; updateTxDate: boolean }> = [];
+    for (const sale of validSales) {
+      const existingRows = existingRowsByRef.get(String(sale.id)) || [];
+      const saleTxYmd = String(sale?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
+      for (const cfRow of existingRows) {
+        const updateDesc = hasDescriptionCol && needsPosDescriptionEnrichment(cfRow?.description);
+        const cfTxYmd = String(cfRow?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
+        const updateTxDate = hasTxDateCol && Boolean(saleTxYmd) && cfTxYmd !== saleTxYmd;
+        if (updateDesc || updateTxDate) {
+          rowsToUpdate.push({ cfRow, sale, updateDesc, updateTxDate });
         }
       }
     }
@@ -5744,19 +5777,25 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
     let insertedCount = 0;
 
     if (cfTable && typeof cfTable.update === 'function') {
-      for (const { cfRow, sale } of rowsToUpdate) {
+      for (const { cfRow, sale, updateDesc, updateTxDate } of rowsToUpdate) {
         if (!cfRow?.id) continue;
-        const member = getSaleMember(sale);
-        const fullDescription = formatPosCashFlowDescription({
-          saleNumber:
-            sale?.sale_number || `POS-${String(sale.id).slice(0, 8).toUpperCase()}`,
-          memberNrp: member?.nrp ?? null,
-          memberName: member?.nama ?? null,
-          amount: Math.round(
-            Number(cfRow?.amount || sale?.paid_cash || sale?.total_amount || 0)
-          ),
-        });
-        const updQ: any = cfTable.update({ description: fullDescription });
+        const patch: Record<string, any> = {};
+        if (updateDesc) {
+          const member = getSaleMember(sale);
+          patch.description = formatPosCashFlowDescription({
+            saleNumber:
+              sale?.sale_number || `POS-${String(sale.id).slice(0, 8).toUpperCase()}`,
+            memberNrp: member?.nrp ?? null,
+            memberName: member?.nama ?? null,
+            amount: Math.round(
+              Number(cfRow?.amount || sale?.paid_cash || sale?.total_amount || 0)
+            ),
+          });
+        }
+        if (updateTxDate) {
+          patch.transaction_date = resolveSaleTxDateYmd(sale);
+        }
+        const updQ: any = cfTable.update(patch);
         if (updQ && typeof updQ.eq === 'function') {
           const updRes: any = await updQ.eq('id', cfRow.id);
           if (!updRes?.error) {
@@ -5771,6 +5810,7 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
         const member = getSaleMember(sale);
         const paidCash = Math.round(Number(sale?.paid_cash || 0));
         if (paidCash <= 0) continue;
+        const saleTxDate = resolveSaleTxDateYmd(sale);
         const fullDescription = formatPosCashFlowDescription({
           saleNumber:
             sale?.sale_number || `POS-${String(sale.id).slice(0, 8).toUpperCase()}`,
@@ -5784,8 +5824,19 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
           amount: paidCash,
           reference_id: sale.id,
           description: fullDescription,
+          transaction_date: saleTxDate,
           created_at: sale?.created_at || new Date().toISOString(),
         });
+        if (insRes?.error && isPostgrestColumnError(insRes.error)) {
+          insRes = await cfTable.insert({
+            direction: 'in',
+            category: 'penjualan_tunai',
+            amount: paidCash,
+            reference_id: sale.id,
+            description: fullDescription,
+            created_at: sale?.created_at || new Date().toISOString(),
+          });
+        }
         if (insRes?.error && isPostgrestColumnError(insRes.error)) {
           insRes = await cfTable.insert({
             direction: 'in',

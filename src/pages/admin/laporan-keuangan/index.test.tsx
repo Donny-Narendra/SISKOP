@@ -6332,4 +6332,112 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
       }
     }
   });
+
+  it('getShuEstimation filters POS sales by transaction_date so backdated Jan 2026 sales (created_at in Feb) appear in Jan and not Feb', async () => {
+    const defaultFromImpl = (supabase.from as any).getMockImplementation();
+    try {
+      const janBackdatedSale = {
+        id: 'sale-jan-bd',
+        sale_number: 'POS2601-0099',
+        member_id: null,
+        subtotal: 120000,
+        discount: 0,
+        total_amount: 120000,
+        paid_cash: 120000,
+        paid_deposit: 0,
+        paid_credit: 0,
+        payment_scheme: 'cash',
+        transaction_date: '2026-01-31',
+        period_year: 2026,
+        period_month: 1,
+        created_at: '2026-02-05T10:00:00.000Z',
+      };
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'sales') {
+          let gteVal = '';
+          let lteVal = '';
+          const chain: any = {
+            select: vi.fn(() => chain),
+            gte: vi.fn((_col: string, val: string) => {
+              gteVal = val;
+              return chain;
+            }),
+            lte: vi.fn((_col: string, val: string) => {
+              lteVal = val;
+              return chain;
+            }),
+            eq: vi.fn(() => {
+              const matches =
+                janBackdatedSale.transaction_date >= gteVal &&
+                janBackdatedSale.transaction_date <= lteVal;
+              return Promise.resolve({
+                data: matches ? [janBackdatedSale] : [],
+                error: null,
+              });
+            }),
+          };
+          return chain;
+        }
+        if (table === 'sale_items') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    sale_id: 'sale-jan-bd',
+                    product_id: 'prod-jan',
+                    product_name: 'Kopi Susu',
+                    quantity: 2,
+                    unit_price: 60000,
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'products') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({
+                data: [{ id: 'prod-jan', name: 'Kopi Susu', buy_price: 45000, category_id: null }],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'cash_flow' || table === 'loan_repayments' || table === 'stock_opname_adjustments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              gte: vi.fn().mockReturnValue({
+                lte: vi.fn().mockReturnValue({
+                  eq: vi.fn().mockReturnValue({
+                    eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      });
+
+      const janShu = await getShuEstimation('2026-01-01', '2026-01-31');
+      expect(janShu.grossSales).toBe(120000);
+      expect(janShu.cogs).toBe(90000);
+      expect(janShu.grossProfit).toBe(30000);
+      expect(janShu.shuReferenceRows).toHaveLength(1);
+      expect(janShu.shuReferenceRows![0].rawDate).toBe('2026-01-31');
+
+      const febShu = await getShuEstimation('2026-02-01', '2026-02-28');
+      expect(febShu.grossSales).toBe(0);
+      expect(febShu.cogs).toBe(0);
+      expect(febShu.shuReferenceRows).toHaveLength(0);
+    } finally {
+      if (defaultFromImpl) {
+        (supabase.from as any).mockImplementation(defaultFromImpl);
+      }
+    }
+  });
 });

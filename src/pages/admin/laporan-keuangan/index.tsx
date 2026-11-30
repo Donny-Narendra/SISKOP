@@ -816,7 +816,9 @@ async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise
   const endBoundary = `${endDate}T23:59:59`;
 
   const queryWithColumns = async (
-    cols: string
+    cols: string,
+    filterCol: 'transaction_date' | 'created_at',
+    endVal: string
   ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
     const allRows: any[] = [];
     let offset = 0;
@@ -831,9 +833,9 @@ async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise
         return { data: [], error: null, unsupported: true };
       }
 
-      let q: any = selectQ.gte('created_at', startDate);
+      let q: any = selectQ.gte(filterCol, startDate);
       if (q && typeof q.lte === 'function') {
-        q = q.lte('created_at', endBoundary);
+        q = q.lte(filterCol, endVal);
       }
       if (q && typeof q.eq === 'function') {
         q = q.eq('sale_status', 'completed');
@@ -842,7 +844,7 @@ async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise
         q = q.gt('paid_cash', 0);
       }
       if (q && typeof q.order === 'function') {
-        q = q.order('created_at', { ascending: true });
+        q = q.order(filterCol, { ascending: true });
       }
 
       if (q && typeof q.range === 'function') {
@@ -867,18 +869,35 @@ async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise
   };
 
   const primary = await queryWithColumns(
-    'id, sale_number, member_id, created_at, paid_cash, total_amount'
+    'id, sale_number, member_id, transaction_date, period_year, period_month, created_at, paid_cash, total_amount',
+    'transaction_date',
+    endDate
   );
   if (primary.unsupported) return [];
   if (!primary.error) return primary.data;
 
   if (isMissingColumnErr(primary.error)) {
-    const fallback = await queryWithColumns(
-      'id, created_at, paid_cash, total_amount'
+    const fallbackWithMember = await queryWithColumns(
+      'id, sale_number, member_id, created_at, paid_cash, total_amount',
+      'created_at',
+      endBoundary
     );
-    if (fallback.unsupported) return [];
-    if (!fallback.error) return fallback.data;
-    console.error('sales query error:', fallback.error);
+    if (fallbackWithMember.unsupported) return [];
+    if (!fallbackWithMember.error) return fallbackWithMember.data;
+
+    if (isMissingColumnErr(fallbackWithMember.error)) {
+      const fallback = await queryWithColumns(
+        'id, created_at, paid_cash, total_amount',
+        'created_at',
+        endBoundary
+      );
+      if (fallback.unsupported) return [];
+      if (!fallback.error) return fallback.data;
+      console.error('sales query error:', fallback.error);
+      return [];
+    }
+
+    console.error('sales query error:', fallbackWithMember.error);
     return [];
   }
 
@@ -886,54 +905,83 @@ async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise
   return [];
 }
 
-async function fetchPriorSalesRows(startBoundaryIso: string): Promise<any[]> {
-  if (!startBoundaryIso) return [];
+async function fetchPriorSalesRows(startDate: string, startBoundaryIso: string): Promise<any[]> {
+  if (!startDate && !startBoundaryIso) return [];
   const pageSize = 1000;
-  const allRows: any[] = [];
-  let offset = 0;
 
-  while (true) {
-    const tableRef: any = supabase?.from?.('sales');
-    if (!tableRef || typeof tableRef.select !== 'function') {
-      return [];
-    }
-    const selectQ: any = tableRef.select('id, created_at, paid_cash');
-    if (!selectQ || typeof selectQ.lt !== 'function') {
-      return [];
-    }
+  const queryWithColumns = async (
+    cols: string,
+    filterCol: 'transaction_date' | 'created_at',
+    boundaryVal: string
+  ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
+    const allRows: any[] = [];
+    let offset = 0;
 
-    let q: any = selectQ.lt('created_at', startBoundaryIso);
-    if (q && typeof q.eq === 'function') {
-      q = q.eq('sale_status', 'completed');
-    }
-    if (q && typeof q.gt === 'function') {
-      q = q.gt('paid_cash', 0);
-    }
-    if (q && typeof q.order === 'function') {
-      q = q.order('created_at', { ascending: true });
-    }
-
-    if (q && typeof q.range === 'function') {
-      const res = await q.range(offset, offset + pageSize - 1);
-      if (res?.error) {
-        console.error('prior sales query error:', res.error);
-        return allRows;
+    while (true) {
+      const tableRef: any = supabase?.from?.('sales');
+      if (!tableRef || typeof tableRef.select !== 'function') {
+        return { data: [], error: null, unsupported: true };
       }
-      const batch = Array.isArray(res?.data) ? res.data : [];
-      allRows.push(...batch);
-      if (batch.length < pageSize) break;
-      offset += pageSize;
-    } else {
-      const res = await q;
-      if (res?.error) {
-        console.error('prior sales query error:', res.error);
-        return [];
+      const selectQ: any = tableRef.select(cols);
+      if (!selectQ || typeof selectQ.lt !== 'function') {
+        return { data: [], error: null, unsupported: true };
       }
-      return Array.isArray(res?.data) ? res.data : [];
+
+      let q: any = selectQ.lt(filterCol, boundaryVal);
+      if (q && typeof q.eq === 'function') {
+        q = q.eq('sale_status', 'completed');
+      }
+      if (q && typeof q.gt === 'function') {
+        q = q.gt('paid_cash', 0);
+      }
+      if (q && typeof q.order === 'function') {
+        q = q.order(filterCol, { ascending: true });
+      }
+
+      if (q && typeof q.range === 'function') {
+        const res = await q.range(offset, offset + pageSize - 1);
+        if (res?.error) {
+          return { data: allRows, error: res.error };
+        }
+        const batch = Array.isArray(res?.data) ? res.data : [];
+        allRows.push(...batch);
+        if (batch.length < pageSize) break;
+        offset += pageSize;
+      } else {
+        const res = await q;
+        if (res?.error) {
+          return { data: [], error: res.error };
+        }
+        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
+      }
     }
+
+    return { data: allRows, error: null };
+  };
+
+  const txDateBoundary = extractValidYmd(startDate) || startBoundaryIso.slice(0, 10);
+  const primary = await queryWithColumns(
+    'id, transaction_date, created_at, paid_cash',
+    'transaction_date',
+    txDateBoundary
+  );
+  if (primary.unsupported) return [];
+  if (!primary.error) return primary.data;
+
+  if (isMissingColumnErr(primary.error)) {
+    const fallback = await queryWithColumns(
+      'id, created_at, paid_cash',
+      'created_at',
+      startBoundaryIso
+    );
+    if (fallback.unsupported) return [];
+    if (!fallback.error) return fallback.data;
+    console.error('prior sales query error:', fallback.error);
+    return [];
   }
 
-  return allRows;
+  console.error('prior sales query error:', primary.error);
+  return [];
 }
 
 export interface PriorMonthlyClosingArchive {
@@ -1093,7 +1141,7 @@ export async function getCashFlowReport(
   } else {
     const [priorCfRows, priorSalesRows] = await Promise.all([
       fetchPriorCashFlowRows(startDate, startBoundaryIso),
-      fetchPriorSalesRows(startBoundaryIso),
+      fetchPriorSalesRows(startDate, startBoundaryIso),
     ]);
     prePeriodOpeningBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
     openingBalanceSource = 'live_scan';
@@ -1188,11 +1236,20 @@ export async function getCashFlowReport(
     for (const s of (salesRows ?? [])) {
       const masuk = Number(s.paid_cash ?? 0);
       if (masuk > 0 && !existingPosRefIds.has(String(s.id))) {
+        const effectiveSaleYmd = extractValidYmd(s.transaction_date);
+        const displaySaleTanggal = effectiveSaleYmd
+          ? formatIsoDateToLocaleId(effectiveSaleYmd)
+          : new Date(s.created_at).toLocaleDateString('id-ID');
         taggedRows.push({
-          ts: parseTimestamp(s.created_at),
+          ts: parseCashFlowTransactionTime({
+            transaction_date: effectiveSaleYmd,
+            created_at: s.created_at,
+            tanggal: displaySaleTanggal,
+          }),
           row: {
             id: s.id,
-            tanggal: new Date(s.created_at).toLocaleDateString('id-ID'),
+            tanggal: displaySaleTanggal,
+            transaction_date: effectiveSaleYmd,
             referensi: `POS-${s.id.slice(0, 8).toUpperCase()}`,
             deskripsi:
               !s.member_id && s.sale_number
@@ -1381,16 +1438,20 @@ export async function getShuEstimation(
   startDate: string,
   endDate: string
 ): Promise<ShuEstimationData> {
-  // 1. Total Omzet dari sales.total_amount (completed)
+  // 1. Total Omzet dari sales.total_amount (completed) berbasis transaction_date
   // NOTE: actual column is 'sale_status' (enum), not 'status'
-  const runSalesQuery = async (cols: string): Promise<any> => {
+  const runSalesQuery = async (
+    cols: string,
+    filterCol: 'transaction_date' | 'created_at'
+  ): Promise<any> => {
     return await fetchAllPaginatedSafe(() => {
       const salesTable: any = supabase.from('sales');
       if (!salesTable || typeof salesTable.select !== 'function') return null;
       let q: any = salesTable.select(cols);
       if (!q) return null;
-      if (typeof q.gte === 'function') q = q.gte('created_at', startDate);
-      if (q && typeof q.lte === 'function') q = q.lte('created_at', endDate + 'T23:59:59');
+      const endVal = filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
+      if (typeof q.gte === 'function') q = q.gte(filterCol, startDate);
+      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
       if (q && typeof q.eq === 'function') q = q.eq('sale_status', 'completed');
       if (q && typeof q.range === 'function' && typeof q.order === 'function') {
         q = q.order('id', { ascending: true });
@@ -1400,14 +1461,26 @@ export async function getShuEstimation(
   };
 
   let salesRes: any = await runSalesQuery(
-    'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, created_at'
+    'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, transaction_date, period_year, period_month, created_at',
+    'transaction_date'
   );
   if (salesRes?.error && isMissingColumnErr(salesRes.error)) {
-    salesRes = await runSalesQuery('id, total_amount, created_at');
+    salesRes = await runSalesQuery(
+      'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, created_at',
+      'created_at'
+    );
+  }
+  if (salesRes?.error && isMissingColumnErr(salesRes.error)) {
+    salesRes = await runSalesQuery('id, total_amount, created_at', 'created_at');
   }
   if (salesRes?.error) console.error('shu sales error:', salesRes.error);
 
-  const salesData: any[] = Array.isArray(salesRes?.data) ? salesRes.data : [];
+  const rawSalesData: any[] = Array.isArray(salesRes?.data) ? salesRes.data : [];
+  const salesData: any[] = rawSalesData.filter((s: any) => {
+    const effYmd = extractValidYmd(s?.transaction_date) || extractValidYmd(s?.created_at);
+    if (!effYmd) return true;
+    return effYmd >= startDate && effYmd <= endDate;
+  });
   const grossSales = salesData.reduce((s: number, r: any) => s + Number(r.total_amount ?? 0), 0);
   const saleIds = Array.from(new Set(salesData.map((r: any) => r.id).filter(Boolean).map(String)));
 
@@ -1547,7 +1620,15 @@ export async function getShuEstimation(
       const marginPercent = omzet > 0 ? (grossProfit / omzet) * 100 : 0;
       const { sourceType, paymentMethodLabel } = classifyPosPaymentSource(sale);
       const member = sale.member_id ? memberMap[String(sale.member_id)] : undefined;
-      const rawDate = String(sale.created_at || '');
+      const effectiveSaleYmd = extractValidYmd(sale.transaction_date);
+      const createdYmd = extractValidYmd(sale.created_at);
+      const rawDate =
+        effectiveSaleYmd && effectiveSaleYmd !== createdYmd
+          ? effectiveSaleYmd
+          : String(sale.created_at || effectiveSaleYmd || '');
+      const displayTxDate = effectiveSaleYmd
+        ? formatIsoDateToLocaleId(effectiveSaleYmd)
+        : formatDisplayDateId(rawDate);
 
       shuReferenceRows.push({
         id: `pos-${sid}`,
@@ -1555,7 +1636,7 @@ export async function getShuEstimation(
           sale.sale_number || `INV-${sid.slice(0, 8).toUpperCase()}`
         ),
         sourceType,
-        transactionDate: formatDisplayDateId(rawDate),
+        transactionDate: displayTxDate,
         rawDate,
         memberName: member?.nama || 'Pelanggan Umum',
         memberNrp: member?.nrp ?? '',

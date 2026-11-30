@@ -68,6 +68,46 @@ interface LedgerInvoiceGroup {
   progressLabel: string;
 }
 
+const formatEffectiveLedgerDate = (dateStr: string) => {
+  const ymd = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/)?.[0];
+  if (ymd) {
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }
+  return new Date(dateStr).toLocaleDateString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+};
+
+const formatLedgerTimeOrInputNote = (item: { date: string; created_at?: string; transaction_date?: string | null }) => {
+  const effYmd = item.transaction_date || String(item.date || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)?.[0];
+  const createdRaw = item.created_at || item.date;
+  const createdYmd = createdRaw ? (() => {
+    const d = new Date(createdRaw);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })() : '';
+  if (effYmd && createdYmd && effYmd !== createdYmd) {
+    return `Diinput: ${new Date(createdRaw).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    })}`;
+  }
+  const hasExplicitTime = !/^\d{4}-\d{2}-\d{2}$/.test(String(item.date || '').trim());
+  if (!hasExplicitTime) return 'Tgl Efektif Periode';
+  return `${new Date(item.date).toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+  })} WIB`;
+};
+
 const getInitialMonthRange = () => {
   const now = new Date();
   const year = now.getFullYear();
@@ -1072,17 +1112,10 @@ export default function BukuBesarBonToko() {
                             {parent ? (
                               <>
                                 <div className="font-semibold">
-                                  {new Date(parent.date).toLocaleDateString('id-ID', {
-                                    day: '2-digit',
-                                    month: 'short',
-                                    year: 'numeric'
-                                  })}
+                                  {formatEffectiveLedgerDate(parent.transaction_date || parent.date)}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {new Date(parent.date).toLocaleTimeString('id-ID', {
-                                    hour: '2-digit',
-                                    minute: '2-digit'
-                                  })} WIB
+                                  {formatLedgerTimeOrInputNote(parent)}
                                 </div>
                               </>
                             ) : (
@@ -1258,17 +1291,10 @@ export default function BukuBesarBonToko() {
                                 {/* Tanggal & Jam Pelunasan */}
                                 <td className="px-4 py-3 whitespace-nowrap text-gray-800">
                                   <div className="font-medium">
-                                    {new Date(child.date).toLocaleDateString('id-ID', {
-                                      day: '2-digit',
-                                      month: 'short',
-                                      year: 'numeric'
-                                    })}
+                                    {formatEffectiveLedgerDate(child.transaction_date || child.date)}
                                   </div>
                                   <div className="text-xs text-gray-500">
-                                    {new Date(child.date).toLocaleTimeString('id-ID', {
-                                      hour: '2-digit',
-                                      minute: '2-digit'
-                                    })} WIB
+                                    {formatLedgerTimeOrInputNote(child)}
                                   </div>
                                 </td>
 
@@ -1379,17 +1405,10 @@ export default function BukuBesarBonToko() {
                         {/* Tanggal & Jam */}
                         <td className="px-4 py-3.5 whitespace-nowrap text-gray-900">
                           <div className="font-medium">
-                            {new Date(item.date).toLocaleDateString('id-ID', {
-                              day: '2-digit',
-                              month: 'short',
-                              year: 'numeric'
-                            })}
+                            {formatEffectiveLedgerDate(item.transaction_date || item.date)}
                           </div>
                           <div className="text-xs text-gray-500">
-                            {new Date(item.date).toLocaleTimeString('id-ID', {
-                              hour: '2-digit',
-                              minute: '2-digit'
-                            })} WIB
+                            {formatLedgerTimeOrInputNote(item)}
                           </div>
                         </td>
 

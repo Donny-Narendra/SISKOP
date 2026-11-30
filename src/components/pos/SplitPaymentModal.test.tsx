@@ -597,5 +597,25 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
       expect(markup).toContain('melebihi batas usia maksimal 58 tahun');
       expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>\s*<span[^>]*>check_circle<\/span>\s*<span>Konfirmasi &amp; Cetak Struk<\/span>/);
     });
+
+    it('renders optional Tanggal Pembukuan Nota date input with Nota Susulan badge when backdated', () => {
+      const markup = renderToStaticMarkup(
+        React.createElement(SplitPaymentModal, {
+          isOpen: true,
+          onClose: () => {},
+          cart: dummyCart,
+          total: 50000,
+          selectedMember: null,
+          memberId: null,
+          isNonMember: true,
+          initialTransactionDate: '2026-01-31',
+          onConfirm: () => {},
+        })
+      );
+
+      expect(markup).toContain('Tanggal Pembukuan Nota');
+      expect(markup).toContain('value="2026-01-31"');
+      expect(markup).toContain('Nota Susulan');
+    });
   });
 });

@@ -261,6 +261,28 @@ function resolveCashFlowEffectiveDate(row: any): string {
   return extractDatePart(row?.transaction_date) || extractDatePart(row?.created_at);
 }
 
+function resolveSaleEffectiveDate(sale: any): string {
+  const txDate = extractDatePart(sale?.transaction_date);
+  if (txDate) return txDate;
+  const py = Number(sale?.period_year);
+  const pm = Number(sale?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return extractDatePart(sale?.created_at);
+}
+
+function resolveStoreCreditPaymentEffectiveDate(p: any): string {
+  const txDate = extractDatePart(p?.transaction_date);
+  if (txDate) return txDate;
+  const py = Number(p?.period_year);
+  const pm = Number(p?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return extractDatePart(p?.payment_date) || extractDatePart(p?.created_at);
+}
+
 function resolveLoanEffectiveDate(loan: any): string {
   return (
     extractDatePart(loan?.transaction_date) ||
@@ -845,50 +867,63 @@ export async function calculateMonthlySnapshot(
 
   const useMonthlySalesWindowOnly =
     hasPrevClosing && hasValidMemberRollForward && !needFullYtdScan;
-  let { data: rawSalesRows, error: salesErr } = await fetchAllPaginatedSafe<any>(() => {
-    const t: any = supabase?.from?.('sales');
-    if (!t || typeof t.select !== 'function') return null;
-    let q = t.select(
-      'id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit, sale_status, created_at'
-    );
-    if (useMonthlySalesWindowOnly) {
-      if (q && typeof q.gte === 'function') q = q.gte('created_at', monthStartIso);
-    } else if (hasPrevClosing && hasValidMemberRollForward && needFullYtdScan) {
-      if (q && typeof q.gte === 'function') q = q.gte('created_at', yearStartIso);
-    }
-    if (q && typeof q.lte === 'function') q = q.lte('created_at', monthEndIso);
-    return q;
-  });
-
-  if (salesErr && isMissingColumnErr(salesErr)) {
-    const fbSales = await fetchAllPaginatedSafe<any>(() => {
+  const runSalesQuery = (cols: string, filterCol: 'transaction_date' | 'created_at') =>
+    fetchAllPaginatedSafe<any>(() => {
       const t: any = supabase?.from?.('sales');
       if (!t || typeof t.select !== 'function') return null;
-      let q = t.select('id, member_id, total_amount, paid_cash, paid_credit, sale_status, created_at');
-      if (useMonthlySalesWindowOnly) {
-        if (q && typeof q.gte === 'function') q = q.gte('created_at', monthStartIso);
-      } else if (hasPrevClosing && hasValidMemberRollForward && needFullYtdScan) {
-        if (q && typeof q.gte === 'function') q = q.gte('created_at', yearStartIso);
+      let q = t.select(cols);
+      const startVal =
+        filterCol === 'transaction_date'
+          ? useMonthlySalesWindowOnly
+            ? monthStartDate
+            : yearStartDate
+          : useMonthlySalesWindowOnly
+          ? monthStartIso
+          : yearStartIso;
+      const endVal = filterCol === 'transaction_date' ? monthEndDate : monthEndIso;
+      if (useMonthlySalesWindowOnly || (hasPrevClosing && hasValidMemberRollForward && needFullYtdScan)) {
+        if (q && typeof q.gte === 'function') q = q.gte(filterCol, startVal);
       }
-      if (q && typeof q.lte === 'function') q = q.lte('created_at', monthEndIso);
+      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
       return q;
     });
-    rawSalesRows = fbSales.data;
+
+  let { data: rawSalesRows, error: salesErr } = await runSalesQuery(
+    'id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit, sale_status, transaction_date, period_year, period_month, created_at',
+    'transaction_date'
+  );
+
+  if (salesErr && isMissingColumnErr(salesErr)) {
+    const fbSalesCreated = await runSalesQuery(
+      'id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit, sale_status, created_at',
+      'created_at'
+    );
+    if (!fbSalesCreated.error) {
+      rawSalesRows = fbSalesCreated.data;
+    } else if (isMissingColumnErr(fbSalesCreated.error)) {
+      const fbSalesMinimal = await runSalesQuery(
+        'id, member_id, total_amount, paid_cash, paid_credit, sale_status, created_at',
+        'created_at'
+      );
+      rawSalesRows = fbSalesMinimal.data;
+    } else {
+      rawSalesRows = fbSalesCreated.data;
+    }
   }
 
   const completedSalesUpToMonthEnd = (rawSalesRows || []).filter((s: any) => {
     if (s?.sale_status && String(s.sale_status).toLowerCase() !== 'completed') {
       return false;
     }
-    const d = extractDatePart(s?.created_at);
+    const d = resolveSaleEffectiveDate(s);
     return !d || d <= monthEndDate;
   });
   const completedSalesInMonth = completedSalesUpToMonthEnd.filter((s: any) => {
-    const d = extractDatePart(s?.created_at);
+    const d = resolveSaleEffectiveDate(s);
     return !d || (d >= monthStartDate && d <= monthEndDate);
   });
   const completedSalesBeforeMonthStart = completedSalesUpToMonthEnd.filter((s: any) => {
-    const d = extractDatePart(s?.created_at);
+    const d = resolveSaleEffectiveDate(s);
     return d !== '' && d < monthStartDate;
   });
 
@@ -953,7 +988,7 @@ export async function calculateMonthlySnapshot(
         if (!Number.isFinite(paidCash) || paidCash <= 0 || existingPosRefIds.has(String(s?.id))) {
           continue;
         }
-        const d = extractDatePart(s?.created_at);
+        const d = resolveSaleEffectiveDate(s);
         if (d !== '' && d < monthStartDate) {
           openingCashBalance += paidCash;
         } else {
@@ -1045,11 +1080,23 @@ export async function calculateMonthlySnapshot(
         }
         return primary;
       })(),
-      fetchAllPaginatedSafe<any>(() => {
-        const t: any = supabase?.from?.('store_credit_payments');
-        if (!t || typeof t.select !== 'function') return null;
-        return t.select('id, sale_id, amount, payment_date, created_at');
-      }),
+      (async () => {
+        const primary = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('store_credit_payments');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, sale_id, amount, transaction_date, period_year, period_month, payment_date, created_at'
+          );
+        });
+        if (primary.error && isMissingColumnErr(primary.error)) {
+          return fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('store_credit_payments');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select('id, sale_id, amount, payment_date, created_at');
+          });
+        }
+        return primary;
+      })(),
     ]);
 
   const depositTypes = depositTypesRes.data || [];
@@ -1199,7 +1246,7 @@ export async function calculateMonthlySnapshot(
   }
 
   const relevantScPaymentsForLookup = (scPayments || []).filter((p: any) => {
-    const pDate = extractDatePart(p?.payment_date || p?.created_at);
+    const pDate = resolveStoreCreditPaymentEffectiveDate(p);
     if (hasValidMemberRollForward) {
       return !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
     }
@@ -1240,7 +1287,7 @@ export async function calculateMonthlySnapshot(
   let unlinkedNewStoreCredit = 0;
 
   for (const s of completedSalesUpToMonthEnd) {
-    const d = extractDatePart(s?.created_at);
+    const d = resolveSaleEffectiveDate(s);
     const mId = s?.member_id ? String(s.member_id) : '';
     const totalAmt = Math.max(0, Number(s?.total_amount ?? 0));
     const creditAmt = Math.max(0, Number(s?.paid_credit ?? 0));
@@ -1278,7 +1325,7 @@ export async function calculateMonthlySnapshot(
   let unlinkedPaidScInMonth = 0;
 
   for (const p of scPayments || []) {
-    const pDate = extractDatePart(p?.payment_date || p?.created_at);
+    const pDate = resolveStoreCreditPaymentEffectiveDate(p);
     if (pDate && pDate > monthEndDate) continue;
     const amt = Math.max(0, Number(p?.amount || 0));
     if (amt <= 0) continue;
@@ -1884,7 +1931,7 @@ export async function calculateMonthlySnapshot(
 
   // 6. Kinerja Usaha & SHU Bulan Terpilih vs Year-to-Date (Estafet dari M-1 atau Reset Jan)
   const salesYtd = completedSalesUpToMonthEnd.filter((s: any) => {
-    const d = extractDatePart(s?.created_at);
+    const d = resolveSaleEffectiveDate(s);
     return !d || (d >= yearStartDate && d <= monthEndDate);
   });
 

@@ -6,6 +6,7 @@ import {
   createOrTakeoverStoreCreditPlan
 } from './storeCreditLedgerService';
 import { formatPosCashFlowDescription } from '../utils/posCashFlowFormat';
+import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
 import {
   generateNextCompactRegister,
   incrementCompactRegister,
@@ -33,6 +34,32 @@ export interface CheckoutPayload {
   paidCredit: number;
   paymentScheme: string; // 'cash' | 'split' | 'store_credit'
   storeCreditTenor?: number;
+  transactionDate?: string | null;
+}
+
+function getLocalTodayYmd(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function resolvePosTransactionDate(raw?: string | null): {
+  txDate: string;
+  periodYear: number;
+  periodMonth: number;
+} {
+  const trimmed = String(raw || '').trim();
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  const txDate = match ? match[1] : getLocalTodayYmd();
+  const ym = extractYearMonthFromDate(txDate);
+  const now = new Date();
+  return {
+    txDate,
+    periodYear: ym?.year ?? now.getFullYear(),
+    periodMonth: ym?.month ?? (now.getMonth() + 1),
+  };
 }
 
 function isPostgrestColumnError(err: any): boolean {
@@ -152,6 +179,12 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
     });
 
     // 2. Prepare items and payload for Atomic POS Checkout RPC
+    const {
+      txDate: effectiveTxDate,
+      periodYear,
+      periodMonth,
+    } = resolvePosTransactionDate(payload.transactionDate);
+
     const rpcItems: PosCheckoutItem[] = payload.cart.map(item => ({
       product_id: item.id,
       product_name: item.name || 'Produk',
@@ -175,29 +208,44 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       p_paid_cash: effectivePaidCash,
       p_paid_deposit: payload.paidDeposit,
       p_paid_credit: payload.paidCredit,
-      p_items: rpcItems
+      p_items: rpcItems,
+      p_transaction_date: effectiveTxDate,
     };
 
-    // 3. Execute Atomic RPC Transaction (with unique-constraint retry)
+    // 3. Execute Atomic RPC Transaction (with unique-constraint retry & legacy 12-arg fallback)
     let rpcExecuted = false;
     let rpcResult: PosCheckoutRpcResponse | null = null;
+    let retriedWithoutTxDate = false;
     const maxAttempts = 5;
 
     if (supabase.rpc && typeof supabase.rpc === 'function') {
       try {
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           rpcPayload.p_sale_number = saleNumber;
-          const rpcRes = (await supabase.rpc('process_pos_checkout', rpcPayload as any)) as any;
+          const activePayload: any = retriedWithoutTxDate
+            ? (() => {
+                const { p_transaction_date: _omit, ...legacyPayload } = rpcPayload;
+                return legacyPayload;
+              })()
+            : rpcPayload;
+          const rpcRes = (await supabase.rpc('process_pos_checkout', activePayload)) as any;
 
           if (!rpcRes) break;
           const { data, error } = rpcRes;
           if (error) {
             const errorMsg = error.message || '';
-            const isMissingFunctionOrColumnMismatch =
+            const isMissingFunctionSignature =
               error.code === 'PGRST202' ||
+              errorMsg.includes('Could not find the function');
+            if (isMissingFunctionSignature && !retriedWithoutTxDate) {
+              retriedWithoutTxDate = true;
+              attempt -= 1;
+              continue;
+            }
+            const isMissingFunctionOrColumnMismatch =
+              isMissingFunctionSignature ||
               error.code === '42703' ||
               error.code === '42804' ||
-              errorMsg.includes('Could not find the function') ||
               /column .* of relation "sales" does not exist/i.test(errorMsg) ||
               /column .* is of type .* but expression is of type/i.test(errorMsg);
             if (isMissingFunctionOrColumnMismatch) {
@@ -238,6 +286,41 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       resolvedSaleId = rpcResult.sale_id || '';
       resolvedSaleNumber = rpcResult.sale_number || saleNumber;
 
+      if (retriedWithoutTxDate && resolvedSaleId) {
+        try {
+          const salesTable: any = supabase?.from?.('sales');
+          if (salesTable && typeof salesTable.update === 'function') {
+            const updSales = salesTable.update({
+              transaction_date: effectiveTxDate,
+              period_year: periodYear,
+              period_month: periodMonth,
+            });
+            if (updSales && typeof updSales.eq === 'function') {
+              await updSales.eq('id', resolvedSaleId);
+            }
+          }
+          if (payload.paidDeposit > 0 && resolvedSaleNumber) {
+            const dtTable: any = supabase?.from?.('deposit_transactions');
+            if (dtTable && typeof dtTable.update === 'function') {
+              let updDt = dtTable.update({
+                transaction_date: effectiveTxDate,
+                for_year: periodYear,
+                for_month: periodMonth,
+              });
+              if (updDt && typeof updDt.eq === 'function') {
+                updDt = updDt.eq('reference_no', resolvedSaleNumber);
+                if (updDt && typeof updDt.eq === 'function') {
+                  updDt = updDt.eq('payment_method', 'potong_simpanan_belanja');
+                }
+                await updDt;
+              }
+            }
+          }
+        } catch {
+          // Non-blocking sync for legacy RPC environments
+        }
+      }
+
       if (effectivePaidCash > 0 && resolvedSaleId) {
         try {
           const cfTable: any = supabase?.from?.('cash_flow');
@@ -253,13 +336,26 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
               memberName: buyer.nama,
               amount: effectivePaidCash
             });
-            let updQ: any = cfTable.update({ description: cashFlowDescription });
+            let updQ: any = cfTable.update({
+              description: cashFlowDescription,
+              transaction_date: effectiveTxDate,
+            });
             if (updQ && typeof updQ.eq === 'function') {
               updQ = updQ.eq('reference_id', resolvedSaleId);
               if (updQ && typeof updQ.eq === 'function') {
                 updQ = updQ.eq('category', 'penjualan_tunai');
               }
-              await updQ;
+              const updRes: any = await updQ;
+              if (updRes?.error && isPostgrestColumnError(updRes.error)) {
+                let fbUpd: any = cfTable.update({ description: cashFlowDescription });
+                if (fbUpd && typeof fbUpd.eq === 'function') {
+                  fbUpd = fbUpd.eq('reference_id', resolvedSaleId);
+                  if (fbUpd && typeof fbUpd.eq === 'function') {
+                    fbUpd = fbUpd.eq('category', 'penjualan_tunai');
+                  }
+                  await fbUpd;
+                }
+              }
             }
           }
         } catch {
@@ -270,29 +366,43 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       // 4. Fallback: Sequential client-side mutations (for environments without process_pos_checkout RPC)
       let saleData: any = null;
       let saleError: any = null;
+      let includeTxDateOnSale = true;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const saleInsertPayload: Record<string, any> = {
+          sale_number: saleNumber,
+          member_id: payload.memberId,
+          cashier_id: payload.cashierId,
+          shift_id: effectiveShiftId,
+          subtotal: payload.subtotal,
+          discount: payload.discount,
+          total_amount: payload.totalAmount,
+          paid_amount: effectivePaidAmount,
+          paid_cash: effectivePaidCash,
+          paid_deposit: payload.paidDeposit,
+          paid_credit: payload.paidCredit,
+          payment_scheme: payload.paymentScheme,
+          sale_status: 'completed',
+          ...(includeTxDateOnSale
+            ? {
+                transaction_date: effectiveTxDate,
+                period_year: periodYear,
+                period_month: periodMonth,
+              }
+            : {}),
+        };
         const res = await supabase
           .from('sales')
-          .insert({
-            sale_number: saleNumber,
-            member_id: payload.memberId,
-            cashier_id: payload.cashierId,
-            shift_id: effectiveShiftId,
-            subtotal: payload.subtotal,
-            discount: payload.discount,
-            total_amount: payload.totalAmount,
-            paid_amount: effectivePaidAmount,
-            paid_cash: effectivePaidCash,
-            paid_deposit: payload.paidDeposit,
-            paid_credit: payload.paidCredit,
-            payment_scheme: payload.paymentScheme,
-            sale_status: 'completed'
-          })
+          .insert(saleInsertPayload)
           .select('id')
           .single();
         saleData = res.data;
         saleError = res.error;
         if (!saleError) break;
+        if (includeTxDateOnSale && isPostgrestColumnError(saleError)) {
+          includeTxDateOnSale = false;
+          attempt -= 1;
+          continue;
+        }
         if (isUniqueConstraintError(saleError) && attempt < maxAttempts) {
           saleNumber = incrementCompactRegister(saleNumber, 1);
           continue;
@@ -329,13 +439,30 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       if (payload.paidDeposit > 0 && payload.memberId) {
         let depositRpcExecuted = false;
         if (supabase.rpc && typeof supabase.rpc === 'function') {
-          const { data: rpcRes, error: rpcErr } = await supabase.rpc('process_pos_deposit_payment', {
+          let rpcDepRes: any = await supabase.rpc('process_pos_deposit_payment', {
             p_member_id: payload.memberId,
             p_amount: payload.paidDeposit,
             p_sale_id: saleId,
             p_invoice_number: saleNumber,
-            p_cashier_id: payload.cashierId
+            p_cashier_id: payload.cashierId,
+            p_transaction_date: effectiveTxDate,
           });
+
+          if (
+            rpcDepRes?.error &&
+            (rpcDepRes.error.code === 'PGRST202' ||
+              rpcDepRes.error.message?.includes('Could not find the function'))
+          ) {
+            rpcDepRes = await supabase.rpc('process_pos_deposit_payment', {
+              p_member_id: payload.memberId,
+              p_amount: payload.paidDeposit,
+              p_sale_id: saleId,
+              p_invoice_number: saleNumber,
+              p_cashier_id: payload.cashierId,
+            });
+          }
+
+          const { data: rpcRes, error: rpcErr } = rpcDepRes || {};
 
           if (rpcErr) {
             const isMissingFunction = rpcErr.code === 'PGRST202' || rpcErr.message?.includes('Could not find the function');
@@ -394,9 +521,11 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
             }
 
             if (targetMemberDepId) {
-              await supabase.from('deposit_transactions').insert({
+              const dtPayload = {
                 member_deposit_id: targetMemberDepId,
-                transaction_date: new Date().toISOString(),
+                transaction_date: effectiveTxDate,
+                for_year: periodYear,
+                for_month: periodMonth,
                 transaction_type: 'withdrawal',
                 amount: Number(payload.paidDeposit),
                 description: `Belanja Kasir POS (${saleNumber})`,
@@ -405,7 +534,12 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
                 notes: `Transaksi belanja toko kasir`,
                 created_by: payload.cashierId,
                 created_at: new Date().toISOString()
-              });
+              };
+              const dtRes = await supabase.from('deposit_transactions').insert(dtPayload);
+              if (dtRes?.error && isPostgrestColumnError(dtRes.error)) {
+                const { for_year: _fy, for_month: _fm, ...dtFallback } = dtPayload;
+                await supabase.from('deposit_transactions').insert(dtFallback);
+              }
             }
           }
         }
@@ -431,8 +565,18 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
             amount: effectivePaidCash,
             category: 'penjualan_tunai',
             reference_id: saleId,
-            description: cashFlowDescription
+            description: cashFlowDescription,
+            transaction_date: effectiveTxDate,
           });
+          if (cfRes?.error && isPostgrestColumnError(cfRes.error)) {
+            cfRes = await cfTable.insert({
+              direction: 'in',
+              amount: effectivePaidCash,
+              category: 'penjualan_tunai',
+              reference_id: saleId,
+              description: cashFlowDescription,
+            });
+          }
           if (cfRes?.error && isPostgrestColumnError(cfRes.error)) {
             cfRes = await cfTable.insert({
               direction: 'in',
@@ -457,7 +601,8 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
           previousUnpaidBalance: prevBalance,
           newCreditAmount: payload.paidCredit,
           tenorMonths: tenorMonths,
-          userId: payload.cashierId || undefined
+          userId: payload.cashierId || undefined,
+          ...(payload.transactionDate ? { baseDate: effectiveTxDate } : {}),
         });
       } catch (creditPlanErr) {
         console.error('Failed to create or takeover store credit plan:', creditPlanErr);

@@ -30,6 +30,11 @@ interface MemberOption {
   debt: number;
 }
 
+function getLocalTodayIso(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
 interface BayarBonModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -58,6 +63,7 @@ export default function BayarBonModal({
   const [currentDebt, setCurrentDebt] = useState<number>(initialDebtAmount || 0);
   const [amount, setAmount] = useState<string>(initialDebtAmount ? String(initialDebtAmount) : '');
   const [paymentMethod, setPaymentMethod] = useState<'potong_gaji' | 'tunai' | 'transfer'>('potong_gaji');
+  const [transactionDate, setTransactionDate] = useState<string>(getLocalTodayIso);
   const [referenceNo, setReferenceNo] = useState<string>(() => formatCompactRegister('KB', 1));
   const [notes, setNotes] = useState<string>(
     initialReceiptNo ? `Pelunasan Bon Struk #${initialReceiptNo}` : 'Pelunasan Bon Toko Kasir'
@@ -67,6 +73,7 @@ export default function BayarBonModal({
 
   useEffect(() => {
     if (isOpen) {
+      setTransactionDate(getLocalTodayIso());
       if (initialMemberId) {
         setSelectedMemberId(initialMemberId);
         if (initialDebtAmount !== undefined) {
@@ -161,7 +168,8 @@ export default function BayarBonModal({
         amount: numericAmount,
         paymentMethod: paymentMethod,
         referenceNo: referenceNo,
-        notes: notes
+        notes: notes,
+        transactionDate: transactionDate || getLocalTodayIso(),
       });
 
       if (res.success) {
@@ -358,6 +366,20 @@ export default function BayarBonModal({
                 Otomatis dicatat ke buku arus kas (cash flow) kategori penjualan/pelunasan toko.
               </p>
             )}
+          </div>
+
+          {/* Tanggal Pembukuan */}
+          <div>
+            <label className="block text-xs font-semibold text-gray-700 mb-1">
+              Tanggal Pembukuan
+            </label>
+            <input
+              type="date"
+              value={transactionDate}
+              onChange={(e) => setTransactionDate(e.target.value || getLocalTodayIso())}
+              required
+              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 text-xs font-mono"
+            />
           </div>
 
           {/* No. Kwitansi / Referensi */}

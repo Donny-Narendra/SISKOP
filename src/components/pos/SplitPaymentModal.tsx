@@ -229,6 +229,14 @@ export function calculateStoreCreditSimulation(
   };
 }
 
+function getLocalTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export interface SplitPaymentModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -245,6 +253,7 @@ export interface SplitPaymentModalProps {
     activePlan?: StoreCreditInstallmentPlan | null;
   } | null;
   initialStoreCreditTenor?: number;
+  initialTransactionDate?: string;
   maxLoanAgeYears?: number;
   onConfirm: (payload: {
     paidCash: number;
@@ -252,6 +261,7 @@ export interface SplitPaymentModalProps {
     paidCredit: number;
     scheme: string;
     storeCreditTenor?: number;
+    transactionDate?: string;
   }) => void;
 }
 
@@ -268,6 +278,7 @@ export default function SplitPaymentModal({
   initialFinancials = null,
   initialStoreCreditSummary = null,
   initialStoreCreditTenor,
+  initialTransactionDate,
   maxLoanAgeYears = DEFAULT_MAX_LOAN_AGE_YEARS,
   onConfirm
 }: SplitPaymentModalProps) {
@@ -311,6 +322,10 @@ export default function SplitPaymentModal({
   const [isCustomTenor, setIsCustomTenor] = useState<boolean>(
     ![1, 2, 3, 6, 12].includes(initialTenor)
   );
+  const todayIso = getLocalTodayIso();
+  const [transactionDate, setTransactionDate] = useState<string>(
+    initialTransactionDate || todayIso
+  );
 
   const cashInputRef = useRef<HTMLInputElement>(null);
   const hasUserEditedRef = useRef<boolean>(false);
@@ -345,6 +360,7 @@ export default function SplitPaymentModal({
     let cancelled = false;
     hasUserEditedRef.current = false;
     setActiveCreditMode(effectivePrimaryMode === 'store_credit');
+    setTransactionDate(initialTransactionDate || getLocalTodayIso());
 
     const startingFinancials = isNonMember ? null : initialFinancials;
     setFinancials(startingFinancials);
@@ -547,7 +563,8 @@ export default function SplitPaymentModal({
       paidDeposit: isNonMember ? 0 : depositAmount,
       paidCredit: isNonMember ? 0 : creditAmount,
       scheme,
-      storeCreditTenor: creditAmount > 0 ? safeTenor : undefined
+      storeCreditTenor: creditAmount > 0 ? safeTenor : undefined,
+      transactionDate: transactionDate || getLocalTodayIso(),
     });
   };
 
@@ -573,11 +590,45 @@ export default function SplitPaymentModal({
         </div>
         
         <div className="p-5 flex-1 overflow-y-auto" onKeyDown={handleKeyDown}>
-          <div className="text-center mb-6">
+          <div className="text-center mb-4">
             <p className="text-label-lg text-on-surface-variant">Total Tagihan</p>
             <p className="text-[32px] font-black text-primary tracking-tight leading-none mt-1">
               {formatCurrency(total)}
             </p>
+          </div>
+
+          <div className="mb-4 p-3 rounded-xl bg-surface-container-low border border-outline-variant/40 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="pos-checkout-transaction-date"
+                className="text-xs font-semibold text-on-surface"
+              >
+                Tanggal Pembukuan Nota
+              </label>
+              {transactionDate !== todayIso && (
+                <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                  Nota Susulan
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="pos-checkout-transaction-date"
+                type="date"
+                value={transactionDate}
+                onChange={(e) => setTransactionDate(e.target.value || todayIso)}
+                className="border border-outline-variant rounded-lg px-2.5 py-1 text-xs font-mono bg-surface text-on-surface focus:ring-2 focus:ring-primary"
+              />
+              {transactionDate !== todayIso && (
+                <button
+                  type="button"
+                  onClick={() => setTransactionDate(todayIso)}
+                  className="px-2 py-1 text-[11px] font-medium rounded-lg border border-outline-variant/60 bg-surface hover:bg-surface-container text-on-surface-variant"
+                >
+                  Hari Ini
+                </button>
+              )}
+            </div>
           </div>
 
           {!isNonMember && (selectedMember || effectiveMemberId) ? (

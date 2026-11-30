@@ -1678,6 +1678,149 @@ describe('storeCreditLedgerService', () => {
         '[Potong Gaji] Angsuran Bon Periode Ke-1 | Ref: INV-1795320240356'
       );
     });
+
+    it('payStoreCreditSchedule membukukan transaction_date akhir bulan periode terbayar (Jan 2026 -> 2026-01-31) ke payments, schedules, dan cash_flow', async () => {
+      const insertedPayments: any[] = [];
+      const updatedSchedules: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'store_credit_schedules') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => {
+              if (cols === '*') {
+                return {
+                  eq: vi.fn().mockReturnValue({
+                    single: vi.fn().mockResolvedValue({
+                      data: {
+                        id: 'sch-jan-1',
+                        plan_id: 'plan-jan-1',
+                        period_number: 1,
+                        due_year: 2026,
+                        due_month: 1,
+                        due_date: '2026-01-15',
+                        target_amount: 100000,
+                        paid_amount: 0,
+                        status: 'unpaid',
+                      },
+                      error: null,
+                    }),
+                  }),
+                };
+              }
+              return {
+                eq: vi.fn().mockResolvedValue({
+                  data: [{ id: 'sch-jan-1', status: 'paid' }],
+                  error: null,
+                }),
+              };
+            }),
+            update: vi.fn().mockImplementation((payload: any) => {
+              updatedSchedules.push(payload);
+              return { eq: vi.fn().mockResolvedValue({ data: null, error: null }) };
+            }),
+          };
+        }
+        if (table === 'store_credit_installment_plans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                single: vi.fn().mockResolvedValue({
+                  data: { id: 'plan-jan-1', member_id: 'm-jan', status: 'active' },
+                  error: null,
+                }),
+              }),
+            }),
+            update: vi.fn().mockReturnValue({
+              eq: vi.fn().mockResolvedValue({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                gt: vi.fn().mockReturnValue({
+                  order: vi.fn().mockResolvedValue({
+                    data: [{ id: 'sale-jan-bon', sale_number: 'POS2601-0001', paid_credit: 100000, sale_status: 'completed' }],
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'm-jan', nama: 'Anggota Jan', nrp: '1001' },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: [], error: null }),
+              ilike: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+            insert: vi.fn().mockImplementation((payload: any) => {
+              insertedPayments.push(payload);
+              return {
+                select: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({ data: { id: 'pay-jan-1' }, error: null }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+              }),
+            }),
+            insert: vi.fn().mockImplementation((payload: any) => {
+              insertedCashFlows.push(payload);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await payStoreCreditSchedule({
+        scheduleId: 'sch-jan-1',
+        amount: 100000,
+        paymentMethod: 'potong_gaji',
+        receiptNo: 'KB2601-0001',
+      });
+
+      expect(res.success).toBe(true);
+      expect(insertedPayments[0]).toMatchObject({
+        payment_date: '2026-01-31',
+        transaction_date: '2026-01-31',
+        period_year: 2026,
+        period_month: 1,
+      });
+      expect(updatedSchedules[0]).toMatchObject({
+        status: 'paid',
+        transaction_date: '2026-01-31',
+        period_year: 2026,
+        period_month: 1,
+      });
+      expect(insertedCashFlows[0]).toMatchObject({
+        category: 'PELUNASAN_BON_TOKO',
+        direction: 'in',
+        amount: 100000,
+        transaction_date: '2026-01-31',
+      });
+    });
   });
 });
 

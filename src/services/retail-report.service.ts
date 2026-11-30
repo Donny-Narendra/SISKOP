@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabaseClient';
 import { getShiftHistory, CashierShift } from './cashierShiftService';
+import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
 import type { ParsedSalesInvoice } from '../utils/retailImporter';
 
 export type { CashierShift };
@@ -108,6 +109,18 @@ export const sanitizeNumber = (val: any, fallback = 0): number => {
   const num = Number(val);
   return Number.isFinite(num) ? num : fallback;
 };
+
+function isMissingColumnError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('column') ||
+    msg.includes('schema cache')
+  );
+}
 
 // ─── Cashier Shift Reconciliation Report ──────────────────────────────────────
 export const getShiftReconciliationReport = async (
@@ -219,18 +232,23 @@ export const getEndOfDayReport = async (
   const startIso = startDate ? `${startDate}T00:00:00+07:00` : undefined;
   const endIso = endDate ? `${endDate}T23:59:59.999+07:00` : undefined;
 
-  // Step 1: Fetch completed sales with WIB date & cashier filters
-  const buildSalesQuery = (selectClause: string) => {
+  // Step 1: Fetch completed sales using transaction_date (fallback to WIB created_at) & cashier filters
+  const buildSalesQuery = (
+    selectClause: string,
+    filterCol: 'transaction_date' | 'created_at'
+  ) => {
     let q = supabase
       .from('sales')
       .select(selectClause)
-      .order('created_at', { ascending: false });
+      .order(filterCol, { ascending: false });
 
     if (typeof (q as any).eq === 'function') {
       q = q.eq('sale_status', 'completed');
     }
-    if (startIso) q = q.gte('created_at', startIso);
-    if (endIso) q = q.lte('created_at', endIso);
+    const startVal = filterCol === 'transaction_date' ? startDate : startIso;
+    const endVal = filterCol === 'transaction_date' ? endDate : endIso;
+    if (startVal) q = q.gte(filterCol, startVal);
+    if (endVal) q = q.lte(filterCol, endVal);
     if (cashierId && cashierId !== 'all' && typeof (q as any).eq === 'function') {
       q = q.eq('cashier_id', cashierId);
     }
@@ -239,9 +257,21 @@ export const getEndOfDayReport = async (
 
   let sales: any[] = [];
   try {
-    sales = await fetchAllPaged(() => buildSalesQuery('*, sale_items(*)'));
-  } catch {
-    sales = await fetchAllPaged(() => buildSalesQuery('*'));
+    try {
+      sales = await fetchAllPaged(() => buildSalesQuery('*, sale_items(*)', 'transaction_date'));
+    } catch (firstErr: any) {
+      if (isMissingColumnError(firstErr)) {
+        sales = await fetchAllPaged(() => buildSalesQuery('*, sale_items(*)', 'created_at'));
+      } else {
+        sales = await fetchAllPaged(() => buildSalesQuery('*', 'transaction_date'));
+      }
+    }
+  } catch (secondErr: any) {
+    if (isMissingColumnError(secondErr)) {
+      sales = await fetchAllPaged(() => buildSalesQuery('*', 'created_at'));
+    } else {
+      throw secondErr;
+    }
   }
   if (!sales || sales.length === 0) {
     return { totalOmzet: 0, totalDiscount: 0, totalSubtotal: 0, paidCash: 0, paidDeposit: 0, paidCredit: 0, transactions: [], shifts };
@@ -295,6 +325,7 @@ export const getEndOfDayReport = async (
     return {
       ...sale,
       paid_cash: cashVal,
+      transaction_date: sale.transaction_date || null,
       completed_at: sale.completed_at || sale.created_at,
       pengelola: cashierMap[sale.cashier_id] || null,
       anggota: memberMap[sale.member_id] || null,
@@ -313,20 +344,31 @@ export const getFastMovingProducts = async (
   const startIso = startDate ? `${startDate}T00:00:00+07:00` : undefined;
   const endIso = endDate ? `${endDate}T23:59:59.999+07:00` : undefined;
 
-  // Step 1: Get qualifying completed sale IDs from the WIB date range (paged per 1,000 rows)
-  const buildSalesIdQuery = () => {
+  // Step 1: Get qualifying completed sale IDs using transaction_date (fallback to WIB created_at)
+  const buildSalesIdQuery = (filterCol: 'transaction_date' | 'created_at') => {
     let salesQuery = supabase
       .from('sales')
       .select('id');
     if (typeof (salesQuery as any).eq === 'function') {
       salesQuery = salesQuery.eq('sale_status', 'completed');
     }
-    if (startIso) salesQuery = salesQuery.gte('created_at', startIso);
-    if (endIso) salesQuery = salesQuery.lte('created_at', endIso);
+    const startVal = filterCol === 'transaction_date' ? startDate : startIso;
+    const endVal = filterCol === 'transaction_date' ? endDate : endIso;
+    if (startVal) salesQuery = salesQuery.gte(filterCol, startVal);
+    if (endVal) salesQuery = salesQuery.lte(filterCol, endVal);
     return salesQuery;
   };
 
-  const salesData = await fetchAllPaged(buildSalesIdQuery);
+  let salesData: any[] = [];
+  try {
+    salesData = await fetchAllPaged(() => buildSalesIdQuery('transaction_date'));
+  } catch (err: any) {
+    if (isMissingColumnError(err)) {
+      salesData = await fetchAllPaged(() => buildSalesIdQuery('created_at'));
+    } else {
+      throw err;
+    }
+  }
   if (!salesData || salesData.length === 0) return [];
 
   const saleIds = salesData.map(s => s.id);
@@ -738,6 +780,7 @@ export async function importHistoricalSalesBatch(
 
     const salesPayload = invoiceBatch.map((inv) => {
       const timestamp = `${inv.saleDate}T12:00:00+07:00`;
+      const ym = extractYearMonthFromDate(inv.saleDate);
       return {
         sale_number: inv.notaNo,
         member_id: null,
@@ -752,14 +795,34 @@ export async function importHistoricalSalesBatch(
         paid_credit: 0,
         payment_scheme: 'cash',
         sale_status: 'completed',
+        transaction_date: inv.saleDate,
+        period_year: ym?.year ?? null,
+        period_month: ym?.month ?? null,
         created_at: timestamp,
       };
     });
 
-    const { data: insertedSales, error: salesErr } = await supabase
+    let salesInsertRes = await supabase
       .from('sales')
       .insert(salesPayload)
       .select('id, sale_number');
+
+    if (
+      salesInsertRes.error &&
+      (salesInsertRes.error.code === '42703' ||
+        salesInsertRes.error.code === 'PGRST204' ||
+        String(salesInsertRes.error.message || '').toLowerCase().includes('column'))
+    ) {
+      const legacySalesPayload = salesPayload.map(
+        ({ transaction_date: _td, period_year: _py, period_month: _pm, ...rest }) => rest
+      );
+      salesInsertRes = await supabase
+        .from('sales')
+        .insert(legacySalesPayload)
+        .select('id, sale_number');
+    }
+
+    const { data: insertedSales, error: salesErr } = salesInsertRes;
 
     if (salesErr) throw salesErr;
 
@@ -799,6 +862,7 @@ export async function importHistoricalSalesBatch(
           amount: inv.totalAmount,
           category: 'penjualan_tunai',
           reference_id: saleId,
+          transaction_date: inv.saleDate,
           created_at: `${inv.saleDate}T12:00:00+07:00`,
         });
       }
@@ -825,7 +889,17 @@ export async function importHistoricalSalesBatch(
     if (batchCashFlowPayload.length > 0) {
       for (let k = 0; k < batchCashFlowPayload.length; k += CHUNK_SIZE) {
         const cfSubBatch = batchCashFlowPayload.slice(k, k + CHUNK_SIZE);
-        const { error: cfErr } = await supabase.from('cash_flow').insert(cfSubBatch);
+        let { error: cfErr } = await supabase.from('cash_flow').insert(cfSubBatch);
+        if (
+          cfErr &&
+          (cfErr.code === '42703' ||
+            cfErr.code === 'PGRST204' ||
+            String(cfErr.message || '').toLowerCase().includes('column'))
+        ) {
+          const legacyCfSubBatch = cfSubBatch.map(({ transaction_date: _td, ...rest }) => rest);
+          const retryCf = await supabase.from('cash_flow').insert(legacyCfSubBatch);
+          cfErr = retryCf.error;
+        }
         if (cfErr) throw cfErr;
         syncedCashFlowCount += cfSubBatch.length;
       }

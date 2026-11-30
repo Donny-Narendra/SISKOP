@@ -1786,4 +1786,100 @@ describe('monthlyClosingService', () => {
       monthlyLoanMargin: 0,
     });
   });
+
+  it('books backdated Jan 2026 POS sale & store credit repayment (created_at in Feb 2026) into Jan 2026 snapshot instead of Feb 2026', async () => {
+    const stateful = createStatefulMockDb({
+      anggota: [
+        { id: 'm-1', nrp: '00050543', nama: 'Bagus Budi', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      deposit_types: [],
+      member_deposits: [],
+      deposit_transactions: [],
+      products: [{ id: 'p-1', buy_price: 80000, stock: 10, is_active: true }],
+      sales: [
+        {
+          id: 'sale-jan-backdated',
+          sale_number: 'POS2601-0001',
+          member_id: 'm-1',
+          total_amount: 100000,
+          paid_cash: 40000,
+          paid_deposit: 0,
+          paid_credit: 60000,
+          sale_status: 'completed',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          created_at: '2026-02-05T10:00:00.000Z',
+        },
+      ],
+      sale_items: [
+        { sale_id: 'sale-jan-backdated', product_id: 'p-1', quantity: 1 },
+      ],
+      store_credit_payments: [
+        {
+          id: 'scp-jan-backdated',
+          sale_id: 'sale-jan-backdated',
+          amount: 25000,
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          payment_date: '2026-01-31',
+          created_at: '2026-02-06T10:00:00.000Z',
+        },
+      ],
+      cash_flow: [
+        {
+          id: 'cf-pos-jan',
+          category: 'penjualan_tunai',
+          direction: 'in',
+          amount: 40000,
+          reference_id: 'sale-jan-backdated',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-05T10:00:00.000Z',
+        },
+        {
+          id: 'cf-bon-jan',
+          category: 'PELUNASAN_BON_TOKO',
+          direction: 'in',
+          amount: 25000,
+          reference_id: 'scp-jan-backdated',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-06T10:00:00.000Z',
+        },
+      ],
+    });
+    mockFrom.mockImplementation(stateful.fromImpl);
+
+    const janSnap = await calculateMonthlySnapshot(2026, 1);
+    expect(janSnap.monthlyRevenue).toBe(100000);
+    expect(janSnap.monthlyCogs).toBe(80000);
+    expect(janSnap.monthlyGrossProfit).toBe(20000);
+    expect(janSnap.monthlyCashIn).toBe(65000); // 40k POS cash + 25k Bon repayment
+    expect(janSnap.totalStoreCreditReceivable).toBe(35000); // 60k bon - 25k repayment
+    expect(janSnap.memberSummaries?.[0]).toMatchObject({
+      monthlyShopping: 100000,
+      ytdShopping: 100000,
+      newStoreCredit: 60000,
+      paidStoreCredit: 25000,
+      closingStoreCredit: 35000,
+    });
+
+    await saveMonthlyClosing({ snapshot: janSnap });
+
+    const febSnap = await calculateMonthlySnapshot(2026, 2);
+    expect(febSnap.openingCashBalance).toBe(65000);
+    expect(febSnap.monthlyRevenue).toBe(0);
+    expect(febSnap.monthlyCogs).toBe(0);
+    expect(febSnap.monthlyGrossProfit).toBe(0);
+    expect(febSnap.monthlyCashIn).toBe(0);
+    expect(febSnap.totalStoreCreditReceivable).toBe(35000);
+    expect(febSnap.memberSummaries?.[0]).toMatchObject({
+      monthlyShopping: 0,
+      ytdShopping: 100000,
+      openingStoreCredit: 35000,
+      newStoreCredit: 0,
+      paidStoreCredit: 0,
+      closingStoreCredit: 35000,
+    });
+  });
 });

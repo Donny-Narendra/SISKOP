@@ -560,9 +560,9 @@ export default function StoreCreditScheduleModal({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-3 border-t border-slate-700/80 bg-slate-800/90 flex items-center justify-between">
-          <div className="text-xs text-slate-400">
-            Penagihan angsuran terisolasi khusus di Buku Besar Bon Toko.
+        <div className="px-6 py-3 border-t border-slate-700/80 bg-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-slate-300">
+            Pelunasan per periode otomatis dibukukan pada tanggal akhir bulan periode angsuran yang dibayar (mis. Januari 2026 → 31 Jan 2026) ke Arus Kas &amp; Tutup Bulan.
           </div>
           <button
             type="button"

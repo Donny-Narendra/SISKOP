@@ -944,9 +944,172 @@ describe('posCheckoutService', () => {
       expect(res.success).toBe(true);
       expect(cfUpdateMock).toHaveBeenCalledWith({
         description: `Penjualan Tunai (${res.saleNumber}) — 00010062 - MOCH. ALIF NURSYARIFUDDIN (Rp 100.000)`,
+        transaction_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
       });
       expect(eqRefMock).toHaveBeenCalledWith('reference_id', 'sale-rpc-desc-1');
       expect(eqCategoryMock).toHaveBeenCalledWith('category', 'penjualan_tunai');
+    });
+
+    it('propagates backdated transactionDate (2026-01-31) to RPC and cash_flow update', async () => {
+      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
+        if (funcName === 'process_pos_checkout') {
+          return Promise.resolve({
+            data: {
+              success: true,
+              sale_id: 'sale-backdate-rpc',
+              sale_number: params.p_sale_number,
+              transaction_date: params.p_transaction_date,
+            },
+            error: null,
+          });
+        }
+        return Promise.resolve({ data: null, error: null });
+      });
+
+      const eqCatMock = vi.fn().mockResolvedValue({ error: null });
+      const eqRefMock = vi.fn().mockReturnValue({ eq: eqCatMock });
+      const cfUpdateMock = vi.fn().mockReturnValue({ eq: eqRefMock });
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'cash_flow') return { update: cfUpdateMock };
+        return {};
+      });
+
+      const res = await processCheckout({
+        memberId: null,
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Minyak', qty: 1, price: 25000 }],
+        subtotal: 25000,
+        discount: 0,
+        totalAmount: 25000,
+        paidCash: 25000,
+        paidDeposit: 0,
+        paidCredit: 0,
+        paymentScheme: 'cash',
+        transactionDate: '2026-01-31',
+      });
+
+      expect(res.success).toBe(true);
+      expect(supabase.rpc).toHaveBeenCalledWith(
+        'process_pos_checkout',
+        expect.objectContaining({
+          p_transaction_date: '2026-01-31',
+        })
+      );
+      expect(cfUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transaction_date: '2026-01-31',
+        })
+      );
+    });
+
+    it('propagates backdated transactionDate (2026-01-31) to sales, deposit_transactions, and cash_flow in fallback path', async () => {
+      (supabase.rpc as any).mockResolvedValue({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      });
+
+      const insertedSales: any[] = [];
+      const insertedDepositTxs: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'sales') {
+          return {
+            insert: vi.fn().mockImplementation((p: any) => {
+              insertedSales.push(p);
+              return {
+                select: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({ data: { id: 'sale-fb-jan' }, error: null }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'sale_items') {
+          return { insert: vi.fn().mockResolvedValue({ error: null }) };
+        }
+        if (table === 'products') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                single: vi.fn().mockResolvedValue({ data: { stock: 20 }, error: null }),
+              }),
+            }),
+            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'deposit_types') {
+          return {
+            select: vi.fn().mockReturnValue({
+              ilike: vi.fn().mockResolvedValue({ data: [{ id: 'dt-belanja' }], error: null }),
+            }),
+          };
+        }
+        if (table === 'member_deposits') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockReturnValue({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'md-belanja-1' }, error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'deposit_transactions') {
+          return {
+            insert: vi.fn().mockImplementation((p: any) => {
+              insertedDepositTxs.push(p);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: vi.fn().mockImplementation((p: any) => {
+              insertedCashFlows.push(p);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await processCheckout({
+        memberId: 'mem-1',
+        memberNrp: '12345',
+        memberName: 'Budi',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Beras', qty: 1, price: 70000 }],
+        subtotal: 70000,
+        discount: 0,
+        totalAmount: 70000,
+        paidCash: 20000,
+        paidDeposit: 50000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+        transactionDate: '2026-01-31',
+      });
+
+      expect(res.success).toBe(true);
+      expect(insertedSales[0]).toMatchObject({
+        transaction_date: '2026-01-31',
+        period_year: 2026,
+        period_month: 1,
+      });
+      expect(insertedDepositTxs[0]).toMatchObject({
+        transaction_date: '2026-01-31',
+        for_year: 2026,
+        for_month: 1,
+        transaction_type: 'withdrawal',
+        amount: 50000,
+      });
+      expect(insertedCashFlows[0]).toMatchObject({
+        transaction_date: '2026-01-31',
+        category: 'penjualan_tunai',
+        amount: 20000,
+      });
     });
 
     it('generates sequential compact POSYYMM-XXXX sale number and retries on unique constraint collision', async () => {

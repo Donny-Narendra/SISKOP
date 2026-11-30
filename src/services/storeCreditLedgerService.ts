@@ -2,6 +2,10 @@ import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
 import { formatTanggalLahirWithAge } from '../utils/dateUtils';
 import {
+  getEffectivePeriodDateIso,
+  extractYearMonthFromDate,
+} from '../utils/depositCashFlowFormat';
+import {
   COMPACT_REGISTER_REGEX,
   generateNextCompactRegister,
   incrementCompactRegister,
@@ -37,6 +41,9 @@ export interface StoreCreditLedgerItem {
   is_pos_sale: boolean;
   parent_invoice_no?: string; // Referensi struk POS induk (INV-...) untuk baris pelunasan
   period_number?: number;     // Nomor periode angsuran (mis. 1, 2, 3) bila terdeteksi
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
 }
 
 export interface StoreCreditFilter {
@@ -55,6 +62,9 @@ export interface SettleStoreCreditPayload {
   referenceNo?: string;
   notes?: string;
   receivedBy?: string | null;
+  transactionDate?: string | null;
+  periodYear?: number | null;
+  periodMonth?: number | null;
 }
 
 export interface StoreCreditInstallmentPlan {
@@ -93,6 +103,9 @@ export interface StoreCreditSchedule {
   paid_at?: string | null;
   receipt_number?: string | null;
   notes?: string | null;
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
   created_at: string;
 }
 
@@ -161,12 +174,65 @@ export function extractInstallmentPeriodNumber(
 export function resolvePaymentEffectiveTimestamp(p: {
   created_at?: string | null;
   payment_date?: string | null;
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
 }): string {
+  const txYmd = resolveStoreCreditPaymentEffectiveDateYmd(p);
   const created = String(p.created_at || '').trim();
+  const createdYmd = extractYmd(created);
+  if (txYmd && createdYmd && txYmd === createdYmd && created) {
+    return created;
+  }
+  if (txYmd) return txYmd;
   if (created) return created;
   const payDate = String(p.payment_date || '').trim();
   if (payDate) return payDate;
   return new Date().toISOString();
+}
+
+function getLocalTodayIso(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function extractYmd(raw?: string | null): string {
+  if (!raw) return '';
+  const match = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
+export function resolveStoreCreditPaymentEffectiveDateYmd(p: {
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
+  payment_date?: string | null;
+  created_at?: string | null;
+}): string {
+  const explicitTx = extractYmd(p?.transaction_date);
+  if (explicitTx) return explicitTx;
+  const py = Number(p?.period_year);
+  const pm = Number(p?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return extractYmd(p?.payment_date) || extractYmd(p?.created_at);
+}
+
+export function resolveSaleEffectiveDateYmd(s: {
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
+  created_at?: string | null;
+}): string {
+  const explicitTx = extractYmd(s?.transaction_date);
+  if (explicitTx) return explicitTx;
+  const py = Number(s?.period_year);
+  const pm = Number(s?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return extractYmd(s?.created_at);
 }
 
 export interface OutstandingStoreCreditSummary {
@@ -367,18 +433,27 @@ export async function getStoreCreditLedger(
 ): Promise<{ items: StoreCreditLedgerItem[]; summary: StoreCreditSummary; totalItems: number }> {
   try {
     // 1. Kueri seluruh penjualan yang menggunakan kredit bon
-    let salesQuery: any = supabase
-      .from('sales')
-      .select('id, sale_number, member_id, cashier_id, total_amount, paid_credit, payment_scheme, sale_status, created_at');
+    const runSalesLedgerQuery = async (cols: string) => {
+      let salesQuery: any = supabase.from('sales').select(cols);
+      if (salesQuery && typeof salesQuery.gt === 'function') {
+        salesQuery = salesQuery.gt('paid_credit', 0);
+      }
+      if (filters?.memberId && salesQuery && typeof salesQuery.eq === 'function') {
+        salesQuery = salesQuery.eq('member_id', filters.memberId);
+      }
+      return await salesQuery;
+    };
 
-    if (salesQuery && typeof salesQuery.gt === 'function') {
-      salesQuery = salesQuery.gt('paid_credit', 0);
+    let { data: rawSales, error: salesError } = await runSalesLedgerQuery(
+      'id, sale_number, member_id, cashier_id, total_amount, paid_credit, payment_scheme, sale_status, transaction_date, period_year, period_month, created_at'
+    );
+    if (salesError && isStoreCreditPostgrestColumnError(salesError)) {
+      const fbSales = await runSalesLedgerQuery(
+        'id, sale_number, member_id, cashier_id, total_amount, paid_credit, payment_scheme, sale_status, created_at'
+      );
+      rawSales = fbSales.data;
+      salesError = fbSales.error;
     }
-    if (filters?.memberId && salesQuery && typeof salesQuery.eq === 'function') {
-      salesQuery = salesQuery.eq('member_id', filters.memberId);
-    }
-
-    const { data: rawSales, error: salesError } = await salesQuery;
     if (salesError) {
       console.warn('Gagal memuat penjualan bon:', salesError.message);
     }
@@ -397,7 +472,8 @@ export async function getStoreCreditLedger(
         saleMap.set(s.id, s);
         const invNo = s.sale_number || `INV-${s.id.slice(0, 8)}`;
         saleNumberMap.set(s.id, invNo);
-        const saleTs = new Date(s.created_at || new Date().toISOString()).getTime();
+        const effSaleDate = resolveSaleEffectiveDateYmd(s) || s.created_at || new Date().toISOString();
+        const saleTs = new Date(effSaleDate).getTime();
         if (!Number.isNaN(saleTs)) {
           saleTimeMap.set(s.id, saleTs);
         }
@@ -406,18 +482,27 @@ export async function getStoreCreditLedger(
 
     // 2. Kueri data pelunasan dari store_credit_payments
     const validSaleIds = validSales.map((s: any) => s.id).filter(Boolean);
-    let paymentsQuery: any = supabase
-      .from('store_credit_payments')
-      .select('id, sale_id, amount, payment_date, receipt_number, notes, created_by, created_at');
-
-    if (filters?.memberId && validSaleIds.length > 0 && paymentsQuery && typeof paymentsQuery.in === 'function') {
-      paymentsQuery = paymentsQuery.in('sale_id', validSaleIds);
-    }
+    const runPaymentsLedgerQuery = async (cols: string) => {
+      let paymentsQuery: any = supabase.from('store_credit_payments').select(cols);
+      if (filters?.memberId && validSaleIds.length > 0 && paymentsQuery && typeof paymentsQuery.in === 'function') {
+        paymentsQuery = paymentsQuery.in('sale_id', validSaleIds);
+      }
+      return await paymentsQuery;
+    };
 
     let rawPayments: any[] = [];
     try {
       if (!filters?.memberId || validSaleIds.length > 0) {
-        const { data: pData, error: pError } = await paymentsQuery;
+        let { data: pData, error: pError } = await runPaymentsLedgerQuery(
+          'id, sale_id, amount, payment_date, transaction_date, period_year, period_month, receipt_number, notes, created_by, created_at'
+        );
+        if (pError && isStoreCreditPostgrestColumnError(pError)) {
+          const fbPay = await runPaymentsLedgerQuery(
+            'id, sale_id, amount, payment_date, receipt_number, notes, created_by, created_at'
+          );
+          pData = fbPay.data;
+          pError = fbPay.error;
+        }
         if (!pError && pData) {
           rawPayments = pData;
         }
@@ -535,6 +620,9 @@ export async function getStoreCreditLedger(
       status: 'PAID' | 'PARTIAL' | 'UNPAID';
       parent_invoice_no?: string;
       period_number?: number;
+      transaction_date?: string | null;
+      period_year?: number | null;
+      period_month?: number | null;
     }[] = [];
 
     // Tambah baris penjualan bon
@@ -542,6 +630,12 @@ export async function getStoreCreditLedger(
       const debitAmt = sanitizeNumber(s.paid_credit);
       const invNo = s.sale_number || `INV-${s.id.slice(0, 8)}`;
       const directPaid = salePaymentsMap.get(s.id) || 0;
+      const effSaleYmd = resolveSaleEffectiveDateYmd(s);
+      const createdYmd = extractYmd(s.created_at);
+      const displayDate =
+        effSaleYmd && createdYmd && effSaleYmd === createdYmd && s.created_at
+          ? s.created_at
+          : effSaleYmd || s.created_at || new Date().toISOString();
 
       // Status tagihan per bon
       let status: 'PAID' | 'PARTIAL' | 'UNPAID' = 'UNPAID';
@@ -554,7 +648,7 @@ export async function getStoreCreditLedger(
       unifiedList.push({
         id: `sale-${s.id}`,
         source_type: 'sale',
-        date: s.created_at || new Date().toISOString(),
+        date: displayDate,
         member_id: s.member_id || '',
         sale_id: s.id,
         reference_no: invNo,
@@ -563,10 +657,13 @@ export async function getStoreCreditLedger(
         notes: `Belanja Kasir POS (Bon Toko)`,
         payment_method: s.payment_scheme || 'store_credit',
         cashier_id: s.cashier_id,
-        created_at: s.created_at || new Date().toISOString(),
+        created_at: s.created_at || displayDate,
         is_pos_sale: true,
         status: status,
-        parent_invoice_no: invNo
+        parent_invoice_no: invNo,
+        transaction_date: effSaleYmd || null,
+        period_year: s.period_year ?? null,
+        period_month: s.period_month ?? null,
       });
     });
 
@@ -575,6 +672,7 @@ export async function getStoreCreditLedger(
       const creditAmt = sanitizeNumber(p.amount);
       const refNo = p.reference_no || `BYR-${p.id.slice(0, 8)}`;
       const pDate = resolvePaymentEffectiveTimestamp(p);
+      const effPayYmd = resolveStoreCreditPaymentEffectiveDateYmd(p);
       const parentInvoiceNo =
         (p.sale_id && saleNumberMap.get(p.sale_id)) || extractParentInvoiceFromNotes(p.notes);
       const periodNo = extractInstallmentPeriodNumber(refNo, p.notes);
@@ -595,7 +693,10 @@ export async function getStoreCreditLedger(
         is_pos_sale: false,
         status: 'PAID',
         parent_invoice_no: parentInvoiceNo,
-        period_number: periodNo
+        period_number: periodNo,
+        transaction_date: effPayYmd || null,
+        period_year: p.period_year ?? null,
+        period_month: p.period_month ?? null,
       });
     });
 
@@ -703,7 +804,10 @@ export async function getStoreCreditLedger(
         created_at: tx.created_at,
         is_pos_sale: tx.is_pos_sale,
         parent_invoice_no: tx.parent_invoice_no,
-        period_number: tx.period_number
+        period_number: tx.period_number,
+        transaction_date: tx.transaction_date ?? null,
+        period_year: tx.period_year ?? null,
+        period_month: tx.period_month ?? null,
       };
 
       // Filter Search Query
@@ -786,6 +890,7 @@ async function recordStoreCreditCashIn(params: {
   remainingDebt?: number | null;
   userId?: string | null;
   createdAt?: string;
+  transactionDate?: string | null;
 }) {
   const nominal = Math.round(Number(params.amount || 0));
   if (nominal <= 0 || !params.paymentId) return;
@@ -813,12 +918,18 @@ async function recordStoreCreditCashIn(params: {
   });
 
   const createdAt = params.createdAt || new Date().toISOString();
+  const effectiveTxDate =
+    extractYmd(params.transactionDate) ||
+    extractYmd(createdAt) ||
+    getLocalTodayIso();
+
   const fullPayload = {
     direction: 'in',
     category: 'PELUNASAN_BON_TOKO',
     amount: nominal,
     description: desc,
     reference_id: params.paymentId,
+    transaction_date: effectiveTxDate,
     created_by: params.userId || null,
     created_at: createdAt,
   };
@@ -832,6 +943,7 @@ async function recordStoreCreditCashIn(params: {
       amount: nominal,
       description: desc,
       reference_id: params.paymentId,
+      transaction_date: effectiveTxDate,
       created_at: createdAt,
     };
     const res1 = await cfTable.insert(fallback1);
@@ -842,11 +954,24 @@ async function recordStoreCreditCashIn(params: {
         direction: 'in',
         category: 'PELUNASAN_BON_TOKO',
         amount: nominal,
+        description: desc,
         reference_id: params.paymentId,
         created_at: createdAt,
       };
       const res2 = await cfTable.insert(fallback2);
       cfError = res2?.error ?? null;
+    }
+
+    if (cfError && isStoreCreditPostgrestColumnError(cfError)) {
+      const fallback3 = {
+        direction: 'in',
+        category: 'PELUNASAN_BON_TOKO',
+        amount: nominal,
+        reference_id: params.paymentId,
+        created_at: createdAt,
+      };
+      const res3 = await cfTable.insert(fallback3);
+      cfError = res3?.error ?? null;
     }
   }
 
@@ -867,13 +992,24 @@ export async function syncUnrecordedStoreCreditPaymentsToCashFlow(): Promise<{ s
       return { syncedCount: 0 };
     }
 
-    let pQuery = paymentsTable
-      .select('id, sale_id, amount, payment_date, receipt_number, notes, created_by, created_at');
-    if (typeof pQuery?.order === 'function') {
-      pQuery = pQuery.order('created_at', { ascending: true });
-    }
+    const runPaymentsSyncQuery = async (cols: string) => {
+      let pQuery = paymentsTable.select(cols);
+      if (typeof pQuery?.order === 'function') {
+        pQuery = pQuery.order('created_at', { ascending: true });
+      }
+      return await pQuery;
+    };
 
-    const { data: payments, error: payErr } = await pQuery;
+    let { data: payments, error: payErr } = await runPaymentsSyncQuery(
+      'id, sale_id, amount, payment_date, transaction_date, period_year, period_month, receipt_number, notes, created_by, created_at'
+    );
+    if (payErr && isStoreCreditPostgrestColumnError(payErr)) {
+      const fbPay = await runPaymentsSyncQuery(
+        'id, sale_id, amount, payment_date, receipt_number, notes, created_by, created_at'
+      );
+      payments = fbPay.data;
+      payErr = fbPay.error;
+    }
     if (payErr || !payments || payments.length === 0) {
       return { syncedCount: 0 };
     }
@@ -980,6 +1116,8 @@ export async function syncUnrecordedStoreCreditPaymentsToCashFlow(): Promise<{ s
         (p.payment_date
           ? new Date(`${p.payment_date}T00:00:00.000Z`).toISOString()
           : new Date().toISOString());
+      const effectiveTxDate =
+        resolveStoreCreditPaymentEffectiveDateYmd(p) || extractYmd(createdAt) || getLocalTodayIso();
 
       try {
         await recordStoreCreditCashIn({
@@ -993,6 +1131,7 @@ export async function syncUnrecordedStoreCreditPaymentsToCashFlow(): Promise<{ s
           remainingDebt: p.id ? (remainingDebtByPaymentId.get(p.id) ?? null) : null,
           userId: p.created_by || null,
           createdAt,
+          transactionDate: effectiveTxDate,
         });
         syncedCount++;
       } catch (syncItemErr) {
@@ -1228,7 +1367,28 @@ export async function settleStoreCredit(
       // Abaikan jika gagal memuat profil anggota (deskripsi tetap valid tanpa nama)
     }
 
-    // 1. Simpan ke tabel store_credit_payments (HANYA kolom yang sah sesuai skema: sale_id, amount, payment_date, receipt_number, notes, created_by, created_at)
+    // 1. Simpan ke tabel store_credit_payments dengan tanggal efektif periode & transaction_date
+    const hasExplicitPeriod =
+      Number.isInteger(Number(payload.periodYear)) &&
+      Number(payload.periodYear) >= 1900 &&
+      Number(payload.periodYear) <= 2100 &&
+      Number.isInteger(Number(payload.periodMonth)) &&
+      Number(payload.periodMonth) >= 1 &&
+      Number(payload.periodMonth) <= 12;
+
+    const effectiveTxDate = hasExplicitPeriod
+      ? extractYmd(payload.transactionDate) ||
+        getEffectivePeriodDateIso(Number(payload.periodYear), Number(payload.periodMonth))
+      : extractYmd(payload.transactionDate) || getLocalTodayIso();
+
+    const derivedYm = extractYearMonthFromDate(effectiveTxDate);
+    const effectivePeriodYear = hasExplicitPeriod
+      ? Number(payload.periodYear)
+      : derivedYm?.year ?? new Date().getFullYear();
+    const effectivePeriodMonth = hasExplicitPeriod
+      ? Number(payload.periodMonth)
+      : derivedYm?.month ?? (new Date().getMonth() + 1);
+
     let firstPaymentId: string | undefined;
     let runningDebt = runningDebtBeforePayment;
 
@@ -1253,15 +1413,23 @@ export async function settleStoreCredit(
 
       let newPayment: any = null;
       let insertError: any = null;
+      let includeEffectiveCols = true;
       for (let attempt = 1; attempt <= 5; attempt++) {
-        const insertPayload = {
+        const insertPayload: Record<string, any> = {
           sale_id: alloc.saleId,
           amount: Number(alloc.amount),
-          payment_date: nowIso.split('T')[0],
+          payment_date: effectiveTxDate,
           receipt_number: itemRefNo || null,
           notes: formattedNotes,
           created_by: currentUserId || null,
-          created_at: nowIso
+          created_at: nowIso,
+          ...(includeEffectiveCols
+            ? {
+                transaction_date: effectiveTxDate,
+                period_year: effectivePeriodYear,
+                period_month: effectivePeriodMonth,
+              }
+            : {}),
         };
 
         const res = await supabase
@@ -1272,6 +1440,11 @@ export async function settleStoreCredit(
         newPayment = res.data;
         insertError = res.error;
         if (!insertError) break;
+        if (includeEffectiveCols && isStoreCreditPostgrestColumnError(insertError)) {
+          includeEffectiveCols = false;
+          attempt -= 1;
+          continue;
+        }
         if (isCompactRef && isUniqueConstraintError(insertError) && attempt < 5) {
           itemRefNo = incrementCompactRegister(itemRefNo, 1);
           continue;
@@ -1293,7 +1466,7 @@ export async function settleStoreCredit(
         const remainingDebt = Math.max(0, previousDebt - paidAmt);
         runningDebt = remainingDebt;
 
-        // 2. Catat arus kas masuk (direction = 'in') ke public.cash_flow untuk setiap pelunasan bon
+        // 2. Catat arus kas masuk (direction = 'in') ke public.cash_flow dengan transaction_date efektif periode
         await recordStoreCreditCashIn({
           paymentId: newPayment.id,
           memberName,
@@ -1305,7 +1478,8 @@ export async function settleStoreCredit(
           previousDebt,
           remainingDebt,
           userId: currentUserId,
-          createdAt: nowIso
+          createdAt: nowIso,
+          transactionDate: effectiveTxDate,
         });
       }
     }
@@ -1994,7 +2168,23 @@ export async function payStoreCreditSchedule(
     }
 
     // 3. Langkah A (Pertama): Simpan pembayaran ke store_credit_payments & cash_flow terlebih dahulu
-    // agar jika INSERT gagal (mis. constraint unik), jadwal tidak ikut berubah menjadi paid secara diam-diam.
+    // dengan tanggal efektif akhir bulan periode jadwal angsuran bon yang dibayar (mis. Jan 2026 -> 2026-01-31).
+    const schedYm = extractYearMonthFromDate(schedule.due_date);
+    const periodYear =
+      Number(schedule.period_year ?? schedule.due_year ?? schedYm?.year ?? 0) || null;
+    const periodMonth =
+      Number(schedule.period_month ?? schedule.due_month ?? schedYm?.month ?? 0) || null;
+    const hasValidSchedulePeriod =
+      periodYear !== null &&
+      periodYear >= 1900 &&
+      periodYear <= 2100 &&
+      periodMonth !== null &&
+      periodMonth >= 1 &&
+      periodMonth <= 12;
+    const effectiveScheduleTxDate = hasValidSchedulePeriod
+      ? getEffectivePeriodDateIso(periodYear, periodMonth)
+      : getLocalTodayIso();
+
     const trimmedNote = payload.notes?.trim();
     const installmentNote = trimmedNote
       ? /periode/i.test(trimmedNote)
@@ -2008,7 +2198,11 @@ export async function payStoreCreditSchedule(
       paymentMethod: payload.paymentMethod || 'potong_gaji',
       referenceNo: uniqueReceiptNumber,
       notes: installmentNote,
-      receivedBy: payload.receivedBy
+      receivedBy: payload.receivedBy,
+      transactionDate: effectiveScheduleTxDate,
+      ...(hasValidSchedulePeriod
+        ? { periodYear, periodMonth }
+        : {}),
     });
 
     if (!settleRes.success) {
@@ -2021,13 +2215,30 @@ export async function payStoreCreditSchedule(
       status: newStatus,
       paid_at: new Date().toISOString(),
       receipt_number: uniqueReceiptNumber,
-      notes: payload.notes || schedule.notes || null
+      notes: payload.notes || schedule.notes || null,
+      transaction_date: effectiveScheduleTxDate,
+      ...(hasValidSchedulePeriod ? { period_year: periodYear, period_month: periodMonth } : {}),
     };
 
-    const { error: updateSchedError } = await supabase
+    let { error: updateSchedError } = await supabase
       .from('store_credit_schedules')
       .update(updateSchedulePayload)
       .eq('id', schedule.id);
+
+    if (updateSchedError && isStoreCreditPostgrestColumnError(updateSchedError)) {
+      const legacySchedPayload = {
+        paid_amount: newPaid,
+        status: newStatus,
+        paid_at: updateSchedulePayload.paid_at,
+        receipt_number: uniqueReceiptNumber,
+        notes: payload.notes || schedule.notes || null,
+      };
+      const retrySched = await supabase
+        .from('store_credit_schedules')
+        .update(legacySchedPayload)
+        .eq('id', schedule.id);
+      updateSchedError = retrySched.error;
+    }
 
     if (updateSchedError) {
       throw updateSchedError;
