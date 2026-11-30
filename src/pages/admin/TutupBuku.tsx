@@ -50,13 +50,64 @@ import {
 } from '../../services/yearEndClosingService';
 import { exportYearEndRatBeritaAcaraPdf } from '../../utils/yearEndClosingPdfExporter';
 import {
+  buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
   getMonthNameId,
   getMonthlyClosingsByYear,
+  getMonthlyMemberSummaries,
   MONTH_NAMES_ID,
+  toMonthlyMemberSummaryRow,
   type MonthlyClosingRecord,
+  type MonthlyClosingSnapshot,
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+
+/**
+ * Mengekspor PDF Berita Acara Rekapitulasi Bulanan untuk baris arsip tertentu
+ * lengkap dengan lampiran daftar anggota (Halaman 2+) dari monthly_member_summaries.
+ */
+export async function exportMonthlyArchiveRowPdf(
+  rec: MonthlyClosingRecord,
+  profileOverride?: Partial<KoperasiProfile>
+) {
+  const needLiveSnapshot = rec.ytd_revenue === undefined;
+  const [profile, archivedRows, liveSnapshot] = await Promise.all([
+    profileOverride !== undefined
+      ? Promise.resolve(profileOverride)
+      : getKoperasiProfile().catch(() => undefined),
+    getMonthlyMemberSummaries(rec.fiscal_year, rec.period_month).catch(() => []),
+    needLiveSnapshot
+      ? calculateMonthlySnapshot(rec.fiscal_year, rec.period_month)
+      : Promise.resolve(null),
+  ]);
+
+  const archivedMemberSummaries = archivedRows.map(toMonthlyMemberSummaryRow);
+  if (archivedMemberSummaries.length > 0 && rec.ytd_revenue !== undefined) {
+    const pdfSnapshot = buildSnapshotFromClosingRecord(rec, archivedMemberSummaries);
+    return exportMonthlyClosingPdf({
+      snapshot: pdfSnapshot,
+      record: rec,
+      memberSummaries: archivedMemberSummaries,
+      profile: profileOverride ?? profile,
+      autoSave: true,
+    });
+  }
+
+  const snapshot =
+    liveSnapshot ?? (await calculateMonthlySnapshot(rec.fiscal_year, rec.period_month));
+  const memberSummaries =
+    archivedMemberSummaries.length > 0
+      ? archivedMemberSummaries
+      : snapshot.memberSummaries ?? [];
+
+  return exportMonthlyClosingPdf({
+    snapshot,
+    record: rec,
+    memberSummaries,
+    profile: profileOverride ?? profile,
+    autoSave: true,
+  });
+}
 
 export interface TutupBukuProps {
   initialFiscalYear?: number;
@@ -281,16 +332,7 @@ export default function TutupBuku({
   const handleDownloadMonthlyArchivePdf = async (rec: MonthlyClosingRecord) => {
     setPrintingArchiveMonth(rec.period_month);
     try {
-      const [profile, snapshot] = await Promise.all([
-        getKoperasiProfile().catch(() => undefined),
-        calculateMonthlySnapshot(rec.fiscal_year, rec.period_month),
-      ]);
-      exportMonthlyClosingPdf({
-        snapshot,
-        record: rec,
-        profile,
-        autoSave: true,
-      });
+      await exportMonthlyArchiveRowPdf(rec);
       showToast(
         `Berita Acara ${getMonthNameId(rec.period_month)} ${rec.fiscal_year} berhasil diunduh.`,
         'success'
@@ -1514,10 +1556,39 @@ export default function TutupBuku({
             >
               <div className="px-5 py-4 border-b border-outline-variant/20 flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-bold text-primary flex items-center gap-2">
-                    <Users className="w-4 h-4 text-teal-600" />
-                    Rincian Pembagian SHU per Anggota Aktif
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-bold text-primary flex items-center gap-2">
+                      <Users className="w-4 h-4 text-teal-600" />
+                      Rincian Pembagian SHU per Anggota Aktif
+                    </h2>
+                    {preview.memberSnapshotSource?.source === 'monthly_member_summaries' &&
+                      preview.memberSnapshotSource.periodMonth && (
+                        <span
+                          data-testid="shu-member-snapshot-badge"
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                            preview.memberSnapshotSource.periodMonth === 12
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {`Basis SHU: Snapshot ${getMonthNameId(
+                            preview.memberSnapshotSource.periodMonth
+                          )} ${preview.memberSnapshotSource.fiscalYear ?? fiscalYear}${
+                            preview.memberSnapshotSource.periodMonth < 12
+                              ? ' (Parsial — Desember belum disahkan)'
+                              : ' (Final)'
+                          }`}
+                        </span>
+                      )}
+                    {preview.memberSnapshotSource?.source === 'live_recalculation' && (
+                      <span
+                        data-testid="shu-member-snapshot-badge"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+                      >
+                        Basis SHU: Kalkulasi Live (Belum ada arsip bulanan)
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-on-surface-variant mt-0.5">
                     Menampilkan {filteredMemberRows.length} dari {preview.memberRows.length} anggota aktif
                   </p>
