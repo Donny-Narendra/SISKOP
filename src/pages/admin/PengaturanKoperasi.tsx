@@ -37,7 +37,12 @@ import {
   ArrowRight,
   FileSpreadsheet,
   CheckCircle2,
-  ClipboardCheck
+  ClipboardCheck,
+  Download,
+  History,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw
 } from 'lucide-react';
 import {
   getPosSettings,
@@ -57,6 +62,19 @@ import {
   getTransactionalResetPreview,
   type TransactionalResetPreview
 } from '../../services/systemResetService';
+import {
+  CLEAR_AUDIT_CONFIRMATION_PHRASE,
+  clearAllAuditLogs,
+  fetchAllAuditLogsForExport,
+  getAuditLogsOverview,
+  toggleAuditLogging,
+} from '../../services/auditService';
+import {
+  exportAuditLogsToCsv,
+  exportAuditLogsToExcel,
+  formatAuditTimestampWib,
+} from '../../utils/auditLogsExcelExporter';
+import { supabase } from '../../lib/supabaseClient';
 import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRateImportModal';
 
 export const MONTH_NAMES = [
@@ -135,6 +153,10 @@ export interface PengaturanKoperasiProps {
   initialResetModalOpen?: boolean;
   initialResetPhraseInput?: string;
   initialResetPreview?: TransactionalResetPreview | null;
+  initialAuditLoggingEnabled?: boolean;
+  initialAuditLogsCount?: number;
+  initialClearAuditModalOpen?: boolean;
+  initialClearAuditPhraseInput?: string;
 }
 
 export default function PengaturanKoperasi({
@@ -150,7 +172,11 @@ export default function PengaturanKoperasi({
   initialOriginalMinThp,
   initialResetModalOpen = false,
   initialResetPhraseInput = '',
-  initialResetPreview = null
+  initialResetPreview = null,
+  initialAuditLoggingEnabled = true,
+  initialAuditLogsCount = 0,
+  initialClearAuditModalOpen = false,
+  initialClearAuditPhraseInput = ''
 }: PengaturanKoperasiProps = {}) {
   const { showToast } = useFeedback();
 
@@ -184,6 +210,22 @@ export default function PengaturanKoperasi({
   );
   const [isSavingOpnameQuota, setIsSavingOpnameQuota] = useState<boolean>(false);
 
+  // Audit Logs Control State
+  const [auditLoggingEnabled, setAuditLoggingEnabled] = useState<boolean>(initialAuditLoggingEnabled);
+  const [auditLogsCount, setAuditLogsCount] = useState<number>(initialAuditLogsCount);
+  const [auditLogsOldestDate, setAuditLogsOldestDate] = useState<string | null>(null);
+  const [auditLogsNewestDate, setAuditLogsNewestDate] = useState<string | null>(null);
+  const [auditSchemaMigrated, setAuditSchemaMigrated] = useState<boolean>(true);
+  const [isLoadingAuditOverview, setIsLoadingAuditOverview] = useState<boolean>(false);
+  const [isTogglingAuditLogging, setIsTogglingAuditLogging] = useState<boolean>(false);
+  const [isExportingAuditExcel, setIsExportingAuditExcel] = useState<boolean>(false);
+  const [isExportingAuditCsv, setIsExportingAuditCsv] = useState<boolean>(false);
+  const [exportAuditProgress, setExportAuditProgress] = useState<number>(0);
+  const [isClearAuditModalOpen, setIsClearAuditModalOpen] = useState<boolean>(initialClearAuditModalOpen);
+  const [clearAuditPhraseInput, setClearAuditPhraseInput] = useState<string>(initialClearAuditPhraseInput);
+  const [downloadBackupBeforeClear, setDownloadBackupBeforeClear] = useState<boolean>(true);
+  const [isClearingAuditLogs, setIsClearingAuditLogs] = useState<boolean>(false);
+
   // Danger Zone: System Transactional Reset State
   const [isResetTransactionsModalOpen, setIsResetTransactionsModalOpen] = useState<boolean>(initialResetModalOpen);
   const [resetPhraseInput, setResetPhraseInput] = useState<string>(initialResetPhraseInput);
@@ -213,7 +255,144 @@ export default function PengaturanKoperasi({
     loadRateTiers();
     loadLoanSettings();
     loadOpnameQuotaSettings();
+    loadAuditOverview();
   }, []);
+
+  const loadAuditOverview = async () => {
+    setIsLoadingAuditOverview(true);
+    try {
+      const overview = await getAuditLogsOverview();
+      setAuditLoggingEnabled(overview.enabled);
+      setAuditLogsCount(overview.totalRows);
+      setAuditLogsOldestDate(overview.oldestDate);
+      setAuditLogsNewestDate(overview.newestDate);
+      setAuditSchemaMigrated(overview.schemaMigrated);
+    } catch {
+      // Abaikan jika tabel belum tersedia di environment uji
+    } finally {
+      setIsLoadingAuditOverview(false);
+    }
+  };
+
+  const handleToggleAuditLogging = async () => {
+    if (isTogglingAuditLogging) return;
+    const nextEnabled = !auditLoggingEnabled;
+    setIsTogglingAuditLogging(true);
+    try {
+      const res = await toggleAuditLogging(nextEnabled);
+      setAuditLoggingEnabled(res.enabled);
+      showToast(
+        res.enabled
+          ? 'Pencatatan Audit Logs DIAKTIFKAN kembali. Seluruh mutasi & transaksi kembali dicatat.'
+          : 'Pencatatan Audit Logs DITANGGUHKAN (Suspended). Impor massal akan berjalan lebih cepat tanpa membebani tabel audit_logs.',
+        res.enabled ? 'success' : 'warning'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengubah status pencatatan audit_logs', 'error');
+    } finally {
+      setIsTogglingAuditLogging(false);
+    }
+  };
+
+  const handleDownloadAuditLogsExcel = async (): Promise<boolean> => {
+    if (isExportingAuditExcel || isExportingAuditCsv) return false;
+    setIsExportingAuditExcel(true);
+    setExportAuditProgress(0);
+    try {
+      const rows = await fetchAllAuditLogsForExport((loaded) => {
+        setExportAuditProgress(loaded);
+      });
+      const result = await exportAuditLogsToExcel(rows);
+      showToast(
+        `Berhasil mengunduh ${result.rowCount.toLocaleString('id-ID')} baris audit logs ke ${result.filename}`,
+        'success'
+      );
+      return true;
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengunduh Audit Logs (.xlsx)', 'error');
+      return false;
+    } finally {
+      setIsExportingAuditExcel(false);
+      setExportAuditProgress(0);
+    }
+  };
+
+  const handleDownloadAuditLogsCsv = async () => {
+    if (isExportingAuditExcel || isExportingAuditCsv) return;
+    setIsExportingAuditCsv(true);
+    setExportAuditProgress(0);
+    try {
+      const rows = await fetchAllAuditLogsForExport((loaded) => {
+        setExportAuditProgress(loaded);
+      });
+      const result = exportAuditLogsToCsv(rows);
+      showToast(
+        `Berhasil mengunduh ${result.rowCount.toLocaleString('id-ID')} baris audit logs ke ${result.filename}`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengunduh Audit Logs (.csv)', 'error');
+    } finally {
+      setIsExportingAuditCsv(false);
+      setExportAuditProgress(0);
+    }
+  };
+
+  const handleOpenClearAuditModal = () => {
+    setClearAuditPhraseInput('');
+    setDownloadBackupBeforeClear(true);
+    setIsClearAuditModalOpen(true);
+  };
+
+  const handleCloseClearAuditModal = () => {
+    if (isClearingAuditLogs || isExportingAuditExcel) return;
+    setIsClearAuditModalOpen(false);
+    setClearAuditPhraseInput('');
+  };
+
+  const handleConfirmClearAuditLogs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (clearAuditPhraseInput.trim() !== CLEAR_AUDIT_CONFIRMATION_PHRASE || isClearingAuditLogs) {
+      return;
+    }
+
+    setIsClearingAuditLogs(true);
+    try {
+      if (downloadBackupBeforeClear) {
+        const backupRows = await fetchAllAuditLogsForExport((loaded) => {
+          setExportAuditProgress(loaded);
+        });
+        await exportAuditLogsToExcel(backupRows);
+      }
+
+      const authRes = await supabase?.auth?.getUser?.();
+      const authUser = authRes?.data?.user;
+      const performerName =
+        (authUser?.user_metadata?.nama as string | undefined) ||
+        (authUser?.user_metadata?.full_name as string | undefined) ||
+        authUser?.email ||
+        null;
+
+      const clearRes = await clearAllAuditLogs(
+        clearAuditPhraseInput.trim(),
+        authUser?.id || null,
+        performerName
+      );
+
+      setIsClearAuditModalOpen(false);
+      setClearAuditPhraseInput('');
+      showToast(
+        `Berhasil membersihkan ${clearRes.deletedCount.toLocaleString('id-ID')} baris audit logs. 1 baris penanda pembersihan tercatat untuk akuntabilitas.`,
+        'success'
+      );
+      await loadAuditOverview();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal membersihkan tabel audit_logs', 'error');
+    } finally {
+      setIsClearingAuditLogs(false);
+      setExportAuditProgress(0);
+    }
+  };
 
   const loadOpnameQuotaSettings = async () => {
     try {
@@ -1269,6 +1448,181 @@ export default function PengaturanKoperasi({
             </form>
           </div>
 
+          {/* Manajemen & Kontrol Audit Logs */}
+          <div
+            data-testid="audit-logs-control-card"
+            className="bg-white rounded-xl shadow-xs border border-slate-200 overflow-hidden"
+          >
+            <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50/70">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`p-2.5 rounded-xl shrink-0 ${
+                    auditLoggingEnabled
+                      ? 'bg-emerald-50 text-emerald-600'
+                      : 'bg-amber-100 text-amber-700'
+                  }`}
+                >
+                  <History className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-semibold text-slate-800 text-base">
+                      Manajemen &amp; Kontrol Audit Logs
+                    </h2>
+                    {auditLoggingEnabled ? (
+                      <span
+                        data-testid="audit-status-badge-active"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      >
+                        <PlayCircle className="w-3.5 h-3.5" />
+                        <span>AKTIF (Mencatat Otomatis)</span>
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="audit-status-badge-suspended"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300"
+                      >
+                        <PauseCircle className="w-3.5 h-3.5" />
+                        <span>DITANGGUHKAN / SUSPENDED</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                    Tangguhkan sementara sebelum melakukan impor massal saldo awal anggota agar proses impor berjalan jauh lebih cepat dan tabel audit tidak penuh.
+                  </p>
+                </div>
+              </div>
+
+              {/* Saklar Suspend / Aktifkan */}
+              <div className="flex items-center gap-3 shrink-0 self-start sm:self-center">
+                <span className="text-xs font-semibold text-slate-600">
+                  {auditLoggingEnabled ? 'Status: Aktif' : 'Status: Ditangguhkan'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={auditLoggingEnabled}
+                  aria-label="Status Pencatatan Audit Logs"
+                  data-testid="toggle-audit-logging"
+                  disabled={isTogglingAuditLogging}
+                  onClick={handleToggleAuditLogging}
+                  className={`relative inline-flex h-7 w-13 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:opacity-50 disabled:cursor-not-allowed ${
+                    auditLoggingEnabled ? 'bg-emerald-600' : 'bg-amber-500'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                      auditLoggingEnabled ? 'translate-x-6' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {!auditSchemaMigrated && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    Kolom kontrol <code className="font-mono font-semibold">audit_logging_enabled</code> belum terdeteksi di database. Jalankan migrasi{' '}
+                    <code className="font-mono font-semibold">supabase/migrations/20261201_audit_logs_controls.sql</code> di SQL Editor Supabase agar kontrol suspend &amp; clear aktif sepenuhnya.
+                  </div>
+                </div>
+              )}
+
+              {!auditLoggingEnabled && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                  <PauseCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="leading-relaxed">
+                    <strong className="font-bold">Mode Suspend Aktif:</strong> Trigger database dan pencatatan aplikasi ke{' '}
+                    <code className="font-mono font-semibold">public.audit_logs</code> sedang dilewati sementara. Jangan lupa mengaktifkan kembali saklar di atas setelah proses impor massal selesai.
+                  </div>
+                </div>
+              )}
+
+              {/* Statistik & Aksi */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-slate-500" />
+                    <span className="text-xs font-semibold text-slate-600 uppercase tracking-wider">
+                      Total Rekaman Tersimpan
+                    </span>
+                    <button
+                      type="button"
+                      onClick={loadAuditOverview}
+                      disabled={isLoadingAuditOverview}
+                      title="Muat ulang jumlah baris audit_logs"
+                      className="p-1 text-slate-400 hover:text-indigo-600 rounded hover:bg-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingAuditOverview ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-baseline gap-2.5">
+                    <span
+                      data-testid="audit-logs-total-count"
+                      className="text-xl font-extrabold text-slate-900"
+                    >
+                      {auditLogsCount.toLocaleString('id-ID')} baris log
+                    </span>
+                    {auditLogsOldestDate && auditLogsNewestDate && (
+                      <span className="text-[11px] text-slate-500">
+                        ({formatAuditTimestampWib(auditLogsOldestDate)} s.d. {formatAuditTimestampWib(auditLogsNewestDate)})
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Tombol Unduh & Bersihkan */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="btn-download-audit-xlsx"
+                    onClick={handleDownloadAuditLogsExcel}
+                    disabled={isExportingAuditExcel || isExportingAuditCsv || isClearingAuditLogs}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {isExportingAuditExcel ? (
+                      <>
+                        <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                        <span>
+                          Mengunduh{exportAuditProgress > 0 ? ` (${exportAuditProgress.toLocaleString('id-ID')} baris)` : '...'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>Download Audit Logs (.xlsx)</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="btn-download-audit-csv"
+                    onClick={handleDownloadAuditLogsCsv}
+                    disabled={isExportingAuditExcel || isExportingAuditCsv || isClearingAuditLogs}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 disabled:opacity-50 rounded-lg transition-colors shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isExportingAuditCsv ? 'Menyiapkan CSV...' : 'Download (.csv)'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="btn-open-clear-audit-modal"
+                    onClick={handleOpenClearAuditModal}
+                    disabled={isExportingAuditExcel || isExportingAuditCsv || isClearingAuditLogs}
+                    className="px-4 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Audit Logs</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Zona Berbahaya — Reset Data Transaksional */}
           <div
             data-testid="danger-zone-reset-card"
@@ -1648,6 +2002,144 @@ export default function PengaturanKoperasi({
                     <>
                       <ShieldAlert className="w-3.5 h-3.5" />
                       <span>Konfirmasi & Terapkan Kebijakan</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Bersihkan Seluruh Audit Logs */}
+      {isClearAuditModalOpen && (
+        <div
+          data-testid="clear-audit-logs-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-rose-200 max-w-lg w-full overflow-hidden">
+            {/* Modal Header */}
+            <div className="p-5 border-b border-rose-100 flex items-center justify-between bg-rose-50/80">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 bg-rose-100 text-rose-700 rounded-xl">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">
+                    Konfirmasi Bersihkan Audit Logs
+                  </h3>
+                  <p className="text-xs text-rose-700 font-medium">
+                    Tindakan Permanen • Tabel public.audit_logs
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseClearAuditModal}
+                disabled={isClearingAuditLogs || isExportingAuditExcel}
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-rose-100/70 transition-colors cursor-pointer disabled:opacity-50"
+                title="Tutup dialog"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <form onSubmit={handleConfirmClearAuditLogs} className="p-6 space-y-4 text-sm">
+              <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-3">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <span className="font-bold text-rose-900 block mb-0.5">
+                    Peringatan Penghapusan Permanen:
+                  </span>
+                  Sebanyak <strong>{auditLogsCount.toLocaleString('id-ID')} baris log</strong> di{' '}
+                  <code className="font-mono font-semibold">public.audit_logs</code> akan dihapus secara permanen. Setelah dibersihkan, sistem akan menyisakan 1 baris penanda akuntabilitas bahwa riwayat audit telah dibersihkan.
+                </div>
+              </div>
+
+              {/* Unduh Cadangan Cepat + Opsi Centang */}
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700">
+                    Simpan Arsip Cadangan Sebelum Hapus
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="btn-backup-audit-before-clear"
+                    onClick={handleDownloadAuditLogsExcel}
+                    disabled={isExportingAuditExcel || isClearingAuditLogs}
+                    className="px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>{isExportingAuditExcel ? 'Mengunduh...' : 'Unduh Cadangan Excel Dulu'}</span>
+                  </button>
+                </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={downloadBackupBeforeClear}
+                    onChange={(e) => setDownloadBackupBeforeClear(e.target.checked)}
+                    disabled={isClearingAuditLogs}
+                    className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300 cursor-pointer"
+                  />
+                  <span className="text-xs text-slate-700 font-medium">
+                    Unduh cadangan Excel (.xlsx) terlebih dahulu sebelum menghapus
+                  </span>
+                </label>
+              </div>
+
+              {/* Input Konfirmasi Ketik HAPUS AUDIT */}
+              <div className="space-y-2">
+                <label htmlFor="clearAuditPhraseInput" className="block text-xs font-semibold text-slate-700">
+                  Ketik{' '}
+                  <span className="font-mono font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
+                    {CLEAR_AUDIT_CONFIRMATION_PHRASE}
+                  </span>{' '}
+                  untuk mengaktifkan tombol penghapusan:
+                </label>
+                <input
+                  id="clearAuditPhraseInput"
+                  data-testid="clear-audit-phrase-input"
+                  type="text"
+                  value={clearAuditPhraseInput}
+                  onChange={(e) => setClearAuditPhraseInput(e.target.value)}
+                  disabled={isClearingAuditLogs}
+                  placeholder={CLEAR_AUDIT_CONFIRMATION_PHRASE}
+                  className="w-full px-4 py-2.5 font-mono text-center tracking-wider text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600 font-bold text-slate-800 transition-all placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 disabled:bg-slate-100"
+                  autoFocus
+                />
+                <p className="text-[11px] text-slate-500 text-center">
+                  Harus diketik persis huruf kapital: <code className="font-mono font-semibold">{CLEAR_AUDIT_CONFIRMATION_PHRASE}</code>
+                </p>
+              </div>
+
+              {/* Modal Actions */}
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  data-testid="btn-cancel-clear-audit"
+                  onClick={handleCloseClearAuditModal}
+                  disabled={isClearingAuditLogs}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  data-testid="btn-confirm-clear-audit"
+                  disabled={clearAuditPhraseInput.trim() !== CLEAR_AUDIT_CONFIRMATION_PHRASE || isClearingAuditLogs}
+                  className="px-5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isClearingAuditLogs ? (
+                    <>
+                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>Membersihkan Audit Logs...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Ya, Bersihkan Semua Audit Logs</span>
                     </>
                   )}
                 </button>

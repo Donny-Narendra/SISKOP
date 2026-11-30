@@ -697,4 +697,24 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       });
     });
   });
+
+  describe('Audit Logging Suspend Banner', () => {
+    it('hides audit-suspended-banner when audit logging is enabled', () => {
+      const html = renderToStaticMarkup(
+        <ManajemenAnggota initialAuditLoggingEnabled={true} />
+      );
+
+      expect(html).not.toContain('data-testid="audit-suspended-banner"');
+    });
+
+    it('renders audit-suspended-banner with link to /admin/pengaturan when audit logging is suspended', () => {
+      const html = renderToStaticMarkup(
+        <ManajemenAnggota initialAuditLoggingEnabled={false} />
+      );
+
+      expect(html).toContain('data-testid="audit-suspended-banner"');
+      expect(html).toContain('Mode Suspend Audit Aktif:');
+      expect(html).toContain('href="/admin/pengaturan"');
+    });
+  });
 });

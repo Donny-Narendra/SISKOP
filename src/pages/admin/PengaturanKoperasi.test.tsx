@@ -689,4 +689,71 @@ describe('PengaturanKoperasi Component - Rate Tiers Configuration UI', () => {
       expect(htmlMatched).toContain('Kosongkan Data Transaksi Sekarang');
     });
   });
+
+  describe('Manajemen & Kontrol Audit Logs', () => {
+    it('renders audit logs control card with active status, row count, and action buttons', () => {
+      const html = renderToStaticMarkup(
+        <PengaturanKoperasi
+          initialLoading={false}
+          initialAuditLoggingEnabled={true}
+          initialAuditLogsCount={12450}
+        />
+      );
+
+      expect(html).toContain('data-testid="audit-logs-control-card"');
+      expect(html).toContain('Manajemen &amp; Kontrol Audit Logs');
+      expect(html).toContain('data-testid="audit-status-badge-active"');
+      expect(html).toContain('AKTIF (Mencatat Otomatis)');
+      expect(html).toContain('data-testid="toggle-audit-logging"');
+      expect(html).toContain('aria-checked="true"');
+      expect(html).toContain('12.450 baris log');
+      expect(html).toContain('data-testid="btn-download-audit-xlsx"');
+      expect(html).toContain('data-testid="btn-download-audit-csv"');
+      expect(html).toContain('data-testid="btn-open-clear-audit-modal"');
+    });
+
+    it('renders suspended badge and warning banner when audit logging is suspended', () => {
+      const html = renderToStaticMarkup(
+        <PengaturanKoperasi
+          initialLoading={false}
+          initialAuditLoggingEnabled={false}
+          initialAuditLogsCount={500}
+        />
+      );
+
+      expect(html).toContain('data-testid="audit-status-badge-suspended"');
+      expect(html).toContain('DITANGGUHKAN / SUSPENDED');
+      expect(html).toContain('aria-checked="false"');
+      expect(html).toContain('Mode Suspend Aktif:');
+    });
+
+    it('renders clear audit logs modal with disabled confirm button until HAPUS AUDIT is typed', () => {
+      const htmlDisabled = renderToStaticMarkup(
+        <PengaturanKoperasi
+          initialLoading={false}
+          initialAuditLogsCount={350}
+          initialClearAuditModalOpen={true}
+          initialClearAuditPhraseInput="HAPUS"
+        />
+      );
+
+      expect(htmlDisabled).toContain('data-testid="clear-audit-logs-modal"');
+      expect(htmlDisabled).toContain('data-testid="btn-backup-audit-before-clear"');
+      expect(htmlDisabled).toContain('data-testid="clear-audit-phrase-input"');
+      expect(htmlDisabled).toContain('data-testid="btn-confirm-clear-audit" disabled=""');
+
+      const htmlEnabled = renderToStaticMarkup(
+        <PengaturanKoperasi
+          initialLoading={false}
+          initialAuditLogsCount={350}
+          initialClearAuditModalOpen={true}
+          initialClearAuditPhraseInput="HAPUS AUDIT"
+        />
+      );
+
+      expect(htmlEnabled).toContain('data-testid="btn-confirm-clear-audit"');
+      expect(htmlEnabled).not.toContain('data-testid="btn-confirm-clear-audit" disabled=""');
+      expect(htmlEnabled).toContain('Ya, Bersihkan Semua Audit Logs');
+    });
+  });
 });

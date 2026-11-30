@@ -14,6 +14,7 @@ export interface KoperasiProfile {
   min_remaining_thp?: number;
   max_loan_age_years?: number;
   min_thp_rat_notes?: string;
+  audit_logging_enabled?: boolean;
   updated_at?: string;
 }
 
@@ -48,7 +49,8 @@ export const DEFAULT_KOPERASI_PROFILE: KoperasiProfile = {
   logo_url: null,
   min_remaining_thp: DEFAULT_MIN_REMAINING_THP,
   max_loan_age_years: DEFAULT_MAX_LOAN_AGE_YEARS,
-  min_thp_rat_notes: DEFAULT_RAT_NOTES
+  min_thp_rat_notes: DEFAULT_RAT_NOTES,
+  audit_logging_enabled: true
 };
 
 export const KOPERASI_PROFILE_STORAGE_KEY = 'simkop_koperasi_profile';
@@ -89,7 +91,8 @@ export function getStoredLocalProfile(): KoperasiProfile | null {
           logo_url: parsed.logo_url ?? null,
           min_remaining_thp: !isNaN(rawMin) && rawMin > 0 ? rawMin : DEFAULT_MIN_REMAINING_THP,
           max_loan_age_years: normalizeMaxLoanAge(parsed.max_loan_age_years),
-          min_thp_rat_notes: parsed.min_thp_rat_notes ?? DEFAULT_RAT_NOTES
+          min_thp_rat_notes: parsed.min_thp_rat_notes ?? DEFAULT_RAT_NOTES,
+          audit_logging_enabled: parsed.audit_logging_enabled !== undefined && parsed.audit_logging_enabled !== null ? Boolean(parsed.audit_logging_enabled) : true
         };
       }
     }
@@ -163,6 +166,7 @@ export async function getKoperasiProfile(forceRefresh: boolean = false): Promise
         min_remaining_thp: !isNaN(rawMin) && rawMin > 0 ? rawMin : DEFAULT_MIN_REMAINING_THP,
         max_loan_age_years: normalizeMaxLoanAge(data.max_loan_age_years),
         min_thp_rat_notes: data.min_thp_rat_notes !== undefined && data.min_thp_rat_notes !== null ? data.min_thp_rat_notes : DEFAULT_RAT_NOTES,
+        audit_logging_enabled: data.audit_logging_enabled !== undefined && data.audit_logging_enabled !== null ? Boolean(data.audit_logging_enabled) : true,
         updated_at: data.updated_at
       };
       // Keep localStorage in sync with cloud
@@ -212,6 +216,9 @@ export async function updateKoperasiProfile(
     min_thp_rat_notes: payload.min_thp_rat_notes !== undefined
       ? payload.min_thp_rat_notes.trim()
       : (cachedProfile?.min_thp_rat_notes ?? DEFAULT_RAT_NOTES),
+    audit_logging_enabled: payload.audit_logging_enabled !== undefined
+      ? Boolean(payload.audit_logging_enabled)
+      : (cachedProfile?.audit_logging_enabled ?? true),
     updated_at: new Date().toISOString()
   };
 
@@ -269,6 +276,7 @@ export async function updateKoperasiProfile(
         normalizedData.max_loan_age_years ?? DEFAULT_MAX_LOAN_AGE_YEARS
       ),
       min_thp_rat_notes: data.min_thp_rat_notes !== undefined && data.min_thp_rat_notes !== null ? data.min_thp_rat_notes : normalizedData.min_thp_rat_notes,
+      audit_logging_enabled: data.audit_logging_enabled !== undefined && data.audit_logging_enabled !== null ? Boolean(data.audit_logging_enabled) : normalizedData.audit_logging_enabled,
       updated_at: data.updated_at
     };
 

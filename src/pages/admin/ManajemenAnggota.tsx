@@ -10,6 +10,7 @@ import {
   syncInitialSavingsBalances,
 } from '../../services/memberService';
 import { getActiveLoanTypes, syncInitialLoanBalances } from '../../services/loanService';
+import { isAuditLoggingEnabled } from '../../services/auditService';
 import {
   exportDataAnggotaExcel,
   exportDataAkhirSimpananExcel,
@@ -66,6 +67,11 @@ const snapToMonthEndIso = (dateStr: string): string => {
   if (!year || month < 1 || month > 12) return dateStr;
   const lastDay = new Date(year, month, 0).getDate();
   return `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+};
+
+const getDefaultPriorYearEndIso = (): string => {
+  const previousYear = new Date().getFullYear() - 1;
+  return `${previousYear}-12-31`;
 };
 
 const NAMA_BULAN_SINGKAT = [
@@ -248,6 +254,7 @@ export interface ManajemenAnggotaProps {
   initialSuspensionMember?: Anggota | null;
   initialLebaranRateMember?: Anggota | null;
   initialMemberLebaranRateMap?: Record<string, MemberLebaranRateDisplay>;
+  initialAuditLoggingEnabled?: boolean;
 }
 
 export default function ManajemenAnggota({
@@ -261,6 +268,7 @@ export default function ManajemenAnggota({
   initialSuspensionMember = null,
   initialLebaranRateMember = null,
   initialMemberLebaranRateMap,
+  initialAuditLoggingEnabled = true,
 }: ManajemenAnggotaProps = {}) {
   const isLocalhost =
     typeof window !== 'undefined' &&
@@ -274,6 +282,9 @@ export default function ManajemenAnggota({
   const [activePokokRate, setActivePokokRate] = useState<number | null>(initialActivePokokRate ?? null);
   const [memberLebaranRateMap, setMemberLebaranRateMap] = useState<Record<string, MemberLebaranRateDisplay>>(
     initialMemberLebaranRateMap ?? {}
+  );
+  const [isAuditLoggingEnabledState, setIsAuditLoggingEnabledState] = useState<boolean>(
+    initialAuditLoggingEnabled
   );
 
   const [currentPage, setCurrentPage] = useState(1);
@@ -343,8 +354,8 @@ export default function ManajemenAnggota({
   const [initialSavingsRows, setInitialSavingsRows] = useState<InitialSavingsRow[]>([]);
   const [initialSavingsFileName, setInitialSavingsFileName] = useState<string>('');
   const [initialSavingsError, setInitialSavingsError] = useState<string | null>(null);
-  const [initialSavingsDate, setInitialSavingsDate] = useState<string>(
-    initialSavingsModalOpen ? snapToMonthEndIso('2026-02-28') : ''
+  const [initialSavingsDate, setInitialSavingsDate] = useState<string>(() =>
+    getDefaultPriorYearEndIso()
   );
   const [wasDateSnappedToMonthEnd, setWasDateSnappedToMonthEnd] = useState<boolean>(false);
   const openingBalanceStartInfo = useMemo(() => {
@@ -394,13 +405,15 @@ export default function ManajemenAnggota({
   async function loadData() {
     try {
       setLoading(true);
-      const [data, rates, loanTypes, rateConfig] = await Promise.all([
+      const [data, rates, loanTypes, rateConfig, auditEnabled] = await Promise.all([
         fetchAllAnggotaPaged(),
         initialActivePokokRate !== undefined ? Promise.resolve(null) : getActiveSavingsRateTiers().catch(() => null),
         getActiveLoanTypes().catch(() => []),
         loadSavingsRateConfig(true).catch(() => null),
+        isAuditLoggingEnabled(true).catch(() => true),
       ]);
       setAnggotaList(data);
+      setIsAuditLoggingEnabledState(auditEnabled);
       setMemberLebaranRateMap(buildMemberLebaranRateMap(data, rateConfig));
       if (rates && (rates['POKOK'] || rates['SP'])) {
         setActivePokokRate(rates['POKOK'] || rates['SP']);
@@ -730,7 +743,7 @@ export default function ManajemenAnggota({
     setInitialSavingsRows([]);
     setInitialSavingsFileName('');
     setInitialSavingsError(null);
-    setInitialSavingsDate('');
+    setInitialSavingsDate(getDefaultPriorYearEndIso());
     setWasDateSnappedToMonthEnd(false);
     setIsInitialSavingsConfirmed(false);
     setSavingsImportProgress(null);
@@ -819,7 +832,7 @@ export default function ManajemenAnggota({
       setInitialSavingsRows([]);
       setInitialSavingsFileName('');
       setInitialSavingsError(null);
-      setInitialSavingsDate('');
+      setInitialSavingsDate(getDefaultPriorYearEndIso());
       setWasDateSnappedToMonthEnd(false);
       setIsInitialSavingsConfirmed(false);
       await fetchMembers();
@@ -947,12 +960,33 @@ export default function ManajemenAnggota({
     }
   };
 
+  const auditSuspendedBanner = !isAuditLoggingEnabledState ? (
+    <div
+      data-testid="audit-suspended-banner"
+      className="mb-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-2xs"
+    >
+      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+      <div className="leading-relaxed">
+        <span className="font-bold">Mode Suspend Audit Aktif:</span> Transaksi impor tidak dicatat ke{' '}
+        <code className="bg-amber-100 px-1 py-0.5 rounded font-mono font-semibold">audit_logs</code>. Aktifkan kembali di menu Pengaturan setelah selesai impor.{' '}
+        <a
+          href="/admin/pengaturan"
+          className="underline font-semibold text-amber-950 hover:text-amber-700"
+        >
+          Buka Pengaturan
+        </a>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <AdminLayout>
       <div className="mb-6">
         <h1 className="text-2xl font-bold text-[var(--color-text)]">Manajemen Anggota</h1>
         <p className="text-[var(--color-text-secondary)]">Kelola data induk anggota koperasi</p>
       </div>
+
+      {auditSuspendedBanner}
 
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
         {/* Toolbar */}
@@ -1003,7 +1037,7 @@ export default function ManajemenAnggota({
                 }
                 onClick={() => {
                   if (!isLocalhost) return;
-                  if (!initialSavingsDate) setInitialSavingsDate(snapToMonthEndIso('2026-02-28'));
+                  if (!initialSavingsDate) setInitialSavingsDate(getDefaultPriorYearEndIso());
                   setWasDateSnappedToMonthEnd(false);
                   setSavingsImportProgress(null);
                   setIsInitialSavingsModalOpen(true);
@@ -1636,6 +1670,7 @@ export default function ManajemenAnggota({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-slate-50/60">
+              {auditSuspendedBanner}
               {/* Langkah 1 — Unduh Template Data Anggota */}
               <div className="bg-white rounded-xl border border-indigo-200/80 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
@@ -1873,6 +1908,7 @@ export default function ManajemenAnggota({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-slate-50/50">
+              {auditSuspendedBanner}
               {/* Langkah 1 — Unduh Template */}
               <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
@@ -2259,6 +2295,7 @@ export default function ManajemenAnggota({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-amber-50/20">
+              {auditSuspendedBanner}
               {/* Langkah 1 — Unduh Template */}
               <div className="bg-white rounded-xl border border-amber-200/80 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
