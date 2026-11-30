@@ -6,6 +6,86 @@ import { normalizeDepositTypeCode } from './savingsRateService';
 import { calculateRepaymentPortions } from './loanService';
 import { insertAuditLog } from './auditService';
 
+export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
+
+export interface MonthlyMemberSummaryRow {
+  memberId: string;
+  memberNrp: string;
+  memberName: string;
+  memberStatus: MonthlyMemberSummaryStatus;
+  openingPokok: number;
+  inPokok: number;
+  outPokok: number;
+  closingPokok: number;
+  openingWajib: number;
+  inWajib: number;
+  outWajib: number;
+  closingWajib: number;
+  openingBelanja: number;
+  inBelanja: number;
+  outBelanja: number;
+  closingBelanja: number;
+  openingLebaran: number;
+  inLebaran: number;
+  outLebaran: number;
+  closingLebaran: number;
+  closingSavingsTotal: number;
+  openingLoan: number;
+  newLoan: number;
+  paidLoan: number;
+  closingLoan: number;
+  openingStoreCredit: number;
+  newStoreCredit: number;
+  paidStoreCredit: number;
+  closingStoreCredit: number;
+  monthlyShopping: number;
+  ytdShopping: number;
+  monthlyLoanMargin: number;
+  ytdLoanMargin: number;
+}
+
+export interface MonthlyMemberSummaryRecord {
+  id: string;
+  monthly_closing_id: string | null;
+  fiscal_year: number;
+  period_month: number;
+  member_id: string;
+  member_nrp: string;
+  member_name: string;
+  member_status: MonthlyMemberSummaryStatus;
+  opening_pokok: number;
+  in_pokok: number;
+  out_pokok: number;
+  closing_pokok: number;
+  opening_wajib: number;
+  in_wajib: number;
+  out_wajib: number;
+  closing_wajib: number;
+  opening_belanja: number;
+  in_belanja: number;
+  out_belanja: number;
+  closing_belanja: number;
+  opening_lebaran: number;
+  in_lebaran: number;
+  out_lebaran: number;
+  closing_lebaran: number;
+  closing_savings_total: number;
+  opening_loan: number;
+  new_loan: number;
+  paid_loan: number;
+  closing_loan: number;
+  opening_store_credit: number;
+  new_store_credit: number;
+  paid_store_credit: number;
+  closing_store_credit: number;
+  monthly_shopping: number;
+  ytd_shopping: number;
+  monthly_loan_margin: number;
+  ytd_loan_margin: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MonthlyClosingSnapshot {
   fiscalYear: number;
   periodMonth: number;
@@ -37,6 +117,12 @@ export interface MonthlyClosingSnapshot {
   ytdOpnameImpact: number;
   ytdOpex: number;
   ytdNetShu: number;
+  memberSummaries?: MonthlyMemberSummaryRow[];
+  rollForwardSource?: {
+    fiscalYear: number;
+    periodMonth: number;
+    mode: 'roll_forward' | 'bootstrap';
+  } | null;
 }
 
 export interface MonthlyClosingRecord {
@@ -60,8 +146,14 @@ export interface MonthlyClosingRecord {
   monthly_revenue: number;
   monthly_cogs: number;
   monthly_financing_margin: number;
+  monthly_opname_impact?: number;
   monthly_opex: number;
   monthly_net_shu: number;
+  ytd_revenue?: number;
+  ytd_cogs?: number;
+  ytd_financing_margin?: number;
+  ytd_opname_impact?: number;
+  ytd_opex?: number;
   ytd_net_shu: number;
   minutes_number: string | null;
   meeting_date: string | null;
@@ -175,8 +267,14 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     monthly_revenue: Number(row.monthly_revenue ?? 0),
     monthly_cogs: Number(row.monthly_cogs ?? 0),
     monthly_financing_margin: Number(row.monthly_financing_margin ?? 0),
+    monthly_opname_impact: Number(row.monthly_opname_impact ?? 0),
     monthly_opex: Number(row.monthly_opex ?? 0),
     monthly_net_shu: Number(row.monthly_net_shu ?? 0),
+    ytd_revenue: Number(row.ytd_revenue ?? 0),
+    ytd_cogs: Number(row.ytd_cogs ?? 0),
+    ytd_financing_margin: Number(row.ytd_financing_margin ?? 0),
+    ytd_opname_impact: Number(row.ytd_opname_impact ?? 0),
+    ytd_opex: Number(row.ytd_opex ?? 0),
     ytd_net_shu: Number(row.ytd_net_shu ?? 0),
     minutes_number: row.minutes_number ?? null,
     meeting_date: row.meeting_date ?? null,
@@ -185,6 +283,157 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     approved_by: row.approved_by ?? null,
     approved_at: String(row.approved_at || new Date().toISOString()),
     updated_at: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+function normalizeMemberSummaryStatus(raw: unknown): MonthlyMemberSummaryStatus {
+  return String(raw || '').toUpperCase() === 'RESIGNED' ? 'RESIGNED' : 'ACTIVE';
+}
+
+/**
+ * Memetakan baris mentah tabel public.monthly_member_summaries ke MonthlyMemberSummaryRecord.
+ */
+export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord {
+  const closingPokok = Number(row.closing_pokok ?? 0);
+  const closingWajib = Number(row.closing_wajib ?? 0);
+  const closingBelanja = Number(row.closing_belanja ?? 0);
+  const closingLebaran = Number(row.closing_lebaran ?? 0);
+  const fallbackTotal = closingPokok + closingWajib + closingBelanja + closingLebaran;
+
+  return {
+    id: String(row.id || ''),
+    monthly_closing_id: row.monthly_closing_id ? String(row.monthly_closing_id) : null,
+    fiscal_year: Number(row.fiscal_year ?? 0),
+    period_month: Number(row.period_month ?? 0),
+    member_id: String(row.member_id || ''),
+    member_nrp: String(row.member_nrp || ''),
+    member_name: String(row.member_name || ''),
+    member_status: normalizeMemberSummaryStatus(row.member_status),
+    opening_pokok: Number(row.opening_pokok ?? 0),
+    in_pokok: Number(row.in_pokok ?? 0),
+    out_pokok: Number(row.out_pokok ?? 0),
+    closing_pokok: closingPokok,
+    opening_wajib: Number(row.opening_wajib ?? 0),
+    in_wajib: Number(row.in_wajib ?? 0),
+    out_wajib: Number(row.out_wajib ?? 0),
+    closing_wajib: closingWajib,
+    opening_belanja: Number(row.opening_belanja ?? 0),
+    in_belanja: Number(row.in_belanja ?? 0),
+    out_belanja: Number(row.out_belanja ?? 0),
+    closing_belanja: closingBelanja,
+    opening_lebaran: Number(row.opening_lebaran ?? 0),
+    in_lebaran: Number(row.in_lebaran ?? 0),
+    out_lebaran: Number(row.out_lebaran ?? 0),
+    closing_lebaran: closingLebaran,
+    closing_savings_total:
+      row.closing_savings_total !== undefined && row.closing_savings_total !== null
+        ? Number(row.closing_savings_total)
+        : fallbackTotal,
+    opening_loan: Number(row.opening_loan ?? 0),
+    new_loan: Number(row.new_loan ?? 0),
+    paid_loan: Number(row.paid_loan ?? 0),
+    closing_loan: Number(row.closing_loan ?? 0),
+    opening_store_credit: Number(row.opening_store_credit ?? 0),
+    new_store_credit: Number(row.new_store_credit ?? 0),
+    paid_store_credit: Number(row.paid_store_credit ?? 0),
+    closing_store_credit: Number(row.closing_store_credit ?? 0),
+    monthly_shopping: Number(row.monthly_shopping ?? 0),
+    ytd_shopping: Number(row.ytd_shopping ?? 0),
+    monthly_loan_margin: Number(row.monthly_loan_margin ?? 0),
+    ytd_loan_margin: Number(row.ytd_loan_margin ?? 0),
+    created_at: String(row.created_at || new Date().toISOString()),
+    updated_at: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+/**
+ * Mengonversi record database MonthlyMemberSummaryRecord ke format domain camelCase MonthlyMemberSummaryRow.
+ */
+export function toMonthlyMemberSummaryRow(
+  rec: MonthlyMemberSummaryRecord
+): MonthlyMemberSummaryRow {
+  return {
+    memberId: rec.member_id,
+    memberNrp: rec.member_nrp,
+    memberName: rec.member_name,
+    memberStatus: normalizeMemberSummaryStatus(rec.member_status),
+    openingPokok: Number(rec.opening_pokok ?? 0),
+    inPokok: Number(rec.in_pokok ?? 0),
+    outPokok: Number(rec.out_pokok ?? 0),
+    closingPokok: Number(rec.closing_pokok ?? 0),
+    openingWajib: Number(rec.opening_wajib ?? 0),
+    inWajib: Number(rec.in_wajib ?? 0),
+    outWajib: Number(rec.out_wajib ?? 0),
+    closingWajib: Number(rec.closing_wajib ?? 0),
+    openingBelanja: Number(rec.opening_belanja ?? 0),
+    inBelanja: Number(rec.in_belanja ?? 0),
+    outBelanja: Number(rec.out_belanja ?? 0),
+    closingBelanja: Number(rec.closing_belanja ?? 0),
+    openingLebaran: Number(rec.opening_lebaran ?? 0),
+    inLebaran: Number(rec.in_lebaran ?? 0),
+    outLebaran: Number(rec.out_lebaran ?? 0),
+    closingLebaran: Number(rec.closing_lebaran ?? 0),
+    closingSavingsTotal: Number(rec.closing_savings_total ?? 0),
+    openingLoan: Number(rec.opening_loan ?? 0),
+    newLoan: Number(rec.new_loan ?? 0),
+    paidLoan: Number(rec.paid_loan ?? 0),
+    closingLoan: Number(rec.closing_loan ?? 0),
+    openingStoreCredit: Number(rec.opening_store_credit ?? 0),
+    newStoreCredit: Number(rec.new_store_credit ?? 0),
+    paidStoreCredit: Number(rec.paid_store_credit ?? 0),
+    closingStoreCredit: Number(rec.closing_store_credit ?? 0),
+    monthlyShopping: Number(rec.monthly_shopping ?? 0),
+    ytdShopping: Number(rec.ytd_shopping ?? 0),
+    monthlyLoanMargin: Number(rec.monthly_loan_margin ?? 0),
+    ytdLoanMargin: Number(rec.ytd_loan_margin ?? 0),
+  };
+}
+
+/**
+ * Membentuk MonthlyClosingSnapshot dari arsip MonthlyClosingRecord tersimpan agar UI/PDF/Excel
+ * tidak menduplikasi perhitungan laba kotor bulanan maupun YTD.
+ */
+export function buildSnapshotFromClosingRecord(
+  rec: MonthlyClosingRecord,
+  memberSummaries?: MonthlyMemberSummaryRow[]
+): MonthlyClosingSnapshot {
+  const monthlyRevenue = Number(rec.monthly_revenue ?? 0);
+  const monthlyCogs = Number(rec.monthly_cogs ?? 0);
+  const ytdRevenue = Number(rec.ytd_revenue ?? 0);
+  const ytdCogs = Number(rec.ytd_cogs ?? 0);
+
+  return {
+    fiscalYear: rec.fiscal_year,
+    periodMonth: rec.period_month,
+    cutoffDate: rec.cutoff_date,
+    openingCashBalance: Number(rec.opening_cash_balance ?? 0),
+    monthlyCashIn: Number(rec.monthly_cash_in ?? 0),
+    monthlyCashOut: Number(rec.monthly_cash_out ?? 0),
+    closingCashBalance: Number(rec.closing_cash_balance ?? 0),
+    totalSavingsBalance: Number(rec.total_savings_balance ?? 0),
+    savingsPokok: Number(rec.savings_pokok ?? 0),
+    savingsWajib: Number(rec.savings_wajib ?? 0),
+    savingsBelanja: Number(rec.savings_belanja ?? 0),
+    savingsLebaran: Number(rec.savings_lebaran ?? 0),
+    activeLoanCount: Number(rec.active_loan_count ?? 0),
+    totalLoanReceivable: Number(rec.total_loan_receivable ?? 0),
+    totalStoreCreditReceivable: Number(rec.total_store_credit_receivable ?? 0),
+    inventoryValuation: Number(rec.inventory_valuation ?? 0),
+    monthlyRevenue,
+    monthlyCogs,
+    monthlyGrossProfit: monthlyRevenue - monthlyCogs,
+    monthlyFinancingMargin: Number(rec.monthly_financing_margin ?? 0),
+    monthlyOpnameImpact: Number(rec.monthly_opname_impact ?? 0),
+    monthlyOpex: Number(rec.monthly_opex ?? 0),
+    monthlyNetShu: Number(rec.monthly_net_shu ?? 0),
+    ytdRevenue,
+    ytdCogs,
+    ytdGrossProfit: ytdRevenue - ytdCogs,
+    ytdFinancingMargin: Number(rec.ytd_financing_margin ?? 0),
+    ytdOpnameImpact: Number(rec.ytd_opname_impact ?? 0),
+    ytdOpex: Number(rec.ytd_opex ?? 0),
+    ytdNetShu: Number(rec.ytd_net_shu ?? 0),
+    ...(memberSummaries !== undefined ? { memberSummaries } : {}),
   };
 }
 
