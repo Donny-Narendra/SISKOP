@@ -1732,7 +1732,7 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 98: Implementasi Tutup Bulan Berjenjang (Roll-Forward Monthly Closing & Per-Member Snapshot) serta Lampiran Daftar Anggota pada PDF Berita Acara Bulanan
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Objective:** Mengubah sistem **Rekap Akhir Bulan & Berita Acara Rapat Pengurus** (`/admin/tutup-bulan`) dan kompilasi laporan keuangan agar bekerja secara **berjenjang bulan demi bulan (*Incremental Roll-Forward*)** layaknya pembukuan estafet manual, tanpa mengotori `public.audit_logs`:
 1. **Tabel Snapshot Bulanan per Anggota (`public.monthly_member_summaries`)**: Membuat migrasi SQL untuk `public.monthly_member_summaries` (`UNIQUE (fiscal_year, period_month, member_id)`) yang merekam saldo awal, mutasi masuk/keluar bulan berjalan, dan saldo akhir per anggota untuk 4 jenis simpanan (`Pokok`, `Wajib`, `Belanja`, `Lebaran`), sisa piutang pinjaman, sisa piutang bon toko, serta akumulasi kontribusi belanja & margin angsuran (`YTD`) untuk perhitungan SHU RAT; serta mendukung aturan anggota `RESIGNED` (direkam di bulan pengunduran diri dengan mutasi kliring dan saldo akhir Rp 0 agar seimbang dengan Kas Keluar, lalu tidak dibawa lagi di bulan `M+1` dst. bila bersaldo Rp 0 dan tanpa mutasi).
 2. **Mekanisme Estafet Bulan demi Bulan (*Roll-Forward*), Validasi Urutan & Soft Archive Cascade Refresh**: Saat mengesahkan bulan `M`, mengambil Saldo Akhir Bulan `M-1` dari `monthly_closings` & `monthly_member_summaries` sebagai Saldo Awal Bulan `M` (atau Desember `fiscalYear - 1` untuk Januari dengan reset `ytd_*` SHU ke `0`, atau kalkulasi pra-bulan pertama bila belum ada arsip), lalu hanya mengagregasi transaksi di dalam bulan `M`; memvalidasi urutan bulan (jika sudah ada arsip `< M` pada `fiscalYear` namun `M-1` belum disahkan -> tolak dengan pesan `"Harap sahkan Rekap Akhir Bulan [Nama Bulan M-1] terlebih dahulu agar estafet saldo awal berurutan."`); menyimpan batch (chunk 250 baris) ke `monthly_closings` & `monthly_member_summaries` **tanpa menulis entri apa pun ke `public.audit_logs`**; serta melakukan *Soft Archive Cascade Refresh* berantai ke bulan-bulan `M+1..12` yang sudah disahkan bila bulan lama diperbarui.
@@ -1742,13 +1742,13 @@ updated: 2026-10-30T20:50:00+07:00
 **Depends on:** Phase 97
 
 **Plans:**
-- [ ] Plan 98.1: Wave 1 - Migrasi `20261130_create_monthly_member_summaries.sql` (tabel, indeks, RLS, trigger `updated_at`, 6 kolom YTD/opname pada `monthly_closings`) & kontrak TypeScript Phase 98
-- [ ] Plan 98.2: Wave 2 - Mesin Roll-Forward bulanan, sintesis kliring `RESIGNED`, rekonsiliasi pinjaman/bon toko, validasi urutan bulan, *Cascade Refresh*, penghapusan `audit_logs`, & unit tests (`src/services/monthlyClosingService.ts`)
-- [ ] Plan 98.3: Wave 3 - Lampiran Halaman 2+ Landscape 11 kolom, rekonsiliasi `TOTAL`, & footer `Halaman X dari Y` di `src/utils/monthlyClosingPdfExporter.ts` + unit tests
-- [ ] Plan 98.4: Wave 3 - Ekspor ExcelJS multi-sheet (`Ringkasan Neraca & SHU` + `Rincian Per Anggota`) di `src/utils/monthlyClosingExcelExporter.ts` + unit tests
-- [ ] Plan 98.6: Wave 3 - Integrasi saldo awal carry-forward `M-1` dari `monthly_closings`, guard mock defensif, & badge indikator sinkronisasi di `src/pages/admin/laporan-keuangan/index.tsx` + tests
-- [ ] Plan 98.5: Wave 4 - Panel tabel rincian per anggota (pencarian, paginasi `10/25/50/100`, baris `TOTAL`), tombol Ekspor Excel, reload cascade, & wiring `memberSummaries` ke kedua tombol PDF di `src/pages/admin/MonthlyClosing.tsx` + tests
-- [ ] Plan 98.7: Wave 4 - Integrasi snapshot `monthly_member_summaries` terakhir di `src/services/yearEndClosingService.ts`, badge snapshot & wiring pemanggil PDF ke-3 di `src/pages/admin/TutupBuku.tsx` + verifikasi penuh Vitest, `tsc --noEmit`, dan `npm run build`
+- [x] Plan 98.1: Wave 1 - Migrasi `20261130_create_monthly_member_summaries.sql` (tabel, indeks, RLS, trigger `updated_at`, 6 kolom YTD/opname pada `monthly_closings`) & kontrak TypeScript Phase 98
+- [x] Plan 98.2: Wave 2 - Mesin Roll-Forward bulanan, sintesis kliring `RESIGNED`, rekonsiliasi pinjaman/bon toko, validasi urutan bulan, *Cascade Refresh*, penghapusan `audit_logs`, & unit tests (`src/services/monthlyClosingService.ts`)
+- [x] Plan 98.3: Wave 3 - Lampiran Halaman 2+ Landscape 11 kolom, rekonsiliasi `TOTAL`, & footer `Halaman X dari Y` di `src/utils/monthlyClosingPdfExporter.ts` + unit tests
+- [x] Plan 98.4: Wave 3 - Ekspor ExcelJS multi-sheet (`Ringkasan Neraca & SHU` + `Rincian Per Anggota`) di `src/utils/monthlyClosingExcelExporter.ts` + unit tests
+- [x] Plan 98.6: Wave 3 - Integrasi saldo awal carry-forward `M-1` dari `monthly_closings`, guard mock defensif, & badge indikator sinkronisasi di `src/pages/admin/laporan-keuangan/index.tsx` + tests
+- [x] Plan 98.5: Wave 4 - Panel tabel rincian per anggota (pencarian, paginasi `10/25/50/100`, baris `TOTAL`), tombol Ekspor Excel, reload cascade, & wiring `memberSummaries` ke kedua tombol PDF di `src/pages/admin/MonthlyClosing.tsx` + tests
+- [x] Plan 98.7: Wave 4 - Integrasi snapshot `monthly_member_summaries` terakhir di `src/services/yearEndClosingService.ts`, badge snapshot & wiring pemanggil PDF ke-3 di `src/pages/admin/TutupBuku.tsx` + verifikasi penuh Vitest, `tsc --noEmit`, dan `npm run build`
 
 **Deliverables:**
 - Migrasi SQL `public.monthly_member_summaries` (indeks, RLS, trigger `updated_at`, dan kolom pelengkap `monthly_closings` bila diperlukan untuk estafet YTD akurat)
@@ -1916,7 +1916,7 @@ updated: 2026-10-30T20:50:00+07:00
 | 94 | Sinkronisasi Otomatis Pelunasan Jadwal Angsuran saat Kliring Pengunduran Diri Anggota | ✅ | 3/3 | 100% |
 | 96 | Konsolidasi & Simulasi Tenor Angsuran Bon Toko + Buku Bantu Angsuran Bon Toko | ✅ | 4/4 | 100% |
 | 97 | Otomatisasi Pencatatan Kwitansi Per Periode, Guard Tanggal/Status Impor Pinjaman & Sinkronisasi Laporan | ✅ | 4/4 | 100% |
-| 98 | Tutup Bulan Berjenjang (Roll-Forward & Per-Member Snapshot) serta Lampiran PDF Berita Acara | 📋 | 0/7 | 0% |
+| 98 | Tutup Bulan Berjenjang (Roll-Forward & Per-Member Snapshot) serta Lampiran PDF Berita Acara | ✅ | 7/7 | 100% |
 
 ---
 
