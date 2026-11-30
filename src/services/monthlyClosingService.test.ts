@@ -130,7 +130,10 @@ function createStatefulMockDb(initialTables: Record<string, any[]>) {
   ) => {
     return rows.filter((row) =>
       filters.every((f) => {
-        const rv = row?.[f.col];
+        const rv =
+          f.col === 'transaction_date' && row?.[f.col] === undefined
+            ? String(row?.created_at || '').slice(0, 10)
+            : row?.[f.col];
         if (f.op === 'eq') return rv === f.val;
         if (f.op === 'neq') return rv !== f.val;
         if (f.op === 'in') return Array.isArray(f.val) && f.val.includes(rv);
@@ -1614,5 +1617,173 @@ describe('monthlyClosingService', () => {
     expect(stateful.opsByTable.monthly_member_summaries.deletes.length).toBeGreaterThan(0);
     expect(mockInsertAuditLog).not.toHaveBeenCalled();
     expect(mockFrom).not.toHaveBeenCalledWith('audit_logs');
+  });
+
+  it('books backdated Jan 2026 savings & cash_flow (created_at in Nov 2026) into Jan 2026 snapshot and excludes them from Nov 2026', async () => {
+    const stateful = createStatefulMockDb({
+      anggota: [
+        { id: 'm-1', nrp: '00050543', nama: 'Bagus Budi', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      deposit_types: [{ id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib' }],
+      member_deposits: [{ id: 'md-w', member_id: 'm-1', deposit_type_id: 'dt-w', balance: 450000 }],
+      deposit_transactions: [
+        {
+          id: 'tx-jan-backdated',
+          member_deposit_id: 'md-w',
+          transaction_type: 'deposit',
+          amount: 450000,
+          for_year: 2026,
+          for_month: 1,
+          transaction_date: '2026-01-31',
+          created_at: '2026-11-30T10:00:00.000Z',
+        },
+      ],
+      cash_flow: [
+        {
+          id: 'cf-56497e2c',
+          category: 'SETORAN_ANGGOTA',
+          direction: 'in',
+          amount: 450000,
+          transaction_date: '2026-01-31',
+          created_at: '2026-11-30T10:00:00.000Z',
+        },
+      ],
+    });
+    mockFrom.mockImplementation(stateful.fromImpl);
+
+    const janSnap = await calculateMonthlySnapshot(2026, 1);
+    expect(janSnap.monthlyCashIn).toBe(450000);
+    expect(janSnap.closingCashBalance).toBe(450000);
+    expect(janSnap.savingsWajib).toBe(450000);
+    expect(janSnap.memberSummaries?.[0]).toMatchObject({
+      openingWajib: 0,
+      inWajib: 450000,
+      closingWajib: 450000,
+    });
+
+    const novSnap = await calculateMonthlySnapshot(2026, 11);
+    expect(novSnap.openingCashBalance).toBe(450000);
+    expect(novSnap.monthlyCashIn).toBe(0);
+    expect(novSnap.closingCashBalance).toBe(450000);
+    expect(novSnap.savingsWajib).toBe(450000);
+    expect(novSnap.memberSummaries?.[0]).toMatchObject({
+      openingWajib: 450000,
+      inWajib: 0,
+      closingWajib: 450000,
+    });
+  });
+
+  it('routes SALDO_AWAL_SIMPANAN on month start into openingCashBalance instead of monthlyCashIn', async () => {
+    const stateful = createStatefulMockDb({
+      anggota: [
+        { id: 'm-1', nrp: '00050543', nama: 'Bagus Budi', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      deposit_types: [{ id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib' }],
+      member_deposits: [{ id: 'md-w', member_id: 'm-1', deposit_type_id: 'dt-w', balance: 4060000 }],
+      deposit_transactions: [],
+      cash_flow: [
+        {
+          id: 'cf-open-jan',
+          category: 'SALDO_AWAL_SIMPANAN',
+          direction: 'in',
+          amount: 3610000,
+          transaction_date: '2026-01-01',
+          created_at: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'cf-setoran-jan',
+          category: 'SETORAN_SIMPANAN',
+          direction: 'in',
+          amount: 450000,
+          transaction_date: '2026-01-31',
+          created_at: '2026-01-31T09:00:00.000Z',
+        },
+      ],
+    });
+    mockFrom.mockImplementation(stateful.fromImpl);
+
+    const janSnap = await calculateMonthlySnapshot(2026, 1);
+    expect(janSnap.openingCashBalance).toBe(3610000);
+    expect(janSnap.monthlyCashIn).toBe(450000);
+    expect(janSnap.monthlyCashOut).toBe(0);
+    expect(janSnap.closingCashBalance).toBe(4060000);
+  });
+
+  it('books backdated Jan 2026 loan repayment (payment_date in Nov 2026) and opening-balance loan into Jan 2026 instead of Nov 2026', async () => {
+    const stateful = createStatefulMockDb({
+      anggota: [
+        { id: 'm-1', nrp: '00050543', nama: 'Bagus Budi', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      deposit_types: [],
+      member_deposits: [],
+      deposit_transactions: [],
+      loans: [
+        {
+          id: 'loan-opening-jan',
+          loan_number: 'SALDO-AWAL-00050543-BRG',
+          member_id: 'm-1',
+          principal_amount: 2200000,
+          cost_price: 2000000,
+          markup_amount: 200000,
+          sisa_pinjaman: 1650000,
+          status: 'active',
+          disbursed_at: '2026-01-01',
+          transaction_date: '2026-01-01',
+          notes: 'Saldo Awal Pinjaman',
+        },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-jan-backdated',
+          loan_id: 'loan-opening-jan',
+          amount_paid: 550000,
+          principal_portion: 500000,
+          margin_portion: 50000,
+          period_year: 2026,
+          period_month: 1,
+          transaction_date: '2026-01-31',
+          payment_date: '2026-11-15T09:00:00.000Z',
+          payment_method: 'POTONG_GAJI',
+        },
+      ],
+      cash_flow: [
+        {
+          id: 'cf-angsuran-jan',
+          category: 'angsuran_pinjaman',
+          direction: 'in',
+          amount: 550000,
+          reference_id: 'rep-jan-backdated',
+          transaction_date: '2026-01-31',
+          created_at: '2026-11-15T09:00:00.000Z',
+        },
+      ],
+    });
+    mockFrom.mockImplementation(stateful.fromImpl);
+
+    const janSnap = await calculateMonthlySnapshot(2026, 1);
+    expect(janSnap.monthlyCashIn).toBe(550000);
+    expect(janSnap.closingCashBalance).toBe(550000);
+    expect(janSnap.monthlyFinancingMargin).toBe(50000);
+    expect(janSnap.totalLoanReceivable).toBe(1650000);
+    expect(janSnap.memberSummaries?.[0]).toMatchObject({
+      openingLoan: 2200000,
+      newLoan: 0,
+      paidLoan: 550000,
+      closingLoan: 1650000,
+      monthlyLoanMargin: 50000,
+    });
+
+    const novSnap = await calculateMonthlySnapshot(2026, 11);
+    expect(novSnap.openingCashBalance).toBe(550000);
+    expect(novSnap.monthlyCashIn).toBe(0);
+    expect(novSnap.monthlyFinancingMargin).toBe(0);
+    expect(novSnap.totalLoanReceivable).toBe(1650000);
+    expect(novSnap.memberSummaries?.[0]).toMatchObject({
+      openingLoan: 1650000,
+      newLoan: 0,
+      paidLoan: 0,
+      closingLoan: 1650000,
+      monthlyLoanMargin: 0,
+    });
   });
 });

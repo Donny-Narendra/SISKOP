@@ -31,7 +31,10 @@ import {
   formatPosCashFlowDescription,
   isPosCashSaleCategory,
 } from '../../../utils/posCashFlowFormat';
-import { parseMemberDepositDescriptionComponents } from '../../../utils/depositCashFlowFormat';
+import {
+  getEffectivePeriodDateIso,
+  parseMemberDepositDescriptionComponents,
+} from '../../../utils/depositCashFlowFormat';
 import { deduplicateClearanceRowsInMemory } from '../../../utils/clearanceCashFlowFormat';
 import {
   getOutstandingStoreCreditSummary,
@@ -56,6 +59,7 @@ import { getMonthNameId } from '../../../services/monthlyClosingService';
 export interface CashFlowTransaction {
   id: string;
   tanggal: string;
+  transaction_date?: string | null;
   referensi: string;
   deskripsi: string;
   kategori: string;
@@ -66,10 +70,13 @@ export interface CashFlowTransaction {
   reference_id?: string | null;
   direction?: 'in' | 'out';
   created_at?: string;
+  isOpeningRow?: boolean;
+  opening_amount?: number;
 }
 
 export interface CashFlowData {
   openingBalance?: number;
+  prePeriodOpeningBalance?: number;
   openingBalanceSource?: 'monthly_closing' | 'live_scan';
   openingBalanceArchive?: {
     fiscalYear: number;
@@ -136,6 +143,11 @@ export interface ShuEstimationData {
 const formatRp = (n: number): string =>
   'Rp ' + Math.round(n).toLocaleString('id-ID');
 
+export function isOpeningCashFlowCategory(category?: string | null): boolean {
+  const norm = String(category || '').toUpperCase().trim();
+  return norm === 'SALDO_AWAL_SIMPANAN' || norm.startsWith('SALDO_AWAL');
+}
+
 export function buildStartDateBoundaryIso(startDate: string): string {
   const trimmed = String(startDate || '').trim();
   if (!trimmed) return '';
@@ -146,6 +158,19 @@ export function formatDateDdMmYyyy(dateStr: string): string {
   const match = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!match) return String(dateStr || '');
   return `${match[3]}/${match[2]}/${match[1]}`;
+}
+
+function extractValidYmd(raw?: string | null): string | null {
+  if (!raw) return null;
+  const match = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+function formatIsoDateToLocaleId(dateStr?: string | null): string {
+  const ymd = extractValidYmd(dateStr);
+  if (!ymd) return '';
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString('id-ID');
 }
 
 export function resolveJumpPage(
@@ -212,6 +237,8 @@ const KATEGORI_BADGE: Record<string, { bg: string; text: string; label: string }
   'Penjualan POS': { bg: 'bg-emerald-50', text: 'text-emerald-800', label: 'Penjualan POS' },
   SALDO_AWAL_SIMPANAN: { bg: 'bg-indigo-50 border border-indigo-200', text: 'text-indigo-700', label: 'Saldo Awal Simpanan (Cut-Off)' },
   saldo_awal_simpanan: { bg: 'bg-indigo-50 border border-indigo-200', text: 'text-indigo-700', label: 'Saldo Awal Simpanan (Cut-Off)' },
+  SALDO_AWAL_PINJAMAN: { bg: 'bg-indigo-50 border border-indigo-200', text: 'text-indigo-700', label: 'Saldo Awal Pinjaman (Cut-Off)' },
+  saldo_awal_pinjaman: { bg: 'bg-indigo-50 border border-indigo-200', text: 'text-indigo-700', label: 'Saldo Awal Pinjaman (Cut-Off)' },
   PELUNASAN_BON_TOKO: { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Bon Toko' },
   pelunasan_bon_toko: { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Bon Toko' },
   'Pelunasan Bon Toko': { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Pelunasan Bon Toko' },
@@ -412,7 +439,22 @@ export function formatTimeHhMmSs(isoOrDateStr?: string): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function parseCashFlowTransactionTime(tx: CashFlowTransaction): number {
+function parseCashFlowTransactionTime(tx: {
+  transaction_date?: string | null;
+  created_at?: string | null;
+  tanggal?: string | null;
+}): number {
+  const txDateYmd = extractValidYmd(tx.transaction_date);
+  if (txDateYmd) {
+    if (tx.created_at && extractValidYmd(tx.created_at) === txDateYmd) {
+      const sameDayMs = new Date(tx.created_at).getTime();
+      if (!Number.isNaN(sameDayMs)) {
+        return sameDayMs;
+      }
+    }
+    const [y, m, d] = txDateYmd.split('-').map(Number);
+    return Date.UTC(y, m - 1, d);
+  }
   if (tx.created_at) {
     const ms = new Date(tx.created_at).getTime();
     if (!Number.isNaN(ms)) {
@@ -431,6 +473,10 @@ export function compareCashFlowChronological(
   a: CashFlowTransaction,
   b: CashFlowTransaction
 ): number {
+  if (Boolean(a.isOpeningRow) !== Boolean(b.isOpeningRow)) {
+    return a.isOpeningRow ? -1 : 1;
+  }
+
   const timeA = parseCashFlowTransactionTime(a);
   const timeB = parseCashFlowTransactionTime(b);
   if (timeA !== timeB) {
@@ -487,6 +533,7 @@ export function buildCashFlowExportSheetRows(params: {
   outflowTotal: number;
   netCashflow: number;
   openingBalance?: number;
+  prePeriodOpeningBalance?: number;
   selectedCategories?: string[];
   searchQuery?: string;
 }): Array<Array<string | number>> {
@@ -497,11 +544,22 @@ export function buildCashFlowExportSheetRows(params: {
 
   const hasNonZeroOpening =
     typeof params.openingBalance === 'number' && params.openingBalance !== 0;
+  const prePeriodOpening =
+    typeof params.prePeriodOpeningBalance === 'number'
+      ? params.prePeriodOpeningBalance
+      : (params.openingBalance ?? 0);
+  const hasOpeningRowInTransactions = params.transactions.some((t) => t.isOpeningRow);
   const formattedStart = formatDateDdMmYyyy(params.startDate);
   if (hasNonZeroOpening) {
-    rows.push([
-      `Saldo Awal Sebelum Periode (< ${formattedStart}): ${formatRp(params.openingBalance as number)}`,
-    ]);
+    if (prePeriodOpening === 0 && hasOpeningRowInTransactions) {
+      rows.push([
+        `Saldo Awal s/d ${formattedStart}: ${formatRp(params.openingBalance as number)}`,
+      ]);
+    } else {
+      rows.push([
+        `Saldo Awal Sebelum Periode (< ${formattedStart}): ${formatRp(params.openingBalance as number)}`,
+      ]);
+    }
   }
 
   if (params.selectedCategories && params.selectedCategories.length > 0) {
@@ -524,7 +582,7 @@ export function buildCashFlowExportSheetRows(params: {
     'Saldo Berjalan',
   ]);
 
-  if (hasNonZeroOpening) {
+  if (hasNonZeroOpening && !(prePeriodOpening === 0 && hasOpeningRowInTransactions)) {
     rows.push([
       `< ${formattedStart}`,
       'SALDO-AWAL',
@@ -533,7 +591,7 @@ export function buildCashFlowExportSheetRows(params: {
       'Semua Unit',
       0,
       0,
-      params.openingBalance as number,
+      prePeriodOpening,
     ]);
   }
 
@@ -586,12 +644,17 @@ const isMissingColumnErr = (err: any): boolean => {
   );
 };
 
-async function fetchPriorCashFlowRows(startBoundaryIso: string): Promise<any[]> {
-  if (!startBoundaryIso) return [];
+async function fetchPriorCashFlowRows(
+  startDate: string,
+  startBoundaryIso: string
+): Promise<any[]> {
+  if (!startDate && !startBoundaryIso) return [];
   const pageSize = 1000;
 
   const queryWithColumns = async (
-    cols: string
+    cols: string,
+    filterCol: 'transaction_date' | 'created_at',
+    boundaryVal: string
   ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
     const allRows: any[] = [];
     let offset = 0;
@@ -606,9 +669,9 @@ async function fetchPriorCashFlowRows(startBoundaryIso: string): Promise<any[]> 
         return { data: [], error: null, unsupported: true };
       }
 
-      let q: any = selectQ.lt('created_at', startBoundaryIso);
+      let q: any = selectQ.lt(filterCol, boundaryVal);
       if (q && typeof q.order === 'function') {
-        q = q.order('created_at', { ascending: true });
+        q = q.order(filterCol, { ascending: true });
       }
 
       if (q && typeof q.range === 'function') {
@@ -632,17 +695,32 @@ async function fetchPriorCashFlowRows(startBoundaryIso: string): Promise<any[]> 
     return { data: allRows, error: null };
   };
 
+  const txDateBoundary = extractValidYmd(startDate) || startBoundaryIso.slice(0, 10);
   const primary = await queryWithColumns(
-    'id, created_at, description, category, direction, amount, reference_id'
+    'id, transaction_date, created_at, description, category, direction, amount, reference_id',
+    'transaction_date',
+    txDateBoundary
   );
   if (primary.unsupported) return [];
   if (!primary.error) return primary.data;
 
-  const fallback = await queryWithColumns(
-    'id, created_at, category, direction, amount, reference_id'
-  );
-  if (fallback.unsupported) return [];
-  if (!fallback.error) return fallback.data;
+  if (isMissingColumnErr(primary.error)) {
+    const fallbackWithDesc = await queryWithColumns(
+      'id, created_at, description, category, direction, amount, reference_id',
+      'created_at',
+      startBoundaryIso
+    );
+    if (fallbackWithDesc.unsupported) return [];
+    if (!fallbackWithDesc.error) return fallbackWithDesc.data;
+
+    const fallback = await queryWithColumns(
+      'id, created_at, category, direction, amount, reference_id',
+      'created_at',
+      startBoundaryIso
+    );
+    if (fallback.unsupported) return [];
+    if (!fallback.error) return fallback.data;
+  }
 
   console.error('prior cash_flow query error:', primary.error);
   return [];
@@ -653,7 +731,10 @@ async function fetchPeriodCashFlowRows(startDate: string, endDate: string): Prom
   const endBoundary = `${endDate}T23:59:59`;
 
   const queryWithColumns = async (
-    cols: string
+    cols: string,
+    filterCol: 'transaction_date' | 'created_at',
+    startVal: string,
+    endVal: string
   ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
     const allRows: any[] = [];
     let offset = 0;
@@ -668,12 +749,12 @@ async function fetchPeriodCashFlowRows(startDate: string, endDate: string): Prom
         return { data: [], error: null, unsupported: true };
       }
 
-      let q: any = selectQ.gte('created_at', startDate);
+      let q: any = selectQ.gte(filterCol, startVal);
       if (q && typeof q.lte === 'function') {
-        q = q.lte('created_at', endBoundary);
+        q = q.lte(filterCol, endVal);
       }
       if (q && typeof q.order === 'function') {
-        q = q.order('created_at', { ascending: true });
+        q = q.order(filterCol, { ascending: true });
       }
 
       if (q && typeof q.range === 'function') {
@@ -698,16 +779,33 @@ async function fetchPeriodCashFlowRows(startDate: string, endDate: string): Prom
   };
 
   const primary = await queryWithColumns(
-    'id, created_at, description, category, direction, amount, reference_id'
+    'id, transaction_date, created_at, description, category, direction, amount, reference_id',
+    'transaction_date',
+    startDate,
+    endDate
   );
   if (primary.unsupported) return [];
   if (!primary.error) return primary.data;
 
-  const fallback = await queryWithColumns(
-    'id, created_at, category, direction, amount, reference_id'
-  );
-  if (fallback.unsupported) return [];
-  if (!fallback.error) return fallback.data;
+  if (isMissingColumnErr(primary.error)) {
+    const fallbackWithDesc = await queryWithColumns(
+      'id, created_at, description, category, direction, amount, reference_id',
+      'created_at',
+      startDate,
+      endBoundary
+    );
+    if (fallbackWithDesc.unsupported) return [];
+    if (!fallbackWithDesc.error) return fallbackWithDesc.data;
+
+    const fallback = await queryWithColumns(
+      'id, created_at, category, direction, amount, reference_id',
+      'created_at',
+      startDate,
+      endBoundary
+    );
+    if (fallback.unsupported) return [];
+    if (!fallback.error) return fallback.data;
+  }
 
   console.error('cash_flow query error:', primary.error);
   return [];
@@ -978,13 +1076,14 @@ export async function getCashFlowReport(
   }));
 
   const startBoundaryIso = buildStartDateBoundaryIso(startDate);
+  const startDateYmd = extractValidYmd(startDate);
   const priorMonthlyArchive = await fetchApprovedMonthlyClosingForPriorMonth(startDate);
-  let openingBalance: number;
+  let prePeriodOpeningBalance: number;
   let openingBalanceSource: 'monthly_closing' | 'live_scan';
   let openingBalanceArchive: CashFlowData['openingBalanceArchive'] = null;
 
   if (priorMonthlyArchive !== null) {
-    openingBalance = Math.round(Number(priorMonthlyArchive.closing_cash_balance));
+    prePeriodOpeningBalance = Math.round(Number(priorMonthlyArchive.closing_cash_balance));
     openingBalanceSource = 'monthly_closing';
     openingBalanceArchive = {
       fiscalYear: priorMonthlyArchive.fiscal_year,
@@ -993,10 +1092,10 @@ export async function getCashFlowReport(
     };
   } else {
     const [priorCfRows, priorSalesRows] = await Promise.all([
-      fetchPriorCashFlowRows(startBoundaryIso),
+      fetchPriorCashFlowRows(startDate, startBoundaryIso),
       fetchPriorSalesRows(startBoundaryIso),
     ]);
-    openingBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
+    prePeriodOpeningBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
     openingBalanceSource = 'live_scan';
   }
 
@@ -1015,10 +1114,12 @@ export async function getCashFlowReport(
   };
 
   const taggedRows: Array<{ row: CashFlowTransaction; ts: number }> = [];
+  let periodStartOpeningDelta = 0;
 
   // Build from cash_flow
   for (const r of deduplicatedCfRows) {
     const dir = r.direction ?? r.type;
+    const rawAmt = Number(r.amount || 0);
     const masuk = dir === 'in' ? Number(r.amount) : 0;
     const keluar = dir === 'out' ? Number(r.amount) : 0;
     const isOpeningSavings =
@@ -1029,11 +1130,27 @@ export async function getCashFlowReport(
     const enrichedMemberDesc =
       memberDepositEnrichRes?.resolvedDescriptions?.[String(r.id)] || '';
     const effectiveDescription = enrichedMemberDesc || rawDescription;
+    const effectiveTxDate = extractValidYmd(r.transaction_date);
+    const rowYmd = effectiveTxDate || extractValidYmd(r.created_at);
+    const isPeriodStartOpeningRow =
+      Boolean(startDateYmd && rowYmd === startDateYmd) &&
+      isOpeningCashFlowCategory(r.category);
+    if (isPeriodStartOpeningRow && Number.isFinite(rawAmt)) {
+      periodStartOpeningDelta += dir === 'out' ? -rawAmt : rawAmt;
+    }
+    const displayTanggal = effectiveTxDate
+      ? formatIsoDateToLocaleId(effectiveTxDate)
+      : new Date(r.created_at).toLocaleDateString('id-ID');
     taggedRows.push({
-      ts: parseTimestamp(r.created_at),
+      ts: parseCashFlowTransactionTime({
+        transaction_date: effectiveTxDate,
+        created_at: r.created_at,
+        tanggal: displayTanggal,
+      }),
       row: {
         id: r.id,
-        tanggal: new Date(r.created_at).toLocaleDateString('id-ID'),
+        tanggal: displayTanggal,
+        transaction_date: effectiveTxDate,
         referensi: `CF-${r.id.slice(0, 8).toUpperCase()}`,
         deskripsi:
           effectiveDescription !== ''
@@ -1045,15 +1162,20 @@ export async function getCashFlowReport(
                 : '-',
         kategori: r.category ?? 'lainnya',
         unit_usaha: 'Umum', // cash_flow table has no 'unit' column
-        kas_masuk: masuk,
-        kas_keluar: keluar,
+        kas_masuk: isPeriodStartOpeningRow ? 0 : masuk,
+        kas_keluar: isPeriodStartOpeningRow ? 0 : keluar,
         saldo_berjalan: 0,
         reference_id: r.reference_id ?? null,
         direction: dir === 'out' ? 'out' : 'in',
         created_at: r.created_at,
+        ...(isPeriodStartOpeningRow
+          ? { isOpeningRow: true, opening_amount: rawAmt }
+          : {}),
       },
     });
   }
+
+  const openingBalance = prePeriodOpeningBalance + periodStartOpeningDelta;
 
   // Add sales paid_cash if not already in cash_flow
   // (some systems record via POS directly into sales, not cash_flow)
@@ -1132,6 +1254,7 @@ export async function getCashFlowReport(
 
   return {
     openingBalance,
+    prePeriodOpeningBalance,
     openingBalanceSource,
     openingBalanceArchive,
     inflowTotal,
@@ -1448,25 +1571,36 @@ export async function getShuEstimation(
   }
 
   // 3. Beban Operasional (secara eksplisit hanya mengambil beban operasional, mengecualikan saldo awal/simpanan)
-  const { data: opexData, error: opexErr } = await fetchAllPaginatedSafe(() => {
-    const cfTable: any = supabase.from('cash_flow');
-    if (!cfTable || typeof cfTable.select !== 'function') return null;
-    let q: any = cfTable.select('amount, category, direction');
-    if (!q) return null;
-    if (typeof q.gte === 'function') q = q.gte('created_at', startDate);
-    if (q && typeof q.lte === 'function') q = q.lte('created_at', endDate + 'T23:59:59');
-    if (q && typeof q.eq === 'function') q = q.eq('direction', 'out');
-    if (q && typeof q.eq === 'function') q = q.eq('category', 'beban_operasional');
-    if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-      q = q.order('id', { ascending: true });
-    }
-    return q;
-  });
+  const runOpexQuery = (filterCol: 'transaction_date' | 'created_at') =>
+    fetchAllPaginatedSafe(() => {
+      const cfTable: any = supabase.from('cash_flow');
+      if (!cfTable || typeof cfTable.select !== 'function') return null;
+      let q: any = cfTable.select('amount, category, direction');
+      if (!q) return null;
+      const endVal = filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
+      if (typeof q.gte === 'function') q = q.gte(filterCol, startDate);
+      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
+      if (q && typeof q.eq === 'function') q = q.eq('direction', 'out');
+      if (q && typeof q.eq === 'function') q = q.eq('category', 'beban_operasional');
+      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
+        q = q.order('id', { ascending: true });
+      }
+      return q;
+    });
+
+  let { data: opexData, error: opexErr } = await runOpexQuery('transaction_date');
+  if (opexErr && isMissingColumnErr(opexErr)) {
+    const fbOpex = await runOpexQuery('created_at');
+    opexData = fbOpex.data;
+    opexErr = fbOpex.error;
+  }
   if (opexErr) console.error('opex error:', opexErr);
 
   const NON_SHU_CATEGORIES = new Set([
     'SALDO_AWAL_SIMPANAN',
     'saldo_awal_simpanan',
+    'SALDO_AWAL_PINJAMAN',
+    'saldo_awal_pinjaman',
     'SETORAN_ANGGOTA',
     'setoran_anggota',
     'Setoran Simpanan',
@@ -1499,19 +1633,43 @@ export async function getShuEstimation(
     })
     .reduce((s: number, r: any) => s + Number(r?.amount ?? 0), 0);
 
-  // 3b. Pendapatan Margin Pembiayaan Barang (hanya porsi margin dari angsuran barang yang masuk pada periode ini)
+  // 3b. Pendapatan Margin Pembiayaan Barang (berbasis transaction_date / periode terbayar)
   let goodsFinancingMargin = 0;
   try {
     const repayTable: any = supabase.from('loan_repayments');
     if (repayTable && typeof repayTable.select === 'function') {
-      const runRepayQuery = async (cols: string) => {
+      const resolveRepaymentEffectiveDateYmd = (r: any): string | null => {
+        const method = String(r?.payment_method || '').trim().toUpperCase();
+        if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+          const py = Number(r?.period_year);
+          const pm = Number(r?.period_month);
+          if (
+            Number.isInteger(py) &&
+            py >= 1900 &&
+            py <= 2100 &&
+            Number.isInteger(pm) &&
+            pm >= 1 &&
+            pm <= 12
+          ) {
+            return getEffectivePeriodDateIso(py, pm);
+          }
+        }
+        return extractValidYmd(r?.transaction_date) || extractValidYmd(r?.payment_date);
+      };
+
+      const runRepayQuery = async (
+        cols: string,
+        filterCol: 'transaction_date' | 'payment_date'
+      ) => {
         return await fetchAllPaginatedSafe(() => {
           let q: any = repayTable.select(cols);
           if (!q) return null;
           if (typeof q.gte === 'function') {
-            q = q.gte('payment_date', startDate);
+            const endVal =
+              filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
+            q = q.gte(filterCol, startDate);
             if (q && typeof q.lte === 'function') {
-              q = q.lte('payment_date', endDate + 'T23:59:59');
+              q = q.lte(filterCol, endVal);
             }
             if (q && typeof q.range === 'function' && typeof q.order === 'function') {
               q = q.order('id', { ascending: true });
@@ -1526,16 +1684,25 @@ export async function getShuEstimation(
       };
 
       let repayRes = await runRepayQuery(
-        'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method, receipt_number, notes'
+        'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, period_year, period_month, transaction_date, payment_date, payment_method, receipt_number, notes',
+        'transaction_date'
       );
       if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
         repayRes = await runRepayQuery(
-          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method'
+          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method, receipt_number, notes',
+          'payment_date'
         );
       }
       if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
         repayRes = await runRepayQuery(
-          'id, loan_id, schedule_id, amount_paid, payment_date, payment_method'
+          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method',
+          'payment_date'
+        );
+      }
+      if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
+        repayRes = await runRepayQuery(
+          'id, loan_id, schedule_id, amount_paid, payment_date, payment_method',
+          'payment_date'
         );
       }
 
@@ -1558,11 +1725,9 @@ export async function getShuEstimation(
         if (redundantLegacySet.has(r)) return false;
         const method = String(r?.payment_method || '').toUpperCase();
         if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') return false;
-        if (r?.payment_date) {
-          const pDate = String(r.payment_date).slice(0, 10);
-          if (/^\d{4}-\d{2}-\d{2}$/.test(pDate) && (pDate < startDate || pDate > endDate)) {
-            return false;
-          }
+        const pDate = resolveRepaymentEffectiveDateYmd(r);
+        if (pDate && (pDate < startDate || pDate > endDate)) {
+          return false;
         }
         return Number(r?.amount_paid || 0) > 0;
       });
@@ -1715,7 +1880,19 @@ export async function getShuEstimation(
         const receiptNumber = String(
           r?.receipt_number || `PAY-${String(r?.id || '').slice(0, 8).toUpperCase()}`
         );
-        const rawDate = String(r?.payment_date || '');
+        const methodUpper = String(r?.payment_method || '').trim().toUpperCase();
+        const hasValidPaidPeriod =
+          methodUpper !== 'POTONG_SIMPANAN_KLIRING' &&
+          methodUpper !== 'TOPUP_COMPENSATION' &&
+          Number.isInteger(Number(r?.period_year)) &&
+          Number(r?.period_year) >= 1900 &&
+          Number(r?.period_year) <= 2100 &&
+          Number.isInteger(Number(r?.period_month)) &&
+          Number(r?.period_month) >= 1 &&
+          Number(r?.period_month) <= 12;
+        const rawDate = hasValidPaidPeriod
+          ? getEffectivePeriodDateIso(Number(r.period_year), Number(r.period_month))
+          : String(extractValidYmd(r?.transaction_date) || r?.payment_date || '');
 
         let periodNumber: number | null = null;
         if (sched?.period_number != null && !Number.isNaN(Number(sched.period_number))) {
@@ -2326,6 +2503,9 @@ function LaporanKeuanganContent({
 
   const rawCashFlowTransactions = cashFlowData?.transactions ?? [];
   const openingCashBalance = Number(cashFlowData?.openingBalance ?? 0);
+  const prePeriodOpeningCashBalance = Number(
+    cashFlowData?.prePeriodOpeningBalance ?? openingCashBalance
+  );
   const dedupedRawTransactions = deduplicateClearanceRowsInMemory(rawCashFlowTransactions);
   const hadInMemoryClearanceDupes =
     dedupedRawTransactions.length < rawCashFlowTransactions.length;
@@ -2602,6 +2782,7 @@ function LaporanKeuanganContent({
           outflowTotal: displayedCashFlowOutflow,
           netCashflow: displayedCashFlowNet,
           openingBalance: hasActiveCashFlowFilter ? 0 : openingCashBalance,
+          prePeriodOpeningBalance: hasActiveCashFlowFilter ? 0 : prePeriodOpeningCashBalance,
           selectedCategories,
           searchQuery: cashFlowSearchQuery.trim(),
         });
@@ -3309,7 +3490,7 @@ function LaporanKeuanganContent({
                     </tr>
                   ) : (
                     <>
-                      {openingCashBalance !== 0 &&
+                      {prePeriodOpeningCashBalance !== 0 &&
                         !hasActiveCashFlowFilter &&
                         safeCashFlowPage === 1 && (
                           <tr
@@ -3347,10 +3528,10 @@ function LaporanKeuanganContent({
                             <td className="px-4 py-3 text-right font-semibold text-on-surface-variant tabular-nums whitespace-nowrap">-</td>
                             <td className="px-4 py-3 text-right font-semibold text-on-surface-variant tabular-nums whitespace-nowrap">-</td>
                             <td
-                              className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${openingCashBalance >= 0 ? 'text-indigo-700' : 'text-rose-700'
+                              className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${prePeriodOpeningCashBalance >= 0 ? 'text-indigo-700' : 'text-rose-700'
                                 }`}
                             >
-                              {formatRp(openingCashBalance)}
+                              {formatRp(prePeriodOpeningCashBalance)}
                             </td>
                           </tr>
                         )}
@@ -3360,9 +3541,12 @@ function LaporanKeuanganContent({
                           <tr
                             key={t.id}
                             data-highlighted-ref={isHighlighted ? 'true' : undefined}
-                            className={`border-b border-outline-variant/10 transition-colors ${isHighlighted
-                              ? 'bg-amber-50/90 ring-2 ring-amber-400/70 hover:bg-amber-100/70'
-                              : `hover:bg-surface-container-low/50 ${i % 2 === 1 ? 'bg-[#f8fafc]' : ''}`
+                            data-opening-row={t.isOpeningRow ? 'true' : undefined}
+                            className={`border-b transition-colors ${isHighlighted
+                              ? 'border-outline-variant/10 bg-amber-50/90 ring-2 ring-amber-400/70 hover:bg-amber-100/70'
+                              : t.isOpeningRow
+                                ? 'bg-indigo-50/40 border-indigo-100 hover:bg-indigo-50/70'
+                                : `border-outline-variant/10 hover:bg-surface-container-low/50 ${i % 2 === 1 ? 'bg-[#f8fafc]' : ''}`
                               }`}
                           >
                             <td className="px-4 py-3 text-on-surface-variant text-[13px] whitespace-nowrap align-top">
@@ -3375,6 +3559,14 @@ function LaporanKeuanganContent({
                                   {formatTimeHhMmSs(t.created_at)}
                                 </div>
                               )}
+                              {t.transaction_date &&
+                                t.created_at &&
+                                extractValidYmd(t.created_at) &&
+                                extractValidYmd(t.created_at) !== t.transaction_date && (
+                                  <div className="text-[10px] text-slate-400 leading-tight mt-0.5">
+                                    Input: {formatDateDdMmYyyy(t.created_at)}
+                                  </div>
+                                )}
                             </td>
                             <td className="px-4 py-3 whitespace-nowrap">
                               <button
@@ -3924,7 +4116,21 @@ function LaporanKeuanganContent({
 
       {/* ── MODAL DRILL-DOWN BUKTI JURNAL & BUKU PEMBANTU REFERENSI ── */}
       <CashFlowReferenceModal
-        cashFlowItem={selectedCashFlowRef}
+        cashFlowItem={
+          selectedCashFlowRef?.isOpeningRow && selectedCashFlowRef.opening_amount
+            ? {
+                ...selectedCashFlowRef,
+                kas_masuk:
+                  selectedCashFlowRef.direction === 'out'
+                    ? 0
+                    : selectedCashFlowRef.opening_amount,
+                kas_keluar:
+                  selectedCashFlowRef.direction === 'out'
+                    ? selectedCashFlowRef.opening_amount
+                    : 0,
+              }
+            : selectedCashFlowRef
+        }
         onClose={() => {
           setSelectedCashFlowRef(null);
           onClearOpenRef?.();

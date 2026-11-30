@@ -13,6 +13,7 @@ import {
   formatMatrixDepositCashFlowDescription,
   formatMatrixDepositPeriodLabel,
   formatMatrixDepositShortPeriod,
+  getEffectivePeriodDateIso,
   hasMemberDepositTypeComponents,
   injectDepositTypesIntoMemberDepositDescription,
   isCancellationReversalCategory,
@@ -6860,8 +6861,14 @@ async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCa
 
     let txRes = await safeFetchAllPaged<any>(
       'deposit_transactions',
-      'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at'
+      'id, member_deposit_id, transaction_type, amount, for_month, for_year, transaction_date, description, reference_no, payment_method, notes, created_at'
     );
+    if (txRes.error && isPostgrestColumnError(txRes.error)) {
+      txRes = await safeFetchAllPaged<any>(
+        'deposit_transactions',
+        'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at'
+      );
+    }
     if (txRes.error && isPostgrestColumnError(txRes.error)) {
       txRes = await safeFetchAllPaged<any>(
         'deposit_transactions',
@@ -7009,12 +7016,21 @@ async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCa
         referenceNo: tx?.reference_no || null,
       });
 
+      const transactionDate = tx?.transaction_date
+        ? String(tx.transaction_date).slice(0, 10)
+        : getEffectivePeriodDateIso(
+            Number(tx.for_year),
+            Number(tx.for_month),
+            tx?.created_at
+          );
+
       return {
         direction: 'in',
         category: 'Setoran Simpanan',
         amount: Math.round(Number(tx.amount)),
         reference_id: tx.id,
         description,
+        transaction_date: transactionDate,
         created_at: tx?.created_at || new Date().toISOString(),
       };
     });
@@ -7025,8 +7041,12 @@ async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCa
       const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
       let res: any = await cfTable.insert(chunk);
       if (res?.error && isPostgrestColumnError(res.error)) {
-        const fallbackChunk = chunk.map(({ description: _desc, ...rest }) => rest);
-        res = await cfTable.insert(fallbackChunk);
+        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
+        res = await cfTable.insert(noTxDateChunk);
+        if (res?.error && isPostgrestColumnError(res.error)) {
+          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
+          res = await cfTable.insert(fallbackChunk);
+        }
       }
       if (res?.error) {
         console.error('[syncMatrixDepositsToCashFlow] Insert gagal:', res.error);
@@ -7099,8 +7119,14 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
 
     let loanRes = await safeFetchAllPaged<any>(
       'loans',
-      'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, notes'
+      'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
     );
+    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
+      loanRes = await safeFetchAllPaged<any>(
+        'loans',
+        'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, notes'
+      );
+    }
     if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
       loanRes = await safeFetchAllPaged<any>(
         'loans',
@@ -7132,7 +7158,9 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
         return false;
       }
 
-      const rawEffectiveDate = String(loan?.disbursed_at || loan?.approved_at || loan?.created_at || '').trim();
+      const rawEffectiveDate = String(
+        loan?.transaction_date || loan?.disbursed_at || loan?.approved_at || loan?.created_at || ''
+      ).trim();
       const ymdMatch = rawEffectiveDate.match(/^(\d{4}-\d{2}-\d{2})/);
       if (ymdMatch && ymdMatch[1] < '2026-01-01') return false;
 
@@ -7267,13 +7295,17 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
         ? `Pencairan Pembiayaan Barang (${itemDesc})${loanNumberSeg} — ${memberSegment} (Modal: Rp ${fmtRp(outflowAmount)}, Akad: Rp ${fmtRp(finalPrincipal)})`
         : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${settlementAmt > 0 ? `, Potong Top-Up: Rp ${fmtRp(settlementAmt)}` : ''})`;
 
+      const createdAt = resolveApprovedLoanCashFlowTimestamp(loan);
+      const txYmdMatch = String(loan?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+      const effectiveTxDate = txYmdMatch ? txYmdMatch[1] : createdAt.slice(0, 10);
       return {
         direction: 'out' as const,
         category: isGoodsMarkup ? 'pembiayaan_barang' : 'pencairan_pinjaman',
         amount: outflowAmount,
         reference_id: loan.id,
         description,
-        created_at: resolveApprovedLoanCashFlowTimestamp(loan),
+        transaction_date: effectiveTxDate,
+        created_at: createdAt,
       };
     });
 
@@ -7283,8 +7315,12 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
       const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
       let res: any = await cfTable.insert(chunk);
       if (res?.error && isPostgrestColumnError(res.error)) {
-        const fallbackChunk = chunk.map(({ description: _desc, ...rest }) => rest);
-        res = await cfTable.insert(fallbackChunk);
+        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
+        res = await cfTable.insert(noTxDateChunk);
+        if (res?.error && isPostgrestColumnError(res.error)) {
+          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
+          res = await cfTable.insert(fallbackChunk);
+        }
       }
       if (res?.error) {
         console.error('[syncApprovedLoansToCashFlow] Insert gagal:', res.error);

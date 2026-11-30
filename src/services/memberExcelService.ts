@@ -2,6 +2,10 @@ import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
 import { parseBirthDateInput } from '../utils/dateUtils';
 import {
+  extractYearMonthFromDate,
+  getEffectivePeriodDateIso,
+} from '../utils/depositCashFlowFormat';
+import {
   MEMBER_IMPORT_TEMPLATE_FILENAME,
   MEMBER_IMPORT_TEMPLATE_SAMPLE_ROWS,
   sanitizeMigrationLoanRow,
@@ -551,7 +555,8 @@ export const executeMigration = async (
         );
 
         // Step 3: Insert Loan Record
-        const loanPayload = {
+        const disbursedIso = validDisbursedDate.toISOString();
+        const loanPayload: Record<string, any> = {
           loan_number: `PINJ-MIGRASI-${row.nrp}`,
           member_id: memberId,
           loan_type_id: loanTypeId,
@@ -561,16 +566,28 @@ export const executeMigration = async (
           tenor: tenor,
           planned_installment_amount: monthlyInstallment,
           monthly_target: monthlyInstallment,
-          disbursed_at: validDisbursedDate.toISOString(),
+          disbursed_at: disbursedIso,
+          transaction_date: disbursedIso.slice(0, 10),
           status: row.sisa_pinjaman <= 0 ? 'completed' : 'active',
           notes: loanNotes
         };
 
-        const { data: newLoan, error: errLoan } = await supabase
+        let { data: newLoan, error: errLoan } = await supabase
           .from('loans')
           .insert(loanPayload)
           .select('id')
           .single();
+
+        if (errLoan && (String(errLoan.message || '').toLowerCase().includes('transaction_date') || errLoan.code === '42703' || errLoan.code === 'PGRST204')) {
+          const { transaction_date: _td, ...legacyLoanPayload } = loanPayload;
+          const retryLoan = await supabase
+            .from('loans')
+            .insert(legacyLoanPayload)
+            .select('id')
+            .single();
+          newLoan = retryLoan.data;
+          errLoan = retryLoan.error;
+        }
 
         if (errLoan || !newLoan) {
           console.error(`Gagal membuat data pinjaman migrasi member ${row.nrp}:`, errLoan);
@@ -601,18 +618,31 @@ export const executeMigration = async (
             const repays = [];
             for (const sched of insertedScheds) {
               if (sched.paid_amount > 0) {
+                const schedYm = extractYearMonthFromDate(sched.due_date);
+                const effTxDate = schedYm
+                  ? getEffectivePeriodDateIso(schedYm.year, schedYm.month, sched.due_date)
+                  : String(sched.due_date || '').slice(0, 10);
                 repays.push({
                   loan_id: newLoan.id,
                   schedule_id: sched.id,
                   amount_paid: sched.paid_amount,
                   payment_method: 'migration',
                   payment_date: sched.due_date,
+                  ...(schedYm ? { period_year: schedYm.year, period_month: schedYm.month } : {}),
+                  ...(effTxDate ? { transaction_date: effTxDate } : {}),
                   notes: 'Migrasi Angsuran Lampau'
                 });
               }
             }
             if (repays.length > 0) {
-              const { error: errRepay } = await supabase.from('loan_repayments').insert(repays);
+              let { error: errRepay } = await supabase.from('loan_repayments').insert(repays);
+              if (errRepay && (String(errRepay.message || '').toLowerCase().includes('column') || errRepay.code === '42703' || errRepay.code === 'PGRST204')) {
+                const legacyRepays = repays.map(
+                  ({ period_year: _py, period_month: _pm, transaction_date: _td, ...rest }) => rest
+                );
+                const retryRepay = await supabase.from('loan_repayments').insert(legacyRepays);
+                errRepay = retryRepay.error;
+              }
               if (errRepay) {
                 console.warn(`Gagal menyimpan mutasi cicilan migrasi member ${row.nrp}:`, errRepay.message);
               }

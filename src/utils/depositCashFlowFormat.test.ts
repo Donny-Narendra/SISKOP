@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildMemberDepositTypeSummary,
+  extractYearMonthFromDate,
   formatMemberDepositCashFlowDescription,
+  getEffectivePeriodDateIso,
   hasMemberDepositTypeComponents,
   injectDepositTypesIntoMemberDepositDescription,
+  isOpeningBalanceLoanRecord,
   normalizeDepositTypeShortName,
   parseMemberDepositDescriptionComponents,
 } from './depositCashFlowFormat';
@@ -125,5 +128,28 @@ describe('depositCashFlowFormat — Member Deposit Components Helpers', () => {
         'Setoran Simpanan Wajib [Mar 2026] — 00060019 - DONNY ILHAM PAMBUDI'
       )
     ).toEqual([]);
+  });
+
+  it('computes getEffectivePeriodDateIso as last day of paid month with leap-year and fallback support', () => {
+    expect(getEffectivePeriodDateIso(2026, 1)).toBe('2026-01-31');
+    expect(getEffectivePeriodDateIso(2026, 2)).toBe('2026-02-28');
+    expect(getEffectivePeriodDateIso(2024, 2)).toBe('2024-02-29');
+    expect(getEffectivePeriodDateIso(2026, 4)).toBe('2026-04-30');
+    expect(getEffectivePeriodDateIso(2025, 12)).toBe('2025-12-31');
+    expect(getEffectivePeriodDateIso(null, null, '2026-11-30T10:00:00.000Z')).toBe('2026-11-30');
+    expect(getEffectivePeriodDateIso(2026, 0, '2026-05-15')).toBe('2026-05-15');
+  });
+
+  it('extracts year/month without timezone shift and identifies opening-balance loan records', () => {
+    expect(extractYearMonthFromDate('2026-01-10')).toEqual({ year: 2026, month: 1 });
+    expect(extractYearMonthFromDate('2026-12-31T23:30:00.000Z')).toEqual({ year: 2026, month: 12 });
+    expect(extractYearMonthFromDate(null)).toBeNull();
+    expect(extractYearMonthFromDate('invalid-date')).toBeNull();
+
+    expect(isOpeningBalanceLoanRecord({ loan_number: 'SALDO-AWAL-123456-REG' })).toBe(true);
+    expect(isOpeningBalanceLoanRecord({ loan_number: 'PINJ-MIGRASI-123456' })).toBe(true);
+    expect(isOpeningBalanceLoanRecord({ category: 'SALDO_AWAL_PINJAMAN' })).toBe(true);
+    expect(isOpeningBalanceLoanRecord({ notes: 'Saldo Awal Pinjaman Cut-Off' })).toBe(true);
+    expect(isOpeningBalanceLoanRecord({ loan_number: 'LN2611-0001', notes: 'Pinjaman Reguler' })).toBe(false);
   });
 });

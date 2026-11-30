@@ -480,14 +480,25 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     });
 
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
-    expect(cashFlowInserts).toHaveLength(1);
+    expect(cashFlowInserts).toHaveLength(2);
     expect(cashFlowInserts[0].payload).toMatchObject({
       direction: 'in',
-      amount: 250000,
+      amount: 150000,
       category: 'SETORAN_ANGGOTA',
       reference_id: receipt.receiptNo,
+      transaction_date: '2026-10-31',
     });
     expect(cashFlowInserts[0].payload.description).toBe(
+      `Setoran Anggota (Wajib) — Budi Santoso (88010023) - Transfer Bank [${receipt.receiptNo}]`
+    );
+    expect(cashFlowInserts[1].payload).toMatchObject({
+      direction: 'in',
+      amount: 100000,
+      category: 'SETORAN_ANGGOTA',
+      reference_id: receipt.receiptNo,
+      transaction_date: '2026-11-30',
+    });
+    expect(cashFlowInserts[1].payload.description).toBe(
       `Setoran Anggota (Wajib) — Budi Santoso (88010023) - Transfer Bank [${receipt.receiptNo}]`
     );
   });
@@ -519,7 +530,7 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     expect(schedNov.paid_amount).toBe(500000); // 200k previously + 300k now
     expect(schedNov.status).toBe('partial');
 
-    // Check loan_repayments inserts have unique receipt_number suffix and payment_method: 'tunai'
+    // Check loan_repayments inserts have unique receipt_number suffix, payment_method: 'tunai', and paid-period dates
     const repaymentInserts = insertedLog.filter((l) => l.table === 'loan_repayments');
     expect(repaymentInserts).toHaveLength(2);
     expect(repaymentInserts[0].payload).toMatchObject({
@@ -528,6 +539,9 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       amount_paid: 1000000,
       payment_method: 'tunai',
       receipt_number: `${receipt.receiptNo}-L1`,
+      period_year: 2026,
+      period_month: 10,
+      transaction_date: '2026-10-31',
     });
     expect(repaymentInserts[1].payload).toMatchObject({
       loan_id: 'loan-1',
@@ -535,6 +549,9 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       amount_paid: 300000,
       payment_method: 'tunai',
       receipt_number: `${receipt.receiptNo}-L2`,
+      period_year: 2026,
+      period_month: 11,
+      transaction_date: '2026-11-30',
     });
 
     // Check loan remains active because Dec future schedule is still unpaid
@@ -543,10 +560,17 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     expect(loanRow.status).toBe('active');
 
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
-    expect(cashFlowInserts).toHaveLength(1);
-    expect(cashFlowInserts[0].payload.description).toBe(
-      `Setoran Anggota (Angsuran Pinjaman) — Budi Santoso (88010023) - Tunai [${receipt.receiptNo}]`
-    );
+    expect(cashFlowInserts).toHaveLength(2);
+    expect(cashFlowInserts[0].payload).toMatchObject({
+      amount: 1000000,
+      transaction_date: '2026-10-31',
+      description: `Setoran Anggota (Angsuran Pinjaman) — Budi Santoso (88010023) - Tunai [${receipt.receiptNo}]`,
+    });
+    expect(cashFlowInserts[1].payload).toMatchObject({
+      amount: 300000,
+      transaction_date: '2026-11-30',
+      description: `Setoran Anggota (Angsuran Pinjaman) — Budi Santoso (88010023) - Tunai [${receipt.receiptNo}]`,
+    });
   });
 
   it('orders unique paid deposit type components canonically (Pokok, Wajib, Belanja, Lebaran) in cash_flow.description', async () => {
@@ -571,8 +595,10 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       selectedMonth: 11,
     });
 
-    const cf1 = insertedLog.filter((l) => l.table === 'cash_flow')[0];
-    expect(cf1.payload.description).toBe(
+    const cf1Nov = insertedLog.filter((l) => l.table === 'cash_flow').find(
+      (l) => l.payload.transaction_date === '2026-11-30'
+    )!;
+    expect(cf1Nov.payload.description).toBe(
       `Setoran Anggota (Wajib, Belanja, Lebaran) — Budi Santoso (88010023) - Tunai [${receipt1.receiptNo}]`
     );
 
@@ -595,8 +621,10 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       selectedMonth: 11,
     });
 
-    const cf2 = insertedLog.filter((l) => l.table === 'cash_flow')[0];
-    expect(cf2.payload.description).toBe(
+    const cf2Nov = insertedLog.filter((l) => l.table === 'cash_flow').find(
+      (l) => l.payload.transaction_date === '2026-11-30'
+    )!;
+    expect(cf2Nov.payload.description).toBe(
       `Setoran Anggota (Pokok, Wajib, Belanja, Lebaran) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`
     );
   });
@@ -858,5 +886,91 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
     expect(cashFlowInserts).toHaveLength(1);
     expect(cashFlowInserts[0].payload.description).toContain('Potong Gaji');
+  });
+
+  it('stamps Jan 2026 effective transaction_date (2026-01-31) on deposit_transactions and cash_flow for single-period Jan 2026 payment', async () => {
+    resetTables({
+      system_settings: [
+        { setting_key: 'initial_savings_effective_date', setting_value: '2026-01-01' },
+      ],
+      savings_rate_tiers: [
+        { id: 'tier-wajib', deposit_type_code: 'WAJIB', start_year: 2025, start_month: 11, end_year: null, end_month: null, monthly_rate: 200000 },
+        { id: 'tier-belanja', deposit_type_code: 'BELANJA', start_year: 2020, start_month: 1, end_year: null, end_month: null, monthly_rate: 25000 },
+        { id: 'tier-lebaran', deposit_type_code: 'LEBARAN', start_year: 2020, start_month: 1, end_year: null, end_month: null, monthly_rate: 225000 },
+      ],
+      deposit_transactions: [],
+      loans: [],
+      loan_schedules: [],
+    });
+
+    const summary = await calculateMemberCumulativeBills('mem-1', 2026, 1);
+    const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
+    const belanja = summary.items.find((i) => i.code === 'BELANJA')!;
+    const lebaran = summary.items.find((i) => i.code === 'LEBARAN')!;
+
+    await processMemberPayment({
+      member: summary.member,
+      items: [
+        { item: wajib, payAmount: 200000 },
+        { item: belanja, payAmount: 25000 },
+        { item: lebaran, payAmount: 225000 },
+      ],
+      paymentMethod: 'tunai',
+      cashierId: 'cashier-1',
+      cashierName: 'Siti Kasir',
+      selectedYear: 2026,
+      selectedMonth: 1,
+    });
+
+    const depositInserts = insertedLog.filter((l) => l.table === 'deposit_transactions');
+    expect(depositInserts).toHaveLength(3);
+    for (const d of depositInserts) {
+      expect(d.payload.for_year).toBe(2026);
+      expect(d.payload.for_month).toBe(1);
+      expect(d.payload.transaction_date).toBe('2026-01-31');
+    }
+
+    const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
+    expect(cashFlowInserts).toHaveLength(1);
+    expect(cashFlowInserts[0].payload).toMatchObject({
+      direction: 'in',
+      amount: 450000,
+      transaction_date: '2026-01-31',
+    });
+  });
+
+  it('splits multi-month Jan 2026 + Feb 2026 savings payment into 2026-01-31 and 2026-02-28 cash_flow entries', async () => {
+    resetTables({
+      system_settings: [
+        { setting_key: 'initial_savings_effective_date', setting_value: '2026-01-01' },
+      ],
+      deposit_transactions: [],
+      loans: [],
+      loan_schedules: [],
+    });
+
+    const summary = await calculateMemberCumulativeBills('mem-1', 2026, 2);
+    const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
+
+    await processMemberPayment({
+      member: summary.member,
+      items: [{ item: wajib, payAmount: 400000 }],
+      paymentMethod: 'transfer_bank',
+      cashierId: 'cashier-1',
+      cashierName: 'Siti Kasir',
+      selectedYear: 2026,
+      selectedMonth: 2,
+    });
+
+    const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
+    expect(cashFlowInserts).toHaveLength(2);
+    expect(cashFlowInserts[0].payload).toMatchObject({
+      amount: 200000,
+      transaction_date: '2026-01-31',
+    });
+    expect(cashFlowInserts[1].payload).toMatchObject({
+      amount: 200000,
+      transaction_date: '2026-02-28',
+    });
   });
 });

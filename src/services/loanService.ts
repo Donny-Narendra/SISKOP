@@ -24,6 +24,10 @@ import {
   incrementCompactRegister,
   isUniqueConstraintError,
 } from '../utils/receiptGenerator';
+import {
+  extractYearMonthFromDate,
+  getEffectivePeriodDateIso,
+} from '../utils/depositCashFlowFormat';
 
 export {
   getLoanSettings,
@@ -55,6 +59,7 @@ export interface Loan {
   sisa_pinjaman?: number;
   status: 'draft' | 'approved' | 'active' | 'berjalan' | 'disbursed' | 'paid_off' | 'defaulted' | 'completed' | 'rejected';
   disbursed_at: string | null;
+  transaction_date?: string | null;
   created_at: string;
   updated_at?: string;
   loan_types?: Partial<LoanType> | null;
@@ -79,6 +84,9 @@ export interface LoanRepayment {
   amount_paid: number;
   principal_portion?: number;
   margin_portion?: number;
+  period_year?: number | null;
+  period_month?: number | null;
+  transaction_date?: string | null;
   payment_date: string;
   payment_method: string;
   notes: string | null;
@@ -331,6 +339,9 @@ function isMissingColumnError(error: any): boolean {
     msg.includes('markup_amount') ||
     msg.includes('principal_portion') ||
     msg.includes('margin_portion') ||
+    msg.includes('transaction_date') ||
+    msg.includes('period_year') ||
+    msg.includes('period_month') ||
     msg.includes('description')
   );
 }
@@ -731,6 +742,7 @@ export async function syncInitialLoanBalances(
       planned_installment_amount: monthlyInstallment,
       monthly_target: monthlyInstallment,
       disbursed_at: disbursedDateStr,
+      transaction_date: disbursedDateStr,
       sisa_pinjaman: sisaPinjaman,
       status: loanStatus,
       notes: 'Saldo Awal Pinjaman',
@@ -742,10 +754,19 @@ export async function syncInitialLoanBalances(
       .select('id')
       .single();
 
-    if (insLoanErr && (insLoanErr.message?.includes('sisa_pinjaman') || isInvalidEnumStatusError(insLoanErr))) {
-      const retryPayload: Record<string, any> = insLoanErr.message?.includes('sisa_pinjaman')
-        ? (({ sisa_pinjaman: _omitted, ...rest }) => rest)(loanPayload)
-        : { ...loanPayload };
+    if (
+      insLoanErr &&
+      (insLoanErr.message?.includes('sisa_pinjaman') ||
+        isInvalidEnumStatusError(insLoanErr) ||
+        isMissingColumnError(insLoanErr))
+    ) {
+      const retryPayload: Record<string, any> = { ...loanPayload };
+      if (insLoanErr.message?.includes('sisa_pinjaman')) {
+        delete retryPayload.sisa_pinjaman;
+      }
+      if (isMissingColumnError(insLoanErr)) {
+        delete retryPayload.transaction_date;
+      }
       if (isInvalidEnumStatusError(insLoanErr)) {
         retryPayload.status = isFullySettled ? 'completed' : 'active';
       }
@@ -814,12 +835,19 @@ export async function syncInitialLoanBalances(
         const receiptNo = `KW-MIGRASI/${loanNumber}/B${s.period_number}`;
         const safePaymentDate = clampToTodayYmd(s.due_date, trimmedDate, todayDate);
         const paymentIso = `${safePaymentDate}T08:00:00.000Z`;
+        const ym = extractYearMonthFromDate(s.due_date);
+        const effectiveTxDate = ym
+          ? getEffectivePeriodDateIso(ym.year, ym.month, safePaymentDate)
+          : safePaymentDate;
         return {
           loan_id: newLoan.id,
           schedule_id: insertedScheduleIdByPeriod.get(s.period_number) ?? null,
           payment_method: 'SALDO_AWAL_MIGRASI',
           amount_paid: Math.round(Number(s.paid_amount)),
           payment_date: paymentIso,
+          period_year: ym?.year ?? null,
+          period_month: ym?.month ?? null,
+          transaction_date: effectiveTxDate,
           receipt_number: receiptNo,
           notes: `Angsuran Saldo Awal Migrasi (${loanNumber}) Bln ke-${s.period_number}`,
         };
@@ -830,13 +858,23 @@ export async function syncInitialLoanBalances(
         .insert(repaymentsToInsert);
 
       if (insRepayErr && isMissingColumnError(insRepayErr)) {
-        const fallbackRepayments = repaymentsToInsert.map(
-          ({ receipt_number: _omitted, ...rest }) => rest
+        const withoutPeriodCols = repaymentsToInsert.map(
+          ({ period_year: _py, period_month: _pm, transaction_date: _td, ...rest }) => rest
         );
-        const retryRepay = await supabase
+        const retryWithoutPeriod = await supabase
           .from('loan_repayments')
-          .insert(fallbackRepayments);
-        insRepayErr = retryRepay.error;
+          .insert(withoutPeriodCols);
+        insRepayErr = retryWithoutPeriod.error;
+
+        if (insRepayErr && isMissingColumnError(insRepayErr)) {
+          const fallbackRepayments = withoutPeriodCols.map(
+            ({ receipt_number: _omitted, ...rest }) => rest
+          );
+          const retryRepay = await supabase
+            .from('loan_repayments')
+            .insert(fallbackRepayments);
+          insRepayErr = retryRepay.error;
+        }
       }
 
       if (insRepayErr) {
@@ -849,6 +887,10 @@ export async function syncInitialLoanBalances(
         const receiptNo = `KW-MIGRASI/${loanNumber}/B${s.period_number}`;
         const safePaymentDate = clampToTodayYmd(s.due_date, trimmedDate, todayDate);
         const createdAtIso = `${safePaymentDate}T08:00:00.000Z`;
+        const ym = extractYearMonthFromDate(s.due_date);
+        const effectiveTxDate = ym
+          ? getEffectivePeriodDateIso(ym.year, ym.month, safePaymentDate)
+          : safePaymentDate;
         return {
           direction: 'in' as const,
           amount: Math.round(Number(s.paid_amount)),
@@ -857,6 +899,7 @@ export async function syncInitialLoanBalances(
           description: `Angsuran Pinjaman (${loanNumber}) Bln ke-${s.period_number}${
             memberSeg ? ` — ${memberSeg}` : ''
           } [${receiptNo}]`,
+          transaction_date: effectiveTxDate,
           created_at: createdAtIso,
         };
       });
@@ -866,10 +909,16 @@ export async function syncInitialLoanBalances(
         if (cfTable && typeof cfTable.insert === 'function') {
           let cfRes: any = await cfTable.insert(cashFlowsToInsert);
           if (cfRes?.error && isMissingColumnError(cfRes.error)) {
-            const fallbackCashFlows = cashFlowsToInsert.map(
-              ({ description: _omitted, ...rest }) => rest
+            const noTxDateCashFlows = cashFlowsToInsert.map(
+              ({ transaction_date: _td, ...rest }) => rest
             );
-            cfRes = await cfTable.insert(fallbackCashFlows);
+            cfRes = await cfTable.insert(noTxDateCashFlows);
+            if (cfRes?.error && isMissingColumnError(cfRes.error)) {
+              const fallbackCashFlows = noTxDateCashFlows.map(
+                ({ description: _omitted, ...rest }) => rest
+              );
+              cfRes = await cfTable.insert(fallbackCashFlows);
+            }
           }
           if (cfRes?.error) {
             console.warn(
@@ -1651,18 +1700,35 @@ export const loanService = {
 
     const principalAmount = Number(existingLoan?.principal_amount) || Number(existingLoan?.amount) || 0;
 
-    // 2. Perbarui status pinjaman ke 'active' dan isi disbursed_at sesuai skema public.loans
-    const { data: updatedLoan, error: updateError } = await supabase
+    // 2. Perbarui status pinjaman ke 'active' dan isi disbursed_at serta transaction_date sesuai skema public.loans
+    let { data: updatedLoan, error: updateError } = await supabase
       .from('loans')
       .update({
         status: 'active',
         disbursed_at: todayDate,
+        transaction_date: todayDate,
         sisa_pinjaman: principalAmount,
         updated_at: new Date().toISOString(),
       })
       .eq('id', loanId)
       .select()
       .single();
+
+    if (updateError && isMissingColumnError(updateError)) {
+      const retryUpd = await supabase
+        .from('loans')
+        .update({
+          status: 'active',
+          disbursed_at: todayDate,
+          sisa_pinjaman: principalAmount,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', loanId)
+        .select()
+        .single();
+      updatedLoan = retryUpd.data;
+      updateError = retryUpd.error;
+    }
 
     if (updateError) throw new Error(updateError.message);
 
@@ -1885,15 +1951,21 @@ export const loanService = {
             });
             usedTopupReceipts.push(topupReceiptNo);
 
-            await supabase.from('loan_repayments').insert({
+            const topupRepayPayload = {
               loan_id: oldLoan.id,
               schedule_id: null,
               amount_paid: settlementAmt,
               payment_method: 'TOPUP_COMPENSATION',
               payment_date: new Date().toISOString(),
+              transaction_date: todayDate,
               receipt_number: topupReceiptNo,
               notes: `Pelunasan otomatis s/d angsuran terakhir melalui pinjaman baru ${newLoanNumber}`,
-            });
+            };
+            const topupRepayRes = await supabase.from('loan_repayments').insert(topupRepayPayload);
+            if (topupRepayRes?.error && isMissingColumnError(topupRepayRes.error)) {
+              const { transaction_date: _td, ...legacyTopupRepay } = topupRepayPayload;
+              await supabase.from('loan_repayments').insert(legacyTopupRepay);
+            }
           }
 
           const oldCompNote = `[LUNAS KOMPENSASI] Dilunasi penuh s/d angsuran terakhir sebesar Rp ${formatRupiahPlain(settlementAmt)} dari pencairan pinjaman baru ${newLoanNumber}`;
@@ -2068,6 +2140,7 @@ export const loanService = {
               category: cfCategory,
               reference_id: targetLoanId,
               description: cfDescription,
+              transaction_date: todayDate,
               created_at: createdAtIso,
             }]);
             if (cfRes?.error && isMissingColumnError(cfRes.error)) {
@@ -2076,8 +2149,18 @@ export const loanService = {
                 amount: roundedAmount,
                 category: cfCategory,
                 reference_id: targetLoanId,
+                description: cfDescription,
                 created_at: createdAtIso,
               }]);
+              if (cfRes?.error && isMissingColumnError(cfRes.error)) {
+                cfRes = await cfTable.insert([{
+                  direction: 'out',
+                  amount: roundedAmount,
+                  category: cfCategory,
+                  reference_id: targetLoanId,
+                  created_at: createdAtIso,
+                }]);
+              }
             }
             if (cfRes?.error) {
               console.error('[approveLoan -> cash_flow] Gagal mencatat kas keluar pencairan:', cfRes.error);
@@ -2205,21 +2288,35 @@ export const loanService = {
     // 1. Ambil data baris loan_schedules yang sedang aktif berdasarkan id = scheduleId
     let { data: schedule, error: schErr } = await supabase
       .from('loan_schedules')
-      .select('id, period_number, target_amount, paid_amount, status, principal_portion, margin_portion')
+      .select('id, period_number, due_date, target_amount, paid_amount, status, principal_portion, margin_portion')
       .eq('id', scheduleId)
       .single();
 
     if (schErr && isMissingColumnError(schErr)) {
       const fbSched = await supabase
         .from('loan_schedules')
-        .select('id, target_amount, paid_amount, status')
+        .select('id, due_date, target_amount, paid_amount, status')
         .eq('id', scheduleId)
         .single();
       schedule = fbSched.data as any;
       schErr = fbSched.error;
+      if (schErr && isMissingColumnError(schErr)) {
+        const fbSchedMin = await supabase
+          .from('loan_schedules')
+          .select('id, target_amount, paid_amount, status')
+          .eq('id', scheduleId)
+          .single();
+        schedule = fbSchedMin.data as any;
+        schErr = fbSchedMin.error;
+      }
     }
 
     if (schErr || !schedule) throw schErr || new Error('Jadwal angsuran tidak ditemukan');
+
+    const schedulePeriodYm = extractYearMonthFromDate((schedule as any)?.due_date);
+    const effectiveTxDate = schedulePeriodYm
+      ? getEffectivePeriodDateIso(schedulePeriodYm.year, schedulePeriodYm.month)
+      : formatDateYmd(new Date());
 
     // 2. Hitung total bayar baru HANYA untuk baris ini (simpan nilai riil meskipun melebihi target)
     const paymentAmountClean = Math.round(Number(paymentAmount));
@@ -2262,6 +2359,11 @@ export const loanService = {
       notes: notes || 'Pelunasan parsial jadwal periode terkait',
       receipt_number: receiptNumber?.trim() || undefined
     };
+    if (schedulePeriodYm) {
+      repaymentInsertPayload.period_year = schedulePeriodYm.year;
+      repaymentInsertPayload.period_month = schedulePeriodYm.month;
+      repaymentInsertPayload.transaction_date = effectiveTxDate;
+    }
     if (hasMarginSplit) {
       repaymentInsertPayload.principal_portion = portions.principalPortion;
       repaymentInsertPayload.margin_portion = portions.marginPortion;
@@ -2271,12 +2373,29 @@ export const loanService = {
       .from('loan_repayments')
       .insert([repaymentInsertPayload]);
 
-    if (repayErr && hasMarginSplit && isMissingColumnError(repayErr)) {
-      const { principal_portion: _pp, margin_portion: _mp, ...legacyRepayPayload } = repaymentInsertPayload;
-      const retryRepay = await supabase
+    if (repayErr && isMissingColumnError(repayErr)) {
+      const {
+        period_year: _py,
+        period_month: _pm,
+        transaction_date: _td,
+        ...withoutPeriodPayload
+      } = repaymentInsertPayload;
+      const retryNoPeriod = await supabase
         .from('loan_repayments')
-        .insert([legacyRepayPayload]);
-      repayErr = retryRepay.error;
+        .insert([withoutPeriodPayload]);
+      repayErr = retryNoPeriod.error;
+
+      if (repayErr && hasMarginSplit && isMissingColumnError(repayErr)) {
+        const {
+          principal_portion: _pp,
+          margin_portion: _mp,
+          ...legacyRepayPayload
+        } = withoutPeriodPayload;
+        const retryRepay = await supabase
+          .from('loan_repayments')
+          .insert([legacyRepayPayload]);
+        repayErr = retryRepay.error;
+      }
     }
 
     if (repayErr) throw new Error(repayErr.message || 'Gagal mencatat mutasi pembayaran');
@@ -2503,16 +2622,27 @@ export const loanService = {
               category: 'angsuran_pinjaman',
               reference_id: loanId,
               description: cfDescription,
+              transaction_date: effectiveTxDate,
               created_at: new Date().toISOString(),
             }]);
             if (cfRes?.error && isMissingColumnError(cfRes.error)) {
-              await cfTable.insert([{
+              const noTxRes = await cfTable.insert([{
                 direction: 'in',
                 amount: paymentAmountClean,
                 category: 'angsuran_pinjaman',
                 reference_id: loanId,
+                description: cfDescription,
                 created_at: new Date().toISOString(),
               }]);
+              if (noTxRes?.error && isMissingColumnError(noTxRes.error)) {
+                await cfTable.insert([{
+                  direction: 'in',
+                  amount: paymentAmountClean,
+                  category: 'angsuran_pinjaman',
+                  reference_id: loanId,
+                  created_at: new Date().toISOString(),
+                }]);
+              }
             }
           }
         } catch (cfErr) {
@@ -2588,6 +2718,11 @@ export const loanService = {
     let totalPaidNow = 0;
     let totalPrincipalPortion = 0;
     let totalMarginPortion = 0;
+    const cashFlowBucketsByTxDate = new Map<
+      string,
+      { amount: number; principalPortion: number; marginPortion: number }
+    >();
+    const defaultFallbackTxDate = formatDateYmd(new Date());
     
     // Get all unpaid/partial schedules ordered by period_number (FIFO)
     const { data: schedules, error: scheduleError } = await supabase
@@ -2616,6 +2751,10 @@ export const loanService = {
         scheduleMarginPortion: schedMarginPortion,
       });
       const hasMarginSplit = portions.marginPortion > 0 || schedMarginPortion > 0;
+      const schedYm = extractYearMonthFromDate(schedule?.due_date);
+      const schedTxDate = schedYm
+        ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
+        : defaultFallbackTxDate;
 
       // Update schedule
       const { error: updateError } = await supabase
@@ -2636,6 +2775,11 @@ export const loanService = {
         payment_method: paymentMethod,
         notes: notes
       };
+      if (schedYm) {
+        repayPayload.period_year = schedYm.year;
+        repayPayload.period_month = schedYm.month;
+        repayPayload.transaction_date = schedTxDate;
+      }
       if (hasMarginSplit) {
         repayPayload.principal_portion = portions.principalPortion;
         repayPayload.margin_portion = portions.marginPortion;
@@ -2645,15 +2789,42 @@ export const loanService = {
         .from('loan_repayments')
         .insert([repayPayload]);
 
-      if (repayError && hasMarginSplit && isMissingColumnError(repayError)) {
-        const { principal_portion: _pp, margin_portion: _mp, ...legacyRepayPayload } = repayPayload;
-        const retryRepay = await supabase
+      if (repayError && isMissingColumnError(repayError)) {
+        const {
+          period_year: _py,
+          period_month: _pm,
+          transaction_date: _td,
+          ...withoutPeriodPayload
+        } = repayPayload;
+        const retryNoPeriod = await supabase
           .from('loan_repayments')
-          .insert([legacyRepayPayload]);
-        repayError = retryRepay.error;
+          .insert([withoutPeriodPayload]);
+        repayError = retryNoPeriod.error;
+
+        if (repayError && hasMarginSplit && isMissingColumnError(repayError)) {
+          const {
+            principal_portion: _pp,
+            margin_portion: _mp,
+            ...legacyRepayPayload
+          } = withoutPeriodPayload;
+          const retryRepay = await supabase
+            .from('loan_repayments')
+            .insert([legacyRepayPayload]);
+          repayError = retryRepay.error;
+        }
       }
 
       if (repayError) throw new Error(repayError.message);
+
+      const bucket = cashFlowBucketsByTxDate.get(schedTxDate) || {
+        amount: 0,
+        principalPortion: 0,
+        marginPortion: 0,
+      };
+      bucket.amount += paymentForSchedule;
+      bucket.principalPortion += portions.principalPortion;
+      bucket.marginPortion += portions.marginPortion;
+      cashFlowBucketsByTxDate.set(schedTxDate, bucket);
 
       totalPaidNow += paymentForSchedule;
       totalPrincipalPortion += portions.principalPortion;
@@ -2725,35 +2896,55 @@ export const loanService = {
       try {
         const cfTable: any = supabase.from('cash_flow');
         if (cfTable && typeof cfTable.insert === 'function') {
-          const fallbackPortions = totalMarginPortion > 0
-            ? { principalPortion: totalPrincipalPortion, marginPortion: totalMarginPortion }
-            : calculateRepaymentPortions({
-                amountPaid: totalPaidNow,
-                targetAmount: totalPaidNow,
-                loanCostPrice: (loanData as any)?.cost_price,
-                loanMarkupAmount: (loanData as any)?.markup_amount,
-                loanTotalAmount: principalAmount,
-              });
-          const cfDescription =
-            fallbackPortions.marginPortion > 0
-              ? `Angsuran Pembiayaan Barang (${(loanData as any)?.item_description || (loanData as any)?.loan_number || 'Barang'}) | Pokok: Rp ${formatRupiahPlain(fallbackPortions.principalPortion)} | Margin: Rp ${formatRupiahPlain(fallbackPortions.marginPortion)}`
-              : `Angsuran Pinjaman (${(loanData as any)?.loan_number || loanId})`;
-          const cfRes = await cfTable.insert([{
-            direction: 'in',
-            amount: totalPaidNow,
-            category: 'angsuran_pinjaman',
-            reference_id: loanId,
-            description: cfDescription,
-            created_at: new Date().toISOString(),
-          }]);
-          if (cfRes?.error && isMissingColumnError(cfRes.error)) {
-            await cfTable.insert([{
+          const sortedBuckets = Array.from(cashFlowBucketsByTxDate.entries()).sort(([a], [b]) =>
+            a.localeCompare(b)
+          );
+          const createdAtIso = new Date().toISOString();
+
+          for (const [effTxDate, bucket] of sortedBuckets) {
+            if (bucket.amount <= 0) continue;
+            const fallbackPortions =
+              bucket.marginPortion > 0
+                ? { principalPortion: bucket.principalPortion, marginPortion: bucket.marginPortion }
+                : calculateRepaymentPortions({
+                    amountPaid: bucket.amount,
+                    targetAmount: bucket.amount,
+                    loanCostPrice: (loanData as any)?.cost_price,
+                    loanMarkupAmount: (loanData as any)?.markup_amount,
+                    loanTotalAmount: principalAmount,
+                  });
+            const cfDescription =
+              fallbackPortions.marginPortion > 0
+                ? `Angsuran Pembiayaan Barang (${(loanData as any)?.item_description || (loanData as any)?.loan_number || 'Barang'}) | Pokok: Rp ${formatRupiahPlain(fallbackPortions.principalPortion)} | Margin: Rp ${formatRupiahPlain(fallbackPortions.marginPortion)}`
+                : `Angsuran Pinjaman (${(loanData as any)?.loan_number || loanId})`;
+            const cfRes = await cfTable.insert([{
               direction: 'in',
-              amount: totalPaidNow,
+              amount: bucket.amount,
               category: 'angsuran_pinjaman',
               reference_id: loanId,
-              created_at: new Date().toISOString(),
+              description: cfDescription,
+              transaction_date: effTxDate,
+              created_at: createdAtIso,
             }]);
+            if (cfRes?.error && isMissingColumnError(cfRes.error)) {
+              const noTxRes = await cfTable.insert([{
+                direction: 'in',
+                amount: bucket.amount,
+                category: 'angsuran_pinjaman',
+                reference_id: loanId,
+                description: cfDescription,
+                created_at: createdAtIso,
+              }]);
+              if (noTxRes?.error && isMissingColumnError(noTxRes.error)) {
+                await cfTable.insert([{
+                  direction: 'in',
+                  amount: bucket.amount,
+                  category: 'angsuran_pinjaman',
+                  reference_id: loanId,
+                  created_at: createdAtIso,
+                }]);
+              }
+            }
           }
         }
       } catch (cfErr) {

@@ -20,6 +20,121 @@ export const SHORT_MONTH_NAMES_ID = [
 
 export const CANCELLATION_REVERSAL_CATEGORY = 'KOREKSI_PEMBATALAN';
 
+/**
+ * Mengembalikan tanggal efektif pembukuan (hari terakhir bulan terbayar dalam format `YYYY-MM-DD`)
+ * untuk pasangan `(periodYear, periodMonth)`, misalnya `(2026, 1) -> '2026-01-31'`.
+ * Bila periode tidak valid (mis. kewajiban sekali bayar tanpa bulan), jatuh ke `fallbackDate` atau hari ini.
+ */
+export function getEffectivePeriodDateIso(
+  periodYear?: number | null,
+  periodMonth?: number | null,
+  fallbackDate?: string | Date | null
+): string {
+  const y = Number(periodYear);
+  const m = Number(periodMonth);
+  if (
+    Number.isInteger(y) &&
+    y >= 1900 &&
+    y <= 2100 &&
+    Number.isInteger(m) &&
+    m >= 1 &&
+    m <= 12
+  ) {
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  }
+
+  if (typeof fallbackDate === 'string') {
+    const match = fallbackDate.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+  } else if (fallbackDate instanceof Date && !Number.isNaN(fallbackDate.getTime())) {
+    const fy = fallbackDate.getFullYear();
+    const fm = String(fallbackDate.getMonth() + 1).padStart(2, '0');
+    const fd = String(fallbackDate.getDate()).padStart(2, '0');
+    return `${fy}-${fm}-${fd}`;
+  }
+
+  const now = new Date();
+  const ny = now.getFullYear();
+  const nm = String(now.getMonth() + 1).padStart(2, '0');
+  const nd = String(now.getDate()).padStart(2, '0');
+  return `${ny}-${nm}-${nd}`;
+}
+
+/**
+ * Mengekstrak pasangan `{ year, month }` dari tanggal `YYYY-MM-DD` / ISO string / Date
+ * tanpa pergeseran zona waktu untuk string `YYYY-MM-DD`.
+ */
+export function extractYearMonthFromDate(
+  rawDate?: string | Date | null
+): { year: number; month: number } | null {
+  if (!rawDate) return null;
+  if (rawDate instanceof Date) {
+    if (Number.isNaN(rawDate.getTime())) return null;
+    const year = rawDate.getFullYear();
+    const month = rawDate.getMonth() + 1;
+    if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12) {
+      return { year, month };
+    }
+    return null;
+  }
+
+  const str = String(rawDate).trim();
+  const match = str.match(/^(\d{4})-(\d{1,2})/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    if (
+      Number.isInteger(year) &&
+      year >= 1900 &&
+      year <= 2100 &&
+      Number.isInteger(month) &&
+      month >= 1 &&
+      month <= 12
+    ) {
+      return { year, month };
+    }
+  }
+
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    const year = parsed.getFullYear();
+    const month = parsed.getMonth() + 1;
+    if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12) {
+      return { year, month };
+    }
+  }
+  return null;
+}
+
+/**
+ * Menentukan apakah record pinjaman merupakan Saldo Awal / Migrasi / Cut-Off Piutang Pinjaman
+ * sehingga tidak dihitung sebagai pencairan pinjaman tunai baru bulan berjalan.
+ */
+export function isOpeningBalanceLoanRecord(loan: any): boolean {
+  if (!loan) return false;
+  const loanNumberUpper = String(loan?.loan_number || '').trim().toUpperCase();
+  if (
+    loanNumberUpper.startsWith('SALDO-AWAL-') ||
+    loanNumberUpper.startsWith('PINJ-MIGRASI-') ||
+    loanNumberUpper.startsWith('LOAN-MIG-')
+  ) {
+    return true;
+  }
+
+  const categoryUpper = String(loan?.category || '').trim().toUpperCase();
+  if (categoryUpper === 'SALDO_AWAL_PINJAMAN') {
+    return true;
+  }
+
+  const notesLower = String(loan?.notes || '').toLowerCase();
+  return (
+    notesLower.includes('saldo awal') ||
+    notesLower.includes('cut-off') ||
+    notesLower.includes('migrasi pinjaman')
+  );
+}
+
 export interface MatrixDepositDescriptionParams {
   depositTypeName?: string | null;
   month?: number | null;

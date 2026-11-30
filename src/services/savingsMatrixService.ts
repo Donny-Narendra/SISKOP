@@ -18,6 +18,7 @@ import {
   CANCELLATION_REVERSAL_CATEGORY,
   formatMatrixCancellationCashFlowDescription,
   formatMatrixDepositCashFlowDescription,
+  getEffectivePeriodDateIso,
   isOpeningOrMigrationDepositDescription
 } from '../utils/depositCashFlowFormat';
 
@@ -1331,6 +1332,7 @@ export async function reconcileSingleMemberDeposit(
     amount: item.amount,
     for_month: item.for_month,
     for_year: item.for_year,
+    transaction_date: getEffectivePeriodDateIso(item.for_year, item.for_month),
     transaction_type: 'deposit',
     description: item.description
   }));
@@ -1665,6 +1667,7 @@ export async function bulkCheckAllUpToCurrentMonth(
                 amount: rateAmount,
                 for_month: mon,
                 for_year: y,
+                transaction_date: getEffectivePeriodDateIso(y, mon),
                 description: `Centang Setoran Rutin Matriks (${typeCode})`
               });
             }
@@ -1904,6 +1907,7 @@ async function insertMatrixCancellationCashFlowRow(params: {
       adminName: params.adminName,
     });
     const createdAt = params.createdAt || new Date().toISOString();
+    const transactionDate = getEffectivePeriodDateIso(params.year, params.month, createdAt);
 
     const res: any = await cfTable.insert({
       direction: 'out',
@@ -1911,17 +1915,28 @@ async function insertMatrixCancellationCashFlowRow(params: {
       amount: roundedAmount,
       reference_id: params.txId || null,
       description,
+      transaction_date: transactionDate,
       created_at: createdAt,
     });
 
     if (res?.error && isPostgrestColumnError(res.error)) {
-      await cfTable.insert({
+      const noTxDateRes: any = await cfTable.insert({
         direction: 'out',
         category: CANCELLATION_REVERSAL_CATEGORY,
         amount: roundedAmount,
         reference_id: params.txId || null,
+        description,
         created_at: createdAt,
       });
+      if (noTxDateRes?.error && isPostgrestColumnError(noTxDateRes.error)) {
+        await cfTable.insert({
+          direction: 'out',
+          category: CANCELLATION_REVERSAL_CATEGORY,
+          amount: roundedAmount,
+          reference_id: params.txId || null,
+          created_at: createdAt,
+        });
+      }
     }
   } catch (err) {
     console.warn('Catatan: Gagal mencatat jurnal balik pembatalan setoran matriks:', err);
@@ -2018,6 +2033,7 @@ export async function insertMatrixDepositCashFlowRow(params: {
     referenceNo: params.referenceNo,
   });
   const createdAt = params.createdAt || new Date().toISOString();
+  const transactionDate = getEffectivePeriodDateIso(params.year, params.month, createdAt);
 
   const res: any = await cfTable.insert({
     direction: 'in',
@@ -2025,24 +2041,42 @@ export async function insertMatrixDepositCashFlowRow(params: {
     amount: roundedAmount,
     reference_id: params.txId,
     description,
+    transaction_date: transactionDate,
     created_at: createdAt,
   });
 
   if (res?.error && isPostgrestColumnError(res.error)) {
-    const fallbackRes: any = await cfTable.insert({
+    const noTxDateRes: any = await cfTable.insert({
       direction: 'in',
       category: 'Setoran Simpanan',
       amount: roundedAmount,
       reference_id: params.txId,
+      description,
       created_at: createdAt,
     });
-    if (fallbackRes?.error) {
-      console.error('[Matrix -> CashFlow] Insert gagal:', fallbackRes.error);
-      throw new Error(
-        `Gagal mencatat ke Arus Kas: ${fallbackRes.error.message || String(fallbackRes.error)}`
-      );
+    if (!noTxDateRes?.error) return;
+
+    if (isPostgrestColumnError(noTxDateRes.error)) {
+      const fallbackRes: any = await cfTable.insert({
+        direction: 'in',
+        category: 'Setoran Simpanan',
+        amount: roundedAmount,
+        reference_id: params.txId,
+        created_at: createdAt,
+      });
+      if (fallbackRes?.error) {
+        console.error('[Matrix -> CashFlow] Insert gagal:', fallbackRes.error);
+        throw new Error(
+          `Gagal mencatat ke Arus Kas: ${fallbackRes.error.message || String(fallbackRes.error)}`
+        );
+      }
+      return;
     }
-    return;
+
+    console.error('[Matrix -> CashFlow] Insert gagal:', noTxDateRes.error);
+    throw new Error(
+      `Gagal mencatat ke Arus Kas: ${noTxDateRes.error.message || String(noTxDateRes.error)}`
+    );
   }
 
   if (res?.error) {
@@ -2158,6 +2192,7 @@ export async function saveMonthDepositWithEvidence(
     transaction_type: 'deposit',
     for_month: payload.month,
     for_year: payload.year,
+    transaction_date: getEffectivePeriodDateIso(payload.year, payload.month),
     description: payload.description || `Setoran Matriks Bulan ${MONTH_NAMES[payload.month - 1] || payload.month} ${payload.year}`,
     reference_no: payload.referenceNo || null,
     payment_method: payload.paymentMethod || 'tunai',

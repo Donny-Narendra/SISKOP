@@ -11,6 +11,7 @@ import {
   getMemberLebaranRates,
   resolveMemberSavingsRate
 } from './savingsRateService';
+import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 
 function shouldFallback(e: any): boolean {
   if (!e) return false;
@@ -52,6 +53,7 @@ export interface DepositTransaction {
   amount: number;
   for_month?: number;
   for_year?: number;
+  transaction_date?: string;
   transaction_type: string;
   description?: string;
   created_at?: string;
@@ -275,6 +277,7 @@ export async function addDepositTransaction(
       amount,
       for_month,
       for_year,
+      transaction_date: getEffectivePeriodDateIso(for_year, for_month),
       transaction_type,
       description
     }])

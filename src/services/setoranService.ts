@@ -16,7 +16,9 @@ import { getKoperasiProfile, KoperasiProfile } from './settingsService';
 import {
   buildMemberDepositTypeSummary,
   formatMemberDepositCashFlowDescription,
+  getEffectivePeriodDateIso,
 } from '../utils/depositCashFlowFormat';
+export { getEffectivePeriodDateIso };
 import {
   generateCompactRegisterSync,
   generateNextCompactRegister,
@@ -897,29 +899,43 @@ async function insertLoanRepaymentResilient(payload: Record<string, any>): Promi
   if (!error) return;
 
   if (isPostgrestColumnError(error)) {
-    const fallback1 = {
-      loan_id: payload.loan_id,
-      schedule_id: payload.schedule_id,
-      amount_paid: payload.amount_paid,
-      payment_method: payload.payment_method,
-      receipt_number: payload.receipt_number,
-      notes: payload.notes,
-    };
-    const { error: err1 } = await supabase.from('loan_repayments').insert(fallback1);
-    if (!err1) return;
+    const {
+      period_year: _py,
+      period_month: _pm,
+      transaction_date: _td,
+      ...withoutPeriodPayload
+    } = payload;
+    const { error: errNoPeriod } = await supabase
+      .from('loan_repayments')
+      .insert(withoutPeriodPayload);
+    if (!errNoPeriod) return;
 
-    if (isPostgrestColumnError(err1)) {
-      const fallback2 = {
+    if (isPostgrestColumnError(errNoPeriod)) {
+      const fallback1 = {
         loan_id: payload.loan_id,
         schedule_id: payload.schedule_id,
         amount_paid: payload.amount_paid,
+        payment_method: payload.payment_method,
+        receipt_number: payload.receipt_number,
         notes: payload.notes,
       };
-      const { error: err2 } = await supabase.from('loan_repayments').insert(fallback2);
-      if (!err2) return;
-      throw new Error(`Gagal mencatat pembayaran angsuran: ${err2.message}`);
+      const { error: err1 } = await supabase.from('loan_repayments').insert(fallback1);
+      if (!err1) return;
+
+      if (isPostgrestColumnError(err1)) {
+        const fallback2 = {
+          loan_id: payload.loan_id,
+          schedule_id: payload.schedule_id,
+          amount_paid: payload.amount_paid,
+          notes: payload.notes,
+        };
+        const { error: err2 } = await supabase.from('loan_repayments').insert(fallback2);
+        if (!err2) return;
+        throw new Error(`Gagal mencatat pembayaran angsuran: ${err2.message}`);
+      }
+      throw new Error(`Gagal mencatat pembayaran angsuran: ${err1.message}`);
     }
-    throw new Error(`Gagal mencatat pembayaran angsuran: ${err1.message}`);
+    throw new Error(`Gagal mencatat pembayaran angsuran: ${errNoPeriod.message}`);
   }
 
   throw new Error(`Gagal mencatat pembayaran angsuran: ${error.message}`);
@@ -930,8 +946,10 @@ async function insertCashFlowResilient(
   description: string,
   cashierId?: string | null,
   receiptNo?: string | null,
-  fallbackUuidRef?: string | null
+  fallbackUuidRef?: string | null,
+  transactionDate?: string | null
 ): Promise<void> {
+  const effectiveTxDate = transactionDate || getLocalIsoDate();
   const primaryPayload: Record<string, any> = {
     direction: 'in',
     amount,
@@ -939,6 +957,7 @@ async function insertCashFlowResilient(
     reference_id: receiptNo || fallbackUuidRef || null,
     description,
     created_by: cashierId || null,
+    transaction_date: effectiveTxDate,
   };
 
   const { error } = await supabase.from('cash_flow').insert(primaryPayload);
@@ -953,24 +972,48 @@ async function insertCashFlowResilient(
       reference_id: fallbackUuidRef || null,
       description,
       created_by: cashierId || null,
+      transaction_date: effectiveTxDate,
     };
     const { error: uuidErr } = await supabase.from('cash_flow').insert(uuidPayload);
     if (!uuidErr) return;
 
     if (isPostgrestColumnError(uuidErr)) {
-      const { error: minUuidErr } = await supabase.from('cash_flow').insert({
-        direction: 'in',
-        amount,
-        category: 'SETORAN_ANGGOTA',
-        reference_id: fallbackUuidRef || null,
-      });
-      if (!minUuidErr) return;
-      throw new Error(`Gagal mencatat arus kas setoran: ${minUuidErr.message}`);
+      const { transaction_date: _td, ...uuidNoTxDate } = uuidPayload;
+      const { error: noTxDateErr } = await supabase.from('cash_flow').insert(uuidNoTxDate);
+      if (!noTxDateErr) return;
+
+      if (isPostgrestColumnError(noTxDateErr)) {
+        const { error: minUuidErr } = await supabase.from('cash_flow').insert({
+          direction: 'in',
+          amount,
+          category: 'SETORAN_ANGGOTA',
+          reference_id: fallbackUuidRef || null,
+        });
+        if (!minUuidErr) return;
+        throw new Error(`Gagal mencatat arus kas setoran: ${minUuidErr.message}`);
+      }
+      throw new Error(`Gagal mencatat arus kas setoran: ${noTxDateErr.message}`);
     }
     throw new Error(`Gagal mencatat arus kas setoran: ${uuidErr.message}`);
   }
 
   if (isPostgrestColumnError(error)) {
+    const { transaction_date: _td, ...noTxDatePayload } = primaryPayload;
+    const { error: errNoTxDate } = await supabase.from('cash_flow').insert(noTxDatePayload);
+    if (!errNoTxDate) return;
+
+    if (isUuidTypeSyntaxError(errNoTxDate)) {
+      const { error: uuidNoTxDateErr } = await supabase.from('cash_flow').insert({
+        direction: 'in',
+        amount,
+        category: 'SETORAN_ANGGOTA',
+        reference_id: fallbackUuidRef || null,
+        description,
+        created_by: cashierId || null,
+      });
+      if (!uuidNoTxDateErr) return;
+    }
+
     const { error: err2 } = await supabase.from('cash_flow').insert({
       direction: 'in',
       amount,
@@ -1055,6 +1098,10 @@ export async function processMemberPayment(
 
   const now = new Date();
   const todayIsoDate = getLocalIsoDate(now);
+  const defaultPeriodDate =
+    selectedYear && selectedMonth
+      ? getEffectivePeriodDateIso(selectedYear, selectedMonth, todayIsoDate)
+      : todayIsoDate;
   const receiptNo = await generateNextCompactRegister(supabase, {
     table: 'deposit_transactions',
     column: 'reference_no',
@@ -1086,6 +1133,16 @@ export async function processMemberPayment(
 
   let loanScheduleRowIndex = 0;
   let firstInsertedDepositTxId: string | null = null;
+  const firstDepositTxIdByDate = new Map<string, string>();
+  const registerInsertedDepositTxId = (effectiveDate: string, txId: string | null) => {
+    if (!txId) return;
+    if (!firstInsertedDepositTxId) {
+      firstInsertedDepositTxId = txId;
+    }
+    if (!firstDepositTxIdByDate.has(effectiveDate)) {
+      firstDepositTxIdByDate.set(effectiveDate, txId);
+    }
+  };
 
   // 1. Allocate each checked item
   for (const { item, payAmount } of payableItems) {
@@ -1104,14 +1161,12 @@ export async function processMemberPayment(
         for_year: null,
         reference_no: receiptNo,
         payment_method: paymentMethod,
-        transaction_date: todayIsoDate,
+        transaction_date: defaultPeriodDate,
         description: `Setoran ${item.name}`,
         notes: `Metode: ${paymentMethodLabel} | Kwitansi: ${receiptNo}`,
         created_by: cashierId || null,
       });
-      if (!firstInsertedDepositTxId && insertedId) {
-        firstInsertedDepositTxId = insertedId;
-      }
+      registerInsertedDepositTxId(defaultPeriodDate, insertedId);
 
       totalPaid += payAmount;
       const expectedRem = item.unpaidMonths[0]?.remaining ?? payAmount;
@@ -1146,6 +1201,7 @@ export async function processMemberPayment(
         const alloc = Math.min(remainingPay, m.remaining);
         if (alloc <= 0) continue;
 
+        const periodEffectiveDate = getEffectivePeriodDateIso(m.year, m.month, todayIsoDate);
         const insertedId = await insertDepositTransactionResilient({
           member_deposit_id: depositAccountId,
           transaction_type: 'deposit',
@@ -1154,14 +1210,12 @@ export async function processMemberPayment(
           for_year: m.year,
           reference_no: receiptNo,
           payment_method: paymentMethod,
-          transaction_date: todayIsoDate,
+          transaction_date: periodEffectiveDate,
           description: `Setoran ${item.name} (${m.label})`,
           notes: `Metode: ${paymentMethodLabel} | Kwitansi: ${receiptNo}`,
           created_by: cashierId || null,
         });
-        if (!firstInsertedDepositTxId && insertedId) {
-          firstInsertedDepositTxId = insertedId;
-        }
+        registerInsertedDepositTxId(periodEffectiveDate, insertedId);
 
         remainingPay -= alloc;
         totalPaid += alloc;
@@ -1185,6 +1239,7 @@ export async function processMemberPayment(
         const targetYear = selectedYear || now.getFullYear();
         const targetMonth = selectedMonth || now.getMonth() + 1;
         const label = formatPeriodLabel(targetYear, targetMonth, false);
+        const extraEffectiveDate = getEffectivePeriodDateIso(targetYear, targetMonth, todayIsoDate);
 
         const insertedExtraId = await insertDepositTransactionResilient({
           member_deposit_id: depositAccountId,
@@ -1194,14 +1249,12 @@ export async function processMemberPayment(
           for_year: targetYear,
           reference_no: receiptNo,
           payment_method: paymentMethod,
-          transaction_date: todayIsoDate,
+          transaction_date: extraEffectiveDate,
           description: `Setoran ${item.name} (${label})`,
           notes: `Metode: ${paymentMethodLabel} | Kwitansi: ${receiptNo}`,
           created_by: cashierId || null,
         });
-        if (!firstInsertedDepositTxId && insertedExtraId) {
-          firstInsertedDepositTxId = insertedExtraId;
-        }
+        registerInsertedDepositTxId(extraEffectiveDate, insertedExtraId);
 
         totalPaid += remainingPay;
         receiptLines.push({
@@ -1235,6 +1288,12 @@ export async function processMemberPayment(
         const alloc = Math.min(remainingPay, m.remaining);
         if (alloc <= 0) continue;
 
+        const loanPeriodEffectiveDate = getEffectivePeriodDateIso(
+          m.year,
+          m.month,
+          defaultPeriodDate
+        );
+
         if (m.scheduleId) {
           loanScheduleRowIndex += 1;
           const rowReceiptNo =
@@ -1267,6 +1326,9 @@ export async function processMemberPayment(
             payment_method: paymentMethod,
             receipt_number: rowReceiptNo,
             payment_date: todayIsoDate,
+            period_year: m.year || null,
+            period_month: m.month || null,
+            transaction_date: loanPeriodEffectiveDate,
             notes: `Metode: ${paymentMethodLabel} | ${m.fullLabel} | Kwitansi: ${receiptNo}`,
             created_by: cashierId || null,
           });
@@ -1280,15 +1342,28 @@ export async function processMemberPayment(
 
         // Sync legacy loan_installments ledger non-blockingly
         try {
-          await supabase.from('loan_installments').insert({
+          const instPayload: Record<string, any> = {
             loan_id: item.loanId,
             installment_number: m.periodNumber || null,
             amount: alloc,
             payment_date: todayIsoDate,
             for_month: m.month || null,
             for_year: m.year || null,
+            period_year: m.year || null,
+            period_month: m.month || null,
+            transaction_date: loanPeriodEffectiveDate,
             notes: `Metode: ${paymentMethodLabel} | ${m.label} | Kwitansi: ${receiptNo}`,
-          });
+          };
+          const instRes = await supabase.from('loan_installments').insert(instPayload);
+          if (instRes?.error && isPostgrestColumnError(instRes.error)) {
+            const {
+              period_year: _py,
+              period_month: _pm,
+              transaction_date: _td,
+              ...legacyInstPayload
+            } = instPayload;
+            await supabase.from('loan_installments').insert(legacyInstPayload);
+          }
         } catch (instErr) {
           console.warn('Non-blocking loan_installments insert failed:', instErr);
         }
@@ -1348,36 +1423,75 @@ export async function processMemberPayment(
     }
   }
 
-  // 2. Record combined inflow in cash_flow
-  const paidComponentSources =
-    receiptLines.length > 0
-      ? receiptLines
-          .filter((line) => line.amount > 0)
-          .map((line) => ({
-            code: line.code,
-            name: line.itemName,
-            category: line.category,
-          }))
-      : payableItems.map(({ item }) => ({
-          code: item.code,
-          name: item.name,
-          category: item.category,
-        }));
-  const typeSummary = buildMemberDepositTypeSummary(paidComponentSources);
-  const cashFlowDescription = formatMemberDepositCashFlowDescription({
-    typeSummary,
-    memberName: member.nama,
-    memberNrp: member.nrp,
-    paymentMethodLabel,
-    receiptNo,
-  });
-  await insertCashFlowResilient(
-    totalPaid,
-    cashFlowDescription,
-    cashierId,
-    receiptNo,
-    firstInsertedDepositTxId || member.id
-  );
+  // 2. Record combined inflow in cash_flow grouped by effective paid-period transaction_date
+  const positiveLines = receiptLines.filter((line) => line.amount > 0);
+  if (positiveLines.length > 0) {
+    const groupedByDate = new Map<
+      string,
+      { amount: number; lines: ReceiptAllocationLine[] }
+    >();
+    for (const line of positiveLines) {
+      const effDate =
+        line.year && line.month
+          ? getEffectivePeriodDateIso(line.year, line.month, defaultPeriodDate)
+          : defaultPeriodDate;
+      const bucket = groupedByDate.get(effDate) || { amount: 0, lines: [] };
+      bucket.amount += line.amount;
+      bucket.lines.push(line);
+      groupedByDate.set(effDate, bucket);
+    }
+
+    const sortedDateEntries = Array.from(groupedByDate.entries()).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+    for (const [effDate, bucket] of sortedDateEntries) {
+      const bucketTypeSummary = buildMemberDepositTypeSummary(
+        bucket.lines.map((line) => ({
+          code: line.code,
+          name: line.itemName,
+          category: line.category,
+        }))
+      );
+      const bucketDescription = formatMemberDepositCashFlowDescription({
+        typeSummary: bucketTypeSummary,
+        memberName: member.nama,
+        memberNrp: member.nrp,
+        paymentMethodLabel,
+        receiptNo,
+      });
+      await insertCashFlowResilient(
+        bucket.amount,
+        bucketDescription,
+        cashierId,
+        receiptNo,
+        firstDepositTxIdByDate.get(effDate) || firstInsertedDepositTxId || member.id,
+        effDate
+      );
+    }
+  } else {
+    const typeSummary = buildMemberDepositTypeSummary(
+      payableItems.map(({ item }) => ({
+        code: item.code,
+        name: item.name,
+        category: item.category,
+      }))
+    );
+    const cashFlowDescription = formatMemberDepositCashFlowDescription({
+      typeSummary,
+      memberName: member.nama,
+      memberNrp: member.nrp,
+      paymentMethodLabel,
+      receiptNo,
+    });
+    await insertCashFlowResilient(
+      totalPaid,
+      cashFlowDescription,
+      cashierId,
+      receiptNo,
+      firstInsertedDepositTxId || member.id,
+      defaultPeriodDate
+    );
+  }
 
   // 3. Load official koperasi profile for receipt header
   const koperasiProfile = await getKoperasiProfile();

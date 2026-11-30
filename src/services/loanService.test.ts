@@ -2800,4 +2800,353 @@ describe('loanService', () => {
       ]);
     });
   });
+
+  describe('Effective Paid-Period Date (period_year / period_month / transaction_date)', () => {
+    it('approveLoan stamps transaction_date on loans and cash_flow from disbursedDate', async () => {
+      let updatedLoanPayload: any = null;
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: {
+                    id: 'loan-eff-1',
+                    loan_number: 'LN2601-0001',
+                    member_id: 'mem-1',
+                    principal_amount: 1200000,
+                    amount: 1200000,
+                    tenor: 12,
+                    monthly_target: 100000,
+                    status: 'draft',
+                    anggota: { nrp: '0001', nama: 'Andi' },
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+            update: (payload: any) => {
+              updatedLoanPayload = payload;
+              return {
+                eq: () => ({
+                  select: () => ({
+                    single: vi.fn().mockResolvedValue({
+                      data: {
+                        id: 'loan-eff-1',
+                        loan_number: 'LN2601-0001',
+                        member_id: 'mem-1',
+                        principal_amount: 1200000,
+                        amount: 1200000,
+                        tenor: 12,
+                        monthly_target: 100000,
+                        status: 'active',
+                        disbursed_at: '2026-01-15',
+                        transaction_date: '2026-01-15',
+                      },
+                      error: null,
+                    }),
+                  }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: () => ({
+              eq: () => ({ limit: vi.fn().mockResolvedValue({ data: [], error: null }) }),
+            }),
+            insert: vi.fn().mockResolvedValue({ error: null }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({ limit: vi.fn().mockResolvedValue({ data: [], error: null }) }),
+              }),
+            }),
+            insert: (rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'audit_logs') {
+          return { insert: vi.fn().mockResolvedValue({ error: null }) };
+        }
+        return {};
+      });
+
+      await loanService.approveLoan('loan-eff-1', '2026-01-15');
+
+      expect(updatedLoanPayload).toMatchObject({
+        status: 'active',
+        disbursed_at: '2026-01-15',
+        transaction_date: '2026-01-15',
+      });
+      expect(insertedCashFlows).toHaveLength(1);
+      expect(insertedCashFlows[0]).toMatchObject({
+        direction: 'out',
+        amount: 1200000,
+        category: 'pencairan_pinjaman',
+        transaction_date: '2026-01-15',
+      });
+    });
+
+    it('paySchedule fallback derives period_year, period_month, and month-end transaction_date from schedule due_date', async () => {
+      (supabase.rpc as any).mockResolvedValueOnce({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      });
+
+      const insertedRepayments: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loan_schedules') {
+          return {
+            select: () => ({
+              eq: (col: string) => {
+                if (col === 'id') {
+                  return {
+                    single: vi.fn().mockResolvedValue({
+                      data: {
+                        id: 'sch-jan-1',
+                        period_number: 1,
+                        due_date: '2026-01-10',
+                        target_amount: 550000,
+                        paid_amount: 0,
+                        status: 'unpaid',
+                        principal_portion: 500000,
+                        margin_portion: 50000,
+                      },
+                      error: null,
+                    }),
+                  };
+                }
+                return Promise.resolve({
+                  data: [
+                    { id: 'sch-jan-1', period_number: 1, target_amount: 550000, paid_amount: 550000, status: 'paid' },
+                  ],
+                  error: null,
+                });
+              },
+            }),
+            update: () => ({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: (rows: any[]) => {
+              insertedRepayments.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({
+                  data: {
+                    id: 'loan-jan-1',
+                    loan_number: 'LN2601-0009',
+                    amount: 550000,
+                    principal_amount: 550000,
+                    cost_price: 500000,
+                    markup_amount: 50000,
+                    item_description: 'Laptop',
+                    status: 'active',
+                    member_id: 'mem-1',
+                    anggota: { nrp: '0001', nama: 'Andi' },
+                  },
+                  error: null,
+                }),
+                in: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+            update: () => ({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: (rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({ data: { membership_status: 'ACTIVE' }, error: null }),
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      await loanService.paySchedule('loan-jan-1', 'sch-jan-1', 550000, 'CASH', 'Bayar Jan 2026');
+
+      expect(insertedRepayments).toHaveLength(1);
+      expect(insertedRepayments[0]).toMatchObject({
+        loan_id: 'loan-jan-1',
+        schedule_id: 'sch-jan-1',
+        amount_paid: 550000,
+        period_year: 2026,
+        period_month: 1,
+        transaction_date: '2026-01-31',
+      });
+      expect(insertedCashFlows).toHaveLength(1);
+      expect(insertedCashFlows[0]).toMatchObject({
+        direction: 'in',
+        amount: 550000,
+        category: 'angsuran_pinjaman',
+        transaction_date: '2026-01-31',
+      });
+    });
+
+    it('makePayment FIFO fallback splits Jan 2026 and Feb 2026 installments into separate period transaction_dates in loan_repayments and cash_flow', async () => {
+      (supabase.rpc as any).mockResolvedValueOnce({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      });
+
+      const insertedRepayments: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loan_schedules') {
+          return {
+            select: (cols: string) => ({
+              eq: () => {
+                if (cols === '*') {
+                  return {
+                    in: () => ({
+                      order: vi.fn().mockResolvedValue({
+                        data: [
+                          {
+                            id: 'sch-jan',
+                            period_number: 1,
+                            due_date: '2026-01-10',
+                            target_amount: 500000,
+                            paid_amount: 0,
+                            status: 'unpaid',
+                            principal_portion: 450000,
+                            margin_portion: 50000,
+                          },
+                          {
+                            id: 'sch-feb',
+                            period_number: 2,
+                            due_date: '2026-02-10',
+                            target_amount: 500000,
+                            paid_amount: 0,
+                            status: 'unpaid',
+                            principal_portion: 450000,
+                            margin_portion: 50000,
+                          },
+                        ],
+                        error: null,
+                      }),
+                    }),
+                  };
+                }
+                return Promise.resolve({
+                  data: [
+                    { status: 'paid', paid_amount: 500000 },
+                    { status: 'paid', paid_amount: 500000 },
+                  ],
+                  error: null,
+                });
+              },
+            }),
+            update: () => ({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: (rows: any[]) => {
+              insertedRepayments.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({
+                  data: {
+                    id: 'loan-fifo-2m',
+                    loan_number: 'LN2601-0010',
+                    amount: 1000000,
+                    principal_amount: 1000000,
+                    cost_price: 900000,
+                    markup_amount: 100000,
+                    status: 'active',
+                    member_id: 'mem-1',
+                  },
+                  error: null,
+                }),
+                in: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+            update: () => ({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: (rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({ data: { membership_status: 'ACTIVE' }, error: null }),
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await loanService.makePayment('loan-fifo-2m', 1000000, 'CASH', 'Bayar 2 bulan');
+      expect(res.success).toBe(true);
+
+      expect(insertedRepayments).toHaveLength(2);
+      expect(insertedRepayments[0]).toMatchObject({
+        schedule_id: 'sch-jan',
+        amount_paid: 500000,
+        period_year: 2026,
+        period_month: 1,
+        transaction_date: '2026-01-31',
+      });
+      expect(insertedRepayments[1]).toMatchObject({
+        schedule_id: 'sch-feb',
+        amount_paid: 500000,
+        period_year: 2026,
+        period_month: 2,
+        transaction_date: '2026-02-28',
+      });
+
+      expect(insertedCashFlows).toHaveLength(2);
+      expect(insertedCashFlows[0]).toMatchObject({
+        amount: 500000,
+        transaction_date: '2026-01-31',
+      });
+      expect(insertedCashFlows[1]).toMatchObject({
+        amount: 500000,
+        transaction_date: '2026-02-28',
+      });
+    });
+  });
 });

@@ -383,6 +383,7 @@ describe('syncInitialLoanBalances', () => {
       planned_installment_amount: 1000000,
       sisa_pinjaman: 2500000,
       disbursed_at: '2026-01-10',
+      transaction_date: '2026-01-10',
       status: 'active',
       notes: 'Saldo Awal Pinjaman',
     });
@@ -402,6 +403,9 @@ describe('syncInitialLoanBalances', () => {
       amount_paid: 1000000,
       receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B1',
       payment_date: '2026-02-10T08:00:00.000Z',
+      period_year: 2026,
+      period_month: 2,
+      transaction_date: '2026-02-28',
     });
     expect(insertedRepayments[0][1]).toMatchObject({
       loan_id: 'new-loan-1',
@@ -410,6 +414,9 @@ describe('syncInitialLoanBalances', () => {
       amount_paid: 500000,
       receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B2',
       payment_date: '2026-03-10T08:00:00.000Z',
+      period_year: 2026,
+      period_month: 3,
+      transaction_date: '2026-03-31',
     });
 
     expect(insertedCashFlows[0]).toHaveLength(2);
@@ -418,6 +425,7 @@ describe('syncInitialLoanBalances', () => {
       amount: 1000000,
       category: 'angsuran_pinjaman',
       reference_id: 'new-sched-1',
+      transaction_date: '2026-02-28',
       created_at: '2026-02-10T08:00:00.000Z',
     });
     expect(insertedCashFlows[0][0].description).toContain('KW-MIGRASI/SALDO-AWAL-12345678-REG/B1');
@@ -426,6 +434,7 @@ describe('syncInitialLoanBalances', () => {
       amount: 500000,
       category: 'angsuran_pinjaman',
       reference_id: 'new-sched-2',
+      transaction_date: '2026-03-31',
       created_at: '2026-03-10T08:00:00.000Z',
     });
 

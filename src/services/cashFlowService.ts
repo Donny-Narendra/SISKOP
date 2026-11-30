@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient';
+import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 
 export interface ResetFinancialTransactionsResult {
   success: boolean;
@@ -237,6 +238,10 @@ export async function syncOpeningSavingsBalanceToCashFlow(
           amount: Math.round(Number(md.balance)),
           for_year: recoveryMeta.openingForYear,
           for_month: recoveryMeta.openingForMonth,
+          transaction_date: getEffectivePeriodDateIso(
+            recoveryMeta.openingForYear,
+            recoveryMeta.openingForMonth
+          ),
           description: recoveryMeta.openingDescription,
           created_at: recoveryMeta.cutOffIso,
         }));
@@ -375,6 +380,7 @@ export async function syncOpeningSavingsBalanceToCashFlow(
       ? `${normalizedCutOffDate}T00:00:00.000Z`
       : existingRows[0]?.created_at ||
         (systemCutOffDate ? `${systemCutOffDate}T00:00:00.000Z` : CUTOFF_CASH_FLOW_CREATED_AT);
+    const openingTxDate = openingTimestamp.slice(0, 10);
 
     // 4b. Insert jika belum ada
     if (existingRows.length === 0) {
@@ -387,6 +393,7 @@ export async function syncOpeningSavingsBalanceToCashFlow(
         category: 'SALDO_AWAL_SIMPANAN',
         amount: Math.round(totalOpening),
         description: CUTOFF_CASH_FLOW_DESCRIPTION,
+        transaction_date: openingTxDate,
         created_at: openingTimestamp,
       });
 
@@ -395,8 +402,17 @@ export async function syncOpeningSavingsBalanceToCashFlow(
           direction: 'in',
           category: 'SALDO_AWAL_SIMPANAN',
           amount: Math.round(totalOpening),
+          description: CUTOFF_CASH_FLOW_DESCRIPTION,
           created_at: openingTimestamp,
         });
+        if (insRes?.error && isPostgrestColumnError(insRes.error)) {
+          insRes = await cfTable.insert({
+            direction: 'in',
+            category: 'SALDO_AWAL_SIMPANAN',
+            amount: Math.round(totalOpening),
+            created_at: openingTimestamp,
+          });
+        }
       }
 
       if (insRes?.error) {
@@ -444,6 +460,7 @@ export async function syncOpeningSavingsBalanceToCashFlow(
       const updQ = cfTable.update({
         amount: Math.round(totalOpening),
         description: CUTOFF_CASH_FLOW_DESCRIPTION,
+        transaction_date: openingTxDate,
         created_at: openingTimestamp,
       });
       if (updQ && typeof updQ.eq === 'function') {
@@ -451,12 +468,22 @@ export async function syncOpeningSavingsBalanceToCashFlow(
       }
 
       if (updRes?.error && isPostgrestColumnError(updRes.error)) {
-        const updFallback = cfTable.update({
+        const updNoTxDate = cfTable.update({
           amount: Math.round(totalOpening),
+          description: CUTOFF_CASH_FLOW_DESCRIPTION,
           created_at: openingTimestamp,
         });
-        if (updFallback && typeof updFallback.eq === 'function') {
-          updRes = await updFallback.eq('id', primaryRow.id);
+        if (updNoTxDate && typeof updNoTxDate.eq === 'function') {
+          updRes = await updNoTxDate.eq('id', primaryRow.id);
+        }
+        if (updRes?.error && isPostgrestColumnError(updRes.error)) {
+          const updFallback = cfTable.update({
+            amount: Math.round(totalOpening),
+            created_at: openingTimestamp,
+          });
+          if (updFallback && typeof updFallback.eq === 'function') {
+            updRes = await updFallback.eq('id', primaryRow.id);
+          }
         }
       }
 

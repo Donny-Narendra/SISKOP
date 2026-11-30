@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
+import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import {
   getActivePokokTariff,
   getRateTiers,
@@ -641,6 +642,7 @@ export const executeBatchUpdate = async (
             if (delError) throw delError;
 
             // Masukkan transaksi baru
+            const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
             const recurringTxs = recurringRows
                 .filter(r => r.ref_id)
                 .map(r => ({
@@ -648,6 +650,7 @@ export const executeBatchUpdate = async (
                     amount: r.nominal_baru,
                     for_month: month,
                     for_year: year,
+                    transaction_date: effectivePeriodDate,
                     transaction_type: 'deposit',
                     description: `Batch Update ${month}/${year}`
                 }));
@@ -735,6 +738,7 @@ export const executeBatchUpdate = async (
                         amount: r.nominal_baru,
                         for_month: month,
                         for_year: year,
+                        transaction_date: getEffectivePeriodDateIso(year, month),
                         description: 'Setoran Simpanan Pokok via Update Massal Bulanan'
                     });
                 }
@@ -779,13 +783,26 @@ export const executeBatchUpdate = async (
                     await supabase.from('loan_schedules').update({ paid_amount: newPaid, status: newStatus }).eq('id', sched.id);
                     
                     // Insert repayment
-                    await supabase.from('loan_repayments').insert({
+                    const batchRepayPayload: Record<string, any> = {
                         loan_id: sched.loan_id,
                         schedule_id: sched.id,
                         amount_paid: delta,
                         payment_method: 'batch_transfer',
+                        period_year: year,
+                        period_month: month,
+                        transaction_date: getEffectivePeriodDateIso(year, month),
                         notes: `Batch Update Correction ${month}/${year}`
-                    });
+                    };
+                    const { error: batchRepayErr } = await supabase.from('loan_repayments').insert(batchRepayPayload);
+                    if (batchRepayErr) {
+                        const {
+                            period_year: _py,
+                            period_month: _pm,
+                            transaction_date: _td,
+                            ...legacyBatchRepay
+                        } = batchRepayPayload;
+                        await supabase.from('loan_repayments').insert(legacyBatchRepay);
+                    }
                     processedLoans++;
                 }
             }

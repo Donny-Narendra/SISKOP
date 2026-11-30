@@ -13,6 +13,10 @@ import { isPosCashSaleCategory } from '../utils/posCashFlowFormat';
 import { normalizeDepositTypeCode } from './savingsRateService';
 import { calculateRepaymentPortions } from './loanService';
 import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
+import {
+  getEffectivePeriodDateIso,
+  isOpeningBalanceLoanRecord,
+} from '../utils/depositCashFlowFormat';
 
 export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
 
@@ -251,6 +255,81 @@ function extractDatePart(raw?: string | null): string {
   if (!raw) return '';
   const slice = String(raw).slice(0, 10);
   return /^\d{4}-\d{2}-\d{2}$/.test(slice) ? slice : '';
+}
+
+function resolveCashFlowEffectiveDate(row: any): string {
+  return extractDatePart(row?.transaction_date) || extractDatePart(row?.created_at);
+}
+
+function resolveLoanEffectiveDate(loan: any): string {
+  return (
+    extractDatePart(loan?.transaction_date) ||
+    extractDatePart(loan?.disbursed_at) ||
+    extractDatePart(loan?.start_date) ||
+    extractDatePart(loan?.created_at)
+  );
+}
+
+function resolveLoanRepaymentEffectiveDate(r: any): string {
+  const method = String(r?.payment_method || '').toUpperCase().trim();
+  if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+    const py = Number(r?.period_year);
+    const pm = Number(r?.period_month);
+    if (
+      Number.isInteger(py) &&
+      py >= 1900 &&
+      py <= 2100 &&
+      Number.isInteger(pm) &&
+      pm >= 1 &&
+      pm <= 12
+    ) {
+      return getEffectivePeriodDateIso(py, pm);
+    }
+  }
+  return (
+    extractDatePart(r?.transaction_date) ||
+    extractDatePart(r?.payment_date) ||
+    extractDatePart(r?.created_at)
+  );
+}
+
+function classifyLoanRepaymentPeriod(
+  r: any,
+  year: number,
+  month: number,
+  monthStartDate: string,
+  monthEndDate: string
+): 'before' | 'in_month' | 'after' {
+  const method = String(r?.payment_method || '').toUpperCase().trim();
+  if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+    const py = Number(r?.period_year);
+    const pm = Number(r?.period_month);
+    if (
+      Number.isInteger(py) &&
+      py >= 1900 &&
+      py <= 2100 &&
+      Number.isInteger(pm) &&
+      pm >= 1 &&
+      pm <= 12
+    ) {
+      if (py < year || (py === year && pm < month)) return 'before';
+      if (py === year && pm === month) return 'in_month';
+      return 'after';
+    }
+  }
+
+  const effDate = resolveLoanRepaymentEffectiveDate(r);
+  if (effDate) {
+    if (effDate < monthStartDate) return 'before';
+    if (effDate <= monthEndDate) return 'in_month';
+    return 'after';
+  }
+  return 'in_month';
+}
+
+export function isOpeningCashFlowCategory(category?: string | null): boolean {
+  const norm = String(category || '').toUpperCase().trim();
+  return norm === 'SALDO_AWAL_SIMPANAN' || norm.startsWith('SALDO_AWAL');
 }
 
 function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
@@ -539,11 +618,19 @@ async function fetchDepositTransactionsForSnapshot(): Promise<any[]> {
     const t: any = supabase?.from?.('deposit_transactions');
     if (!t || typeof t.select !== 'function') return null;
     return t.select(
-      'id, member_deposit_id, transaction_type, amount, for_year, for_month, description, reference_no, notes, created_at'
+      'id, member_deposit_id, transaction_type, amount, for_year, for_month, transaction_date, description, reference_no, notes, created_at'
     );
   });
   if (!res.error) return res.data || [];
   if (isMissingColumnErr(res.error)) {
+    const fbWithDesc = await fetchAllPaginatedSafe<any>(() => {
+      const t: any = supabase?.from?.('deposit_transactions');
+      if (!t || typeof t.select !== 'function') return null;
+      return t.select(
+        'id, member_deposit_id, transaction_type, amount, for_year, for_month, description, reference_no, notes, created_at'
+      );
+    });
+    if (!fbWithDesc.error) return fbWithDesc.data || [];
     const fb = await fetchAllPaginatedSafe<any>(() => {
       const t: any = supabase?.from?.('deposit_transactions');
       if (!t || typeof t.select !== 'function') return null;
@@ -581,12 +668,38 @@ function classifyDepositTxPeriod(
   monthEndDate: string,
   hasValidMemberRollForward: boolean
 ): 'before' | 'in_month' | 'after' | 'ignore' {
-  const txDate = extractDatePart(tx?.created_at);
-  if (txDate) {
-    if (txDate < monthStartDate) return 'before';
-    if (txDate <= monthEndDate) return 'in_month';
+  const txType = String(tx?.transaction_type || 'deposit').toLowerCase();
+  if (
+    txType === 'deposit' &&
+    tx?.for_year !== null &&
+    tx?.for_year !== undefined &&
+    tx?.for_month !== null &&
+    tx?.for_month !== undefined
+  ) {
+    const fy = Number(tx.for_year);
+    const fm = Number(tx.for_month);
+    if (
+      Number.isInteger(fy) &&
+      fy >= 1900 &&
+      fy <= 2100 &&
+      Number.isInteger(fm) &&
+      fm >= 1 &&
+      fm <= 12
+    ) {
+      if (fy < year || (fy === year && fm < month)) return 'before';
+      if (fy === year && fm === month) return 'in_month';
+      return 'after';
+    }
+  }
+
+  const effTxDate =
+    extractDatePart(tx?.transaction_date) || extractDatePart(tx?.created_at);
+  if (effTxDate) {
+    if (effTxDate < monthStartDate) return 'before';
+    if (effTxDate <= monthEndDate) return 'in_month';
     return 'after';
   }
+
   if (tx?.for_year !== null && tx?.for_year !== undefined) {
     const fy = Number(tx.for_year);
     const fm = Number(tx.for_month ?? 12);
@@ -673,45 +786,60 @@ export async function calculateMonthlySnapshot(
 
   // 1. Arus Kas & POS Sales (Roll-Forward: hanya bulan M bila tidak butuh scan YTD/bootstrap)
   const useMonthlyCfWindowOnly = hasPrevClosing && !needFullYtdScan;
-  let { data: cfRows, error: cfErr } = await fetchAllPaginatedSafe<any>(() => {
-    const t: any = supabase?.from?.('cash_flow');
-    if (!t || typeof t.select !== 'function') return null;
-    let q = t.select('id, created_at, description, category, direction, amount, reference_id');
-    if (useMonthlyCfWindowOnly) {
-      if (q && typeof q.gte === 'function') q = q.gte('created_at', monthStartIso);
-    } else if (hasPrevClosing && needFullYtdScan) {
-      if (q && typeof q.gte === 'function') q = q.gte('created_at', yearStartIso);
-    }
-    if (q && typeof q.lte === 'function') q = q.lte('created_at', monthEndIso);
-    if (q && typeof q.order === 'function') q = q.order('created_at', { ascending: true });
-    return q;
-  });
-
-  if (cfErr && isMissingColumnErr(cfErr)) {
-    const fbCf = await fetchAllPaginatedSafe<any>(() => {
+  const runCfQuery = (cols: string, filterCol: 'transaction_date' | 'created_at') =>
+    fetchAllPaginatedSafe<any>(() => {
       const t: any = supabase?.from?.('cash_flow');
       if (!t || typeof t.select !== 'function') return null;
-      let q = t.select('id, created_at, category, direction, amount, reference_id');
-      if (useMonthlyCfWindowOnly) {
-        if (q && typeof q.gte === 'function') q = q.gte('created_at', monthStartIso);
-      } else if (hasPrevClosing && needFullYtdScan) {
-        if (q && typeof q.gte === 'function') q = q.gte('created_at', yearStartIso);
+      let q = t.select(cols);
+      const startVal =
+        filterCol === 'transaction_date'
+          ? useMonthlyCfWindowOnly
+            ? monthStartDate
+            : yearStartDate
+          : useMonthlyCfWindowOnly
+          ? monthStartIso
+          : yearStartIso;
+      const endVal = filterCol === 'transaction_date' ? monthEndDate : monthEndIso;
+      if (useMonthlyCfWindowOnly || (hasPrevClosing && needFullYtdScan)) {
+        if (q && typeof q.gte === 'function') q = q.gte(filterCol, startVal);
       }
-      if (q && typeof q.lte === 'function') q = q.lte('created_at', monthEndIso);
-      if (q && typeof q.order === 'function') q = q.order('created_at', { ascending: true });
+      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
+      if (q && typeof q.order === 'function') q = q.order(filterCol, { ascending: true });
       return q;
     });
-    cfRows = fbCf.data;
+
+  let { data: cfRows, error: cfErr } = await runCfQuery(
+    'id, transaction_date, created_at, description, category, direction, amount, reference_id',
+    'transaction_date'
+  );
+
+  if (cfErr && isMissingColumnErr(cfErr)) {
+    const fbDesc = await runCfQuery(
+      'id, created_at, description, category, direction, amount, reference_id',
+      'created_at'
+    );
+    if (!fbDesc.error) {
+      cfRows = fbDesc.data;
+      cfErr = null;
+    } else if (isMissingColumnErr(fbDesc.error)) {
+      const fbCf = await runCfQuery(
+        'id, created_at, category, direction, amount, reference_id',
+        'created_at'
+      );
+      cfRows = fbCf.data;
+    } else {
+      cfRows = fbDesc.data;
+    }
   }
 
   const cfUpToMonthEnd = deduplicateClearanceRowsInMemory<any>(
     (cfRows || []).filter((r: any) => {
-      const d = extractDatePart(r?.created_at);
+      const d = resolveCashFlowEffectiveDate(r);
       return !d || d <= monthEndDate;
     })
   );
   const cfInMonth = cfUpToMonthEnd.filter((r: any) => {
-    const d = extractDatePart(r?.created_at);
+    const d = resolveCashFlowEffectiveDate(r);
     return !d || (d >= monthStartDate && d <= monthEndDate);
   });
 
@@ -774,8 +902,13 @@ export async function calculateMonthlySnapshot(
       const dir = String(row?.direction ?? row?.type ?? '').toLowerCase();
       const amt = Number(row?.amount || 0);
       if (!Number.isFinite(amt) || amt === 0) continue;
-      if (dir === 'in') monthlyCashIn += amt;
-      else if (dir === 'out') monthlyCashOut += amt;
+      if (isOpeningCashFlowCategory(row?.category)) {
+        if (dir === 'in') openingCashBalance += amt;
+        else if (dir === 'out') openingCashBalance -= amt;
+      } else {
+        if (dir === 'in') monthlyCashIn += amt;
+        else if (dir === 'out') monthlyCashOut += amt;
+      }
     }
 
     const posCfInMonth = cfInMonth.filter((r: any) => isPosCashSaleCategory(r?.category));
@@ -797,10 +930,10 @@ export async function calculateMonthlySnapshot(
       const dir = String(row?.direction ?? row?.type ?? '').toLowerCase();
       const amt = Number(row?.amount || 0);
       if (!Number.isFinite(amt) || amt === 0) continue;
-      const d = extractDatePart(row?.created_at);
+      const d = resolveCashFlowEffectiveDate(row);
       const isPrior = d !== '' && d < monthStartDate;
 
-      if (isPrior) {
+      if (isPrior || isOpeningCashFlowCategory(row?.category)) {
         if (dir === 'in') openingCashBalance += amt;
         else if (dir === 'out') openingCashBalance -= amt;
       } else {
@@ -863,15 +996,25 @@ export async function calculateMonthlySnapshot(
           const t: any = supabase?.from?.('loans');
           if (!t || typeof t.select !== 'function') return null;
           return t.select(
-            'id, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, created_at, cost_price, markup_amount'
+            'id, loan_number, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, transaction_date, created_at, cost_price, markup_amount, notes'
           );
         });
         if (primary.error && isMissingColumnErr(primary.error)) {
-          return fetchAllPaginatedSafe<any>(() => {
+          const fbNoTxDate = await fetchAllPaginatedSafe<any>(() => {
             const t: any = supabase?.from?.('loans');
             if (!t || typeof t.select !== 'function') return null;
-            return t.select('id, member_id, amount, principal_amount, sisa_pinjaman, status, created_at');
+            return t.select(
+              'id, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, created_at, cost_price, markup_amount'
+            );
           });
+          if (fbNoTxDate.error && isMissingColumnErr(fbNoTxDate.error)) {
+            return fetchAllPaginatedSafe<any>(() => {
+              const t: any = supabase?.from?.('loans');
+              if (!t || typeof t.select !== 'function') return null;
+              return t.select('id, member_id, amount, principal_amount, sisa_pinjaman, status, created_at');
+            });
+          }
+          return fbNoTxDate;
         }
         return primary;
       })(),
@@ -880,15 +1023,25 @@ export async function calculateMonthlySnapshot(
           const t: any = supabase?.from?.('loan_repayments');
           if (!t || typeof t.select !== 'function') return null;
           return t.select(
-            'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method, receipt_number, notes, created_at'
+            'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, period_year, period_month, transaction_date, payment_date, payment_method, receipt_number, notes, created_at'
           );
         });
         if (primary.error && isMissingColumnErr(primary.error)) {
-          return fetchAllPaginatedSafe<any>(() => {
+          const fbNoPeriod = await fetchAllPaginatedSafe<any>(() => {
             const t: any = supabase?.from?.('loan_repayments');
             if (!t || typeof t.select !== 'function') return null;
-            return t.select('id, loan_id, schedule_id, amount_paid, payment_date, payment_method');
+            return t.select(
+              'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method, receipt_number, notes, created_at'
+            );
           });
+          if (fbNoPeriod.error && isMissingColumnErr(fbNoPeriod.error)) {
+            return fetchAllPaginatedSafe<any>(() => {
+              const t: any = supabase?.from?.('loan_repayments');
+              if (!t || typeof t.select !== 'function') return null;
+              return t.select('id, loan_id, schedule_id, amount_paid, payment_date, payment_method');
+            });
+          }
+          return fbNoPeriod;
         }
         return primary;
       })(),
@@ -943,7 +1096,7 @@ export async function calculateMonthlySnapshot(
     const txType = String(tx?.transaction_type || 'deposit').toLowerCase();
 
     if (mId && (isClearanceWithdrawalTx(tx) || txType === 'termination')) {
-      const cDate = extractDatePart(tx?.created_at || tx?.transaction_date);
+      const cDate = extractDatePart(tx?.transaction_date || tx?.created_at);
       if (cDate) {
         clearanceTxDateByMember.set(mId, resolveLatestDate(clearanceTxDateByMember.get(mId), cDate));
       }
@@ -1013,7 +1166,7 @@ export async function calculateMonthlySnapshot(
     const loan = loanMap.get(lid);
     const mId = loan?.member_id ? String(loan.member_id) : '';
     if (!mId) continue;
-    const pDate = extractDatePart(r?.payment_date || r?.created_at);
+    const pDate = resolveLoanRepaymentEffectiveDate(r);
     if (isClearanceLoanRepayment(r) && pDate) {
       clearanceRepayDateByMember.set(
         mId,
@@ -1028,7 +1181,7 @@ export async function calculateMonthlySnapshot(
   for (const l of allLoans) {
     const st = String(l?.status || '').toLowerCase();
     if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(st)) continue;
-    const eff = extractDatePart(l?.disbursed_at || l?.start_date || l?.created_at);
+    const eff = resolveLoanEffectiveDate(l);
     if (eff && eff >= monthStartDate && eff <= monthEndDate && l?.member_id) {
       memberHasLoanActivityInMonth.add(String(l.member_id));
     }
@@ -1167,13 +1320,22 @@ export async function calculateMonthlySnapshot(
       return !upd || upd >= monthStartDate;
     });
     if (hasMembersNeedingCfLookup) {
-      const cfClearanceRes = await fetchAllPaginatedSafe<any>(() => {
+      let cfClearanceRes = await fetchAllPaginatedSafe<any>(() => {
         const t: any = supabase?.from?.('cash_flow');
         if (!t || typeof t.select !== 'function') return null;
-        let q = t.select('id, created_at, description, category, reference_id');
+        let q = t.select('id, transaction_date, created_at, description, category, reference_id');
         if (q && typeof q.eq === 'function') q = q.eq('category', 'KLIRING_ANGGOTA_KELUAR');
         return q;
       });
+      if (cfClearanceRes.error && isMissingColumnErr(cfClearanceRes.error)) {
+        cfClearanceRes = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('cash_flow');
+          if (!t || typeof t.select !== 'function') return null;
+          let q = t.select('id, created_at, description, category, reference_id');
+          if (q && typeof q.eq === 'function') q = q.eq('category', 'KLIRING_ANGGOTA_KELUAR');
+          return q;
+        });
+      }
       const fetchedClearanceCf = deduplicateClearanceRowsInMemory(
         (cfClearanceRes.data || []).filter((r: any) => isMemberClearanceCategory(r?.category))
       );
@@ -1205,7 +1367,7 @@ export async function calculateMonthlySnapshot(
         m?.nrp
       );
       if (refMatches || nrpMatches) {
-        fromCf = resolveLatestDate(fromCf, extractDatePart(cf?.created_at));
+        fromCf = resolveLatestDate(fromCf, resolveCashFlowEffectiveDate(cf));
       }
     }
     if (fromCf) {
@@ -1234,7 +1396,7 @@ export async function calculateMonthlySnapshot(
     const method = String(r?.payment_method || '').toUpperCase();
     if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') return false;
     if (Number(r?.amount_paid || 0) <= 0) return false;
-    const pDate = extractDatePart(r?.payment_date);
+    const pDate = resolveLoanRepaymentEffectiveDate(r);
     if (needFullYtdScan) {
       return !pDate || (pDate >= yearStartDate && pDate <= monthEndDate);
     }
@@ -1289,7 +1451,7 @@ export async function calculateMonthlySnapshot(
     }
 
     if (marginPortion > 0) {
-      const pDate = extractDatePart(r?.payment_date);
+      const pDate = resolveLoanRepaymentEffectiveDate(r);
       const isInMonth = !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
       const mId = loan?.member_id ? String(loan.member_id) : '';
       ytdFinancingMarginScan += marginPortion;
@@ -1477,9 +1639,7 @@ export async function calculateMonthlySnapshot(
     let memberEligibleLoanCount = 0;
 
     for (const loan of memberLoans) {
-      const effectiveDate = extractDatePart(
-        loan?.disbursed_at || loan?.start_date || loan?.created_at
-      );
+      const effectiveDate = resolveLoanEffectiveDate(loan);
       if (effectiveDate && effectiveDate > monthEndDate) continue;
 
       memberEligibleLoanCount += 1;
@@ -1488,6 +1648,7 @@ export async function calculateMonthlySnapshot(
       const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid'].includes(st);
       const principal = Math.max(0, Math.round(Number(loan?.principal_amount ?? loan?.amount ?? 0)));
       const loanRepays = cleanedRepaymentsByLoanId.get(lid) || [];
+      const isOpeningLoan = isOpeningBalanceLoanRecord(loan);
 
       let paidBeforeStart = 0;
       let paidInMonth = 0;
@@ -1495,10 +1656,10 @@ export async function calculateMonthlySnapshot(
       for (const r of loanRepays) {
         const amt = Math.max(0, Math.round(Number(r?.amount_paid || 0)));
         if (amt <= 0) continue;
-        const pDate = extractDatePart(r?.payment_date);
-        if (pDate && pDate > monthEndDate) {
+        const bucket = classifyLoanRepaymentPeriod(r, year, month, monthStartDate, monthEndDate);
+        if (bucket === 'after') {
           paidAfterEnd += amt;
-        } else if (pDate && pDate < monthStartDate) {
+        } else if (bucket === 'before') {
           paidBeforeStart += amt;
         } else {
           paidInMonth += amt;
@@ -1516,11 +1677,19 @@ export async function calculateMonthlySnapshot(
         remainingAtMonthEnd = Math.max(0, principal - (paidBeforeStart + paidInMonth));
       }
 
-      const isDisbursedInMonth = Boolean(
-        effectiveDate && effectiveDate >= monthStartDate && effectiveDate <= monthEndDate
-      );
+      const isDisbursedInMonth =
+        !isOpeningLoan &&
+        Boolean(effectiveDate && effectiveDate >= monthStartDate && effectiveDate <= monthEndDate);
       if (isDisbursedInMonth) {
         newLoan += principal;
+      } else if (
+        isOpeningLoan &&
+        hasValidMemberRollForward &&
+        effectiveDate &&
+        effectiveDate >= monthStartDate &&
+        effectiveDate <= monthEndDate
+      ) {
+        openingLoan += Math.max(0, principal - paidBeforeStart);
       }
       paidLoan += paidInMonth;
 
@@ -1836,7 +2005,7 @@ export async function calculateMonthlySnapshot(
     const dir = String(r?.direction ?? r?.type ?? '').toLowerCase();
     const cat = String(r?.category || '');
     if (dir !== 'out' || cat !== 'beban_operasional') continue;
-    const d = extractDatePart(r?.created_at);
+    const d = resolveCashFlowEffectiveDate(r);
     if (d && (d < yearStartDate || d > monthEndDate)) continue;
     const amt = Math.max(0, Number(r?.amount || 0));
     if (needFullYtdScan) {

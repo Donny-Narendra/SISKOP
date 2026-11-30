@@ -4,6 +4,7 @@
  */
 import { supabase } from '../lib/supabaseClient';
 import type { ParsedMonthlyDeposit } from '../utils/savingsMatrixImporter';
+import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
 import {
   SavingsRateTier,
@@ -1904,6 +1905,7 @@ export async function importSavingsMatrixLedger(
               amount: Math.round(m.amount),
               for_month: 2,
               for_year: 2026,
+              transaction_date: getEffectivePeriodDateIso(2026, 2),
               description: 'Saldo Awal Cut-Off (s/d Feb 2026)',
               created_at: '2026-03-01T00:00:00.000Z'
             };
@@ -1914,6 +1916,7 @@ export async function importSavingsMatrixLedger(
             amount: Math.round(m.amount),
             for_month: m.month,
             for_year: m.year,
+            transaction_date: getEffectivePeriodDateIso(m.year, m.month),
             description: 'Import Matriks Buku Besar Excel',
             created_at: new Date(m.year, m.month - 1, 10).toISOString()
           };
@@ -2110,6 +2113,7 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
       amount: amount,
       payment_method: paymentMethod || 'cash',
       reference_no: refNo,
+      transaction_date: getEffectivePeriodDateIso(null, null),
       description: notes || 'Pelunasan Simpanan Pokok Anggota',
       created_at: new Date().toISOString()
     };

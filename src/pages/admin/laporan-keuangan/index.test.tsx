@@ -2865,8 +2865,14 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
                 data: allCfRows.slice(from, to + 1),
                 error: null,
               })),
-              lt: vi.fn().mockImplementation((_col: string, boundary: string) => {
-                const prior = allCfRows.filter((r) => String(r.created_at || '') < boundary);
+              lt: vi.fn().mockImplementation((col: string, boundary: string) => {
+                const prior = allCfRows.filter((r) => {
+                  const val =
+                    col === 'transaction_date'
+                      ? String(r.transaction_date || String(r.created_at || '').slice(0, 10))
+                      : String(r[col] || r.created_at || '');
+                  return val < boundary;
+                });
                 return {
                   order: vi.fn().mockReturnValue({
                     range: vi.fn().mockImplementation(async (from: number, to: number) => ({
@@ -2876,14 +2882,20 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
                   }),
                 };
               }),
-              gte: vi.fn().mockImplementation((_col: string, sVal: string) => ({
-                lte: vi.fn().mockImplementation((_col2: string, eVal: string) => ({
+              gte: vi.fn().mockImplementation((col: string, sVal: string) => ({
+                lte: vi.fn().mockImplementation((col2: string, eVal: string) => ({
                   order: vi.fn().mockImplementation(async () => ({
-                    data: allCfRows.filter(
-                      (r) =>
-                        String(r.created_at || '') >= sVal &&
-                        String(r.created_at || '') <= eVal
-                    ),
+                    data: allCfRows.filter((r) => {
+                      const v1 =
+                        col === 'transaction_date'
+                          ? String(r.transaction_date || String(r.created_at || '').slice(0, 10))
+                          : String(r[col] || r.created_at || '');
+                      const v2 =
+                        col2 === 'transaction_date'
+                          ? String(r.transaction_date || String(r.created_at || '').slice(0, 10))
+                          : String(r[col2] || r.created_at || '');
+                      return v1 >= sVal && v2 <= eVal;
+                    }),
                     error: null,
                   })),
                 })),
@@ -2941,7 +2953,7 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
     expect(opening).toBe(20790000);
   });
 
-  it('Scenario 1 (cut-off date 2026-03-01..2026-03-01): keeps SALDO_AWAL_SIMPANAN inside period inflow with openingBalance 0 and closingBalance Rp 25.640.000', async () => {
+  it('Scenario 1 (cut-off date 2026-03-01..2026-03-01): classifies period-start SALDO_AWAL_SIMPANAN into openingBalance Rp 25.640.000 with inflowTotal 0 and closingBalance Rp 25.640.000', async () => {
     const defaultFromImpl = (supabase.from as any).getMockImplementation();
     try {
       const cfRows = [
@@ -2969,13 +2981,19 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
       (supabase.from as any).mockImplementation(createStatefulMockFrom(cfRows, depositTxs));
 
       const report = await getCashFlowReport('2026-03-01', '2026-03-01', 'all');
-      expect(report.openingBalance).toBe(0);
-      expect(report.inflowTotal).toBe(25640000);
+      expect(report.openingBalance).toBe(25640000);
+      expect(report.prePeriodOpeningBalance).toBe(0);
+      expect(report.inflowTotal).toBe(0);
       expect(report.outflowTotal).toBe(0);
-      expect(report.netCashflow).toBe(25640000);
+      expect(report.netCashflow).toBe(0);
       expect(report.closingBalance).toBe(25640000);
       expect(report.transactions).toHaveLength(1);
-      expect(report.transactions[0].saldo_berjalan).toBe(25640000);
+      expect(report.transactions[0]).toMatchObject({
+        isOpeningRow: true,
+        kas_masuk: 0,
+        kas_keluar: 0,
+        saldo_berjalan: 25640000,
+      });
     } finally {
       if (defaultFromImpl) {
         (supabase.from as any).mockImplementation(defaultFromImpl);
@@ -3922,19 +3940,61 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
       const report = await getCashFlowReport('2026-01-01', '2026-12-31', 'all');
       expect(report.transactions).toHaveLength(2);
       expect(report.transactions[0]).toMatchObject({
-        kategori: 'SALDO_AWAL_SIMPANAN',
-        kas_masuk: 24040000,
-      });
-      expect(report.transactions[1]).toMatchObject({
         kategori: 'Setoran Simpanan',
         deskripsi: 'Setoran Simpanan Wajib [Jan 2026] — 00050543 - BAGUS BUDI PRASETYO',
+        transaction_date: '2026-01-31',
         kas_masuk: 200000,
+        saldo_berjalan: 200000,
+      });
+      expect(report.transactions[1]).toMatchObject({
+        kategori: 'SALDO_AWAL_SIMPANAN',
+        kas_masuk: 24040000,
         saldo_berjalan: 24240000,
       });
       expect(report.inflowTotal).toBe(24240000);
       expect(report.outflowTotal).toBe(0);
       expect(report.netCashflow).toBe(24240000);
       expect(report.closingBalance).toBe(24240000);
+    } finally {
+      if (defaultFromImpl) {
+        (supabase.from as any).mockImplementation(defaultFromImpl);
+      }
+    }
+  });
+
+  it('filters cash_flow by transaction_date so backdated Jan 2026 entry (created in Nov 2026) appears in Jan 2026 and carries into Feb 2026 openingBalance', async () => {
+    const defaultFromImpl = (supabase.from as any).getMockImplementation();
+    try {
+      const cfRows = [
+        {
+          id: 'cf-56497e2c',
+          transaction_date: '2026-01-31',
+          created_at: '2026-11-30T10:00:00.000Z',
+          category: 'SETORAN_ANGGOTA',
+          direction: 'in',
+          amount: 450000,
+          description: 'Setoran Anggota (Wajib, Belanja, Lebaran) — Bagus Budi [KS2611-0001]',
+          reference_id: 'KS2611-0001',
+        },
+      ];
+      (supabase.from as any).mockImplementation(createStatefulMockFrom(cfRows, []));
+
+      const janReport = await getCashFlowReport('2026-01-01', '2026-01-31', 'all');
+      expect(janReport.openingBalance).toBe(0);
+      expect(janReport.inflowTotal).toBe(450000);
+      expect(janReport.closingBalance).toBe(450000);
+      expect(janReport.transactions).toHaveLength(1);
+      expect(janReport.transactions[0]).toMatchObject({
+        tanggal: '31/1/2026',
+        transaction_date: '2026-01-31',
+        kas_masuk: 450000,
+      });
+
+      const febReport = await getCashFlowReport('2026-02-01', '2026-02-28', 'all');
+      expect(febReport.openingBalance).toBe(450000);
+      expect(febReport.inflowTotal).toBe(0);
+      expect(febReport.closingBalance).toBe(450000);
+      expect(febReport.transactions).toHaveLength(0);
     } finally {
       if (defaultFromImpl) {
         (supabase.from as any).mockImplementation(defaultFromImpl);
@@ -5997,5 +6057,279 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
 
     expect(liveScanHtml).not.toContain('data-testid="vault-archive-sync-badge"');
     expect(liveScanHtml).not.toContain('data-testid="cashflow-opening-archive-badge"');
+  });
+
+  it('separates period-start SALDO_AWAL_SIMPANAN (2026-01-01 Rp 3.610.000) into openingBalance and excludes it from inflowTotal (Rp 450.000) while keeping closingBalance Rp 4.060.000 and clean Excel export', async () => {
+    const defaultFromImpl = (supabase.from as any).getMockImplementation();
+    try {
+      const cfRows = [
+        {
+          id: 'cf-open-jan-1',
+          transaction_date: '2026-01-01',
+          created_at: '2026-01-01T00:00:00.000Z',
+          category: 'SALDO_AWAL_SIMPANAN',
+          direction: 'in',
+          amount: 3610000,
+          reference_id: null,
+          description: 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)',
+        },
+        {
+          id: 'cf-setor-jan-31',
+          transaction_date: '2026-01-31',
+          created_at: '2026-01-31T09:00:00.000Z',
+          category: 'SETORAN_SIMPANAN',
+          direction: 'in',
+          amount: 450000,
+          reference_id: null,
+          description: 'Setoran Simpanan Wajib Jan 2026',
+        },
+      ];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'cash_flow') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => {
+              if (cols === '*') {
+                return {
+                  eq: vi.fn().mockResolvedValue({
+                    data: cfRows.filter((r) => r.category === 'SALDO_AWAL_SIMPANAN'),
+                    error: null,
+                  }),
+                };
+              }
+              return {
+                lt: vi.fn().mockReturnValue({
+                  order: vi.fn().mockReturnValue({
+                    range: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+                gte: vi.fn().mockReturnValue({
+                  lte: vi.fn().mockReturnValue({
+                    order: vi.fn().mockResolvedValue({ data: cfRows, error: null }),
+                  }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              lt: vi.fn().mockReturnValue({
+                eq: vi.fn().mockReturnValue({
+                  gt: vi.fn().mockReturnValue({
+                    order: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+              }),
+              gte: vi.fn().mockReturnValue({
+                lte: vi.fn().mockReturnValue({
+                  eq: vi.fn().mockReturnValue({
+                    gt: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'monthly_closings') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              order: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+          };
+        }
+        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      });
+
+      const report = await getCashFlowReport('2026-01-01', '2026-01-31', 'all');
+      expect(report.openingBalance).toBe(3610000);
+      expect(report.prePeriodOpeningBalance).toBe(0);
+      expect(report.inflowTotal).toBe(450000);
+      expect(report.outflowTotal).toBe(0);
+      expect(report.netCashflow).toBe(450000);
+      expect(report.closingBalance).toBe(4060000);
+      expect(report.transactions).toHaveLength(2);
+      expect(report.transactions[0]).toMatchObject({
+        kategori: 'SALDO_AWAL_SIMPANAN',
+        isOpeningRow: true,
+        kas_masuk: 0,
+        kas_keluar: 0,
+        saldo_berjalan: 3610000,
+      });
+      expect(report.transactions[1]).toMatchObject({
+        kategori: 'SETORAN_SIMPANAN',
+        kas_masuk: 450000,
+        kas_keluar: 0,
+        saldo_berjalan: 4060000,
+      });
+
+      const exportRows = buildCashFlowExportSheetRows({
+        startDate: '2026-01-01',
+        endDate: '2026-01-31',
+        transactions: report.transactions,
+        inflowTotal: report.inflowTotal,
+        outflowTotal: report.outflowTotal,
+        netCashflow: report.closingBalance ?? 4060000,
+        openingBalance: report.openingBalance,
+        prePeriodOpeningBalance: report.prePeriodOpeningBalance,
+      });
+      expect(exportRows[2]).toEqual(['Saldo Awal s/d 01/01/2026: Rp 3.610.000']);
+      expect(exportRows.some((r) => r[1] === 'SALDO-AWAL')).toBe(false);
+    } finally {
+      if (defaultFromImpl) {
+        (supabase.from as any).mockImplementation(defaultFromImpl);
+      }
+    }
+  });
+
+  it('realizes goodsFinancingMargin in Jan 2026 (not Nov 2026) when loan_repayment has paid-period Jan 2026 even though payment_date is Nov 2026', async () => {
+    const defaultFromImpl = (supabase.from as any).getMockImplementation();
+    try {
+      const repayRows = [
+        {
+          id: 'rep-jan-backdated',
+          loan_id: 'loan-brg-jan',
+          schedule_id: 'sch-jan-1',
+          amount_paid: 460000,
+          principal_portion: 400000,
+          margin_portion: 60000,
+          period_year: 2026,
+          period_month: 1,
+          transaction_date: '2026-01-31',
+          payment_date: '2026-11-15T10:00:00.000Z',
+          payment_method: 'POTONG_GAJI',
+          receipt_number: 'KW2601-0001',
+        },
+      ];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loan_repayments') {
+          return {
+            select: vi.fn().mockImplementation(() => {
+              let gteVal = '';
+              let lteVal = '';
+              const chain: any = {
+                gte: vi.fn((_col: string, val: string) => {
+                  gteVal = val;
+                  return chain;
+                }),
+                lte: vi.fn((_col: string, val: string) => {
+                  lteVal = val;
+                  return chain;
+                }),
+                order: vi.fn(() => chain),
+                range: vi.fn(async () => ({
+                  data: repayRows.filter(
+                    (r) => r.transaction_date >= gteVal && r.transaction_date <= lteVal
+                  ),
+                  error: null,
+                })),
+              };
+              return chain;
+            }),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockReturnValue({
+                order: vi.fn().mockResolvedValue({
+                  data: [
+                    {
+                      id: 'sch-jan-1',
+                      period_number: 1,
+                      target_amount: 460000,
+                      paid_amount: 460000,
+                      status: 'paid',
+                      principal_portion: 400000,
+                      margin_portion: 60000,
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'loans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockReturnValue({
+                order: vi.fn().mockResolvedValue({
+                  data: [
+                    {
+                      id: 'loan-brg-jan',
+                      loan_number: 'LN2601-0001',
+                      member_id: 'mem-1',
+                      amount: 2300000,
+                      principal_amount: 2300000,
+                      cost_price: 2000000,
+                      markup_amount: 300000,
+                      item_description: 'Laptop',
+                      status: 'active',
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockReturnValue({
+                order: vi.fn().mockResolvedValue({
+                  data: [{ id: 'mem-1', nrp: '0001', nama: 'Andi' }],
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'sales' || table === 'cash_flow' || table === 'stock_opname_adjustments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              gte: vi.fn().mockReturnValue({
+                lte: vi.fn().mockReturnValue({
+                  eq: vi.fn().mockReturnValue({
+                    order: vi.fn().mockResolvedValue({ data: [], error: null }),
+                    eq: vi.fn().mockReturnValue({
+                      order: vi.fn().mockResolvedValue({ data: [], error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      });
+
+      const janShu = await getShuEstimation('2026-01-01', '2026-01-31');
+      expect(janShu.goodsFinancingMargin).toBe(60000);
+      expect(janShu.estimatedShu).toBe(60000);
+      expect(janShu.shuReferenceRows).toHaveLength(1);
+      expect(janShu.shuReferenceRows![0].rawDate).toBe('2026-01-31');
+
+      const novShu = await getShuEstimation('2026-11-01', '2026-11-30');
+      expect(novShu.goodsFinancingMargin).toBe(0);
+      expect(novShu.estimatedShu).toBe(0);
+      expect(novShu.shuReferenceRows).toHaveLength(0);
+    } finally {
+      if (defaultFromImpl) {
+        (supabase.from as any).mockImplementation(defaultFromImpl);
+      }
+    }
   });
 });
