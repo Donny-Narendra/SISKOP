@@ -51,12 +51,9 @@ function getAvailableYears(selectedYear: number): number[] {
   return Array.from(years).sort((a, b) => b - a);
 }
 
-function getTodayIsoDate(): string {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+function getMonthEndIsoDate(year: number, month: number): string {
+  const lastDay = new Date(year, month, 0).getDate();
+  return `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 }
 
 function parseQueryPeriod(params: URLSearchParams): {
@@ -77,13 +74,11 @@ export default function MonthlyClosing() {
   const [searchParams, setSearchParams] = useSearchParams();
   const now = new Date();
   const initialQuery = parseQueryPeriod(searchParams);
+  const initialYear = initialQuery.year ?? now.getFullYear();
+  const initialMonth = initialQuery.month ?? now.getMonth() + 1;
 
-  const [fiscalYear, setFiscalYear] = useState<number>(
-    initialQuery.year ?? now.getFullYear()
-  );
-  const [periodMonth, setPeriodMonth] = useState<number>(
-    initialQuery.month ?? now.getMonth() + 1
-  );
+  const [fiscalYear, setFiscalYear] = useState<number>(initialYear);
+  const [periodMonth, setPeriodMonth] = useState<number>(initialMonth);
   const [snapshot, setSnapshot] = useState<MonthlyClosingSnapshot | null>(null);
   const [yearlyClosings, setYearlyClosings] = useState<MonthlyClosingRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -91,8 +86,12 @@ export default function MonthlyClosing() {
   const [printingRowMonth, setPrintingRowMonth] = useState<number | null>(null);
 
   // Form notulensi rapat evaluasi bulanan
-  const [minutesNumber, setMinutesNumber] = useState<string>('');
-  const [meetingDate, setMeetingDate] = useState<string>(getTodayIsoDate());
+  const [minutesNumber, setMinutesNumber] = useState<string>(
+    `BA-EVAL/${initialYear}/${String(initialMonth).padStart(2, '0')}`
+  );
+  const [meetingDate, setMeetingDate] = useState<string>(
+    getMonthEndIsoDate(initialYear, initialMonth)
+  );
   const [attendees, setAttendees] = useState<string>('');
   const [evaluationNotes, setEvaluationNotes] = useState<string>('');
 
@@ -114,14 +113,16 @@ export default function MonthlyClosing() {
   const syncFormFromRecord = useCallback(
     (rec: MonthlyClosingRecord | null, targetYear: number, targetMonth: number) => {
       const mm = String(targetMonth).padStart(2, '0');
+      const defaultMinutesNumber = `BA-EVAL/${targetYear}/${mm}`;
+      const defaultMeetingDate = getMonthEndIsoDate(targetYear, targetMonth);
       if (rec) {
-        setMinutesNumber(rec.minutes_number ?? '');
-        setMeetingDate(rec.meeting_date ?? getTodayIsoDate());
+        setMinutesNumber(rec.minutes_number || defaultMinutesNumber);
+        setMeetingDate(rec.meeting_date || defaultMeetingDate);
         setAttendees(rec.attendees ?? '');
         setEvaluationNotes(rec.evaluation_notes ?? '');
       } else {
-        setMinutesNumber(`BA-EVAL/${targetYear}/${mm}`);
-        setMeetingDate(getTodayIsoDate());
+        setMinutesNumber(defaultMinutesNumber);
+        setMeetingDate(defaultMeetingDate);
         setAttendees('');
         setEvaluationNotes('');
       }
