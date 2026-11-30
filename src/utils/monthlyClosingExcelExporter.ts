@@ -1,0 +1,667 @@
+import type ExcelJSType from 'exceljs';
+import {
+  DEFAULT_KOPERASI_PROFILE,
+  type KoperasiProfile,
+} from '../services/settingsService';
+import {
+  getMonthNameId,
+  type MonthlyClosingRecord,
+  type MonthlyClosingSnapshot,
+  type MonthlyMemberSummaryRow,
+} from '../services/monthlyClosingService';
+
+export interface ExportMonthlyClosingExcelParams {
+  snapshot: MonthlyClosingSnapshot;
+  record?: MonthlyClosingRecord | null;
+  memberSummaries?: MonthlyMemberSummaryRow[];
+  profile?: Partial<KoperasiProfile>;
+  minutesNumber?: string;
+  meetingDate?: string;
+  attendees?: string;
+  evaluationNotes?: string;
+  autoSave?: boolean;
+}
+
+export const MONTHLY_CLOSING_SHEET_SUMMARY = 'Ringkasan Neraca & SHU';
+export const MONTHLY_CLOSING_SHEET_MEMBERS = 'Rincian Per Anggota';
+
+export const MEMBER_SUMMARY_EXCEL_HEADERS = [
+  'No',
+  'NRP',
+  'Nama Anggota',
+  'Status',
+  'Simp. Pokok',
+  'Simp. Wajib',
+  'Simp. Belanja',
+  'Simp. Lebaran',
+  'Total Simpanan',
+  'Sisa Pinjaman',
+  'Sisa Bon Toko',
+  'Belanja YTD',
+  'Margin Angs. YTD',
+] as const;
+
+const HEADER_FILL: ExcelJSType.Fill = {
+  type: 'pattern',
+  pattern: 'solid',
+  fgColor: { argb: 'FF0F172A' },
+};
+
+const TOTAL_ROW_FILL: ExcelJSType.Fill = {
+  type: 'pattern',
+  pattern: 'solid',
+  fgColor: { argb: 'FFF1F5F9' },
+};
+
+const HIGHLIGHT_ROW_FILL: ExcelJSType.Fill = {
+  type: 'pattern',
+  pattern: 'solid',
+  fgColor: { argb: 'FFF8FAFC' },
+};
+
+const DATA_BORDER: Partial<ExcelJSType.Borders> = {
+  top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+  left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+  bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+  right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+};
+
+const HEADER_BORDER: Partial<ExcelJSType.Borders> = {
+  top: { style: 'thin', color: { argb: 'FF334155' } },
+  left: { style: 'thin', color: { argb: 'FF334155' } },
+  bottom: { style: 'thin', color: { argb: 'FF334155' } },
+  right: { style: 'thin', color: { argb: 'FF334155' } },
+};
+
+const TOTAL_BORDER: Partial<ExcelJSType.Borders> = {
+  top: { style: 'thin', color: { argb: 'FF94A3B8' } },
+  left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+  bottom: { style: 'medium', color: { argb: 'FF334155' } },
+  right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+};
+
+function toMoney(value: number | undefined | null): number {
+  const rounded = Math.round(Number(value) || 0);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function styleTableHeaderRow(row: ExcelJSType.Row, colCount: number): void {
+  row.height = 24;
+  row.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+  for (let col = 1; col <= colCount; col++) {
+    const cell = row.getCell(col);
+    cell.fill = HEADER_FILL;
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = HEADER_BORDER;
+  }
+}
+
+function applyRowBorders(
+  row: ExcelJSType.Row,
+  colCount: number,
+  border: Partial<ExcelJSType.Borders> = DATA_BORDER
+): void {
+  for (let col = 1; col <= colCount; col++) {
+    row.getCell(col).border = border;
+  }
+}
+
+async function triggerWorkbookDownload(
+  wb: ExcelJSType.Workbook,
+  filename: string
+): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function buildSummarySheet(
+  wb: ExcelJSType.Workbook,
+  params: {
+    snapshot: MonthlyClosingSnapshot;
+    namaKoperasi: string;
+    alamat: string;
+    telepon: string;
+    monthName: string;
+    statusLabel: string;
+    effectiveMinutesNo: string;
+    effectiveMeetingDate: string;
+    effectiveAttendees: string;
+    effectiveNotes: string;
+  }
+): void {
+  const {
+    snapshot,
+    namaKoperasi,
+    alamat,
+    telepon,
+    monthName,
+    statusLabel,
+    effectiveMinutesNo,
+    effectiveMeetingDate,
+    effectiveAttendees,
+    effectiveNotes,
+  } = params;
+
+  const ws = wb.addWorksheet(MONTHLY_CLOSING_SHEET_SUMMARY, {
+    views: [{ showGridLines: true }],
+  });
+
+  ws.columns = [{ width: 44 }, { width: 32 }, { width: 32 }];
+
+  // Kop Koperasi & Judul
+  const kopRow = ws.addRow([namaKoperasi.toUpperCase()]);
+  ws.mergeCells(kopRow.number, 1, kopRow.number, 3);
+  kopRow.height = 24;
+  kopRow.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF0F172A' } };
+  kopRow.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  const addrRow = ws.addRow([
+    `${alamat}${telepon ? ` | Telp: ${telepon}` : ''}`,
+  ]);
+  ws.mergeCells(addrRow.number, 1, addrRow.number, 3);
+  addrRow.height = 18;
+  addrRow.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF475569' } };
+  addrRow.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  const titleRow = ws.addRow(['REKAPITULASI AKHIR BULAN & KINERJA USAHA']);
+  ws.mergeCells(titleRow.number, 1, titleRow.number, 3);
+  titleRow.height = 24;
+  titleRow.font = { name: 'Calibri', size: 11.5, bold: true, color: { argb: 'FF0F172A' } };
+  titleRow.alignment = { horizontal: 'center', vertical: 'middle' };
+  for (let col = 1; col <= 3; col++) {
+    titleRow.getCell(col).fill = TOTAL_ROW_FILL;
+    titleRow.getCell(col).border = {
+      top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+    };
+  }
+
+  ws.addRow([]);
+
+  // Metadata Berita Acara
+  const metadataRows: Array<[string, string]> = [
+    ['Periode', `${monthName} ${snapshot.fiscalYear}`],
+    ['Cut-Off', snapshot.cutoffDate],
+    ['Status', statusLabel],
+    ['Nomor BA', effectiveMinutesNo || '-'],
+    ['Tanggal Rapat', effectiveMeetingDate || '-'],
+    ['Hadir', effectiveAttendees || '-'],
+  ];
+
+  for (const [label, value] of metadataRows) {
+    const row = ws.addRow([label, value]);
+    ws.mergeCells(row.number, 2, row.number, 3);
+    row.height = 19;
+    row.getCell(1).font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
+    row.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
+    row.getCell(2).font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
+    row.getCell(2).alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    applyRowBorders(row, 3);
+  }
+
+  ws.addRow([]);
+
+  // Tabel I: Posisi Kas & Neraca Akhir Bulan
+  const sec1Row = ws.addRow([
+    `I. POSISI KAS & NERACA AKHIR BULAN (${monthName.toUpperCase()} ${snapshot.fiscalYear})`,
+  ]);
+  ws.mergeCells(sec1Row.number, 1, sec1Row.number, 3);
+  sec1Row.height = 22;
+  sec1Row.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+  sec1Row.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  const tbl1Header = ws.addRow(['Pos Keuangan & Neraca', 'Keterangan', 'Nominal (Rp)']);
+  styleTableHeaderRow(tbl1Header, 3);
+
+  const activeLoans = toMoney(snapshot.activeLoanCount);
+  const balanceSheetRows: Array<{
+    label: string;
+    note: string;
+    amount: number;
+    bold?: boolean;
+    fill?: ExcelJSType.Fill;
+  }> = [
+    {
+      label: 'Saldo Kas Awal Bulan',
+      note: 'Saldo bawaan awal periode',
+      amount: toMoney(snapshot.openingCashBalance),
+    },
+    {
+      label: 'Kas Masuk Bulan Ini',
+      note: 'Mutasi kas masuk periode terpilih',
+      amount: toMoney(snapshot.monthlyCashIn),
+    },
+    {
+      label: 'Kas Keluar Bulan Ini',
+      note: 'Mutasi kas keluar periode terpilih',
+      amount: toMoney(snapshot.monthlyCashOut),
+    },
+    {
+      label: 'Saldo Kas Akhir Brankas',
+      note: 'Otomatis menjadi saldo awal bulan berikutnya',
+      amount: toMoney(snapshot.closingCashBalance),
+      bold: true,
+      fill: HIGHLIGHT_ROW_FILL,
+    },
+    {
+      label: 'Total Simpanan Anggota',
+      note: 'Akumulasi saldo bersih anggota akhir bulan',
+      amount: toMoney(snapshot.totalSavingsBalance),
+      bold: true,
+      fill: TOTAL_ROW_FILL,
+    },
+    {
+      label: '  - Simpanan Pokok',
+      note: 'Rincian simpanan pokok',
+      amount: toMoney(snapshot.savingsPokok),
+    },
+    {
+      label: '  - Simpanan Wajib',
+      note: 'Rincian simpanan wajib',
+      amount: toMoney(snapshot.savingsWajib),
+    },
+    {
+      label: '  - Simpanan Belanja',
+      note: 'Rincian simpanan belanja',
+      amount: toMoney(snapshot.savingsBelanja),
+    },
+    {
+      label: '  - Simpanan Lebaran',
+      note: 'Rincian simpanan lebaran',
+      amount: toMoney(snapshot.savingsLebaran),
+    },
+    {
+      label: `Sisa Piutang Pinjaman (${activeLoans} berkas)`,
+      note: 'Saldo pokok pinjaman aktif',
+      amount: toMoney(snapshot.totalLoanReceivable),
+    },
+    {
+      label: 'Sisa Piutang Bon Toko',
+      note: 'Tagihan kredit toko belum terbayar',
+      amount: toMoney(snapshot.totalStoreCreditReceivable),
+    },
+    {
+      label: 'Valuasi Persediaan Barang',
+      note: 'Nilai stok aktif berdasarkan harga modal (HPP)',
+      amount: toMoney(snapshot.inventoryValuation),
+    },
+  ];
+
+  for (const item of balanceSheetRows) {
+    const row = ws.addRow([item.label, item.note, item.amount]);
+    row.height = 20;
+    row.font = { name: 'Calibri', size: 10, bold: Boolean(item.bold) };
+    row.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
+    row.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
+    row.getCell(3).alignment = { horizontal: 'right', vertical: 'middle' };
+    row.getCell(3).numFmt = '#,##0';
+    if (item.fill) {
+      for (let col = 1; col <= 3; col++) {
+        row.getCell(col).fill = item.fill;
+      }
+    }
+    applyRowBorders(row, 3);
+  }
+
+  ws.addRow([]);
+
+  // Tabel II: Kinerja Usaha & SHU Sementara
+  const sec2Row = ws.addRow([
+    `II. KINERJA USAHA & SHU SEMENTARA (${monthName.toUpperCase()} vs AKUMULASI JAN–${monthName.toUpperCase()} ${snapshot.fiscalYear})`,
+  ]);
+  ws.mergeCells(sec2Row.number, 1, sec2Row.number, 3);
+  sec2Row.height = 22;
+  sec2Row.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+  sec2Row.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  const tbl2Header = ws.addRow([
+    'Komponen',
+    `Bulan ${monthName}`,
+    `Akumulasi YTD Jan–${monthName}`,
+  ]);
+  styleTableHeaderRow(tbl2Header, 3);
+
+  const performanceRows: Array<{
+    label: string;
+    monthly: number;
+    ytd: number;
+    bold?: boolean;
+    fill?: ExcelJSType.Fill;
+  }> = [
+    {
+      label: 'Omzet Penjualan POS',
+      monthly: toMoney(snapshot.monthlyRevenue),
+      ytd: toMoney(snapshot.ytdRevenue),
+    },
+    {
+      label: 'HPP / Harga Modal',
+      monthly: toMoney(snapshot.monthlyCogs),
+      ytd: toMoney(snapshot.ytdCogs),
+    },
+    {
+      label: 'Laba Kotor',
+      monthly: toMoney(snapshot.monthlyGrossProfit),
+      ytd: toMoney(snapshot.ytdGrossProfit),
+      bold: true,
+      fill: HIGHLIGHT_ROW_FILL,
+    },
+    {
+      label: 'Realisasi Margin Pembiayaan',
+      monthly: toMoney(snapshot.monthlyFinancingMargin),
+      ytd: toMoney(snapshot.ytdFinancingMargin),
+    },
+    {
+      label: 'Koreksi Stock Opname',
+      monthly: toMoney(snapshot.monthlyOpnameImpact),
+      ytd: toMoney(snapshot.ytdOpnameImpact),
+    },
+    {
+      label: 'Beban Operasional',
+      monthly: toMoney(snapshot.monthlyOpex),
+      ytd: toMoney(snapshot.ytdOpex),
+    },
+    {
+      label: 'SHU / Laba Bersih Sementara',
+      monthly: toMoney(snapshot.monthlyNetShu),
+      ytd: toMoney(snapshot.ytdNetShu),
+      bold: true,
+      fill: TOTAL_ROW_FILL,
+    },
+  ];
+
+  for (const item of performanceRows) {
+    const row = ws.addRow([item.label, item.monthly, item.ytd]);
+    row.height = 20;
+    row.font = { name: 'Calibri', size: 10, bold: Boolean(item.bold) };
+    row.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
+    row.getCell(2).alignment = { horizontal: 'right', vertical: 'middle' };
+    row.getCell(2).numFmt = '#,##0';
+    row.getCell(3).alignment = { horizontal: 'right', vertical: 'middle' };
+    row.getCell(3).numFmt = '#,##0';
+    if (item.fill) {
+      for (let col = 1; col <= 3; col++) {
+        row.getCell(col).fill = item.fill;
+      }
+    }
+    applyRowBorders(row, 3);
+  }
+
+  ws.addRow([]);
+
+  // Bagian III: Catatan Evaluasi Rapat Pengurus
+  const sec3Row = ws.addRow(['III. CATATAN EVALUASI RAPAT PENGURUS']);
+  ws.mergeCells(sec3Row.number, 1, sec3Row.number, 3);
+  sec3Row.height = 22;
+  sec3Row.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+  sec3Row.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  const notesRow = ws.addRow([effectiveNotes]);
+  ws.mergeCells(notesRow.number, 1, notesRow.number, 3);
+  const estimatedLines = Math.max(2, Math.ceil(effectiveNotes.length / 90));
+  notesRow.height = Math.max(32, estimatedLines * 16);
+  notesRow.getCell(1).font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+  notesRow.getCell(1).alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+  applyRowBorders(notesRow, 3);
+
+  const disclaimerRow = ws.addRow([
+    'Catatan: Rekap ini bersifat Soft Archive. SHU tetap terakumulasi tanpa pembagian & tanpa reset saldo hingga RAT akhir tahun.',
+  ]);
+  ws.mergeCells(disclaimerRow.number, 1, disclaimerRow.number, 3);
+  disclaimerRow.height = 18;
+  disclaimerRow.font = { name: 'Calibri', size: 9, italic: true, color: { argb: 'FF64748B' } };
+  disclaimerRow.alignment = { horizontal: 'left', vertical: 'middle' };
+}
+
+function buildMembersSheet(
+  wb: ExcelJSType.Workbook,
+  params: {
+    snapshot: MonthlyClosingSnapshot;
+    memberRows: MonthlyMemberSummaryRow[];
+    namaKoperasi: string;
+    monthName: string;
+    statusLabel: string;
+  }
+): void {
+  const { snapshot, memberRows, namaKoperasi, monthName, statusLabel } = params;
+  const headerRowNumber = 4;
+  const colCount = MEMBER_SUMMARY_EXCEL_HEADERS.length;
+
+  const ws = wb.addWorksheet(MONTHLY_CLOSING_SHEET_MEMBERS, {
+    views: [{ state: 'frozen', ySplit: headerRowNumber, showGridLines: true }],
+  });
+
+  ws.columns = [
+    { width: 6 },
+    { width: 16 },
+    { width: 30 },
+    { width: 18 },
+    { width: 16 },
+    { width: 16 },
+    { width: 16 },
+    { width: 16 },
+    { width: 18 },
+    { width: 18 },
+    { width: 18 },
+    { width: 18 },
+    { width: 18 },
+  ];
+
+  // Baris 1-2: Judul Periode
+  const titleRow = ws.addRow(['RINCIAN POSISI KEUANGAN & KONTRIBUSI SHU PER ANGGOTA']);
+  ws.mergeCells(titleRow.number, 1, titleRow.number, colCount);
+  titleRow.height = 24;
+  titleRow.font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  titleRow.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  const subtitleRow = ws.addRow([
+    `${namaKoperasi.toUpperCase()} — Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate} | Status: ${statusLabel}`,
+  ]);
+  ws.mergeCells(subtitleRow.number, 1, subtitleRow.number, colCount);
+  subtitleRow.height = 18;
+  subtitleRow.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF475569' } };
+  subtitleRow.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  // Baris 3: Spacer
+  ws.addRow([]);
+
+  // Baris 4: Header 13 kolom (frozen)
+  const headerRow = ws.addRow([...MEMBER_SUMMARY_EXCEL_HEADERS]);
+  styleTableHeaderRow(headerRow, colCount);
+  headerRow.height = 26;
+
+  const totals = {
+    pokok: 0,
+    wajib: 0,
+    belanja: 0,
+    lebaran: 0,
+    savingsTotal: 0,
+    loan: 0,
+    storeCredit: 0,
+    ytdShopping: 0,
+    ytdLoanMargin: 0,
+  };
+
+  memberRows.forEach((member, idx) => {
+    const pokok = toMoney(member.closingPokok);
+    const wajib = toMoney(member.closingWajib);
+    const belanja = toMoney(member.closingBelanja);
+    const lebaran = toMoney(member.closingLebaran);
+    const savingsTotal = toMoney(member.closingSavingsTotal);
+    const loan = toMoney(member.closingLoan);
+    const storeCredit = toMoney(member.closingStoreCredit);
+    const ytdShopping = toMoney(member.ytdShopping);
+    const ytdLoanMargin = toMoney(member.ytdLoanMargin);
+
+    totals.pokok += pokok;
+    totals.wajib += wajib;
+    totals.belanja += belanja;
+    totals.lebaran += lebaran;
+    totals.savingsTotal += savingsTotal;
+    totals.loan += loan;
+    totals.storeCredit += storeCredit;
+    totals.ytdShopping += ytdShopping;
+    totals.ytdLoanMargin += ytdLoanMargin;
+
+    const statusText =
+      member.memberStatus === 'RESIGNED' ? 'Keluar / Kliring' : 'Aktif';
+
+    const row = ws.addRow([
+      idx + 1,
+      String(member.memberNrp || ''),
+      String(member.memberName || ''),
+      statusText,
+      pokok,
+      wajib,
+      belanja,
+      lebaran,
+      savingsTotal,
+      loan,
+      storeCredit,
+      ytdShopping,
+      ytdLoanMargin,
+    ]);
+
+    row.height = 20;
+    row.font = { name: 'Calibri', size: 10 };
+
+    row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+    row.getCell(1).numFmt = '#,##0';
+    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
+    row.getCell(2).numFmt = '@';
+    row.getCell(3).alignment = { horizontal: 'left', vertical: 'middle' };
+    row.getCell(4).alignment = { horizontal: 'center', vertical: 'middle' };
+    if (member.memberStatus === 'RESIGNED') {
+      row.getCell(4).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FFB45309' },
+      };
+    }
+
+    for (let col = 5; col <= colCount; col++) {
+      const cell = row.getCell(col);
+      cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      cell.numFmt = '#,##0';
+    }
+    row.getCell(9).font = { name: 'Calibri', size: 10, bold: true };
+
+    applyRowBorders(row, colCount);
+  });
+
+  // Baris penutup TOTAL SELURUH ANGGOTA
+  const totalRow = ws.addRow([
+    'TOTAL SELURUH ANGGOTA',
+    '',
+    '',
+    '',
+    totals.pokok,
+    totals.wajib,
+    totals.belanja,
+    totals.lebaran,
+    totals.savingsTotal,
+    totals.loan,
+    totals.storeCredit,
+    totals.ytdShopping,
+    totals.ytdLoanMargin,
+  ]);
+
+  ws.mergeCells(totalRow.number, 1, totalRow.number, 4);
+  totalRow.height = 22;
+  totalRow.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+  totalRow.getCell(1).alignment = { horizontal: 'right', vertical: 'middle' };
+
+  for (let col = 1; col <= colCount; col++) {
+    const cell = totalRow.getCell(col);
+    cell.fill = TOTAL_ROW_FILL;
+    if (col >= 5) {
+      cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      cell.numFmt = '#,##0';
+    }
+  }
+  applyRowBorders(totalRow, colCount, TOTAL_BORDER);
+}
+
+/**
+ * Mengekspor Rekap Akhir Bulan & Rincian Per Anggota menjadi workbook Excel (.xlsx)
+ * multi-sheet ('Ringkasan Neraca & SHU' dan 'Rincian Per Anggota') via dynamic import exceljs.
+ */
+export async function exportMonthlyClosingExcel(
+  params: ExportMonthlyClosingExcelParams
+): Promise<ExcelJSType.Workbook> {
+  const {
+    snapshot,
+    record,
+    memberSummaries,
+    profile,
+    minutesNumber,
+    meetingDate,
+    attendees,
+    evaluationNotes,
+    autoSave = true,
+  } = params;
+
+  const ExcelJS = (await import('exceljs')).default;
+  const wb: ExcelJSType.Workbook = new ExcelJS.Workbook();
+  wb.creator = 'SIMKOP Enterprise';
+  wb.created = new Date();
+
+  const namaKoperasi =
+    profile?.nama_koperasi || DEFAULT_KOPERASI_PROFILE.nama_koperasi;
+  const alamat = profile?.alamat || DEFAULT_KOPERASI_PROFILE.alamat;
+  const telepon = profile?.telepon || DEFAULT_KOPERASI_PROFILE.telepon;
+  const monthName = getMonthNameId(snapshot.periodMonth);
+  const statusLabel = record
+    ? 'DISAHKAN (SOFT ARCHIVE)'
+    : 'DRAFT PRATINJAU';
+  const effectiveMinutesNo = minutesNumber ?? record?.minutes_number ?? '-';
+  const effectiveMeetingDate = meetingDate ?? record?.meeting_date ?? '-';
+  const effectiveAttendees = attendees ?? record?.attendees ?? '-';
+  const effectiveNotes =
+    evaluationNotes ??
+    record?.evaluation_notes ??
+    'Tidak ada catatan tambahan rapat evaluasi bulanan.';
+
+  buildSummarySheet(wb, {
+    snapshot,
+    namaKoperasi,
+    alamat,
+    telepon,
+    monthName,
+    statusLabel,
+    effectiveMinutesNo,
+    effectiveMeetingDate,
+    effectiveAttendees,
+    effectiveNotes,
+  });
+
+  const rows = memberSummaries ?? snapshot.memberSummaries ?? [];
+  buildMembersSheet(wb, {
+    snapshot,
+    memberRows: rows,
+    namaKoperasi,
+    monthName,
+    statusLabel,
+  });
+
+  if (autoSave !== false) {
+    const mm = String(snapshot.periodMonth).padStart(2, '0');
+    await triggerWorkbookDownload(
+      wb,
+      `Rekap-Akhir-Bulan-${snapshot.fiscalYear}-${mm}.xlsx`
+    );
+  }
+
+  return wb;
+}
