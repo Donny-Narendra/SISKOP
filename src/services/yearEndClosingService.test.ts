@@ -369,6 +369,7 @@ describe('yearEndClosingService — Preview & 1-Click Execution Integration', ()
     expect(preview.memberDepositorPool).toBe(1_500_000);
     expect(preview.memberShuTotal).toBe(3_300_000);
     expect(preview.memberRows).toHaveLength(2);
+    expect(preview.memberSnapshotSource).toEqual({ source: 'live_recalculation' });
     expect(preview.postShuCashBalance).toBe(38_000_000 - 3_300_000);
   });
 
@@ -607,5 +608,223 @@ describe('yearEndClosingService — Preview & 1-Click Execution Integration', ()
     await expect(
       executeYearEndClosing(2026, createDefaultRatSettings(2026))
     ).rejects.toThrow(/sudah berstatus CLOSED/i);
+  });
+
+  it('prefers December monthly_member_summaries over partial months, excludes RESIGNED, and maps Jasa Modal + Jasa Usaha (ytd_shopping + ytd_loan_margin)', async () => {
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'fiscal_year_closings') {
+        return createChain({ data: null, error: null });
+      }
+      if (table === 'rat_shu_settings') {
+        return createChain({ data: null, error: null });
+      }
+      if (table === 'cash_flow') {
+        return createChain({
+          data: [
+            { id: 'cf-1', direction: 'in', amount: 50_000_000, category: 'SALDO_AWAL_SIMPANAN', created_at: '2026-01-01T00:00:00Z' },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'sales') {
+        return createChain({
+          data: [
+            { id: 's-1', member_id: 'm-1', total_amount: 20_000_000, paid_cash: 20_000_000, paid_credit: 0, sale_status: 'completed', created_at: '2026-05-01T00:00:00Z' },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'sale_items') {
+        return createChain({ data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 10 }], error: null });
+      }
+      if (table === 'products') {
+        return createChain({ data: [{ id: 'p-1', buy_price: 1_000_000 }], error: null }); // Net SHU 10M
+      }
+      if (table === 'anggota') {
+        return createChain({
+          data: [
+            { id: 'm-1', nrp: '001', nama: 'Budi Santoso', tanggal_lahir: '1985-04-12', status: 'aktif', membership_status: 'ACTIVE' },
+            { id: 'm-2', nrp: '002', nama: 'Ani Wijaya', tanggal_lahir: '1990-08-20', status: 'aktif', membership_status: 'ACTIVE' },
+            { id: 'm-3', nrp: '003', nama: 'Mantan Anggota', status: 'nonaktif', membership_status: 'RESIGNED' },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'monthly_closings') {
+        return createChain({
+          data: [
+            { id: 'mc-10', fiscal_year: 2026, period_month: 10, cutoff_date: '2026-10-31', closing_cash_balance: 40_000_000 },
+            { id: 'mc-12', fiscal_year: 2026, period_month: 12, cutoff_date: '2026-12-31', closing_cash_balance: 50_000_000 },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'monthly_member_summaries') {
+        return createChain({
+          data: [
+            {
+              id: 'mms-10-1',
+              fiscal_year: 2026,
+              period_month: 10,
+              member_id: 'm-1',
+              member_nrp: '001',
+              member_name: 'Budi Santoso',
+              member_status: 'ACTIVE',
+              closing_savings_total: 10_000_000,
+              ytd_shopping: 1_000_000,
+              ytd_loan_margin: 500_000,
+            },
+            {
+              id: 'mms-12-1',
+              fiscal_year: 2026,
+              period_month: 12,
+              member_id: 'm-1',
+              member_nrp: '001',
+              member_name: 'Budi Santoso',
+              member_status: 'ACTIVE',
+              closing_savings_total: 30_000_000,
+              ytd_shopping: 6_000_000,
+              ytd_loan_margin: 2_000_000,
+            },
+            {
+              id: 'mms-12-2',
+              fiscal_year: 2026,
+              period_month: 12,
+              member_id: 'm-2',
+              member_nrp: '002',
+              member_name: 'Ani Wijaya',
+              member_status: 'ACTIVE',
+              closing_savings_total: 10_000_000,
+              ytd_shopping: 1_500_000,
+              ytd_loan_margin: 500_000,
+            },
+            {
+              id: 'mms-12-3',
+              fiscal_year: 2026,
+              period_month: 12,
+              member_id: 'm-3',
+              member_nrp: '003',
+              member_name: 'Mantan Anggota',
+              member_status: 'RESIGNED',
+              closing_savings_total: 5_000_000,
+              ytd_shopping: 4_000_000,
+              ytd_loan_margin: 1_000_000,
+            },
+          ],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    });
+
+    const preview = await computeYearEndPreview(2026);
+
+    expect(preview.memberSnapshotSource).toEqual({
+      source: 'monthly_member_summaries',
+      fiscalYear: 2026,
+      periodMonth: 12,
+      cutoffDate: '2026-12-31',
+    });
+    expect(preview.memberRows).toHaveLength(2);
+    expect(preview.memberRows.find((r) => r.memberId === 'm-3')).toBeUndefined();
+
+    const budi = preview.memberRows.find((r) => r.memberId === 'm-1')!;
+    const ani = preview.memberRows.find((r) => r.memberId === 'm-2')!;
+    expect(budi.tanggal_lahir).toBe('1985-04-12');
+    expect(budi.totalSavingsContribution).toBe(30_000_000);
+    expect(budi.totalTransactionContribution).toBe(8_000_000); // 6M + 2M
+    expect(ani.totalSavingsContribution).toBe(10_000_000);
+    expect(ani.totalTransactionContribution).toBe(2_000_000); // 1.5M + 0.5M
+    expect(preview.totalAllMembersSavings).toBe(40_000_000);
+    expect(preview.totalAllMembersTransactions).toBe(10_000_000);
+  });
+
+  it('uses latest partial-year monthly_member_summaries (e.g. October) when December is not yet approved', async () => {
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'fiscal_year_closings') {
+        return createChain({ data: null, error: null });
+      }
+      if (table === 'rat_shu_settings') {
+        return createChain({ data: null, error: null });
+      }
+      if (table === 'anggota') {
+        return createChain({
+          data: [
+            { id: 'm-1', nrp: '001', nama: 'Budi Santoso', status: 'aktif', membership_status: 'ACTIVE' },
+            { id: 'm-2', nrp: '002', nama: 'Ani Wijaya', status: 'aktif', membership_status: 'ACTIVE' },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'monthly_closings') {
+        return createChain({
+          data: [
+            { id: 'mc-8', fiscal_year: 2026, period_month: 8, cutoff_date: '2026-08-31' },
+            { id: 'mc-10', fiscal_year: 2026, period_month: 10, cutoff_date: '2026-10-31' },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'monthly_member_summaries') {
+        return createChain({
+          data: [
+            {
+              id: 'mms-8-1',
+              fiscal_year: 2026,
+              period_month: 8,
+              member_id: 'm-1',
+              member_nrp: '001',
+              member_name: 'Budi Santoso',
+              member_status: 'ACTIVE',
+              closing_savings_total: 12_000_000,
+              ytd_shopping: 2_000_000,
+              ytd_loan_margin: 300_000,
+            },
+            {
+              id: 'mms-10-1',
+              fiscal_year: 2026,
+              period_month: 10,
+              member_id: 'm-1',
+              member_nrp: '001',
+              member_name: 'Budi Santoso',
+              member_status: 'ACTIVE',
+              closing_savings_total: 22_000_000,
+              ytd_shopping: 4_500_000,
+              ytd_loan_margin: 750_000,
+            },
+            {
+              id: 'mms-10-2',
+              fiscal_year: 2026,
+              period_month: 10,
+              member_id: 'm-2',
+              member_nrp: '002',
+              member_name: 'Ani Wijaya',
+              member_status: 'ACTIVE',
+              closing_savings_total: 18_000_000,
+              ytd_shopping: 3_000_000,
+              ytd_loan_margin: 250_000,
+            },
+          ],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    });
+
+    const preview = await computeYearEndPreview(2026);
+
+    expect(preview.memberSnapshotSource).toEqual({
+      source: 'monthly_member_summaries',
+      fiscalYear: 2026,
+      periodMonth: 10,
+      cutoffDate: '2026-10-31',
+    });
+    expect(preview.memberRows).toHaveLength(2);
+    const budi = preview.memberRows.find((r) => r.memberId === 'm-1')!;
+    const ani = preview.memberRows.find((r) => r.memberId === 'm-2')!;
+    expect(budi.totalSavingsContribution).toBe(22_000_000);
+    expect(budi.totalTransactionContribution).toBe(5_250_000);
+    expect(ani.totalSavingsContribution).toBe(18_000_000);
+    expect(ani.totalTransactionContribution).toBe(3_250_000);
   });
 });
