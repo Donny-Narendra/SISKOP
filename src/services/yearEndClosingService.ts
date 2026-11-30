@@ -3,6 +3,10 @@ import { calculateRepaymentPortions } from './loanService';
 import { normalizeDepositTypeCode } from './savingsRateService';
 import { deduplicateClearanceRowsInMemory } from '../utils/clearanceCashFlowFormat';
 import { isPosCashSaleCategory } from '../utils/posCashFlowFormat';
+import {
+  getMonthlyClosingsByYear,
+  getMonthlyMemberSummaries,
+} from './monthlyClosingService';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 
@@ -140,6 +144,12 @@ export interface YearEndClosingPreview {
   totalAllMembersSavings: number;
   totalAllMembersTransactions: number;
   memberRows: MemberShuPreviewRow[];
+  memberSnapshotSource?: {
+    source: 'monthly_member_summaries' | 'live_recalculation';
+    fiscalYear?: number;
+    periodMonth?: number;
+    cutoffDate?: string;
+  };
 }
 
 export interface ExecuteYearEndClosingResult {
@@ -1384,22 +1394,87 @@ export async function computeYearEndPreview(
   const grossProfit = grossSales - cogs;
   const netShuAmount = grossProfit + goodsFinancingMargin - opex;
 
-  // 6. Rincian Hak SHU per Anggota Aktif
-  const memberInputs: MemberContributionInput[] = activeMembers.map((m: any) => {
-    const mId = String(m.id);
-    const borrowerContribution =
-      totalLoanRepaymentsInYear > 0
-        ? memberLoanRepaymentMap.get(mId) || 0
-        : (memberPosSalesMap.get(mId) || 0) + (memberMarginMap.get(mId) || 0);
-    return {
-      memberId: mId,
-      nrp: String(m.nrp || ''),
-      nama: String(m.nama || ''),
-      tanggal_lahir: m.tanggal_lahir ?? null,
-      totalSavingsContribution: memberSavingsMap.get(mId) || 0,
-      totalTransactionContribution: borrowerContribution,
+  // 6. Rincian Hak SHU per Anggota Aktif (prioritas snapshot monthly_member_summaries bulan disahkan terakhir)
+  const anggotaMap = new Map<string, any>();
+  for (const m of anggotaRows || []) {
+    if (m?.id) anggotaMap.set(String(m.id), m);
+  }
+
+  let memberSnapshotSource: YearEndClosingPreview['memberSnapshotSource'] = {
+    source: 'live_recalculation',
+  };
+  let memberInputs: MemberContributionInput[] = [];
+
+  try {
+    const yearlyClosings = await getMonthlyClosingsByYear(fiscalYear);
+    const validClosings = Array.isArray(yearlyClosings) ? yearlyClosings : [];
+    const refClosing =
+      validClosings.find((c) => Number(c?.period_month) === 12) ??
+      (validClosings.length > 0
+        ? [...validClosings].sort((a, b) => b.period_month - a.period_month)[0]
+        : null);
+
+    if (refClosing && Number.isFinite(refClosing.period_month)) {
+      const rawSnapshots = await getMonthlyMemberSummaries(fiscalYear, refClosing.period_month);
+      const memberSnapshots = Array.isArray(rawSnapshots) ? rawSnapshots : [];
+      const hasAnggotaRows = (anggotaRows || []).length > 0;
+      const activeSnapshots = memberSnapshots.filter(
+        (r) =>
+          r.member_status === 'ACTIVE' &&
+          (!hasAnggotaRows || activeMemberIds.has(String(r.member_id)))
+      );
+
+      if (activeSnapshots.length > 0) {
+        memberInputs = activeSnapshots.map((r) => {
+          const mId = String(r.member_id);
+          const meta = anggotaMap.get(mId);
+          return {
+            memberId: mId,
+            nrp: String(r.member_nrp || meta?.nrp || ''),
+            nama: String(r.member_name || meta?.nama || ''),
+            tanggal_lahir: meta?.tanggal_lahir ?? null,
+            totalSavingsContribution: Math.max(
+              0,
+              Math.round(Number(r.closing_savings_total || 0))
+            ),
+            totalTransactionContribution: Math.max(
+              0,
+              Math.round(Number(r.ytd_shopping || 0) + Number(r.ytd_loan_margin || 0))
+            ),
+          };
+        });
+        memberSnapshotSource = {
+          source: 'monthly_member_summaries',
+          fiscalYear,
+          periodMonth: refClosing.period_month,
+          cutoffDate: refClosing.cutoff_date,
+        };
+      }
+    }
+  } catch {
+    // Fallback mulus ke kalkulasi live bila snapshot/arsip belum tersedia
+  }
+
+  if (memberInputs.length === 0) {
+    memberInputs = activeMembers.map((m: any) => {
+      const mId = String(m.id);
+      const borrowerContribution =
+        totalLoanRepaymentsInYear > 0
+          ? memberLoanRepaymentMap.get(mId) || 0
+          : (memberPosSalesMap.get(mId) || 0) + (memberMarginMap.get(mId) || 0);
+      return {
+        memberId: mId,
+        nrp: String(m.nrp || ''),
+        nama: String(m.nama || ''),
+        tanggal_lahir: m.tanggal_lahir ?? null,
+        totalSavingsContribution: memberSavingsMap.get(mId) || 0,
+        totalTransactionContribution: borrowerContribution,
+      };
+    });
+    memberSnapshotSource = {
+      source: 'live_recalculation',
     };
-  });
+  }
 
   const basePreview: YearEndClosingPreview = {
     fiscalYear,
@@ -1439,6 +1514,7 @@ export async function computeYearEndPreview(
       jasaUsahaAmount: 0,
       totalShuReceived: 0,
     })),
+    memberSnapshotSource,
   };
 
   // Pastikan yearStartIso tercatat konsisten untuk audit boundary

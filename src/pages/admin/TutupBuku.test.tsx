@@ -1,15 +1,20 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi } from 'vitest';
-import TutupBuku from './TutupBuku';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import TutupBuku, { exportMonthlyArchiveRowPdf } from './TutupBuku';
 import {
   createDefaultRatSettings,
   type YearEndClosingPreview,
 } from '../../services/yearEndClosingService';
 import {
+  calculateMonthlySnapshot,
+  getMonthlyMemberSummaries,
   MONTH_NAMES_ID,
   type MonthlyClosingRecord,
+  type MonthlyMemberSummaryRecord,
 } from '../../services/monthlyClosingService';
+import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+import { getKoperasiProfile } from '../../services/settingsService';
 
 vi.mock('../../components/layout/AdminLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => (
@@ -24,6 +29,33 @@ vi.mock('../../context/FeedbackContext', () => ({
     showAlert: vi.fn(),
   }),
 }));
+
+vi.mock('../../services/settingsService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/settingsService')>();
+  return {
+    ...actual,
+    getKoperasiProfile: vi.fn().mockResolvedValue(actual.DEFAULT_KOPERASI_PROFILE),
+  };
+});
+
+vi.mock('../../services/monthlyClosingService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/monthlyClosingService')>();
+  return {
+    ...actual,
+    getMonthlyMemberSummaries: vi.fn(actual.getMonthlyMemberSummaries),
+    calculateMonthlySnapshot: vi.fn(actual.calculateMonthlySnapshot),
+  };
+});
+
+vi.mock('../../utils/monthlyClosingPdfExporter', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/monthlyClosingPdfExporter')>();
+  return {
+    ...actual,
+    exportMonthlyClosingPdf: vi.fn((params) =>
+      actual.exportMonthlyClosingPdf({ ...params, autoSave: false })
+    ),
+  };
+});
 
 const samplePreview: YearEndClosingPreview = {
   fiscalYear: 2026,
@@ -256,5 +288,306 @@ describe('TutupBuku Page Component (SSR)', () => {
 
     expect(fullHtml).toContain('12 / 12 Bulan Lengkap Disahkan');
     expect(fullHtml).not.toContain('Belum Direkap');
+  });
+
+  it('renders memberSnapshotSource badges for Final (December), Partial (October), and Live fallback', () => {
+    const finalHtml = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={{
+          ...samplePreview,
+          memberSnapshotSource: {
+            source: 'monthly_member_summaries',
+            fiscalYear: 2026,
+            periodMonth: 12,
+            cutoffDate: '2026-12-31',
+          },
+        }}
+      />
+    );
+    expect(finalHtml).toContain('data-testid="shu-member-snapshot-badge"');
+    expect(finalHtml).toContain('Basis SHU: Snapshot Desember 2026 (Final)');
+    expect(finalHtml).toContain('bg-emerald-50');
+
+    const partialHtml = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={{
+          ...samplePreview,
+          memberSnapshotSource: {
+            source: 'monthly_member_summaries',
+            fiscalYear: 2026,
+            periodMonth: 10,
+            cutoffDate: '2026-10-31',
+          },
+        }}
+      />
+    );
+    expect(partialHtml).toContain('data-testid="shu-member-snapshot-badge"');
+    expect(partialHtml).toContain(
+      'Basis SHU: Snapshot Oktober 2026 (Parsial — Desember belum disahkan)'
+    );
+    expect(partialHtml).toContain('bg-amber-50');
+
+    const liveHtml = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={{
+          ...samplePreview,
+          memberSnapshotSource: {
+            source: 'live_recalculation',
+          },
+        }}
+      />
+    );
+    expect(liveHtml).toContain('data-testid="shu-member-snapshot-badge"');
+    expect(liveHtml).toContain('Basis SHU: Kalkulasi Live (Belum ada arsip bulanan)');
+    expect(liveHtml).toContain('bg-slate-100');
+  });
+});
+
+describe('exportMonthlyArchiveRowPdf helper', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('fetches monthly_member_summaries and forwards memberSummaries to exportMonthlyClosingPdf', async () => {
+    const rec: MonthlyClosingRecord = {
+      id: 'mc-2026-12',
+      fiscal_year: 2026,
+      period_month: 12,
+      cutoff_date: '2026-12-31',
+      opening_cash_balance: 50_000_000,
+      monthly_cash_in: 12_000_000,
+      monthly_cash_out: 4_000_000,
+      closing_cash_balance: 58_000_000,
+      total_savings_balance: 40_000_000,
+      savings_pokok: 10_000_000,
+      savings_wajib: 20_000_000,
+      savings_belanja: 7_000_000,
+      savings_lebaran: 3_000_000,
+      active_loan_count: 2,
+      total_loan_receivable: 15_000_000,
+      total_store_credit_receivable: 2_000_000,
+      inventory_valuation: 18_000_000,
+      monthly_revenue: 9_000_000,
+      monthly_cogs: 6_000_000,
+      monthly_financing_margin: 500_000,
+      monthly_opname_impact: 0,
+      monthly_opex: 1_000_000,
+      monthly_net_shu: 2_500_000,
+      ytd_revenue: 90_000_000,
+      ytd_cogs: 60_000_000,
+      ytd_financing_margin: 5_000_000,
+      ytd_opname_impact: 0,
+      ytd_opex: 10_000_000,
+      ytd_net_shu: 25_000_000,
+      minutes_number: 'BA-EVAL/2026/12',
+      meeting_date: '2026-12-31',
+      attendees: 'Ketua, Bendahara',
+      evaluation_notes: 'Tutup buku Desember',
+      approved_by: 'admin-1',
+      approved_at: '2026-12-31T15:00:00Z',
+      updated_at: '2026-12-31T15:00:00Z',
+    };
+
+    const archivedSummary: MonthlyMemberSummaryRecord = {
+      id: 'mms-1',
+      monthly_closing_id: 'mc-2026-12',
+      fiscal_year: 2026,
+      period_month: 12,
+      member_id: 'm-1',
+      member_nrp: '000101',
+      member_name: 'Budi Santoso',
+      member_status: 'ACTIVE',
+      opening_pokok: 10_000_000,
+      in_pokok: 0,
+      out_pokok: 0,
+      closing_pokok: 10_000_000,
+      opening_wajib: 19_000_000,
+      in_wajib: 1_000_000,
+      out_wajib: 0,
+      closing_wajib: 20_000_000,
+      opening_belanja: 7_000_000,
+      in_belanja: 0,
+      out_belanja: 0,
+      closing_belanja: 7_000_000,
+      opening_lebaran: 3_000_000,
+      in_lebaran: 0,
+      out_lebaran: 0,
+      closing_lebaran: 3_000_000,
+      closing_savings_total: 40_000_000,
+      opening_loan: 16_000_000,
+      new_loan: 0,
+      paid_loan: 1_000_000,
+      closing_loan: 15_000_000,
+      opening_store_credit: 2_000_000,
+      new_store_credit: 0,
+      paid_store_credit: 0,
+      closing_store_credit: 2_000_000,
+      monthly_shopping: 500_000,
+      ytd_shopping: 6_000_000,
+      monthly_loan_margin: 100_000,
+      ytd_loan_margin: 1_200_000,
+      created_at: '2026-12-31T15:00:00Z',
+      updated_at: '2026-12-31T15:00:00Z',
+    };
+
+    vi.mocked(getMonthlyMemberSummaries).mockResolvedValueOnce([archivedSummary]);
+
+    const pdf = await exportMonthlyArchiveRowPdf(rec);
+
+    expect(getKoperasiProfile).toHaveBeenCalledTimes(1);
+    expect(getMonthlyMemberSummaries).toHaveBeenCalledWith(2026, 12);
+    expect(calculateMonthlySnapshot).not.toHaveBeenCalled();
+    expect(exportMonthlyClosingPdf).toHaveBeenCalledWith(
+      expect.objectContaining({
+        record: rec,
+        autoSave: true,
+        memberSummaries: [
+          expect.objectContaining({
+            memberId: 'm-1',
+            memberNrp: '000101',
+            memberName: 'Budi Santoso',
+            closingSavingsTotal: 40_000_000,
+            closingLoan: 15_000_000,
+            closingStoreCredit: 2_000_000,
+          }),
+        ],
+        snapshot: expect.objectContaining({
+          fiscalYear: 2026,
+          periodMonth: 12,
+          ytdRevenue: 90_000_000,
+          ytdNetShu: 25_000_000,
+        }),
+      })
+    );
+    // Page 1 (Portrait) + Page 2+ (Landscape member attachment)
+    expect(pdf.getNumberOfPages()).toBeGreaterThanOrEqual(2);
+  });
+
+  it('falls back to calculateMonthlySnapshot when archive is legacy or monthly_member_summaries is empty', async () => {
+    const legacyRec: MonthlyClosingRecord = {
+      id: 'mc-legacy-05',
+      fiscal_year: 2026,
+      period_month: 5,
+      cutoff_date: '2026-05-31',
+      opening_cash_balance: 30_000_000,
+      monthly_cash_in: 5_000_000,
+      monthly_cash_out: 2_000_000,
+      closing_cash_balance: 33_000_000,
+      total_savings_balance: 25_000_000,
+      savings_pokok: 5_000_000,
+      savings_wajib: 15_000_000,
+      savings_belanja: 3_000_000,
+      savings_lebaran: 2_000_000,
+      active_loan_count: 1,
+      total_loan_receivable: 10_000_000,
+      total_store_credit_receivable: 1_000_000,
+      inventory_valuation: 12_000_000,
+      monthly_revenue: 4_000_000,
+      monthly_cogs: 2_500_000,
+      monthly_financing_margin: 200_000,
+      monthly_opex: 500_000,
+      monthly_net_shu: 1_200_000,
+      ytd_net_shu: 6_000_000,
+      minutes_number: 'BA-EVAL/2026/05',
+      meeting_date: '2026-05-31',
+      attendees: 'Ketua',
+      evaluation_notes: 'Legacy record',
+      approved_by: 'admin-1',
+      approved_at: '2026-05-31T15:00:00Z',
+      updated_at: '2026-05-31T15:00:00Z',
+    };
+
+    const fallbackMemberRows = [
+      {
+        memberId: 'm-2',
+        memberNrp: '000202',
+        memberName: 'Ani Wijaya',
+        memberStatus: 'ACTIVE' as const,
+        openingPokok: 5_000_000,
+        inPokok: 0,
+        outPokok: 0,
+        closingPokok: 5_000_000,
+        openingWajib: 15_000_000,
+        inWajib: 0,
+        outWajib: 0,
+        closingWajib: 15_000_000,
+        openingBelanja: 3_000_000,
+        inBelanja: 0,
+        outBelanja: 0,
+        closingBelanja: 3_000_000,
+        openingLebaran: 2_000_000,
+        inLebaran: 0,
+        outLebaran: 0,
+        closingLebaran: 2_000_000,
+        closingSavingsTotal: 25_000_000,
+        openingLoan: 10_000_000,
+        newLoan: 0,
+        paidLoan: 0,
+        closingLoan: 10_000_000,
+        openingStoreCredit: 1_000_000,
+        newStoreCredit: 0,
+        paidStoreCredit: 0,
+        closingStoreCredit: 1_000_000,
+        monthlyShopping: 400_000,
+        ytdShopping: 2_000_000,
+        monthlyLoanMargin: 50_000,
+        ytdLoanMargin: 250_000,
+      },
+    ];
+
+    vi.mocked(getMonthlyMemberSummaries).mockResolvedValueOnce([]);
+    vi.mocked(calculateMonthlySnapshot).mockResolvedValueOnce({
+      fiscalYear: 2026,
+      periodMonth: 5,
+      cutoffDate: '2026-05-31',
+      openingCashBalance: 30_000_000,
+      monthlyCashIn: 5_000_000,
+      monthlyCashOut: 2_000_000,
+      closingCashBalance: 33_000_000,
+      totalSavingsBalance: 25_000_000,
+      savingsPokok: 5_000_000,
+      savingsWajib: 15_000_000,
+      savingsBelanja: 3_000_000,
+      savingsLebaran: 2_000_000,
+      activeLoanCount: 1,
+      totalLoanReceivable: 10_000_000,
+      totalStoreCreditReceivable: 1_000_000,
+      inventoryValuation: 12_000_000,
+      monthlyRevenue: 4_000_000,
+      monthlyCogs: 2_500_000,
+      monthlyGrossProfit: 1_500_000,
+      monthlyFinancingMargin: 200_000,
+      monthlyOpnameImpact: 0,
+      monthlyOpex: 500_000,
+      monthlyNetShu: 1_200_000,
+      ytdRevenue: 20_000_000,
+      ytdCogs: 12_500_000,
+      ytdGrossProfit: 7_500_000,
+      ytdFinancingMargin: 1_000_000,
+      ytdOpnameImpact: 0,
+      ytdOpex: 2_500_000,
+      ytdNetShu: 6_000_000,
+      memberSummaries: fallbackMemberRows,
+    });
+
+    await exportMonthlyArchiveRowPdf(legacyRec, { nama_koperasi: 'KOP TEST' });
+
+    expect(getKoperasiProfile).not.toHaveBeenCalled();
+    expect(getMonthlyMemberSummaries).toHaveBeenCalledWith(2026, 5);
+    expect(calculateMonthlySnapshot).toHaveBeenCalledWith(2026, 5);
+    expect(exportMonthlyClosingPdf).toHaveBeenCalledWith(
+      expect.objectContaining({
+        record: legacyRec,
+        profile: { nama_koperasi: 'KOP TEST' },
+        memberSummaries: fallbackMemberRows,
+        autoSave: true,
+      })
+    );
   });
 });
