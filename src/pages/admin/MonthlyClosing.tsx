@@ -24,6 +24,7 @@ import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getKoperasiProfile } from '../../services/settingsService';
 import {
+  buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
   getMonthNameId,
   getMonthlyClosingsByYear,
@@ -124,6 +125,95 @@ export function filterAndSummarizeMemberRows(
     allTotals: summarizeMemberBreakdown(safeRows),
     filteredTotals: summarizeMemberBreakdown(filteredRows),
   };
+}
+
+export interface PrintCurrentMonthlyPdfParams {
+  snapshot: MonthlyClosingSnapshot;
+  record?: MonthlyClosingRecord | null;
+  memberSummaries?: MonthlyMemberSummaryRow[];
+  minutesNumber?: string;
+  meetingDate?: string;
+  attendees?: string;
+  evaluationNotes?: string;
+}
+
+/**
+ * Mengekspor PDF Berita Acara bulan terpilih beserta lampiran posisi per anggota
+ * dari snapshot identik agar Halaman 1 dan Halaman 2+ tetap konsisten.
+ */
+export async function printCurrentMonthlyPdf({
+  snapshot,
+  record,
+  memberSummaries,
+  minutesNumber,
+  meetingDate,
+  attendees,
+  evaluationNotes,
+}: PrintCurrentMonthlyPdfParams): Promise<void> {
+  const profile = await getKoperasiProfile().catch(() => undefined);
+  const resolvedSummaries = snapshot.memberSummaries ?? memberSummaries ?? [];
+  exportMonthlyClosingPdf({
+    snapshot,
+    record,
+    memberSummaries: resolvedSummaries,
+    profile,
+    minutesNumber,
+    meetingDate,
+    attendees,
+    evaluationNotes,
+    autoSave: true,
+  });
+}
+
+export interface DownloadMonthlyRowPdfParams {
+  rec: MonthlyClosingRecord;
+  currentPeriodMonth?: number;
+  currentSnapshot?: MonthlyClosingSnapshot | null;
+}
+
+/**
+ * Memuat arsip member summaries (atau fallback ke snapshot perhitungan ulang) untuk
+ * baris arsip bulanan tertentu lalu mengekspor PDF Berita Acara beserta lampiran anggota.
+ */
+export async function downloadMonthlyRowPdf({
+  rec,
+  currentPeriodMonth,
+  currentSnapshot,
+}: DownloadMonthlyRowPdfParams): Promise<void> {
+  const useCurrentSnapshot =
+    Boolean(currentSnapshot) &&
+    currentPeriodMonth === rec.period_month &&
+    currentSnapshot?.fiscalYear === rec.fiscal_year;
+
+  const [profile, rowSnapshot, archivedMembers] = await Promise.all([
+    getKoperasiProfile().catch(() => undefined),
+    useCurrentSnapshot && currentSnapshot
+      ? Promise.resolve(currentSnapshot)
+      : calculateMonthlySnapshot(rec.fiscal_year, rec.period_month),
+    getMonthlyMemberSummaries(rec.fiscal_year, rec.period_month).catch(() => []),
+  ]);
+
+  let pdfSnapshot: MonthlyClosingSnapshot;
+  let memberSummaries: MonthlyMemberSummaryRow[];
+
+  if (archivedMembers.length > 0 && rec.ytd_revenue !== undefined) {
+    memberSummaries = archivedMembers.map(toMonthlyMemberSummaryRow);
+    pdfSnapshot = buildSnapshotFromClosingRecord(rec, memberSummaries);
+  } else {
+    pdfSnapshot = rowSnapshot;
+    memberSummaries =
+      archivedMembers.length > 0
+        ? archivedMembers.map(toMonthlyMemberSummaryRow)
+        : rowSnapshot.memberSummaries ?? [];
+  }
+
+  exportMonthlyClosingPdf({
+    snapshot: pdfSnapshot,
+    record: rec,
+    memberSummaries,
+    profile,
+    autoSave: true,
+  });
 }
 
 const formatRp = (n: number): string =>
@@ -434,16 +524,14 @@ function MonthlyClosingContent({
   const handlePrintCurrentPdf = async () => {
     if (!snapshot) return;
     try {
-      const profile = await getKoperasiProfile();
-      exportMonthlyClosingPdf({
+      await printCurrentMonthlyPdf({
         snapshot,
         record: currentRecord,
-        profile,
+        memberSummaries: activeMemberSummaries,
         minutesNumber,
         meetingDate,
         attendees,
         evaluationNotes,
-        autoSave: true,
       });
       showToast('Berita Acara Rekap Bulanan (PDF) berhasil diunduh.', 'success');
     } catch (err: any) {
@@ -454,18 +542,10 @@ function MonthlyClosingContent({
   const handleDownloadRowPdf = async (rec: MonthlyClosingRecord) => {
     setPrintingRowMonth(rec.period_month);
     try {
-      const [profile, rowSnapshot] = await Promise.all([
-        getKoperasiProfile(),
-        rec.period_month === periodMonth && snapshot
-          ? Promise.resolve(snapshot)
-          : calculateMonthlySnapshot(rec.fiscal_year, rec.period_month),
-      ]);
-
-      exportMonthlyClosingPdf({
-        snapshot: rowSnapshot,
-        record: rec,
-        profile,
-        autoSave: true,
+      await downloadMonthlyRowPdf({
+        rec,
+        currentPeriodMonth: periodMonth,
+        currentSnapshot: snapshot,
       });
       showToast(
         `Berita Acara ${getMonthNameId(rec.period_month)} ${rec.fiscal_year} berhasil diunduh.`,
