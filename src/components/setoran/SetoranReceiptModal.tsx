@@ -9,6 +9,7 @@ import {
   X,
   Banknote,
   Building2,
+  WalletCards,
 } from 'lucide-react';
 import { ReceiptPayload } from '../../services/setoranService';
 import { formatCurrency } from '../../utils/formatCurrency';
@@ -375,12 +376,14 @@ export const SetoranReceiptModal: React.FC<SetoranReceiptModalProps> = ({
                       : 'bg-emerald-50 text-emerald-800 border-emerald-200'
                   }`}
                 >
-                  {receipt.paymentMethod === 'transfer_bank' ? (
+                  {receipt.paymentMethod === 'potong_gaji' ? (
+                    <WalletCards className="w-3.5 h-3.5" />
+                  ) : receipt.paymentMethod === 'transfer_bank' ? (
                     <Building2 className="w-3.5 h-3.5" />
                   ) : (
                     <Banknote className="w-3.5 h-3.5" />
                   )}
-                  {receipt.paymentMethod === 'transfer_bank' ? 'TRANSFER BANK' : 'TUNAI'}
+                  {receipt.paymentMethodLabel.toUpperCase()}
                 </span>
                 <p className="text-[11px] font-mono text-slate-500 mt-1.5">
                   {receipt.receiptNo}

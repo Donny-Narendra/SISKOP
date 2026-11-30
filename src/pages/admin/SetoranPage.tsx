@@ -14,6 +14,7 @@ import {
   Square,
   UserCheck,
   Wallet,
+  WalletCards,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
@@ -24,6 +25,7 @@ import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
   calculateMemberCumulativeBills,
   FULL_MONTH_NAMES,
+  getSetoranPaymentMethodLabel,
   MemberBillingItem,
   MemberBillingSummary,
   processMemberPayment,
@@ -101,7 +103,7 @@ export const SetoranPage: React.FC = () => {
 
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
   const [payAmounts, setPayAmounts] = useState<Record<string, number>>({});
-  const [paymentMethod, setPaymentMethod] = useState<SetoranPaymentMethod>('tunai');
+  const [paymentMethod, setPaymentMethod] = useState<SetoranPaymentMethod>('potong_gaji');
 
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [cashierInfo, setCashierInfo] = useState<{ id: string | null; name: string }>({
@@ -316,6 +318,7 @@ export const SetoranPage: React.FC = () => {
       );
 
       await loadMemberBills(selectedMember, selectedYear, selectedMonth);
+      setPaymentMethod('potong_gaji');
     } catch (err: any) {
       showToast(
         `Gagal memproses pembayaran: ${err?.message || 'Terjadi kesalahan'}`,
@@ -863,12 +866,26 @@ export const SetoranPage: React.FC = () => {
                     </span>
                   </div>
 
-                  {/* Explicit Payment Method Selector: Tunai vs Transfer Bank */}
+                  {/* Explicit Payment Method Selector: Potong Gaji (default), Tunai, Transfer Bank */}
                   <div className="space-y-2">
                     <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
                       Metode Pembayaran
                     </label>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('potong_gaji')}
+                        aria-pressed={paymentMethod === 'potong_gaji'}
+                        className={`col-span-2 flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-sm font-semibold transition-all cursor-pointer ${
+                          paymentMethod === 'potong_gaji'
+                            ? 'border-emerald-600 bg-emerald-50 text-emerald-800 ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <WalletCards className="w-4 h-4 shrink-0" />
+                        <span>Potong Gaji</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => setPaymentMethod('tunai')}
@@ -900,7 +917,7 @@ export const SetoranPage: React.FC = () => {
                     <p className="text-[11px] text-slate-500 leading-relaxed">
                       Dicatat ke riwayat setoran &amp; kwitansi sebagai{' '}
                       <span className="font-bold text-slate-700">
-                        {paymentMethod === 'transfer_bank' ? 'Transfer Bank' : 'Tunai'}
+                        {getSetoranPaymentMethodLabel(paymentMethod)}
                       </span>
                       .
                     </p>

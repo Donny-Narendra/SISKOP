@@ -22,7 +22,16 @@ import {
   generateNextCompactRegister,
 } from '../utils/receiptGenerator';
 
-export type SetoranPaymentMethod = 'tunai' | 'transfer_bank';
+export type SetoranPaymentMethod = 'potong_gaji' | 'tunai' | 'transfer_bank';
+export type SetoranPaymentMethodLabel = 'Potong Gaji' | 'Tunai' | 'Transfer Bank';
+
+export function getSetoranPaymentMethodLabel(
+  method: SetoranPaymentMethod
+): SetoranPaymentMethodLabel {
+  if (method === 'potong_gaji') return 'Potong Gaji';
+  if (method === 'transfer_bank') return 'Transfer Bank';
+  return 'Tunai';
+}
 
 export const SHORT_MONTH_NAMES = [
   'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
@@ -136,7 +145,7 @@ export interface ReceiptPayload {
   memberNrp: string;
   memberTanggalLahir?: string | null;
   paymentMethod: SetoranPaymentMethod;
-  paymentMethodLabel: 'Tunai' | 'Transfer Bank';
+  paymentMethodLabel: SetoranPaymentMethodLabel;
   cashierId?: string | null;
   cashierName: string;
   totalPaid: number;
@@ -1017,7 +1026,7 @@ async function resolveMemberDepositAccountId(
 
 /**
  * Executes a member's combined payment using strict FIFO chronological allocation,
- * attaches explicit payment method (`tunai` | `transfer_bank`), records `cash_flow`,
+ * attaches explicit payment method (`potong_gaji` | `tunai` | `transfer_bank`), records `cash_flow`,
  * and returns complete receipt payload ready for print or PDF download.
  */
 export async function processMemberPayment(
@@ -1052,8 +1061,7 @@ export async function processMemberPayment(
     prefix: 'KS',
     date: now,
   });
-  const paymentMethodLabel: 'Tunai' | 'Transfer Bank' =
-    paymentMethod === 'transfer_bank' ? 'Transfer Bank' : 'Tunai';
+  const paymentMethodLabel = getSetoranPaymentMethodLabel(paymentMethod);
 
   const receiptLines: ReceiptAllocationLine[] = [];
   let totalPaid = 0;

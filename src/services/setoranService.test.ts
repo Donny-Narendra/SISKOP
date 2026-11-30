@@ -357,6 +357,7 @@ vi.mock('./settingsService', async () => {
 
 import {
   calculateMemberCumulativeBills,
+  getSetoranPaymentMethodLabel,
   processMemberPayment,
 } from './setoranService';
 
@@ -811,5 +812,51 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
 
     const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
     expect(summary.savingsCutoffDate).toBe('2026-01-01');
+  });
+
+  it('maps SetoranPaymentMethod values to display labels cleanly', () => {
+    expect(getSetoranPaymentMethodLabel('potong_gaji')).toBe('Potong Gaji');
+    expect(getSetoranPaymentMethodLabel('tunai')).toBe('Tunai');
+    expect(getSetoranPaymentMethodLabel('transfer_bank')).toBe('Transfer Bank');
+  });
+
+  it('persists potong_gaji across deposit_transactions, loan_repayments, cash_flow, and receipt payload', async () => {
+    const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
+    const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
+    const loan = summary.items.find((i) => i.category === 'loan')!;
+
+    const receipt = await processMemberPayment({
+      member: summary.member,
+      items: [
+        { item: wajib, payAmount: 150000 },
+        { item: loan, payAmount: 500000 },
+      ],
+      paymentMethod: 'potong_gaji',
+      cashierId: 'cashier-1',
+      cashierName: 'Siti Kasir',
+      selectedYear: 2026,
+      selectedMonth: 11,
+    });
+
+    expect(receipt.paymentMethod).toBe('potong_gaji');
+    expect(receipt.paymentMethodLabel).toBe('Potong Gaji');
+
+    const depositInserts = insertedLog.filter((l) => l.table === 'deposit_transactions');
+    expect(depositInserts.length).toBeGreaterThan(0);
+    for (const d of depositInserts) {
+      expect(d.payload.payment_method).toBe('potong_gaji');
+      expect(d.payload.notes).toContain('Metode: Potong Gaji');
+    }
+
+    const loanRepaymentInserts = insertedLog.filter((l) => l.table === 'loan_repayments');
+    expect(loanRepaymentInserts.length).toBeGreaterThan(0);
+    for (const lr of loanRepaymentInserts) {
+      expect(lr.payload.payment_method).toBe('potong_gaji');
+      expect(lr.payload.notes).toContain('Metode: Potong Gaji');
+    }
+
+    const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
+    expect(cashFlowInserts).toHaveLength(1);
+    expect(cashFlowInserts[0].payload.description).toContain('Potong Gaji');
   });
 });
