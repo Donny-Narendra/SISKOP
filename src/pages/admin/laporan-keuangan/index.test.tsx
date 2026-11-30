@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import LaporanKeuangan, {
   KategoriBadge,
   getCashFlowReport,
@@ -21,6 +21,8 @@ import LaporanKeuangan, {
   resolveJumpPage,
   computeOpeningBalanceFromRows,
   filterShuRowsBySource,
+  resolvePriorMonthlyClosingPeriod,
+  fetchApprovedMonthlyClosingForPriorMonth,
   type CashFlowTransaction,
   type ShuReferenceRow,
 } from './index';
@@ -5547,5 +5549,453 @@ describe('getShuEstimation Full Pagination & ID Chunking', () => {
   it('normalizes TALANGAN_GAGAL_DEBET and PELUNASAN_GAGAL_DEBET category badges', () => {
     expect(getNormalizedCategoryLabel('TALANGAN_GAGAL_DEBET')).toBe('Talangan Gagal Debet');
     expect(getNormalizedCategoryLabel('PELUNASAN_GAGAL_DEBET')).toBe('Pelunasan Gagal Debet');
+  });
+});
+
+describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => {
+  let savedDefaultFromImpl: any;
+
+  beforeEach(() => {
+    savedDefaultFromImpl = (supabase.from as any).getMockImplementation();
+  });
+
+  afterEach(() => {
+    if (savedDefaultFromImpl) {
+      (supabase.from as any).mockImplementation(savedDefaultFromImpl);
+    }
+  });
+
+  function buildCarryForwardMock(options: {
+    monthlyClosingsRows?: any[];
+    partialMonthlyClosingsMock?: boolean;
+    cfRows?: any[];
+    salesRows?: any[];
+    onMonthlyClosingsSelect?: () => void;
+    onMonthlyClosingsEq?: (col: string, val: any) => void;
+    onCashFlowLt?: (col: string, boundary: string) => void;
+    onSalesLt?: (col: string, boundary: string) => void;
+  }) {
+    const cfRows = options.cfRows ?? [];
+    const salesRows = options.salesRows ?? [];
+    const monthlyClosingsRows = options.monthlyClosingsRows ?? [];
+
+    return (table: string) => {
+      if (table === 'monthly_closings') {
+        if (options.partialMonthlyClosingsMock) {
+          return {
+            select: vi.fn().mockImplementation(() => {
+              options.onMonthlyClosingsSelect?.();
+              return {
+                range: vi.fn().mockResolvedValue({ data: monthlyClosingsRows, error: null }),
+              };
+            }),
+          };
+        }
+
+        return {
+          select: vi.fn().mockImplementation(() => {
+            options.onMonthlyClosingsSelect?.();
+            const filters: Record<string, any> = {};
+            const chain: any = {
+              eq: vi.fn().mockImplementation((col: string, val: any) => {
+                options.onMonthlyClosingsEq?.(col, val);
+                filters[col] = val;
+                return chain;
+              }),
+              maybeSingle: vi.fn().mockImplementation(async () => {
+                const matched =
+                  monthlyClosingsRows.find((r) =>
+                    Object.entries(filters).every(([k, v]) => Number(r[k]) === Number(v))
+                  ) ?? null;
+                return { data: matched, error: null };
+              }),
+            };
+            return chain;
+          }),
+        };
+      }
+
+      if (table === 'cash_flow') {
+        return {
+          select: vi.fn().mockImplementation((cols: string) => {
+            if (cols === '*') {
+              return {
+                eq: vi.fn().mockImplementation((col: string, val: any) => {
+                  const matched = cfRows.filter((r) => r[col] === val);
+                  return {
+                    order: vi.fn().mockResolvedValue({ data: matched, error: null }),
+                    then: (resolve: any) => resolve({ data: matched, error: null }),
+                  };
+                }),
+              };
+            }
+
+            return {
+              range: vi.fn().mockImplementation(async (from: number, to: number) => ({
+                data: cfRows.slice(from, to + 1),
+                error: null,
+              })),
+              lt: vi.fn().mockImplementation((col: string, boundary: string) => {
+                options.onCashFlowLt?.(col, boundary);
+                const prior = cfRows.filter((r) => String(r.created_at || '') < boundary);
+                return {
+                  order: vi.fn().mockReturnValue({
+                    range: vi.fn().mockImplementation(async (from: number, to: number) => ({
+                      data: prior.slice(from, to + 1),
+                      error: null,
+                    })),
+                  }),
+                };
+              }),
+              gte: vi.fn().mockImplementation((_col: string, sVal: string) => ({
+                lte: vi.fn().mockImplementation((_col2: string, eVal: string) => ({
+                  order: vi.fn().mockImplementation(async () => ({
+                    data: cfRows.filter(
+                      (r) =>
+                        String(r.created_at || '') >= sVal &&
+                        String(r.created_at || '') <= eVal
+                    ),
+                    error: null,
+                  })),
+                })),
+              })),
+            };
+          }),
+        };
+      }
+
+      if (table === 'sales') {
+        return {
+          select: vi.fn().mockImplementation(() => ({
+            lt: vi.fn().mockImplementation((col: string, boundary: string) => {
+              options.onSalesLt?.(col, boundary);
+              const prior = salesRows.filter((r) => String(r.created_at || '') < boundary);
+              return {
+                eq: vi.fn().mockReturnValue({
+                  gt: vi.fn().mockReturnValue({
+                    order: vi.fn().mockReturnValue({
+                      range: vi.fn().mockImplementation(async (from: number, to: number) => ({
+                        data: prior.slice(from, to + 1),
+                        error: null,
+                      })),
+                    }),
+                  }),
+                }),
+              };
+            }),
+            gte: vi.fn().mockImplementation((_col: string, sVal: string) => ({
+              lte: vi.fn().mockImplementation((_col2: string, eVal: string) => ({
+                eq: vi.fn().mockReturnValue({
+                  gt: vi.fn().mockReturnValue({
+                    order: vi.fn().mockImplementation(async () => ({
+                      data: salesRows.filter(
+                        (r) =>
+                          String(r.created_at || '') >= sVal &&
+                          String(r.created_at || '') <= eVal
+                      ),
+                      error: null,
+                    })),
+                  }),
+                }),
+              })),
+            })),
+          })),
+        };
+      }
+
+      return {
+        select: vi.fn().mockReturnValue({
+          range: vi.fn().mockResolvedValue({ data: [], error: null }),
+        }),
+      };
+    };
+  }
+
+  it('resolvePriorMonthlyClosingPeriod resolves M-1 and cross-year Jan -> Dec while bypassing non-day-1 dates', () => {
+    expect(resolvePriorMonthlyClosingPeriod('2026-11-01')).toEqual({
+      fiscalYear: 2026,
+      periodMonth: 10,
+    });
+    expect(resolvePriorMonthlyClosingPeriod('2027-01-01')).toEqual({
+      fiscalYear: 2026,
+      periodMonth: 12,
+    });
+    expect(resolvePriorMonthlyClosingPeriod('2026-11-15')).toBeNull();
+    expect(resolvePriorMonthlyClosingPeriod('')).toBeNull();
+  });
+
+  it('Carry-Forward Hit (2026-11-01..2026-11-30): reads closing_cash_balance from Oct 2026 monthly_closings and skips pre-period cash_flow/sales scan', async () => {
+    const cashFlowLtSpy = vi.fn();
+    const salesLtSpy = vi.fn();
+    const eqCalls: Array<[string, any]> = [];
+
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        monthlyClosingsRows: [
+          {
+            fiscal_year: 2026,
+            period_month: 10,
+            cutoff_date: '2026-10-31',
+            closing_cash_balance: 18500000,
+          },
+        ],
+        cfRows: [
+          {
+            id: 'cf-oct-old',
+            created_at: '2026-10-12T08:00:00.000Z',
+            category: 'SALDO_AWAL_SIMPANAN',
+            direction: 'in',
+            amount: 9999999,
+            reference_id: null,
+          },
+          {
+            id: 'cf-nov-in-1',
+            created_at: '2026-11-05T09:00:00.000Z',
+            category: 'angsuran_pinjaman',
+            direction: 'in',
+            amount: 500000,
+            description: 'Angsuran Pinjaman Nov',
+            reference_id: 'loan-1',
+          },
+        ],
+        onMonthlyClosingsEq: (col, val) => eqCalls.push([col, val]),
+        onCashFlowLt: cashFlowLtSpy,
+        onSalesLt: salesLtSpy,
+      })
+    );
+
+    const report = await getCashFlowReport('2026-11-01', '2026-11-30', 'all');
+
+    expect(eqCalls).toEqual([
+      ['fiscal_year', 2026],
+      ['period_month', 10],
+    ]);
+    expect(report.openingBalance).toBe(18500000);
+    expect(report.openingBalanceSource).toBe('monthly_closing');
+    expect(report.openingBalanceArchive).toEqual({
+      fiscalYear: 2026,
+      periodMonth: 10,
+      cutoffDate: '2026-10-31',
+    });
+    expect(report.inflowTotal).toBe(500000);
+    expect(report.closingBalance).toBe(19000000);
+    expect(report.transactions[0].saldo_berjalan).toBe(19000000);
+    expect(cashFlowLtSpy).not.toHaveBeenCalled();
+    expect(salesLtSpy).not.toHaveBeenCalled();
+  });
+
+  it('Cross-Year Januari Hit (2027-01-01..2027-01-31): looks up (fiscal_year=2026, period_month=12) archive', async () => {
+    const eqCalls: Array<[string, any]> = [];
+    const cashFlowLtSpy = vi.fn();
+
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        monthlyClosingsRows: [
+          {
+            fiscal_year: 2026,
+            period_month: 12,
+            cutoff_date: '2026-12-31',
+            closing_cash_balance: 42000000,
+          },
+        ],
+        cfRows: [],
+        onMonthlyClosingsEq: (col, val) => eqCalls.push([col, val]),
+        onCashFlowLt: cashFlowLtSpy,
+      })
+    );
+
+    const report = await getCashFlowReport('2027-01-01', '2027-01-31', 'all');
+
+    expect(eqCalls).toEqual([
+      ['fiscal_year', 2026],
+      ['period_month', 12],
+    ]);
+    expect(report.openingBalance).toBe(42000000);
+    expect(report.openingBalanceSource).toBe('monthly_closing');
+    expect(report.openingBalanceArchive).toEqual({
+      fiscalYear: 2026,
+      periodMonth: 12,
+      cutoffDate: '2026-12-31',
+    });
+    expect(cashFlowLtSpy).not.toHaveBeenCalled();
+  });
+
+  it('Non-Day-1 Bypass & Missing/Partial Archive Fallback: falls back cleanly to live_scan without throwing', async () => {
+    const monthlySelectSpy = vi.fn();
+    const cashFlowLtSpy = vi.fn();
+
+    // 1) Non-day-1 startDate (2026-11-15) must bypass monthly_closings lookup
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        monthlyClosingsRows: [
+          {
+            fiscal_year: 2026,
+            period_month: 10,
+            cutoff_date: '2026-10-31',
+            closing_cash_balance: 18500000,
+          },
+        ],
+        cfRows: [
+          {
+            id: 'cf-prior-1',
+            created_at: '2026-11-05T10:00:00.000Z',
+            category: 'SALDO_AWAL_SIMPANAN',
+            direction: 'in',
+            amount: 12000000,
+            reference_id: null,
+          },
+        ],
+        onMonthlyClosingsSelect: monthlySelectSpy,
+        onCashFlowLt: cashFlowLtSpy,
+      })
+    );
+
+    const midMonthReport = await getCashFlowReport('2026-11-15', '2026-11-30', 'all');
+    expect(monthlySelectSpy).not.toHaveBeenCalled();
+    expect(cashFlowLtSpy).toHaveBeenCalledTimes(1);
+    expect(midMonthReport.openingBalance).toBe(12000000);
+    expect(midMonthReport.openingBalanceSource).toBe('live_scan');
+    expect(midMonthReport.openingBalanceArchive).toBeNull();
+
+    // 2) Day-1 startDate with empty monthly_closings falls back to live_scan
+    const emptyFallbackLtSpy = vi.fn();
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        monthlyClosingsRows: [],
+        cfRows: [
+          {
+            id: 'cf-prior-oct',
+            created_at: '2026-10-20T10:00:00.000Z',
+            category: 'SALDO_AWAL_SIMPANAN',
+            direction: 'in',
+            amount: 7500000,
+            reference_id: null,
+          },
+        ],
+        onCashFlowLt: emptyFallbackLtSpy,
+      })
+    );
+
+    const emptyArchiveReport = await getCashFlowReport('2026-11-01', '2026-11-30', 'all');
+    expect(emptyFallbackLtSpy).toHaveBeenCalledTimes(1);
+    expect(emptyArchiveReport.openingBalance).toBe(7500000);
+    expect(emptyArchiveReport.openingBalanceSource).toBe('live_scan');
+    expect(emptyArchiveReport.openingBalanceArchive).toBeNull();
+
+    // 3) Partial mock without .eq() or .maybeSingle() (mirrors createStatefulMockFrom)
+    const partialMockLtSpy = vi.fn();
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        partialMonthlyClosingsMock: true,
+        monthlyClosingsRows: [],
+        cfRows: [
+          {
+            id: 'cf-prior-partial',
+            created_at: '2026-10-25T10:00:00.000Z',
+            category: 'SALDO_AWAL_SIMPANAN',
+            direction: 'in',
+            amount: 9100000,
+            reference_id: null,
+          },
+        ],
+        onCashFlowLt: partialMockLtSpy,
+      })
+    );
+
+    const partialMockReport = await getCashFlowReport('2026-11-01', '2026-11-30', 'all');
+    expect(partialMockLtSpy).toHaveBeenCalledTimes(1);
+    expect(partialMockReport.openingBalance).toBe(9100000);
+    expect(partialMockReport.openingBalanceSource).toBe('live_scan');
+    expect(partialMockReport.openingBalanceArchive).toBeNull();
+
+    // 4) fetchApprovedMonthlyClosingForPriorMonth also reads safely from .select().range() when rows exist
+    (supabase.from as any).mockImplementation(
+      buildCarryForwardMock({
+        partialMonthlyClosingsMock: true,
+        monthlyClosingsRows: [
+          {
+            fiscal_year: 2026,
+            period_month: 10,
+            cutoff_date: '2026-10-31',
+            closing_cash_balance: 18500000,
+          },
+        ],
+      })
+    );
+    const rangeMatched = await fetchApprovedMonthlyClosingForPriorMonth('2026-11-01');
+    expect(rangeMatched).toEqual({
+      fiscal_year: 2026,
+      period_month: 10,
+      cutoff_date: '2026-10-31',
+      closing_cash_balance: 18500000,
+    });
+  });
+
+  it('UI SSR: renders Tersinkron Arsip badge in vault KPI card and SALDO-AWAL row when openingBalanceSource is monthly_closing', () => {
+    const syncedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-11-01"
+          initialEndDate="2026-11-30"
+          initialCashFlowData={{
+            openingBalance: 18500000,
+            openingBalanceSource: 'monthly_closing',
+            openingBalanceArchive: {
+              fiscalYear: 2026,
+              periodMonth: 10,
+              cutoffDate: '2026-10-31',
+            },
+            inflowTotal: 500000,
+            outflowTotal: 0,
+            netCashflow: 500000,
+            closingBalance: 19000000,
+            transactions: [
+              {
+                id: 'tx-sync-1',
+                tanggal: '5/11/2026',
+                referensi: 'CF-SYNC1',
+                deskripsi: 'Angsuran Pinjaman Nov',
+                kategori: 'angsuran_pinjaman',
+                unit_usaha: 'Umum',
+                kas_masuk: 500000,
+                kas_keluar: 0,
+                saldo_berjalan: 19000000,
+                direction: 'in',
+                created_at: '2026-11-05T09:00:00.000Z',
+              },
+            ],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(syncedHtml).toContain('data-testid="vault-archive-sync-badge"');
+    expect(syncedHtml).toContain('Tersinkron Arsip Oktober 2026');
+    expect(syncedHtml).toContain('data-testid="cashflow-opening-archive-badge"');
+    expect(syncedHtml).toContain('Arsip Oktober 2026');
+
+    const liveScanHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-11-15"
+          initialEndDate="2026-11-30"
+          initialCashFlowData={{
+            openingBalance: 18500000,
+            openingBalanceSource: 'live_scan',
+            openingBalanceArchive: null,
+            inflowTotal: 0,
+            outflowTotal: 0,
+            netCashflow: 0,
+            closingBalance: 18500000,
+            transactions: [],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(liveScanHtml).not.toContain('data-testid="vault-archive-sync-badge"');
+    expect(liveScanHtml).not.toContain('data-testid="cashflow-opening-archive-badge"');
   });
 });
