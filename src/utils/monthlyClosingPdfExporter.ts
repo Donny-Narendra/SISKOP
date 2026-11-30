@@ -8,6 +8,7 @@ import {
   getMonthNameId,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
+  type MonthlyMemberSummaryRow,
 } from '../services/monthlyClosingService';
 
 export interface ExportMonthlyClosingPdfParams {
@@ -18,6 +19,7 @@ export interface ExportMonthlyClosingPdfParams {
   meetingDate?: string;
   attendees?: string;
   evaluationNotes?: string;
+  memberSummaries?: MonthlyMemberSummaryRow[];
   autoSave?: boolean;
 }
 
@@ -35,6 +37,7 @@ export function exportMonthlyClosingPdf({
   meetingDate,
   attendees,
   evaluationNotes,
+  memberSummaries,
   autoSave = true,
 }: ExportMonthlyClosingPdfParams): jsPDF {
   const doc = new jsPDF({
@@ -130,7 +133,7 @@ export function exportMonthlyClosingPdf({
 
   autoTable(doc, {
     startY: y,
-    margin: { left: margin, right: margin },
+    margin: { left: margin, right: margin, bottom: 16 },
     head: [['Pos Keuangan & Neraca', 'Keterangan', 'Nominal (Rp)']],
     body: [
       ['Saldo Kas Awal Bulan', 'Saldo bawaan awal periode', formatRp(snapshot.openingCashBalance)],
@@ -216,7 +219,7 @@ export function exportMonthlyClosingPdf({
 
   autoTable(doc, {
     startY: y,
-    margin: { left: margin, right: margin },
+    margin: { left: margin, right: margin, bottom: 16 },
     head: [['Komponen Kinerja Usaha', `Bulan ${monthName}`, `Akumulasi YTD (Jan–${monthName})`]],
     body: perfBody,
     theme: 'grid',
@@ -265,7 +268,7 @@ export function exportMonthlyClosingPdf({
   y += 10;
 
   // 6. Blok Tanda Tangan
-  if (y + 30 > pageHeight) {
+  if (y + 36 > pageHeight) {
     doc.addPage();
     y = 24;
   }
@@ -279,6 +282,173 @@ export function exportMonthlyClosingPdf({
     doc.text(roleLabel, cx, y, { align: 'center' });
     doc.text('( .............................. )', cx, y + 20, { align: 'center' });
   });
+
+  // 7. Lampiran Halaman 2+: Daftar Rincian Posisi Keuangan per Anggota (Landscape A4)
+  doc.addPage('a4', 'landscape');
+  const landWidth = doc.internal.pageSize.getWidth();
+  const landMargin = 12;
+  let landY = 14;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text(
+    'LAMPIRAN: DAFTAR RINCIAN POSISI KEUANGAN PER ANGGOTA',
+    landMargin,
+    landY
+  );
+  landY += 4.8;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.text(
+    `Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate} | ${namaKoperasi}`,
+    landMargin,
+    landY
+  );
+  landY += 2.2;
+
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.3);
+  doc.line(landMargin, landY, landWidth - landMargin, landY);
+  landY += 3;
+
+  const rows: MonthlyMemberSummaryRow[] =
+    memberSummaries ?? snapshot.memberSummaries ?? [];
+
+  const totPokok = rows.reduce((sum, r) => sum + (Number(r.closingPokok) || 0), 0);
+  const totWajib = rows.reduce((sum, r) => sum + (Number(r.closingWajib) || 0), 0);
+  const totBelanja = rows.reduce((sum, r) => sum + (Number(r.closingBelanja) || 0), 0);
+  const totLebaran = rows.reduce((sum, r) => sum + (Number(r.closingLebaran) || 0), 0);
+  const totSavings = rows.reduce(
+    (sum, r) => sum + (Number(r.closingSavingsTotal) || 0),
+    0
+  );
+  const totLoan = rows.reduce((sum, r) => sum + (Number(r.closingLoan) || 0), 0);
+  const totStoreCredit = rows.reduce(
+    (sum, r) => sum + (Number(r.closingStoreCredit) || 0),
+    0
+  );
+
+  const appendixBody =
+    rows.length > 0
+      ? rows.map((row, idx) => [
+          String(idx + 1),
+          row.memberNrp || '-',
+          row.memberName || '-',
+          row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
+          formatRp(row.closingPokok),
+          formatRp(row.closingWajib),
+          formatRp(row.closingBelanja),
+          formatRp(row.closingLebaran),
+          formatRp(row.closingSavingsTotal),
+          formatRp(row.closingLoan),
+          formatRp(row.closingStoreCredit),
+        ])
+      : [
+          [
+            {
+              content: 'Belum ada rincian per anggota pada periode ini.',
+              colSpan: 11,
+              styles: { halign: 'center' as const, fontStyle: 'italic' as const },
+            },
+          ],
+        ];
+
+  autoTable(doc, {
+    startY: landY,
+    margin: { left: landMargin, right: landMargin, top: 16, bottom: 16 },
+    head: [
+      [
+        'No',
+        'NRP',
+        'Nama Anggota',
+        'Status',
+        'Simp. Pokok',
+        'Simp. Wajib',
+        'Simp. Belanja',
+        'Simp. Lebaran',
+        'Total Simpanan',
+        'Sisa Pinjaman',
+        'Sisa Bon Toko',
+      ],
+    ],
+    body: appendixBody as any,
+    foot: [
+      [
+        '',
+        '',
+        'TOTAL',
+        `${rows.length} Angg.`,
+        formatRp(totPokok),
+        formatRp(totWajib),
+        formatRp(totBelanja),
+        formatRp(totLebaran),
+        formatRp(totSavings),
+        formatRp(totLoan),
+        formatRp(totStoreCredit),
+      ],
+    ],
+    showHead: 'everyPage',
+    showFoot: 'lastPage',
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 30, 54],
+      textColor: 255,
+      fontSize: 7.5,
+      cellPadding: 1.6,
+      halign: 'center',
+    },
+    bodyStyles: { fontSize: 7.2, cellPadding: 1.5 },
+    footStyles: {
+      fillColor: [241, 245, 249],
+      textColor: [15, 23, 42],
+      fontStyle: 'bold',
+      fontSize: 7.3,
+      cellPadding: 1.6,
+    },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 9 },
+      1: { cellWidth: 22 },
+      2: { cellWidth: 46 },
+      3: { halign: 'center', cellWidth: 18 },
+      4: { halign: 'right', cellWidth: 24 },
+      5: { halign: 'right', cellWidth: 25 },
+      6: { halign: 'right', cellWidth: 25 },
+      7: { halign: 'right', cellWidth: 25 },
+      8: { halign: 'right', cellWidth: 27, fontStyle: 'bold' },
+      9: { halign: 'right', cellWidth: 26 },
+      10: { halign: 'right', cellWidth: 26 },
+    },
+  });
+
+  // 8. Footer Penomoran Halaman Dinamis per Halaman (Portrait maupun Landscape)
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p += 1) {
+    doc.setPage(p);
+    const pWidth = doc.internal.pageSize.getWidth();
+    const pHeight = doc.internal.pageSize.getHeight();
+    const fMargin = pWidth > pHeight ? landMargin : margin;
+
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.3);
+    doc.line(fMargin, pHeight - 11, pWidth - fMargin, pHeight - 11);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Berita Acara ${monthName} ${snapshot.fiscalYear} — ${namaKoperasi}`,
+      fMargin,
+      pHeight - 7
+    );
+    doc.text(
+      `Halaman ${p} dari ${totalPages}`,
+      pWidth - fMargin,
+      pHeight - 7,
+      { align: 'right' }
+    );
+  }
+  doc.setTextColor(0, 0, 0);
 
   if (autoSave) {
     const mm = String(snapshot.periodMonth).padStart(2, '0');
