@@ -13,7 +13,6 @@ import { isPosCashSaleCategory } from '../utils/posCashFlowFormat';
 import { normalizeDepositTypeCode } from './savingsRateService';
 import { calculateRepaymentPortions } from './loanService';
 import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
-import { insertAuditLog } from './auditService';
 
 export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
 
@@ -474,7 +473,11 @@ async function fetchApprovedMonthlyClosing(
   }
 }
 
-async function fetchMonthlyMemberSummariesSafe(
+/**
+ * Mengambil seluruh snapshot posisi keuangan & SHU per anggota untuk periode (year, month)
+ * dari public.monthly_member_summaries (mengembalikan [] bila tabel belum dimigrasi).
+ */
+export async function getMonthlyMemberSummaries(
   year: number,
   month: number
 ): Promise<MonthlyMemberSummaryRecord[]> {
@@ -630,7 +633,7 @@ export async function calculateMonthlySnapshot(
   const prevPeriod = month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 };
   const prevClosing = await fetchApprovedMonthlyClosing(prevPeriod.year, prevPeriod.month);
   const prevMemberSummaries = prevClosing
-    ? await fetchMonthlyMemberSummariesSafe(prevPeriod.year, prevPeriod.month)
+    ? await getMonthlyMemberSummaries(prevPeriod.year, prevPeriod.month)
     : [];
 
   const hasPrevClosing = Boolean(prevClosing);
@@ -1923,13 +1926,32 @@ export async function calculateMonthlySnapshot(
 }
 
 /**
- * Menyimpan atau memperbarui arsip rekap bulanan & notulensi rapat pengurus (Soft Archive)
- * pada tabel public.monthly_closings serta mencatat audit log.
+ * Menyimpan atau memperbarui arsip rekap bulanan, snapshot rincian per anggota (chunk-250),
+ * serta notulensi rapat pengurus (Soft Archive) pada tabel public.monthly_closings &
+ * public.monthly_member_summaries dengan validasi urutan bulan dan cascade refresh ke M+1..12.
+ * Tidak menulis apa pun ke public.audit_logs.
  */
 export async function saveMonthlyClosing(
-  payload: SaveMonthlyClosingPayload
+  payload: SaveMonthlyClosingPayload,
+  options?: { skipCascade?: boolean }
 ): Promise<MonthlyClosingRecord> {
   const { snapshot } = payload;
+
+  if (snapshot.periodMonth > 1 && !options?.skipCascade) {
+    const existingClosings = await getMonthlyClosingsByYear(snapshot.fiscalYear);
+    const hasEarlierApproved = existingClosings.some(
+      (r) => r.period_month < snapshot.periodMonth
+    );
+    const hasPrevMonthApproved = existingClosings.some(
+      (r) => r.period_month === snapshot.periodMonth - 1
+    );
+    if (hasEarlierApproved && !hasPrevMonthApproved) {
+      throw new Error(
+        `Harap sahkan Rekap Akhir Bulan ${getMonthNameId(snapshot.periodMonth - 1)} terlebih dahulu agar estafet saldo awal berurutan.`
+      );
+    }
+  }
+
   let userId: string | null = null;
   try {
     const authRes = await supabase?.auth?.getUser?.();
@@ -1939,7 +1961,7 @@ export async function saveMonthlyClosing(
   }
 
   const nowIso = new Date().toISOString();
-  const upsertRow = {
+  const baseUpsertRow = {
     fiscal_year: snapshot.fiscalYear,
     period_month: snapshot.periodMonth,
     cutoff_date: snapshot.cutoffDate,
@@ -1971,18 +1993,35 @@ export async function saveMonthlyClosing(
     updated_at: nowIso,
   };
 
+  const extendedUpsertRow = {
+    ...baseUpsertRow,
+    monthly_opname_impact: snapshot.monthlyOpnameImpact,
+    ytd_revenue: snapshot.ytdRevenue,
+    ytd_cogs: snapshot.ytdCogs,
+    ytd_financing_margin: snapshot.ytdFinancingMargin,
+    ytd_opname_impact: snapshot.ytdOpnameImpact,
+    ytd_opex: snapshot.ytdOpex,
+  };
+
   const tableRef: any = supabase?.from?.('monthly_closings');
   if (!tableRef || typeof tableRef.upsert !== 'function') {
     throw new Error('Klien database tidak mendukung penyimpanan arsip rekap bulanan.');
   }
 
-  const upQ: any = tableRef.upsert(upsertRow, {
-    onConflict: 'fiscal_year,period_month',
-  });
-  const res =
-    upQ && typeof upQ.select === 'function'
-      ? await upQ.select('*').single()
-      : await upQ;
+  const executeClosingUpsert = async (rowPayload: Record<string, any>) => {
+    const upQ: any = tableRef.upsert(rowPayload, {
+      onConflict: 'fiscal_year,period_month',
+    });
+    return upQ && typeof upQ.select === 'function' ? await upQ.select('*').single() : await upQ;
+  };
+
+  let effectiveUpsertRow: Record<string, any> = extendedUpsertRow;
+  let res = await executeClosingUpsert(extendedUpsertRow);
+
+  if (res?.error && isMissingColumnErr(res.error)) {
+    effectiveUpsertRow = baseUpsertRow;
+    res = await executeClosingUpsert(baseUpsertRow);
+  }
 
   if (res?.error) {
     if (isMissingTableOrSchemaErr(res.error)) {
@@ -1995,21 +2034,171 @@ export async function saveMonthlyClosing(
 
   const saved = res?.data
     ? mapMonthlyClosingRow(res.data)
-    : mapMonthlyClosingRow({ id: `${snapshot.fiscalYear}-${snapshot.periodMonth}`, ...upsertRow });
+    : mapMonthlyClosingRow({
+        id: `${snapshot.fiscalYear}-${snapshot.periodMonth}`,
+        ...effectiveUpsertRow,
+      });
+
+  // Simpan snapshot rincian per anggota dalam batch chunk 250 + bersihkan baris basi
+  const memberSummariesToSave =
+    snapshot.memberSummaries ??
+    (await calculateMonthlySnapshot(snapshot.fiscalYear, snapshot.periodMonth)).memberSummaries ??
+    [];
 
   try {
-    await insertAuditLog({
-      table_name: 'monthly_closings',
-      action: 'MONTHLY_CLOSING_ARCHIVE',
-      record_id: saved.id,
-      new_data: saved,
-      performed_by: userId,
-      notes: `Pengesahan Rekap Akhir Bulan ${getMonthNameId(snapshot.periodMonth)} ${snapshot.fiscalYear}${
-        saved.minutes_number ? ` (BA: ${saved.minutes_number})` : ''
-      }`,
-    });
-  } catch (auditErr) {
-    console.warn('Gagal mencatat audit log rekap bulanan:', auditErr);
+    const mmsTable: any = supabase?.from?.('monthly_member_summaries');
+    if (mmsTable && typeof mmsTable.upsert === 'function') {
+      const mmsRows = memberSummariesToSave.map((m) => ({
+        monthly_closing_id: saved.id,
+        fiscal_year: snapshot.fiscalYear,
+        period_month: snapshot.periodMonth,
+        member_id: m.memberId,
+        member_nrp: m.memberNrp,
+        member_name: m.memberName,
+        member_status: m.memberStatus,
+        opening_pokok: m.openingPokok,
+        in_pokok: m.inPokok,
+        out_pokok: m.outPokok,
+        closing_pokok: m.closingPokok,
+        opening_wajib: m.openingWajib,
+        in_wajib: m.inWajib,
+        out_wajib: m.outWajib,
+        closing_wajib: m.closingWajib,
+        opening_belanja: m.openingBelanja,
+        in_belanja: m.inBelanja,
+        out_belanja: m.outBelanja,
+        closing_belanja: m.closingBelanja,
+        opening_lebaran: m.openingLebaran,
+        in_lebaran: m.inLebaran,
+        out_lebaran: m.outLebaran,
+        closing_lebaran: m.closingLebaran,
+        closing_savings_total: m.closingSavingsTotal,
+        opening_loan: m.openingLoan,
+        new_loan: m.newLoan,
+        paid_loan: m.paidLoan,
+        closing_loan: m.closingLoan,
+        opening_store_credit: m.openingStoreCredit,
+        new_store_credit: m.newStoreCredit,
+        paid_store_credit: m.paidStoreCredit,
+        closing_store_credit: m.closingStoreCredit,
+        monthly_shopping: m.monthlyShopping,
+        ytd_shopping: m.ytdShopping,
+        monthly_loan_margin: m.monthlyLoanMargin,
+        ytd_loan_margin: m.ytdLoanMargin,
+        updated_at: nowIso,
+      }));
+
+      let mmsTableMissing = false;
+      const CHUNK_SIZE = 250;
+
+      if (mmsRows.length === 0) {
+        if (typeof mmsTable.delete === 'function') {
+          let delQ: any = mmsTable.delete();
+          if (delQ && typeof delQ.eq === 'function') {
+            delQ = delQ.eq('fiscal_year', snapshot.fiscalYear);
+          }
+          if (delQ && typeof delQ.eq === 'function') {
+            delQ = delQ.eq('period_month', snapshot.periodMonth);
+          }
+          const delRes = await delQ;
+          if (delRes?.error) {
+            if (isMissingTableOrSchemaErr(delRes.error)) {
+              mmsTableMissing = true;
+              console.warn(
+                'Tabel monthly_member_summaries belum dimigrasi; melewati penghapusan rincian anggota.'
+              );
+            } else {
+              throw new Error(
+                `Gagal membersihkan rincian anggota rekap bulanan: ${delRes.error.message}`
+              );
+            }
+          }
+        }
+      } else {
+        for (let i = 0; i < mmsRows.length; i += CHUNK_SIZE) {
+          const chunk = mmsRows.slice(i, i + CHUNK_SIZE);
+          const upRes = await mmsTable.upsert(chunk, {
+            onConflict: 'fiscal_year,period_month,member_id',
+          });
+          if (upRes?.error) {
+            if (isMissingTableOrSchemaErr(upRes.error)) {
+              mmsTableMissing = true;
+              console.warn(
+                'Tabel monthly_member_summaries belum dimigrasi; arsip agregat tetap disimpan.'
+              );
+              break;
+            }
+            throw new Error(
+              `Gagal menyimpan rincian anggota rekap bulanan: ${upRes.error.message}`
+            );
+          }
+        }
+
+        if (!mmsTableMissing && typeof mmsTable.delete === 'function') {
+          const validMemberIdSet = new Set(memberSummariesToSave.map((m) => m.memberId));
+          const existingMms = await getMonthlyMemberSummaries(
+            snapshot.fiscalYear,
+            snapshot.periodMonth
+          );
+          const staleMemberIds = existingMms
+            .map((r) => r.member_id)
+            .filter((mid) => mid !== '' && !validMemberIdSet.has(mid));
+
+          for (let i = 0; i < staleMemberIds.length; i += CHUNK_SIZE) {
+            const staleChunk = staleMemberIds.slice(i, i + CHUNK_SIZE);
+            let delQ: any = mmsTable.delete();
+            if (delQ && typeof delQ.eq === 'function') {
+              delQ = delQ.eq('fiscal_year', snapshot.fiscalYear);
+            }
+            if (delQ && typeof delQ.eq === 'function') {
+              delQ = delQ.eq('period_month', snapshot.periodMonth);
+            }
+            if (delQ && typeof delQ.in === 'function') {
+              delQ = delQ.in('member_id', staleChunk);
+            }
+            const delRes = await delQ;
+            if (delRes?.error && !isMissingTableOrSchemaErr(delRes.error)) {
+              throw new Error(
+                `Gagal menghapus baris anggota basi pada rekap bulanan: ${delRes.error.message}`
+              );
+            }
+          }
+        }
+      }
+    }
+  } catch (mmsErr: any) {
+    if (isMissingTableOrSchemaErr(mmsErr)) {
+      console.warn(
+        'Tabel monthly_member_summaries belum tersedia; arsip monthly_closings tetap tersimpan.'
+      );
+    } else {
+      throw mmsErr;
+    }
+  }
+
+  // Soft Archive Cascade Refresh berantai ke bulan M+1..12 yang sudah disahkan
+  if (!options?.skipCascade) {
+    const allYearClosings = await getMonthlyClosingsByYear(snapshot.fiscalYear);
+    const subsequentClosings = allYearClosings
+      .filter((r) => r.period_month > snapshot.periodMonth)
+      .sort((a, b) => a.period_month - b.period_month);
+
+    for (const targetArchive of subsequentClosings) {
+      const nextSnap = await calculateMonthlySnapshot(
+        snapshot.fiscalYear,
+        targetArchive.period_month
+      );
+      await saveMonthlyClosing(
+        {
+          snapshot: nextSnap,
+          minutesNumber: targetArchive.minutes_number ?? undefined,
+          meetingDate: targetArchive.meeting_date ?? undefined,
+          attendees: targetArchive.attendees ?? undefined,
+          evaluationNotes: targetArchive.evaluation_notes ?? undefined,
+        },
+        { skipCascade: true }
+      );
+    }
   }
 
   return saved;
