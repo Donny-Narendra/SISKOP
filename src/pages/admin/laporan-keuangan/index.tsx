@@ -49,6 +49,7 @@ import {
   filterRedundantLegacySaldoAwalRepayments,
 } from '../../../services/orphanAuditService';
 import { fetchAllPaginatedSafe } from '../../../utils/supabasePagination';
+import { getMonthNameId } from '../../../services/monthlyClosingService';
 
 // ─── TypeScript Interfaces ───────────────────────────────────────────────────
 
@@ -69,6 +70,12 @@ export interface CashFlowTransaction {
 
 export interface CashFlowData {
   openingBalance?: number;
+  openingBalanceSource?: 'monthly_closing' | 'live_scan';
+  openingBalanceArchive?: {
+    fiscalYear: number;
+    periodMonth: number;
+    cutoffDate: string;
+  } | null;
   inflowTotal: number;
   outflowTotal: number;
   netCashflow: number;
@@ -831,6 +838,119 @@ async function fetchPriorSalesRows(startBoundaryIso: string): Promise<any[]> {
   return allRows;
 }
 
+export interface PriorMonthlyClosingArchive {
+  fiscal_year: number;
+  period_month: number;
+  cutoff_date: string;
+  closing_cash_balance: number;
+}
+
+/**
+ * Resolves the prior month `(fiscalYear, periodMonth)` when `startDate` begins
+ * exactly on day 1 of a calendar month (`YYYY-MM-01`), including cross-year Jan -> Dec.
+ */
+export function resolvePriorMonthlyClosingPeriod(
+  startDate: string
+): { fiscalYear: number; periodMonth: number } | null {
+  const match = /^(\d{4})-(\d{2})-01$/.exec(String(startDate || '').slice(0, 10));
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return null;
+  }
+
+  return {
+    fiscalYear: month === 1 ? year - 1 : year,
+    periodMonth: month === 1 ? 12 : month - 1,
+  };
+}
+
+/**
+ * Defensively fetches the approved `monthly_closings` archive for month `M-1`
+ * when `startDate` starts on day 1 (`YYYY-MM-01`). Guards against partial test
+ * mocks that omit `.eq()` or `.maybeSingle()` and falls back cleanly to `null`.
+ */
+export async function fetchApprovedMonthlyClosingForPriorMonth(
+  startDate: string
+): Promise<PriorMonthlyClosingArchive | null> {
+  const period = resolvePriorMonthlyClosingPeriod(startDate);
+  if (!period) return null;
+
+  const { fiscalYear: prevYear, periodMonth: prevMonth } = period;
+  const defaultCutoffDate = `${prevYear}-${String(prevMonth).padStart(2, '0')}-${String(
+    new Date(prevYear, prevMonth, 0).getDate()
+  ).padStart(2, '0')}`;
+
+  try {
+    const t: any = supabase?.from?.('monthly_closings');
+    if (!t || typeof t.select !== 'function') return null;
+
+    let q: any = t.select('fiscal_year, period_month, cutoff_date, closing_cash_balance');
+    if (!q) return null;
+
+    let usedEqFilter = false;
+    if (typeof q?.eq === 'function') {
+      q = q.eq('fiscal_year', prevYear);
+      usedEqFilter = true;
+      if (typeof q?.eq === 'function') {
+        q = q.eq('period_month', prevMonth);
+      }
+    }
+
+    let matchedRow: any = null;
+    if (typeof q?.maybeSingle === 'function') {
+      const res = await q.maybeSingle();
+      if (res?.error) return null;
+      const rows = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
+      matchedRow =
+        rows.find((r: any) => {
+          if (!r || typeof r !== 'object') return false;
+          if (r.fiscal_year !== undefined && Number(r.fiscal_year) !== prevYear) return false;
+          if (r.period_month !== undefined && Number(r.period_month) !== prevMonth) return false;
+          if (!usedEqFilter && (r.fiscal_year === undefined || r.period_month === undefined)) {
+            return false;
+          }
+          return true;
+        }) ?? null;
+    } else {
+      const res = await fetchAllPaginatedSafe(() => q);
+      if (res?.error) return null;
+      matchedRow =
+        (res?.data ?? []).find(
+          (r: any) =>
+            r &&
+            Number(r.fiscal_year) === prevYear &&
+            Number(r.period_month) === prevMonth
+        ) ?? null;
+    }
+
+    if (
+      !matchedRow ||
+      matchedRow.closing_cash_balance === undefined ||
+      matchedRow.closing_cash_balance === null ||
+      matchedRow.closing_cash_balance === ''
+    ) {
+      return null;
+    }
+
+    const closingBalance = Number(matchedRow.closing_cash_balance);
+    if (!Number.isFinite(closingBalance)) {
+      return null;
+    }
+
+    return {
+      fiscal_year: Number(matchedRow.fiscal_year ?? prevYear),
+      period_month: Number(matchedRow.period_month ?? prevMonth),
+      cutoff_date: matchedRow.cutoff_date ? String(matchedRow.cutoff_date) : defaultCutoffDate,
+      closing_cash_balance: closingBalance,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function getCashFlowReport(
   startDate: string,
   endDate: string,
@@ -858,11 +978,27 @@ export async function getCashFlowReport(
   }));
 
   const startBoundaryIso = buildStartDateBoundaryIso(startDate);
-  const [priorCfRows, priorSalesRows] = await Promise.all([
-    fetchPriorCashFlowRows(startBoundaryIso),
-    fetchPriorSalesRows(startBoundaryIso),
-  ]);
-  const openingBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
+  const priorMonthlyArchive = await fetchApprovedMonthlyClosingForPriorMonth(startDate);
+  let openingBalance: number;
+  let openingBalanceSource: 'monthly_closing' | 'live_scan';
+  let openingBalanceArchive: CashFlowData['openingBalanceArchive'] = null;
+
+  if (priorMonthlyArchive !== null) {
+    openingBalance = Math.round(Number(priorMonthlyArchive.closing_cash_balance));
+    openingBalanceSource = 'monthly_closing';
+    openingBalanceArchive = {
+      fiscalYear: priorMonthlyArchive.fiscal_year,
+      periodMonth: priorMonthlyArchive.period_month,
+      cutoffDate: priorMonthlyArchive.cutoff_date,
+    };
+  } else {
+    const [priorCfRows, priorSalesRows] = await Promise.all([
+      fetchPriorCashFlowRows(startBoundaryIso),
+      fetchPriorSalesRows(startBoundaryIso),
+    ]);
+    openingBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
+    openingBalanceSource = 'live_scan';
+  }
 
   // Fetch cash_flow dan sales secara bertahap (range pagination) agar tidak terpotong batas 1.000 baris Supabase/PostgREST
   // NOTE: cash_flow table has no 'unit' column — filter unit usaha tidak tersedia di level DB
@@ -996,6 +1132,8 @@ export async function getCashFlowReport(
 
   return {
     openingBalance,
+    openingBalanceSource,
+    openingBalanceArchive,
     inflowTotal,
     outflowTotal,
     netCashflow,
@@ -2800,6 +2938,16 @@ function LaporanKeuanganContent({
                   >
                     Saldo awal s/d {formattedStartDate}: {formatRp(openingCashBalance)}
                   </p>
+                  {cashFlowData?.openingBalanceSource === 'monthly_closing' &&
+                    cashFlowData?.openingBalanceArchive && (
+                      <span
+                        data-testid="vault-archive-sync-badge"
+                        className="inline-flex items-center gap-1 mt-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      >
+                        <span className="material-symbols-outlined text-[13px]">verified</span>
+                        {`Tersinkron Arsip ${getMonthNameId(cashFlowData.openingBalanceArchive.periodMonth)} ${cashFlowData.openingBalanceArchive.fiscalYear}`}
+                      </span>
+                    )}
                 </div>
                 <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${endingVaultBalance >= 0 ? 'bg-indigo-100' : 'bg-rose-100'}`}>
                   <span className={`material-symbols-outlined ${endingVaultBalance >= 0 ? 'text-indigo-600' : 'text-rose-600'}`} style={{ fontVariationSettings: "'FILL' 1" }}>account_balance_wallet</span>
@@ -3180,9 +3328,20 @@ function LaporanKeuanganContent({
                               Saldo Awal Kumulatif Sebelum Periode ({formattedStartDate})
                             </td>
                             <td className="px-4 py-3">
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 border border-indigo-200 text-indigo-700">
-                                Saldo Bawaan
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 border border-indigo-200 text-indigo-700">
+                                  Saldo Bawaan
+                                </span>
+                                {cashFlowData?.openingBalanceSource === 'monthly_closing' &&
+                                  cashFlowData?.openingBalanceArchive && (
+                                    <span
+                                      data-testid="cashflow-opening-archive-badge"
+                                      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 border border-emerald-200 text-emerald-700 whitespace-nowrap"
+                                    >
+                                      {`Arsip ${getMonthNameId(cashFlowData.openingBalanceArchive.periodMonth)} ${cashFlowData.openingBalanceArchive.fiscalYear}`}
+                                    </span>
+                                  )}
+                              </div>
                             </td>
                             <td className="px-4 py-3 text-[12px] text-on-surface-variant">Semua Unit</td>
                             <td className="px-4 py-3 text-right font-semibold text-on-surface-variant tabular-nums whitespace-nowrap">-</td>
