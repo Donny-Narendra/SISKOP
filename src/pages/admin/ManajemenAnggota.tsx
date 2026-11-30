@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { getAnggota, fetchAllAnggotaPaged, updateAnggota, Anggota, LoanType } from '../../services/koperasiService';
 import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown } from 'lucide-react';
@@ -29,7 +29,14 @@ import { downloadInitialLoansTemplate, parseInitialLoansExcel, InitialLoanRow } 
 import { useFeedback } from '../../context/FeedbackContext';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahir, formatTanggalLahirWithAge, hitungUsia } from '../../utils/dateUtils';
-import { getActiveSavingsRateTiers, getRateTiers } from '../../services/savingsRateService';
+import {
+  getActiveSavingsRateTiers,
+  getRateTiers,
+  loadSavingsRateConfig,
+  resolveMemberLebaranRateInfo,
+  type MemberLebaranRate,
+  type SavingsRateResolver,
+} from '../../services/savingsRateService';
 import {
   TierRate,
   SanitizedMigrationMemberRow,
@@ -45,21 +52,129 @@ export type MemberExcelExportType =
   | 'tarif_lebaran'
   | 'gaji_angsuran';
 
+export interface MemberLebaranRateDisplay {
+  amount: number;
+  isCustom: boolean;
+  effectiveLabel: string;
+}
+
+const snapToMonthEndIso = (dateStr: string): string => {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const [yearStr, monthStr] = dateStr.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr); // 1..12
+  if (!year || month < 1 || month > 12) return dateStr;
+  const lastDay = new Date(year, month, 0).getDate();
+  return `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+};
+
+const NAMA_BULAN_SINGKAT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+function namaBulanSingkat(month: number): string {
+  const idx = Number(month) - 1;
+  return NAMA_BULAN_SINGKAT[idx] || String(month);
+}
+
+export function buildMemberLebaranRateMap(
+  members: Array<{ id: string }>,
+  config: SavingsRateResolver | null,
+  referenceDate: Date = new Date()
+): Record<string, MemberLebaranRateDisplay> {
+  const result: Record<string, MemberLebaranRateDisplay> = {};
+  if (!Array.isArray(members) || members.length === 0) {
+    return result;
+  }
+
+  const currentYear = referenceDate.getFullYear();
+  const currentMonth = referenceDate.getMonth() + 1;
+
+  const ratesByMember = new Map<string, MemberLebaranRate[]>();
+  for (const rate of config?.memberLebaranRates || []) {
+    if (!rate?.member_id) continue;
+    const list = ratesByMember.get(rate.member_id);
+    if (list) {
+      list.push(rate);
+    } else {
+      ratesByMember.set(rate.member_id, [rate]);
+    }
+  }
+
+  for (const member of members) {
+    if (!member?.id) continue;
+    const info = resolveMemberLebaranRateInfo(member.id, currentYear, currentMonth, {
+      globalTiers: config?.tiers,
+      depositTypes: config?.depositTypes,
+      memberLebaranRates: ratesByMember.get(member.id) || [],
+    });
+
+    if (info.isPersonal && info.matchedPersonal) {
+      result[member.id] = {
+        amount: Number(info.rate) || 0,
+        isCustom: true,
+        effectiveLabel: `Mulai ${namaBulanSingkat(info.matchedPersonal.effective_month)} ${info.matchedPersonal.effective_year}`,
+      };
+    } else {
+      result[member.id] = {
+        amount: Number(info.rate) || 0,
+        isCustom: false,
+        effectiveLabel: 'Tarif Global',
+      };
+    }
+  }
+
+  return result;
+}
+
 const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function triggerMemberExportExcel(
   memberIds: string[],
   showToast: (message: string, type: 'success' | 'error' | 'info' | 'warning') => void,
   setIsExporting?: (loading: boolean) => void,
-  exportType: MemberExcelExportType = 'all'
+  exportType: MemberExcelExportType = 'all',
+  memberLebaranRateMap?: Record<string, MemberLebaranRateDisplay>
 ) {
   setIsExporting?.(true);
   try {
     const bundle = await getMembersTemplateExportData(memberIds);
     const rawMembers = bundle.members ?? bundle.anggota;
 
+    const idByNrp = new Map<string, string>();
+    for (const m of rawMembers || []) {
+      if (m?.nrp && m?.id) {
+        idByNrp.set(String(m.nrp), String(m.id));
+      }
+    }
+
+    const enrichedAnggota = (bundle.anggota || []).map((row, idx) => {
+      if (!memberLebaranRateMap) return row;
+      const memberId = row.id || rawMembers?.[idx]?.id || idByNrp.get(String(row.nrp));
+      const rateInfo = memberId ? memberLebaranRateMap[memberId] : undefined;
+      if (!rateInfo) return row;
+      return {
+        ...row,
+        komitmen_tarif_lebaran: rateInfo.amount,
+        keterangan_tarif_lebaran: rateInfo.isCustom
+          ? `Khusus • ${rateInfo.effectiveLabel}`
+          : 'Tarif Global',
+      };
+    });
+
     if (exportType === 'anggota') {
-      await exportDataAnggotaExcel(bundle.anggota);
+      await exportDataAnggotaExcel(enrichedAnggota);
       showToast('File 1: Data Anggota (.xlsx) berhasil diunduh.', 'success');
     } else if (exportType === 'simpanan') {
       await exportDataAkhirSimpananExcel(bundle.simpanan);
@@ -74,7 +189,7 @@ export async function triggerMemberExportExcel(
       await exportDataAkhirGajiAngsuranLainExcel(rawMembers);
       showToast('File 5: Data Akhir Gaji & Angsuran Lain-lain (.xlsx) berhasil diunduh.', 'success');
     } else {
-      await exportDataAnggotaExcel(bundle.anggota);
+      await exportDataAnggotaExcel(enrichedAnggota);
       await sleepMs(350);
       await exportDataAkhirSimpananExcel(bundle.simpanan);
       await sleepMs(350);
@@ -132,6 +247,7 @@ export interface ManajemenAnggotaProps {
   initialActivePokokRate?: number;
   initialSuspensionMember?: Anggota | null;
   initialLebaranRateMember?: Anggota | null;
+  initialMemberLebaranRateMap?: Record<string, MemberLebaranRateDisplay>;
 }
 
 export default function ManajemenAnggota({
@@ -144,6 +260,7 @@ export default function ManajemenAnggota({
   initialActivePokokRate,
   initialSuspensionMember = null,
   initialLebaranRateMember = null,
+  initialMemberLebaranRateMap,
 }: ManajemenAnggotaProps = {}) {
   const isLocalhost =
     typeof window !== 'undefined' &&
@@ -155,6 +272,9 @@ export default function ManajemenAnggota({
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [activePokokRate, setActivePokokRate] = useState<number | null>(initialActivePokokRate ?? null);
+  const [memberLebaranRateMap, setMemberLebaranRateMap] = useState<Record<string, MemberLebaranRateDisplay>>(
+    initialMemberLebaranRateMap ?? {}
+  );
 
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
@@ -223,7 +343,30 @@ export default function ManajemenAnggota({
   const [initialSavingsRows, setInitialSavingsRows] = useState<InitialSavingsRow[]>([]);
   const [initialSavingsFileName, setInitialSavingsFileName] = useState<string>('');
   const [initialSavingsError, setInitialSavingsError] = useState<string | null>(null);
-  const [initialSavingsDate, setInitialSavingsDate] = useState<string>(initialSavingsModalOpen ? '2026-03-01' : '');
+  const [initialSavingsDate, setInitialSavingsDate] = useState<string>(
+    initialSavingsModalOpen ? snapToMonthEndIso('2026-02-28') : ''
+  );
+  const [wasDateSnappedToMonthEnd, setWasDateSnappedToMonthEnd] = useState<boolean>(false);
+  const openingBalanceStartInfo = useMemo(() => {
+    if (!initialSavingsDate || !/^\d{4}-\d{2}-\d{2}$/.test(initialSavingsDate)) {
+      return null;
+    }
+    const [yearStr, monthStr] = initialSavingsDate.split('-');
+    const year = Number(yearStr);
+    const month = Number(monthStr); // 1..12
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      return null;
+    }
+    const nextYear = month === 12 ? year + 1 : year;
+    const nextMonth = month === 12 ? 1 : month + 1;
+    const isoDate = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
+    const monthNames = [
+      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+    ];
+    const formattedLabel = `1 ${monthNames[nextMonth - 1]} ${nextYear}`;
+    return { isoDate, formattedLabel };
+  }, [initialSavingsDate]);
   const [isInitialSavingsConfirmed, setIsInitialSavingsConfirmed] = useState<boolean>(false);
   const [isSavingInitialSavings, setIsSavingInitialSavings] = useState<boolean>(false);
   const [savingsImportProgress, setSavingsImportProgress] = useState<{
@@ -251,12 +394,14 @@ export default function ManajemenAnggota({
   async function loadData() {
     try {
       setLoading(true);
-      const [data, rates, loanTypes] = await Promise.all([
+      const [data, rates, loanTypes, rateConfig] = await Promise.all([
         fetchAllAnggotaPaged(),
         initialActivePokokRate !== undefined ? Promise.resolve(null) : getActiveSavingsRateTiers().catch(() => null),
         getActiveLoanTypes().catch(() => []),
+        loadSavingsRateConfig(true).catch(() => null),
       ]);
       setAnggotaList(data);
+      setMemberLebaranRateMap(buildMemberLebaranRateMap(data, rateConfig));
       if (rates && (rates['POKOK'] || rates['SP'])) {
         setActivePokokRate(rates['POKOK'] || rates['SP']);
       }
@@ -401,7 +546,8 @@ export default function ManajemenAnggota({
       filteredList.map(a => a.id),
       showToast,
       setIsExportingExcel,
-      exportType
+      exportType,
+      memberLebaranRateMap
     );
   };
 
@@ -585,6 +731,7 @@ export default function ManajemenAnggota({
     setInitialSavingsFileName('');
     setInitialSavingsError(null);
     setInitialSavingsDate('');
+    setWasDateSnappedToMonthEnd(false);
     setIsInitialSavingsConfirmed(false);
     setSavingsImportProgress(null);
     if (initialSavingsInputRef.current) {
@@ -643,7 +790,7 @@ export default function ManajemenAnggota({
     if (
       initialSavingsRows.length === 0 ||
       initialSavingsRows.some((r) => r.isValid === false) ||
-      !initialSavingsDate ||
+      !openingBalanceStartInfo ||
       !isInitialSavingsConfirmed
     ) {
       return;
@@ -654,16 +801,12 @@ export default function ManajemenAnggota({
     try {
       const result = await syncInitialSavingsBalances(
         initialSavingsRows,
-        initialSavingsDate,
+        openingBalanceStartInfo.isoDate,
         (current, total, memberName) => {
           setSavingsImportProgress({ current, total, memberName });
         }
       );
-      const formattedDate = new Date(`${result.effectiveDate}T00:00:00`).toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
+      const formattedDate = openingBalanceStartInfo.formattedLabel;
       const skipNote =
         result.skippedNrps.length > 0
           ? ` (${result.skippedNrps.length} NRP tidak ditemukan dilewati)`
@@ -677,6 +820,7 @@ export default function ManajemenAnggota({
       setInitialSavingsFileName('');
       setInitialSavingsError(null);
       setInitialSavingsDate('');
+      setWasDateSnappedToMonthEnd(false);
       setIsInitialSavingsConfirmed(false);
       await fetchMembers();
     } catch (err: any) {
@@ -859,7 +1003,8 @@ export default function ManajemenAnggota({
                 }
                 onClick={() => {
                   if (!isLocalhost) return;
-                  if (!initialSavingsDate) setInitialSavingsDate('2026-03-01');
+                  if (!initialSavingsDate) setInitialSavingsDate(snapToMonthEndIso('2026-02-28'));
+                  setWasDateSnappedToMonthEnd(false);
                   setSavingsImportProgress(null);
                   setIsInitialSavingsModalOpen(true);
                 }}
@@ -997,6 +1142,9 @@ export default function ManajemenAnggota({
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Nama</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Tanggal Lahir</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Nomor Rekening</th>
+                <th className="py-3 px-4 font-medium border-b border-gray-200 text-right">
+                  Komitmen Tarif Lebaran
+                </th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Status</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Terdaftar</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200 text-center w-28">Aksi</th>
@@ -1005,20 +1153,20 @@ export default function ManajemenAnggota({
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-gray-500">
+                  <td colSpan={9} className="py-12 text-center text-gray-500">
                     <Loader2 className="w-8 h-8 animate-spin mx-auto mb-2 text-[var(--color-primary)]" />
                     <p>Memuat data...</p>
                   </td>
                 </tr>
               ) : error ? (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-red-500">
+                  <td colSpan={9} className="py-8 text-center text-red-500">
                     {error}
                   </td>
                 </tr>
               ) : filteredList.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-gray-500">
+                  <td colSpan={9} className="py-8 text-center text-gray-500">
                     Tidak ada data anggota.
                   </td>
                 </tr>
@@ -1046,6 +1194,29 @@ export default function ManajemenAnggota({
                     </td>
                     <td className="py-3 px-4 text-sm text-gray-700 font-medium">
                       {anggota.bank_account_number || '-'}
+                    </td>
+                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                      {(() => {
+                        const rateInfo = memberLebaranRateMap[anggota.id];
+                        const amount = rateInfo?.amount ?? 0;
+                        const isCustom = rateInfo?.isCustom ?? false;
+                        return (
+                          <div className="inline-flex flex-col items-end">
+                            <span className="text-sm font-bold text-slate-900 tabular-nums">
+                              Rp {Number(amount).toLocaleString('id-ID')}
+                            </span>
+                            <span
+                              className={`mt-0.5 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                isCustom
+                                  ? 'bg-indigo-50 text-indigo-700 border border-indigo-200/80'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {isCustom ? `Khusus • ${rateInfo?.effectiveLabel}` : 'Tarif Global'}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 text-sm">
                       <span
@@ -1734,13 +1905,13 @@ export default function ManajemenAnggota({
                 </button>
               </div>
 
-              {/* Langkah 2 — Pilih File Excel & Tanggal Aktif Saldo Awal */}
+              {/* Langkah 2 — Pilih File Excel & Rangkuman Saldo Akhir Bulan */}
               <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-4">
                 <div>
                   <span className="inline-block text-[11px] font-bold uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full mb-1">
                     Langkah 2
                   </span>
-                  <h4 className="text-sm font-bold text-slate-800">Pilih File Excel &amp; Tanggal Aktif Saldo Awal</h4>
+                  <h4 className="text-sm font-bold text-slate-800">Pilih File Excel &amp; Rangkuman Saldo Akhir Bulan</h4>
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3.5 rounded-xl border border-dashed border-slate-300 bg-slate-50">
@@ -1782,20 +1953,56 @@ export default function ManajemenAnggota({
                   </div>
                 )}
 
-                <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-2">
-                  <label className="block text-sm font-bold text-slate-800">
-                    Tanggal Saldo Awal Dinyatakan Aktif <span className="text-red-600">*</span>
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={initialSavingsDate}
-                    onChange={(e) => setInitialSavingsDate(e.target.value)}
-                    className="w-full sm:w-64 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                  />
-                  <p className="text-xs text-slate-600">
-                    Saldo awal simpanan akan dibukukan efektif mulai tanggal ini sebagai dasar perhitungan simpanan selanjutnya.
-                  </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-2">
+                    <label className="block text-sm font-bold text-slate-800">
+                      Rangkuman Saldo Simpanan Akhir Bulan <span className="text-red-600">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={initialSavingsDate}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!raw) {
+                          setInitialSavingsDate('');
+                          setWasDateSnappedToMonthEnd(false);
+                          return;
+                        }
+                        const snapped = snapToMonthEndIso(raw);
+                        setWasDateSnappedToMonthEnd(snapped !== raw);
+                        setInitialSavingsDate(snapped);
+                      }}
+                      className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    />
+                    {wasDateSnappedToMonthEnd && (
+                      <p className="text-[11px] font-semibold text-amber-800 bg-amber-100/80 border border-amber-300/70 rounded-md px-2.5 py-1">
+                        Tanggal otomatis disesuaikan ke hari terakhir bulan tersebut.
+                      </p>
+                    )}
+                    <p className="text-xs text-slate-600">
+                      Pilih tanggal tutup rangkuman saldo akhir bulan (contoh: 31 Des 2025).
+                    </p>
+                  </div>
+
+                  <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-4 flex flex-col justify-between space-y-2">
+                    <div>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                        Otomatis Berlaku Aktif
+                      </span>
+                      <p className="text-sm font-bold text-emerald-950 mt-1.5">
+                        Saldo Simpanan Awal Bulan
+                      </p>
+                      <p className="text-base font-extrabold text-emerald-700 mt-1">
+                        {openingBalanceStartInfo
+                          ? openingBalanceStartInfo.formattedLabel
+                          : 'Pilih tanggal akhir bulan di samping'}
+                      </p>
+                    </div>
+                    <p className="text-xs text-emerald-800 leading-relaxed">
+                      Data yang diunggah akan dibukukan efektif sebagai <strong>Saldo Simpanan Awal Bulan</strong> mulai tanggal 1 bulan berikutnya.
+                    </p>
+                  </div>
                 </div>
               </div>
 
@@ -1943,13 +2150,9 @@ export default function ManajemenAnggota({
                   <span className="text-xs leading-relaxed text-slate-700">
                     <strong>Pernyataan Verifikasi Saldo Awal:</strong> Saya menyatakan bahwa data Excel yang diunggah ini telah diperiksa dan dianggap <strong>sudah benar</strong>, akan ditetapkan menjadi <strong>saldo awal Simpanan Pokok, Wajib, Belanja, dan Lebaran</strong> untuk pembukuan mulai selanjutnya, serta mulai aktif berlaku sebagai saldo awal sejak tanggal{' '}
                     <strong className="text-blue-800 underline">
-                      {initialSavingsDate
-                        ? new Date(`${initialSavingsDate}T00:00:00`).toLocaleDateString('id-ID', {
-                            day: 'numeric',
-                            month: 'long',
-                            year: 'numeric',
-                          })
-                        : '[Pilih Tanggal di Atas]'}
+                      {openingBalanceStartInfo
+                        ? openingBalanceStartInfo.formattedLabel
+                        : '[Pilih Tanggal Akhir Bulan di Atas]'}
                     </strong>.
                   </span>
                 </label>
@@ -2005,7 +2208,7 @@ export default function ManajemenAnggota({
                     isSavingInitialSavings ||
                     initialSavingsRows.length === 0 ||
                     initialSavingsRows.some((r) => r.isValid === false) ||
-                    !initialSavingsDate ||
+                    !openingBalanceStartInfo ||
                     !isInitialSavingsConfirmed
                   }
                   className="inline-flex items-center gap-2 px-5 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"

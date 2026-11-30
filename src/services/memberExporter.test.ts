@@ -175,7 +175,7 @@ describe('memberExporter - Unit Tests', () => {
   });
 
   describe('3 Separate Template-Matched Excel Exporters', () => {
-    it('exportDataAnggotaExcel produces exact 7-column header and preserves leading zeros as text', async () => {
+    it('exportDataAnggotaExcel produces exact 9-column header including Komitmen Tarif Lebaran and preserves leading zeros as text', async () => {
       const wb = await exportDataAnggotaExcel(
         [
           {
@@ -186,6 +186,8 @@ describe('memberExporter - Unit Tests', () => {
             bank_account_number: '005701044350505',
             membership_status: 'ACTIVE',
             tgl_awal_anggota: '2023-01-15',
+            komitmen_tarif_lebaran: 150000,
+            keterangan_tarif_lebaran: 'Khusus • Mulai Apr 2026',
           },
         ],
         undefined,
@@ -203,11 +205,17 @@ describe('memberExporter - Unit Tests', () => {
         'bank_account_number',
         'membership_status',
         'tgl_awal_anggota',
+        'Komitmen Tarif Lebaran (Rp)',
+        'Keterangan Tarif Lebaran',
       ]);
       expect(ws!.getRow(2).getCell(1).value).toBe('00050543');
       expect(ws!.getRow(2).getCell(1).numFmt).toBe('@');
       expect(ws!.getRow(2).getCell(2).value).toBe('00123456');
       expect(ws!.getRow(2).getCell(5).value).toBe('005701044350505');
+      expect(ws!.getRow(2).getCell(8).value).toBe(150000);
+      expect(ws!.getRow(2).getCell(8).numFmt).toBe('#,##0');
+      expect(ws!.getRow(2).getCell(9).value).toBe('Khusus • Mulai Apr 2026');
+      expect(ws!.getRow(2).getCell(9).numFmt).toBe('@');
     });
 
     it('exportDataAkhirSimpananExcel produces exact 7-column header and numeric savings balances', async () => {

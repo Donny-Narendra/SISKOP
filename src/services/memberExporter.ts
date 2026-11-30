@@ -149,7 +149,7 @@ async function buildTemplateExcelWorkbook<T extends Record<string, any>>(
 }
 
 /**
- * Ekspor File 1: Data Anggota (7 kolom sesuai template impor Data Anggota).
+ * Ekspor File 1: Data Anggota (7 kolom template impor + 2 kolom Komitmen Tarif Lebaran).
  */
 export async function exportDataAnggotaExcel(
   rows: MemberTemplateDataAnggotaRow[],
@@ -164,6 +164,8 @@ export async function exportDataAnggotaExcel(
     { header: 'bank_account_number', key: 'bank_account_number', width: 22, numFmt: '@', align: 'center' },
     { header: 'membership_status', key: 'membership_status', width: 18, numFmt: '@', align: 'center' },
     { header: 'tgl_awal_anggota', key: 'tgl_awal_anggota', width: 18, numFmt: '@', align: 'center' },
+    { header: 'Komitmen Tarif Lebaran (Rp)', key: 'komitmen_tarif_lebaran', width: 26, numFmt: '#,##0', align: 'right' },
+    { header: 'Keterangan Tarif Lebaran', key: 'keterangan_tarif_lebaran', width: 28, numFmt: '@', align: 'left' },
   ];
 
   const mapped = rows.map((r) => ({
@@ -174,6 +176,8 @@ export async function exportDataAnggotaExcel(
     bank_account_number: String(r.bank_account_number ?? ''),
     membership_status: String(r.membership_status || 'ACTIVE'),
     tgl_awal_anggota: String(r.tgl_awal_anggota ?? '').slice(0, 10),
+    komitmen_tarif_lebaran: Number(r.komitmen_tarif_lebaran) || 0,
+    keterangan_tarif_lebaran: String(r.keterangan_tarif_lebaran || 'Tarif Global'),
   }));
 
   const targetFilename = filename || `data_anggota_${getFormattedTodayIso()}.xlsx`;

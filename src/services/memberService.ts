@@ -1213,6 +1213,7 @@ export async function getMembersComprehensiveReport(
 }
 
 export interface MemberTemplateDataAnggotaRow {
+  id?: string;
   nomor_referensi: string;
   nrp: string;
   nama: string;
@@ -1220,6 +1221,8 @@ export interface MemberTemplateDataAnggotaRow {
   bank_account_number: string;
   membership_status: string;
   tgl_awal_anggota: string;
+  komitmen_tarif_lebaran?: number;
+  keterangan_tarif_lebaran?: string;
 }
 
 export interface MemberTemplateDataAkhirSimpananRow {
@@ -1419,6 +1422,7 @@ export async function getMembersTemplateExportData(
     const nama = String(m.nama ?? '');
 
     anggotaRows.push({
+      id: m.id,
       nomor_referensi: nomorReferensi,
       nrp,
       nama,

@@ -2,9 +2,11 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ManajemenAnggota, {
+  buildMemberLebaranRateMap,
   triggerMemberExportExcel,
   triggerResetAllMembers,
 } from './ManajemenAnggota';
+import { buildSavingsRateResolver } from '../../services/savingsRateService';
 import {
   getMembersTemplateExportData,
   resetAllMembersData,
@@ -91,6 +93,7 @@ vi.mock('../../services/memberService', () => ({
   getMembersTemplateExportData: vi.fn().mockResolvedValue({
     anggota: [
       {
+        id: 'member-1',
         nomor_referensi: 'REF-001',
         nrp: '12345678',
         nama: 'Budi Santoso',
@@ -179,7 +182,10 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('Nama');
       expect(html).toContain('Tanggal Lahir');
       expect(html).toContain('Nomor Rekening');
+      expect(html).toContain('Komitmen Tarif Lebaran');
       expect(html).toContain('Status');
+      expect(html.indexOf('Nomor Rekening')).toBeLessThan(html.indexOf('Komitmen Tarif Lebaran'));
+      expect(html.indexOf('Komitmen Tarif Lebaran')).toBeLessThan(html.indexOf('>Status<'));
       expect(html).toContain('Terdaftar');
       expect(html).toContain('Aksi');
       expect(html).toContain('Cari anggota (No. Ref / Nama / NRP)...');
@@ -326,6 +332,34 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
         'File 5: Data Akhir Gaji & Angsuran Lain-lain (.xlsx) berhasil diunduh.',
         'success'
       );
+    });
+
+    it('enriches Data Anggota export rows with Komitmen Tarif Lebaran when memberLebaranRateMap is provided', async () => {
+      const showToast = vi.fn();
+      const setIsExporting = vi.fn();
+
+      await triggerMemberExportExcel(
+        ['member-1'],
+        showToast,
+        setIsExporting,
+        'anggota',
+        {
+          'member-1': {
+            amount: 200000,
+            isCustom: true,
+            effectiveLabel: 'Mulai Apr 2026',
+          },
+        }
+      );
+
+      expect(exportDataAnggotaExcel).toHaveBeenCalledTimes(1);
+      expect(exportDataAnggotaExcel).toHaveBeenCalledWith([
+        expect.objectContaining({
+          nrp: '12345678',
+          komitmen_tarif_lebaran: 200000,
+          keterangan_tarif_lebaran: 'Khusus • Mulai Apr 2026',
+        }),
+      ]);
     });
 
     it('handles Excel export failure: shows error toast and resets exporting state', async () => {
@@ -582,6 +616,85 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('Kliring &amp; Clearance Anggota');
       expect(html).not.toContain('id="edit-membership-status"');
       expect(html).not.toContain('id="edit-suspension-reason"');
+    });
+  });
+
+  describe('buildMemberLebaranRateMap (Komitmen Tarif Lebaran Resolution)', () => {
+    it('resolves latest effective personal commitment (ignoring future rows) and falls back to global tier/default_amount', () => {
+      const resolver = buildSavingsRateResolver(
+        [
+          {
+            id: 'tier-leb-1',
+            deposit_type_code: 'LEBARAN',
+            start_year: 2026,
+            start_month: 1,
+            end_year: null,
+            end_month: null,
+            monthly_rate: 75000,
+          },
+        ],
+        [{ code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 50000 }],
+        [
+          {
+            id: 'mlr-old',
+            member_id: 'm-custom',
+            effective_year: 2026,
+            effective_month: 2,
+            monthly_rate: 120000,
+          },
+          {
+            id: 'mlr-active',
+            member_id: 'm-custom',
+            effective_year: 2026,
+            effective_month: 4,
+            monthly_rate: 175000,
+          },
+          {
+            id: 'mlr-future',
+            member_id: 'm-custom',
+            effective_year: 2027,
+            effective_month: 1,
+            monthly_rate: 300000,
+          },
+        ]
+      );
+
+      const map = buildMemberLebaranRateMap(
+        [{ id: 'm-custom' }, { id: 'm-global' }],
+        resolver,
+        new Date(2026, 10, 30) // November 2026
+      );
+
+      expect(map['m-custom']).toEqual({
+        amount: 175000,
+        isCustom: true,
+        effectiveLabel: 'Mulai Apr 2026',
+      });
+      expect(map['m-global']).toEqual({
+        amount: 75000,
+        isCustom: false,
+        effectiveLabel: 'Tarif Global',
+      });
+    });
+
+    it('falls back to deposit_types default_amount when no global tier exists', () => {
+      const resolver = buildSavingsRateResolver(
+        [],
+        [{ code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 60000 }],
+        []
+      );
+
+      const map = buildMemberLebaranRateMap(
+        [{ id: 'm-default' }],
+        resolver,
+        new Date(2026, 10, 30)
+      );
+
+      expect(map['m-default']).toEqual({
+        amount: 60000,
+        isCustom: false,
+        effectiveLabel: 'Tarif Global',
+      });
     });
   });
 });
