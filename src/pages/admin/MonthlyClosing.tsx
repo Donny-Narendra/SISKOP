@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import {
   Archive,
   CalendarCheck2,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  FileSpreadsheet,
   FileText,
   Info,
   Package,
@@ -12,7 +15,9 @@ import {
   Printer,
   RefreshCw,
   Save,
+  Search,
   TrendingUp,
+  Users,
   Wallet,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
@@ -22,12 +27,104 @@ import {
   calculateMonthlySnapshot,
   getMonthNameId,
   getMonthlyClosingsByYear,
+  getMonthlyMemberSummaries,
   MONTH_NAMES_ID,
   saveMonthlyClosing,
+  toMonthlyMemberSummaryRow,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
+  type MonthlyMemberSummaryRow,
 } from '../../services/monthlyClosingService';
+import { exportMonthlyClosingExcel } from '../../utils/monthlyClosingExcelExporter';
 import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+
+export type MemberBreakdownStatusFilter = 'ALL' | 'ACTIVE' | 'RESIGNED';
+
+export interface MemberBreakdownTotals {
+  count: number;
+  pokok: number;
+  wajib: number;
+  belanja: number;
+  lebaran: number;
+  savingsTotal: number;
+  loan: number;
+  storeCredit: number;
+}
+
+export interface FilteredMemberSummaryResult {
+  filteredRows: MonthlyMemberSummaryRow[];
+  allTotals: MemberBreakdownTotals;
+  filteredTotals: MemberBreakdownTotals;
+}
+
+export interface MonthlyClosingProps {
+  initialFiscalYear?: number;
+  initialPeriodMonth?: number;
+  initialSnapshot?: MonthlyClosingSnapshot | null;
+  initialClosings?: MonthlyClosingRecord[];
+  initialMemberSummaries?: MonthlyMemberSummaryRow[];
+}
+
+interface MonthlyClosingInternalProps extends MonthlyClosingProps {
+  searchParams?: URLSearchParams;
+  setSearchParams?: ReturnType<typeof useSearchParams>[1];
+}
+
+function summarizeMemberBreakdown(
+  rows: MonthlyMemberSummaryRow[]
+): MemberBreakdownTotals {
+  return rows.reduce<MemberBreakdownTotals>(
+    (acc, row) => ({
+      count: acc.count + 1,
+      pokok: acc.pokok + (Number(row.closingPokok) || 0),
+      wajib: acc.wajib + (Number(row.closingWajib) || 0),
+      belanja: acc.belanja + (Number(row.closingBelanja) || 0),
+      lebaran: acc.lebaran + (Number(row.closingLebaran) || 0),
+      savingsTotal: acc.savingsTotal + (Number(row.closingSavingsTotal) || 0),
+      loan: acc.loan + (Number(row.closingLoan) || 0),
+      storeCredit: acc.storeCredit + (Number(row.closingStoreCredit) || 0),
+    }),
+    {
+      count: 0,
+      pokok: 0,
+      wajib: 0,
+      belanja: 0,
+      lebaran: 0,
+      savingsTotal: 0,
+      loan: 0,
+      storeCredit: 0,
+    }
+  );
+}
+
+/**
+ * Memfilter baris posisi keuangan per anggota berdasarkan NRP/Nama dan status keanggotaan,
+ * sekaligus menghitung agregat total seluruh anggota maupun total hasil filter.
+ */
+export function filterAndSummarizeMemberRows(
+  rows: MonthlyMemberSummaryRow[],
+  searchQuery = '',
+  statusFilter: MemberBreakdownStatusFilter = 'ALL'
+): FilteredMemberSummaryResult {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const q = searchQuery.trim().toLowerCase();
+
+  const filteredRows = safeRows.filter((row) => {
+    if (statusFilter !== 'ALL' && row.memberStatus !== statusFilter) {
+      return false;
+    }
+    if (!q) return true;
+    const nrp = String(row.memberNrp || '').toLowerCase();
+    const name = String(row.memberName || '').toLowerCase();
+    return nrp.includes(q) || name.includes(q);
+  });
+
+  return {
+    filteredRows,
+    allTotals: summarizeMemberBreakdown(safeRows),
+    filteredTotals: summarizeMemberBreakdown(filteredRows),
+  };
+}
 
 const formatRp = (n: number): string =>
   'Rp ' + Math.round(Number(n) || 0).toLocaleString('id-ID');
@@ -69,31 +166,60 @@ function parseQueryPeriod(params: URLSearchParams): {
   return { year, month };
 }
 
-export default function MonthlyClosing() {
+function MonthlyClosingContent({
+  initialFiscalYear,
+  initialPeriodMonth,
+  initialSnapshot = null,
+  initialClosings = [],
+  initialMemberSummaries,
+  searchParams,
+  setSearchParams,
+}: MonthlyClosingInternalProps) {
   const { showToast } = useFeedback();
-  const [searchParams, setSearchParams] = useSearchParams();
   const now = new Date();
-  const initialQuery = parseQueryPeriod(searchParams);
-  const initialYear = initialQuery.year ?? now.getFullYear();
-  const initialMonth = initialQuery.month ?? now.getMonth() + 1;
+  const initialQuery = searchParams
+    ? parseQueryPeriod(searchParams)
+    : { year: null, month: null };
+  const defaultYear = initialFiscalYear ?? initialQuery.year ?? now.getFullYear();
+  const defaultMonth = initialPeriodMonth ?? initialQuery.month ?? now.getMonth() + 1;
 
-  const [fiscalYear, setFiscalYear] = useState<number>(initialYear);
-  const [periodMonth, setPeriodMonth] = useState<number>(initialMonth);
-  const [snapshot, setSnapshot] = useState<MonthlyClosingSnapshot | null>(null);
-  const [yearlyClosings, setYearlyClosings] = useState<MonthlyClosingRecord[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const initialRecord =
+    initialClosings.find((c) => c.period_month === defaultMonth) ?? null;
+
+  const [fiscalYear, setFiscalYear] = useState<number>(defaultYear);
+  const [periodMonth, setPeriodMonth] = useState<number>(defaultMonth);
+  const [snapshot, setSnapshot] = useState<MonthlyClosingSnapshot | null>(initialSnapshot);
+  const [yearlyClosings, setYearlyClosings] = useState<MonthlyClosingRecord[]>(initialClosings);
+  const [archivedMemberRows, setArchivedMemberRows] = useState<MonthlyMemberSummaryRow[]>(
+    initialMemberSummaries ?? initialSnapshot?.memberSummaries ?? []
+  );
+  const [hasClientLoaded, setHasClientLoaded] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(!initialSnapshot);
   const [saving, setSaving] = useState<boolean>(false);
+  const [exportingExcel, setExportingExcel] = useState<boolean>(false);
   const [printingRowMonth, setPrintingRowMonth] = useState<number | null>(null);
+
+  // State toolbar panel Rincian Posisi Keuangan per Anggota
+  const [memberSearch, setMemberSearch] = useState<string>('');
+  const [memberStatusFilter, setMemberStatusFilter] =
+    useState<MemberBreakdownStatusFilter>('ALL');
+  const [memberPage, setMemberPage] = useState<number>(1);
+  const [memberPageSize, setMemberPageSize] = useState<number>(10);
 
   // Form notulensi rapat evaluasi bulanan
   const [minutesNumber, setMinutesNumber] = useState<string>(
-    `BA-EVAL/${initialYear}/${String(initialMonth).padStart(2, '0')}`
+    initialRecord?.minutes_number ||
+      `BA-EVAL/${defaultYear}/${String(defaultMonth).padStart(2, '0')}`
   );
   const [meetingDate, setMeetingDate] = useState<string>(
-    getMonthEndIsoDate(initialYear, initialMonth)
+    initialRecord?.meeting_date || getMonthEndIsoDate(defaultYear, defaultMonth)
   );
-  const [attendees, setAttendees] = useState<string>('');
-  const [evaluationNotes, setEvaluationNotes] = useState<string>('');
+  const [attendees, setAttendees] = useState<string>(initialRecord?.attendees ?? '');
+  const [evaluationNotes, setEvaluationNotes] = useState<string>(
+    initialRecord?.evaluation_notes ?? ''
+  );
+
+  const skipInitialFetchRef = useRef<boolean>(Boolean(initialSnapshot));
 
   const availableYears = useMemo(() => getAvailableYears(fiscalYear), [fiscalYear]);
 
@@ -109,6 +235,36 @@ export default function MonthlyClosing() {
     }
     return map;
   }, [yearlyClosings]);
+
+  const activeMemberSummaries = useMemo<MonthlyMemberSummaryRow[]>(() => {
+    if (!hasClientLoaded && initialMemberSummaries !== undefined) {
+      return initialMemberSummaries;
+    }
+    if (snapshot?.memberSummaries && snapshot.memberSummaries.length > 0) {
+      return snapshot.memberSummaries;
+    }
+    return archivedMemberRows;
+  }, [hasClientLoaded, initialMemberSummaries, snapshot, archivedMemberRows]);
+
+  const memberSummaryView = useMemo(
+    () => filterAndSummarizeMemberRows(activeMemberSummaries, memberSearch, memberStatusFilter),
+    [activeMemberSummaries, memberSearch, memberStatusFilter]
+  );
+
+  const memberTotalPages = useMemo(
+    () => Math.max(1, Math.ceil(memberSummaryView.filteredRows.length / memberPageSize)),
+    [memberSummaryView.filteredRows.length, memberPageSize]
+  );
+  const safeMemberPage = Math.min(memberPage, memberTotalPages);
+  const memberStartIdx = (safeMemberPage - 1) * memberPageSize;
+  const paginatedMemberRows = useMemo(
+    () =>
+      memberSummaryView.filteredRows.slice(
+        memberStartIdx,
+        memberStartIdx + memberPageSize
+      ),
+    [memberSummaryView.filteredRows, memberStartIdx, memberPageSize]
+  );
 
   const syncFormFromRecord = useCallback(
     (rec: MonthlyClosingRecord | null, targetYear: number, targetMonth: number) => {
@@ -134,13 +290,22 @@ export default function MonthlyClosing() {
     async (targetYear: number, targetMonth: number) => {
       setLoading(true);
       try {
-        const [calcSnapshot, closings] = await Promise.all([
+        const [calcSnapshot, closings, archivedSummaryRecs] = await Promise.all([
           calculateMonthlySnapshot(targetYear, targetMonth),
           getMonthlyClosingsByYear(targetYear),
+          getMonthlyMemberSummaries(targetYear, targetMonth).catch(() => []),
         ]);
+        const rec = closings.find((c) => c.period_month === targetMonth) ?? null;
+        const mappedArchived =
+          rec && archivedSummaryRecs.length > 0
+            ? archivedSummaryRecs.map(toMonthlyMemberSummaryRow)
+            : calcSnapshot.memberSummaries ?? [];
+
         setSnapshot(calcSnapshot);
         setYearlyClosings(closings);
-        const rec = closings.find((c) => c.period_month === targetMonth) ?? null;
+        setArchivedMemberRows(mappedArchived);
+        setHasClientLoaded(true);
+        setMemberPage(1);
         syncFormFromRecord(rec, targetYear, targetMonth);
       } catch (err: any) {
         console.error('Gagal memuat data rekap akhir bulan:', err);
@@ -153,6 +318,7 @@ export default function MonthlyClosing() {
   );
 
   useEffect(() => {
+    if (!searchParams) return;
     const { year, month } = parseQueryPeriod(searchParams);
     if (year !== null && year !== fiscalYear) {
       setFiscalYear(year);
@@ -165,10 +331,13 @@ export default function MonthlyClosing() {
   const handleSelectMonth = useCallback(
     (nextMonth: number) => {
       setPeriodMonth(nextMonth);
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set('year', String(fiscalYear));
-      nextParams.set('month', String(nextMonth));
-      setSearchParams(nextParams, { replace: true });
+      setMemberPage(1);
+      if (searchParams && setSearchParams) {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set('year', String(fiscalYear));
+        nextParams.set('month', String(nextMonth));
+        setSearchParams(nextParams, { replace: true });
+      }
     },
     [fiscalYear, searchParams, setSearchParams]
   );
@@ -176,15 +345,22 @@ export default function MonthlyClosing() {
   const handleSelectYear = useCallback(
     (nextYear: number) => {
       setFiscalYear(nextYear);
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set('year', String(nextYear));
-      nextParams.set('month', String(periodMonth));
-      setSearchParams(nextParams, { replace: true });
+      setMemberPage(1);
+      if (searchParams && setSearchParams) {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set('year', String(nextYear));
+        nextParams.set('month', String(periodMonth));
+        setSearchParams(nextParams, { replace: true });
+      }
     },
     [periodMonth, searchParams, setSearchParams]
   );
 
   useEffect(() => {
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
     loadMonthData(fiscalYear, periodMonth);
   }, [fiscalYear, periodMonth, loadMonthData]);
 
@@ -194,7 +370,7 @@ export default function MonthlyClosing() {
 
     setSaving(true);
     try {
-      const saved = await saveMonthlyClosing({
+      await saveMonthlyClosing({
         snapshot,
         minutesNumber,
         meetingDate,
@@ -202,10 +378,16 @@ export default function MonthlyClosing() {
         evaluationNotes,
       });
 
-      setYearlyClosings((prev) => {
-        const others = prev.filter((item) => item.period_month !== saved.period_month);
-        return [...others, saved].sort((a, b) => a.period_month - b.period_month);
-      });
+      const [refreshedClosings, refreshedMemberRecs] = await Promise.all([
+        getMonthlyClosingsByYear(fiscalYear),
+        getMonthlyMemberSummaries(fiscalYear, periodMonth).catch(() => []),
+      ]);
+      setYearlyClosings(refreshedClosings);
+      if (refreshedMemberRecs.length > 0) {
+        setArchivedMemberRows(refreshedMemberRecs.map(toMonthlyMemberSummaryRow));
+      } else if (snapshot.memberSummaries) {
+        setArchivedMemberRows(snapshot.memberSummaries);
+      }
 
       showToast(
         `Rekap Akhir Bulan ${getMonthNameId(periodMonth)} ${fiscalYear} berhasil ${
@@ -218,6 +400,34 @@ export default function MonthlyClosing() {
       showToast(err?.message || 'Gagal menyimpan pengesahan rekap akhir bulan.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (!snapshot || exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      const profile = await getKoperasiProfile().catch(() => undefined);
+      await exportMonthlyClosingExcel({
+        snapshot,
+        record: currentRecord,
+        memberSummaries: activeMemberSummaries,
+        profile,
+        minutesNumber,
+        meetingDate,
+        attendees,
+        evaluationNotes,
+        autoSave: true,
+      });
+      showToast(
+        `Rekap Akhir Bulan ${getMonthNameId(periodMonth)} ${fiscalYear} (.xlsx) berhasil diunduh.`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('Gagal mengekspor Excel rekap bulanan:', err);
+      showToast(err?.message || 'Gagal mengekspor Rekap Akhir Bulan ke Excel.', 'error');
+    } finally {
+      setExportingExcel(false);
     }
   };
 
@@ -293,6 +503,15 @@ export default function MonthlyClosing() {
                     Belum Direkap
                   </span>
                 )}
+                {snapshot?.rollForwardSource?.mode === 'roll_forward' && (
+                  <span
+                    data-testid="roll-forward-badge"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                  >
+                    Estafet dari {getMonthNameId(snapshot.rollForwardSource.periodMonth)}{' '}
+                    {snapshot.rollForwardSource.fiscalYear}
+                  </span>
+                )}
               </div>
               <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
                 Rekap Akhir Bulan & Berita Acara Rapat Pengurus
@@ -338,6 +557,17 @@ export default function MonthlyClosing() {
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                 Sinkronkan Ulang
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportExcel}
+                disabled={loading || !snapshot || exportingExcel}
+                data-testid="export-monthly-excel-btn"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                {exportingExcel ? 'Menyiapkan Excel...' : 'Ekspor Excel (.xlsx)'}
               </button>
 
               <button
@@ -628,12 +858,262 @@ export default function MonthlyClosing() {
               </div>
             </section>
 
-            {/* Bagian 3: Form Pengesahan & Notulensi Rapat Evaluasi Bulanan */}
+            {/* Bagian 3: Rincian Posisi Keuangan per Anggota Akhir Bulan */}
+            <section
+              data-testid="member-breakdown-panel"
+              className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
+            >
+              <div className="px-5 py-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <span className="p-2 rounded-xl bg-slate-100 text-slate-700 mt-0.5">
+                    <Users className="w-4 h-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      3. Rincian Posisi Keuangan per Anggota Akhir Bulan ({snapshot.cutoffDate})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Rekap saldo simpanan, sisa pinjaman, dan bon toko per anggota (total baris
+                      harus klop 100% dengan Bagian 1).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      aria-label="Cari NRP atau Nama Anggota"
+                      value={memberSearch}
+                      onChange={(e) => {
+                        setMemberSearch(e.target.value);
+                        setMemberPage(1);
+                      }}
+                      placeholder="Cari NRP atau Nama..."
+                      className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 w-48 sm:w-56"
+                    />
+                  </div>
+
+                  <select
+                    aria-label="Filter Status Anggota"
+                    value={memberStatusFilter}
+                    onChange={(e) => {
+                      setMemberStatusFilter(e.target.value as MemberBreakdownStatusFilter);
+                      setMemberPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    <option value="ALL">Semua</option>
+                    <option value="ACTIVE">Aktif</option>
+                    <option value="RESIGNED">Keluar / Kliring</option>
+                  </select>
+
+                  <select
+                    aria-label="Jumlah Baris per Halaman"
+                    value={memberPageSize}
+                    onChange={(e) => {
+                      setMemberPageSize(Number(e.target.value));
+                      setMemberPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {[10, 25, 50, 100].map((size) => (
+                      <option key={size} value={size}>
+                        {size} / hal
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs sm:text-sm text-left">
+                  <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-3 font-semibold text-center w-12">No</th>
+                      <th className="px-3 py-3 font-semibold">NRP</th>
+                      <th className="px-3 py-3 font-semibold">Nama Anggota</th>
+                      <th className="px-3 py-3 font-semibold text-center">Status</th>
+                      <th className="px-3 py-3 font-semibold text-right">Simp. Pokok</th>
+                      <th className="px-3 py-3 font-semibold text-right">Simp. Wajib</th>
+                      <th className="px-3 py-3 font-semibold text-right">Simp. Belanja</th>
+                      <th className="px-3 py-3 font-semibold text-right">Simp. Lebaran</th>
+                      <th className="px-3 py-3 font-semibold text-right">Total Simpanan</th>
+                      <th className="px-3 py-3 font-semibold text-right">Sisa Pinjaman</th>
+                      <th className="px-3 py-3 font-semibold text-right">Sisa Bon Toko</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {paginatedMemberRows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={11}
+                          className="px-4 py-8 text-center text-xs sm:text-sm text-slate-500 italic"
+                        >
+                          {activeMemberSummaries.length === 0
+                            ? 'Belum ada rincian posisi per anggota pada periode ini.'
+                            : 'Tidak ada data anggota yang cocok dengan pencarian atau filter status.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedMemberRows.map((row, idx) => {
+                        const rowNumber = memberStartIdx + idx + 1;
+                        const isResigned = row.memberStatus === 'RESIGNED';
+                        return (
+                          <tr key={row.memberId || `${row.memberNrp}-${rowNumber}`} className="hover:bg-slate-50/70">
+                            <td className="px-3 py-2.5 text-center text-slate-500">{rowNumber}</td>
+                            <td className="px-3 py-2.5 font-mono text-xs text-slate-700 whitespace-nowrap">
+                              {row.memberNrp || '-'}
+                            </td>
+                            <td className="px-3 py-2.5 font-medium text-slate-900">
+                              {row.memberName || '-'}
+                            </td>
+                            <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                              {isResigned ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                                  Keluar / Kliring
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Aktif
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingPokok)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingWajib)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingBelanja)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingLebaran)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-semibold text-slate-900 whitespace-nowrap">
+                              {formatRp(row.closingSavingsTotal)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingLoan)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                              {formatRp(row.closingStoreCredit)}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  <tfoot>
+                    {memberSummaryView.filteredRows.length !== activeMemberSummaries.length && (
+                      <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
+                        <td colSpan={3} className="px-3 py-2 text-right">
+                          SUBTOTAL HASIL FILTER
+                        </td>
+                        <td className="px-3 py-2 text-center whitespace-nowrap">
+                          {memberSummaryView.filteredTotals.count} Angg.
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.pokok)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.wajib)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.belanja)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.lebaran)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.savingsTotal)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.loan)}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {formatRp(memberSummaryView.filteredTotals.storeCredit)}
+                        </td>
+                      </tr>
+                    )}
+                    <tr className="bg-slate-100 font-bold text-slate-900 border-t-2 border-slate-300">
+                      <td colSpan={3} className="px-3 py-3 text-right">
+                        TOTAL SELURUH ANGGOTA
+                      </td>
+                      <td className="px-3 py-3 text-center whitespace-nowrap">
+                        {memberSummaryView.allTotals.count} Angg.
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.pokok)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.wajib)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.belanja)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.lebaran)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.savingsTotal)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.loan)}
+                      </td>
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        {formatRp(memberSummaryView.allTotals.storeCredit)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              <div className="px-5 py-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  Menampilkan{' '}
+                  {memberSummaryView.filteredRows.length === 0 ? 0 : memberStartIdx + 1}–
+                  {Math.min(
+                    memberStartIdx + memberPageSize,
+                    memberSummaryView.filteredRows.length
+                  )}{' '}
+                  dari {memberSummaryView.filteredRows.length} anggota
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safeMemberPage <= 1}
+                    onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    Prev
+                  </button>
+                  <span className="font-semibold text-slate-700">
+                    Hal {safeMemberPage} / {memberTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeMemberPage >= memberTotalPages}
+                    onClick={() => setMemberPage((p) => Math.min(memberTotalPages, p + 1))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Next
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Bagian 4: Form Pengesahan & Notulensi Rapat Evaluasi Bulanan */}
             <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-xs space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    3. Pengesahan & Notulensi Rapat Evaluasi Bulanan
+                    4. Pengesahan & Notulensi Rapat Evaluasi Bulanan
                   </h2>
                   <p className="text-xs text-slate-500">
                     Menyimpan snapshot neraca dan berita acara rapat sebagai Soft Archive (transaksi
@@ -725,12 +1205,12 @@ export default function MonthlyClosing() {
               </form>
             </section>
 
-            {/* Bagian 4: Tabel Arsip 12 Bulan Tahun Buku */}
+            {/* Bagian 5: Tabel Arsip 12 Bulan Tahun Buku */}
             <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
               <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    4. Arsip Rekap Bulanan Tahun Buku {fiscalYear}
+                    5. Arsip Rekap Bulanan Tahun Buku {fiscalYear}
                   </h2>
                   <p className="text-xs text-slate-500">
                     Status pengesahan evaluasi bulanan Januari – Desember {fiscalYear}
@@ -827,4 +1307,23 @@ export default function MonthlyClosing() {
       </div>
     </AdminLayout>
   );
+}
+
+function MonthlyClosingWithRouter(props: MonthlyClosingProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  return (
+    <MonthlyClosingContent
+      {...props}
+      searchParams={searchParams}
+      setSearchParams={setSearchParams}
+    />
+  );
+}
+
+export default function MonthlyClosing(props: MonthlyClosingProps = {}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <MonthlyClosingWithRouter {...props} />;
+  }
+  return <MonthlyClosingContent {...props} />;
 }
