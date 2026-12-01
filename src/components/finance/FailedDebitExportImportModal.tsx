@@ -21,6 +21,8 @@ import {
   type FailedDebitImportBatchRow,
   type FailedDebitImportMode,
 } from '../../services/failedDebitService';
+import { getEffectivePeriodDateIso } from '../../utils/depositCashFlowFormat';
+import { MONTH_NAMES_ID } from '../../services/monthlyClosingService';
 import {
   FAILED_DEBIT_EXCEL_HEADERS,
   downloadFailedDebitImportTemplate,
@@ -62,6 +64,8 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
   // Import states
   const [isDownloadingTemplate, setIsDownloadingTemplate] = useState<boolean>(false);
   const [importMode, setImportMode] = useState<FailedDebitImportMode>('overwrite');
+  const [importPeriodMonth, setImportPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [importPeriodYear, setImportPeriodYear] = useState<number>(() => new Date().getFullYear());
   const [selectedFileName, setSelectedFileName] = useState<string>('');
   const [isParsingFile, setIsParsingFile] = useState<boolean>(false);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -93,7 +97,10 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
 
   useEffect(() => {
     if (!isOpen) return;
+    const now = new Date();
     setImportMode('overwrite');
+    setImportPeriodMonth(now.getMonth() + 1);
+    setImportPeriodYear(now.getFullYear());
     setSelectedFileName('');
     setParseError(null);
     setParsedResult(null);
@@ -218,12 +225,19 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     setProgressState({ current: 0, total: batchRows.length, label: 'Memulai proses impor...' });
 
     try {
+      const effectiveImportDate = getEffectivePeriodDateIso(
+        importPeriodYear,
+        importPeriodMonth
+      );
       const result = await importFailedDebitsBatch(
         batchRows,
         {
           importMode,
           recordCashFlow: true,
           userId: currentUserId,
+          periodYear: importPeriodYear,
+          periodMonth: importPeriodMonth,
+          transactionDate: effectiveImportDate,
         },
         (current, total, label) => {
           setProgressState({ current, total, label });
@@ -408,6 +422,52 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                   )}
                   Download Template Excel (.xlsx)
                 </button>
+              </div>
+
+              {/* Effective Period Selection */}
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                    Periode Pembukuan Impor
+                  </label>
+                  <span className="text-[11px] text-slate-600">
+                    Tanggal Efektif:{' '}
+                    <span className="font-mono font-semibold text-slate-900">
+                      {getEffectivePeriodDateIso(importPeriodYear, importPeriodMonth)
+                        .split('-')
+                        .reverse()
+                        .join('/')}
+                    </span>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={importPeriodMonth}
+                    disabled={isImporting}
+                    onChange={(e) => setImportPeriodMonth(Number(e.target.value))}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {MONTH_NAMES_ID.map((mName, idx) => (
+                      <option key={mName} value={idx + 1}>
+                        {mName}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={importPeriodYear}
+                    disabled={isImporting}
+                    onChange={(e) => setImportPeriodYear(Number(e.target.value))}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
+                      (yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
               </div>
 
               {/* Import Mode Selection */}

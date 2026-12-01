@@ -428,6 +428,9 @@ export interface FailedDebitDetailTransaction {
   payment_method?: string | null;
   receipt_number?: string | null;
   tx_date: string;
+  transaction_date?: string;
+  period_year?: number | null;
+  period_month?: number | null;
   description: string;
   created_at: string;
 }
@@ -2714,17 +2717,25 @@ export async function getCashFlowReferenceBreakdown(
         });
       }
 
-      const txRes = await safeFetchListByEq<any>(
+      let txRes = await safeFetchListByEq<any>(
         'failed_debit_transactions',
-        'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_at',
+        'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_at',
         'failed_debit_id',
         String(failedDebitRecord.id)
       );
+      if (txRes.error && isPostgrestColumnError(txRes.error)) {
+        txRes = await safeFetchListByEq<any>(
+          'failed_debit_transactions',
+          'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_at',
+          'failed_debit_id',
+          String(failedDebitRecord.id)
+        );
+      }
 
       const transactions: FailedDebitDetailTransaction[] = [...(txRes.data || [])]
         .sort((a, b) => {
-          const da = String(a?.tx_date || '');
-          const db = String(b?.tx_date || '');
+          const da = String(a?.transaction_date || a?.tx_date || '');
+          const db = String(b?.transaction_date || b?.tx_date || '');
           if (da !== db) return da.localeCompare(db);
           return String(a?.created_at || '').localeCompare(
             String(b?.created_at || '')
@@ -2740,6 +2751,15 @@ export async function getCashFlowReferenceBreakdown(
           payment_method: tx?.payment_method ?? null,
           receipt_number: tx?.receipt_number ?? null,
           tx_date: String(tx?.tx_date || ''),
+          transaction_date: String(tx?.transaction_date || tx?.tx_date || ''),
+          period_year:
+            tx?.period_year !== undefined && tx?.period_year !== null
+              ? Number(tx.period_year)
+              : null,
+          period_month:
+            tx?.period_month !== undefined && tx?.period_month !== null
+              ? Number(tx.period_month)
+              : null,
           description: String(tx?.description || '-'),
           created_at: String(tx?.created_at || ''),
         }));
@@ -7418,8 +7438,14 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
 
     let fdRes = await safeFetchAllPaged<any>(
       'failed_debits',
-      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at'
+      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, transaction_date, period_year, period_month, created_at, updated_at'
     );
+    if (fdRes.error && isPostgrestColumnError(fdRes.error)) {
+      fdRes = await safeFetchAllPaged<any>(
+        'failed_debits',
+        'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at'
+      );
+    }
     if (fdRes.error && isPostgrestColumnError(fdRes.error)) {
       fdRes = await safeFetchAllPaged<any>(
         'failed_debits',
@@ -7442,10 +7468,18 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       return emptyResult;
     }
 
+    let hasTxDateCol = true;
     let cfRes = await safeFetchAllPaged<any>(
       'cash_flow',
-      'id, direction, category, amount, reference_id, description, created_at'
+      'id, direction, category, amount, reference_id, description, transaction_date, created_at'
     );
+    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
+      hasTxDateCol = false;
+      cfRes = await safeFetchAllPaged<any>(
+        'cash_flow',
+        'id, direction, category, amount, reference_id, description, created_at'
+      );
+    }
     if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
       cfRes = await safeFetchAllPaged<any>(
         'cash_flow',
@@ -7458,8 +7492,14 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
 
     let txRes = await safeFetchAllPaged<any>(
       'failed_debit_transactions',
-      'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, description, created_at'
+      'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_at'
     );
+    if (txRes.error && isPostgrestColumnError(txRes.error)) {
+      txRes = await safeFetchAllPaged<any>(
+        'failed_debit_transactions',
+        'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, description, created_at'
+      );
+    }
     if (txRes.error && isPostgrestColumnError(txRes.error)) {
       txRes = await safeFetchAllPaged<any>(
         'failed_debit_transactions',
@@ -7467,12 +7507,58 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       );
     }
 
+    const extractYmd = (raw?: string | null): string => {
+      const m = String(raw || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+      return m ? m[1] : '';
+    };
+
+    const resolveEffectiveYmd = (
+      tx: any,
+      fd: any,
+      fallbackTimestamp?: string
+    ): string => {
+      const txDirect = extractYmd(tx?.transaction_date);
+      if (txDirect) return txDirect;
+      const py = Number(tx?.period_year);
+      const pm = Number(tx?.period_month);
+      if (
+        Number.isInteger(py) &&
+        py >= 1900 &&
+        py <= 2100 &&
+        Number.isInteger(pm) &&
+        pm >= 1 &&
+        pm <= 12
+      ) {
+        return getEffectivePeriodDateIso(py, pm);
+      }
+      const txLegacy = extractYmd(tx?.tx_date);
+      if (txLegacy) return txLegacy;
+      const fdDirect = extractYmd(fd?.transaction_date);
+      if (fdDirect) return fdDirect;
+      const fdy = Number(fd?.period_year);
+      const fdm = Number(fd?.period_month);
+      if (
+        Number.isInteger(fdy) &&
+        fdy >= 1900 &&
+        fdy <= 2100 &&
+        Number.isInteger(fdm) &&
+        fdm >= 1 &&
+        fdm <= 12
+      ) {
+        return getEffectivePeriodDateIso(fdy, fdm);
+      }
+      const fb = extractYmd(fallbackTimestamp);
+      if (fb) return fb;
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    };
+
     const outflowTxByFdId = new Map<string, any[]>();
     const paymentTxByFdId = new Map<string, any[]>();
     if (!txRes.error) {
       const sortByTxDateAsc = (a: any, b: any) => {
-        const da = String(a?.tx_date || '');
-        const db = String(b?.tx_date || '');
+        const da = String(a?.transaction_date || a?.tx_date || '');
+        const db = String(b?.transaction_date || b?.tx_date || '');
         if (da !== db) return da.localeCompare(db);
         return String(a?.created_at || '').localeCompare(String(b?.created_at || ''));
       };
@@ -7537,6 +7623,7 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       amount: number;
       reference_id: string;
       description: string;
+      transaction_date: string;
       created_at: string;
     };
 
@@ -7545,6 +7632,7 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       idsToDelete: string[];
       replacementPayload: FailedDebitCashFlowPayload | null;
     }> = [];
+    const txDateUpdates: Array<{ id: string; transaction_date: string }> = [];
     let skippedCount = 0;
 
     for (const fd of candidateFailedDebits) {
@@ -7568,17 +7656,18 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
         return matchesByRef || matchesByNrpFallback;
       };
 
+      const outflowTxs = outflowTxByFdId.get(fdId) || [];
+      const paymentTxs = paymentTxByFdId.get(fdId) || [];
+      const matchedOutflows = talanganCashFlowRows.filter(matchesFailedDebitRow);
+
       let recordedOutflowSum = 0;
-      for (const row of talanganCashFlowRows) {
-        if (matchesFailedDebitRow(row)) {
-          recordedOutflowSum += Math.round(Math.abs(Number(row?.amount || 0)));
-        }
+      for (const row of matchedOutflows) {
+        recordedOutflowSum += Math.round(Math.abs(Number(row?.amount || 0)));
       }
 
       const missingOutflow = totalPrincipal - recordedOutflowSum;
       const needsOutflowSync = missingOutflow > 0;
       if (needsOutflowSync) {
-        const outflowTxs = outflowTxByFdId.get(fdId) || [];
         const txNote =
           outflowTxs.map((t) => String(t?.description || '').trim()).find(Boolean) || '';
         const noteText = String(fd?.notes || '').trim() || txNote || 'Talangan Angsuran';
@@ -7589,6 +7678,8 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
           (outflowTxs[0]?.tx_date
             ? `${String(outflowTxs[0].tx_date).trim()}T12:00:00.000Z`
             : new Date().toISOString());
+        const targetOutflowTx = outflowTxs[outflowTxs.length - 1] ?? outflowTxs[0];
+        const effectiveTxDate = resolveEffectiveYmd(targetOutflowTx, fd, createdAt);
 
         cashFlowPayloads.push({
           direction: 'out',
@@ -7596,8 +7687,16 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
           amount: missingOutflow,
           reference_id: fdId,
           description,
+          transaction_date: effectiveTxDate,
           created_at: createdAt,
         });
+      } else if (hasTxDateCol && matchedOutflows.length === 1 && outflowTxs.length <= 1) {
+        const cfOutRow = matchedOutflows[0];
+        const targetTxDate = resolveEffectiveYmd(outflowTxs[0], fd, cfOutRow?.created_at);
+        const existingTxDate = extractYmd(cfOutRow?.transaction_date);
+        if (cfOutRow?.id && targetTxDate && existingTxDate !== targetTxDate) {
+          txDateUpdates.push({ id: String(cfOutRow.id), transaction_date: targetTxDate });
+        }
       }
 
       const matchedInflows = pelunasanCashFlowRows.filter(matchesFailedDebitRow);
@@ -7614,7 +7713,6 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
 
         let replacementPayload: FailedDebitCashFlowPayload | null = null;
         if (expectedPaid > 0) {
-          const paymentTxs = paymentTxByFdId.get(fdId) || [];
           const latestPaymentTx =
             paymentTxs.length > 0 ? paymentTxs[paymentTxs.length - 1] : undefined;
           let receiptNo = 'KW-GD-SYNC';
@@ -7640,6 +7738,11 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
               : '') ||
             String(fd?.created_at || '').trim() ||
             new Date().toISOString();
+          const effectiveInflowDate = resolveEffectiveYmd(
+            latestPaymentTx,
+            fd,
+            inflowCreatedAt
+          );
 
           replacementPayload = {
             direction: 'in',
@@ -7647,6 +7750,7 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
             amount: expectedPaid,
             reference_id: fdId,
             description: `Pelunasan Gagal Debet (${receiptNo}) — ${memberLabel} (Sisa: Rp ${remainingBalance.toLocaleString('id-ID')})`,
+            transaction_date: effectiveInflowDate,
             created_at: inflowCreatedAt,
           };
         }
@@ -7655,6 +7759,13 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
           idsToDelete,
           replacementPayload,
         });
+      } else if (hasTxDateCol && matchedInflows.length === 1 && paymentTxs.length <= 1) {
+        const cfInRow = matchedInflows[0];
+        const targetTxDate = resolveEffectiveYmd(paymentTxs[0], fd, cfInRow?.created_at);
+        const existingTxDate = extractYmd(cfInRow?.transaction_date);
+        if (cfInRow?.id && targetTxDate && existingTxDate !== targetTxDate) {
+          txDateUpdates.push({ id: String(cfInRow.id), transaction_date: targetTxDate });
+        }
       }
 
       if (!needsOutflowSync && !needsInflowReconcile) {
@@ -7662,12 +7773,29 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       }
     }
 
-    if (cashFlowPayloads.length === 0 && inflowReconciliations.length === 0) {
+    if (
+      cashFlowPayloads.length === 0 &&
+      inflowReconciliations.length === 0 &&
+      txDateUpdates.length === 0
+    ) {
       return { syncedCount: 0, skippedCount };
     }
 
     let syncedCount = 0;
     const CHUNK_SIZE = 100;
+    const cfTable: any = supabase?.from?.('cash_flow');
+
+    if (txDateUpdates.length > 0 && cfTable && typeof cfTable.update === 'function') {
+      for (const upd of txDateUpdates) {
+        const updQ: any = cfTable.update({ transaction_date: upd.transaction_date });
+        if (updQ && typeof updQ.eq === 'function') {
+          const updRes: any = await updQ.eq('id', upd.id);
+          if (!updRes?.error) {
+            syncedCount += 1;
+          }
+        }
+      }
+    }
 
     for (const reconciliation of inflowReconciliations) {
       let deleteSucceeded = true;
@@ -7712,7 +7840,6 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       return { syncedCount, skippedCount };
     }
 
-    const cfTable: any = supabase?.from?.('cash_flow');
     if (!cfTable || typeof cfTable.insert !== 'function') {
       return { syncedCount, skippedCount };
     }
@@ -7721,8 +7848,12 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
       const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
       let res: any = await cfTable.insert(chunk);
       if (res?.error && isPostgrestColumnError(res.error)) {
-        const fallbackChunk = chunk.map(({ description: _desc, ...rest }) => rest);
-        res = await cfTable.insert(fallbackChunk);
+        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
+        res = await cfTable.insert(noTxDateChunk);
+        if (res?.error && isPostgrestColumnError(res.error)) {
+          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
+          res = await cfTable.insert(fallbackChunk);
+        }
       }
       if (res?.error) {
         console.error('[syncFailedDebitsToCashFlow] Insert gagal:', res.error);

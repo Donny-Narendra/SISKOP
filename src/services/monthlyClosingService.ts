@@ -50,6 +50,10 @@ export interface MonthlyMemberSummaryRow {
   newStoreCredit: number;
   paidStoreCredit: number;
   closingStoreCredit: number;
+  openingFailedDebit?: number;
+  newFailedDebit?: number;
+  paidFailedDebit?: number;
+  closingFailedDebit?: number;
   monthlyShopping: number;
   ytdShopping: number;
   monthlyLoanMargin: number;
@@ -90,6 +94,10 @@ export interface MonthlyMemberSummaryRecord {
   new_store_credit: number;
   paid_store_credit: number;
   closing_store_credit: number;
+  opening_failed_debit?: number;
+  new_failed_debit?: number;
+  paid_failed_debit?: number;
+  closing_failed_debit?: number;
   monthly_shopping: number;
   ytd_shopping: number;
   monthly_loan_margin: number;
@@ -114,6 +122,7 @@ export interface MonthlyClosingSnapshot {
   activeLoanCount: number;
   totalLoanReceivable: number;
   totalStoreCreditReceivable: number;
+  totalFailedDebitReceivable?: number;
   inventoryValuation: number;
   monthlyRevenue: number;
   monthlyCogs: number;
@@ -154,6 +163,7 @@ export interface MonthlyClosingRecord {
   active_loan_count: number;
   total_loan_receivable: number;
   total_store_credit_receivable: number;
+  total_failed_debit_receivable?: number;
   inventory_valuation: number;
   monthly_revenue: number;
   monthly_cogs: number;
@@ -283,6 +293,42 @@ function resolveStoreCreditPaymentEffectiveDate(p: any): string {
   return extractDatePart(p?.payment_date) || extractDatePart(p?.created_at);
 }
 
+function resolveFailedDebitTxEffectiveDate(tx: any): string {
+  const py = Number(tx?.period_year);
+  const pm = Number(tx?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return (
+    extractDatePart(tx?.transaction_date) ||
+    extractDatePart(tx?.tx_date) ||
+    extractDatePart(tx?.created_at)
+  );
+}
+
+function classifyFailedDebitTxPeriod(
+  tx: any,
+  year: number,
+  month: number,
+  monthStartDate: string,
+  monthEndDate: string
+): 'before' | 'in_month' | 'after' {
+  const py = Number(tx?.period_year);
+  const pm = Number(tx?.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    if (py < year || (py === year && pm < month)) return 'before';
+    if (py === year && pm === month) return 'in_month';
+    return 'after';
+  }
+  const effDate = resolveFailedDebitTxEffectiveDate(tx);
+  if (effDate) {
+    if (effDate < monthStartDate) return 'before';
+    if (effDate <= monthEndDate) return 'in_month';
+    return 'after';
+  }
+  return 'in_month';
+}
+
 function resolveLoanEffectiveDate(loan: any): string {
   return (
     extractDatePart(loan?.transaction_date) ||
@@ -372,6 +418,7 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     active_loan_count: Number(row.active_loan_count ?? 0),
     total_loan_receivable: Number(row.total_loan_receivable ?? 0),
     total_store_credit_receivable: Number(row.total_store_credit_receivable ?? 0),
+    total_failed_debit_receivable: Number(row.total_failed_debit_receivable ?? 0),
     inventory_valuation: Number(row.inventory_valuation ?? 0),
     monthly_revenue: Number(row.monthly_revenue ?? 0),
     monthly_cogs: Number(row.monthly_cogs ?? 0),
@@ -446,6 +493,10 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
     new_store_credit: Number(row.new_store_credit ?? 0),
     paid_store_credit: Number(row.paid_store_credit ?? 0),
     closing_store_credit: Number(row.closing_store_credit ?? 0),
+    opening_failed_debit: Number(row.opening_failed_debit ?? 0),
+    new_failed_debit: Number(row.new_failed_debit ?? 0),
+    paid_failed_debit: Number(row.paid_failed_debit ?? 0),
+    closing_failed_debit: Number(row.closing_failed_debit ?? 0),
     monthly_shopping: Number(row.monthly_shopping ?? 0),
     ytd_shopping: Number(row.ytd_shopping ?? 0),
     monthly_loan_margin: Number(row.monthly_loan_margin ?? 0),
@@ -491,6 +542,10 @@ export function toMonthlyMemberSummaryRow(
     newStoreCredit: Number(rec.new_store_credit ?? 0),
     paidStoreCredit: Number(rec.paid_store_credit ?? 0),
     closingStoreCredit: Number(rec.closing_store_credit ?? 0),
+    openingFailedDebit: Number(rec.opening_failed_debit ?? 0),
+    newFailedDebit: Number(rec.new_failed_debit ?? 0),
+    paidFailedDebit: Number(rec.paid_failed_debit ?? 0),
+    closingFailedDebit: Number(rec.closing_failed_debit ?? 0),
     monthlyShopping: Number(rec.monthly_shopping ?? 0),
     ytdShopping: Number(rec.ytd_shopping ?? 0),
     monthlyLoanMargin: Number(rec.monthly_loan_margin ?? 0),
@@ -527,6 +582,7 @@ export function buildSnapshotFromClosingRecord(
     activeLoanCount: Number(rec.active_loan_count ?? 0),
     totalLoanReceivable: Number(rec.total_loan_receivable ?? 0),
     totalStoreCreditReceivable: Number(rec.total_store_credit_receivable ?? 0),
+    totalFailedDebitReceivable: Number(rec.total_failed_debit_receivable ?? 0),
     inventoryValuation: Number(rec.inventory_valuation ?? 0),
     monthlyRevenue,
     monthlyCogs,
@@ -1001,7 +1057,7 @@ export async function calculateMonthlySnapshot(
   const closingCashBalance = openingCashBalance + monthlyCashIn - monthlyCashOut;
 
   // 2. Muat Anggota, Simpanan, Pinjaman, Angsuran, & Bon Toko untuk Snapshot Per Anggota
-  const [anggotaRows, clearanceLogs, depositTypesRes, mdRes, depositTxs, loansRes, repaymentsRes, scPayRes] =
+  const [anggotaRows, clearanceLogs, depositTypesRes, mdRes, depositTxs, loansRes, repaymentsRes, scPayRes, failedDebitTxsRes, failedDebitsRes] =
     await Promise.all([
       fetchAnggotaForSnapshot(),
       fetchClearanceLogsForSnapshot(),
@@ -1097,6 +1153,56 @@ export async function calculateMonthlySnapshot(
         }
         return primary;
       })(),
+      (async () => {
+        const primary = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('failed_debit_transactions');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, failed_debit_id, member_id, tx_type, amount, tx_date, transaction_date, period_year, period_month, created_at'
+          );
+        });
+        if (primary.error && isMissingTableOrSchemaErr(primary.error)) {
+          return { data: [], error: null };
+        }
+        if (primary.error && isMissingColumnErr(primary.error)) {
+          const fb = await fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('failed_debit_transactions');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select(
+              'id, failed_debit_id, member_id, tx_type, amount, tx_date, created_at'
+            );
+          });
+          return fb.error && isMissingTableOrSchemaErr(fb.error)
+            ? { data: [], error: null }
+            : fb;
+        }
+        return primary;
+      })(),
+      (async () => {
+        const primary = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('failed_debits');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, member_id, total_principal, total_paid, remaining_balance, status, transaction_date, period_year, period_month, created_at, updated_at'
+          );
+        });
+        if (primary.error && isMissingTableOrSchemaErr(primary.error)) {
+          return { data: [], error: null };
+        }
+        if (primary.error && isMissingColumnErr(primary.error)) {
+          const fb = await fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('failed_debits');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select(
+              'id, member_id, total_principal, total_paid, remaining_balance, status, created_at, updated_at'
+            );
+          });
+          return fb.error && isMissingTableOrSchemaErr(fb.error)
+            ? { data: [], error: null }
+            : fb;
+        }
+        return primary;
+      })(),
     ]);
 
   const depositTypes = depositTypesRes.data || [];
@@ -1104,6 +1210,8 @@ export async function calculateMonthlySnapshot(
   const allLoans = loansRes.data || [];
   const rawRepayments = repaymentsRes.data || [];
   const scPayments = scPayRes.data || [];
+  const failedDebitTxs = failedDebitTxsRes.data || [];
+  const failedDebits = failedDebitsRes.data || [];
 
   // 2a. Indeks Simpanan & Transaksi Simpanan
   const depositTypeCodeById = new Map<string, string>();
@@ -1438,6 +1546,86 @@ export async function calculateMonthlySnapshot(
     clearanceDateByMemberId.set(mId, fromUpdated || '');
   }
 
+  // 2e. Indeks Mutasi Gagal Debet (Dana Talangan) berbasis transaction_date / periode
+  const memberPriorFailedDebitDisb = new Map<string, number>();
+  const memberNewFailedDebitInMonth = new Map<string, number>();
+  const memberPriorFailedDebitPaid = new Map<string, number>();
+  const memberPaidFailedDebitInMonth = new Map<string, number>();
+  const memberHasFailedDebitActivityInMonth = new Set<string>();
+  const fdIdsWithTx = new Set<string>();
+
+  for (const tx of failedDebitTxs) {
+    const fdId = String(tx?.failed_debit_id || '');
+    if (fdId) fdIdsWithTx.add(fdId);
+    const mId = String(tx?.member_id || '');
+    if (!mId) continue;
+    const txType = String(tx?.tx_type || '').toLowerCase().trim();
+    const amt = Math.max(0, Math.round(Number(tx?.amount || 0)));
+    if (amt <= 0) continue;
+
+    const bucket = classifyFailedDebitTxPeriod(tx, year, month, monthStartDate, monthEndDate);
+    if (bucket === 'after') continue;
+
+    if (txType === 'disbursement' || txType === 'topup') {
+      if (bucket === 'before') {
+        memberPriorFailedDebitDisb.set(mId, (memberPriorFailedDebitDisb.get(mId) || 0) + amt);
+      } else {
+        memberHasFailedDebitActivityInMonth.add(mId);
+        memberNewFailedDebitInMonth.set(mId, (memberNewFailedDebitInMonth.get(mId) || 0) + amt);
+      }
+    } else if (txType === 'payment') {
+      if (bucket === 'before') {
+        memberPriorFailedDebitPaid.set(mId, (memberPriorFailedDebitPaid.get(mId) || 0) + amt);
+      } else {
+        memberHasFailedDebitActivityInMonth.add(mId);
+        memberPaidFailedDebitInMonth.set(mId, (memberPaidFailedDebitInMonth.get(mId) || 0) + amt);
+      }
+    }
+  }
+
+  // Fallback jika header failed_debits belum memiliki baris detail di failed_debit_transactions
+  for (const fd of failedDebits) {
+    const fdId = String(fd?.id || '');
+    if (fdId && fdIdsWithTx.has(fdId)) continue;
+    const mId = String(fd?.member_id || '');
+    if (!mId) continue;
+    const principal = Math.max(0, Math.round(Number(fd?.total_principal || 0)));
+    const paid = Math.max(0, Math.round(Number(fd?.total_paid || 0)));
+    if (principal <= 0 && paid <= 0) continue;
+
+    const bucket = classifyFailedDebitTxPeriod(fd, year, month, monthStartDate, monthEndDate);
+    if (bucket === 'after') continue;
+
+    if (bucket === 'before') {
+      if (principal > 0) {
+        memberPriorFailedDebitDisb.set(
+          mId,
+          (memberPriorFailedDebitDisb.get(mId) || 0) + principal
+        );
+      }
+      if (paid > 0) {
+        memberPriorFailedDebitPaid.set(
+          mId,
+          (memberPriorFailedDebitPaid.get(mId) || 0) + paid
+        );
+      }
+    } else {
+      memberHasFailedDebitActivityInMonth.add(mId);
+      if (principal > 0) {
+        memberNewFailedDebitInMonth.set(
+          mId,
+          (memberNewFailedDebitInMonth.get(mId) || 0) + principal
+        );
+      }
+      if (paid > 0) {
+        memberPaidFailedDebitInMonth.set(
+          mId,
+          (memberPaidFailedDebitInMonth.get(mId) || 0) + paid
+        );
+      }
+    }
+  }
+
   // 3. Realisasi Margin Pembiayaan Barang (bulan M & scan YTD jika diperlukan)
   const repaymentsForMargin = cleanedRepayments.filter((r: any) => {
     const method = String(r?.payment_method || '').toUpperCase();
@@ -1536,7 +1724,10 @@ export async function calculateMonthlySnapshot(
 
     const prevMember = prevMemberById.get(mId);
     const prevTotalBalance = prevMember
-      ? prevMember.closing_savings_total + prevMember.closing_loan + prevMember.closing_store_credit
+      ? prevMember.closing_savings_total +
+        prevMember.closing_loan +
+        prevMember.closing_store_credit +
+        (prevMember.closing_failed_debit ?? 0)
       : 0;
 
     if (!isResignedMemberRecord(m)) {
@@ -1566,7 +1757,8 @@ export async function calculateMonthlySnapshot(
     const hasMonthActivity =
       memberHasDepositMutationInMonth.has(mId) ||
       memberHasLoanActivityInMonth.has(mId) ||
-      memberHasStoreActivityInMonth.has(mId);
+      memberHasStoreActivityInMonth.has(mId) ||
+      memberHasFailedDebitActivityInMonth.has(mId);
 
     if (clearedInMonth || prevTotalBalance > 0 || hasMonthActivity) {
       memberSpecs.push({
@@ -1583,7 +1775,11 @@ export async function calculateMonthlySnapshot(
   if (hasValidMemberRollForward) {
     for (const pm of prevMemberSummaries) {
       if (seenMemberIds.has(pm.member_id)) continue;
-      const prevTotal = pm.closing_savings_total + pm.closing_loan + pm.closing_store_credit;
+      const prevTotal =
+        pm.closing_savings_total +
+        pm.closing_loan +
+        pm.closing_store_credit +
+        (pm.closing_failed_debit ?? 0);
       if (pm.member_status === 'ACTIVE' && prevTotal > 0) {
         memberSpecs.push({
           memberId: pm.member_id,
@@ -1800,6 +1996,34 @@ export async function calculateMonthlySnapshot(
       closingStoreCredit = 0;
     }
 
+    // Piutang Gagal Debet (Dana Talangan) per anggota berbasis transaction_date / periode
+    const openingFailedDebit = hasValidMemberRollForward
+      ? Math.max(0, Math.round(prevMember?.closing_failed_debit ?? 0))
+      : Math.max(
+          0,
+          Math.round(
+            (memberPriorFailedDebitDisb.get(mId) || 0) -
+              (memberPriorFailedDebitPaid.get(mId) || 0)
+          )
+        );
+    const newFailedDebit = Math.round(memberNewFailedDebitInMonth.get(mId) || 0);
+    let paidFailedDebit = Math.round(memberPaidFailedDebitInMonth.get(mId) || 0);
+    let closingFailedDebit = Math.max(
+      0,
+      Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit)
+    );
+
+    if (spec.needsResignationClearance) {
+      const residualFd = Math.max(
+        0,
+        Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit)
+      );
+      if (residualFd > 0) {
+        paidFailedDebit += residualFd;
+      }
+      closingFailedDebit = 0;
+    }
+
     const monthlyShopping = Math.round(memberMonthlyShoppingMap.get(mId) || 0);
     const monthlyLoanMargin = Math.round(memberMonthlyLoanMarginMap.get(mId) || 0);
 
@@ -1847,6 +2071,10 @@ export async function calculateMonthlySnapshot(
       newStoreCredit,
       paidStoreCredit,
       closingStoreCredit,
+      openingFailedDebit,
+      newFailedDebit,
+      paidFailedDebit,
+      closingFailedDebit,
       monthlyShopping,
       ytdShopping,
       monthlyLoanMargin,
@@ -1874,6 +2102,10 @@ export async function calculateMonthlySnapshot(
   const totalSavingsBalance = memberSummaries.reduce((acc, m) => acc + m.closingSavingsTotal, 0);
   const totalLoanReceivable = memberSummaries.reduce((acc, m) => acc + m.closingLoan, 0);
   const memberStoreCreditTotal = memberSummaries.reduce((acc, m) => acc + m.closingStoreCredit, 0);
+  const totalFailedDebitReceivable = memberSummaries.reduce(
+    (acc, m) => acc + (m.closingFailedDebit ?? 0),
+    0
+  );
 
   let unlinkedStoreCreditReceivable = 0;
   if (hasValidMemberRollForward && prevClosing) {
@@ -2121,6 +2353,7 @@ export async function calculateMonthlySnapshot(
     activeLoanCount,
     totalLoanReceivable: Math.round(totalLoanReceivable),
     totalStoreCreditReceivable: Math.round(totalStoreCreditReceivable),
+    totalFailedDebitReceivable: Math.round(totalFailedDebitReceivable),
     inventoryValuation: Math.round(inventoryValuation),
     monthlyRevenue: Math.round(monthlyRevenue),
     monthlyCogs: Math.round(monthlyCogs),
@@ -2211,6 +2444,7 @@ export async function saveMonthlyClosing(
 
   const extendedUpsertRow = {
     ...baseUpsertRow,
+    total_failed_debit_receivable: snapshot.totalFailedDebitReceivable ?? 0,
     monthly_opname_impact: snapshot.monthlyOpnameImpact,
     ytd_revenue: snapshot.ytdRevenue,
     ytd_cogs: snapshot.ytdCogs,
@@ -2297,6 +2531,10 @@ export async function saveMonthlyClosing(
         new_store_credit: m.newStoreCredit,
         paid_store_credit: m.paidStoreCredit,
         closing_store_credit: m.closingStoreCredit,
+        opening_failed_debit: m.openingFailedDebit ?? 0,
+        new_failed_debit: m.newFailedDebit ?? 0,
+        paid_failed_debit: m.paidFailedDebit ?? 0,
+        closing_failed_debit: m.closingFailedDebit ?? 0,
         monthly_shopping: m.monthlyShopping,
         ytd_shopping: m.ytdShopping,
         monthly_loan_margin: m.monthlyLoanMargin,
@@ -2333,9 +2571,23 @@ export async function saveMonthlyClosing(
       } else {
         for (let i = 0; i < mmsRows.length; i += CHUNK_SIZE) {
           const chunk = mmsRows.slice(i, i + CHUNK_SIZE);
-          const upRes = await mmsTable.upsert(chunk, {
+          let upRes = await mmsTable.upsert(chunk, {
             onConflict: 'fiscal_year,period_month,member_id',
           });
+          if (upRes?.error && isMissingColumnErr(upRes.error)) {
+            const legacyChunk = chunk.map(
+              ({
+                opening_failed_debit: _ofd,
+                new_failed_debit: _nfd,
+                paid_failed_debit: _pfd,
+                closing_failed_debit: _cfd,
+                ...rest
+              }) => rest
+            );
+            upRes = await mmsTable.upsert(legacyChunk, {
+              onConflict: 'fiscal_year,period_month,member_id',
+            });
+          }
           if (upRes?.error) {
             if (isMissingTableOrSchemaErr(upRes.error)) {
               mmsTableMissing = true;

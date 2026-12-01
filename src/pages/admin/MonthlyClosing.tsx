@@ -754,7 +754,11 @@ function MonthlyClosingContent({
                     </span>
                   </div>
                   <p className="text-xl font-bold text-slate-900">
-                    {formatRp(snapshot.totalLoanReceivable + snapshot.totalStoreCreditReceivable)}
+                    {formatRp(
+                      snapshot.totalLoanReceivable +
+                        snapshot.totalStoreCreditReceivable +
+                        (snapshot.totalFailedDebitReceivable ?? 0)
+                    )}
                   </p>
                   <div className="pt-2 border-t border-slate-100 space-y-1 text-xs text-slate-600">
                     <div className="flex justify-between">
@@ -767,6 +771,14 @@ function MonthlyClosingContent({
                         {formatRp(snapshot.totalStoreCreditReceivable)}
                       </span>
                     </div>
+                    {(snapshot.totalFailedDebitReceivable ?? 0) > 0 && (
+                      <div className="flex justify-between">
+                        <span>Piutang Gagal Debet (Talangan)</span>
+                        <span className="font-medium">
+                          {formatRp(snapshot.totalFailedDebitReceivable ?? 0)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 

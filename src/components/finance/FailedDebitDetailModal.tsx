@@ -77,7 +77,9 @@ function buildChronologicalLedger(
   txs: FailedDebitTransaction[]
 ): TransactionWithRunningBalance[] {
   const sorted = [...txs].sort((a, b) => {
-    const dateCmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
+    const aDate = String(a.transaction_date || a.tx_date || '');
+    const bDate = String(b.transaction_date || b.tx_date || '');
+    const dateCmp = aDate.localeCompare(bDate);
     if (dateCmp !== 0) return dateCmp;
     const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
     if (createdCmp !== 0) return createdCmp;
@@ -375,7 +377,7 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                       return (
                         <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="px-4 py-3 text-xs font-medium text-slate-700 whitespace-nowrap align-top">
-                            {formatDateId(tx.tx_date || tx.created_at)}
+                            {formatDateId(tx.transaction_date || tx.tx_date || tx.created_at)}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap align-top">
                             <span

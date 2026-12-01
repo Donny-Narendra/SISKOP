@@ -36,6 +36,8 @@ import {
   resetAllFailedDebitsData,
   type FailedDebitRecord,
 } from '../../services/failedDebitService';
+import { getEffectivePeriodDateIso } from '../../utils/depositCashFlowFormat';
+import { MONTH_NAMES_ID } from '../../services/monthlyClosingService';
 
 const QUICK_DESCRIPTION_TAGS = [
   'Talangan Angsuran Simpanan',
@@ -45,14 +47,6 @@ const QUICK_DESCRIPTION_TAGS = [
 
 const formatRp = (amount: number = 0): string =>
   'Rp ' + Math.round(Number(amount) || 0).toLocaleString('id-ID');
-
-function getLocalTodayYmd(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
 
 function formatDateId(raw?: string | null): string {
   const trimmed = String(raw || '').trim();
@@ -119,7 +113,12 @@ export default function GagalDebet() {
   const [isMemberLocked, setIsMemberLocked] = useState<boolean>(false);
   const [selectedMember, setSelectedMember] = useState<MemberAutocompleteItem | null>(null);
   const [memberSearchText, setMemberSearchText] = useState<string>('');
-  const [txDate, setTxDate] = useState<string>(getLocalTodayYmd());
+  const [periodMonth, setPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [periodYear, setPeriodYear] = useState<number>(() => new Date().getFullYear());
+  const [txDate, setTxDate] = useState<string>(() => {
+    const now = new Date();
+    return getEffectivePeriodDateIso(now.getFullYear(), now.getMonth() + 1);
+  });
   const [amountInput, setAmountInput] = useState<string>('');
   const [descriptionInput, setDescriptionInput] = useState<string>('');
   const [isSubmittingForm, setIsSubmittingForm] = useState<boolean>(false);
@@ -127,7 +126,12 @@ export default function GagalDebet() {
   // Modal 2: Terima Pembayaran
   const [paymentTarget, setPaymentTarget] = useState<FailedDebitRecord | null>(null);
   const [paymentAmountInput, setPaymentAmountInput] = useState<string>('');
-  const [paymentDate, setPaymentDate] = useState<string>(getLocalTodayYmd());
+  const [paymentPeriodMonth, setPaymentPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [paymentPeriodYear, setPaymentPeriodYear] = useState<number>(() => new Date().getFullYear());
+  const [paymentDate, setPaymentDate] = useState<string>(() => {
+    const now = new Date();
+    return getEffectivePeriodDateIso(now.getFullYear(), now.getMonth() + 1);
+  });
   const [paymentMethod, setPaymentMethod] = useState<string>('tunai');
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [isSubmittingPayment, setIsSubmittingPayment] = useState<boolean>(false);
@@ -274,7 +278,12 @@ export default function GagalDebet() {
       setMemberSearchText('');
       setIsMemberLocked(false);
     }
-    setTxDate(getLocalTodayYmd());
+    const now = new Date();
+    const curYear = now.getFullYear();
+    const curMonth = now.getMonth() + 1;
+    setPeriodYear(curYear);
+    setPeriodMonth(curMonth);
+    setTxDate(getEffectivePeriodDateIso(curYear, curMonth));
     setAmountInput('');
     setDescriptionInput('');
     setIsFormModalOpen(true);
@@ -315,6 +324,8 @@ export default function GagalDebet() {
       const res = await recordOrTopupFailedDebit({
         memberId: selectedMember.id,
         amount: numericFormAmount,
+        periodYear,
+        periodMonth,
         txDate,
         description: cleanDesc,
         userId: currentUserId,
@@ -351,9 +362,14 @@ export default function GagalDebet() {
   };
 
   const openPaymentModal = (record: FailedDebitRecord) => {
+    const now = new Date();
+    const curYear = now.getFullYear();
+    const curMonth = now.getMonth() + 1;
     setPaymentTarget(record);
     setPaymentAmountInput('');
-    setPaymentDate(getLocalTodayYmd());
+    setPaymentPeriodYear(curYear);
+    setPaymentPeriodMonth(curMonth);
+    setPaymentDate(getEffectivePeriodDateIso(curYear, curMonth));
     setPaymentMethod('tunai');
     setPaymentNotes('');
   };
@@ -384,6 +400,8 @@ export default function GagalDebet() {
       const res = await recordFailedDebitPayment({
         failedDebitId: paymentTarget.id,
         amount: numericPaymentAmount,
+        periodYear: paymentPeriodYear,
+        periodMonth: paymentPeriodMonth,
         paymentDate,
         paymentMethod,
         notes: paymentNotes.trim() || undefined,
@@ -673,7 +691,12 @@ export default function GagalDebet() {
                     const lastTx = rec.latest_transaction;
                     const displayNote =
                       lastTx?.description || rec.notes || '-';
-                    const lastDate = lastTx?.tx_date || rec.updated_at || rec.created_at;
+                    const lastDate =
+                      lastTx?.transaction_date ||
+                      lastTx?.tx_date ||
+                      rec.transaction_date ||
+                      rec.updated_at ||
+                      rec.created_at;
 
                     return (
                       <tr key={rec.id} className="hover:bg-slate-50/70 transition-colors">
@@ -862,15 +885,71 @@ export default function GagalDebet() {
                 </div>
               )}
 
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-semibold text-slate-700">
+                    Periode Pembukuan Gagal Debet <span className="text-rose-500">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-500">
+                    Tanggal Efektif Pembukuan:{' '}
+                    <span className="font-mono font-semibold text-slate-800">
+                      {formatDateId(getEffectivePeriodDateIso(periodYear, periodMonth))}
+                    </span>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={periodMonth}
+                    onChange={(e) => {
+                      const nextMonth = Number(e.target.value);
+                      setPeriodMonth(nextMonth);
+                      setTxDate(getEffectivePeriodDateIso(periodYear, nextMonth));
+                    }}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {MONTH_NAMES_ID.map((mName, idx) => (
+                      <option key={mName} value={idx + 1}>
+                        {mName}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={periodYear}
+                    onChange={(e) => {
+                      const nextYear = Number(e.target.value);
+                      setPeriodYear(nextYear);
+                      setTxDate(getEffectivePeriodDateIso(nextYear, periodMonth));
+                    }}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
+                      (yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Tanggal Transaksi <span className="text-rose-500">*</span>
+                    Tanggal Efektif Transaksi <span className="text-rose-500">*</span>
                   </label>
                   <input
                     type="date"
                     value={txDate}
-                    onChange={(e) => setTxDate(e.target.value)}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      setTxDate(nextDate);
+                      const m = nextDate.match(/^(\d{4})-(\d{2})-\d{2}$/);
+                      if (m) {
+                        setPeriodYear(Number(m[1]));
+                        setPeriodMonth(Number(m[2]));
+                      }
+                    }}
                     required
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   />
@@ -1076,15 +1155,71 @@ export default function GagalDebet() {
                 )}
               </div>
 
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-semibold text-slate-700">
+                    Periode Terbayar Pembukuan <span className="text-rose-500">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-500">
+                    Tanggal Efektif Pembukuan:{' '}
+                    <span className="font-mono font-semibold text-slate-800">
+                      {formatDateId(getEffectivePeriodDateIso(paymentPeriodYear, paymentPeriodMonth))}
+                    </span>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={paymentPeriodMonth}
+                    onChange={(e) => {
+                      const nextMonth = Number(e.target.value);
+                      setPaymentPeriodMonth(nextMonth);
+                      setPaymentDate(getEffectivePeriodDateIso(paymentPeriodYear, nextMonth));
+                    }}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {MONTH_NAMES_ID.map((mName, idx) => (
+                      <option key={mName} value={idx + 1}>
+                        {mName}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={paymentPeriodYear}
+                    onChange={(e) => {
+                      const nextYear = Number(e.target.value);
+                      setPaymentPeriodYear(nextYear);
+                      setPaymentDate(getEffectivePeriodDateIso(nextYear, paymentPeriodMonth));
+                    }}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
+                      (yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Tanggal Bayar <span className="text-rose-500">*</span>
+                    Tanggal Efektif Bayar <span className="text-rose-500">*</span>
                   </label>
                   <input
                     type="date"
                     value={paymentDate}
-                    onChange={(e) => setPaymentDate(e.target.value)}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      setPaymentDate(nextDate);
+                      const m = nextDate.match(/^(\d{4})-(\d{2})-\d{2}$/);
+                      if (m) {
+                        setPaymentPeriodYear(Number(m[1]));
+                        setPaymentPeriodMonth(Number(m[2]));
+                      }
+                    }}
                     required
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   />

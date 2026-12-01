@@ -1882,4 +1882,107 @@ describe('monthlyClosingService', () => {
       closingStoreCredit: 35000,
     });
   });
+
+  it('books backdated Jan 2026 failed debit disbursement & repayment (created_at in Feb 2026) into Jan 2026 snapshot and rolls forward to Feb 2026', async () => {
+    const stateful = createStatefulMockDb({
+      anggota: [
+        { id: 'm-fd-1', nrp: '05040232', nama: 'Aditya Yudha', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      deposit_types: [],
+      member_deposits: [],
+      deposit_transactions: [],
+      products: [],
+      sales: [],
+      sale_items: [],
+      store_credit_payments: [],
+      failed_debits: [
+        {
+          id: 'fd-jan-1',
+          member_id: 'm-fd-1',
+          total_principal: 500000,
+          total_paid: 200000,
+          remaining_balance: 300000,
+          status: 'active',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          created_at: '2026-02-05T09:00:00.000Z',
+          updated_at: '2026-02-10T09:00:00.000Z',
+        },
+      ],
+      failed_debit_transactions: [
+        {
+          id: 'fdtx-jan-1',
+          failed_debit_id: 'fd-jan-1',
+          member_id: 'm-fd-1',
+          tx_type: 'disbursement',
+          amount: 500000,
+          tx_date: '2026-01-31',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          created_at: '2026-02-05T09:00:00.000Z',
+        },
+        {
+          id: 'fdtx-jan-2',
+          failed_debit_id: 'fd-jan-1',
+          member_id: 'm-fd-1',
+          tx_type: 'payment',
+          amount: 200000,
+          tx_date: '2026-01-31',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          created_at: '2026-02-10T09:00:00.000Z',
+        },
+      ],
+      cash_flow: [
+        {
+          id: 'cf-fd-out-jan',
+          category: 'TALANGAN_GAGAL_DEBET',
+          direction: 'out',
+          amount: 500000,
+          reference_id: 'fd-jan-1',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-05T09:00:00.000Z',
+        },
+        {
+          id: 'cf-fd-in-jan',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          direction: 'in',
+          amount: 200000,
+          reference_id: 'fd-jan-1',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-10T09:00:00.000Z',
+        },
+      ],
+    });
+    mockFrom.mockImplementation(stateful.fromImpl);
+
+    const janSnap = await calculateMonthlySnapshot(2026, 1);
+    expect(janSnap.monthlyCashOut).toBe(500000);
+    expect(janSnap.monthlyCashIn).toBe(200000);
+    expect(janSnap.closingCashBalance).toBe(-300000);
+    expect(janSnap.totalFailedDebitReceivable).toBe(300000);
+    expect(janSnap.memberSummaries?.[0]).toMatchObject({
+      openingFailedDebit: 0,
+      newFailedDebit: 500000,
+      paidFailedDebit: 200000,
+      closingFailedDebit: 300000,
+    });
+
+    await saveMonthlyClosing({ snapshot: janSnap });
+
+    const febSnap = await calculateMonthlySnapshot(2026, 2);
+    expect(febSnap.openingCashBalance).toBe(-300000);
+    expect(febSnap.monthlyCashIn).toBe(0);
+    expect(febSnap.monthlyCashOut).toBe(0);
+    expect(febSnap.totalFailedDebitReceivable).toBe(300000);
+    expect(febSnap.memberSummaries?.[0]).toMatchObject({
+      openingFailedDebit: 300000,
+      newFailedDebit: 0,
+      paidFailedDebit: 0,
+      closingFailedDebit: 300000,
+    });
+  });
 });

@@ -5079,7 +5079,7 @@ describe('cashFlowAuditService - syncFailedDebitsToCashFlow', () => {
     expect(pelunasanRows[0].description).toContain('KW-GD-202604-001');
     expect(pelunasanRows[0].description).toContain('05040232 - ADITYA YUDHA');
     expect(pelunasanRows[0].description).toContain('(Sisa: Rp 0)');
-    expect((pelunasanRows[0] as any).transaction_date).toBeUndefined();
+    expect((pelunasanRows[0] as any).transaction_date).toBe('2026-04-15');
 
     const secondRes = await syncFailedDebitsToCashFlow();
     expect(secondRes).toEqual({ syncedCount: 0, skippedCount: 1 });
@@ -5227,5 +5227,75 @@ describe('cashFlowAuditService - syncFailedDebitsToCashFlow', () => {
     expect(deleteMock).toHaveBeenCalledTimes(1);
     expect(insertMock).not.toHaveBeenCalled();
     expect(cashFlowRows).toHaveLength(2);
+  });
+
+  it('stamps effective period transaction_date (2026-01-31) when syncing backdated Jan 2026 failed debit transactions created in Feb 2026', async () => {
+    const { cashFlowRows, insertMock } = setupSyncFailedDebitsMocks({
+      failedDebits: [
+        {
+          id: 'fd-jan-backdated',
+          member_id: 'mem-jan-1',
+          total_principal: 500000,
+          total_paid: 200000,
+          remaining_balance: 300000,
+          status: 'active',
+          notes: 'Talangan Jan 2026',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          created_at: '2026-02-10T09:00:00.000Z',
+          updated_at: '2026-02-15T10:00:00.000Z',
+        },
+      ],
+      failedDebitTransactions: [
+        {
+          id: 'fdtx-jan-disb',
+          failed_debit_id: 'fd-jan-backdated',
+          tx_type: 'disbursement',
+          amount: 500000,
+          tx_date: '2026-01-31',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          description: 'Talangan Jan 2026',
+          created_at: '2026-02-10T09:00:00.000Z',
+        },
+        {
+          id: 'fdtx-jan-pay',
+          failed_debit_id: 'fd-jan-backdated',
+          tx_type: 'payment',
+          amount: 200000,
+          receipt_number: 'KW-GD-JAN01',
+          tx_date: '2026-01-31',
+          transaction_date: '2026-01-31',
+          period_year: 2026,
+          period_month: 1,
+          description: 'Pelunasan Jan 2026',
+          created_at: '2026-02-15T10:00:00.000Z',
+        },
+      ],
+      anggota: [{ id: 'mem-jan-1', nrp: '05040232', nama: 'ADITYA YUDHA' }],
+      initialCashFlows: [],
+    });
+
+    const res = await syncFailedDebitsToCashFlow();
+    expect(res).toEqual({ syncedCount: 2, skippedCount: 0 });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(cashFlowRows).toHaveLength(2);
+
+    const outRow = cashFlowRows.find((r) => r.category === 'TALANGAN_GAGAL_DEBET');
+    const inRow = cashFlowRows.find((r) => r.category === 'PELUNASAN_GAGAL_DEBET');
+    expect(outRow).toMatchObject({
+      direction: 'out',
+      amount: 500000,
+      transaction_date: '2026-01-31',
+      created_at: '2026-02-10T09:00:00.000Z',
+    });
+    expect(inRow).toMatchObject({
+      direction: 'in',
+      amount: 200000,
+      transaction_date: '2026-01-31',
+      created_at: '2026-02-15T10:00:00.000Z',
+    });
   });
 });

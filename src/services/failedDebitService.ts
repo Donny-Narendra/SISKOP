@@ -1,5 +1,9 @@
 import { supabase } from '../lib/supabaseClient';
 import { fetchAllPaginatedSafe } from '../utils/supabasePagination';
+import {
+  extractYearMonthFromDate,
+  getEffectivePeriodDateIso,
+} from '../utils/depositCashFlowFormat';
 
 export type FailedDebitStatus = 'active' | 'paid_off';
 
@@ -27,6 +31,9 @@ export interface FailedDebitTransaction {
   payment_method?: string | null;
   receipt_number?: string | null;
   tx_date: string;
+  transaction_date?: string;
+  period_year?: number | null;
+  period_month?: number | null;
   description: string;
   created_by?: string | null;
   created_at: string;
@@ -40,6 +47,9 @@ export interface FailedDebitRecord {
   remaining_balance: number;
   status: FailedDebitStatus;
   notes?: string | null;
+  transaction_date?: string;
+  period_year?: number | null;
+  period_month?: number | null;
   created_by?: string | null;
   created_at: string;
   updated_at: string;
@@ -59,7 +69,10 @@ export interface FailedDebitSummary {
 export interface RecordOrTopupFailedDebitPayload {
   memberId: string;
   amount: number;
-  txDate: string;
+  txDate?: string;
+  periodYear?: number | null;
+  periodMonth?: number | null;
+  transactionDate?: string | null;
   description: string;
   recordCashOut?: boolean;
   userId?: string;
@@ -73,10 +86,20 @@ export interface RecordOrTopupFailedDebitResult {
   cashFlowWarning?: string;
 }
 
+export interface FailedDebitPaymentPeriodAllocation {
+  periodYear: number;
+  periodMonth: number;
+  amount: number;
+}
+
 export interface RecordFailedDebitPaymentPayload {
   failedDebitId: string;
   amount: number;
-  paymentDate: string;
+  paymentDate?: string;
+  periodYear?: number | null;
+  periodMonth?: number | null;
+  transactionDate?: string | null;
+  periodAllocations?: FailedDebitPaymentPeriodAllocation[];
   paymentMethod: string;
   notes?: string;
   recordCashIn?: boolean;
@@ -86,6 +109,7 @@ export interface RecordFailedDebitPaymentPayload {
 export interface RecordFailedDebitPaymentResult {
   record: FailedDebitRecord;
   transaction: FailedDebitTransaction;
+  transactions?: FailedDebitTransaction[];
   receiptNumber: string;
   isPaidOff: boolean;
   cashFlowRecorded: boolean;
@@ -113,18 +137,56 @@ function getTodayYmd(): string {
 
 function normalizeYmdDate(raw?: string | null): string {
   const trimmed = String(raw || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return trimmed;
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) {
+    return match[1];
   }
   return getTodayYmd();
 }
 
-function resolveCashFlowTimestamp(ymdDate: string): string {
-  const today = getTodayYmd();
-  if (ymdDate === today) {
-    return new Date().toISOString();
+export function resolveFailedDebitEffectivePeriod(params: {
+  periodYear?: number | null;
+  periodMonth?: number | null;
+  fallbackDate?: string | null;
+}): {
+  periodYear: number;
+  periodMonth: number;
+  transactionDate: string;
+} {
+  const py = Number(params.periodYear);
+  const pm = Number(params.periodMonth);
+  if (
+    Number.isInteger(py) &&
+    py >= 1900 &&
+    py <= 2100 &&
+    Number.isInteger(pm) &&
+    pm >= 1 &&
+    pm <= 12
+  ) {
+    return {
+      periodYear: py,
+      periodMonth: pm,
+      transactionDate: getEffectivePeriodDateIso(py, pm),
+    };
   }
-  return `${ymdDate}T12:00:00.000Z`;
+
+  const normalizedFallback = normalizeYmdDate(params.fallbackDate);
+  const ym = extractYearMonthFromDate(normalizedFallback);
+  if (ym) {
+    return {
+      periodYear: ym.year,
+      periodMonth: ym.month,
+      transactionDate: normalizedFallback,
+    };
+  }
+
+  const today = getTodayYmd();
+  const todayYm = extractYearMonthFromDate(today)!;
+  return {
+    periodYear: todayYm.year,
+    periodMonth: todayYm.month,
+    transactionDate: today,
+  };
 }
 
 function normalizeMemberRelation(raw: any): FailedDebitMember | null {
@@ -151,6 +213,18 @@ function formatMemberLabel(member?: FailedDebitMember | null, fallbackMemberId?:
 }
 
 function normalizeTransactionRow(raw: any): FailedDebitTransaction {
+  const txDate = String(raw.tx_date || raw.transaction_date || getTodayYmd());
+  const effDate = String(raw.transaction_date || raw.tx_date || getTodayYmd());
+  const ym = extractYearMonthFromDate(effDate);
+  const py =
+    raw.period_year !== undefined && raw.period_year !== null
+      ? Number(raw.period_year)
+      : ym?.year ?? null;
+  const pm =
+    raw.period_month !== undefined && raw.period_month !== null
+      ? Number(raw.period_month)
+      : ym?.month ?? null;
+
   return {
     id: String(raw.id),
     failed_debit_id: String(raw.failed_debit_id),
@@ -160,7 +234,10 @@ function normalizeTransactionRow(raw: any): FailedDebitTransaction {
     balance_after: Math.round(Number(raw.balance_after) || 0),
     payment_method: raw.payment_method ?? null,
     receipt_number: raw.receipt_number ?? null,
-    tx_date: String(raw.tx_date || getTodayYmd()),
+    tx_date: txDate,
+    transaction_date: effDate,
+    period_year: py,
+    period_month: pm,
     description: String(raw.description || ''),
     created_by: raw.created_by ?? null,
     created_at: String(raw.created_at || new Date().toISOString()),
@@ -178,7 +255,9 @@ function sortTransactionsChronologically(
   txs: FailedDebitTransaction[]
 ): FailedDebitTransaction[] {
   return [...txs].sort((a, b) => {
-    const dateCmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
+    const aDate = String(a.transaction_date || a.tx_date || '');
+    const bDate = String(b.transaction_date || b.tx_date || '');
+    const dateCmp = aDate.localeCompare(bDate);
     if (dateCmp !== 0) return dateCmp;
     const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
     if (createdCmp !== 0) return createdCmp;
@@ -191,6 +270,24 @@ function sortTransactionsChronologically(
 function normalizeFailedDebitRow(raw: any): FailedDebitRecord {
   const rawTxs = Array.isArray(raw.transactions) ? raw.transactions : [];
   const sortedTxs = sortTransactionsChronologically(rawTxs.map(normalizeTransactionRow));
+  const fallbackEffDate =
+    String(
+      raw.transaction_date ||
+        sortedTxs[0]?.transaction_date ||
+        sortedTxs[0]?.tx_date ||
+        String(raw.created_at || '').slice(0, 10) ||
+        getTodayYmd()
+    ).slice(0, 10);
+  const ym = extractYearMonthFromDate(fallbackEffDate);
+  const py =
+    raw.period_year !== undefined && raw.period_year !== null
+      ? Number(raw.period_year)
+      : ym?.year ?? null;
+  const pm =
+    raw.period_month !== undefined && raw.period_month !== null
+      ? Number(raw.period_month)
+      : ym?.month ?? null;
+
   return {
     id: String(raw.id),
     member_id: String(raw.member_id),
@@ -199,6 +296,9 @@ function normalizeFailedDebitRow(raw: any): FailedDebitRecord {
     remaining_balance: Math.round(Number(raw.remaining_balance) || 0),
     status: (raw.status === 'paid_off' ? 'paid_off' : 'active') as FailedDebitStatus,
     notes: raw.notes ?? null,
+    transaction_date: fallbackEffDate,
+    period_year: py,
+    period_month: pm,
     created_by: raw.created_by ?? null,
     created_at: String(raw.created_at || ''),
     updated_at: String(raw.updated_at || ''),
@@ -215,6 +315,7 @@ async function insertCashFlowEntrySafe(entry: {
   amount: number;
   reference_id: string;
   description: string;
+  transaction_date: string;
   created_at: string;
 }): Promise<{ recorded: boolean; warning?: string }> {
   try {
@@ -225,8 +326,12 @@ async function insertCashFlowEntrySafe(entry: {
 
     let res = await cfTable.insert([entry]);
     if (res?.error && isPostgrestColumnError(res.error)) {
-      const { description: _omitted, ...fallbackEntry } = entry;
-      res = await cfTable.insert([fallbackEntry]);
+      const { transaction_date: _txDateOmitted, ...withoutTxDate } = entry;
+      res = await cfTable.insert([withoutTxDate]);
+      if (res?.error && isPostgrestColumnError(res.error)) {
+        const { description: _descOmitted, ...fallbackEntry } = withoutTxDate;
+        res = await cfTable.insert([fallbackEntry]);
+      }
     }
 
     if (res?.error) {
@@ -250,19 +355,27 @@ async function insertCashFlowEntrySafe(entry: {
 export async function getAllFailedDebits(
   statusFilter: 'active' | 'paid_off' | 'all' = 'all'
 ): Promise<FailedDebitRecord[]> {
-  const selectColumns =
+  const selectColumnsWithPeriod =
+    'id, member_id, total_principal, total_paid, remaining_balance, status, notes, transaction_date, period_year, period_month, created_by, created_at, updated_at, anggota:member_id(id, nrp, nama, tanggal_lahir), transactions:failed_debit_transactions(id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_by, created_at)';
+  const selectColumnsLegacy =
     'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_by, created_at, updated_at, anggota:member_id(id, nrp, nama, tanggal_lahir), transactions:failed_debit_transactions(id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_by, created_at)';
 
-  const { data, error } = await fetchAllPaginatedSafe<any>(() => {
-    let q: any = supabase.from('failed_debits').select(selectColumns);
-    if (statusFilter !== 'all' && typeof q.eq === 'function') {
-      q = q.eq('status', statusFilter);
-    }
-    if (typeof q.order === 'function') {
-      q = q.order('updated_at', { ascending: false });
-    }
-    return q;
-  });
+  const runQuery = (cols: string) =>
+    fetchAllPaginatedSafe<any>(() => {
+      let q: any = supabase.from('failed_debits').select(cols);
+      if (statusFilter !== 'all' && typeof q.eq === 'function') {
+        q = q.eq('status', statusFilter);
+      }
+      if (typeof q.order === 'function') {
+        q = q.order('updated_at', { ascending: false });
+      }
+      return q;
+    });
+
+  let { data, error } = await runQuery(selectColumnsWithPeriod);
+  if (error && isPostgrestColumnError(error)) {
+    ({ data, error } = await runQuery(selectColumnsLegacy));
+  }
 
   if (error) {
     throw new Error(error.message || 'Gagal memuat daftar Gagal Debet.');
@@ -295,6 +408,64 @@ export function computeFailedDebitSummary(records: FailedDebitRecord[]): FailedD
   };
 }
 
+async function insertFailedDebitHeaderSafe(row: Record<string, any>): Promise<any> {
+  let res = await supabase
+    .from('failed_debits')
+    .insert(row)
+    .select(
+      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, transaction_date, period_year, period_month, created_by, created_at, updated_at'
+    )
+    .single();
+
+  if (res.error && isPostgrestColumnError(res.error)) {
+    const {
+      transaction_date: _td,
+      period_year: _py,
+      period_month: _pm,
+      ...legacyRow
+    } = row;
+    res = await supabase
+      .from('failed_debits')
+      .insert(legacyRow)
+      .select(
+        'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_by, created_at, updated_at'
+      )
+      .single();
+  }
+
+  if (res.error || !res.data) {
+    throw new Error(res.error?.message || 'Gagal menyimpan rekening Gagal Debet.');
+  }
+  return res.data;
+}
+
+async function insertFailedDebitTxSafe(row: Record<string, any>): Promise<any> {
+  let res = await supabase
+    .from('failed_debit_transactions')
+    .insert(row)
+    .select('*')
+    .single();
+
+  if (res.error && isPostgrestColumnError(res.error)) {
+    const {
+      transaction_date: _td,
+      period_year: _py,
+      period_month: _pm,
+      ...legacyRow
+    } = row;
+    res = await supabase
+      .from('failed_debit_transactions')
+      .insert(legacyRow)
+      .select('*')
+      .single();
+  }
+
+  if (res.error || !res.data) {
+    throw new Error(res.error?.message || 'Gagal mencatat mutasi Gagal Debet.');
+  }
+  return res.data;
+}
+
 export async function recordOrTopupFailedDebit(
   payload: RecordOrTopupFailedDebitPayload
 ): Promise<RecordOrTopupFailedDebitResult> {
@@ -313,7 +484,12 @@ export async function recordOrTopupFailedDebit(
     throw new Error('Nominal talangan gagal debet tidak boleh negatif.');
   }
   const cleanAmount = Math.round(rawAmount);
-  const normalizedTxDate = normalizeYmdDate(payload.txDate);
+
+  const effectivePeriod = resolveFailedDebitEffectivePeriod({
+    periodYear: payload.periodYear,
+    periodMonth: payload.periodMonth,
+    fallbackDate: payload.transactionDate ?? payload.txDate,
+  });
 
   // Cek apakah anggota sudah memiliki rekening gagal debet aktif
   const { data: existingActive, error: findErr } = await supabase
@@ -364,24 +540,19 @@ export async function recordOrTopupFailedDebit(
       throw new Error(updErr?.message || 'Gagal memperbarui saldo Gagal Debet anggota.');
     }
 
-    const { data: txRow, error: txErr } = await supabase
-      .from('failed_debit_transactions')
-      .insert({
-        failed_debit_id: existingActive.id,
-        member_id: memberId,
-        tx_type: txType,
-        amount: cleanAmount,
-        balance_after: newRemaining,
-        tx_date: normalizedTxDate,
-        description: cleanDesc,
-        created_by: payload.userId || null,
-      })
-      .select('*')
-      .single();
-
-    if (txErr || !txRow) {
-      throw new Error(txErr?.message || 'Gagal mencatat riwayat mutasi Gagal Debet.');
-    }
+    const txRow = await insertFailedDebitTxSafe({
+      failed_debit_id: existingActive.id,
+      member_id: memberId,
+      tx_type: txType,
+      amount: cleanAmount,
+      balance_after: newRemaining,
+      tx_date: effectivePeriod.transactionDate,
+      transaction_date: effectivePeriod.transactionDate,
+      period_year: effectivePeriod.periodYear,
+      period_month: effectivePeriod.periodMonth,
+      description: cleanDesc,
+      created_by: payload.userId || null,
+    });
 
     savedTx = normalizeTransactionRow(txRow);
     savedRecord = normalizeFailedDebitRow({
@@ -395,42 +566,32 @@ export async function recordOrTopupFailedDebit(
     }
     mode = 'created';
 
-    const { data: insertedRow, error: insErr } = await supabase
-      .from('failed_debits')
-      .insert({
-        member_id: memberId,
-        total_principal: cleanAmount,
-        total_paid: 0,
-        remaining_balance: cleanAmount,
-        status: 'active',
-        notes: cleanDesc,
-        created_by: payload.userId || null,
-      })
-      .select('id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_by, created_at, updated_at')
-      .single();
+    const insertedRow = await insertFailedDebitHeaderSafe({
+      member_id: memberId,
+      total_principal: cleanAmount,
+      total_paid: 0,
+      remaining_balance: cleanAmount,
+      status: 'active',
+      notes: cleanDesc,
+      transaction_date: effectivePeriod.transactionDate,
+      period_year: effectivePeriod.periodYear,
+      period_month: effectivePeriod.periodMonth,
+      created_by: payload.userId || null,
+    });
 
-    if (insErr || !insertedRow) {
-      throw new Error(insErr?.message || 'Gagal menyimpan rekening Gagal Debet baru.');
-    }
-
-    const { data: txRow, error: txErr } = await supabase
-      .from('failed_debit_transactions')
-      .insert({
-        failed_debit_id: insertedRow.id,
-        member_id: memberId,
-        tx_type: 'disbursement',
-        amount: cleanAmount,
-        balance_after: cleanAmount,
-        tx_date: normalizedTxDate,
-        description: cleanDesc,
-        created_by: payload.userId || null,
-      })
-      .select('*')
-      .single();
-
-    if (txErr || !txRow) {
-      throw new Error(txErr?.message || 'Gagal mencatat mutasi awal Gagal Debet.');
-    }
+    const txRow = await insertFailedDebitTxSafe({
+      failed_debit_id: insertedRow.id,
+      member_id: memberId,
+      tx_type: 'disbursement',
+      amount: cleanAmount,
+      balance_after: cleanAmount,
+      tx_date: effectivePeriod.transactionDate,
+      transaction_date: effectivePeriod.transactionDate,
+      period_year: effectivePeriod.periodYear,
+      period_month: effectivePeriod.periodMonth,
+      description: cleanDesc,
+      created_by: payload.userId || null,
+    });
 
     savedTx = normalizeTransactionRow(txRow);
     savedRecord = normalizeFailedDebitRow({
@@ -450,7 +611,8 @@ export async function recordOrTopupFailedDebit(
       amount: cleanAmount,
       reference_id: savedRecord.id,
       description: `Dana Talangan Gagal Debet — ${memberLabel} (${cleanDesc})`,
-      created_at: resolveCashFlowTimestamp(normalizedTxDate),
+      transaction_date: effectivePeriod.transactionDate,
+      created_at: nowIso,
     });
     if (!cfRes.recorded) {
       throw new Error(
@@ -484,9 +646,58 @@ export async function recordFailedDebitPayment(
     throw new Error('Nominal pembayaran harus lebih besar dari Rp 0.');
   }
   const cleanAmount = Math.round(rawAmount);
-  const normalizedPaymentDate = normalizeYmdDate(payload.paymentDate);
   const cleanMethod = String(payload.paymentMethod || 'tunai').trim() || 'tunai';
   const cleanNotes = String(payload.notes || '').trim();
+
+  const rawAllocations = Array.isArray(payload.periodAllocations)
+    ? payload.periodAllocations
+    : [];
+  let normalizedAllocations: Array<{
+    periodYear: number;
+    periodMonth: number;
+    transactionDate: string;
+    amount: number;
+  }> = [];
+
+  if (rawAllocations.length > 0) {
+    let allocSum = 0;
+    normalizedAllocations = rawAllocations.map((alloc) => {
+      const allocAmt = Math.round(Number(alloc.amount) || 0);
+      if (allocAmt <= 0) {
+        throw new Error('Nominal alokasi pembayaran per periode harus lebih besar dari Rp 0.');
+      }
+      const eff = resolveFailedDebitEffectivePeriod({
+        periodYear: alloc.periodYear,
+        periodMonth: alloc.periodMonth,
+      });
+      allocSum += allocAmt;
+      return {
+        periodYear: eff.periodYear,
+        periodMonth: eff.periodMonth,
+        transactionDate: eff.transactionDate,
+        amount: allocAmt,
+      };
+    });
+    if (allocSum !== cleanAmount) {
+      throw new Error(
+        `Total alokasi periode (Rp ${allocSum.toLocaleString('id-ID')}) harus sama dengan nominal pembayaran (Rp ${cleanAmount.toLocaleString('id-ID')}).`
+      );
+    }
+  } else {
+    const eff = resolveFailedDebitEffectivePeriod({
+      periodYear: payload.periodYear,
+      periodMonth: payload.periodMonth,
+      fallbackDate: payload.transactionDate ?? payload.paymentDate,
+    });
+    normalizedAllocations = [
+      {
+        periodYear: eff.periodYear,
+        periodMonth: eff.periodMonth,
+        transactionDate: eff.transactionDate,
+        amount: cleanAmount,
+      },
+    ];
+  }
 
   const { data: current, error: fetchErr } = await supabase
     .from('failed_debits')
@@ -537,62 +748,66 @@ export async function recordFailedDebitPayment(
     throw new Error(updErr?.message || 'Gagal memperbarui status pelunasan Gagal Debet.');
   }
 
-  const { data: txRow, error: txErr } = await supabase
-    .from('failed_debit_transactions')
-    .insert({
-      failed_debit_id: failedDebitId,
-      member_id: current.member_id,
-      tx_type: 'payment',
-      amount: cleanAmount,
-      balance_after: newRemaining,
-      payment_method: cleanMethod,
-      receipt_number: receiptNumber,
-      tx_date: normalizedPaymentDate,
-      description: txDescription,
-      created_by: payload.userId || null,
-    })
-    .select('*')
-    .single();
-
-  if (txErr || !txRow) {
-    throw new Error(txErr?.message || 'Gagal mencatat mutasi pembayaran Gagal Debet.');
-  }
-
   const memberInfo = normalizeMemberRelation((current as any).anggota);
   const memberLabel = formatMemberLabel(memberInfo, String(current.member_id));
 
+  let runningBalance = currentRemaining;
+  const savedTxs: FailedDebitTransaction[] = [];
   let cashFlowRecorded = false;
   let cashFlowWarning: string | undefined;
 
-  if (cleanAmount > 0) {
-    const cfRes = await insertCashFlowEntrySafe({
-      direction: 'in',
-      category: 'PELUNASAN_GAGAL_DEBET',
-      amount: cleanAmount,
-      reference_id: failedDebitId,
-      description: `Pelunasan Gagal Debet (${receiptNumber}) — ${memberLabel} (Sisa: Rp ${newRemaining.toLocaleString('id-ID')})`,
-      created_at: resolveCashFlowTimestamp(normalizedPaymentDate),
+  for (const alloc of normalizedAllocations) {
+    runningBalance = Math.max(0, runningBalance - alloc.amount);
+
+    const txRow = await insertFailedDebitTxSafe({
+      failed_debit_id: failedDebitId,
+      member_id: current.member_id,
+      tx_type: 'payment',
+      amount: alloc.amount,
+      balance_after: runningBalance,
+      payment_method: cleanMethod,
+      receipt_number: receiptNumber,
+      tx_date: alloc.transactionDate,
+      transaction_date: alloc.transactionDate,
+      period_year: alloc.periodYear,
+      period_month: alloc.periodMonth,
+      description: txDescription,
+      created_by: payload.userId || null,
     });
-    if (!cfRes.recorded) {
-      throw new Error(
-        cfRes.warning ||
-          'Gagal mencatat pemasukan kas pelunasan Gagal Debet ke Laporan Keuangan.'
-      );
+    savedTxs.push(normalizeTransactionRow(txRow));
+
+    if (alloc.amount > 0) {
+      const cfRes = await insertCashFlowEntrySafe({
+        direction: 'in',
+        category: 'PELUNASAN_GAGAL_DEBET',
+        amount: alloc.amount,
+        reference_id: failedDebitId,
+        description: `Pelunasan Gagal Debet (${receiptNumber}) — ${memberLabel} (Sisa: Rp ${runningBalance.toLocaleString('id-ID')})`,
+        transaction_date: alloc.transactionDate,
+        created_at: nowIso,
+      });
+      if (!cfRes.recorded) {
+        throw new Error(
+          cfRes.warning ||
+            'Gagal mencatat pemasukan kas pelunasan Gagal Debet ke Laporan Keuangan.'
+        );
+      }
+      cashFlowRecorded = cfRes.recorded;
+      cashFlowWarning = cfRes.warning;
     }
-    cashFlowRecorded = cfRes.recorded;
-    cashFlowWarning = cfRes.warning;
   }
 
-  const savedTx = normalizeTransactionRow(txRow);
+  const lastSavedTx = savedTxs[savedTxs.length - 1];
   const savedRecord = normalizeFailedDebitRow({
     ...updatedRow,
     anggota: memberInfo,
-    transactions: [savedTx],
+    transactions: savedTxs,
   });
 
   return {
     record: savedRecord,
-    transaction: savedTx,
+    transaction: lastSavedTx,
+    transactions: savedTxs,
     receiptNumber,
     isPaidOff: newStatus === 'paid_off',
     cashFlowRecorded,
@@ -605,20 +820,32 @@ export async function getFailedDebitHistory(
 ): Promise<FailedDebitTransaction[]> {
   if (!failedDebitId) return [];
 
-  const { data, error } = await supabase
+  const selectWithPeriod =
+    'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_by, created_at';
+  const selectLegacy =
+    'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_by, created_at';
+
+  let res: any = await supabase
     .from('failed_debit_transactions')
-    .select(
-      'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_by, created_at'
-    )
+    .select(selectWithPeriod)
     .eq('failed_debit_id', failedDebitId)
     .order('tx_date', { ascending: true })
     .order('created_at', { ascending: true });
 
-  if (error) {
-    throw new Error(error.message || 'Gagal memuat riwayat mutasi Gagal Debet.');
+  if (res.error && isPostgrestColumnError(res.error)) {
+    res = await supabase
+      .from('failed_debit_transactions')
+      .select(selectLegacy)
+      .eq('failed_debit_id', failedDebitId)
+      .order('tx_date', { ascending: true })
+      .order('created_at', { ascending: true });
   }
 
-  return sortTransactionsChronologically((data || []).map(normalizeTransactionRow));
+  if (res.error) {
+    throw new Error(res.error.message || 'Gagal memuat riwayat mutasi Gagal Debet.');
+  }
+
+  return sortTransactionsChronologically((res.data || []).map(normalizeTransactionRow));
 }
 
 export interface FailedDebitExportTransaction extends FailedDebitTransaction {
@@ -634,37 +861,53 @@ export interface FailedDebitExportDataResult {
 export async function getAllFailedDebitDataForExport(
   statusFilter: 'active' | 'paid_off' | 'all' = 'all'
 ): Promise<FailedDebitExportDataResult> {
-  const selectRecordCols =
+  const selectRecordColsWithPeriod =
+    'id, member_id, total_principal, total_paid, remaining_balance, status, notes, transaction_date, period_year, period_month, created_by, created_at, updated_at, anggota:member_id(id, nrp, nama, tanggal_lahir)';
+  const selectRecordColsLegacy =
     'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_by, created_at, updated_at, anggota:member_id(id, nrp, nama, tanggal_lahir)';
 
-  const { data: rawRecords, error: recErr } = await fetchAllPaginatedSafe<any>(() => {
-    let q: any = supabase.from('failed_debits').select(selectRecordCols);
-    if (statusFilter !== 'all' && typeof q.eq === 'function') {
-      q = q.eq('status', statusFilter);
-    }
-    if (typeof q.order === 'function') {
-      q = q.order('updated_at', { ascending: false });
-    }
-    return q;
-  });
+  const runRecordQuery = (cols: string) =>
+    fetchAllPaginatedSafe<any>(() => {
+      let q: any = supabase.from('failed_debits').select(cols);
+      if (statusFilter !== 'all' && typeof q.eq === 'function') {
+        q = q.eq('status', statusFilter);
+      }
+      if (typeof q.order === 'function') {
+        q = q.order('updated_at', { ascending: false });
+      }
+      return q;
+    });
+
+  let { data: rawRecords, error: recErr } = await runRecordQuery(selectRecordColsWithPeriod);
+  if (recErr && isPostgrestColumnError(recErr)) {
+    ({ data: rawRecords, error: recErr } = await runRecordQuery(selectRecordColsLegacy));
+  }
 
   if (recErr) {
     throw new Error(recErr.message || 'Gagal memuat data Gagal Debet untuk ekspor.');
   }
 
-  const selectTxCols =
+  const selectTxColsWithPeriod =
+    'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_by, created_at';
+  const selectTxColsLegacy =
     'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_by, created_at';
 
-  const { data: rawTxs, error: txErr } = await fetchAllPaginatedSafe<any>(() => {
-    let q: any = supabase.from('failed_debit_transactions').select(selectTxCols);
-    if (typeof q.order === 'function') {
-      q = q.order('tx_date', { ascending: true });
+  const runTxQuery = (cols: string) =>
+    fetchAllPaginatedSafe<any>(() => {
+      let q: any = supabase.from('failed_debit_transactions').select(cols);
       if (typeof q.order === 'function') {
-        q = q.order('created_at', { ascending: true });
+        q = q.order('tx_date', { ascending: true });
+        if (typeof q.order === 'function') {
+          q = q.order('created_at', { ascending: true });
+        }
       }
-    }
-    return q;
-  });
+      return q;
+    });
+
+  let { data: rawTxs, error: txErr } = await runTxQuery(selectTxColsWithPeriod);
+  if (txErr && isPostgrestColumnError(txErr)) {
+    ({ data: rawTxs, error: txErr } = await runTxQuery(selectTxColsLegacy));
+  }
 
   if (txErr) {
     throw new Error(txErr.message || 'Gagal memuat riwayat mutasi Gagal Debet untuk ekspor.');
@@ -728,6 +971,12 @@ export interface FailedDebitImportBatchRow {
   sisaHutang: number;
   status: FailedDebitStatus;
   catatan: string;
+  periodYear?: number | null;
+  periodMonth?: number | null;
+  transactionDate?: string | null;
+  paymentPeriodYear?: number | null;
+  paymentPeriodMonth?: number | null;
+  paymentTransactionDate?: string | null;
 }
 
 export interface FailedDebitImportBatchError {
@@ -751,10 +1000,11 @@ async function recordImportCashFlowEntries(params: {
   sudahDibayar: number;
   remainingAfter: number;
   catatan: string;
-  todayYmd: string;
+  disbursementDate: string;
+  paymentDate: string;
+  nowIso: string;
 }): Promise<void> {
   const memberLabel = `${params.nrp} - ${params.nama}`;
-  const cfTimestamp = resolveCashFlowTimestamp(params.todayYmd);
 
   if (params.totalTalangan > 0) {
     const cfOut = await insertCashFlowEntrySafe({
@@ -763,7 +1013,8 @@ async function recordImportCashFlowEntries(params: {
       amount: Math.round(params.totalTalangan),
       reference_id: params.referenceId,
       description: `Dana Talangan Gagal Debet (Import) — ${memberLabel} (${params.catatan})`,
-      created_at: cfTimestamp,
+      transaction_date: params.disbursementDate,
+      created_at: params.nowIso,
     });
     if (!cfOut.recorded) {
       throw new Error(
@@ -780,7 +1031,8 @@ async function recordImportCashFlowEntries(params: {
       amount: Math.round(params.sudahDibayar),
       reference_id: params.referenceId,
       description: `Pelunasan Gagal Debet (Import) — ${memberLabel} (Sisa: Rp ${Math.round(params.remainingAfter).toLocaleString('id-ID')})`,
-      created_at: cfTimestamp,
+      transaction_date: params.paymentDate,
+      created_at: params.nowIso,
     });
     if (!cfIn.recorded) {
       throw new Error(
@@ -800,66 +1052,56 @@ async function createImportedFailedDebitRecord(params: {
   sisaHutang: number;
   status: FailedDebitStatus;
   catatan: string;
-  todayYmd: string;
+  disbursementPeriod: { periodYear: number; periodMonth: number; transactionDate: string };
+  paymentPeriod: { periodYear: number; periodMonth: number; transactionDate: string };
   nowIso: string;
   recordCashFlow?: boolean;
   userId?: string;
 }): Promise<void> {
-  const { data: insertedRow, error: insErr } = await supabase
-    .from('failed_debits')
-    .insert({
-      member_id: params.memberId,
-      total_principal: params.totalTalangan,
-      total_paid: params.sudahDibayar,
-      remaining_balance: params.sisaHutang,
-      status: params.status,
-      notes: params.catatan,
-      created_by: params.userId || null,
-      created_at: params.nowIso,
-      updated_at: params.nowIso,
-    })
-    .select('id')
-    .single();
+  const insertedRow = await insertFailedDebitHeaderSafe({
+    member_id: params.memberId,
+    total_principal: params.totalTalangan,
+    total_paid: params.sudahDibayar,
+    remaining_balance: params.sisaHutang,
+    status: params.status,
+    notes: params.catatan,
+    transaction_date: params.disbursementPeriod.transactionDate,
+    period_year: params.disbursementPeriod.periodYear,
+    period_month: params.disbursementPeriod.periodMonth,
+    created_by: params.userId || null,
+    created_at: params.nowIso,
+    updated_at: params.nowIso,
+  });
 
-  if (insErr || !insertedRow) {
-    throw new Error(insErr?.message || 'Gagal menyimpan data Gagal Debet hasil import.');
-  }
-
-  const { error: txDisbErr } = await supabase
-    .from('failed_debit_transactions')
-    .insert({
-      failed_debit_id: insertedRow.id,
-      member_id: params.memberId,
-      tx_type: 'disbursement',
-      amount: params.totalTalangan,
-      balance_after: params.totalTalangan,
-      tx_date: params.todayYmd,
-      description: params.catatan,
-      created_by: params.userId || null,
-    });
-
-  if (txDisbErr) {
-    throw new Error(txDisbErr.message || 'Gagal mencatat log awal Gagal Debet hasil import.');
-  }
+  await insertFailedDebitTxSafe({
+    failed_debit_id: insertedRow.id,
+    member_id: params.memberId,
+    tx_type: 'disbursement',
+    amount: params.totalTalangan,
+    balance_after: params.totalTalangan,
+    tx_date: params.disbursementPeriod.transactionDate,
+    transaction_date: params.disbursementPeriod.transactionDate,
+    period_year: params.disbursementPeriod.periodYear,
+    period_month: params.disbursementPeriod.periodMonth,
+    description: params.catatan,
+    created_by: params.userId || null,
+  });
 
   if (params.sudahDibayar > 0) {
     const balanceAfterPayment = Math.max(0, params.totalTalangan - params.sudahDibayar);
-    const { error: txPayErr } = await supabase
-      .from('failed_debit_transactions')
-      .insert({
-        failed_debit_id: insertedRow.id,
-        member_id: params.memberId,
-        tx_type: 'payment',
-        amount: params.sudahDibayar,
-        balance_after: balanceAfterPayment,
-        tx_date: params.todayYmd,
-        description: 'Pembayaran Terakumulasi (Import)',
-        created_by: params.userId || null,
-      });
-
-    if (txPayErr) {
-      throw new Error(txPayErr.message || 'Gagal mencatat log pembayaran terakumulasi hasil import.');
-    }
+    await insertFailedDebitTxSafe({
+      failed_debit_id: insertedRow.id,
+      member_id: params.memberId,
+      tx_type: 'payment',
+      amount: params.sudahDibayar,
+      balance_after: balanceAfterPayment,
+      tx_date: params.paymentPeriod.transactionDate,
+      transaction_date: params.paymentPeriod.transactionDate,
+      period_year: params.paymentPeriod.periodYear,
+      period_month: params.paymentPeriod.periodMonth,
+      description: 'Pembayaran Terakumulasi (Import)',
+      created_by: params.userId || null,
+    });
   }
 
   await recordImportCashFlowEntries({
@@ -870,13 +1112,22 @@ async function createImportedFailedDebitRecord(params: {
     sudahDibayar: params.sudahDibayar,
     remainingAfter: params.sisaHutang,
     catatan: params.catatan,
-    todayYmd: params.todayYmd,
+    disbursementDate: params.disbursementPeriod.transactionDate,
+    paymentDate: params.paymentPeriod.transactionDate,
+    nowIso: params.nowIso,
   });
 }
 
 export async function importFailedDebitsBatch(
   validRows: FailedDebitImportBatchRow[],
-  options: { importMode?: FailedDebitImportMode; recordCashFlow?: boolean; userId?: string },
+  options: {
+    importMode?: FailedDebitImportMode;
+    recordCashFlow?: boolean;
+    userId?: string;
+    periodYear?: number | null;
+    periodMonth?: number | null;
+    transactionDate?: string | null;
+  },
   onProgress?: (current: number, total: number, label: string) => void
 ): Promise<FailedDebitImportBatchResult> {
   const importMode: FailedDebitImportMode = options.importMode ?? 'overwrite';
@@ -896,8 +1147,23 @@ export async function importFailedDebitsBatch(
       const sisaHutang = Math.max(0, Math.round(Number(row.sisaHutang) || 0));
       const rowStatus: FailedDebitStatus = row.status === 'paid_off' ? 'paid_off' : 'active';
       const catatan = String(row.catatan || '').trim() || 'Import Data Gagal Debet';
-      const todayYmd = getTodayYmd();
       const nowIso = new Date().toISOString();
+
+      const disbursementPeriod = resolveFailedDebitEffectivePeriod({
+        periodYear: row.periodYear ?? options.periodYear,
+        periodMonth: row.periodMonth ?? options.periodMonth,
+        fallbackDate: row.transactionDate ?? options.transactionDate,
+      });
+
+      const paymentPeriod = resolveFailedDebitEffectivePeriod({
+        periodYear:
+          row.paymentPeriodYear ??
+          (row.paymentTransactionDate ? null : disbursementPeriod.periodYear),
+        periodMonth:
+          row.paymentPeriodMonth ??
+          (row.paymentTransactionDate ? null : disbursementPeriod.periodMonth),
+        fallbackDate: row.paymentTransactionDate ?? disbursementPeriod.transactionDate,
+      });
 
       if (importMode === 'overwrite') {
         if (!clearedMemberIds.has(row.memberId)) {
@@ -953,7 +1219,8 @@ export async function importFailedDebitsBatch(
           sisaHutang,
           status: rowStatus,
           catatan,
-          todayYmd,
+          disbursementPeriod,
+          paymentPeriod,
           nowIso,
           recordCashFlow: shouldRecordCash,
           userId: options.userId,
@@ -999,41 +1266,35 @@ export async function importFailedDebitsBatch(
           }
 
           if (totalTalangan > 0 || sudahDibayar === 0) {
-            const { error: txErr } = await supabase
-              .from('failed_debit_transactions')
-              .insert({
-                failed_debit_id: existingActive.id,
-                member_id: row.memberId,
-                tx_type: totalTalangan > 0 ? 'topup' : 'note_adjustment',
-                amount: totalTalangan,
-                balance_after: balanceAfterTopup,
-                tx_date: todayYmd,
-                description: catatan,
-                created_by: options.userId || null,
-              });
-
-            if (txErr) {
-              throw new Error(txErr.message || 'Gagal mencatat mutasi penambahan Gagal Debet.');
-            }
+            await insertFailedDebitTxSafe({
+              failed_debit_id: existingActive.id,
+              member_id: row.memberId,
+              tx_type: totalTalangan > 0 ? 'topup' : 'note_adjustment',
+              amount: totalTalangan,
+              balance_after: balanceAfterTopup,
+              tx_date: disbursementPeriod.transactionDate,
+              transaction_date: disbursementPeriod.transactionDate,
+              period_year: disbursementPeriod.periodYear,
+              period_month: disbursementPeriod.periodMonth,
+              description: catatan,
+              created_by: options.userId || null,
+            });
           }
 
           if (sudahDibayar > 0) {
-            const { error: txPayErr } = await supabase
-              .from('failed_debit_transactions')
-              .insert({
-                failed_debit_id: existingActive.id,
-                member_id: row.memberId,
-                tx_type: 'payment',
-                amount: sudahDibayar,
-                balance_after: newRemaining,
-                tx_date: todayYmd,
-                description: 'Pembayaran Terakumulasi (Import)',
-                created_by: options.userId || null,
-              });
-
-            if (txPayErr) {
-              throw new Error(txPayErr.message || 'Gagal mencatat mutasi pembayaran Gagal Debet.');
-            }
+            await insertFailedDebitTxSafe({
+              failed_debit_id: existingActive.id,
+              member_id: row.memberId,
+              tx_type: 'payment',
+              amount: sudahDibayar,
+              balance_after: newRemaining,
+              tx_date: paymentPeriod.transactionDate,
+              transaction_date: paymentPeriod.transactionDate,
+              period_year: paymentPeriod.periodYear,
+              period_month: paymentPeriod.periodMonth,
+              description: 'Pembayaran Terakumulasi (Import)',
+              created_by: options.userId || null,
+            });
           }
 
           if (shouldRecordCash) {
@@ -1045,7 +1306,9 @@ export async function importFailedDebitsBatch(
               sudahDibayar,
               remainingAfter: newRemaining,
               catatan,
-              todayYmd,
+              disbursementDate: disbursementPeriod.transactionDate,
+              paymentDate: paymentPeriod.transactionDate,
+              nowIso,
             });
           }
 
@@ -1060,7 +1323,8 @@ export async function importFailedDebitsBatch(
             sisaHutang,
             status: rowStatus,
             catatan,
-            todayYmd,
+            disbursementPeriod,
+            paymentPeriod,
             nowIso,
             recordCashFlow: shouldRecordCash,
             userId: options.userId,

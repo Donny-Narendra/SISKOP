@@ -3112,7 +3112,7 @@ function CashFlowReferenceModalContent({
                                 className={idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'}
                               >
                                 <td className="px-3.5 py-2.5 whitespace-nowrap text-slate-700">
-                                  {formatDateLongId(tx.tx_date || tx.created_at)}
+                                  {formatDateLongId(tx.transaction_date || tx.tx_date || tx.created_at)}
                                 </td>
                                 <td className="px-3.5 py-2.5 whitespace-nowrap">
                                   <span

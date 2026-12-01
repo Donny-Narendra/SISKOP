@@ -810,4 +810,138 @@ describe('failedDebitService', () => {
       category: 'SIMPANAN_WAJIB',
     });
   });
+
+  it('stamps effective period end-of-month transaction_date (2026-01-31) on disbursement, payment, multi-period split, and import while keeping real created_at', async () => {
+    const db = createInMemorySupabaseMock();
+
+    const created = await recordOrTopupFailedDebit({
+      memberId: 'mem-1',
+      amount: 700000,
+      periodYear: 2026,
+      periodMonth: 1,
+      description: 'Talangan Periode Januari 2026',
+      userId: 'admin-1',
+    });
+
+    expect(created.record.transaction_date).toBe('2026-01-31');
+    expect(created.record.period_year).toBe(2026);
+    expect(created.record.period_month).toBe(1);
+    expect(created.transaction).toMatchObject({
+      tx_date: '2026-01-31',
+      transaction_date: '2026-01-31',
+      period_year: 2026,
+      period_month: 1,
+    });
+    expect(db.cash_flow[0]).toMatchObject({
+      direction: 'out',
+      category: 'TALANGAN_GAGAL_DEBET',
+      amount: 700000,
+      transaction_date: '2026-01-31',
+    });
+    expect(db.cash_flow[0].created_at).not.toBe('2026-01-31T12:00:00.000Z');
+
+    // Single-period payment for Jan 2026
+    const singlePay = await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 200000,
+      periodYear: 2026,
+      periodMonth: 1,
+      paymentMethod: 'tunai',
+      notes: 'Cicilan Jan 2026',
+    });
+    expect(singlePay.transaction).toMatchObject({
+      tx_date: '2026-01-31',
+      transaction_date: '2026-01-31',
+      period_year: 2026,
+      period_month: 1,
+    });
+    expect(db.cash_flow[1]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 200000,
+      transaction_date: '2026-01-31',
+    });
+
+    // Multi-period payment split across Jan 2026 and Feb 2026
+    const multiPay = await recordFailedDebitPayment({
+      failedDebitId: created.record.id,
+      amount: 500000,
+      paymentMethod: 'potong_gaji',
+      notes: 'Pelunasan 2 periode',
+      periodAllocations: [
+        { periodYear: 2026, periodMonth: 1, amount: 200000 },
+        { periodYear: 2026, periodMonth: 2, amount: 300000 },
+      ],
+    });
+    expect(multiPay.isPaidOff).toBe(true);
+    expect(multiPay.transactions).toHaveLength(2);
+    expect(multiPay.transactions?.[0]).toMatchObject({
+      amount: 200000,
+      transaction_date: '2026-01-31',
+      period_year: 2026,
+      period_month: 1,
+      balance_after: 300000,
+    });
+    expect(multiPay.transactions?.[1]).toMatchObject({
+      amount: 300000,
+      transaction_date: '2026-02-28',
+      period_year: 2026,
+      period_month: 2,
+      balance_after: 0,
+    });
+    expect(db.cash_flow[2]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 200000,
+      transaction_date: '2026-01-31',
+    });
+    expect(db.cash_flow[3]).toMatchObject({
+      direction: 'in',
+      category: 'PELUNASAN_GAGAL_DEBET',
+      amount: 300000,
+      transaction_date: '2026-02-28',
+    });
+
+    // Batch import with effective period Jan 2026
+    const importRes = await importFailedDebitsBatch(
+      [
+        {
+          rowNumber: 2,
+          memberId: 'mem-2',
+          nrp: '445566',
+          nama: 'Siti Aminah',
+          totalTalangan: 400000,
+          sudahDibayar: 150000,
+          sisaHutang: 250000,
+          status: 'active',
+          catatan: 'Import Jan 2026',
+        },
+      ],
+      {
+        importMode: 'overwrite',
+        periodYear: 2026,
+        periodMonth: 1,
+        userId: 'admin-1',
+      }
+    );
+    expect(importRes.successCount).toBe(1);
+    const mem2Fd = db.failed_debits.find((r) => r.member_id === 'mem-2');
+    expect(mem2Fd).toMatchObject({
+      transaction_date: '2026-01-31',
+      period_year: 2026,
+      period_month: 1,
+    });
+    const mem2CfRows = db.cash_flow.filter((c) => c.reference_id === mem2Fd.id);
+    expect(mem2CfRows).toHaveLength(2);
+    expect(mem2CfRows[0]).toMatchObject({
+      direction: 'out',
+      amount: 400000,
+      transaction_date: '2026-01-31',
+    });
+    expect(mem2CfRows[1]).toMatchObject({
+      direction: 'in',
+      amount: 150000,
+      transaction_date: '2026-01-31',
+    });
+  });
 });

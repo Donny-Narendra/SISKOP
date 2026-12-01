@@ -6440,4 +6440,124 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
       }
     }
   });
+
+  it('getCashFlowReport routes backdated Jan 2026 TALANGAN_GAGAL_DEBET and PELUNASAN_GAGAL_DEBET (created_at in Feb) into Jan report and Feb openingBalance', async () => {
+    const defaultFromImpl = (supabase.from as any).getMockImplementation();
+    try {
+      const cfRows = [
+        {
+          id: 'cf-fd-out-jan',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-05T09:00:00.000Z',
+          category: 'TALANGAN_GAGAL_DEBET',
+          direction: 'out',
+          amount: 500000,
+          reference_id: 'fd-jan-1',
+          description: 'Dana Talangan Gagal Debet — 05040232 - ADITYA YUDHA (Jan 2026)',
+        },
+        {
+          id: 'cf-fd-in-jan',
+          transaction_date: '2026-01-31',
+          created_at: '2026-02-10T09:00:00.000Z',
+          category: 'PELUNASAN_GAGAL_DEBET',
+          direction: 'in',
+          amount: 200000,
+          reference_id: 'fd-jan-1',
+          description: 'Pelunasan Gagal Debet (KW-GD-001) — 05040232 - ADITYA YUDHA (Sisa: Rp 300.000)',
+        },
+      ];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'cash_flow') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => {
+              if (cols === '*') {
+                return {
+                  eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+                };
+              }
+              return {
+                lt: vi.fn((col: string, val: string) => ({
+                  order: vi.fn().mockReturnValue({
+                    range: vi.fn().mockResolvedValue({
+                      data: cfRows.filter((r) =>
+                        col === 'transaction_date' ? r.transaction_date < val : r.created_at < val
+                      ),
+                      error: null,
+                    }),
+                  }),
+                })),
+                gte: vi.fn((col: string, startVal: string) => ({
+                  lte: vi.fn((_col2: string, endVal: string) => ({
+                    order: vi.fn().mockResolvedValue({
+                      data: cfRows.filter((r) => {
+                        const d = col === 'transaction_date' ? r.transaction_date : r.created_at;
+                        return d >= startVal && d <= endVal;
+                      }),
+                      error: null,
+                    }),
+                  })),
+                })),
+              };
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              lt: vi.fn().mockReturnValue({
+                eq: vi.fn().mockReturnValue({
+                  gt: vi.fn().mockReturnValue({
+                    order: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+              }),
+              gte: vi.fn().mockReturnValue({
+                lte: vi.fn().mockReturnValue({
+                  eq: vi.fn().mockReturnValue({
+                    gt: vi.fn().mockResolvedValue({ data: [], error: null }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'monthly_closings') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              order: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+          };
+        }
+        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      });
+
+      const janReport = await getCashFlowReport('2026-01-01', '2026-01-31', 'all');
+      expect(janReport.openingBalance).toBe(0);
+      expect(janReport.inflowTotal).toBe(200000);
+      expect(janReport.outflowTotal).toBe(500000);
+      expect(janReport.closingBalance).toBe(-300000);
+      expect(janReport.transactions).toHaveLength(2);
+      expect(janReport.transactions.every((t) => t.transaction_date === '2026-01-31')).toBe(true);
+
+      const febReport = await getCashFlowReport('2026-02-01', '2026-02-28', 'all');
+      expect(febReport.openingBalance).toBe(-300000);
+      expect(febReport.inflowTotal).toBe(0);
+      expect(febReport.outflowTotal).toBe(0);
+      expect(febReport.transactions).toHaveLength(0);
+    } finally {
+      if (defaultFromImpl) {
+        (supabase.from as any).mockImplementation(defaultFromImpl);
+      }
+    }
+  });
 });
