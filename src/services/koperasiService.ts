@@ -6,6 +6,8 @@ function shouldFallback(e: any): boolean {
 
 import { supabase } from '../lib/supabaseClient';
 import { fetchAllPaginated } from '../utils/supabasePagination';
+import { normalizeSatker } from '../utils/memberMigrationParser';
+import { insertAuditLog } from './auditService';
 import {
   generateNextCompactRegister,
   incrementCompactRegister,
@@ -60,6 +62,137 @@ export {
   getMockAuditLogs,
   resetPurchaseServiceMockState
 } from './purchaseService';
+
+// ==========================================
+// Batch Satker Update Domain
+// ==========================================
+export interface BatchSatkerUpdateItem {
+  id?: string;
+  nrp?: string;
+  satker: string | null;
+}
+
+export interface BatchSatkerUpdateResult {
+  updatedCount: number;
+  errors: string[];
+}
+
+const SATKER_NULL_SENTINEL = '__NULL__';
+const SATKER_CHUNK_SIZE = 100;
+
+/**
+ * Memperbarui kolom `satker` pada `public.anggota` secara massal dengan pengelompokan
+ * per nilai satker unik dan chunking 100 record per request.
+ * Tidak menyentuh kolom profil, status keanggotaan, maupun saldo simpanan/pinjaman.
+ */
+export async function batchUpdateMemberSatker(
+  updates: BatchSatkerUpdateItem[],
+  onProgress?: (processed: number, total: number) => void
+): Promise<BatchSatkerUpdateResult> {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return { updatedCount: 0, errors: [] };
+  }
+
+  // Deduplikasi berdasarkan id (prioritas) atau nrp yang sudah di-trim; penulisan terakhir menang
+  const deduped = new Map<string, { id?: string; nrp?: string; satker: string | null }>();
+  for (const item of updates) {
+    const cleanId = item?.id ? String(item.id).trim() : '';
+    const cleanNrp = item?.nrp ? String(item.nrp).trim() : '';
+    if (!cleanId && !cleanNrp) continue;
+
+    const dedupeKey = cleanId ? `id:${cleanId}` : `nrp:${cleanNrp}`;
+    deduped.set(dedupeKey, {
+      id: cleanId || undefined,
+      nrp: cleanNrp || undefined,
+      satker: normalizeSatker(item.satker),
+    });
+  }
+
+  const uniqueItems = Array.from(deduped.values());
+  if (uniqueItems.length === 0) {
+    return { updatedCount: 0, errors: [] };
+  }
+
+  // Kelompokkan berdasarkan nilai satker ternormalisasi agar jumlah request minimal
+  const grouped = new Map<string, { satker: string | null; ids: string[]; nrps: string[] }>();
+  for (const item of uniqueItems) {
+    const groupKey = item.satker ?? SATKER_NULL_SENTINEL;
+    let bucket = grouped.get(groupKey);
+    if (!bucket) {
+      bucket = { satker: item.satker, ids: [], nrps: [] };
+      grouped.set(groupKey, bucket);
+    }
+    if (item.id) {
+      bucket.ids.push(item.id);
+    } else if (item.nrp) {
+      bucket.nrps.push(item.nrp);
+    }
+  }
+
+  const total = uniqueItems.length;
+  let processed = 0;
+  let updatedCount = 0;
+  const errors: string[] = [];
+  const groupSummary: Array<{ satker: string | null; count: number }> = [];
+
+  for (const group of grouped.values()) {
+    let groupSuccessCount = 0;
+
+    const processChunks = async (keys: string[], column: 'id' | 'nrp') => {
+      for (let i = 0; i < keys.length; i += SATKER_CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + SATKER_CHUNK_SIZE);
+        const { data, error } = await supabase
+          .from('anggota')
+          .update({ satker: group.satker })
+          .in(column, chunk)
+          .select('id');
+
+        if (error) {
+          errors.push(
+            `Gagal memperbarui satker "${group.satker ?? '-'}" (${chunk.length} data via ${column}): ${error.message}`
+          );
+        } else {
+          const affected = Array.isArray(data) ? data.length : chunk.length;
+          updatedCount += affected;
+          groupSuccessCount += affected;
+        }
+
+        processed += chunk.length;
+        onProgress?.(Math.min(processed, total), total);
+      }
+    };
+
+    if (group.ids.length > 0) {
+      await processChunks(group.ids, 'id');
+    }
+    if (group.nrps.length > 0) {
+      await processChunks(group.nrps, 'nrp');
+    }
+
+    if (groupSuccessCount > 0) {
+      groupSummary.push({ satker: group.satker, count: groupSuccessCount });
+    }
+  }
+
+  if (updatedCount > 0) {
+    try {
+      await insertAuditLog({
+        table_name: 'anggota',
+        action: 'BATCH_UPDATE_SATKER',
+        record_id: 'batch-satker',
+        new_data: {
+          updatedCount,
+          groups: groupSummary,
+        },
+        notes: `Update massal satker untuk ${updatedCount} anggota`,
+      });
+    } catch (auditErr) {
+      console.warn('Gagal mencatat audit log update massal satker:', auditErr);
+    }
+  }
+
+  return { updatedCount, errors };
+}
 
 // ==========================================
 // Pengelola Domain

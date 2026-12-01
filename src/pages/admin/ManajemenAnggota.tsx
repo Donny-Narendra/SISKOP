@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { getAnggota, fetchAllAnggotaPaged, updateAnggota, Anggota, LoanType } from '../../services/koperasiService';
-import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown } from 'lucide-react';
+import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown, MapPin } from 'lucide-react';
 import {
   getMembersTemplateExportData,
   createMember,
@@ -23,6 +23,7 @@ import MemberMigrationDetailModal from '../../components/members/MemberMigration
 import MemberSuspensionModal from '../../components/members/MemberSuspensionModal';
 import MemberLebaranRateModal from '../../components/members/MemberLebaranRateModal';
 import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRateImportModal';
+import BatchUpdateSatkerModal from '../../components/admin/BatchUpdateSatkerModal';
 import DangerConfirmModal from '../../components/common/DangerConfirmModal';
 import { parseMemberUpload, executeMigration, MemberParseResult } from '../../services/memberExcelService';
 import { downloadInitialSavingsTemplate, parseInitialSavingsExcel, InitialSavingsRow } from '../../utils/initialSavingsParser';
@@ -279,6 +280,7 @@ export default function ManajemenAnggota({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [satkerFilter, setSatkerFilter] = useState<string>('ALL');
   const [activePokokRate, setActivePokokRate] = useState<number | null>(initialActivePokokRate ?? null);
   const [memberLebaranRateMap, setMemberLebaranRateMap] = useState<Record<string, MemberLebaranRateDisplay>>(
     initialMemberLebaranRateMap ?? {}
@@ -306,7 +308,7 @@ export default function ManajemenAnggota({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [search]);
+  }, [search, satkerFilter]);
 
   // Modal State
   const [showModal, setShowModal] = useState(initialShowModal);
@@ -357,6 +359,9 @@ export default function ManajemenAnggota({
 
   // Bulk Lebaran Rate Import Modal State
   const [isBulkLebaranModalOpen, setIsBulkLebaranModalOpen] = useState(false);
+
+  // Batch Update Satker Modal State
+  const [isBatchSatkerModalOpen, setIsBatchSatkerModalOpen] = useState(false);
 
   // Saldo Awal Simpanan State
   const initialSavingsInputRef = useRef<HTMLInputElement>(null);
@@ -547,13 +552,38 @@ export default function ManajemenAnggota({
     }
   };
 
-  const searchLower = search.toLowerCase();
-  const filteredList = anggotaList.filter(a => 
-    a.nama.toLowerCase().includes(searchLower) || 
-    (a.nrp && a.nrp.toLowerCase().includes(searchLower)) ||
-    (a.nomor_referensi && a.nomor_referensi.toLowerCase().includes(searchLower)) ||
-    (a.satker && a.satker.toLowerCase().includes(searchLower))
+  const existingSatkerOptions = useMemo(() => {
+    const unique = new Set<string>();
+    for (const member of anggotaList) {
+      const val = String(member.satker || '').trim().toUpperCase();
+      if (val) unique.add(val);
+    }
+    return Array.from(unique).sort((a, b) => a.localeCompare(b, 'id'));
+  }, [anggotaList]);
+
+  const emptySatkerCount = useMemo(
+    () => anggotaList.filter((a) => !a.satker || !a.satker.trim()).length,
+    [anggotaList]
   );
+
+  const searchLower = search.toLowerCase();
+  const filteredList = anggotaList.filter((a) => {
+    const matchesSearch =
+      a.nama.toLowerCase().includes(searchLower) ||
+      (a.nrp && a.nrp.toLowerCase().includes(searchLower)) ||
+      (a.nomor_referensi && a.nomor_referensi.toLowerCase().includes(searchLower)) ||
+      (a.satker && a.satker.toLowerCase().includes(searchLower));
+
+    if (!matchesSearch) return false;
+
+    if (satkerFilter === 'EMPTY') {
+      return !a.satker || !a.satker.trim();
+    }
+    if (satkerFilter !== 'ALL') {
+      return (a.satker || '').trim().toUpperCase() === satkerFilter;
+    }
+    return true;
+  });
 
   const totalPages = Math.ceil(filteredList.length / itemsPerPage);
   const paginatedList = filteredList.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
@@ -1009,17 +1039,36 @@ export default function ManajemenAnggota({
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
         {/* Toolbar */}
         <div className="p-4 border-b border-slate-200/80 space-y-3 bg-gray-50">
-          {/* Baris 1: Pencarian di Kiri & Tombol Tambah Anggota di Kanan */}
+          {/* Baris 1: Pencarian & Filter Satker di Kiri & Tombol Tambah Anggota di Kanan */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Cari anggota (No. Ref / Nama / NRP / Satker)..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full h-10 pl-9 pr-4 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Cari anggota (No. Ref / Nama / NRP / Satker)..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="w-full h-10 pl-9 pr-4 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <select
+                aria-label="Filter Satker"
+                value={satkerFilter}
+                onChange={(e) => setSatkerFilter(e.target.value)}
+                className="h-10 px-3 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 sm:min-w-[200px]"
+              >
+                <option value="ALL">Semua Satker</option>
+                <option value="EMPTY">
+                  Belum Diisi Satker (-) ({emptySatkerCount})
+                </option>
+                {existingSatkerOptions.map((satker) => (
+                  <option key={satker} value={satker}>
+                    Satker: {satker}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <button
@@ -1100,6 +1149,16 @@ export default function ManajemenAnggota({
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
                 <span>Impor Saldo Pinjaman</span>
+              </button>
+
+              <button
+                type="button"
+                title="Update Massal Satker Anggota (Excel atau Pilih di Layar)"
+                onClick={() => setIsBatchSatkerModalOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-300 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span>Update Satker</span>
               </button>
             </div>
 
@@ -1657,6 +1716,13 @@ export default function ManajemenAnggota({
       <BulkLebaranRateImportModal
         isOpen={isBulkLebaranModalOpen}
         onClose={() => setIsBulkLebaranModalOpen(false)}
+        onSuccess={fetchMembers}
+      />
+
+      <BatchUpdateSatkerModal
+        isOpen={isBatchSatkerModalOpen}
+        onClose={() => setIsBatchSatkerModalOpen(false)}
+        members={anggotaList}
         onSuccess={fetchMembers}
       />
 
