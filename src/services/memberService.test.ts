@@ -1179,6 +1179,74 @@ describe('memberService - CRUD and Aggregation', () => {
 
       await expect(deleteAnggota('m-del')).resolves.toBeUndefined();
     });
+
+    it('createMember dan updateAnggota menormalisasi satker menjadi huruf kapital atau null saat kosong', async () => {
+      const insertedPayloads: any[] = [];
+      const updatedPayloads: any[] = [];
+
+      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
+        if (table === 'anggota') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedPayloads.push(rows[0]);
+              return {
+                select: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({
+                    data: { id: 'm-satker-1', ...rows[0] },
+                    error: null,
+                  }),
+                }),
+              };
+            }),
+            update: vi.fn().mockImplementation((payload: any) => {
+              updatedPayloads.push(payload);
+              return {
+                eq: vi.fn().mockReturnValue({
+                  select: vi.fn().mockReturnValue({
+                    single: vi.fn().mockResolvedValue({
+                      data: { id: 'm-satker-1', ...payload },
+                      error: null,
+                    }),
+                  }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'deposit_types') {
+          return {
+            select: vi.fn().mockResolvedValue({ data: [{ id: 'dt-1', is_active: true }], error: null }),
+          };
+        }
+        if (table === 'member_deposits') {
+          return {
+            insert: vi.fn().mockResolvedValue({ error: null }),
+          };
+        }
+        return {};
+      });
+
+      const created = await createMember({
+        nrp: '68080212',
+        nama: 'AGUS PURWANTO',
+        satker: '  pitu  ',
+      });
+      expect(insertedPayloads[0].satker).toBe('PITU');
+      expect(created.satker).toBe('PITU');
+
+      await createMember({
+        nrp: '68080213',
+        nama: 'AGUS PURWANTO',
+        satker: '   ',
+      });
+      expect(insertedPayloads[1].satker).toBeNull();
+
+      await updateAnggota('m-satker-1', { satker: ' geneng ' });
+      expect(updatedPayloads[0].satker).toBe('GENENG');
+
+      await updateAnggota('m-satker-1', { satker: '  ' });
+      expect(updatedPayloads[1].satker).toBeNull();
+    });
   });
 
   describe('getAnggotaWithSimpanan', () => {

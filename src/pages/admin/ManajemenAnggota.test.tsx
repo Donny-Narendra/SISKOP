@@ -180,6 +180,8 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('NRP');
       expect(html.indexOf('No. Referensi')).toBeLessThan(html.indexOf('>NRP<'));
       expect(html).toContain('Nama');
+      expect(html).toContain('Satker');
+      expect(html.indexOf('>Nama<')).toBeLessThan(html.indexOf('>Satker<'));
       expect(html).toContain('Tanggal Lahir');
       expect(html).toContain('Nomor Rekening');
       expect(html).toContain('Komitmen Tarif Lebaran');
@@ -188,7 +190,7 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html.indexOf('Komitmen Tarif Lebaran')).toBeLessThan(html.indexOf('>Status<'));
       expect(html).toContain('Terdaftar');
       expect(html).toContain('Aksi');
-      expect(html).toContain('Cari anggota (No. Ref / Nama / NRP)...');
+      expect(html).toContain('Cari anggota (No. Ref / Nama / NRP / Satker)...');
 
       // Verification: Hapus button is completely removed
       expect(html).not.toContain('title="Hapus"');
@@ -250,6 +252,10 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('placeholder="Contoh: REF-001"');
       expect(html).toContain('NRP');
       expect(html).toContain('Nama Lengkap');
+      expect(html).toContain('Satker / Tempat Tugas (Opsional)');
+      expect(html).toContain('list="satker-options"');
+      expect(html).toContain('id="satker-options"');
+      expect(html).toContain('placeholder="Contoh: PITU, NGAWI, GENENG"');
       expect(html).toContain('Tanggal Lahir');
       expect(html).toContain('Gaji Pokok (Master THP)');
 
@@ -443,15 +449,16 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
   });
 
   describe('Import Data Induk Anggota Modal UI Structure', () => {
-    it('renders Import Data Induk Anggota modal with Indigo palette, 7-column description, template button, and disabled submit button', () => {
+    it('renders Import Data Induk Anggota modal with Indigo palette, 8-column description, template button, and disabled submit button', () => {
       const html = renderToStaticMarkup(<ManajemenAnggota initialMemberImportModalOpen={true} />);
 
       expect(html).toContain('Import Data Induk Anggota');
       expect(html).toContain('Unduh Template Data Anggota (.xlsx)');
-      expect(html).toContain('7 kolom:');
-      expect(html).toContain('Data Induk Anggota (7 kolom)');
+      expect(html).toContain('8 kolom:');
+      expect(html).toContain('Data Induk Anggota (8 kolom');
       expect(html).toContain('nomor_referensi');
       expect(html).toContain('nrp');
+      expect(html).toContain('satker');
       expect(html).toContain('bank_account_number');
       expect(html).toContain('membership_status');
       expect(html).toContain('tgl_awal_anggota');

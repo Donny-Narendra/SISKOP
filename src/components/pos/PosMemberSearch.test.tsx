@@ -15,18 +15,35 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
       nomor_referensi: 'REF-001',
       nrp: '85020954',
       nama: 'HARIYANTO',
+      satker: 'PITU',
     },
     {
       id: 'mem-uuid-002',
       nomor_referensi: 'REF-002',
       nrp: '87011223',
       nama: 'SITI AMINAH',
+      satker: 'NGAWI',
     },
     {
       id: 'mem-uuid-003',
       no_referensi: '003',
       nrp: '90044556',
       nama: 'BUDI SANTOSO',
+      satker: 'GENENG',
+    },
+    {
+      id: 'mem-uuid-004',
+      nomor_referensi: 'REF-004',
+      nrp: '68080212',
+      nama: 'AGUS PURWANTO',
+      satker: 'PITU',
+    },
+    {
+      id: 'mem-uuid-005',
+      nomor_referensi: 'REF-005',
+      nrp: '68080999',
+      nama: 'AGUS PURWANTO',
+      satker: null,
     },
   ];
 
@@ -63,10 +80,20 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
       expect(res.items[0].nama).toBe('HARIYANTO');
     });
 
+    it('matches by satker case-insensitively', () => {
+      const resPitu = filterPosMembers(sampleMembers, 'pitu');
+      expect(resPitu.totalMatches).toBe(2);
+      expect(resPitu.items.map((m) => m.nrp)).toEqual(['85020954', '68080212']);
+
+      const resGeneng = filterPosMembers(sampleMembers, 'GENENG');
+      expect(resGeneng.totalMatches).toBe(1);
+      expect(resGeneng.items[0].nama).toBe('BUDI SANTOSO');
+    });
+
     it('returns up to limit for empty query and empty list for non-matching query', () => {
       const emptyQuery = filterPosMembers(sampleMembers, '   ');
-      expect(emptyQuery.items).toHaveLength(3);
-      expect(emptyQuery.totalMatches).toBe(3);
+      expect(emptyQuery.items).toHaveLength(5);
+      expect(emptyQuery.totalMatches).toBe(5);
 
       const noMatch = filterPosMembers(sampleMembers, 'TIDAK_ADA_ANGGOTA');
       expect(noMatch.items).toHaveLength(0);
@@ -117,7 +144,7 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
 
       expect(markup).toContain('role="combobox"');
       expect(markup).toContain('aria-autocomplete="list"');
-      expect(markup).toContain('placeholder="Ketik No. ID / Ref, NRP, atau Nama Anggota..."');
+      expect(markup).toContain('placeholder="Ketik No. ID / Ref, NRP, Nama, atau Satker..."');
       expect(markup).toContain('lucide-search');
       expect(markup).not.toContain('id="pos-member-listbox"');
     });
@@ -128,6 +155,7 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
         nomor_referensi: `REF-${String(i + 1).padStart(3, '0')}`,
         nrp: `850209${String(i + 1).padStart(2, '0')}`,
         nama: `HARIYANTO ${i + 1}`,
+        satker: i === 0 ? 'PITU' : null,
       }));
 
       const markup = renderToStaticMarkup(
@@ -144,10 +172,12 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
       expect(markup).toContain('REF-001');
       expect(markup).toContain('85020901');
       expect(markup).toContain('HARIYANTO 1');
+      expect(markup).toContain('PITU');
+      expect(markup).toContain('lucide-map-pin');
       expect(markup).toContain('Menampilkan 15 dari 18 anggota cocok');
     });
 
-    it('renders selected member card with REF badge, NRP, nama, Ganti button, and financials', () => {
+    it('renders selected member card with REF badge, NRP, nama, satker badge, Ganti button, and financials', () => {
       const markup = renderToStaticMarkup(
         <PosMemberSearch
           members={sampleMembers}
@@ -164,12 +194,27 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
       expect(markup).toContain('REF-001');
       expect(markup).toContain('85020954');
       expect(markup).toContain('HARIYANTO');
+      expect(markup).toContain('PITU');
+      expect(markup).toContain('lucide-map-pin');
       expect(markup).toContain('aria-label="Ganti / Cari Lain"');
       expect(markup).toContain('Ganti');
       expect(markup).toContain('Simpanan Belanja');
       expect(markup).toContain('Rp 350.000');
       expect(markup).toContain('Limit Bon Toko');
       expect(markup).toContain('Rp 1.250.000');
+    });
+
+    it('omits satker badge when member satker is null or empty', () => {
+      const markup = renderToStaticMarkup(
+        <PosMemberSearch
+          members={[sampleMembers[4]]}
+          selectedMember={sampleMembers[4]}
+          onSelectMember={() => {}}
+        />
+      );
+
+      expect(markup).toContain('AGUS PURWANTO');
+      expect(markup).not.toContain('lucide-map-pin');
     });
   });
 });

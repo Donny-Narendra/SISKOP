@@ -2,6 +2,7 @@ import { supabase } from '../lib/supabaseClient';
 import type { Simpanan } from './depositManagementService';
 import { getActiveSavingsRateTiers } from './savingsRateService';
 import { normalizeName, type InitialSavingsRow } from '../utils/initialSavingsParser';
+import { normalizeSatker } from '../utils/memberMigrationParser';
 import {
   syncOpeningSavingsBalanceToCashFlow,
   syncInitialSavingsOpeningCashFlow,
@@ -27,6 +28,7 @@ export {
   formatTanggalLahirWithAge,
   formatBirthDate,
   calculateAge,
+  normalizeSatker,
 };
 
 function shouldFallback(e: any): boolean {
@@ -40,6 +42,7 @@ export interface Anggota {
   nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   status?: string;
   membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED' | 'BLOCKED';
@@ -68,6 +71,7 @@ export interface MemberImportInput {
   nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   bank_account_number?: string | null;
   status?: string;
@@ -86,6 +90,7 @@ export interface CreateMemberInput {
   nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   master_thp?: number;
   take_home_pay?: number;
@@ -121,6 +126,10 @@ export async function createMember(input: CreateMemberInput): Promise<Anggota> {
     created_at: createdAt,
   };
 
+  if (input.satker !== undefined) {
+    anggotaPayload.satker = normalizeSatker(input.satker);
+  }
+
   if (input.take_home_pay !== undefined) {
     anggotaPayload.take_home_pay = Number(input.take_home_pay) || 0;
   }
@@ -145,6 +154,27 @@ export async function createMember(input: CreateMemberInput): Promise<Anggota> {
   ) {
     const fallbackPayload = { ...anggotaPayload };
     delete fallbackPayload.take_home_pay;
+    const retryRes = await supabase
+      .from('anggota')
+      .insert([fallbackPayload])
+      .select()
+      .single();
+    member = retryRes.data;
+    memberErr = retryRes.error;
+  }
+
+  if (
+    memberErr &&
+    'satker' in anggotaPayload &&
+    anggotaPayload.satker === null &&
+    (
+      memberErr.code === '42703' ||
+      memberErr.code === 'PGRST204' ||
+      String(memberErr.message || '').toLowerCase().includes('satker')
+    )
+  ) {
+    const fallbackPayload = { ...anggotaPayload };
+    delete fallbackPayload.satker;
     const retryRes = await supabase
       .from('anggota')
       .insert([fallbackPayload])
@@ -313,9 +343,10 @@ export async function getAnggota(): Promise<Anggota[]> {
 }
 
 export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Promise<Anggota> {
+  const insertPayload = 'satker' in data ? { ...data, satker: normalizeSatker(data.satker) } : data;
   const { data: result, error } = await supabase
     .from('anggota')
-    .insert([data])
+    .insert([insertPayload])
     .select()
     .single();
 
@@ -329,6 +360,10 @@ export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Prom
 
 export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, 'id' | 'created_at'>>): Promise<Anggota> {
   const payload: Partial<Omit<Anggota, 'id' | 'created_at'>> = { ...updates };
+
+  if ('satker' in updates) {
+    payload.satker = normalizeSatker(updates.satker);
+  }
 
   if (updates.master_thp !== undefined && updates.take_home_pay === undefined) {
     payload.take_home_pay = Number(updates.master_thp) || 0;
@@ -359,6 +394,28 @@ export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, '
   ) {
     const fallbackPayload = { ...payload };
     delete fallbackPayload.take_home_pay;
+    const retryRes = await supabase
+      .from('anggota')
+      .update(fallbackPayload)
+      .eq('id', id)
+      .select()
+      .single();
+    data = retryRes.data;
+    error = retryRes.error;
+  }
+
+  if (
+    error &&
+    'satker' in payload &&
+    payload.satker === null &&
+    (
+      error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      String(error.message || '').toLowerCase().includes('satker')
+    )
+  ) {
+    const fallbackPayload = { ...payload };
+    delete fallbackPayload.satker;
     const retryRes = await supabase
       .from('anggota')
       .update(fallbackPayload)
@@ -539,6 +596,7 @@ export async function importMembersChunked(
 
     try {
       // Langkah A (Insert / Upsert Anggota):
+      const chunkHasSatker = chunk.some((m) => normalizeSatker(m.satker) !== null);
       const memberPayloads = chunk
         .map((m) => {
           let createdAt = new Date().toISOString();
@@ -550,7 +608,7 @@ export async function importMembersChunked(
             if (!isNaN(d.getTime())) createdAt = d.toISOString();
           }
 
-          return {
+          const basePayload: Record<string, any> = {
             nomor_referensi: m.nomor_referensi ? String(m.nomor_referensi).trim() : null,
             nrp: String(m.nrp || '').trim(),
             nama: String(m.nama || '').trim(),
@@ -560,6 +618,12 @@ export async function importMembersChunked(
             membership_status: m.membership_status || 'ACTIVE',
             created_at: createdAt,
           };
+
+          if (chunkHasSatker) {
+            basePayload.satker = normalizeSatker(m.satker);
+          }
+
+          return basePayload;
         })
         .filter((m) => m.nrp && m.nama);
 
@@ -892,6 +956,7 @@ export interface MemberComprehensiveExportRow {
   nomor_referensi?: string;
   nrp: string;
   nama: string;
+  satker?: string;
   tanggal_lahir: string;
   bank_account_number: string;
   membership_status: string;
@@ -1194,6 +1259,7 @@ export async function getMembersComprehensiveReport(
       nomor_referensi: m.nomor_referensi || '',
       nrp: m.nrp || '',
       nama: m.nama || '',
+      satker: String(m.satker ?? ''),
       tanggal_lahir: formatSafeDate(m.tanggal_lahir),
       bank_account_number: m.bank_account_number || '',
       membership_status: m.membership_status || m.status || 'ACTIVE',
@@ -1217,6 +1283,7 @@ export interface MemberTemplateDataAnggotaRow {
   nomor_referensi: string;
   nrp: string;
   nama: string;
+  satker?: string;
   tanggal_lahir: string;
   bank_account_number: string;
   membership_status: string;
@@ -1426,6 +1493,7 @@ export async function getMembersTemplateExportData(
       nomor_referensi: nomorReferensi,
       nrp,
       nama,
+      satker: String(m.satker ?? ''),
       tanggal_lahir: formatSafeDate(m.tanggal_lahir || m.birth_date),
       bank_account_number: String(m.bank_account_number ?? ''),
       membership_status: String(m.membership_status || m.status || 'ACTIVE'),

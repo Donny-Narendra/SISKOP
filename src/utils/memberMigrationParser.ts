@@ -168,6 +168,18 @@ export const sanitizeBankAccountNumber = (val: unknown): string | null => {
   return str;
 };
 
+/**
+ * Normalisasi nama Satker / Tempat Tugas (trim + uppercase, atau null jika kosong/'-'/'null'/'undefined').
+ */
+export const normalizeSatker = (val: unknown): string | null => {
+  if (val === null || val === undefined) return null;
+  const trimmed = String(val).trim();
+  if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'undefined') {
+    return null;
+  }
+  return trimmed.toUpperCase();
+};
+
 export const REQUIRED_MEMBER_HEADERS = [
   'nomor_referensi',
   'nrp',
@@ -178,7 +190,16 @@ export const REQUIRED_MEMBER_HEADERS = [
   'tgl_awal_anggota',
 ] as const;
 
-export const MEMBER_IMPORT_TEMPLATE_HEADERS = REQUIRED_MEMBER_HEADERS;
+export const MEMBER_IMPORT_TEMPLATE_HEADERS = [
+  'nomor_referensi',
+  'nrp',
+  'nama',
+  'satker',
+  'tanggal_lahir',
+  'bank_account_number',
+  'membership_status',
+  'tgl_awal_anggota',
+] as const;
 
 export const MEMBER_IMPORT_TEMPLATE_FILENAME = 'template_import_anggota.xlsx';
 
@@ -187,8 +208,29 @@ export const MEMBER_IMPORT_TEMPLATE_SAMPLE_ROWS = [
     nomor_referensi: 'REF-001',
     nrp: '95168420',
     nama: 'Budi Santoso',
+    satker: 'PITU',
     tanggal_lahir: '1985-05-20',
     bank_account_number: '367800973556',
+    membership_status: 'ACTIVE',
+    tgl_awal_anggota: '2026-11-13',
+  },
+  {
+    nomor_referensi: 'REF-002',
+    nrp: '95168421',
+    nama: 'Agus Purwanto',
+    satker: 'NGAWI',
+    tanggal_lahir: '1986-08-12',
+    bank_account_number: '367800973557',
+    membership_status: 'ACTIVE',
+    tgl_awal_anggota: '2026-11-13',
+  },
+  {
+    nomor_referensi: 'REF-003',
+    nrp: '95168422',
+    nama: 'Agus Purwanto',
+    satker: 'GENENG',
+    tanggal_lahir: '1987-03-05',
+    bank_account_number: '367800973558',
     membership_status: 'ACTIVE',
     tgl_awal_anggota: '2026-11-13',
   },
@@ -202,6 +244,9 @@ function normalizeMemberHeaderName(raw: unknown): string {
     .replace(/^_|_$/g, '');
   if (s === 'tgl_lahir' || s === 'birth_date' || s === 'dob' || s === 'date_of_birth') {
     return 'tanggal_lahir';
+  }
+  if (s === 'satker' || s === 'tempat_tugas' || s === 'unit_kerja' || s === 'satuan_kerja' || s === 'polsek' || s === 'bagian') {
+    return 'satker';
   }
   return s;
 }
@@ -238,7 +283,7 @@ export function validateMemberImportHeaders(rawHeaders: unknown[]): string[] {
 }
 
 /**
- * Membangun workbook Excel template 7 kolom Data Induk Anggota.
+ * Membangun workbook Excel template 8 kolom Data Induk Anggota.
  */
 export async function buildMemberImportTemplateWorkbook(): Promise<ExcelJS.Workbook> {
   const workbook = new ExcelJS.Workbook();
@@ -248,13 +293,14 @@ export async function buildMemberImportTemplateWorkbook(): Promise<ExcelJS.Workb
     { header: 'nomor_referensi', key: 'nomor_referensi', width: 20 },
     { header: 'nrp', key: 'nrp', width: 15 },
     { header: 'nama', key: 'nama', width: 30 },
+    { header: 'satker', key: 'satker', width: 20 },
     { header: 'tanggal_lahir', key: 'tanggal_lahir', width: 18 },
     { header: 'bank_account_number', key: 'bank_account_number', width: 25 },
     { header: 'membership_status', key: 'membership_status', width: 20 },
     { header: 'tgl_awal_anggota', key: 'tgl_awal_anggota', width: 20 },
   ];
 
-  ['nomor_referensi', 'nrp', 'nama', 'bank_account_number', 'membership_status'].forEach((k) => {
+  ['nomor_referensi', 'nrp', 'nama', 'satker', 'bank_account_number', 'membership_status'].forEach((k) => {
     worksheet.getColumn(k).numFmt = '@';
   });
   worksheet.getColumn('tanggal_lahir').numFmt = 'yyyy-mm-dd';
@@ -358,6 +404,7 @@ export async function parseMemberImportExcel(
     const rawNomorReferensi = getVal('nomor_referensi');
     const rawNrp = getVal('nrp');
     const rawNama = getVal('nama');
+    const rawSatker = getVal('satker');
     const rawTanggalLahir = getVal('tanggal_lahir');
     const rawBank = getVal('bank_account_number');
     const rawStatus = getVal('membership_status');
@@ -370,7 +417,7 @@ export async function parseMemberImportExcel(
     const nrp = rawNrp !== null && rawNrp !== undefined ? String(rawNrp).trim() : '';
     const nama = rawNama !== null && rawNama !== undefined ? String(rawNama).trim() : '';
 
-    if (!nomor_referensi && !nrp && !nama && !rawTanggalLahir && !rawBank && !rawStatus && !rawTgl) {
+    if (!nomor_referensi && !nrp && !nama && !rawSatker && !rawTanggalLahir && !rawBank && !rawStatus && !rawTgl) {
       return;
     }
 
@@ -394,6 +441,7 @@ export async function parseMemberImportExcel(
         nomor_referensi,
         nrp,
         nama,
+        satker: rawSatker,
         tanggal_lahir: rawTanggalLahir,
         bank_account_number: rawBank,
         membership_status,
@@ -421,6 +469,7 @@ export interface SanitizedMigrationMemberRow extends SanitizedMigrationLoan {
   nomor_referensi: string;
   nrp: string;
   nama: string;
+  satker: string | null;
   tanggal_lahir: string | null;
   membership_status: string;
   tgl_awal_anggota: string | null;
@@ -431,7 +480,7 @@ export interface SanitizedMigrationMemberRow extends SanitizedMigrationLoan {
 }
 
 /**
- * Helper sanitasi lengkap baris impor/migrasi anggota (mendukung 7 kolom profil maupun 14 kolom migrasi).
+ * Helper sanitasi lengkap baris impor/migrasi anggota (mendukung 7/8 kolom profil maupun 14 kolom migrasi).
  * Kolom simpanan & pinjaman yang tidak ada atau kosong otomatis bernilai 0.
  */
 export const sanitizeMigrationMemberRow = (row: any): SanitizedMigrationMemberRow => {
@@ -440,6 +489,7 @@ export const sanitizeMigrationMemberRow = (row: any): SanitizedMigrationMemberRo
     nomor_referensi: row?.nomor_referensi !== undefined && row?.nomor_referensi !== null ? String(row.nomor_referensi).trim() : '',
     nrp: row?.nrp !== undefined && row?.nrp !== null ? String(row.nrp).trim() : '',
     nama: row?.nama !== undefined && row?.nama !== null ? String(row.nama).trim() : '',
+    satker: normalizeSatker(row?.satker),
     tanggal_lahir: parseBirthDateInput(row?.tanggal_lahir),
     bank_account_number: loan.bank_account_number,
     membership_status: row?.membership_status ? String(row.membership_status).trim().toUpperCase() : 'ACTIVE',

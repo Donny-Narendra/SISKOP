@@ -240,18 +240,39 @@ export default function POSPage() {
       }
     });
 
-    supabase
-      .from('anggota')
-      .select('id, nomor_referensi, nrp, nama, tanggal_lahir, take_home_pay, status, membership_status')
-      .eq('status', 'aktif')
-      .then(({ data }) => {
-        const activeMembers = (data || []).filter((m: any) => {
+    const loadActivePosMembers = async () => {
+      const filterActive = (rows: any[] | null | undefined) =>
+        (rows || []).filter((m: any) => {
           const st = (m.status || 'aktif').toLowerCase();
           const mst = (m.membership_status || 'ACTIVE').toUpperCase();
           return st === 'aktif' && mst === 'ACTIVE';
         });
-        setMembers(activeMembers);
-      });
+
+      const { data, error } = await supabase
+        .from('anggota')
+        .select('id, nomor_referensi, nrp, nama, satker, tanggal_lahir, take_home_pay, status, membership_status')
+        .eq('status', 'aktif');
+
+      if (
+        error &&
+        (
+          error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          String(error.message || '').toLowerCase().includes('satker')
+        )
+      ) {
+        const fallbackRes = await supabase
+          .from('anggota')
+          .select('id, nomor_referensi, nrp, nama, tanggal_lahir, take_home_pay, status, membership_status')
+          .eq('status', 'aktif');
+        setMembers(filterActive(fallbackRes.data));
+        return;
+      }
+
+      setMembers(filterActive(data));
+    };
+
+    loadActivePosMembers();
   }, [loadProductCatalog, refreshParkedCount, showToast]);
 
   useEffect(() => {

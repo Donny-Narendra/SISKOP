@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, X } from 'lucide-react';
+import { Search, X, MapPin } from 'lucide-react';
 import type { MemberFinancials } from '../../services/posCreditService';
 
 export interface PosMember {
@@ -8,6 +8,7 @@ export interface PosMember {
   no_referensi?: string | null;
   nrp?: string | null;
   nama: string;
+  satker?: string | null;
   take_home_pay?: number | null;
   status?: string | null;
   membership_status?: string | null;
@@ -30,7 +31,7 @@ function getMemberRefValue(member: PosMember): string {
 }
 
 /**
- * Filter POS members by id, nomor_referensi (with or without REF- prefix), nrp, or nama.
+ * Filter POS members by id, nomor_referensi (with or without REF- prefix), nrp, nama, or satker.
  * Returns at most `limit` items alongside the total match count.
  */
 export function filterPosMembers(
@@ -69,6 +70,10 @@ export function filterPosMembers(
     }
 
     if (String(m.nama || '').toLowerCase().includes(q)) {
+      return true;
+    }
+
+    if (String(m.satker || '').toLowerCase().includes(q)) {
       return true;
     }
 
@@ -211,6 +216,7 @@ export default function PosMemberSearch({
 
   if (selectedMember) {
     const selectedRef = getMemberRefValue(selectedMember);
+    const selectedSatker = String(selectedMember.satker || '').trim();
 
     return (
       <div className="space-y-2">
@@ -230,6 +236,12 @@ export default function PosMemberSearch({
               </span>
               <span className="text-outline-variant">—</span>
               <span className="truncate text-on-surface font-bold">{selectedMember.nama}</span>
+              {selectedSatker && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-semibold uppercase shrink-0">
+                  <MapPin className="w-3 h-3 shrink-0" />
+                  <span>{selectedSatker}</span>
+                </span>
+              )}
             </div>
           </div>
           <button
@@ -312,7 +324,7 @@ export default function PosMemberSearch({
               setIsMemberDropdownOpen(true);
             }}
             onKeyDown={handleKeyDown}
-            placeholder="Ketik No. ID / Ref, NRP, atau Nama Anggota..."
+            placeholder="Ketik No. ID / Ref, NRP, Nama, atau Satker..."
             className="w-full pl-8 pr-7 py-2 text-sm bg-surface border border-outline-variant rounded-lg text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-secondary/30 focus:border-secondary transition-colors"
           />
           {memberSearchQuery && (
@@ -388,6 +400,12 @@ export default function PosMemberSearch({
                         </span>
                         <span className="text-xs font-bold truncate">{member.nama}</span>
                       </div>
+                      {member.satker && member.satker.trim() && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-semibold uppercase shrink-0">
+                          <MapPin className="w-3 h-3 shrink-0" />
+                          <span>{member.satker.trim()}</span>
+                        </span>
+                      )}
                     </button>
                   );
                 })}

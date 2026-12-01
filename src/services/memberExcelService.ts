@@ -10,12 +10,14 @@ import {
   MEMBER_IMPORT_TEMPLATE_SAMPLE_ROWS,
   sanitizeMigrationLoanRow,
   generateMigrationLoanSchedules,
+  normalizeSatker,
 } from '../utils/memberMigrationParser';
 
 export interface MigrationRowData {
   nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir: string | null;
   bank_account_number: string | null;
   membership_status: string;
@@ -274,6 +276,9 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
       nomor_referensi: getVal('nomor_referensi')?.toString().trim() || null,
       nrp,
       nama,
+      satker: normalizeSatker(
+        getVal('satker') ?? getVal('tempat_tugas') ?? getVal('unit_kerja') ?? getVal('satuan_kerja')
+      ),
       tanggal_lahir: parseBirthDateInput(
         getVal('tanggal_lahir') ?? getVal('tanggal lahir') ?? getVal('tgl_lahir')
       ),
@@ -329,7 +334,7 @@ export const executeMigration = async (
   for (const row of rows) {
     try {
       // A. Upsert Anggota
-      const anggotaPayload = {
+      const anggotaPayload: Record<string, any> = {
         nomor_referensi: row.nomor_referensi ? String(row.nomor_referensi).trim() : null,
         nrp: row.nrp,
         nama: row.nama,
@@ -339,6 +344,10 @@ export const executeMigration = async (
         status: (row.membership_status || 'ACTIVE') === 'ACTIVE' ? 'aktif' : 'nonaktif',
         created_at: row.tgl_awal_anggota ? new Date(row.tgl_awal_anggota).toISOString() : new Date().toISOString()
       };
+      const normalizedSatker = normalizeSatker(row.satker);
+      if (normalizedSatker) {
+        anggotaPayload.satker = normalizedSatker;
+      }
 
       const { data: upsertedMember, error: errA } = await supabase.from('anggota')
         .upsert(anggotaPayload, { onConflict: 'nrp' })

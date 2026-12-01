@@ -175,13 +175,14 @@ describe('memberExporter - Unit Tests', () => {
   });
 
   describe('3 Separate Template-Matched Excel Exporters', () => {
-    it('exportDataAnggotaExcel produces exact 9-column header including Komitmen Tarif Lebaran and preserves leading zeros as text', async () => {
+    it('exportDataAnggotaExcel produces exact 10-column header including satker and Komitmen Tarif Lebaran and preserves leading zeros as text', async () => {
       const wb = await exportDataAnggotaExcel(
         [
           {
             nomor_referensi: '00050543',
             nrp: '00123456',
             nama: 'Kopda Ahmad',
+            satker: 'PITU',
             tanggal_lahir: '1988-11-10',
             bank_account_number: '005701044350505',
             membership_status: 'ACTIVE',
@@ -201,6 +202,7 @@ describe('memberExporter - Unit Tests', () => {
         'nomor_referensi',
         'nrp',
         'nama',
+        'satker',
         'tanggal_lahir',
         'bank_account_number',
         'membership_status',
@@ -211,11 +213,13 @@ describe('memberExporter - Unit Tests', () => {
       expect(ws!.getRow(2).getCell(1).value).toBe('00050543');
       expect(ws!.getRow(2).getCell(1).numFmt).toBe('@');
       expect(ws!.getRow(2).getCell(2).value).toBe('00123456');
-      expect(ws!.getRow(2).getCell(5).value).toBe('005701044350505');
-      expect(ws!.getRow(2).getCell(8).value).toBe(150000);
-      expect(ws!.getRow(2).getCell(8).numFmt).toBe('#,##0');
-      expect(ws!.getRow(2).getCell(9).value).toBe('Khusus • Mulai Apr 2026');
-      expect(ws!.getRow(2).getCell(9).numFmt).toBe('@');
+      expect(ws!.getRow(2).getCell(4).value).toBe('PITU');
+      expect(ws!.getRow(2).getCell(4).numFmt).toBe('@');
+      expect(ws!.getRow(2).getCell(6).value).toBe('005701044350505');
+      expect(ws!.getRow(2).getCell(9).value).toBe(150000);
+      expect(ws!.getRow(2).getCell(9).numFmt).toBe('#,##0');
+      expect(ws!.getRow(2).getCell(10).value).toBe('Khusus • Mulai Apr 2026');
+      expect(ws!.getRow(2).getCell(10).numFmt).toBe('@');
     });
 
     it('exportDataAkhirSimpananExcel produces exact 7-column header and numeric savings balances', async () => {

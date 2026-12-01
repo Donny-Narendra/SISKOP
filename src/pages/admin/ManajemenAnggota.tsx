@@ -315,6 +315,7 @@ export default function ManajemenAnggota({
     nomor_referensi: '',
     nrp: '',
     nama: '',
+    satker: initialEditingAnggota?.satker || '',
     tanggal_lahir: '',
     status: 'aktif',
     membership_status: 'ACTIVE' as NonNullable<Anggota['membership_status']>,
@@ -324,6 +325,15 @@ export default function ManajemenAnggota({
     tgl_awal_anggota: new Date().toISOString().slice(0, 10),
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const satkerOptions = useMemo(() => {
+    const unique = new Set<string>(['GENENG', 'NGAWI', 'PITU']);
+    for (const member of anggotaList) {
+      const val = String(member.satker || '').trim().toUpperCase();
+      if (val) unique.add(val);
+    }
+    return Array.from(unique).sort((a, b) => a.localeCompare(b, 'id'));
+  }, [anggotaList]);
 
   // Import State
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -436,6 +446,7 @@ export default function ManajemenAnggota({
       nomor_referensi: '',
       nrp: '',
       nama: '',
+      satker: '',
       tanggal_lahir: '',
       status: 'aktif',
       membership_status: 'ACTIVE',
@@ -459,6 +470,7 @@ export default function ManajemenAnggota({
       nomor_referensi: anggota.nomor_referensi || '',
       nrp: anggota.nrp || '',
       nama: anggota.nama,
+      satker: anggota.satker || '',
       tanggal_lahir: anggota.tanggal_lahir ? String(anggota.tanggal_lahir).slice(0, 10) : '',
       status: anggota.status || 'aktif',
       membership_status: anggota.membership_status || (anggota.status === 'nonaktif' ? 'RESIGNED' : 'ACTIVE'),
@@ -498,11 +510,13 @@ export default function ManajemenAnggota({
     try {
       setIsSubmitting(true);
       const normalizedMasterThp = Number(formData.master_thp) || 0;
+      const normalizedSatker = formData.satker?.trim() ? formData.satker.trim().toUpperCase() : null;
       if (editingAnggota) {
         const updatePayload: Partial<Omit<Anggota, 'id' | 'created_at'>> = {
           nomor_referensi: formData.nomor_referensi?.trim() || null,
           nrp: formData.nrp,
           nama: formData.nama,
+          satker: normalizedSatker,
           tanggal_lahir: formData.tanggal_lahir || null,
           master_thp: normalizedMasterThp,
           take_home_pay: normalizedMasterThp,
@@ -515,6 +529,7 @@ export default function ManajemenAnggota({
           nomor_referensi: formData.nomor_referensi?.trim() || null,
           nrp: formData.nrp,
           nama: formData.nama,
+          satker: normalizedSatker,
           tanggal_lahir: formData.tanggal_lahir || null,
           master_thp: normalizedMasterThp,
           take_home_pay: normalizedMasterThp,
@@ -532,10 +547,12 @@ export default function ManajemenAnggota({
     }
   };
 
+  const searchLower = search.toLowerCase();
   const filteredList = anggotaList.filter(a => 
-    a.nama.toLowerCase().includes(search.toLowerCase()) || 
-    (a.nrp && a.nrp.toLowerCase().includes(search.toLowerCase())) ||
-    (a.nomor_referensi && a.nomor_referensi.toLowerCase().includes(search.toLowerCase()))
+    a.nama.toLowerCase().includes(searchLower) || 
+    (a.nrp && a.nrp.toLowerCase().includes(searchLower)) ||
+    (a.nomor_referensi && a.nomor_referensi.toLowerCase().includes(searchLower)) ||
+    (a.satker && a.satker.toLowerCase().includes(searchLower))
   );
 
   const totalPages = Math.ceil(filteredList.length / itemsPerPage);
@@ -695,6 +712,7 @@ export default function ManajemenAnggota({
           nomor_referensi: row.nomor_referensi || null,
           nrp: row.nrp,
           nama: row.nama,
+          satker: row.satker || null,
           tanggal_lahir: row.tanggal_lahir,
           bank_account_number: row.bank_account_number,
           membership_status: row.membership_status,
@@ -997,7 +1015,7 @@ export default function ManajemenAnggota({
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
-                placeholder="Cari anggota (No. Ref / Nama / NRP)..."
+                placeholder="Cari anggota (No. Ref / Nama / NRP / Satker)..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="w-full h-10 pl-9 pr-4 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
@@ -1174,6 +1192,7 @@ export default function ManajemenAnggota({
                 <th className="py-3 px-4 font-medium border-b border-gray-200">No. Referensi</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">NRP</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Nama</th>
+                <th className="py-3 px-4 font-medium border-b border-gray-200">Satker</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Tanggal Lahir</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Nomor Rekening</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200 text-right">
@@ -1187,20 +1206,20 @@ export default function ManajemenAnggota({
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-gray-500">
+                  <td colSpan={10} className="py-12 text-center text-gray-500">
                     <Loader2 className="w-8 h-8 animate-spin mx-auto mb-2 text-[var(--color-primary)]" />
                     <p>Memuat data...</p>
                   </td>
                 </tr>
               ) : error ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-red-500">
+                  <td colSpan={10} className="py-8 text-center text-red-500">
                     {error}
                   </td>
                 </tr>
               ) : filteredList.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-gray-500">
+                  <td colSpan={10} className="py-8 text-center text-gray-500">
                     Tidak ada data anggota.
                   </td>
                 </tr>
@@ -1212,6 +1231,15 @@ export default function ManajemenAnggota({
                     </td>
                     <td className="py-3 px-4 text-sm font-medium text-gray-900">{anggota.nrp}</td>
                     <td className="py-3 px-4 text-sm text-gray-700">{anggota.nama}</td>
+                    <td className="py-3 px-4 text-sm text-gray-700 whitespace-nowrap">
+                      {anggota.satker && anggota.satker.trim() ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-xs font-semibold uppercase">
+                          {anggota.satker.trim()}
+                        </span>
+                      ) : (
+                        <span className="text-gray-400">-</span>
+                      )}
+                    </td>
                     <td className="py-3 px-4 text-sm text-gray-700 whitespace-nowrap">
                       {anggota.tanggal_lahir && formatTanggalLahir(anggota.tanggal_lahir) !== '-' ? (
                         <span className="inline-flex items-center gap-1.5">
@@ -1436,6 +1464,26 @@ export default function ManajemenAnggota({
                     placeholder="Masukkan nama lengkap"
                   />
                 </div>
+
+                <div>
+                  <label htmlFor="anggota-satker" className="block text-sm font-medium text-gray-700 mb-1">
+                    Satker / Tempat Tugas (Opsional)
+                  </label>
+                  <input
+                    id="anggota-satker"
+                    type="text"
+                    list="satker-options"
+                    value={formData.satker}
+                    onChange={(e) => setFormData({...formData, satker: e.target.value})}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)] uppercase placeholder:normal-case"
+                    placeholder="Contoh: PITU, NGAWI, GENENG"
+                  />
+                  <datalist id="satker-options">
+                    {satkerOptions.map((opt) => (
+                      <option key={opt} value={opt} />
+                    ))}
+                  </datalist>
+                </div>
                 
                 <div>
                   <label htmlFor="anggota-tanggal-lahir" className="block text-sm font-medium text-gray-700 mb-1">
@@ -1654,7 +1702,7 @@ export default function ManajemenAnggota({
                 <div>
                   <h3 className="text-lg font-bold tracking-tight">Import Data Induk Anggota</h3>
                   <p className="text-xs text-slate-300">
-                    Tambah anggota baru atau perbarui data profil (NRP, Nama, Tanggal Lahir, Rekening, Status, Tgl Awal) tanpa mengubah saldo simpanan &amp; pinjaman
+                    Tambah anggota baru atau perbarui data profil (NRP, Nama, Satker, Tanggal Lahir, Rekening, Status, Tgl Awal) tanpa mengubah saldo simpanan &amp; pinjaman
                   </p>
                 </div>
               </div>
@@ -1679,14 +1727,15 @@ export default function ManajemenAnggota({
                   </span>
                   <h4 className="text-sm font-bold text-slate-800">Unduh Template Data Anggota</h4>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Khusus untuk data profil master anggota (7 kolom:{' '}
+                    Khusus untuk data profil master anggota (8 kolom:{' '}
                     <code className="bg-slate-100 px-1 rounded">nomor_referensi</code>,{' '}
                     <code className="bg-slate-100 px-1 rounded">nrp</code>,{' '}
                     <code className="bg-slate-100 px-1 rounded">nama</code>,{' '}
+                    <code className="bg-slate-100 px-1 rounded">satker</code>,{' '}
                     <code className="bg-slate-100 px-1 rounded">tanggal_lahir</code>,{' '}
                     <code className="bg-slate-100 px-1 rounded">bank_account_number</code>,{' '}
                     <code className="bg-slate-100 px-1 rounded">membership_status</code>,{' '}
-                    <code className="bg-slate-100 px-1 rounded">tgl_awal_anggota</code>) tanpa mengubah saldo simpanan maupun pinjaman. Untuk saldo awal simpanan atau pinjaman, gunakan tombol menu masing-masing.
+                    <code className="bg-slate-100 px-1 rounded">tgl_awal_anggota</code>) tanpa mengubah saldo simpanan maupun pinjaman. Kolom <code className="bg-slate-100 px-1 rounded">satker</code> bersifat opsional &amp; tetap kompatibel dengan template lama 7 kolom. Untuk saldo awal simpanan atau pinjaman, gunakan tombol menu masing-masing.
                   </p>
                 </div>
                 <button
@@ -1737,7 +1786,7 @@ export default function ManajemenAnggota({
                         {memberImportFileName} ({memberImportRows.length} baris anggota terbaca)
                       </span>
                     ) : (
-                      <span>Belum ada file dipilih. Silakan pilih file Excel Data Induk Anggota (7 kolom).</span>
+                      <span>Belum ada file dipilih. Silakan pilih file Excel Data Induk Anggota (8 kolom, kompatibel dengan template lama 7 kolom).</span>
                     )}
                   </div>
                 </div>
@@ -1781,6 +1830,7 @@ export default function ManajemenAnggota({
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">No. Referensi</th>
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">NRP</th>
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">Nama</th>
+                          <th className="px-3 py-2.5 font-semibold border-b border-slate-200">Satker</th>
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">Tanggal Lahir</th>
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">Nomor Rekening</th>
                           <th className="px-3 py-2.5 font-semibold border-b border-slate-200">Status</th>
@@ -1794,6 +1844,15 @@ export default function ManajemenAnggota({
                             <td className="px-3 py-2 font-mono text-slate-700">{row.nomor_referensi || '-'}</td>
                             <td className="px-3 py-2 font-mono text-slate-800">{row.nrp}</td>
                             <td className="px-3 py-2 font-medium text-slate-800">{row.nama}</td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              {row.satker ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-semibold uppercase">
+                                  {row.satker}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
                             <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{formatTanggalLahirWithAge(row.tanggal_lahir)}</td>
                             <td className="px-3 py-2 font-mono text-slate-700">{row.bank_account_number || '-'}</td>
                             <td className="px-3 py-2">
@@ -1807,7 +1866,7 @@ export default function ManajemenAnggota({
                         ))}
                         {memberImportRows.length > 100 && (
                           <tr>
-                            <td colSpan={8} className="px-3 py-2 text-center text-slate-500 bg-slate-50">
+                            <td colSpan={9} className="px-3 py-2 text-center text-slate-500 bg-slate-50">
                               ... dan {memberImportRows.length - 100} baris lainnya
                             </td>
                           </tr>

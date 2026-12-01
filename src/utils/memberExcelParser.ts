@@ -4,12 +4,14 @@ import {
   sanitizeDateString,
   sanitizeBankAccountNumber,
   sanitizeMigrationLoanRow,
+  normalizeSatker,
 } from './memberMigrationParser';
 import { parseBirthDateInput } from './dateUtils';
 
 export interface ParsedMemberRow {
   nrp: string;
   nama: string;
+  satker: string | null;
   tanggal_lahir: string | null;
   bank_account_number: string | null;
   membership_status: string;
@@ -49,6 +51,7 @@ function normalizeHeaderName(header: string): string {
 const HEADER_ALIASES: Record<string, string[]> = {
   nrp: ['nrp', 'no_anggota', 'nomor_anggota', 'nip', 'nik', 'id_anggota', 'no_id'],
   nama: ['nama', 'nama_lengkap', 'nama_anggota', 'name', 'member_name'],
+  satker: ['satker', 'tempat_tugas', 'unit_kerja', 'satuan_kerja', 'polsek', 'bagian'],
   tanggal_lahir: ['tanggal_lahir', 'tgl_lahir', 'birth_date', 'dob', 'date_of_birth'],
   bank_account_number: ['bank_account_number', 'no_rekening', 'nomor_rekening', 'no_rek', 'rekening', 'bank_account', 'norek'],
   membership_status: ['membership_status', 'status_keanggotaan', 'status_anggota', 'status_member'],
@@ -133,6 +136,7 @@ export async function parseMemberExcel(
     );
   }
 
+  const satkerCol = findColumnIndex(headersMap, 'satker');
   const tanggalLahirCol = findColumnIndex(headersMap, 'tanggal_lahir');
   const rekCol = findColumnIndex(headersMap, 'bank_account_number');
   const statusCol = findColumnIndex(headersMap, 'membership_status');
@@ -215,6 +219,7 @@ export async function parseMemberExcel(
     rows.push({
       nrp: nrpStr,
       nama: namaStr,
+      satker: normalizeSatker(getCellValue(row, satkerCol)),
       tanggal_lahir,
       bank_account_number,
       membership_status,

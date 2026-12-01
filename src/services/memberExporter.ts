@@ -149,7 +149,7 @@ async function buildTemplateExcelWorkbook<T extends Record<string, any>>(
 }
 
 /**
- * Ekspor File 1: Data Anggota (7 kolom template impor + 2 kolom Komitmen Tarif Lebaran).
+ * Ekspor File 1: Data Anggota (8 kolom template impor + 2 kolom Komitmen Tarif Lebaran).
  */
 export async function exportDataAnggotaExcel(
   rows: MemberTemplateDataAnggotaRow[],
@@ -160,6 +160,7 @@ export async function exportDataAnggotaExcel(
     { header: 'nomor_referensi', key: 'nomor_referensi', width: 20, numFmt: '@', align: 'center' },
     { header: 'nrp', key: 'nrp', width: 16, numFmt: '@', align: 'center' },
     { header: 'nama', key: 'nama', width: 28, numFmt: '@', align: 'left' },
+    { header: 'satker', key: 'satker', width: 18, numFmt: '@', align: 'left' },
     { header: 'tanggal_lahir', key: 'tanggal_lahir', width: 16, numFmt: '@', align: 'center' },
     { header: 'bank_account_number', key: 'bank_account_number', width: 22, numFmt: '@', align: 'center' },
     { header: 'membership_status', key: 'membership_status', width: 18, numFmt: '@', align: 'center' },
@@ -172,6 +173,7 @@ export async function exportDataAnggotaExcel(
     nomor_referensi: String(r.nomor_referensi ?? ''),
     nrp: String(r.nrp ?? ''),
     nama: String(r.nama ?? ''),
+    satker: String(r.satker ?? ''),
     tanggal_lahir: String(r.tanggal_lahir ?? '').slice(0, 10),
     bank_account_number: String(r.bank_account_number ?? ''),
     membership_status: String(r.membership_status || 'ACTIVE'),

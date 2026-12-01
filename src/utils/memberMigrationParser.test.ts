@@ -443,7 +443,7 @@ describe('memberMigrationParser - Strict Header Validation & parseMemberImportEx
     );
   });
 
-  it('builds and parses the 7-column member import template with nomor_referensi leftmost and zeroed savings/loan balances', async () => {
+  it('builds and parses the 8-column member import template with satker and 3 sample rows', async () => {
     const wb = await buildMemberImportTemplateWorkbook();
     const ws = wb.worksheets[0];
     const headerRow: unknown[] = [];
@@ -454,6 +454,7 @@ describe('memberMigrationParser - Strict Header Validation & parseMemberImportEx
       'nomor_referensi',
       'nrp',
       'nama',
+      'satker',
       'tanggal_lahir',
       'bank_account_number',
       'membership_status',
@@ -463,11 +464,12 @@ describe('memberMigrationParser - Strict Header Validation & parseMemberImportEx
     const buffer = await wb.xlsx.writeBuffer();
     const rows = await parseMemberImportExcel(buffer as ArrayBuffer);
 
-    expect(rows).toHaveLength(1);
+    expect(rows).toHaveLength(3);
     expect(rows[0]).toMatchObject({
       nomor_referensi: 'REF-001',
       nrp: '95168420',
       nama: 'Budi Santoso',
+      satker: 'PITU',
       tanggal_lahir: '1985-05-20',
       bank_account_number: '367800973556',
       membership_status: 'ACTIVE',
@@ -480,5 +482,69 @@ describe('memberMigrationParser - Strict Header Validation & parseMemberImportEx
       tenor: 0,
       sisa_pinjaman: 0,
     });
+    expect(rows[1].satker).toBe('NGAWI');
+    expect(rows[2].satker).toBe('GENENG');
+  });
+
+  it('parses legacy 7-column member import file without satker cleanly (satker: null)', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const ws = workbook.addWorksheet('Legacy7Col');
+    ws.addRow([
+      'nomor_referensi',
+      'nrp',
+      'nama',
+      'tanggal_lahir',
+      'bank_account_number',
+      'membership_status',
+      'tgl_awal_anggota',
+    ]);
+    ws.addRow(['REF-010', '88010203', 'Joko Widodo', '1980-01-01', '11223344', 'ACTIVE', '2026-01-01']);
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const rows = await parseMemberImportExcel(buffer as ArrayBuffer);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      nomor_referensi: 'REF-010',
+      nrp: '88010203',
+      nama: 'Joko Widodo',
+      satker: null,
+    });
+  });
+
+  it('parses satker alias headers (Tempat Tugas / Unit Kerja) and normalizes to uppercase', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const ws = workbook.addWorksheet('AliasSatker');
+    ws.addRow([
+      'nomor_referensi',
+      'nrp',
+      'nama',
+      'Tempat Tugas',
+      'tanggal_lahir',
+      'bank_account_number',
+      'membership_status',
+      'tgl_awal_anggota',
+    ]);
+    ws.addRow(['REF-011', '88010204', 'Agus Purwanto', '  pitu  ', '1982-02-02', '99887766', 'ACTIVE', '2026-01-01']);
+
+    const ws2 = new ExcelJS.Workbook().addWorksheet('AliasUnitKerja');
+    ws2.addRow([
+      'nomor_referensi',
+      'nrp',
+      'nama',
+      'Unit Kerja',
+      'tanggal_lahir',
+      'bank_account_number',
+      'membership_status',
+      'tgl_awal_anggota',
+    ]);
+    ws2.addRow(['REF-012', '88010205', 'Agus Purwanto', ' geneng ', '1983-03-03', '55443322', 'ACTIVE', '2026-01-01']);
+
+    const buf1 = await workbook.xlsx.writeBuffer();
+    const rows1 = await parseMemberImportExcel(buf1 as ArrayBuffer);
+    expect(rows1[0].satker).toBe('PITU');
+
+    const buf2 = await ws2.workbook.xlsx.writeBuffer();
+    const rows2 = await parseMemberImportExcel(buf2 as ArrayBuffer);
+    expect(rows2[0].satker).toBe('GENENG');
   });
 });

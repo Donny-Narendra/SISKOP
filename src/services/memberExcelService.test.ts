@@ -1722,6 +1722,78 @@ describe('memberExcelService - As-Is Pure Mapping', () => {
       expect(insertTxCalled).not.toHaveBeenCalled();
       expect(insertLoanCalled).not.toHaveBeenCalled();
     });
+
+    it('parseMemberUpload extracts and uppercases satker, and executeMigration includes satker only when non-empty', async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('AnggotaSatker');
+      sheet.addRow([
+        'nomor_referensi',
+        'nrp',
+        'nama',
+        'satker',
+        'tanggal_lahir',
+        'bank_account_number',
+        'membership_status',
+        'tgl_awal_anggota',
+      ]);
+      sheet.addRow(['REF-101', '10101010', 'Agus Purwanto', ' pitu ', '1985-05-20', '123456', 'ACTIVE', '2026-01-01']);
+      sheet.addRow(['REF-102', '20202020', 'Agus Purwanto', '  ', '1986-06-15', '654321', 'ACTIVE', '2026-01-01']);
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const file = new File([blob], 'anggota_satker.xlsx', {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+
+      const parsed = await parseMemberUpload(file);
+      expect(parsed.rows).toHaveLength(2);
+      expect(parsed.rows[0].satker).toBe('PITU');
+      expect(parsed.rows[1].satker).toBeNull();
+
+      const upsertPayloads: any[] = [];
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'deposit_types') {
+          return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        }
+        if (table === 'loan_types') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            upsert: vi.fn().mockImplementation((payload: any) => {
+              upsertPayloads.push(payload);
+              return {
+                select: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({ data: { id: `m-${upsertPayloads.length}` }, error: null }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'member_deposits') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+          };
+        }
+        return { select: vi.fn().mockReturnThis() };
+      });
+
+      await executeMigration(parsed);
+      expect(upsertPayloads).toHaveLength(2);
+      expect(upsertPayloads[0]).toMatchObject({ nrp: '10101010', satker: 'PITU' });
+      expect(upsertPayloads[1]).toMatchObject({ nrp: '20202020' });
+      expect(upsertPayloads[1]).not.toHaveProperty('satker');
+    });
   });
 });
 
