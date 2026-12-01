@@ -3,7 +3,15 @@
  * Halaman Matriks Kepatuhan Simpanan Anggota.
  * Menyediakan audit visual kepatuhan, ekspor Excel berformula, dan modal impor mutasi buku besar.
  */
-import { useState, useEffect, useContext, useMemo, useCallback } from 'react';
+import { useState, useEffect, useContext, useMemo, useCallback, useRef } from 'react';
+import ExcelJS from 'exceljs';
+import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  getSatkerFileSlug,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
 import FeedbackContext from '../../context/FeedbackContext';
@@ -96,6 +104,7 @@ export interface ComplianceMatrixProps {
   initialFilterType?: string;
   initialTracePeriod?: string;
   initialTraceRows?: MemberDepositBatchItem[];
+  initialSatker?: string;
 }
 
 interface ComplianceMatrixInternalProps extends ComplianceMatrixProps {
@@ -200,6 +209,182 @@ export function rowMatchesSavingsSearch(
     ];
     return candidates.some((val) => val && String(val).toLowerCase().includes(q));
   });
+}
+
+export async function exportComplianceBySatkerExcel(params: {
+  rows: ComplianceMatrixRow[];
+  selectedSatker: string;
+  selectedYear: number;
+  filterType: 'all' | 'wajib' | 'belanja' | 'lebaran';
+  visibleMonths: number[];
+  rollingMonths: MonthPeriod[];
+}): Promise<{ exportedCount: number; grandTotal: number }> {
+  const { rows, selectedSatker, selectedYear, filterType, visibleMonths, rollingMonths } = params;
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'SIMKOP';
+  workbook.created = new Date();
+
+  const sheetName = `Rekap ${getSatkerFileSlug(selectedSatker)}`.slice(0, 31);
+  const ws = workbook.addWorksheet(sheetName, { views: [{ showGridLines: true }] });
+
+  const satkerLabel =
+    selectedSatker === SATKER_ALL
+      ? 'Semua Satker'
+      : selectedSatker === SATKER_UNASSIGNED
+      ? 'Belum Diisi Satker'
+      : selectedSatker;
+
+  const typeLabel =
+    filterType === 'wajib'
+      ? 'Simpanan Wajib'
+      : filterType === 'belanja'
+      ? 'Simpanan Belanja Bulanan'
+      : filterType === 'lebaran'
+      ? 'Simpanan Hari Raya (Lebaran)'
+      : 'Semua Jenis Simpanan (Wajib + Belanja + Lebaran)';
+
+  const totalCols = 5 + visibleMonths.length + 2;
+  const lastColLetter = ws.getColumn(totalCols).letter;
+
+  ws.mergeCells(`A1:${lastColLetter}1`);
+  const titleCell = ws.getCell('A1');
+  titleCell.value = 'REKAP MATRIKS KEPATUHAN SIMPANAN PER SATKER';
+  titleCell.font = { name: 'Arial', size: 13, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  ws.mergeCells(`A2:${lastColLetter}2`);
+  const subCell = ws.getCell('A2');
+  subCell.value = `Satker: ${satkerLabel} | Tahun: ${selectedYear} | Jenis: ${typeLabel}`;
+  subCell.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF475569' } };
+  subCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  const monthHeaders = visibleMonths.map((monthNum) => {
+    const idx = monthNum - 1;
+    return rollingMonths[idx]?.label || `${MONTHS[idx]}-${String(selectedYear).slice(-2)}`;
+  });
+
+  const headerValues = [
+    'No',
+    'No. Ref',
+    'NRP',
+    'Nama Anggota',
+    'Satker',
+    ...monthHeaders,
+    'Kepatuhan (%)',
+    'Total Setoran (Rp)',
+  ];
+
+  const headerRow = ws.getRow(4);
+  headerRow.values = headerValues;
+  headerRow.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF059669' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+    };
+  });
+
+  const monthTotals = new Array<number>(visibleMonths.length).fill(0);
+  let grandTotal = 0;
+
+  rows.forEach((row, index) => {
+    let rowTotal = 0;
+    const monthValues = visibleMonths.map((monthNum, mIdx) => {
+      const mData = row.months?.[monthNum - 1] ?? null;
+      let val = 0;
+      if (mData) {
+        if (filterType === 'wajib') val = Number(mData.w || 0);
+        else if (filterType === 'belanja') val = Number(mData.b || 0);
+        else if (filterType === 'lebaran') val = Number(mData.l || 0);
+        else val = Number(mData.w || 0) + Number(mData.b || 0) + Number(mData.l || 0);
+      }
+      monthTotals[mIdx] += val;
+      rowTotal += val;
+      return val;
+    });
+    grandTotal += rowTotal;
+
+    const excelRow = ws.addRow([
+      index + 1,
+      String(row.nomor_referensi || '-'),
+      String(row.nrp || '-'),
+      String(row.nama || '-'),
+      String(row.satker || '-'),
+      ...monthValues,
+      Number(row.compliance ?? 0),
+      rowTotal,
+    ]);
+
+    excelRow.getCell(2).numFmt = '@';
+    excelRow.getCell(3).numFmt = '@';
+    for (let c = 6; c < 6 + visibleMonths.length; c++) {
+      excelRow.getCell(c).numFmt = '#,##0';
+    }
+    excelRow.getCell(6 + visibleMonths.length).numFmt = '0"%"';
+    excelRow.getCell(7 + visibleMonths.length).numFmt = '#,##0';
+  });
+
+  const avgCompliance =
+    rows.length > 0
+      ? Number((rows.reduce((sum, r) => sum + Number(r.compliance || 0), 0) / rows.length).toFixed(1))
+      : 0;
+
+  const totalRow = ws.addRow([
+    '',
+    '',
+    '',
+    'TOTAL',
+    `${rows.length} Anggota`,
+    ...monthTotals,
+    avgCompliance,
+    grandTotal,
+  ]);
+  totalRow.font = { name: 'Arial', size: 10, bold: true };
+  totalRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    cell.border = {
+      top: { style: 'medium', color: { argb: 'FF64748B' } },
+      bottom: { style: 'double', color: { argb: 'FF64748B' } },
+    };
+  });
+  for (let c = 6; c < 6 + visibleMonths.length; c++) {
+    totalRow.getCell(c).numFmt = '#,##0';
+  }
+  totalRow.getCell(6 + visibleMonths.length).numFmt = '0.0"%"';
+  totalRow.getCell(7 + visibleMonths.length).numFmt = '#,##0';
+
+  ws.getColumn(1).width = 6;
+  ws.getColumn(2).width = 16;
+  ws.getColumn(3).width = 16;
+  ws.getColumn(4).width = 30;
+  ws.getColumn(5).width = 18;
+  for (let c = 6; c < 6 + visibleMonths.length; c++) {
+    ws.getColumn(c).width = 14;
+  }
+  ws.getColumn(6 + visibleMonths.length).width = 14;
+  ws.getColumn(7 + visibleMonths.length).width = 20;
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute(
+    'download',
+    `Rekap-Kepatuhan-Satker-${getSatkerFileSlug(selectedSatker)}-${selectedYear}.xlsx`
+  );
+  document.body.appendChild(link);
+  link.click();
+  link.parentNode?.removeChild(link);
+  window.URL.revokeObjectURL(url);
+
+  return { exportedCount: rows.length, grandTotal };
 }
 
 export const handleExportSavingsMatrix = async (
@@ -978,6 +1163,7 @@ function ComplianceMatrixContent({
   initialFilterType = '',
   initialTracePeriod = '',
   initialTraceRows,
+  initialSatker,
   urlSearch = '',
   urlRef = '',
   urlType = '',
@@ -1023,6 +1209,22 @@ function ComplianceMatrixContent({
   
   const [data, setData] = useState<ComplianceMatrixRow[]>(initialData || []);
   const [cutoffDate, setCutoffDate] = useState<string | null>(initialCutoffDate ?? null);
+
+  const satkerSummary = useMemo(() => buildSatkerOptions(data), [data]);
+  const [selectedSatker, setSelectedSatker] = useState<string>(
+    () => initialSatker || buildSatkerOptions(initialData || []).defaultSatker
+  );
+  const hasInitializedSatkerRef = useRef<boolean>(
+    Boolean(initialSatker) || (initialData !== undefined && initialData.length > 0)
+  );
+  const [isExportingSatker, setIsExportingSatker] = useState(false);
+
+  useEffect(() => {
+    if (!hasInitializedSatkerRef.current && data.length > 0) {
+      setSelectedSatker(satkerSummary.defaultSatker);
+      hasInitializedSatkerRef.current = true;
+    }
+  }, [data.length, satkerSummary.defaultSatker]);
 
   const effectiveCutoffDate = useMemo(() => {
     if (cutoffDate) return cutoffDate;
@@ -1244,13 +1446,17 @@ function ComplianceMatrixContent({
     return set;
   }, [traceRows, activeTracePeriod]);
 
-  const filteredData = useMemo(
-    () =>
-      data.filter((row) =>
-        rowMatchesSavingsSearch(row, search || activeTraceRef, traceMatchedMemberIds)
-      ),
-    [data, search, activeTraceRef, traceMatchedMemberIds]
+  const satkerScopedData = useMemo(
+    () => data.filter((row) => matchesSatkerFilter(row.satker, selectedSatker)),
+    [data, selectedSatker]
   );
+
+  const filteredData = useMemo(() => {
+    const sourceRows = activeTraceRef.trim() ? data : satkerScopedData;
+    return sourceRows.filter((row) =>
+      rowMatchesSavingsSearch(row, search || activeTraceRef, traceMatchedMemberIds)
+    );
+  }, [data, satkerScopedData, search, activeTraceRef, traceMatchedMemberIds]);
 
   const bulkTargetRange = useMemo(
     () => computeBulkCheckTargetMonths(visibleMonths, selectedYear),
@@ -1270,21 +1476,32 @@ function ComplianceMatrixContent({
     [filteredData, bulkCheckTargetType, bulkTargetRange.targetMonths, selectedYear, rateTiers, targets]
   );
 
-  // Reset page when search changes
+  // Reset page when search or satker filter changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, activeTraceRef]);
+  }, [search, activeTraceRef, selectedSatker]);
 
   const totalFiltered = filteredData.length;
   const totalPages = Math.ceil(totalFiltered / itemsPerPage);
   const paginatedData = filteredData.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
-  const ytdCompliance = data.length > 0 
-    ? (data.reduce((acc, row) => acc + row.compliance, 0) / data.length).toFixed(1)
+  const ytdCompliance = satkerScopedData.length > 0 
+    ? (satkerScopedData.reduce((acc, row) => acc + row.compliance, 0) / satkerScopedData.length).toFixed(1)
     : '100';
 
+  const displayedTotalSetoran = useMemo(() => {
+    if (selectedSatker === SATKER_ALL) return totalSetoran;
+    return satkerScopedData.reduce((sum, row) => {
+      const rowPaid = (row.months || []).reduce(
+        (mSum, m) => mSum + (m ? Number(m.w || 0) + Number(m.b || 0) + Number(m.l || 0) : 0),
+        0
+      );
+      return sum + rowPaid;
+    }, 0);
+  }, [selectedSatker, totalSetoran, satkerScopedData]);
+
   const currentMonthColIdx = rollingMonths.length - 1;
-  const membersInArrears = data.filter(row => {
+  const membersInArrears = satkerScopedData.filter(row => {
     if ((row.membership_status || '').toUpperCase() === 'SUSPENDED') return false;
     const currentMonthData = row.months[currentMonthColIdx] ?? row.months[CURRENT_MONTH];
     if (currentMonthData) {
@@ -1676,7 +1893,7 @@ function ComplianceMatrixContent({
           <div className="flex justify-between items-start mb-4">
             <div>
               <p className="text-sm font-medium text-slate-500">Total Setoran Terkumpul ({year})</p>
-              <h3 className="text-2xl font-bold text-slate-800 mt-1">Rp {totalSetoran.toLocaleString('id-ID')}</h3>
+              <h3 className="text-2xl font-bold text-slate-800 mt-1">Rp {displayedTotalSetoran.toLocaleString('id-ID')}</h3>
             </div>
             <div className="p-2 bg-blue-50 rounded-lg">
               <FileSpreadsheet className="w-5 h-5 text-blue-600" />
@@ -1727,6 +1944,28 @@ function ComplianceMatrixContent({
             <option value="wajib">Simpanan Wajib</option>
             <option value="belanja">Simpanan Belanja Bulanan</option>
             <option value="lebaran">Simpanan Hari Raya</option>
+          </select>
+
+          <select
+            data-testid="satker-filter-select"
+            aria-label="Filter Satker"
+            value={selectedSatker}
+            onChange={(e) => setSelectedSatker(e.target.value)}
+            className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-medium focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none text-slate-800"
+          >
+            {satkerSummary.options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+            <option value={SATKER_ALL}>
+              Semua Satker ({satkerSummary.totalCount} Anggota)
+            </option>
+            {satkerSummary.unassignedCount > 0 && (
+              <option value={SATKER_UNASSIGNED}>
+                Belum Diisi Satker ({satkerSummary.unassignedCount})
+              </option>
+            )}
           </select>
 
           <div className="relative flex-1 min-w-[200px]">
@@ -1784,6 +2023,46 @@ function ComplianceMatrixContent({
           >
             <Upload className="w-4 h-4" />
             <span>Impor Matriks Hasil Audit</span>
+          </button>
+
+          {/* Tombol Ekspor Excel Satker */}
+          <button
+            type="button"
+            onClick={async () => {
+              if (filteredData.length === 0) return;
+              setIsExportingSatker(true);
+              try {
+                await exportComplianceBySatkerExcel({
+                  rows: filteredData,
+                  selectedSatker,
+                  selectedYear,
+                  filterType,
+                  visibleMonths,
+                  rollingMonths,
+                });
+                if (feedback?.showToast) {
+                  feedback.showToast('Rekap kepatuhan Satker (.xlsx) berhasil diekspor', 'success');
+                }
+              } catch (err: any) {
+                console.error('Error exporting Satker compliance:', err);
+                if (feedback?.showToast) {
+                  feedback.showToast('Gagal mengekspor rekap Satker: ' + (err?.message || 'Terjadi kesalahan'), 'error');
+                }
+              } finally {
+                setIsExportingSatker(false);
+              }
+            }}
+            disabled={isExportingSatker || filteredData.length === 0}
+            data-testid="export-satker-excel-btn"
+            title="Ekspor rekap matriks kepatuhan sesuai filter Satker yang dipilih"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExportingSatker ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <FileSpreadsheet className="w-4 h-4" />
+            )}
+            <span>Ekspor Excel Satker</span>
           </button>
 
           {/* Tombol Dropdown Ekspor Matriks Periksa (.xlsx) */}
@@ -2070,6 +2349,11 @@ function ComplianceMatrixContent({
                       </button>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
                         <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded font-mono">{row.nrp}</span>
+                        {row.satker && row.satker.trim() !== '' && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                            {row.satker.trim().toUpperCase()}
+                          </span>
+                        )}
                         {(row.membership_status || '').toUpperCase() === 'SUSPENDED' && (
                           <span
                             title={row.suspension_reason || 'Tagihan dibekukan sementara'}

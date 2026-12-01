@@ -33,6 +33,7 @@ import {
   getStoreCreditSummary,
   getStoreCreditLedger,
   exportStoreCreditToExcel,
+  exportStoreCreditBillingBySatkerExcel,
   getActiveStoreCreditPlans,
   syncUnrecordedStoreCreditPaymentsToCashFlow,
   extractParentInvoiceFromNotes,
@@ -42,6 +43,12 @@ import {
   StoreCreditFilter,
   StoreCreditPlanWithSchedules
 } from '../../services/storeCreditLedgerService';
+import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
 import { getSaleDetailByInvoice, SaleDetail } from '../../services/shoppingSavingsLedgerService';
 import { supabase } from '../../lib/supabaseClient';
 import StoreCreditScheduleModal from '../../components/pos/StoreCreditScheduleModal';
@@ -50,6 +57,8 @@ interface MemberOption {
   id: string;
   nama: string;
   nrp: string;
+  satker?: string | null;
+  nomor_referensi?: string | null;
 }
 
 interface LedgerInvoiceGroup {
@@ -59,6 +68,7 @@ interface LedgerInvoiceGroup {
   member_id: string;
   member_name: string;
   member_nrp: string;
+  member_satker?: string | null;
   member_tanggal_lahir?: string | null;
   children: StoreCreditLedgerItem[];
   totalDebit: number;
@@ -144,6 +154,7 @@ export default function BukuBesarBonToko() {
   const defaultMonthRange = getInitialMonthRange();
   const [members, setMembers] = useState<MemberOption[]>([]);
   const [selectedMemberId, setSelectedMemberId] = useState<string>('all');
+  const [selectedSatker, setSelectedSatker] = useState<string>(SATKER_ALL);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'UNPAID' | 'PAID'>('ALL');
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
@@ -153,6 +164,13 @@ export default function BukuBesarBonToko() {
   const [ledgerItems, setLedgerItems] = useState<StoreCreditLedgerItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [isExportingSatkerBill, setIsExportingSatkerBill] = useState<boolean>(false);
+
+  const satkerSummary = useMemo(() => buildSatkerOptions(members), [members]);
+  const memberLookupById = useMemo(
+    () => new Map(members.map((m) => [m.id, m])),
+    [members]
+  );
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -189,10 +207,22 @@ export default function BukuBesarBonToko() {
 
   const fetchMembers = async () => {
     try {
-      const { data, error } = await supabase
+      let { data, error }: { data: any; error: any } = await supabase
         .from('anggota')
-        .select('id, nama, nrp')
+        .select('id, nomor_referensi, nama, nrp, satker')
         .order('nama', { ascending: true });
+
+      if (error && error.message) {
+        const msg = String(error.message).toLowerCase();
+        if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
+          const retry = await supabase
+            .from('anggota')
+            .select('id, nama, nrp')
+            .order('nama', { ascending: true });
+          data = retry.data;
+          error = retry.error;
+        }
+      }
 
       if (error) {
         console.warn('Gagal memuat daftar anggota:', error.message);
@@ -203,7 +233,9 @@ export default function BukuBesarBonToko() {
         (data || []).map((m: any) => ({
           id: m.id,
           nama: m.nama || 'Tanpa Nama',
-          nrp: m.nrp || '-'
+          nrp: m.nrp || '-',
+          satker: m.satker ?? null,
+          nomor_referensi: m.nomor_referensi ?? null,
         }))
       );
     } catch (err: any) {
@@ -279,10 +311,15 @@ export default function BukuBesarBonToko() {
     return ledgerItems.map(item => {
       const derivedPeriod =
         item.period_number ?? extractInstallmentPeriodNumber(item.reference_no, item.notes);
+      const memberMeta = item.member_id ? memberLookupById.get(item.member_id) : undefined;
+      const memberSatker = item.member_satker ?? memberMeta?.satker ?? null;
+      const memberRef = item.member_nomor_referensi ?? memberMeta?.nomor_referensi ?? null;
 
       if (item.source_type === 'sale') {
         return {
           ...item,
+          member_satker: memberSatker,
+          member_nomor_referensi: memberRef,
           parent_invoice_no: item.parent_invoice_no || item.reference_no,
           period_number: derivedPeriod
         };
@@ -316,38 +353,84 @@ export default function BukuBesarBonToko() {
 
       return {
         ...item,
+        member_satker: memberSatker,
+        member_nomor_referensi: memberRef,
         parent_invoice_no: parentInvoice,
         period_number: derivedPeriod
       };
     });
-  }, [ledgerItems, activePlanByMemberId]);
+  }, [ledgerItems, activePlanByMemberId, memberLookupById]);
 
-  // Client-side text search filtering
+  // Client-side Satker & text search filtering
   const filteredItems = useMemo(() => {
-    if (!searchQuery.trim()) return enrichedItems;
+    const hasSearch = Boolean(searchQuery.trim());
     const q = searchQuery.toLowerCase().trim();
     return enrichedItems.filter(item => {
+      if (!matchesSatkerFilter(item.member_satker, selectedSatker)) {
+        return false;
+      }
+      if (!hasSearch) return true;
       return (
         item.member_name.toLowerCase().includes(q) ||
         item.member_nrp.toLowerCase().includes(q) ||
         item.reference_no.toLowerCase().includes(q) ||
+        (item.member_satker && item.member_satker.toLowerCase().includes(q)) ||
         (item.parent_invoice_no && item.parent_invoice_no.toLowerCase().includes(q)) ||
         (item.notes && item.notes.toLowerCase().includes(q)) ||
         (item.cashier_name && item.cashier_name.toLowerCase().includes(q))
       );
     });
-  }, [enrichedItems, searchQuery]);
+  }, [enrichedItems, searchQuery, selectedSatker]);
 
   // Filtered active plans for installment tab
   const filteredPlans = useMemo(() => {
-    if (!searchQuery.trim()) return activePlans;
+    const hasSearch = Boolean(searchQuery.trim());
     const q = searchQuery.toLowerCase().trim();
     return activePlans.filter(p => {
+      const memberMeta = p.member_id ? memberLookupById.get(p.member_id) : undefined;
+      const satkerVal = p.anggota?.satker ?? memberMeta?.satker ?? null;
+      if (!matchesSatkerFilter(satkerVal, selectedSatker)) {
+        return false;
+      }
+      if (!hasSearch) return true;
       const name = p.anggota?.nama?.toLowerCase() || '';
       const nrp = p.anggota?.nrp?.toLowerCase() || '';
       return name.includes(q) || nrp.includes(q);
     });
-  }, [activePlans, searchQuery]);
+  }, [activePlans, searchQuery, selectedSatker, memberLookupById]);
+
+  const displayedSummary = useMemo<StoreCreditSummary>(() => {
+    if (selectedSatker === SATKER_ALL) return summary;
+    const perMember = new Map<string, { debit: number; credit: number }>();
+    let totalCreditSales = 0;
+    let totalPaid = 0;
+    for (const item of filteredItems) {
+      totalCreditSales += Number(item.debit || 0);
+      totalPaid += Number(item.credit || 0);
+      if (item.member_id) {
+        const cur = perMember.get(item.member_id) || { debit: 0, credit: 0 };
+        cur.debit += Number(item.debit || 0);
+        cur.credit += Number(item.credit || 0);
+        perMember.set(item.member_id, cur);
+      }
+    }
+    let outstandingDebt = 0;
+    let activeDebtorCount = 0;
+    for (const val of perMember.values()) {
+      const rem = Math.max(0, val.debit - val.credit);
+      if (rem > 0) {
+        outstandingDebt += rem;
+        activeDebtorCount += 1;
+      }
+    }
+    return {
+      totalCreditSales,
+      totalPaid,
+      outstandingDebt,
+      activeDebtorCount,
+      totalTransactions: filteredItems.length,
+    };
+  }, [selectedSatker, summary, filteredItems]);
 
   // Parent-Child Grouping by Parent Invoice
   const groupedLedger = useMemo<LedgerInvoiceGroup[]>(() => {
@@ -367,6 +450,7 @@ export default function BukuBesarBonToko() {
           member_id: item.member_id,
           member_name: item.member_name,
           member_nrp: item.member_nrp,
+          member_satker: item.member_satker ?? null,
           member_tanggal_lahir: item.member_tanggal_lahir,
           children: [],
           totalDebit: item.debit,
@@ -400,6 +484,7 @@ export default function BukuBesarBonToko() {
               member_id: item.member_id,
               member_name: item.member_name,
               member_nrp: item.member_nrp,
+              member_satker: item.member_satker ?? null,
               member_tanggal_lahir: item.member_tanggal_lahir,
               children: [],
               totalDebit: 0,
@@ -548,6 +633,37 @@ export default function BukuBesarBonToko() {
     }
   };
 
+  // Handle Ekspor Tagihan Bon per Satker (.xlsx)
+  const handleExportSatkerBillingExcel = async () => {
+    if (filteredItems.length === 0 && filteredPlans.length === 0) {
+      showToast('Tidak ada data tagihan bon toko untuk diekspor', 'warning');
+      return;
+    }
+
+    setIsExportingSatkerBill(true);
+    try {
+      const periodLabel =
+        startDate || endDate
+          ? `${startDate || 'Awal'}_sd_${endDate || 'Sekarang'}`
+          : new Date().toISOString().slice(0, 7);
+      const res = await exportStoreCreditBillingBySatkerExcel({
+        items: filteredItems,
+        activePlans: filteredPlans,
+        selectedSatker,
+        periodLabel,
+      });
+      showToast(
+        `Tagihan bon toko Satker berhasil diekspor (${res.exportedCount} anggota)`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('Gagal ekspor tagihan bon per Satker:', err);
+      showToast('Terjadi kesalahan saat mengekspor tagihan bon per Satker', 'error');
+    } finally {
+      setIsExportingSatkerBill(false);
+    }
+  };
+
   // Handle Print
   const handlePrint = () => {
     window.print();
@@ -598,6 +714,7 @@ export default function BukuBesarBonToko() {
 
   const handleShowAll = () => {
     setSelectedMemberId('all');
+    setSelectedSatker(SATKER_ALL);
     setStatusFilter('ALL');
     setStartDate('');
     setEndDate('');
@@ -606,6 +723,7 @@ export default function BukuBesarBonToko() {
 
   const handleResetFilters = () => {
     setSelectedMemberId('all');
+    setSelectedSatker(SATKER_ALL);
     setStatusFilter('ALL');
     setStartDate('');
     setEndDate('');
@@ -665,6 +783,21 @@ export default function BukuBesarBonToko() {
             </button>
 
             <button
+              onClick={handleExportSatkerBillingExcel}
+              disabled={isExportingSatkerBill || isLoading || (filteredItems.length === 0 && filteredPlans.length === 0)}
+              data-testid="export-bon-satker-btn"
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-rose-600 hover:bg-rose-700 active:bg-rose-800 rounded-lg shadow-sm transition-colors disabled:opacity-60"
+              title="Ekspor rekap tagihan bon toko kolektif sesuai filter Satker"
+            >
+              {isExportingSatkerBill ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-4 h-4" />
+              )}
+              <span>Ekspor Tagihan Bon (.xlsx)</span>
+            </button>
+
+            <button
               onClick={handleExportExcel}
               disabled={isExporting || isLoading || filteredItems.length === 0}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 rounded-lg shadow-sm transition-colors disabled:opacity-60"
@@ -712,7 +845,7 @@ export default function BukuBesarBonToko() {
             </div>
             <div className="mt-3">
               <div className="text-2xl font-bold text-rose-700">
-                {formatCurrency(summary.outstandingDebt)}
+                {formatCurrency(displayedSummary.outstandingDebt)}
               </div>
               <p className="text-xs text-gray-500 mt-1">
                 Total piutang bon yang siap dipotong gaji
@@ -732,7 +865,7 @@ export default function BukuBesarBonToko() {
             </div>
             <div className="mt-3">
               <div className="text-2xl font-bold text-emerald-700">
-                {formatCurrency(summary.totalPaid)}
+                {formatCurrency(displayedSummary.totalPaid)}
               </div>
               <p className="text-xs text-gray-500 mt-1">
                 Akumulasi cicilan & pelunasan diterima
@@ -752,7 +885,7 @@ export default function BukuBesarBonToko() {
             </div>
             <div className="mt-3">
               <div className="text-2xl font-bold text-gray-900">
-                {formatCurrency(summary.totalCreditSales)}
+                {formatCurrency(displayedSummary.totalCreditSales)}
               </div>
               <p className="text-xs text-gray-500 mt-1">
                 Akumulasi seluruh belanja bon POS kasir
@@ -772,10 +905,10 @@ export default function BukuBesarBonToko() {
             </div>
             <div className="mt-3">
               <div className="text-2xl font-bold text-indigo-900">
-                {summary.activeDebtorCount} <span className="text-sm font-normal text-gray-500">Anggota</span>
+                {displayedSummary.activeDebtorCount} <span className="text-sm font-normal text-gray-500">Anggota</span>
               </div>
               <p className="text-xs text-gray-500 mt-1">
-                {summary.totalTransactions} transaksi bon & pelunasan
+                {displayedSummary.totalTransactions} transaksi bon & pelunasan
               </p>
             </div>
           </div>
@@ -827,7 +960,36 @@ export default function BukuBesarBonToko() {
             <span>Filter Mutasi Piutang Bon Toko</span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+            {/* Filter 0: Filter Satker */}
+            <div>
+              <label className="block text-xs font-medium text-gray-700 mb-1">
+                Filter Satker
+              </label>
+              <select
+                data-testid="bon-toko-satker-filter"
+                aria-label="Filter Satker"
+                value={selectedSatker}
+                onChange={e => {
+                  setSelectedSatker(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="w-full text-sm border border-gray-300 rounded-lg px-3 py-2 bg-white text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500"
+              >
+                <option value={SATKER_ALL}>Semua Satker ({satkerSummary.totalCount})</option>
+                {satkerSummary.options.map(opt => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {satkerSummary.unassignedCount > 0 && (
+                  <option value={SATKER_UNASSIGNED}>
+                    Belum Diisi Satker ({satkerSummary.unassignedCount})
+                  </option>
+                )}
+              </select>
+            </div>
+
             {/* Filter 1: Pilih Anggota */}
             <div>
               <label className="block text-xs font-medium text-gray-700 mb-1">
@@ -915,7 +1077,7 @@ export default function BukuBesarBonToko() {
               >
                 Semua Riwayat
               </button>
-              {(selectedMemberId !== 'all' || statusFilter !== 'ALL' || startDate || endDate || searchQuery) && (
+              {(selectedMemberId !== 'all' || selectedSatker !== SATKER_ALL || statusFilter !== 'ALL' || startDate || endDate || searchQuery) && (
                 <button
                   type="button"
                   onClick={handleResetFilters}
@@ -1125,7 +1287,14 @@ export default function BukuBesarBonToko() {
 
                           {/* Anggota & Badge Progres */}
                           <td className="px-4 py-3.5">
-                            <div className="font-bold text-gray-900">{group.member_name}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-bold text-gray-900">{group.member_name}</span>
+                              {group.member_satker && group.member_satker.trim() !== '' && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                                  {group.member_satker.trim().toUpperCase()}
+                                </span>
+                              )}
+                            </div>
                             <div className="text-xs text-gray-500">
                               NRP: {group.member_nrp}{' '}
                               {group.member_tanggal_lahir
@@ -1414,8 +1583,15 @@ export default function BukuBesarBonToko() {
 
                         {/* Anggota (NRP & Nama) */}
                         <td className="px-4 py-3.5">
-                          <div className="font-semibold text-gray-900">
-                            {item.member_name}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-gray-900">
+                              {item.member_name}
+                            </span>
+                            {item.member_satker && item.member_satker.trim() !== '' && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                                {item.member_satker.trim().toUpperCase()}
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs text-gray-500">
                             NRP: {item.member_nrp} {item.member_tanggal_lahir ? `| Tgl Lahir: ${formatTanggalLahirWithAge(item.member_tanggal_lahir)}` : ''}
@@ -1698,7 +1874,19 @@ export default function BukuBesarBonToko() {
                         <tr key={plan.id} className="hover:bg-gray-50/75 transition-colors">
                           <td className="py-3 px-4 text-center text-gray-500">{idx + 1}</td>
                           <td className="py-3 px-4">
-                            <div className="font-semibold text-gray-900">{plan.anggota?.nama || 'Anggota'}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-gray-900">{plan.anggota?.nama || 'Anggota'}</span>
+                              {(() => {
+                                const satkerVal =
+                                  plan.anggota?.satker ||
+                                  (plan.member_id ? memberLookupById.get(plan.member_id)?.satker : null);
+                                return satkerVal && satkerVal.trim() !== '' ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                                    {satkerVal.trim().toUpperCase()}
+                                  </span>
+                                ) : null;
+                              })()}
+                            </div>
                             <div className="text-[11px] text-gray-500">
                               NRP: {plan.anggota?.nrp || '-'}
                               {plan.anggota?.tanggal_lahir && ` • Tgl Lahir: ${formatTanggalLahirWithAge(plan.anggota.tanggal_lahir)}`}

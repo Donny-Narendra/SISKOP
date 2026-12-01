@@ -1,10 +1,23 @@
 import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
+import {
+  matchesSatkerFilter,
+  getSatkerFileSlug,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../utils/satkerHelper';
+import {
+  getRateTiers,
+  getMemberLebaranRates,
+  buildSavingsRateResolver,
+  normalizeDepositTypeCode,
+} from './savingsRateService';
 
 export type ReconciliationResult = {
   nomor_referensi?: string;
   nrp: string;
   nama: string;
+  satker?: string | null;
   gaji_pokok?: number | null;
   thp?: number | null;
   take_home_pay: number | null;
@@ -209,16 +222,24 @@ export const buildSalaryReconciliationWorkbook = (members: any[]): ExcelJS.Workb
  * Menghasilkan dan mengunduh template Excel 6 kolom untuk rekonsiliasi gaji & rekening:
  * nomor_referensi, NRP, Nama Lengkap, Nomor Rekening, Gaji Pokok, Angsuran Lain-lain.
  */
-export const downloadSalaryReconciliationTemplate = async (): Promise<boolean> => {
+export const downloadSalaryReconciliationTemplate = async (
+  selectedSatker?: string
+): Promise<boolean> => {
   try {
+    const needsSatkerFilter = Boolean(selectedSatker && selectedSatker !== SATKER_ALL);
+    const templateFields = needsSatkerFilter
+      ? 'id, nomor_referensi, nrp, nama, satker, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain'
+      : 'id, nomor_referensi, nrp, nama, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain';
+
     // 1. Ambil data anggota aktif dari public.anggota urut nama ASC dengan paginasi & fallback kolom
     let { data, error }: { data: any; error: any } = await queryActiveMembersForTemplate(
-      'id, nomor_referensi, nrp, nama, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain'
+      templateFields
     );
 
     if (error && error.message) {
       const msg = error.message.toLowerCase();
       if (
+        msg.includes('satker') ||
         msg.includes('nomor_referensi') ||
         msg.includes('angsuran_lain_lain') ||
         msg.includes('master_thp') ||
@@ -247,8 +268,14 @@ export const downloadSalaryReconciliationTemplate = async (): Promise<boolean> =
       throw error;
     }
 
+    const rawMembers = Array.isArray(data) ? data : [];
+    const filteredMembers =
+      selectedSatker && selectedSatker !== SATKER_ALL
+        ? rawMembers.filter((m: any) => matchesSatkerFilter(m.satker, selectedSatker))
+        : rawMembers;
+
     // 2. Inisialisasi workbook dan worksheet 6 kolom baku
-    const workbook = buildSalaryReconciliationWorkbook(data || []);
+    const workbook = buildSalaryReconciliationWorkbook(filteredMembers);
 
     // 3. Generate dan trigger unduhan file
     const buffer = await workbook.xlsx.writeBuffer();
@@ -259,7 +286,14 @@ export const downloadSalaryReconciliationTemplate = async (): Promise<boolean> =
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `Template_Rekonsiliasi_${new Date().toISOString().split('T')[0]}.xlsx`);
+    const satkerSuffix =
+      selectedSatker && selectedSatker !== SATKER_ALL
+        ? `_${getSatkerFileSlug(selectedSatker)}`
+        : '';
+    link.setAttribute(
+      'download',
+      `Template_Rekonsiliasi${satkerSuffix}_${new Date().toISOString().split('T')[0]}.xlsx`
+    );
     document.body.appendChild(link);
     link.click();
 
@@ -394,10 +428,19 @@ export const parseSalaryReconciliationFile = async (
       const CHUNK_SIZE = 500;
       for (let i = 0; i < uniqueNrps.length; i += CHUNK_SIZE) {
         const chunk = uniqueNrps.slice(i, i + CHUNK_SIZE);
-        const { data, error } = await supabase
+        let { data, error }: { data: any; error: any } = await supabase
           .from('anggota')
-          .select('nrp, nama, bank_account_number')
+          .select('nrp, nama, satker, bank_account_number')
           .in('nrp', chunk);
+
+        if (error && error.message && error.message.toLowerCase().includes('satker')) {
+          const retry = await supabase
+            .from('anggota')
+            .select('nrp, nama, bank_account_number')
+            .in('nrp', chunk);
+          data = retry.data;
+          error = retry.error;
+        }
 
         if (error) {
           throw error;
@@ -421,7 +464,7 @@ export const parseSalaryReconciliationFile = async (
             const fallbackMembers: any[] = [];
             while (hasMore) {
               const table: any = supabase.from('anggota');
-              const selQuery = table?.select?.('nrp, nama, bank_account_number');
+              const selQuery = table?.select?.('nrp, nama, satker, bank_account_number');
               if (!selQuery || typeof selQuery.range !== 'function') break;
               const { data: pageData, error: pageErr } = await selQuery.range(from, from + PAGE_SIZE - 1);
               if (pageErr || !pageData || pageData.length === 0) {
@@ -507,6 +550,7 @@ export const parseSalaryReconciliationFile = async (
             nomor_referensi: excelRow.nomor_referensi || '',
             nrp: canonicalNrp,
             nama: excelRow.nama,
+            satker: dbRow?.satker ?? null,
             gaji_pokok: excelRow.thp,
             thp: excelRow.thp,
             take_home_pay: excelRow.thp,
@@ -748,6 +792,7 @@ export interface MemberSalaryAccountItem {
   nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   bank_account_number?: string | null;
   take_home_pay?: number | null;
@@ -764,6 +809,7 @@ export interface MemberSalaryAccountItem {
 
 const OPTIONAL_MEMBER_SALARY_SELECT_COLS = [
   'nomor_referensi',
+  'satker',
   'salary',
   'angsuran_lain_lain',
   'gaji_pokok',
@@ -791,7 +837,7 @@ export function isFallbackError(error: any): boolean {
  */
 export async function fetchMemberSalaryData(): Promise<MemberSalaryAccountItem[]> {
   try {
-    const baseFields = ['id', 'nomor_referensi', 'nrp', 'nama', 'tanggal_lahir', 'bank_account_number', 'take_home_pay', 'master_thp'];
+    const baseFields = ['id', 'nomor_referensi', 'nrp', 'nama', 'satker', 'tanggal_lahir', 'bank_account_number', 'take_home_pay', 'master_thp'];
     let selectFields = [...baseFields, 'salary', 'angsuran_lain_lain'];
 
     let { data, error }: { data: any; error: any } = await supabase
@@ -849,6 +895,7 @@ export async function fetchMembersSalaryAndAccounts(): Promise<MemberSalaryAccou
         'nomor_referensi',
         'nrp',
         'nama',
+        'satker',
         'tanggal_lahir',
         'bank_account_number',
         'take_home_pay',
@@ -912,4 +959,381 @@ export async function fetchMembersSalaryAndAccounts(): Promise<MemberSalaryAccou
     }
     throw err;
   }
+}
+
+const PAYROLL_FULL_MONTH_NAMES = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+async function fetchAllRowsSafe<T = any>(
+  tableName: string,
+  selectCols: string,
+  filterFn?: (q: any) => any
+): Promise<T[]> {
+  try {
+    const PAGE_SIZE = 1000;
+    let from = 0;
+    let all: T[] = [];
+    let hasMore = true;
+
+    while (hasMore) {
+      const table: any = supabase.from(tableName);
+      if (!table || typeof table.select !== 'function') return [];
+      let q: any = table.select(selectCols);
+      if (filterFn) q = filterFn(q);
+      if (q && typeof q.range === 'function') {
+        const { data, error } = await q.range(from, from + PAGE_SIZE - 1);
+        if (error || !data || data.length === 0) {
+          hasMore = false;
+        } else {
+          all = all.concat(data);
+          from += PAGE_SIZE;
+          if (data.length < PAGE_SIZE) hasMore = false;
+        }
+      } else {
+        const { data, error } = await q;
+        if (!error && Array.isArray(data)) all = data;
+        hasMore = false;
+      }
+    }
+    return all;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Mengekspor daftar tagihan kolektif potong gaji per Satker (.xlsx) untuk periode bulan & tahun terpilih,
+ * mencakup Simpanan Wajib, Simpanan Belanja, Simpanan Lebaran, Angsuran Pinjaman, Tagihan Bon Toko,
+ * dan Tunggakan Gagal Debet beserta kolom Realisasi Terpotong.
+ */
+export async function exportPayrollBillingBySatkerExcel(params: {
+  year: number;
+  month: number;
+  selectedSatker: string;
+  members?: MemberSalaryAccountItem[];
+}): Promise<{ exportedCount: number; totalBill: number }> {
+  const { year, month, selectedSatker, members: providedMembers } = params;
+
+  const baseMembers =
+    providedMembers && providedMembers.length > 0
+      ? providedMembers
+      : await fetchMembersSalaryAndAccounts();
+
+  const targetMembers = baseMembers
+    .filter((m) => {
+      const st = String(m.status || '').toLowerCase();
+      const mst = String(m.membership_status || '').toUpperCase();
+      if (mst === 'RESIGNED' || mst === 'BLOCKED') return false;
+      if (st === 'nonaktif' && mst !== 'SUSPENDED') return false;
+      return matchesSatkerFilter(m.satker, selectedSatker);
+    })
+    .sort((a, b) => String(a.nama || '').localeCompare(String(b.nama || ''), 'id-ID'));
+
+  const [
+    depositTypes,
+    rateTiers,
+    memberLebaranRates,
+    periodDepositTxs,
+    activeLoans,
+    unpaidLoanSchedules,
+    unpaidStoreCreditSchedules,
+    activeStoreCreditPlans,
+    activeFailedDebits,
+  ] = await Promise.all([
+    fetchAllRowsSafe<any>('deposit_types', 'id, code, name, default_amount'),
+    getRateTiers(undefined, false).catch(() => []),
+    getMemberLebaranRates().catch(() => []),
+    fetchAllRowsSafe<any>(
+      'deposit_transactions',
+      'amount, transaction_type, for_year, for_month, member_deposits!inner(member_id, deposit_type_id)',
+      (q) => q.eq('for_year', year).eq('for_month', month).eq('transaction_type', 'deposit')
+    ),
+    fetchAllRowsSafe<any>('loans', 'id, member_id, monthly_installment, angsuran_per_bulan, status', (q) =>
+      q.in('status', ['active', 'approved'])
+    ),
+    fetchAllRowsSafe<any>(
+      'loan_schedules',
+      'loan_id, member_id, due_year, due_month, due_date, total_amount, amount, installment_amount, principal_amount, interest_amount, paid_amount, status',
+      (q) => q.in('status', ['unpaid', 'partial'])
+    ),
+    fetchAllRowsSafe<any>(
+      'store_credit_schedules',
+      'member_id, due_year, due_month, target_amount, paid_amount, status',
+      (q) => q.eq('due_year', year).eq('due_month', month).in('status', ['unpaid', 'partial'])
+    ),
+    fetchAllRowsSafe<any>(
+      'store_credit_installment_plans',
+      'id, member_id, monthly_installment, status',
+      (q) => q.eq('status', 'active')
+    ),
+    fetchAllRowsSafe<any>('failed_debits', 'member_id, remaining_balance, status', (q) =>
+      q.eq('status', 'active')
+    ),
+  ]);
+
+  // 1. Paid savings for (year, month) per member & deposit code
+  const typeCodeById = new Map<string, string>();
+  for (const dt of depositTypes) {
+    typeCodeById.set(dt.id, normalizeDepositTypeCode(dt.code || dt.name));
+  }
+  const rateResolver = buildSavingsRateResolver(rateTiers, depositTypes, memberLebaranRates);
+  const paidSavingsMap = new Map<string, { wajib: number; belanja: number; lebaran: number }>();
+
+  for (const tx of periodDepositTxs) {
+    const md = Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits;
+    const mId = md?.member_id;
+    const tCode = typeCodeById.get(md?.deposit_type_id);
+    if (!mId || !tCode) continue;
+    const cur = paidSavingsMap.get(mId) || { wajib: 0, belanja: 0, lebaran: 0 };
+    const amt = Number(tx.amount || 0);
+    if (tCode === 'WAJIB') cur.wajib += amt;
+    else if (tCode === 'BELANJA') cur.belanja += amt;
+    else if (tCode === 'LEBARAN') cur.lebaran += amt;
+    paidSavingsMap.set(mId, cur);
+  }
+
+  // 2. Loan installments for (year, month)
+  const loanOwnerMap = new Map<string, string>();
+  const loansWithSchedules = new Set<string>();
+  for (const l of activeLoans) {
+    if (l.id && l.member_id) loanOwnerMap.set(l.id, l.member_id);
+  }
+  const loanDueByMember = new Map<string, number>();
+  const ymPrefix = `${year}-${String(month).padStart(2, '0')}`;
+
+  for (const sched of unpaidLoanSchedules) {
+    const ownerId = sched.member_id || loanOwnerMap.get(sched.loan_id);
+    if (!ownerId) continue;
+    if (sched.loan_id) loansWithSchedules.add(sched.loan_id);
+    const sYear = Number(sched.due_year || 0);
+    const sMonth = Number(sched.due_month || 0);
+    const matchesPeriod =
+      (sYear === year && sMonth === month) ||
+      (!sYear && !sMonth && String(sched.due_date || '').startsWith(ymPrefix));
+    if (!matchesPeriod) continue;
+    const expected = Number(
+      sched.total_amount ??
+        sched.amount ??
+        sched.installment_amount ??
+        Number(sched.principal_amount || 0) + Number(sched.interest_amount || 0)
+    );
+    const rem = Math.max(0, expected - Number(sched.paid_amount || 0));
+    if (rem > 0) {
+      loanDueByMember.set(ownerId, (loanDueByMember.get(ownerId) || 0) + rem);
+    }
+  }
+  for (const l of activeLoans) {
+    if (!l.member_id || loansWithSchedules.has(l.id)) continue;
+    const fallbackInst = Number(l.monthly_installment ?? l.angsuran_per_bulan ?? 0);
+    if (fallbackInst > 0) {
+      loanDueByMember.set(l.member_id, (loanDueByMember.get(l.member_id) || 0) + fallbackInst);
+    }
+  }
+
+  // 3. Store credit (Bon Toko) due for (year, month)
+  const bonDueByMember = new Map<string, number>();
+  const bonScheduleMembers = new Set<string>();
+  for (const sc of unpaidStoreCreditSchedules) {
+    if (!sc.member_id) continue;
+    bonScheduleMembers.add(sc.member_id);
+    const rem = Math.max(0, Number(sc.target_amount || 0) - Number(sc.paid_amount || 0));
+    if (rem > 0) {
+      bonDueByMember.set(sc.member_id, (bonDueByMember.get(sc.member_id) || 0) + rem);
+    }
+  }
+  for (const plan of activeStoreCreditPlans) {
+    if (!plan.member_id || bonScheduleMembers.has(plan.member_id)) continue;
+    const inst = Number(plan.monthly_installment || 0);
+    if (inst > 0) {
+      bonDueByMember.set(plan.member_id, (bonDueByMember.get(plan.member_id) || 0) + inst);
+    }
+  }
+
+  // 4. Failed debit arrears (Tunggakan Gagal Debet)
+  const failedDebitByMember = new Map<string, number>();
+  for (const fd of activeFailedDebits) {
+    if (!fd.member_id) continue;
+    const rem = Number(fd.remaining_balance || 0);
+    if (rem > 0) {
+      failedDebitByMember.set(fd.member_id, (failedDebitByMember.get(fd.member_id) || 0) + rem);
+    }
+  }
+
+  // Build Excel workbook
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'SIMKOP';
+  workbook.created = new Date();
+
+  const satkerSlug = getSatkerFileSlug(selectedSatker);
+  const satkerLabel =
+    selectedSatker === SATKER_ALL
+      ? 'Semua Satker'
+      : selectedSatker === SATKER_UNASSIGNED
+      ? 'Belum Diisi Satker'
+      : selectedSatker;
+  const monthName = PAYROLL_FULL_MONTH_NAMES[month - 1] || String(month);
+
+  const ws = workbook.addWorksheet(`Potong Gaji ${satkerSlug}`.slice(0, 31), {
+    views: [{ showGridLines: true }],
+  });
+
+  ws.mergeCells('A1:M1');
+  const titleCell = ws.getCell('A1');
+  titleCell.value = 'DAFTAR TAGIHAN POTONG GAJI ANGGOTA PER SATKER';
+  titleCell.font = { name: 'Arial', size: 13, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  ws.mergeCells('A2:M2');
+  const subCell = ws.getCell('A2');
+  subCell.value = `Satker: ${satkerLabel} | Periode Potong Gaji: ${monthName} ${year}`;
+  subCell.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF475569' } };
+  subCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  const headerRow = ws.getRow(4);
+  headerRow.values = [
+    'No',
+    'No. Ref',
+    'NRP',
+    'Nama Anggota',
+    'Satker',
+    'Simp. Wajib',
+    'Simp. Belanja',
+    'Simp. Lebaran',
+    'Angsuran Pinjaman',
+    'Tagihan Bon Toko',
+    'Tunggakan Gagal Debet',
+    'Total Tagihan Potong Gaji',
+    'Realisasi Terpotong',
+  ];
+  headerRow.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+  });
+
+  let sumW = 0;
+  let sumB = 0;
+  let sumL = 0;
+  let sumLoan = 0;
+  let sumBon = 0;
+  let sumFailedDebit = 0;
+  let grandTotal = 0;
+
+  targetMembers.forEach((m, idx) => {
+    const isSuspended = String(m.membership_status || '').toUpperCase() === 'SUSPENDED';
+    const paid = paidSavingsMap.get(m.id) || { wajib: 0, belanja: 0, lebaran: 0 };
+
+    const dueW = isSuspended
+      ? 0
+      : Math.max(0, rateResolver.getRateForPeriod('WAJIB', year, month) - paid.wajib);
+    const dueB = isSuspended
+      ? 0
+      : Math.max(0, rateResolver.getRateForPeriod('BELANJA', year, month) - paid.belanja);
+    const dueL = isSuspended
+      ? 0
+      : Math.max(0, rateResolver.resolveMemberRate(m.id, 'LEBARAN', year, month) - paid.lebaran);
+
+    const dueLoan = loanDueByMember.get(m.id) || 0;
+    const dueBon = bonDueByMember.get(m.id) || 0;
+    const dueFailedDebit = failedDebitByMember.get(m.id) || 0;
+    const rowTotal = dueW + dueB + dueL + dueLoan + dueBon + dueFailedDebit;
+
+    sumW += dueW;
+    sumB += dueB;
+    sumL += dueL;
+    sumLoan += dueLoan;
+    sumBon += dueBon;
+    sumFailedDebit += dueFailedDebit;
+    grandTotal += rowTotal;
+
+    const excelRow = ws.addRow([
+      idx + 1,
+      String(m.nomor_referensi || '-'),
+      String(m.nrp || '-'),
+      String(m.nama || '-'),
+      String(m.satker || '-').trim().toUpperCase() || '-',
+      dueW,
+      dueB,
+      dueL,
+      dueLoan,
+      dueBon,
+      dueFailedDebit,
+      rowTotal,
+      null,
+    ]);
+
+    excelRow.getCell(2).numFmt = '@';
+    excelRow.getCell(3).numFmt = '@';
+    for (let c = 6; c <= 13; c++) {
+      excelRow.getCell(c).numFmt = '#,##0';
+    }
+  });
+
+  const totalRow = ws.addRow([
+    '',
+    '',
+    '',
+    'TOTAL',
+    `${targetMembers.length} Anggota`,
+    sumW,
+    sumB,
+    sumL,
+    sumLoan,
+    sumBon,
+    sumFailedDebit,
+    grandTotal,
+    null,
+  ]);
+  totalRow.font = { name: 'Arial', size: 10, bold: true };
+  totalRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    cell.border = {
+      top: { style: 'medium', color: { argb: 'FF64748B' } },
+      bottom: { style: 'double', color: { argb: 'FF64748B' } },
+    };
+  });
+  for (let c = 6; c <= 13; c++) {
+    totalRow.getCell(c).numFmt = '#,##0';
+  }
+
+  ws.getColumn(1).width = 6;
+  ws.getColumn(2).width = 16;
+  ws.getColumn(3).width = 16;
+  ws.getColumn(4).width = 28;
+  ws.getColumn(5).width = 18;
+  ws.getColumn(6).width = 15;
+  ws.getColumn(7).width = 15;
+  ws.getColumn(8).width = 15;
+  ws.getColumn(9).width = 18;
+  ws.getColumn(10).width = 18;
+  ws.getColumn(11).width = 20;
+  ws.getColumn(12).width = 22;
+  ws.getColumn(13).width = 20;
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `Tagihan-Potong-Gaji-${satkerSlug}-${year}-${String(month).padStart(2, '0')}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.parentNode?.removeChild(a);
+  window.URL.revokeObjectURL(url);
+
+  return { exportedCount: targetMembers.length, totalBill: grandTotal };
 }

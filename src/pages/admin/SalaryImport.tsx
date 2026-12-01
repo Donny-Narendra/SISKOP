@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, FileSpreadsheet } from 'lucide-react';
 import { downloadSalaryTemplate } from '../../services/salaryTemplateService';
 import {
   parseSalaryReconciliationFile,
@@ -9,8 +9,15 @@ import {
   applySalaryReconciliation,
   fetchMembersSalaryAndAccounts,
   resolveMemberSalary,
+  exportPayrollBillingBySatkerExcel,
   MemberSalaryAccountItem
 } from '../../services/salaryImportService';
+import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
 import { MemberSearchAutocomplete } from '../../components/common/MemberSearchAutocomplete';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -81,6 +88,19 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
   const [pageSize, setPageSize] = useState(10);
   const [isLoadingMembers, setIsLoadingMembers] = useState(false);
 
+  // Filter Satker & Periode Tagihan Kolektif Potong Gaji
+  const nowDate = new Date();
+  const [selectedSatker, setSelectedSatker] = useState<string>(SATKER_ALL);
+  const [billingMonth, setBillingMonth] = useState<number>(nowDate.getMonth() + 1);
+  const [billingYear, setBillingYear] = useState<number>(nowDate.getFullYear());
+  const [isExportingBilling, setIsExportingBilling] = useState<boolean>(false);
+
+  const satkerSummary = useMemo(() => buildSatkerOptions(memberList), [memberList]);
+  const memberSatkerByNrp = useMemo(
+    () => new Map(memberList.map((m) => [String(m.nrp || '').trim(), m.satker || null])),
+    [memberList]
+  );
+
   /**
    * Fungsi pemanggil data master anggota beserta gaji & rekening yang konsisten
    */
@@ -105,7 +125,8 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, pageSize]);
+    setReconCurrentPage(1);
+  }, [searchQuery, pageSize, selectedSatker]);
 
   const normalizeAccount = (acc: string | null) => (acc || '').replace(/[\s-]/g, '');
 
@@ -133,9 +154,29 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
 
   const handleDownloadTemplate = async () => {
     try {
-      await downloadSalaryTemplate();
+      await downloadSalaryTemplate(selectedSatker !== SATKER_ALL ? selectedSatker : undefined);
     } catch (err: any) {
       setErrorMsg('Gagal mengunduh template: ' + err.message);
+    }
+  };
+
+  const handleExportBillingBySatker = async () => {
+    setIsExportingBilling(true);
+    setErrorMsg(null);
+    try {
+      const res = await exportPayrollBillingBySatkerExcel({
+        year: billingYear,
+        month: billingMonth,
+        selectedSatker,
+        members: memberList,
+      });
+      toast.success(`Daftar tagihan potong gaji berhasil diekspor (${res.exportedCount} anggota)`);
+    } catch (err: any) {
+      console.error('Gagal ekspor tagihan potong gaji per Satker:', err);
+      toast.error('Gagal mengekspor daftar tagihan potong gaji');
+      setErrorMsg('Gagal mengekspor daftar tagihan potong gaji: ' + (err?.message || 'Terjadi kesalahan'));
+    } finally {
+      setIsExportingBilling(false);
     }
   };
 
@@ -239,14 +280,18 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
 
   const handleConfirm = handleSaveConfirm;
 
-  // Master anggota pagination & search filtering
+  // Master anggota pagination, Satker & search filtering
   const filteredData = memberList.filter((m) => {
+    if (!matchesSatkerFilter(m.satker, selectedSatker)) {
+      return false;
+    }
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase().trim();
     return (
       (m.nama && m.nama.toLowerCase().includes(q)) ||
       (m.nrp && m.nrp.toLowerCase().includes(q)) ||
-      (m.nomor_referensi && m.nomor_referensi.toLowerCase().includes(q))
+      (m.nomor_referensi && m.nomor_referensi.toLowerCase().includes(q)) ||
+      (m.satker && m.satker.toLowerCase().includes(q))
     );
   });
 
@@ -256,10 +301,20 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
   const endIndex = Math.min(startIndex + pageSize, totalItems);
   const paginatedData = filteredData.slice(startIndex, endIndex);
 
-  // File reconciliation preview pagination
-  const totalReconItems = results.length;
+  // File reconciliation preview Satker filtering & pagination
+  const filteredResults = useMemo(() => {
+    return results.filter((r) => {
+      const satkerVal = r.satker ?? memberSatkerByNrp.get(String(r.nrp || '').trim()) ?? null;
+      return matchesSatkerFilter(satkerVal, selectedSatker);
+    });
+  }, [results, selectedSatker, memberSatkerByNrp]);
+
+  const totalReconItems = filteredResults.length;
   const totalReconPages = Math.ceil(totalReconItems / reconItemsPerPage);
-  const paginatedResults = results.slice((reconCurrentPage - 1) * reconItemsPerPage, reconCurrentPage * reconItemsPerPage);
+  const paginatedResults = filteredResults.slice(
+    (reconCurrentPage - 1) * reconItemsPerPage,
+    reconCurrentPage * reconItemsPerPage
+  );
 
   const isBusy = isParsing || isConfirming || importProgress.active;
   const progressPercentage =
@@ -345,14 +400,109 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
         )}
 
         <div className="p-6 rounded-2xl bg-surface-container-lowest border border-outline-variant/30 space-y-6 shadow-sm">
-          <div className="flex gap-4">
-            <button
-              onClick={handleDownloadTemplate}
-              className="px-6 py-2 rounded-lg bg-primary text-on-primary font-label-lg transition-colors hover:bg-primary/90 flex items-center gap-2"
-            >
-              <span className="material-symbols-outlined">download</span>
-              Unduh Template
-            </button>
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="block text-xs font-medium text-on-surface-variant mb-1">
+                  Filter Satker
+                </label>
+                <select
+                  data-testid="salary-satker-filter"
+                  aria-label="Filter Satker"
+                  value={selectedSatker}
+                  onChange={(e) => setSelectedSatker(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-sm text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  <option value={SATKER_ALL}>Semua Satker ({satkerSummary.totalCount})</option>
+                  {satkerSummary.options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {satkerSummary.unassignedCount > 0 && (
+                    <option value={SATKER_UNASSIGNED}>
+                      Belum Diisi Satker ({satkerSummary.unassignedCount})
+                    </option>
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-on-surface-variant mb-1">
+                  Bulan Tagihan
+                </label>
+                <select
+                  data-testid="salary-billing-month"
+                  aria-label="Bulan Tagihan"
+                  value={billingMonth}
+                  onChange={(e) => setBillingMonth(Number(e.target.value))}
+                  className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-sm text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  {[
+                    'Januari',
+                    'Februari',
+                    'Maret',
+                    'April',
+                    'Mei',
+                    'Juni',
+                    'Juli',
+                    'Agustus',
+                    'September',
+                    'Oktober',
+                    'November',
+                    'Desember',
+                  ].map((mLabel, mIdx) => (
+                    <option key={mIdx + 1} value={mIdx + 1}>
+                      {mLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-on-surface-variant mb-1">
+                  Tahun
+                </label>
+                <select
+                  data-testid="salary-billing-year"
+                  aria-label="Tahun Tagihan"
+                  value={billingYear}
+                  onChange={(e) => setBillingYear(Number(e.target.value))}
+                  className="px-3 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-sm text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  {[nowDate.getFullYear() - 1, nowDate.getFullYear(), nowDate.getFullYear() + 1].map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={handleExportBillingBySatker}
+                disabled={isExportingBilling || isBusy}
+                data-testid="export-payroll-billing-btn"
+                className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-label-lg text-sm transition-colors hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+              >
+                {isExportingBilling ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-4 h-4" />
+                )}
+                <span>Ekspor Tagihan Potong Gaji (.xlsx)</span>
+              </button>
+
+              <button
+                onClick={handleDownloadTemplate}
+                className="px-6 py-2 rounded-lg bg-primary text-on-primary font-label-lg transition-colors hover:bg-primary/90 flex items-center gap-2"
+              >
+                <span className="material-symbols-outlined">download</span>
+                Unduh Template
+              </button>
+            </div>
           </div>
 
           <div className="border-t border-outline-variant/30 pt-6 space-y-4">
@@ -393,7 +543,10 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
         {results.length > 0 && (
           <div className="p-6 rounded-2xl bg-surface-container-lowest border border-outline-variant/30 space-y-6 shadow-sm">
             <div className="flex justify-between items-center">
-              <h3 className="text-title-md font-title-md text-on-surface">Hasil Pengecekan ({results.length} baris)</h3>
+              <h3 className="text-title-md font-title-md text-on-surface">
+                Hasil Pengecekan ({filteredResults.length}
+                {selectedSatker !== SATKER_ALL ? ` dari ${results.length}` : ''} baris)
+              </h3>
               <div className="flex items-center gap-3">
                 <button
                   onClick={async () => {
@@ -442,6 +595,7 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
                     <th className="px-4 py-3 font-medium">No. Referensi</th>
                     <th className="px-4 py-3 font-medium">NRP</th>
                     <th className="px-4 py-3 font-medium">Nama</th>
+                    <th className="px-4 py-3 font-medium">Satker</th>
                     <th className="px-4 py-3 font-medium text-right">Gaji Pokok</th>
                     <th className="px-4 py-3 font-medium text-right">Angsuran Lain-lain</th>
                     <th className="px-4 py-3 font-medium">Rekening Lama</th>
@@ -450,14 +604,25 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
                 </thead>
                 <tbody className="divide-y divide-outline-variant/20">
                   {paginatedResults.map((r, idx) => {
-                    const actualIdx = (reconCurrentPage - 1) * reconItemsPerPage + idx;
+                    const actualIdx = results.indexOf(r);
+                    const rowKey = `${r.nrp}-${actualIdx >= 0 ? actualIdx : idx}`;
+                    const satkerBadge = r.satker ?? memberSatkerByNrp.get(String(r.nrp || '').trim()) ?? null;
                     const previewSalary = r.gaji_pokok ?? r.take_home_pay ?? r.thp;
                     const previewExternalInstallment = Number(r.angsuran_lain_lain ?? 0);
                     return (
-                      <tr key={actualIdx} className="hover:bg-surface-container-lowest/50">
+                      <tr key={rowKey} className="hover:bg-surface-container-lowest/50">
                         <td className="px-4 py-3 font-mono text-xs text-on-surface">{r.nomor_referensi || '-'}</td>
                         <td className="px-4 py-3">{r.nrp}</td>
                         <td className="px-4 py-3">{r.nama}</td>
+                        <td className="px-4 py-3">
+                          {satkerBadge && satkerBadge.trim() !== '' ? (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                              {satkerBadge.trim().toUpperCase()}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-on-surface-variant">-</span>
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-right tabular-nums">
                           {previewSalary !== null && previewSalary !== undefined
                             ? `Rp ${previewSalary.toLocaleString('id-ID')}`
@@ -609,6 +774,7 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
                     <th className="px-4 py-3 font-medium">No. Referensi</th>
                     <th className="px-4 py-3 font-medium">NRP</th>
                     <th className="px-4 py-3 font-medium">Nama Anggota</th>
+                    <th className="px-4 py-3 font-medium">Satker</th>
                     <th className="px-4 py-3 font-medium">Tanggal Lahir</th>
                     <th className="px-4 py-3 font-medium">No. Rekening Bank</th>
                     <th className="px-4 py-3 font-medium text-right">Gaji Pokok (Rp)</th>
@@ -628,6 +794,15 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
                         <td className="px-4 py-3 font-mono text-xs text-on-surface">{row.nomor_referensi || '-'}</td>
                         <td className="px-4 py-3 font-mono text-xs text-on-surface">{row.nrp}</td>
                         <td className="px-4 py-3 font-medium text-on-surface">{row.nama}</td>
+                        <td className="px-4 py-3">
+                          {row.satker && row.satker.trim() !== '' ? (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                              {row.satker.trim().toUpperCase()}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-on-surface-variant">-</span>
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-on-surface-variant">{formatTanggalLahirWithAge(row.tanggal_lahir)}</td>
                         <td className="px-4 py-3 font-mono text-xs text-on-surface">
                           {row.bank_account_number || '-'}

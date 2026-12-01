@@ -216,4 +216,37 @@ describe('SalaryImport Page Integration', () => {
     expect(html).toContain('Anggota Fallback THP');
     expect(html).toContain('Rp 4.500.000');
   });
+
+  it('renders Satker filter dropdown, billing period selectors, Satker badge, and Ekspor Tagihan Potong Gaji (.xlsx) button', () => {
+    const membersWithSatker = [
+      {
+        id: 'm-s1',
+        nrp: '11111',
+        nama: 'Anggota Ngawi',
+        satker: 'NGAWI',
+        tanggal_lahir: null,
+        bank_account_number: '11112222',
+        master_thp: 5000000,
+      },
+      {
+        id: 'm-s2',
+        nrp: '22222',
+        nama: 'Anggota Pitu',
+        satker: 'PITU',
+        tanggal_lahir: null,
+        bank_account_number: '33334444',
+        master_thp: 4500000,
+      },
+    ];
+
+    const html = renderToStaticMarkup(<SalaryImport initialMembers={membersWithSatker} />);
+    expect(html).toContain('data-testid="salary-satker-filter"');
+    expect(html).toContain('data-testid="salary-billing-month"');
+    expect(html).toContain('data-testid="salary-billing-year"');
+    expect(html).toContain('data-testid="export-payroll-billing-btn"');
+    expect(html).toContain('Ekspor Tagihan Potong Gaji (.xlsx)');
+    expect(html).toContain('NGAWI (1 Anggota)');
+    expect(html).toContain('PITU (1 Anggota)');
+    expect(html).toContain('Semua Satker (2)');
+  });
 });

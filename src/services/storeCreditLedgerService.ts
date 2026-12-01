@@ -11,6 +11,7 @@ import {
   incrementCompactRegister,
   isUniqueConstraintError,
 } from '../utils/receiptGenerator';
+import { getSatkerFileSlug, SATKER_ALL, SATKER_UNASSIGNED } from '../utils/satkerHelper';
 
 export interface StoreCreditSummary {
   totalCreditSales: number;   // Total Belanja Bon Kumulatif
@@ -27,6 +28,8 @@ export interface StoreCreditLedgerItem {
   member_id: string;
   member_name: string;
   member_nrp: string;
+  member_satker?: string | null;
+  member_nomor_referensi?: string | null;
   member_tanggal_lahir?: string | null;
   reference_no: string;      // No. Struk POS (INV-...) atau No. Kwitansi (BYR-...)
   sale_id?: string;
@@ -82,8 +85,10 @@ export interface StoreCreditInstallmentPlan {
   updated_at: string;
   anggota?: {
     id?: string;
+    nomor_referensi?: string | null;
     nama?: string;
     nrp?: string;
+    satker?: string | null;
     tanggal_lahir?: string | null;
   };
   schedules?: StoreCreditSchedule[];
@@ -557,17 +562,34 @@ export async function getStoreCreditLedger(
     });
 
     // 4. Kueri profil Anggota
-    const memberMap = new Map<string, { nama: string; nrp: string; tanggal_lahir?: string | null }>();
+    const memberMap = new Map<
+      string,
+      { nama: string; nrp: string; satker?: string | null; nomor_referensi?: string | null; tanggal_lahir?: string | null }
+    >();
     if (memberIdSet.size > 0) {
-      const { data: members } = await supabase
+      const memberIds = Array.from(memberIdSet);
+      let { data: members, error: mErr }: { data: any; error: any } = await supabase
         .from('anggota')
-        .select('id, nama, nrp, tanggal_lahir')
-        .in('id', Array.from(memberIdSet));
+        .select('id, nomor_referensi, nama, nrp, satker, tanggal_lahir')
+        .in('id', memberIds);
+
+      if (mErr && mErr.message) {
+        const msg = String(mErr.message).toLowerCase();
+        if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
+          const retry = await supabase
+            .from('anggota')
+            .select('id, nama, nrp, tanggal_lahir')
+            .in('id', memberIds);
+          members = retry.data;
+        }
+      }
 
       (members || []).forEach((m: any) => {
         memberMap.set(m.id, {
           nama: m.nama || 'Anggota Tanpa Nama',
           nrp: m.nrp || '-',
+          satker: m.satker ?? null,
+          nomor_referensi: m.nomor_referensi ?? null,
           tanggal_lahir: m.tanggal_lahir ?? null
         });
       });
@@ -775,7 +797,13 @@ export async function getStoreCreditLedger(
         }
       }
 
-      const mInfo = memberMap.get(memberId) || { nama: 'Anggota Toko', nrp: '-', tanggal_lahir: null };
+      const mInfo = memberMap.get(memberId) || {
+        nama: 'Anggota Toko',
+        nrp: '-',
+        satker: null,
+        nomor_referensi: null,
+        tanggal_lahir: null
+      };
       const cashierName = (tx.cashier_id && cashierMap.get(tx.cashier_id)) || 'Kasir Toko / Petugas';
 
       // Jika ada unallocated payments di akun anggota, evaluasi status bon terkini
@@ -791,6 +819,8 @@ export async function getStoreCreditLedger(
         member_id: memberId,
         member_name: mInfo.nama,
         member_nrp: mInfo.nrp,
+        member_satker: mInfo.satker ?? null,
+        member_nomor_referensi: mInfo.nomor_referensi ?? null,
         member_tanggal_lahir: mInfo.tanggal_lahir,
         reference_no: tx.reference_no,
         sale_id: tx.sale_id,
@@ -1798,6 +1828,240 @@ export async function exportStoreCreditToExcel(
 }
 
 /**
+ * 6B. Ekspor Rekap Tagihan Bon Toko Kolektif per Satker (.xlsx)
+ */
+export async function exportStoreCreditBillingBySatkerExcel(params: {
+  items: StoreCreditLedgerItem[];
+  activePlans: StoreCreditPlanWithSchedules[];
+  selectedSatker: string;
+  periodLabel?: string;
+}): Promise<{ exportedCount: number; totalRemaining: number }> {
+  const { items, activePlans, selectedSatker, periodLabel } = params;
+
+  interface MemberBonBill {
+    member_id: string;
+    nomor_referensi: string;
+    nrp: string;
+    nama: string;
+    satker: string;
+    totalDebit: number;
+    totalPaid: number;
+    remaining: number;
+    currentDue: number;
+  }
+
+  const memberBillMap = new Map<string, MemberBonBill>();
+
+  for (const item of items) {
+    if (!item.member_id) continue;
+    const existing = memberBillMap.get(item.member_id) || {
+      member_id: item.member_id,
+      nomor_referensi: String(item.member_nomor_referensi || '-'),
+      nrp: String(item.member_nrp || '-'),
+      nama: String(item.member_name || 'Anggota'),
+      satker: String(item.member_satker || '-').trim().toUpperCase() || '-',
+      totalDebit: 0,
+      totalPaid: 0,
+      remaining: 0,
+      currentDue: 0,
+    };
+    existing.totalDebit += Number(item.debit || 0);
+    existing.totalPaid += Number(item.credit || 0);
+    if (existing.nomor_referensi === '-' && item.member_nomor_referensi) {
+      existing.nomor_referensi = item.member_nomor_referensi;
+    }
+    if (existing.satker === '-' && item.member_satker) {
+      existing.satker = item.member_satker.trim().toUpperCase();
+    }
+    memberBillMap.set(item.member_id, existing);
+  }
+
+  const planByMemberId = new Map<string, StoreCreditPlanWithSchedules>();
+  for (const plan of activePlans || []) {
+    if (!plan.member_id) continue;
+    if (!planByMemberId.has(plan.member_id)) {
+      planByMemberId.set(plan.member_id, plan);
+    }
+    if (!memberBillMap.has(plan.member_id)) {
+      const schedules = plan.schedules || [];
+      const totalPlanDebt =
+        schedules.length > 0
+          ? schedules.reduce((acc, s) => acc + Number(s.target_amount || 0), 0)
+          : Number(plan.total_consolidated_debt || 0);
+      const totalPlanPaid =
+        schedules.length > 0
+          ? schedules.reduce((acc, s) => acc + Number(s.paid_amount || 0), 0)
+          : 0;
+      memberBillMap.set(plan.member_id, {
+        member_id: plan.member_id,
+        nomor_referensi: String(plan.anggota?.nomor_referensi || '-'),
+        nrp: String(plan.anggota?.nrp || '-'),
+        nama: String(plan.anggota?.nama || 'Anggota'),
+        satker: String(plan.anggota?.satker || '-').trim().toUpperCase() || '-',
+        totalDebit: totalPlanDebt,
+        totalPaid: totalPlanPaid,
+        remaining: Math.max(0, totalPlanDebt - totalPlanPaid),
+        currentDue: 0,
+      });
+    }
+  }
+
+  const rows: MemberBonBill[] = [];
+  for (const entry of memberBillMap.values()) {
+    entry.remaining = Math.max(0, entry.totalDebit - entry.totalPaid);
+    const plan = planByMemberId.get(entry.member_id);
+    if (plan) {
+      const unpaidSchedule = (plan.schedules || []).find(
+        (s) => s.status !== 'paid' && Number(s.target_amount || 0) > Number(s.paid_amount || 0)
+      );
+      if (unpaidSchedule) {
+        entry.currentDue = Math.max(
+          0,
+          Number(unpaidSchedule.target_amount || 0) - Number(unpaidSchedule.paid_amount || 0)
+        );
+      } else {
+        entry.currentDue = Math.min(Number(plan.monthly_installment || 0), entry.remaining);
+      }
+    } else {
+      entry.currentDue = entry.remaining;
+    }
+
+    if (entry.totalDebit > 0 || entry.remaining > 0 || entry.currentDue > 0) {
+      rows.push(entry);
+    }
+  }
+
+  rows.sort((a, b) => a.nama.localeCompare(b.nama, 'id-ID'));
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'SIMKOP';
+  workbook.created = new Date();
+
+  const satkerSlug = getSatkerFileSlug(selectedSatker);
+  const satkerLabel =
+    selectedSatker === SATKER_ALL
+      ? 'Semua Satker'
+      : selectedSatker === SATKER_UNASSIGNED
+      ? 'Belum Diisi Satker'
+      : selectedSatker;
+  const effectivePeriod = periodLabel || new Date().toISOString().slice(0, 7);
+
+  const ws = workbook.addWorksheet(`Tagihan Bon ${satkerSlug}`.slice(0, 31), {
+    views: [{ showGridLines: true }],
+  });
+
+  ws.mergeCells('A1:I1');
+  const titleCell = ws.getCell('A1');
+  titleCell.value = 'REKAP TAGIHAN BON TOKO ANGGOTA PER SATKER';
+  titleCell.font = { name: 'Arial', size: 13, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  ws.mergeCells('A2:I2');
+  const subCell = ws.getCell('A2');
+  subCell.value = `Satker: ${satkerLabel} | Periode: ${effectivePeriod}`;
+  subCell.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF475569' } };
+  subCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  const headerRow = ws.getRow(4);
+  headerRow.values = [
+    'No',
+    'No. Ref',
+    'NRP',
+    'Nama Anggota',
+    'Satker',
+    'Total Belanja Bon',
+    'Sudah Terbayar',
+    'Sisa Tagihan Bon',
+    'Tagihan Periode Ini',
+  ];
+  headerRow.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBE123C' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+  });
+
+  let sumDebit = 0;
+  let sumPaid = 0;
+  let sumRemaining = 0;
+  let sumCurrentDue = 0;
+
+  rows.forEach((row, idx) => {
+    sumDebit += row.totalDebit;
+    sumPaid += row.totalPaid;
+    sumRemaining += row.remaining;
+    sumCurrentDue += row.currentDue;
+
+    const excelRow = ws.addRow([
+      idx + 1,
+      row.nomor_referensi,
+      row.nrp,
+      row.nama,
+      row.satker,
+      row.totalDebit,
+      row.totalPaid,
+      row.remaining,
+      row.currentDue,
+    ]);
+    excelRow.getCell(2).numFmt = '@';
+    excelRow.getCell(3).numFmt = '@';
+    excelRow.getCell(6).numFmt = '#,##0';
+    excelRow.getCell(7).numFmt = '#,##0';
+    excelRow.getCell(8).numFmt = '#,##0';
+    excelRow.getCell(9).numFmt = '#,##0';
+  });
+
+  const totalRow = ws.addRow([
+    '',
+    '',
+    '',
+    'TOTAL',
+    `${rows.length} Anggota`,
+    sumDebit,
+    sumPaid,
+    sumRemaining,
+    sumCurrentDue,
+  ]);
+  totalRow.font = { name: 'Arial', size: 10, bold: true };
+  totalRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    cell.border = {
+      top: { style: 'medium', color: { argb: 'FF64748B' } },
+      bottom: { style: 'double', color: { argb: 'FF64748B' } },
+    };
+  });
+  totalRow.getCell(6).numFmt = '#,##0';
+  totalRow.getCell(7).numFmt = '#,##0';
+  totalRow.getCell(8).numFmt = '#,##0';
+  totalRow.getCell(9).numFmt = '#,##0';
+
+  ws.getColumn(1).width = 6;
+  ws.getColumn(2).width = 16;
+  ws.getColumn(3).width = 16;
+  ws.getColumn(4).width = 30;
+  ws.getColumn(5).width = 18;
+  ws.getColumn(6).width = 20;
+  ws.getColumn(7).width = 20;
+  ws.getColumn(8).width = 20;
+  ws.getColumn(9).width = 22;
+
+  const safePeriod = String(effectivePeriod).replace(/[^A-Za-z0-9_-]+/g, '-');
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `Tagihan-Bon-Toko-${satkerSlug}-${safePeriod}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.parentNode?.removeChild(a);
+  window.URL.revokeObjectURL(url);
+
+  return { exportedCount: rows.length, totalRemaining: sumRemaining };
+}
+
+/**
  * 7. Mengambil Ringkasan Sisa Saldo Bon Belum Lunas Anggota & Tenor Aktif
  * (Digunakan oleh kasir POS sebelum checkout untuk mencegah double-counting)
  */
@@ -2068,15 +2332,32 @@ export async function createOrTakeoverStoreCreditPlan(
  */
 export async function getActiveStoreCreditPlans(): Promise<StoreCreditPlanWithSchedules[]> {
   try {
-    const { data: plans, error } = await supabase
+    let { data: plans, error } = await supabase
       .from('store_credit_installment_plans')
       .select(`
         *,
-        anggota (id, nama, nrp, tanggal_lahir),
+        anggota (id, nomor_referensi, nama, nrp, satker, tanggal_lahir),
         store_credit_schedules (*)
       `)
       .eq('status', 'active')
       .order('created_at', { ascending: false });
+
+    if (error && error.message) {
+      const msg = String(error.message).toLowerCase();
+      if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
+        const retry = await supabase
+          .from('store_credit_installment_plans')
+          .select(`
+            *,
+            anggota (id, nama, nrp, tanggal_lahir),
+            store_credit_schedules (*)
+          `)
+          .eq('status', 'active')
+          .order('created_at', { ascending: false });
+        plans = retry.data;
+        error = retry.error;
+      }
+    }
 
     if (error) {
       console.warn('Error getActiveStoreCreditPlans:', error.message);

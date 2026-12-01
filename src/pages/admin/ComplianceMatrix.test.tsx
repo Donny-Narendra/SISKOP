@@ -2498,6 +2498,44 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
       expect(highlightMatches).toHaveLength(1);
     });
   });
+
+  describe('Satker Filter & Per-Satker Export', () => {
+    it('auto-selects the most populous Satker as default and displays Satker export button & badges', () => {
+      const makeRow = (id: string, nrp: string, nama: string, satker: string): ComplianceMatrixRow => ({
+        member_id: id,
+        nrp,
+        nama,
+        satker,
+        pokokLunas: true,
+        compliance: 100,
+        balances: { w: 25000, b: 50000, l: 50000 },
+        months: Array(12).fill(null),
+      });
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ComplianceMatrix
+            initialData={[
+              makeRow('m-1', '1001', 'Anggota Pitu Satu', 'PITU'),
+              makeRow('m-2', '1002', 'Anggota Ngawi Satu', 'NGAWI'),
+              makeRow('m-3', '1003', 'Anggota Ngawi Dua', 'NGAWI'),
+            ]}
+          />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('data-testid="satker-filter-select"');
+      expect(html).toContain('data-testid="export-satker-excel-btn"');
+      expect(html).toContain('NGAWI (2 Anggota)');
+      expect(html).toContain('PITU (1 Anggota)');
+      expect(html).toContain('Semua Satker (3 Anggota)');
+      // Most populous Satker (NGAWI) selected by default -> Ngawi rows shown, Pitu row filtered out
+      expect(html).toMatch(/<option[^>]*selected=""[^>]*value="NGAWI"|<option[^>]*value="NGAWI"[^>]*selected=""/);
+      expect(html).toContain('Anggota Ngawi Satu');
+      expect(html).toContain('Anggota Ngawi Dua');
+      expect(html).not.toContain('Anggota Pitu Satu');
+    });
+  });
 });
 
 

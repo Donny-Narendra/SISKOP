@@ -542,8 +542,10 @@ export interface PriorBalanceSummary {
 
 export interface ComplianceMatrixRow {
   member_id: string;
+  nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   status?: string;
   membership_status?: string;
   suspended_at?: string | null;
@@ -750,90 +752,111 @@ export async function getComplianceMatrixData(
   let memberErr: any = null;
 
   try {
-    const memberSelectBuilder: any = supabase
-      .from('anggota')
-      .select('id, nrp, nama, tanggal_lahir, bank_account_number, membership_status, created_at, status, suspended_at, suspension_reason');
+    const runMemberQuery = async (selectCols: string) => {
+      const memberSelectBuilder: any = supabase
+        .from('anggota')
+        .select(selectCols);
 
-    let executed = false;
-    // Gunakan .or(...) di PostgREST agar anggota SUSPENDED (status='nonaktif') tetap termuat bersama anggota aktif,
-    // lalu fallback ke .eq('status', 'aktif') untuk kompatibilitas mock unit test.
-    if (typeof memberSelectBuilder.or === 'function') {
-      const orBuilder = memberSelectBuilder.or('status.eq.aktif,membership_status.in.(ACTIVE,SUSPENDED)');
-      if (orBuilder && typeof orBuilder.lte === 'function') {
-        const lteBuilder = orBuilder.lte('created_at', windowEndIso);
-        if (lteBuilder && typeof lteBuilder.order === 'function') {
-          const resp = await lteBuilder.order('nama', { ascending: true });
-          rawMembers = resp.data || [];
-          memberErr = resp.error;
-          executed = true;
-        } else {
-          const resp = await (lteBuilder || orBuilder);
-          rawMembers = resp.data || [];
-          memberErr = resp.error;
-          executed = true;
-        }
-      } else if (orBuilder && typeof orBuilder.order === 'function') {
-        const resp = await orBuilder.order('nama', { ascending: true });
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-        executed = true;
-      } else if (orBuilder && typeof orBuilder.then === 'function') {
-        const resp = await orBuilder;
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-        executed = true;
-      }
-    }
+      let rows: any[] = [];
+      let err: any = null;
+      let executed = false;
 
-    // Chaining kueri Supabase PostgREST fallback: .eq('status', 'aktif').lte('created_at', windowEndIso).order('nama', { ascending: true })
-    if (!executed && typeof memberSelectBuilder.eq === 'function') {
-      const eqBuilder = memberSelectBuilder.eq('status', 'aktif');
-      if (eqBuilder && typeof eqBuilder.lte === 'function') {
-        const lteBuilder = eqBuilder.lte('created_at', windowEndIso);
-        if (lteBuilder && typeof lteBuilder.order === 'function') {
-          const resp = await lteBuilder.order('nama', { ascending: true });
-          rawMembers = resp.data || [];
-          memberErr = resp.error;
+      // Gunakan .or(...) di PostgREST agar anggota SUSPENDED (status='nonaktif') tetap termuat bersama anggota aktif,
+      // lalu fallback ke .eq('status', 'aktif') untuk kompatibilitas mock unit test.
+      if (typeof memberSelectBuilder.or === 'function') {
+        const orBuilder = memberSelectBuilder.or('status.eq.aktif,membership_status.in.(ACTIVE,SUSPENDED)');
+        if (orBuilder && typeof orBuilder.lte === 'function') {
+          const lteBuilder = orBuilder.lte('created_at', windowEndIso);
+          if (lteBuilder && typeof lteBuilder.order === 'function') {
+            const resp = await lteBuilder.order('nama', { ascending: true });
+            rows = resp.data || [];
+            err = resp.error;
+            executed = true;
+          } else {
+            const resp = await (lteBuilder || orBuilder);
+            rows = resp.data || [];
+            err = resp.error;
+            executed = true;
+          }
+        } else if (orBuilder && typeof orBuilder.order === 'function') {
+          const resp = await orBuilder.order('nama', { ascending: true });
+          rows = resp.data || [];
+          err = resp.error;
           executed = true;
-        } else {
-          const resp = await (lteBuilder || eqBuilder);
-          rawMembers = resp.data || [];
-          memberErr = resp.error;
+        } else if (orBuilder && typeof orBuilder.then === 'function') {
+          const resp = await orBuilder;
+          rows = resp.data || [];
+          err = resp.error;
           executed = true;
         }
-      } else if (eqBuilder && typeof eqBuilder.order === 'function') {
-        const resp = await eqBuilder.order('nama', { ascending: true });
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-        executed = true;
-      } else if (eqBuilder && typeof eqBuilder.then === 'function') {
-        const resp = await eqBuilder;
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-        executed = true;
+      }
+
+      // Chaining kueri Supabase PostgREST fallback: .eq('status', 'aktif').lte('created_at', windowEndIso).order('nama', { ascending: true })
+      if (!executed && typeof memberSelectBuilder.eq === 'function') {
+        const eqBuilder = memberSelectBuilder.eq('status', 'aktif');
+        if (eqBuilder && typeof eqBuilder.lte === 'function') {
+          const lteBuilder = eqBuilder.lte('created_at', windowEndIso);
+          if (lteBuilder && typeof lteBuilder.order === 'function') {
+            const resp = await lteBuilder.order('nama', { ascending: true });
+            rows = resp.data || [];
+            err = resp.error;
+            executed = true;
+          } else {
+            const resp = await (lteBuilder || eqBuilder);
+            rows = resp.data || [];
+            err = resp.error;
+            executed = true;
+          }
+        } else if (eqBuilder && typeof eqBuilder.order === 'function') {
+          const resp = await eqBuilder.order('nama', { ascending: true });
+          rows = resp.data || [];
+          err = resp.error;
+          executed = true;
+        } else if (eqBuilder && typeof eqBuilder.then === 'function') {
+          const resp = await eqBuilder;
+          rows = resp.data || [];
+          err = resp.error;
+          executed = true;
+        }
+      }
+
+      if (!executed) {
+        if (typeof memberSelectBuilder.order === 'function') {
+          const resp = await memberSelectBuilder.order('nama', { ascending: true });
+          rows = resp.data || [];
+          err = resp.error;
+        } else {
+          const resp = await memberSelectBuilder;
+          rows = resp.data || [];
+          err = resp.error;
+        }
+      }
+
+      // Jika filter status di DB mengembalikan data kosong (misal karena status legacy bernilai NULL),
+      // lakukan fallback query tanpa filter status agar data anggota aktif tetap diambil
+      if ((!rows || rows.length === 0) && !err && typeof memberSelectBuilder.order === 'function') {
+        const fallbackResp = await memberSelectBuilder.order('nama', { ascending: true });
+        if (fallbackResp?.data && fallbackResp.data.length > 0) {
+          rows = fallbackResp.data;
+        }
+      }
+
+      return { rows, err };
+    };
+
+    const fullCols = 'id, nomor_referensi, nrp, nama, satker, tanggal_lahir, bank_account_number, membership_status, created_at, status, suspended_at, suspension_reason';
+    const baseCols = 'id, nrp, nama, tanggal_lahir, bank_account_number, membership_status, created_at, status, suspended_at, suspension_reason';
+
+    let result = await runMemberQuery(fullCols);
+    if (result.err && result.err.message) {
+      const msg = String(result.err.message).toLowerCase();
+      if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
+        result = await runMemberQuery(baseCols);
       }
     }
 
-    if (!executed) {
-      if (typeof memberSelectBuilder.order === 'function') {
-        const resp = await memberSelectBuilder.order('nama', { ascending: true });
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-      } else {
-        const resp = await memberSelectBuilder;
-        rawMembers = resp.data || [];
-        memberErr = resp.error;
-      }
-    }
-
-    // Jika filter status di DB mengembalikan data kosong (misal karena status legacy bernilai NULL),
-    // lakukan fallback query tanpa filter status agar data anggota aktif tetap diambil
-    if ((!rawMembers || rawMembers.length === 0) && !memberErr && typeof memberSelectBuilder.order === 'function') {
-      const fallbackResp = await memberSelectBuilder.order('nama', { ascending: true });
-      if (fallbackResp?.data && fallbackResp.data.length > 0) {
-        rawMembers = fallbackResp.data;
-      }
-    }
+    rawMembers = result.rows;
+    memberErr = result.err;
   } catch (err: any) {
     console.error('Error fetching members from anggota for compliance matrix:', err);
     memberErr = err;
@@ -1536,8 +1559,10 @@ export async function getComplianceMatrixData(
 
     return {
       member_id: m.id,
+      nomor_referensi: m.nomor_referensi ?? null,
       nrp: m.nrp,
       nama: m.nama,
+      satker: m.satker ?? null,
       status: m.status,
       membership_status: m.membership_status,
       suspended_at: m.suspended_at ?? null,

@@ -165,4 +165,13 @@ describe('BukuBesarBonToko Page Component', () => {
     expect(html).not.toContain('/admin/loan-matrix');
     expect(html).not.toContain('Matriks Pinjaman');
   });
+
+  it('renders Filter Satker dropdown and Ekspor Tagihan Bon (.xlsx) button', () => {
+    const html = renderToStaticMarkup(<BukuBesarBonToko />);
+
+    expect(html).toContain('data-testid="bon-toko-satker-filter"');
+    expect(html).toContain('Filter Satker');
+    expect(html).toContain('data-testid="export-bon-satker-btn"');
+    expect(html).toContain('Ekspor Tagihan Bon (.xlsx)');
+  });
 });
