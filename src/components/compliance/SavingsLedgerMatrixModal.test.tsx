@@ -175,7 +175,7 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
   });
 
   describe('Static UI Rendering & Header Info', () => {
-    it('renders member profile, tab options, and quick action toolbar', () => {
+    it('renders member profile, tab options, and hides quick action toolbar buttons', () => {
       const html = renderToStaticMarkup(
         <SavingsLedgerMatrixModal
           memberId="m-123"
@@ -200,10 +200,18 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
       expect(html).toContain('Simpanan Belanja');
       expect(html).toContain('Simpanan Lebaran');
 
-      // Quick actions buttons
-      expect(html).toContain('Centang Semua s/d Bulan Ini');
+      // Quick actions toolbar buttons must be hidden (only main page toolbar button remains)
+      const tabAreaStart = html.indexOf('Simpanan Wajib');
+      const tabAreaEnd = html.indexOf('Memuat data matriks');
+      const tabHeaderHtml = html.slice(tabAreaStart, tabAreaEnd);
+      const renderedButtons = html.match(/<button\b[\s\S]*?<\/button>/g) || [];
+
+      expect(tabHeaderHtml).not.toContain('Centang Semua s/d Bulan Ini');
+      expect(tabHeaderHtml).not.toContain('Batal Centang Semua');
+      expect(renderedButtons.some((btn) => btn.includes('Centang Semua s/d Bulan Ini'))).toBe(false);
+      expect(renderedButtons.some((btn) => btn.includes('Batal Centang Semua'))).toBe(false);
       expect(html).not.toContain('Cocokkan Otomatis dengan Saldo Impor');
-      expect(html).toContain('Batal Centang Semua');
+      expect(html).not.toContain('Batal Centang Semua');
 
       // Close button
       expect(html).toContain('Tutup');
@@ -1133,6 +1141,134 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
       expect(htmlBelanja).toContain('800.000');
       expect(htmlBelanja).toContain('1.250.000');
       expect(htmlBelanja).toContain('Sesuai / Seimbang');
+    });
+  });
+
+  describe('Phase 99: Uncheck-Only Checkbox Lock & Guidance Copy', () => {
+    const decodeHtmlEntities = (raw: string) =>
+      raw
+        .replace(/&#x27;/g, "'")
+        .replace(/&#39;/g, "'")
+        .replace(/&quot;/g, '"')
+        .replace(/&amp;/g, '&');
+
+    it.each(['WAJIB', 'BELANJA', 'LEBARAN'] as const)(
+      'locks unchecked month checkboxes (disabled, cursor-not-allowed opacity-50, guidance tooltip) on %s tab',
+      (tab) => {
+        const html = renderToStaticMarkup(
+          <SavingsLedgerMatrixModal
+            memberId="m-phase99"
+            memberNrp="78010234"
+            memberName="Briptu Agus Susanto"
+            joinDate="2024-01-01"
+            onClose={vi.fn()}
+            initialActiveTab={tab}
+            initialLoading={false}
+            initialRateTiers={TEST_RATE_TIERS}
+            initialCutoffDate="2026-03-01"
+            initialCheckedMonths={{ [tab]: ['2026-03'] }}
+            initialMonthAmounts={{ [tab]: { '2026-03': tab === 'WAJIB' ? 200000 : 50000 } }}
+          />
+        );
+
+        const uncheckedInputMatch = html.match(/<input[^>]*data-testid="checkbox-2026-04"[^>]*>/);
+        expect(uncheckedInputMatch).not.toBeNull();
+        const uncheckedTag = decodeHtmlEntities(uncheckedInputMatch![0]);
+
+        expect(uncheckedTag).toContain('disabled=""');
+        expect(uncheckedTag).not.toContain('checked=""');
+        expect(uncheckedTag).toContain('cursor-not-allowed');
+        expect(uncheckedTag).toContain('opacity-50');
+        expect(uncheckedTag).not.toContain('cursor-pointer');
+        expect(uncheckedTag).not.toContain('hover:scale-110');
+        expect(uncheckedTag).toContain(
+          "Penambahan setoran simpanan hanya dapat dilakukan melalui tombol 'Centang Semua s/d Bulan Ini' di halaman utama Matriks Simpanan."
+        );
+      }
+    );
+
+    it('keeps checked month checkboxes (full & partial) enabled for uncheck cancellation and locks immediately when unchecked', () => {
+      const htmlChecked = renderToStaticMarkup(
+        <SavingsLedgerMatrixModal
+          memberId="m-phase99"
+          memberNrp="78010234"
+          memberName="Briptu Agus Susanto"
+          joinDate="2024-01-01"
+          onClose={vi.fn()}
+          initialActiveTab="WAJIB"
+          initialLoading={false}
+          initialRateTiers={TEST_RATE_TIERS}
+          initialCutoffDate="2026-03-01"
+          initialCheckedMonths={{ WAJIB: ['2026-03', '2026-05'] }}
+          initialMonthAmounts={{ WAJIB: { '2026-03': 200000, '2026-05': 60000 } }}
+        />
+      );
+
+      const fullCheckedMatch = htmlChecked.match(/<input[^>]*data-testid="checkbox-2026-03"[^>]*>/);
+      expect(fullCheckedMatch).not.toBeNull();
+      const fullCheckedTag = fullCheckedMatch![0];
+      expect(fullCheckedTag).toContain('checked=""');
+      expect(fullCheckedTag).not.toContain('disabled');
+      expect(fullCheckedTag).toContain('cursor-pointer');
+      expect(fullCheckedTag).toContain('hover:scale-110');
+      expect(fullCheckedTag).not.toContain('cursor-not-allowed');
+      expect(fullCheckedTag).toContain('Tercentang (Mar-26). Klik untuk membatalkan setoran.');
+
+      const partialCheckedMatch = htmlChecked.match(/<input[^>]*data-testid="partial-checkbox-2026-05"[^>]*>/);
+      expect(partialCheckedMatch).not.toBeNull();
+      const partialCheckedTag = partialCheckedMatch![0];
+      expect(partialCheckedTag).toContain('checked=""');
+      expect(partialCheckedTag).not.toContain('disabled');
+      expect(partialCheckedTag).toContain('cursor-pointer');
+      expect(partialCheckedTag).toContain('Parsial: Rp 60.000 dari Rp 200.000. Klik untuk membatalkan setoran.');
+
+      // Setelah bulan Mar-26 dibatalkan (hilang dari checkedMonths), checkbox langsung menjadi disabled
+      const htmlAfterUncheck = renderToStaticMarkup(
+        <SavingsLedgerMatrixModal
+          memberId="m-phase99"
+          memberNrp="78010234"
+          memberName="Briptu Agus Susanto"
+          joinDate="2024-01-01"
+          onClose={vi.fn()}
+          initialActiveTab="WAJIB"
+          initialLoading={false}
+          initialRateTiers={TEST_RATE_TIERS}
+          initialCutoffDate="2026-03-01"
+          initialCheckedMonths={{ WAJIB: ['2026-05'] }}
+          initialMonthAmounts={{ WAJIB: { '2026-05': 60000 } }}
+        />
+      );
+
+      const nowUncheckedMatch = htmlAfterUncheck.match(/<input[^>]*data-testid="checkbox-2026-03"[^>]*>/);
+      expect(nowUncheckedMatch).not.toBeNull();
+      expect(nowUncheckedMatch![0]).toContain('disabled=""');
+      expect(nowUncheckedMatch![0]).toContain('cursor-not-allowed opacity-50');
+    });
+
+    it('renders updated "Klik centang untuk batal bayar" sub-label and footer guidance copy without old labels', () => {
+      const html = renderToStaticMarkup(
+        <SavingsLedgerMatrixModal
+          memberId="m-phase99"
+          memberNrp="78010234"
+          memberName="Briptu Agus Susanto"
+          joinDate="2024-01-01"
+          onClose={vi.fn()}
+          initialActiveTab="WAJIB"
+          initialLoading={false}
+          initialRateTiers={TEST_RATE_TIERS}
+          initialCutoffDate="2026-03-01"
+        />
+      );
+
+      const decodedHtml = decodeHtmlEntities(html);
+      expect(decodedHtml).toContain('Klik centang untuk batal bayar');
+      expect(decodedHtml).not.toContain('Centang jika lunas');
+      expect(decodedHtml).toContain(
+        "Checkbox hanya digunakan untuk membatalkan setoran yang sudah tercatat. Untuk menambah setoran simpanan baru, gunakan tombol 'Centang Semua s/d Bulan Ini' di halaman utama Matriks Simpanan."
+      );
+      expect(decodedHtml).not.toContain(
+        'Perubahan checkbox langsung disimpan secara otomatis ke database (mutasi mutlak per bulan).'
+      );
     });
   });
 });
