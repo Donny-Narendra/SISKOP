@@ -50,6 +50,6 @@ describe('PenarikanSimpanan Page with Navigation Tabs', () => {
     expect(html).toContain('Tanggal Pencairan Lebaran');
 
     // Default active tab should render regular search input
-    expect(html).toContain('Cari NRP atau Nama Anggota...');
+    expect(html).toContain('Cari No. Referensi, NRP, Nama, atau Satker Anggota...');
   });
 });

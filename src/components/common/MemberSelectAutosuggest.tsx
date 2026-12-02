@@ -2,6 +2,11 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Search, X } from 'lucide-react';
 import { extractMemberTHP } from '../../services/memberService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
+import {
+  filterAndRankMembers,
+  formatMemberNoRef,
+  formatMemberSatker,
+} from '../../utils/memberSearchHelper';
 
 export interface MemberAutosuggestOption {
   id: string;
@@ -29,9 +34,6 @@ const MAX_SUGGESTIONS = 20;
 const formatMemberName = (member: MemberAutosuggestOption): string =>
   member.nama || member.name || '';
 
-const normalizeSearchField = (value: unknown): string =>
-  String(value ?? '').trim().toLowerCase();
-
 /**
  * Filters members by No. Referensi, NRP, Nama, or Satker (case-insensitive)
  * and ranks exact/prefix matches on No. Referensi or NRP first.
@@ -41,41 +43,10 @@ export function filterAndSortMemberSuggestions(
   query: string,
   limit = MAX_SUGGESTIONS
 ): MemberAutosuggestOption[] {
-  const q = query.trim().toLowerCase();
-  if (!q) {
+  if (!query.trim()) {
     return members.slice(0, limit);
   }
-
-  const ranked: Array<{ member: MemberAutosuggestOption; rank: number; index: number }> = [];
-
-  members.forEach((member, index) => {
-    const noRef = normalizeSearchField(member.nomor_referensi);
-    const nrp = normalizeSearchField(member.nrp);
-    const nama = normalizeSearchField(formatMemberName(member));
-    const satker = normalizeSearchField(member.satker);
-
-    const matches =
-      noRef.includes(q) ||
-      nrp.includes(q) ||
-      nama.includes(q) ||
-      satker.includes(q);
-
-    if (!matches) return;
-
-    let rank = 3;
-    if (noRef === q || nrp === q) {
-      rank = 0;
-    } else if (noRef.startsWith(q) || nrp.startsWith(q)) {
-      rank = 1;
-    } else if (nama === q || satker === q || nama.startsWith(q) || satker.startsWith(q)) {
-      rank = 2;
-    }
-
-    ranked.push({ member, rank, index });
-  });
-
-  ranked.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index));
-  return ranked.slice(0, limit).map((item) => item.member);
+  return filterAndRankMembers(members, query, limit);
 }
 
 const formatMemberLabel = (member: MemberAutosuggestOption): string => {
@@ -258,13 +229,8 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
               const isSelected = String(member.id) === String(selectedMemberId);
               const thpValue = extractMemberTHP(member);
               const memberName = formatMemberName(member) || '-';
-              const noRefText =
-                member.nomor_referensi !== null &&
-                member.nomor_referensi !== undefined &&
-                String(member.nomor_referensi).trim() !== ''
-                  ? String(member.nomor_referensi).trim()
-                  : '-';
-              const satkerText = member.satker ? String(member.satker).trim() : '';
+              const noRefText = formatMemberNoRef(member.nomor_referensi);
+              const satkerText = formatMemberSatker(member.satker);
 
               return (
                 <li

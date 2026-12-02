@@ -3,6 +3,7 @@ import type { Simpanan } from './depositManagementService';
 import { getActiveSavingsRateTiers } from './savingsRateService';
 import { normalizeName, type InitialSavingsRow } from '../utils/initialSavingsParser';
 import { normalizeSatker } from '../utils/memberMigrationParser';
+import { fetchAllPaginatedSafe } from '../utils/supabasePagination';
 import {
   syncOpeningSavingsBalanceToCashFlow,
   syncInitialSavingsOpeningCashFlow,
@@ -51,6 +52,7 @@ export interface Anggota {
   master_thp?: number;
   take_home_pay?: number;
   bank_account_number?: string;
+  bank_name?: string | null;
   created_at?: string;
 }
 
@@ -930,18 +932,22 @@ export function extractMemberTHP(member: any): number {
  * Mengambil daftar anggota aktif dengan kolom data gaji lengkap untuk keperluan pinjaman.
  */
 export async function getActiveMembersForLoan() {
-  let { data, error } = await supabase
-    .from('anggota')
-    .select('id, nrp, nama, tanggal_lahir, take_home_pay, master_thp, salary, bank_account_number, status, membership_status')
-    .eq('status', 'aktif')
-    .order('nama');
+  let { data, error } = await fetchAllPaginatedSafe(() =>
+    supabase
+      .from('anggota')
+      .select('id, nomor_referensi, nrp, nama, satker, tanggal_lahir, take_home_pay, master_thp, salary, bank_account_number, status, membership_status')
+      .eq('status', 'aktif')
+      .order('nama')
+  );
 
   if (error) {
-    const fallback = await supabase
-      .from('anggota')
-      .select('*')
-      .eq('status', 'aktif')
-      .order('nama');
+    const fallback = await fetchAllPaginatedSafe(() =>
+      supabase
+        .from('anggota')
+        .select('*')
+        .eq('status', 'aktif')
+        .order('nama')
+    );
     data = fallback.data;
   }
 

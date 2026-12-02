@@ -33,6 +33,11 @@ import {
   SetoranPaymentMethod,
 } from '../../services/setoranService';
 import { formatCurrency } from '../../utils/formatCurrency';
+import {
+  filterAndRankMembers,
+  formatMemberNoRef,
+  formatMemberSatker,
+} from '../../utils/memberSearchHelper';
 
 interface FifoPreviewEntry {
   label: string;
@@ -183,16 +188,12 @@ export const SetoranPage: React.FC = () => {
   }, [showToast]);
 
   const filteredMembers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return members.slice(0, 30);
-    return members
-      .filter((m) => {
-        const nama = (m.nama || '').toLowerCase();
-        const nrp = (m.nrp || '').toLowerCase();
-        return nama.includes(q) || nrp.includes(q);
-      })
-      .slice(0, 30);
-  }, [members, searchQuery]);
+    const isShowingSelectedLabel =
+      selectedMember !== null &&
+      searchQuery === `${selectedMember.nama} (${selectedMember.nrp})`;
+    const effectiveQuery = isShowingSelectedLabel ? '' : searchQuery;
+    return filterAndRankMembers(members, effectiveQuery, 30);
+  }, [members, searchQuery, selectedMember]);
 
   const loadMemberBills = useCallback(
     async (member: Anggota, year: number, month: number) => {
@@ -371,7 +372,7 @@ export const SetoranPage: React.FC = () => {
             {/* Searchable Member Selector */}
             <div ref={memberDropdownRef} className="lg:col-span-7 relative">
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                Cari &amp; Pilih Anggota (Nama / NRP)
+                Cari &amp; Pilih Anggota (No. Ref / NRP / Nama / Satker)
               </label>
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -389,7 +390,7 @@ export const SetoranPage: React.FC = () => {
                   placeholder={
                     loadingMembers
                       ? 'Memuat daftar anggota...'
-                      : 'Ketik nama atau NRP anggota...'
+                      : 'Cari No. Referensi, NRP, Nama, atau Satker Anggota...'
                   }
                   className="w-full pl-10 pr-24 py-2.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
                 />
@@ -415,29 +416,49 @@ export const SetoranPage: React.FC = () => {
                       Tidak ada anggota yang cocok dengan &ldquo;{searchQuery}&rdquo;.
                     </div>
                   ) : (
-                    filteredMembers.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => handleSelectMember(m)}
-                        className={`w-full text-left px-4 py-2.5 hover:bg-emerald-50 transition-colors flex items-center justify-between gap-3 cursor-pointer ${
-                          selectedMember?.id === m.id ? 'bg-emerald-50/80' : ''
-                        }`}
-                      >
-                        <div>
-                          <div className="text-sm font-bold text-slate-900">
-                            {m.nama}
+                    filteredMembers.map((m) => {
+                      const noRefText = formatMemberNoRef(m.nomor_referensi);
+                      const satkerText = formatMemberSatker(m.satker);
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => handleSelectMember(m)}
+                          className={`w-full text-left px-4 py-2.5 hover:bg-emerald-50 transition-colors flex items-center justify-between gap-3 cursor-pointer ${
+                            selectedMember?.id === m.id ? 'bg-emerald-50/80' : ''
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                                No. Ref: {noRefText}
+                              </span>
+                              <span className="text-sm font-bold text-slate-900 truncate">
+                                {m.nama}
+                              </span>
+                              {satkerText && (
+                                <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                                  {satkerText}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 mt-1 flex-wrap text-xs text-slate-500">
+                              <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                                NRP: {m.nrp || '-'}
+                              </span>
+                              {m.tanggal_lahir && (
+                                <span>
+                                  Tgl Lahir: {formatTanggalLahirWithAge(m.tanggal_lahir)}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-500">
-                            NRP: <span className="font-mono">{m.nrp}</span>
-                            {m.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(m.tanggal_lahir)}` : ''}
-                          </div>
-                        </div>
-                        <span className="text-xs font-semibold text-emerald-700 shrink-0">
-                          Pilih
-                        </span>
-                      </button>
-                    ))
+                          <span className="text-xs font-semibold text-emerald-700 shrink-0">
+                            Pilih
+                          </span>
+                        </button>
+                      );
+                    })
                   )}
                 </div>
               ) : null}
@@ -541,9 +562,25 @@ export const SetoranPage: React.FC = () => {
                 <div className="text-base font-extrabold text-slate-900 mt-1 truncate">
                   {billingSummary.member.nama}
                 </div>
-                <div className="text-xs text-slate-500 font-mono mt-0.5">
-                  NRP: {billingSummary.member.nrp}
-                  {billingSummary.member.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(billingSummary.member.tanggal_lahir)}` : ''}
+                <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                  <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                    No. Ref: {formatMemberNoRef(selectedMember.nomor_referensi)}
+                  </span>
+                  {formatMemberSatker(selectedMember.satker) && (
+                    <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                      {formatMemberSatker(selectedMember.satker)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 mt-1.5">
+                  <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                    NRP: {billingSummary.member.nrp || '-'}
+                  </span>
+                  {billingSummary.member.tanggal_lahir ? (
+                    <span>
+                      Tgl Lahir: {formatTanggalLahirWithAge(billingSummary.member.tanggal_lahir)}
+                    </span>
+                  ) : null}
                 </div>
               </div>
 

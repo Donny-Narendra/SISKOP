@@ -1,31 +1,41 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
 import { supabase } from '../../../lib/supabaseClient';
-import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar } from 'lucide-react';
+import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
 import { bulkWithdrawalService } from '../../../services/bulkWithdrawalService';
+import { getAnggota } from '../../../services/koperasiService';
 import WithdrawalReceiptModal from '../../../components/withdrawal/WithdrawalReceiptModal';
 import BulkLebaranTab from './BulkLebaranTab';
 import LebaranDatesTab from './LebaranDatesTab';
 import { formatTanggalLahirWithAge } from '../../../utils/dateUtils';
 import { generateNextCompactRegister } from '../../../utils/receiptGenerator';
+import {
+  filterAndRankMembers,
+  formatMemberNoRef,
+  formatMemberSatker,
+} from '../../../utils/memberSearchHelper';
 
 interface Anggota {
   id: string;
+  nomor_referensi?: string | number | null;
   nama: string;
   nrp: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   bank_account_number?: string;
-  bank_name?: string;
+  bank_name?: string | null;
 }
 
 export default function PenarikanSimpanan() {
   const [activeTab, setActiveTab] = useState<'regular' | 'bulk_lebaran' | 'lebaran_dates'>('regular');
   const [cyclesCount, setCyclesCount] = useState<number>(0);
+  const [members, setMembers] = useState<Anggota[]>([]);
+  const [isLoadingMembers, setIsLoadingMembers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [isSearching, setIsSearching] = useState(false);
-  const [searchResults, setSearchResults] = useState<Anggota[]>([]);
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [selectedAnggota, setSelectedAnggota] = useState<Anggota | null>(null);
+  const memberDropdownRef = useRef<HTMLDivElement | null>(null);
   
   const [withdrawableSavings, setWithdrawableSavings] = useState<WithdrawableDeposit[]>([]);
   const [lockedSavings, setLockedSavings] = useState<LockedDeposit[]>([]);
@@ -57,46 +67,62 @@ export default function PenarikanSimpanan() {
   }, []);
 
   useEffect(() => {
-    if (searchQuery.length >= 3) {
-      const delayDebounceFn = setTimeout(() => {
-        searchAnggota();
-      }, 500);
-      return () => clearTimeout(delayDebounceFn);
-    } else {
-      setSearchResults([]);
-    }
-  }, [searchQuery]);
-
-  const searchAnggota = async () => {
-    setIsSearching(true);
-    try {
-      const { data, error } = await supabase
-        .from('anggota')
-        .select('id, nama, nrp, tanggal_lahir, bank_account_number, status, membership_status')
-        .eq('status', 'aktif')
-        .or(`nama.ilike.%${searchQuery}%,nrp.ilike.%${searchQuery}%`)
-        .limit(10);
-
-      if (error) throw error;
-      const activeOnly = (data || [])
-        .filter(
+    let active = true;
+    const loadActiveMembers = async () => {
+      setIsLoadingMembers(true);
+      try {
+        const anggotaList = await getAnggota();
+        if (!active) return;
+        const activeOnly = (anggotaList || []).filter(
           (m: any) =>
             (!m.status || String(m.status).toLowerCase() === 'aktif') &&
             (!m.membership_status || String(m.membership_status).toUpperCase() === 'ACTIVE')
-        )
-        .slice(0, 5);
-      setSearchResults(activeOnly);
-    } catch (err) {
-      console.error('Error searching anggota:', err);
-    } finally {
-      setIsSearching(false);
-    }
-  };
+        );
+        setMembers(activeOnly);
+      } catch (err) {
+        console.error('Error loading anggota:', err);
+      } finally {
+        if (active) setIsLoadingMembers(false);
+      }
+    };
+
+    loadActiveMembers();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        memberDropdownRef.current &&
+        !memberDropdownRef.current.contains(event.target as Node)
+      ) {
+        setIsDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  const searchResults = useMemo(
+    () => filterAndRankMembers(members, searchQuery, 20),
+    [members, searchQuery]
+  );
 
   const handleSelectAnggota = async (anggota: Anggota) => {
     setSelectedAnggota(anggota);
     setSearchQuery('');
-    setSearchResults([]);
+    setIsDropdownOpen(false);
     
     setIsLoadingSavings(true);
     try {
@@ -269,38 +295,90 @@ export default function PenarikanSimpanan() {
         {activeTab === 'regular' ? (
           <div className="space-y-6">
             {/* Search Bar */}
-            <div className="relative z-10 max-w-2xl">
+            <div ref={memberDropdownRef} className="relative z-10 max-w-2xl">
               <div className="relative flex items-center">
-                <Search className="absolute left-4 text-slate-400 w-5 h-5" />
+                <Search className="absolute left-4 text-slate-400 w-5 h-5 pointer-events-none" />
                 <input
                   type="text"
-                  placeholder="Cari NRP atau Nama Anggota..."
+                  placeholder={
+                    isLoadingMembers
+                      ? 'Memuat daftar anggota...'
+                      : 'Cari No. Referensi, NRP, Nama, atau Satker Anggota...'
+                  }
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-12 pr-4 py-3 bg-white border border-slate-200 rounded-xl shadow-sm focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
+                  onFocus={() => setIsDropdownOpen(true)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setIsDropdownOpen(true);
+                  }}
+                  className="w-full pl-12 pr-10 py-3 bg-white border border-slate-200 rounded-xl shadow-sm focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
                 />
-                {isSearching && (
+                {isLoadingMembers ? (
                   <div className="absolute right-4 w-5 h-5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-                )}
+                ) : searchQuery ? (
+                  <button
+                    type="button"
+                    aria-label="Hapus pencarian anggota"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setIsDropdownOpen(true);
+                    }}
+                    className="absolute right-3 p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                ) : null}
               </div>
-              
-              {searchResults.length > 0 && (
-                <div className="absolute top-full left-0 w-full mt-2 bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
-                  {searchResults.map((anggota) => (
-                    <button
-                      key={anggota.id}
-                      onClick={() => handleSelectAnggota(anggota)}
-                      className="w-full flex items-center justify-between px-4 py-3 hover:bg-slate-50 transition-colors border-b border-slate-100 last:border-0 text-left"
-                    >
-                      <div>
-                        <div className="font-medium text-slate-800">{anggota.nama}</div>
-                        <div className="text-sm text-slate-500">
-                          {anggota.nrp}{anggota.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(anggota.tanggal_lahir)}` : ''}
-                        </div>
-                      </div>
-                      <ArrowRight className="w-4 h-4 text-slate-400" />
-                    </button>
-                  ))}
+
+              {isDropdownOpen && !isLoadingMembers && (
+                <div className="absolute top-full left-0 w-full mt-2 bg-white border border-slate-200 rounded-xl shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100">
+                  {searchResults.length === 0 ? (
+                    <div className="px-4 py-3 text-sm text-slate-500 text-center">
+                      {searchQuery.trim()
+                        ? `Anggota dengan kata kunci '${searchQuery.trim()}' tidak ditemukan.`
+                        : 'Belum ada data anggota aktif.'}
+                    </div>
+                  ) : (
+                    searchResults.map((anggota) => {
+                      const noRefText = formatMemberNoRef(anggota.nomor_referensi);
+                      const satkerText = formatMemberSatker(anggota.satker);
+                      return (
+                        <button
+                          key={anggota.id}
+                          type="button"
+                          onClick={() => handleSelectAnggota(anggota)}
+                          className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                                No. Ref: {noRefText}
+                              </span>
+                              <span className="font-semibold text-slate-800 truncate">
+                                {anggota.nama}
+                              </span>
+                              {satkerText && (
+                                <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                                  {satkerText}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 mt-1 flex-wrap text-xs text-slate-500">
+                              <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                                NRP: {anggota.nrp || '-'}
+                              </span>
+                              {anggota.tanggal_lahir && (
+                                <span>
+                                  Tgl Lahir: {formatTanggalLahirWithAge(anggota.tanggal_lahir)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               )}
             </div>
@@ -311,14 +389,31 @@ export default function PenarikanSimpanan() {
                 {/* Member Profile Card */}
                 <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center font-bold text-xl">
+                    <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center font-bold text-xl shrink-0">
                       {selectedAnggota.nama.charAt(0)}
                     </div>
                     <div>
                       <h2 className="text-xl font-bold text-slate-800">{selectedAnggota.nama}</h2>
-                      <p className="text-slate-500">
-                        {selectedAnggota.nrp}{selectedAnggota.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(selectedAnggota.tanggal_lahir)}` : ''}
-                      </p>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                        <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                          No. Ref: {formatMemberNoRef(selectedAnggota.nomor_referensi)}
+                        </span>
+                        {formatMemberSatker(selectedAnggota.satker) && (
+                          <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                            {formatMemberSatker(selectedAnggota.satker)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap text-sm text-slate-500 mt-1.5">
+                        <span className="font-mono text-xs bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                          NRP: {selectedAnggota.nrp || '-'}
+                        </span>
+                        {selectedAnggota.tanggal_lahir ? (
+                          <span className="text-xs">
+                            Tgl Lahir: {formatTanggalLahirWithAge(selectedAnggota.tanggal_lahir)}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                   <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 flex items-center gap-3">
