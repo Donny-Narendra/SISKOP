@@ -12,9 +12,14 @@ import {
   AlertCircle,
   Wallet,
   Archive,
+  BookOpen,
 } from 'lucide-react';
 import StatusBadge from '../../components/ui/StatusBadge';
 import { useFeedback } from '../../context/FeedbackContext';
+import CashFlowReferenceModal, {
+  type CashFlowReferenceModalItem,
+} from '../../components/finance/CashFlowReferenceModal';
+import { findAllCashFlowsByLoan } from '../../services/cashFlowAuditService';
 import {
   extractYearMonthFromDate,
   getEffectivePeriodDateIso,
@@ -23,6 +28,21 @@ import {
 
 const DEFAULT_CASHFLOW_AUDIT_NOTE = 'Pelunasan Audit Termin Lampau';
 const DEFAULT_HISTORY_AUDIT_NOTE = 'Pelunasan Histori / Audit';
+const JOURNAL_ELIGIBLE_LOAN_STATUSES = new Set([
+  'active',
+  'approved',
+  'berjalan',
+  'disbursed',
+  'completed',
+  'paid_off',
+  'lunas',
+  'paid',
+]);
+
+export function isLoanJournalEligibleStatus(status?: string | null): boolean {
+  const normalized = String(status || '').trim().toLowerCase();
+  return JOURNAL_ELIGIBLE_LOAN_STATUSES.has(normalized);
+}
 
 export function getScheduleRemainingAmount(item: any): number {
   return Math.max(
@@ -501,26 +521,46 @@ function PaymentModal({
   );
 }
 
-export default function DetailPinjaman() {
+export interface DetailPinjamanProps {
+  /** Optional preloaded loan for deterministic SSR unit testing */
+  initialPinjaman?: any;
+  /** Optional preloaded schedules for deterministic SSR unit testing */
+  initialSchedules?: any[];
+}
+
+export default function DetailPinjaman({
+  initialPinjaman = null,
+  initialSchedules = [],
+}: DetailPinjamanProps = {}) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { showToast } = useFeedback();
 
-  const [pinjaman, setPinjaman] = useState<any>(null);
-  const [schedules, setSchedules] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [pinjaman, setPinjaman] = useState<any>(initialPinjaman);
+  const [schedules, setSchedules] = useState<any[]>(initialSchedules);
+  const [loading, setLoading] = useState(!initialPinjaman);
   const [error, setError] = useState<string | null>(null);
 
   const [activePayment, setActivePayment] = useState<any | null>(null);
   const [selectedInstallmentIds, setSelectedInstallmentIds] = useState<string[]>([]);
   const [isBulkSettleModalOpen, setIsBulkSettleModalOpen] = useState<boolean>(false);
   const [rangeSelectValue, setRangeSelectValue] = useState<string>('');
+  const [journalModalItem, setJournalModalItem] = useState<CashFlowReferenceModalItem | null>(null);
+  const [journalRelatedItems, setJournalRelatedItems] = useState<CashFlowReferenceModalItem[]>([]);
+  const [journalContractLabel, setJournalContractLabel] = useState<string>('');
+  const [loadingJournal, setLoadingJournal] = useState<boolean>(false);
 
   useEffect(() => {
+    if (initialPinjaman) {
+      setPinjaman(initialPinjaman);
+      setSchedules(initialSchedules);
+      setLoading(false);
+      return;
+    }
     if (id) {
       loadData(id);
     }
-  }, [id]);
+  }, [id, initialPinjaman, initialSchedules]);
 
   const loadData = async (loanId: string) => {
     try {
@@ -659,6 +699,36 @@ export default function DetailPinjaman() {
     await loadData(id);
   };
 
+  const handleOpenLoanJournal = async () => {
+    const loanId = String(pinjaman?.id || id || '');
+    const loanNumber = String(pinjaman?.loan_number || '');
+    const memberNrp = String(pinjaman?.anggota?.nrp || pinjaman?.anggota?.no_anggota || '');
+    if ((!loanId && !loanNumber) || loadingJournal) return;
+
+    setLoadingJournal(true);
+    try {
+      const rows = await findAllCashFlowsByLoan({
+        loanId: loanId || undefined,
+        loanNumber: loanNumber || undefined,
+        memberNrp: memberNrp || undefined,
+      });
+      if (rows.length > 0) {
+        setJournalRelatedItems(rows);
+        setJournalContractLabel(loanNumber);
+        setJournalModalItem(rows[0]);
+      } else {
+        showToast(
+          'Belum ada bukti jurnal kas tercatat untuk kontrak pinjaman ini (kemungkinan saldo migrasi pra-sistem).',
+          'info'
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memuat bukti jurnal kas pinjaman.', 'error');
+    } finally {
+      setLoadingJournal(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex justify-center items-center h-64">
@@ -688,20 +758,46 @@ export default function DetailPinjaman() {
   return (
     <AdminLayout>
       <div className="space-y-6">
-        <div className="flex items-center gap-4">
-          <button 
-            onClick={() => navigate(-1)}
-            className="p-2 hover:bg-gray-100 rounded-full transition-colors"
-            title="Kembali"
-          >
-            <ArrowLeft className="w-5 h-5 text-gray-600" />
-          </button>
-          <div>
-            <h1 className="text-2xl font-bold text-gray-900">Detail Pinjaman</h1>
-            <p className="text-gray-500">
-              {pinjaman.anggota?.nama} ({pinjaman.anggota?.no_anggota || pinjaman.anggota?.nrp})
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <button
+              onClick={() => navigate(-1)}
+              className="p-2 hover:bg-gray-100 rounded-full transition-colors"
+              title="Kembali"
+            >
+              <ArrowLeft className="w-5 h-5 text-gray-600" />
+            </button>
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-2xl font-bold text-gray-900">Detail Pinjaman</h1>
+                {pinjaman.loan_number && (
+                  <span className="px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-mono text-xs font-semibold">
+                    {pinjaman.loan_number}
+                  </span>
+                )}
+              </div>
+              <p className="text-gray-500">
+                {pinjaman.anggota?.nama} ({pinjaman.anggota?.no_anggota || pinjaman.anggota?.nrp})
+              </p>
+            </div>
           </div>
+
+          {isLoanJournalEligibleStatus(pinjaman.status) && (
+            <button
+              type="button"
+              data-testid="btn-open-loan-journal"
+              onClick={handleOpenLoanJournal}
+              disabled={loadingJournal}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {loadingJournal ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <BookOpen className="w-4 h-4" />
+              )}
+              <span>Buka Bukti Jurnal &amp; Buku Pembantu</span>
+            </button>
+          )}
         </div>
 
         {/* Ringkasan Card */}
@@ -967,6 +1063,17 @@ export default function DetailPinjaman() {
         loanNumber={pinjaman.loan_number}
         memberName={pinjaman.anggota?.nama}
         onConfirm={handleBulkSettleConfirm}
+      />
+
+      <CashFlowReferenceModal
+        cashFlowItem={journalModalItem}
+        relatedCashFlows={journalRelatedItems}
+        contractLabel={journalContractLabel}
+        onClose={() => {
+          setJournalModalItem(null);
+          setJournalRelatedItems([]);
+          setJournalContractLabel('');
+        }}
       />
     </AdminLayout>
   );

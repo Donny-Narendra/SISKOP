@@ -22,7 +22,10 @@ import {
   Layers,
   RotateCcw,
   ExternalLink,
+  Download,
 } from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import {
   getCashFlowReferenceBreakdown,
   isLoanDisbursementCategory,
@@ -30,6 +33,14 @@ import {
   isMemberDepositBatchCategory,
   type CashFlowReferenceBreakdown,
 } from '../../services/cashFlowAuditService';
+import {
+  buildCashFlowJournalEntry,
+  buildLoanVoucherJournal,
+  extractTopupCompensationLoanNumbers,
+  extractTopupDisbursementDetails,
+  type DoubleEntryVoucher,
+  type JournalLineItem,
+} from '../../utils/journalAccountMapper';
 import { formatTanggalLahir, formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
   formatPosPaymentSchemeLabel,
@@ -51,6 +62,7 @@ export interface CashFlowReferenceModalItem {
   reference_id?: string | null;
   direction?: 'in' | 'out';
   created_at?: string;
+  isOpeningRow?: boolean;
 }
 
 export interface CashFlowReferenceModalProps {
@@ -253,6 +265,499 @@ const getDepositTypeBadgeClass = (code?: string | null): string => {
   return 'bg-slate-100 text-slate-700 border-slate-200';
 };
 
+const getJournalLineDescription = (
+  line: JournalLineItem,
+  voucher: DoubleEntryVoucher,
+  item: CashFlowReferenceModalItem,
+  breakdown: CashFlowReferenceBreakdown | null
+): string => {
+  if (line.note) return line.note;
+
+  const accountLower = line.accountName.toLowerCase();
+  if (accountLower.startsWith('kas brankas')) {
+    if (line.side === 'DEBET') {
+      return 'Penerimaan kas masuk ke brankas koperasi';
+    }
+    if (accountLower.includes('pencairan bersih')) {
+      return 'Kas bersih diserahkan kepada peminjam';
+    }
+    return 'Pengeluaran kas keluar dari brankas koperasi';
+  }
+
+  if (
+    accountLower.includes('lunas kompensasi') ||
+    (voucher.title?.toLowerCase().includes('top-up') &&
+      accountLower.includes('piutang pinjaman lama'))
+  ) {
+    return 'Pelunasan sisa pinjaman lama via kompensasi top-up';
+  }
+
+  if (
+    accountLower.includes('piutang pinjaman baru') ||
+    accountLower.includes('potongan pencairan pinjaman baru')
+  ) {
+    return 'Pengakuan / kompensasi pokok pinjaman baru';
+  }
+
+  return sanitizePosTerminology(
+    breakdown?.journal?.description || item.deskripsi || voucher.title || '-'
+  );
+};
+
+const buildSubsidiarySummaryRows = (
+  breakdown: CashFlowReferenceBreakdown | null
+): Array<[string, string]> => {
+  if (!breakdown) return [];
+
+  switch (breakdown.kind) {
+    case 'loan_disbursement': {
+      const ld = breakdown.loanDisbursement;
+      const rows: Array<[string, string]> = [
+        ['Sumber Buku Pembantu', 'Pencairan Pinjaman / Pembiayaan Anggota'],
+        ['No. Kontrak', ld.loanNumber || '-'],
+        ['Anggota Peminjam', ld.member ? `${ld.member.nama} (${ld.member.nrp})` : '-'],
+        [
+          'Jenis / Objek',
+          ld.itemDescription
+            ? `${ld.loanTypeName || 'Pembiayaan Barang'} (${ld.itemDescription})`
+            : ld.loanTypeName || 'Pinjaman Anggota',
+        ],
+        ['Tenor & Status', `${ld.tenor} bulan • ${ld.status}`],
+        ['Tanggal Pencairan', formatDateTimeId(ld.disbursedAt)],
+      ];
+      if (ld.topupSettlementAmount && ld.topupSettlementAmount > 0) {
+        rows.push(
+          ['Kompensasi Pinjaman Lama', `${ld.refinancedLoanNumber || '-'} (${formatRp(ld.topupSettlementAmount)})`],
+          ['Pencairan Kas Bersih', formatRp(ld.netDisbursementAmount ?? ld.amount)]
+        );
+      }
+      if (ld.costPrice !== undefined || ld.markupAmount !== undefined) {
+        rows.push([
+          'Harga Modal & Margin',
+          `Modal ${formatRp(ld.costPrice ?? 0)} • Margin ${formatRp(ld.markupAmount ?? 0)}`,
+        ]);
+      }
+      return rows;
+    }
+
+    case 'loan_installment': {
+      const inst = breakdown.loanInstallment;
+      const rows: Array<[string, string]> = [
+        ['Sumber Buku Pembantu', 'Angsuran Pinjaman / Pembiayaan Anggota'],
+        ['No. Kontrak', inst.loanNumber || '-'],
+        ['Anggota', inst.member ? `${inst.member.nama} (${inst.member.nrp})` : '-'],
+        [
+          'Jenis / Objek',
+          inst.itemDescription
+            ? `${inst.loanTypeName} (${inst.itemDescription})`
+            : inst.loanTypeName,
+        ],
+        [
+          'Periode Angsuran',
+          inst.periodNumber !== null
+            ? inst.tenor
+              ? `Bulan ke-${inst.periodNumber} dari ${inst.tenor} Bln`
+              : `Bulan ke-${inst.periodNumber}`
+            : '-',
+        ],
+        [
+          'Porsi Pokok & Margin',
+          inst.principalPortion !== null || inst.marginPortion !== null
+            ? `Pokok ${formatRp(inst.principalPortion ?? 0)} • Margin ${formatRp(inst.marginPortion ?? 0)}`
+            : '-',
+        ],
+        ['Metode Pembayaran', formatPaymentMethodLabel(inst.paymentMethod)],
+      ];
+      if (inst.isTopupCompensation) {
+        rows.push([
+          'Keterangan Kompensasi',
+          `Pelunasan Kompensasi Top-Up${inst.newLoanNumber ? ` (Pinjaman Baru ${inst.newLoanNumber})` : ''}`,
+        ]);
+      }
+      return rows;
+    }
+
+    case 'individual_deposit': {
+      const d = breakdown.individualDeposit;
+      return [
+        ['Sumber Buku Pembantu', 'Setoran Simpanan Anggota (Matriks)'],
+        ['No. Kwitansi / Ref', d.receiptNumber || d.referenceNo || '-'],
+        ['Anggota', `${d.nama} (${d.nrp})`],
+        ['Jenis Simpanan', `${d.depositTypeName} (${d.depositTypeCode})`],
+        ['Periode', `${d.periodLabel} (${d.shortPeriodLabel})`],
+        ['Metode Pembayaran', formatPaymentMethodLabel(d.paymentMethod)],
+        ['Nominal', formatRp(d.amount)],
+      ];
+    }
+
+    case 'MEMBER_DEPOSIT_BATCH': {
+      const mb = breakdown.memberDepositBatch;
+      return [
+        ['Sumber Buku Pembantu', mb.sourceMenu || 'Setoran Anggota'],
+        ['No. Kwitansi', mb.receiptNumber || '-'],
+        ['Anggota', `${mb.member.nama} (${mb.member.nrp})`],
+        ['Metode Pembayaran', formatPaymentMethodLabel(mb.paymentMethod)],
+        ['Jumlah Item Setoran', `${mb.items.length} baris rincian`],
+        ['Total Setoran', formatRp(mb.totalAmount)],
+        [
+          'Status Rekonsiliasi',
+          mb.isMatched ? 'Cocok dengan Jurnal Kas' : `Selisih ${formatRp(Math.abs(mb.difference))}`,
+        ],
+      ];
+    }
+
+    case 'deposit_withdrawal': {
+      const w = breakdown.depositWithdrawal;
+      return [
+        ['Sumber Buku Pembantu', 'Penarikan / Pencairan Simpanan Perorangan'],
+        ['No. Referensi', w.referenceNo || '-'],
+        ['Anggota', w.member ? `${w.member.nama} (${w.member.nrp})` : '-'],
+        ['Jenis Simpanan', `${w.depositTypeName} (${w.depositTypeCode})`],
+        ['Metode Pembayaran', formatPaymentMethodLabel(w.paymentMethod)],
+        ['Nominal Dicairkan', formatRp(w.amount)],
+      ];
+    }
+
+    case 'bulk_lebaran_withdrawal': {
+      const b = breakdown.bulkLebaranWithdrawal;
+      return [
+        ['Sumber Buku Pembantu', 'Pencairan Massal Simpanan Lebaran'],
+        ['Nama Siklus', b.cycleName],
+        ['Tanggal Pencairan', formatDateLongId(b.disbursementDate)],
+        ['Jumlah Penerima', `${b.recipientCount} Anggota`],
+        ['Total Dicairkan', formatRp(b.calculatedTotal)],
+        [
+          'Status Rekonsiliasi',
+          b.isMatched ? 'Cocok dengan Jurnal Kas' : `Selisih ${formatRp(Math.abs(b.difference))}`,
+        ],
+      ];
+    }
+
+    case 'opening_savings': {
+      const o = breakdown.openingSavings;
+      return [
+        ['Sumber Buku Pembantu', 'Saldo Awal Simpanan Anggota (Cut-Off)'],
+        ['Simpanan Pokok', formatRp(o.byDepositType.pokok)],
+        ['Simpanan Wajib', formatRp(o.byDepositType.wajib)],
+        ['Simpanan Belanja', formatRp(o.byDepositType.belanja)],
+        ['Simpanan Lebaran', formatRp(o.byDepositType.lebaran)],
+        ['Total Rincian Anggota', `${formatRp(o.calculatedTotal)} (${o.memberRows.length} anggota)`],
+        [
+          'Status Rekonsiliasi',
+          o.isMatched ? 'Cocok dengan Jurnal Kas' : `Selisih ${formatRp(Math.abs(o.difference))}`,
+        ],
+      ];
+    }
+
+    case 'pos_sale': {
+      const p = breakdown.posSale;
+      const schemeLabel =
+        p.paymentSchemeLabel ||
+        formatPosPaymentSchemeLabel({
+          paymentScheme: p.paymentScheme,
+          paidCash: p.paidCash,
+          paidDeposit: p.paidDeposit,
+          paidCredit: p.paidCredit,
+        });
+      return [
+        ['Sumber Buku Pembantu', 'Transaksi Penjualan POS Kasir'],
+        ['No. Struk POS', p.saleNumber],
+        ['Skema Pembayaran', schemeLabel],
+        ['Pembeli / Anggota', p.member ? `${p.member.nama} (${p.member.nrp})` : 'Pelanggan Umum'],
+        ['Total Struk / Dibayar Tunai', `${formatRp(p.totalAmount)} (Tunai: ${formatRp(p.paidCash)})`],
+        ['Jumlah Item Barang', `${p.items.length} item`],
+      ];
+    }
+
+    case 'store_credit_payment': {
+      const sc = breakdown.storeCreditPayment;
+      return [
+        ['Sumber Buku Pembantu', 'Pelunasan Bon Toko Anggota'],
+        ['No. Kwitansi', sc.receiptNumber || '-'],
+        ['Anggota', sc.member ? `${sc.member.nama} (${sc.member.nrp})` : '-'],
+        ['Nota Terkait', sc.saleNumber || '-'],
+        ['Pelunasan Dibayar', formatRp(sc.amount)],
+        ['Sisa Piutang Bon', formatRp(sc.afterBalance ?? 0)],
+      ];
+    }
+
+    case 'deposit_cancellation_reversal': {
+      const cr = breakdown.cancellationReversal;
+      return [
+        ['Sumber Buku Pembantu', 'Jurnal Balik / Pembatalan Setoran'],
+        ['Anggota', `${cr.memberName} (${cr.memberNrp})`],
+        ['Simpanan & Periode', `${cr.depositTypeName} — ${cr.periodLabel}`],
+        ['Nominal Dibatalkan', formatRp(cr.amount)],
+        ['Alasan Pembatalan', cr.cancelReason || '-'],
+        ['Admin / Ref Asli', `${cr.adminName} • ${cr.originalReferenceNo || '-'}`],
+      ];
+    }
+
+    case 'cashier_shift': {
+      const cs = breakdown.cashierShift;
+      return [
+        ['Sumber Buku Pembantu', 'Shift Kasir Retail'],
+        ['No. Shift & Kasir', `${cs.shiftNumber} • ${cs.cashierName || '-'}`],
+        ['Modal Awal / Kas Penjualan', `${formatRp(cs.initialCash)} / ${formatRp(cs.cashSales)}`],
+        ['Kas Diharapkan vs Aktual', `${formatRp(cs.expectedCash)} vs ${formatRp(cs.actualCash)}`],
+      ];
+    }
+
+    case 'MEMBER_CLEARANCE': {
+      const mc = breakdown.memberClearance;
+      return [
+        ['Sumber Buku Pembantu', 'Kliring Pengunduran Diri Anggota'],
+        ['Anggota', `${mc.member.nama} (${mc.member.nrp})`],
+        ['Total Hak Simpanan', formatRp(mc.totalSavings)],
+        ['Potong Kewajiban Utang', formatRp(mc.totalDebtOffset)],
+        ['Net Settlement Kas', formatRp(Math.abs(mc.netSettlement))],
+        [
+          'Status Rekonsiliasi',
+          mc.isMatched ? 'Cocok dengan Jurnal Kas' : `Selisih ${formatRp(Math.abs(mc.difference))}`,
+        ],
+      ];
+    }
+
+    case 'FAILED_DEBIT_DETAIL': {
+      const fd = breakdown.failedDebitDetail;
+      return [
+        ['Sumber Buku Pembantu', 'Dana Talangan Gagal Debet'],
+        ['Anggota', fd.member ? `${fd.member.nama} (${fd.member.nrp})` : '-'],
+        ['Total Pokok Talangan', formatRp(fd.failedDebit.total_principal)],
+        ['Total Terbayar / Sisa', `${formatRp(fd.failedDebit.total_paid)} / ${formatRp(fd.failedDebit.remaining_balance)}`],
+        ['Riwayat Mutasi', `${fd.transactions.length} transaksi`],
+      ];
+    }
+
+    case 'journal_only':
+    default: {
+      const j = breakdown.journal;
+      return [
+        ['Sumber Buku Pembantu', 'Metadata Jurnal Umum Arus Kas'],
+        ['UUID Jurnal', j.id],
+        ['Unit Usaha & Kategori', `${j.unitUsaha} • ${j.category}`],
+        ['Reference ID Sumber', j.referenceId || '-'],
+      ];
+    }
+  }
+};
+
+export interface ExportJournalReferencePdfParams {
+  item: CashFlowReferenceModalItem;
+  breakdown: CashFlowReferenceBreakdown | null;
+  doubleEntryVoucher: DoubleEntryVoucher | null;
+  autoSave?: boolean;
+}
+
+export function exportJournalReferencePdf({
+  item,
+  breakdown,
+  doubleEntryVoucher,
+  autoSave = true,
+}: ExportJournalReferencePdfParams): jsPDF {
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 14;
+  let y = 14;
+
+  const nominal = item.kas_masuk > 0 ? item.kas_masuk : item.kas_keluar;
+  const isOutflow = item.direction === 'out' || item.kas_keluar > 0;
+  const categoryLabel = formatHeaderCategoryLabel(item.kategori);
+  const fullDescription = sanitizePosTerminology(
+    breakdown?.journal?.description || item.deskripsi || '-'
+  );
+
+  // Header
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(15, 23, 42);
+  doc.text('BUKTI JURNAL UMUM & BUKU PEMBANTU REFERENSI', pageWidth / 2, y, {
+    align: 'center',
+  });
+  y += 4.5;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(71, 85, 105);
+  doc.text(
+    `Sistem Informasi Koperasi (SIMKOP) • Unit Usaha: ${item.unit_usaha || breakdown?.journal?.unitUsaha || 'Umum'}`,
+    pageWidth / 2,
+    y,
+    { align: 'center' }
+  );
+  y += 3;
+
+  doc.setDrawColor(30, 41, 59);
+  doc.setLineWidth(0.5);
+  doc.line(margin, y, pageWidth - margin, y);
+  y += 5.5;
+
+  // Transaction Header Info
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'plain',
+    styles: {
+      fontSize: 8.5,
+      cellPadding: 1.5,
+      textColor: [30, 41, 59],
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 34, textColor: [71, 85, 105] },
+      1: { cellWidth: 'auto' },
+    },
+    body: [
+      ['Referensi', item.referensi || '-'],
+      [
+        'Tanggal',
+        item.created_at || breakdown?.journal?.createdAt
+          ? `${item.tanggal} (${formatDateTimeId(item.created_at || breakdown?.journal?.createdAt)})`
+          : item.tanggal || '-',
+      ],
+      ['Kategori', `${categoryLabel} (${isOutflow ? 'Kas Keluar' : 'Kas Masuk'}: ${formatRp(nominal)})`],
+      ['Uraian', fullDescription],
+    ],
+  });
+
+  y = ((doc as any).lastAutoTable?.finalY ?? y + 24) + 6;
+
+  // Double-Entry Table
+  if (doubleEntryVoucher && doubleEntryVoucher.lines.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `AYAT JURNAL UMUM (DOUBLE-ENTRY)${doubleEntryVoucher.title ? ` — ${doubleEntryVoucher.title}` : ''}`,
+      margin,
+      y
+    );
+
+    if (doubleEntryVoucher.isBalanced) {
+      doc.setFontSize(8.5);
+      doc.setTextColor(5, 150, 105);
+      doc.text('STATUS: BALANCE', pageWidth - margin, y, { align: 'right' });
+    }
+    y += 2.5;
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      theme: 'grid',
+      styles: {
+        fontSize: 8,
+        cellPadding: 2.2,
+        textColor: [30, 41, 59],
+      },
+      headStyles: {
+        fillColor: [15, 23, 42],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+      },
+      columnStyles: {
+        0: { halign: 'left', cellWidth: 56 },
+        1: { halign: 'left' },
+        2: { halign: 'center', cellWidth: 18 },
+        3: { halign: 'right', cellWidth: 28 },
+        4: { halign: 'right', cellWidth: 28 },
+      },
+      head: [['Akun Pembukuan', 'Keterangan', 'Posisi', 'Debet (Rp)', 'Kredit (Rp)']],
+      body: doubleEntryVoucher.lines.map((line) => [
+        line.side === 'KREDIT' ? `    ↳ ${line.accountName}` : line.accountName,
+        getJournalLineDescription(line, doubleEntryVoucher, item, breakdown),
+        line.side,
+        line.debit > 0 ? formatRp(line.debit) : '-',
+        line.credit > 0 ? formatRp(line.credit) : '-',
+      ]),
+      foot: [
+        [
+          {
+            content: 'TOTAL',
+            colSpan: 2,
+            styles: { fontStyle: 'bold', halign: 'right' },
+          },
+          {
+            content: doubleEntryVoucher.isBalanced ? 'BALANCE' : 'TIDAK SEIMBANG',
+            styles: {
+              fontStyle: 'bold',
+              halign: 'center',
+              textColor: doubleEntryVoucher.isBalanced ? [5, 150, 105] : [185, 28, 28],
+            },
+          },
+          {
+            content: formatRp(doubleEntryVoucher.totalDebit),
+            styles: { fontStyle: 'bold', halign: 'right' },
+          },
+          {
+            content: formatRp(doubleEntryVoucher.totalCredit),
+            styles: { fontStyle: 'bold', halign: 'right' },
+          },
+        ],
+      ],
+      footStyles: {
+        fillColor: [241, 245, 249],
+        textColor: [15, 23, 42],
+      },
+    });
+
+    y = ((doc as any).lastAutoTable?.finalY ?? y + 36) + 7;
+  }
+
+  // Subsidiary Ledger Summary
+  const summaryRows = buildSubsidiarySummaryRows(breakdown);
+  if (summaryRows.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text('RINGKASAN SUMBER BUKU PEMBANTU TERKAIT', margin, y);
+    y += 2.5;
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      theme: 'grid',
+      styles: {
+        fontSize: 8,
+        cellPadding: 2,
+        textColor: [30, 41, 59],
+      },
+      headStyles: {
+        fillColor: [51, 65, 85],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+      },
+      columnStyles: {
+        0: { fontStyle: 'bold', cellWidth: 52 },
+        1: { halign: 'left' },
+      },
+      head: [['Atribut Sumber Buku Pembantu', 'Keterangan / Nilai']],
+      body: summaryRows,
+    });
+
+    y = ((doc as any).lastAutoTable?.finalY ?? y + 30) + 6;
+  }
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(7.5);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    `Dicetak dari Bukti Jurnal Referensi ${item.referensi || '-'} • ${new Date().toLocaleString('id-ID')}`,
+    margin,
+    Math.min(y, doc.internal.pageSize.getHeight() - 10)
+  );
+
+  if (autoSave) {
+    const safeRef = String(item.referensi || 'JURNAL').replace(/[^a-zA-Z0-9_-]/g, '_');
+    doc.save(`Bukti_Jurnal_${safeRef}.pdf`);
+  }
+
+  return doc;
+}
+
 function CashFlowReferenceModalContent({
   cashFlowItem,
   onClose,
@@ -283,6 +788,7 @@ function CashFlowReferenceModalContent({
   const [pageSize, setPageSize] = useState<number>(10);
   const [copied, setCopied] = useState<boolean>(false);
   const [copiedReceipt, setCopiedReceipt] = useState<boolean>(false);
+  const [downloadingPdf, setDownloadingPdf] = useState<boolean>(false);
 
   useEffect(() => {
     setActiveCashFlowItem(cashFlowItem);
@@ -382,6 +888,98 @@ function CashFlowReferenceModalContent({
     );
   }, [breakdown, searchQuery]);
 
+  const doubleEntryVoucher = useMemo<DoubleEntryVoucher | null>(() => {
+    if (!activeItem || !breakdown) return null;
+
+    if (breakdown.kind === 'loan_disbursement') {
+      const ld = breakdown.loanDisbursement;
+      const ldDesc =
+        ld.description || breakdown.journal.description || activeItem.deskripsi;
+      const disbFallback = extractTopupDisbursementDetails(
+        ldDesc,
+        ld.loanNumber,
+        ld.refinancedLoanNumber
+      );
+      const settledOldLoanAmount =
+        ld.topupSettlementAmount !== undefined
+          ? ld.topupSettlementAmount
+          : disbFallback.settledOldLoanAmount;
+      const oldLoanNumber = ld.refinancedLoanNumber ?? disbFallback.oldLoanNumber;
+      const newLoanNumber = ld.loanNumber ?? disbFallback.newLoanNumber;
+
+      return buildLoanVoucherJournal({
+        kind: 'disbursement',
+        amount: ld.amount,
+        principalAmount: ld.principalAmount,
+        costPrice: ld.costPrice,
+        loanNumber: newLoanNumber,
+        newLoanNumber,
+        oldLoanNumber,
+        settledOldLoanAmount,
+        netCashDisbursed: ld.netDisbursementAmount,
+        isGoodsFinancing: Boolean(
+          ld.costPrice !== undefined ||
+            ld.markupAmount !== undefined ||
+            ld.itemDescription
+        ),
+        description: ldDesc,
+      });
+    }
+
+    if (breakdown.kind === 'loan_installment') {
+      const inst = breakdown.loanInstallment;
+      const instDesc =
+        inst.description || breakdown.journal.description || activeItem.deskripsi;
+      const compFallback = extractTopupCompensationLoanNumbers(
+        instDesc,
+        inst.loanNumber,
+        inst.newLoanNumber
+      );
+      const catLower = String(
+        activeItem.kategori || breakdown.journal.category || ''
+      )
+        .trim()
+        .toLowerCase();
+      const isTopupComp =
+        inst.isTopupCompensation !== undefined
+          ? inst.isTopupCompensation
+          : catLower === 'pelunasan_topup' ||
+            catLower === 'pelunasan top-up' ||
+            compFallback.isCompensation;
+
+      return buildLoanVoucherJournal({
+        kind: isTopupComp ? 'topup_compensation' : 'installment',
+        amount: inst.amount,
+        loanNumber: inst.loanNumber,
+        oldLoanNumber: inst.loanNumber || compFallback.oldLoanNumber,
+        newLoanNumber: inst.newLoanNumber || compFallback.newLoanNumber,
+        isTopupCompensation: isTopupComp,
+        isGoodsFinancing: inst.isGoodsFinancing,
+        description: instDesc,
+      });
+    }
+
+    const category = activeItem.kategori || breakdown.journal.category;
+    const isOpening =
+      Boolean(activeItem.isOpeningRow) ||
+      breakdown.kind === 'opening_savings' ||
+      String(category || '').trim().toUpperCase() === 'SALDO_AWAL_SIMPANAN';
+
+    return buildCashFlowJournalEntry({
+      type: breakdown.journal.direction,
+      direction: breakdown.journal.direction,
+      kas_masuk: activeItem.kas_masuk,
+      kas_keluar: activeItem.kas_keluar,
+      amount:
+        breakdown.journal.amount ||
+        (activeItem.kas_masuk > 0 ? activeItem.kas_masuk : activeItem.kas_keluar),
+      category,
+      categoryLabel: formatHeaderCategoryLabel(category),
+      description: breakdown.journal.description || activeItem.deskripsi,
+      isOpeningRow: isOpening,
+    });
+  }, [activeItem, breakdown]);
+
   if (!activeItem) return null;
 
   const nominal =
@@ -431,6 +1029,21 @@ function CashFlowReferenceModalContent({
       setTimeout(() => setCopiedReceipt(false), 2000);
     } catch {
       // Non-blocking clipboard error
+    }
+  };
+
+  const handleDownloadJournalPdf = () => {
+    if (!activeItem || downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      exportJournalReferencePdf({
+        item: activeItem,
+        breakdown,
+        doubleEntryVoucher,
+        autoSave: true,
+      });
+    } finally {
+      setDownloadingPdf(false);
     }
   };
 
@@ -590,6 +1203,148 @@ function CashFlowReferenceModalContent({
               </button>
             </div>
           )}
+
+          {/* ── AYAT JURNAL UMUM (DOUBLE-ENTRY) ── */}
+          {!loading &&
+            !error &&
+            doubleEntryVoucher &&
+            doubleEntryVoucher.lines.length > 0 && (
+              <div
+                data-testid="double-entry-journal-card"
+                className="bg-white rounded-xl border border-indigo-200 shadow-xs overflow-hidden"
+              >
+                <div className="px-5 py-3.5 bg-indigo-50/70 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <h4 className="text-sm font-bold text-slate-900">
+                      Ayat Jurnal Umum (Double-Entry)
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-indigo-200 font-mono text-[11px] font-bold text-indigo-700">
+                      {activeItem.referensi}
+                    </span>
+                  </div>
+                  {doubleEntryVoucher.isBalanced && (
+                    <span
+                      data-testid="journal-balance-badge"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold tracking-wide"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>BALANCE</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead className="bg-slate-100/90 text-slate-700 border-b border-slate-200">
+                      <tr>
+                        <th className="px-4 py-2.5 font-semibold">Akun Pembukuan</th>
+                        <th className="px-4 py-2.5 font-semibold">Keterangan</th>
+                        <th className="px-4 py-2.5 font-semibold text-center w-24">
+                          Posisi
+                        </th>
+                        <th className="px-4 py-2.5 font-semibold text-right w-36">
+                          Debet (Rp)
+                        </th>
+                        <th className="px-4 py-2.5 font-semibold text-right w-36">
+                          Kredit (Rp)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {doubleEntryVoucher.lines.map((line, idx) => {
+                        const isCredit = line.side === 'KREDIT';
+                        return (
+                          <tr
+                            key={`${line.side}-${line.accountName}-${idx}`}
+                            className={isCredit ? 'bg-slate-50/70' : 'bg-white'}
+                          >
+                            <td className="px-4 py-2.5 align-middle">
+                              {isCredit ? (
+                                <div className="pl-4 flex items-center gap-1.5 text-slate-800 font-medium">
+                                  <span
+                                    className="text-slate-400 font-mono select-none"
+                                    aria-hidden="true"
+                                  >
+                                    ↳
+                                  </span>
+                                  <span>{line.accountName}</span>
+                                </div>
+                              ) : (
+                                <span className="font-semibold text-slate-900">
+                                  {line.accountName}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-600 align-middle">
+                              {getJournalLineDescription(
+                                line,
+                                doubleEntryVoucher,
+                                activeItem,
+                                breakdown
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-center align-middle">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold tracking-wide border ${
+                                  isCredit
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200/80'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
+                                }`}
+                              >
+                                {line.side}
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap align-middle">
+                              {line.debit > 0 ? (
+                                <span className="text-emerald-700">
+                                  {formatRp(line.debit)}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap align-middle">
+                              {line.credit > 0 ? (
+                                <span className="text-amber-800">
+                                  {formatRp(line.credit)}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900">
+                        <td colSpan={2} className="px-4 py-2.5 text-right uppercase tracking-wider">
+                          TOTAL
+                        </td>
+                        <td className="px-4 py-2.5 text-center">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold tracking-wide border ${
+                              doubleEntryVoucher.isBalanced
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                : 'bg-rose-100 text-rose-800 border-rose-300'
+                            }`}
+                          >
+                            {doubleEntryVoucher.isBalanced ? 'BALANCE' : 'TIDAK SEIMBANG'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap text-emerald-800">
+                          {formatRp(doubleEntryVoucher.totalDebit)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap text-amber-900">
+                          {formatRp(doubleEntryVoucher.totalCredit)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+            )}
 
           {/* ── KONTEN A: SALDO AWAL SIMPANAN ── */}
           {!loading && !error && breakdown?.kind === 'opening_savings' && (
@@ -3283,24 +4038,43 @@ function CashFlowReferenceModalContent({
         </div>
 
         {/* ── FOOTER ── */}
-        <div className="px-6 py-3.5 bg-white border-t border-slate-200 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={handleCopyRef}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50/80 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors cursor-pointer"
-          >
-            {copied ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Tersalin!</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" />
-                <span>Salin Kode Referensi</span>
-              </>
-            )}
-          </button>
+        <div className="px-6 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopyRef}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50/80 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Tersalin!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Salin Kode Referensi</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="btn-download-journal-pdf"
+              onClick={handleDownloadJournalPdf}
+              disabled={loading || Boolean(error) || downloadingPdf}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {downloadingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {downloadingPdf ? 'Menyiapkan PDF...' : 'Unduh Bukti Jurnal (.pdf)'}
+              </span>
+            </button>
+          </div>
 
           <button
             type="button"
