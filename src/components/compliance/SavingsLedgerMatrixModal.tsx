@@ -3,13 +3,10 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
-  CheckSquare,
-  Square,
   FileText,
   History,
   AlertTriangle,
   Receipt,
-  CreditCard,
   Trash2,
   Calendar,
   User,
@@ -20,12 +17,7 @@ import {
 import { supabase } from '../../lib/supabaseClient';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
-  formatCompactRegister,
-  generateNextCompactRegister,
-} from '../../utils/receiptGenerator';
-import {
   getRateTiers,
-  getApplicableRate,
   buildSavingsRateResolver,
   getMemberLebaranRates,
   resolveMemberSavingsRate,
@@ -46,9 +38,6 @@ import {
   isSystemDefaultDescription,
   isMonthBeforeCutOff,
   getInitialSavingsCutOffDate,
-  insertMatrixDepositCashFlowRow,
-  recordMatrixCancellationReversalsForTxs,
-  syncMatrixDepositsToCashFlow,
   isProtectedSavingsTransaction,
   CheckMonthPayload,
   MonthAuditHistoryItem
@@ -252,7 +241,6 @@ export default function SavingsLedgerMatrixModal({
   const [isDiffModalOpen, setIsDiffModalOpen] = useState<boolean>(initialDiffModalOpen ?? false);
   const [isLebaranRateModalOpen, setIsLebaranRateModalOpen] = useState<boolean>(false);
   const [loading, setLoading] = useState(initialLoading ?? true);
-  const [syncing, setSyncing] = useState(false);
   const feedback = useContext(FeedbackContext);
   const [actionError, setActionError] = useState<string | null>(null);
   const [rateTiers, setRateTiers] = useState<SavingsRateTier[]>(initialRateTiers || DEFAULT_RATE_TIERS);
@@ -371,13 +359,6 @@ export default function SavingsLedgerMatrixModal({
 
   // Map deposit type code -> member_deposit_id
   const [memberDepositMap, setMemberDepositMap] = useState<Record<string, string>>({});
-  
-  // Saldo referensi permanen / baseline yang tidak boleh di-nol-kan saat uncheck all
-  const baselineBalancesRef = React.useRef<Record<DepositTabType, number>>({
-    WAJIB: initialDbBalances?.WAJIB ?? 0,
-    BELANJA: initialDbBalances?.BELANJA ?? 0,
-    LEBARAN: initialDbBalances?.LEBARAN ?? 0
-  });
 
   // Saldo terdaftar di database (saldo impor/migrasi) per jenis simpanan
   const [dbBalances, setDbBalances] = useState<Record<DepositTabType, number>>({
@@ -457,13 +438,13 @@ export default function SavingsLedgerMatrixModal({
   const [resolvedJoinDate, setResolvedJoinDate] = useState<string | null>(joinDate || null);
 
   // Hitung timeline bulan untuk grid (selalu dimulai dari periode cut-off saldo awal, minimal Mar-26)
-  const { startYear, endYear, timelineMonths, allGridMonths } = useMemo(() => {
+  const { startYear, endYear, timelineMonths } = useMemo(() => {
     const currentYear = new Date().getFullYear();
     const eYear = Math.max(2026, currentYear);
     const effectiveTimelineCutoff = cutoffDate || '2026-03-01';
     const months = generateMemberTimeline(effectiveTimelineCutoff, resolvedJoinDate, eYear);
     const sYear = months.length > 0 ? months[0].year : 2026;
-    return { startYear: sYear, endYear: eYear, timelineMonths: months, allGridMonths: months };
+    return { startYear: sYear, endYear: eYear, timelineMonths: months };
   }, [cutoffDate, resolvedJoinDate]);
 
   // Penanda waktu bulan berjalan untuk auto-scroll dan penanda visual
@@ -687,7 +668,6 @@ export default function SavingsLedgerMatrixModal({
             if (txs.length > 0) {
               newWithdrawals[tab] = totalWithdrawalsAmt;
               newDbBalances[tab] = net;
-              baselineBalancesRef.current[tab] = net;
             }
 
             // Ambil bulan-bulan yang tercentang dari deposit_transactions beserta nominal riilnya
@@ -753,29 +733,6 @@ export default function SavingsLedgerMatrixModal({
   const balanceDifference =
     (hasCutoffMode ? totalAccumulation : totalChecked - currentWithdrawals) - targetDbBalance;
   const isBalanced = balanceDifference === 0;
-
-  // Handler buka form bukti setoran
-  const handleOpenEvidenceModal = (year: number, month: number, label: string) => {
-    setActionError(null);
-    const rate = getEffectiveCellRate(activeTab, year, month);
-    setSelectedCellForEvidence({ year, month, label, rate });
-    setEvidenceAmount(rate);
-    const syncRef = formatCompactRegister('KS', 1);
-    setEvidenceReferenceNo(syncRef);
-    setEvidencePaymentMethod('tunai');
-    setEvidenceNotes('');
-    setEvidenceModalOpen(true);
-
-    generateNextCompactRegister(supabase, {
-      table: 'deposit_transactions',
-      column: 'reference_no',
-      prefix: 'KS',
-    })
-      .then((nextCode) => {
-        setEvidenceReferenceNo((prev) => (prev === syncRef ? nextCode : prev));
-      })
-      .catch(() => {});
-  };
 
   const resolveActiveDepositTypeName = (): string => {
     const matchingDepositType = depositTypes.find((dt) => {
@@ -843,7 +800,6 @@ export default function SavingsLedgerMatrixModal({
       });
       setDbBalances(prev => {
         const nextBal = (prev[activeTab] || 0) + (amt - previousAmt);
-        baselineBalancesRef.current[activeTab] = nextBal;
         return { ...prev, [activeTab]: nextBal };
       });
 
@@ -910,7 +866,6 @@ export default function SavingsLedgerMatrixModal({
           res.reversedAmount && res.reversedAmount > 0 ? res.reversedAmount : removedAmt;
         setDbBalances(prev => {
           const nextBal = (prev[activeTab] || 0) - deductedAmt;
-          baselineBalancesRef.current[activeTab] = nextBal;
           return { ...prev, [activeTab]: nextBal };
         });
       }
@@ -948,301 +903,17 @@ export default function SavingsLedgerMatrixModal({
     }
   };
 
-  // Handler toggle satu cell checkbox (buka dialog sesuai status centang saat ini)
+  // Handler toggle satu cell checkbox (uncheck-only: hanya izinkan pembatalan untuk sel yang sudah tercentang)
   const handleToggleMonth = (year: number, month: number, key: string, label?: string) => {
     if (isMonthBeforeCutOff(year, month, cutoffDate)) {
       return;
     }
     const isCurrentlyChecked = currentCheckedSet.has(key);
+    if (!isCurrentlyChecked) {
+      return;
+    }
     const monthLabel = label || `${MONTH_NAMES[month - 1]}-${String(year).slice(-2)}`;
-    if (isCurrentlyChecked) {
-      handleOpenUncheckModal(year, month, monthLabel, key);
-    } else {
-      handleOpenEvidenceModal(year, month, monthLabel);
-    }
-  };
-
-  // Helper sinkronisasi batch ke Supabase (murni tambah/hapus bulan pasca cut-off tanpa menyentuh Saldo Awal & Penarikan)
-  const syncBatchToDatabase = async (newCheckedKeys: string[], customAmounts?: Map<string, number>) => {
-    const memberDepositId = memberDepositMap[activeTab];
-    if (!memberDepositId) return;
-
-    setActionError(null);
-    setSyncing(true);
-    try {
-      const effectiveCutoff = hasCutoffMode ? cutoffDate : null;
-      // Filter hanya bulan pasca cut-off jika mode Cut-Off Saldo Awal aktif
-      const safeKeys = cutoffDate
-        ? newCheckedKeys.filter((k) => {
-            const [yStr, mStr] = k.split('-');
-            return !isMonthBeforeCutOff(parseInt(yStr, 10), parseInt(mStr, 10), cutoffDate);
-          })
-        : newCheckedKeys;
-      const safeKeySet = new Set(safeKeys);
-
-      let existingRows: any[] = [];
-      try {
-        const dtTable: any = supabase?.from?.('deposit_transactions');
-        if (dtTable && typeof dtTable.select === 'function') {
-          const selQ: any = dtTable.select('id, amount, for_year, for_month, transaction_type, description');
-          if (selQ && typeof selQ.eq === 'function') {
-            const res: any = await selQ.eq('member_deposit_id', memberDepositId);
-            if (!res?.error && Array.isArray(res?.data)) {
-              existingRows = res.data;
-            }
-          }
-        }
-      } catch {
-        existingRows = [];
-      }
-
-      const existingRoutine = existingRows.filter(
-        (t: any) => !isProtectedSavingsTransaction(t, effectiveCutoff)
-      );
-
-      const existingRoutineByKey = new Map<string, any[]>();
-      const obsoleteRoutineTxs: any[] = [];
-
-      for (const tx of existingRoutine) {
-        const fy = Number(tx.for_year);
-        const fm = Number(tx.for_month);
-        const txKey = `${fy}-${String(fm).padStart(2, '0')}`;
-        const inGridYearRange = fy >= startYear && fy <= endYear;
-        if (inGridYearRange && !safeKeySet.has(txKey)) {
-          obsoleteRoutineTxs.push(tx);
-        } else {
-          const list = existingRoutineByKey.get(txKey) || [];
-          list.push(tx);
-          existingRoutineByKey.set(txKey, list);
-        }
-      }
-
-      // 1. Hapus HANYA transaksi setoran rutin bulanan pasca cut-off yang tidak lagi dicentang
-      const obsoleteIds = obsoleteRoutineTxs
-        .map((t: any) => String(t?.id || ''))
-        .filter(Boolean);
-      const removedSum = obsoleteRoutineTxs.reduce(
-        (sum: number, t: any) => sum + Number(t?.amount || 0),
-        0
-      );
-
-      if (obsoleteIds.length > 0) {
-        await recordMatrixCancellationReversalsForTxs({
-          memberDepositId,
-          txs: obsoleteRoutineTxs,
-          reason: 'Penyesuaian Sinkronisasi Matriks Simpanan',
-          memberNrp,
-          memberName,
-          depositTypeName: resolveActiveDepositTypeName()
-        });
-        const delQuery: any = supabase.from('deposit_transactions').delete();
-        if (typeof delQuery?.in === 'function') {
-          const { error: delErr } = await delQuery.in('id', obsoleteIds);
-          if (delErr) throw delErr;
-        } else if (typeof delQuery?.eq === 'function') {
-          for (const obsoleteId of obsoleteIds) {
-            await supabase.from('deposit_transactions').delete().eq('id', obsoleteId);
-          }
-        }
-      }
-
-      // 2. Sisipkan HANYA bulan tercentang yang belum tercatat di database (guard idempoten)
-      const keysToInsert = safeKeys.filter((key) => !existingRoutineByKey.has(key));
-      const txsToInsert = keysToInsert.map(key => {
-        const [yStr, mStr] = key.split('-');
-        const y = parseInt(yStr, 10);
-        const m = parseInt(mStr, 10);
-        const rate = getEffectiveCellRate(activeTab, y, m);
-        const amt = customAmounts ? (customAmounts.get(key) ?? rate) : rate;
-        const isPartial = amt < rate && amt > 0;
-        return {
-          member_deposit_id: memberDepositId,
-          amount: amt,
-          for_month: m,
-          for_year: y,
-          transaction_type: 'deposit',
-          description: isPartial
-            ? 'Rekonsiliasi Otomatis (Setoran Parsial)'
-            : `Setoran Matriks ${activeTab} ${MONTH_NAMES[m - 1]} ${y}`
-        };
-      });
-
-      const insertedSum = txsToInsert.reduce(
-        (sum: number, tx: any) => sum + Number(tx.amount || 0),
-        0
-      );
-
-      if (txsToInsert.length > 0) {
-        const insBuilder: any = supabase.from('deposit_transactions').insert(txsToInsert);
-        let insRes: any;
-        let insertedRows: any[] = [];
-        if (insBuilder && typeof insBuilder.select === 'function') {
-          insRes = await insBuilder.select('id, amount, for_month, for_year, reference_no, created_at');
-          insertedRows = Array.isArray(insRes?.data) ? insRes.data : [];
-        } else {
-          insRes = await insBuilder;
-        }
-        if (insRes?.error) throw insRes.error;
-
-        if (insertedRows.length > 0) {
-          const activeDepositTypeName = resolveActiveDepositTypeName();
-          for (const insertedRow of insertedRows) {
-            if (!insertedRow?.id) continue;
-            const rowYear = Number(insertedRow.for_year || 0);
-            const rowMonth = Number(insertedRow.for_month || 0);
-            if (rowYear > 0 && rowMonth > 0) {
-              await insertMatrixDepositCashFlowRow({
-                txId: String(insertedRow.id),
-                amount: Number(insertedRow.amount || 0),
-                month: rowMonth,
-                year: rowYear,
-                referenceNo: insertedRow.reference_no || null,
-                createdAt: insertedRow.created_at || null,
-                memberNrp,
-                memberName,
-                depositTypeName: activeDepositTypeName
-              });
-            }
-          }
-        } else {
-          await syncMatrixDepositsToCashFlow();
-        }
-      }
-
-      if (insertedSum !== removedSum) {
-        setDbBalances(prev => {
-          const nextBal = (prev[activeTab] || 0) + insertedSum - removedSum;
-          baselineBalancesRef.current[activeTab] = nextBal;
-          return { ...prev, [activeTab]: nextBal };
-        });
-      }
-
-      onSuccess?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Gagal menyinkronkan setoran matriks dan mencatat ke Arus Kas.';
-      console.error('Failed to sync batch to database:', err);
-      setActionError(msg);
-      feedback?.showToast(msg, 'error');
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  // Quick Action 1: Centang Semua s/d Bulan Ini (mulai setelah cut-off jika mode cut-off aktif)
-  const handleCheckAllUpToNow = async () => {
-    const now = new Date();
-    const nowYear = now.getFullYear();
-    const nowMonth = now.getMonth() + 1;
-
-    const matchedKeys: string[] = [];
-    const updatedAmounts = new Map(currentMonthAmounts);
-    for (const m of allGridMonths) {
-      if (isMonthBeforeJoin(m.year, m.month, resolvedJoinDate)) {
-        continue;
-      }
-      if (isMonthBeforeCutOff(m.year, m.month, cutoffDate)) {
-        continue;
-      }
-      if (m.year < nowYear || (m.year === nowYear && m.month <= nowMonth)) {
-        matchedKeys.push(m.key);
-        if (!currentCheckedSet.has(m.key) || !updatedAmounts.has(m.key)) {
-          const rate = getEffectiveCellRate(activeTab, m.year, m.month);
-          updatedAmounts.set(m.key, rate);
-        }
-      }
-    }
-
-    setCheckedMonths(prev => ({
-      ...prev,
-      [activeTab]: new Set(matchedKeys)
-    }));
-    setMonthAmounts(prev => ({
-      ...prev,
-      [activeTab]: updatedAmounts
-    }));
-
-    await syncBatchToDatabase(matchedKeys, updatedAmounts);
-  };
-
-  // Quick Action 2: Batal Centang Semua (Lindungi Saldo Awal, Penarikan, & Baseline Balance)
-  const handleUncheckAll = async () => {
-    const currentBaseline = baselineBalancesRef.current[activeTab] || dbBalances[activeTab] || 0;
-
-    // 1. Kosongkan state centang lokal (hanya centang pasca saldo awal): Total Tercentang = 0
-    setCheckedMonths(prev => ({
-      ...prev,
-      [activeTab]: new Set()
-    }));
-    setMonthAmounts(prev => ({
-      ...prev,
-      [activeTab]: new Map()
-    }));
-
-    // 2. Pertahankan Saldo Database yang mencerminkan Saldo Awal - Penarikan (Saldo Awal TIDAK BOLEH menjadi 0!)
-    const expectedRemainingBalance = hasCutoffMode
-      ? currentOpeningBalance - currentWithdrawals
-      : Math.max(currentBaseline, currentOpeningBalance);
-    baselineBalancesRef.current[activeTab] = expectedRemainingBalance;
-    setDbBalances(prev => ({
-      ...prev,
-      [activeTab]: expectedRemainingBalance
-    }));
-
-    const memberDepositId = memberDepositMap[activeTab];
-    if (!memberDepositId) return;
-
-    setActionError(null);
-    setSyncing(true);
-    try {
-      const effectiveCutoff = hasCutoffMode ? cutoffDate : null;
-      let deletableTxs: any[] = [];
-      let deletableIds: string[] = [];
-
-      const dtTable: any = supabase?.from?.('deposit_transactions');
-      if (dtTable && typeof dtTable.select === 'function') {
-        const selQ: any = dtTable.select('id, amount, for_year, for_month, transaction_type, description');
-        if (selQ && typeof selQ.eq === 'function') {
-          const res: any = await selQ.eq('member_deposit_id', memberDepositId);
-          const rows = Array.isArray(res?.data) ? res.data : [];
-          deletableTxs = rows.filter(
-            (t: any) => !isProtectedSavingsTransaction(t, effectiveCutoff)
-          );
-          deletableIds = deletableTxs
-            .map((t: any) => String(t?.id || ''))
-            .filter(Boolean);
-        }
-      }
-
-      if (deletableIds.length > 0) {
-        await recordMatrixCancellationReversalsForTxs({
-          memberDepositId,
-          txs: deletableTxs,
-          reason: 'Batal Centang Semua (Matriks Simpanan)',
-          memberNrp,
-          memberName,
-          depositTypeName: resolveActiveDepositTypeName()
-        });
-
-        const delQuery: any = supabase.from('deposit_transactions').delete();
-        if (typeof delQuery?.in === 'function') {
-          const { error: delErr } = await delQuery.in('id', deletableIds);
-          if (delErr) throw delErr;
-        } else if (typeof delQuery?.eq === 'function') {
-          for (const delId of deletableIds) {
-            await supabase.from('deposit_transactions').delete().eq('id', delId);
-          }
-        }
-      }
-
-      onSuccess?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Gagal membatalkan seluruh centang setoran.';
-      console.error('Failed to uncheck all months and preserve baseline balance:', err);
-      setActionError(msg);
-      feedback?.showToast(msg, 'error');
-    } finally {
-      setSyncing(false);
-    }
+    handleOpenUncheckModal(year, month, monthLabel, key);
   };
 
   // Format tampilan tanggal bergabung
@@ -1420,26 +1091,6 @@ export default function SavingsLedgerMatrixModal({
               </button>
             ))}
           </div>
-
-          {/* Quick Actions Toolbar */}
-          <div className="flex items-center gap-2 pb-2">
-            <button
-              onClick={handleCheckAllUpToNow}
-              disabled={syncing || loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
-            >
-              <CheckSquare className="w-3.5 h-3.5 text-emerald-600" />
-              Centang Semua s/d Bulan Ini
-            </button>
-            <button
-              onClick={handleUncheckAll}
-              disabled={syncing || loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
-            >
-              <Square className="w-3.5 h-3.5" />
-              Batal Centang Semua
-            </button>
-          </div>
         </div>
 
         {/* Modal Main Content: Horizontal Checkbox Grid */}
@@ -1598,7 +1249,7 @@ export default function SavingsLedgerMatrixModal({
                       <td className="sticky left-0 bg-white z-10 py-4 px-3 text-left font-semibold text-slate-800 border-r border-b border-slate-200 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.05)]">
                         <div>
                           <span>Setoran Rutin</span>
-                          <div className="text-[10px] text-slate-400 font-normal">Centang jika lunas</div>
+                          <div className="text-[10px] text-slate-400 font-normal">Klik centang untuk batal bayar</div>
                         </div>
                       </td>
 
@@ -1671,19 +1322,24 @@ export default function SavingsLedgerMatrixModal({
                                 <input
                                   type="checkbox"
                                   checked={isChecked}
+                                  disabled={!isChecked || unchecking}
                                   onChange={() => handleToggleMonth(m.year, m.month, m.key, m.label)}
-                                  className={`w-4 h-4 rounded cursor-pointer transition-transform hover:scale-110 ${
+                                  className={`w-4 h-4 rounded ${
+                                    !isChecked
+                                      ? 'cursor-not-allowed opacity-50'
+                                      : 'cursor-pointer transition-transform hover:scale-110'
+                                  } ${
                                     isPartial
                                       ? 'text-amber-600 accent-amber-600 border-amber-400 focus:ring-amber-500'
                                       : 'text-emerald-600 accent-emerald-600 border-slate-300 focus:ring-emerald-500'
                                   }`}
                                   aria-label={`Checkbox ${m.label}`}
                                   title={
-                                    isPartial
-                                      ? `Parsial: Rp ${Number(txAmount).toLocaleString('id-ID')} dari Rp ${Number(rate).toLocaleString('id-ID')}`
-                                      : isChecked
-                                      ? `Tercentang (${m.label}). Klik untuk membatalkan setoran.`
-                                      : `Belum disetor. Klik untuk input bukti setoran (${m.label}).`
+                                    !isChecked
+                                      ? "Penambahan setoran simpanan hanya dapat dilakukan melalui tombol 'Centang Semua s/d Bulan Ini' di halaman utama Matriks Simpanan."
+                                      : isPartial
+                                      ? `Parsial: Rp ${Number(txAmount).toLocaleString('id-ID')} dari Rp ${Number(rate).toLocaleString('id-ID')}. Klik untuk membatalkan setoran.`
+                                      : `Tercentang (${m.label}). Klik untuk membatalkan setoran.`
                                   }
                                   data-testid={isPartial ? `partial-checkbox-${m.key}` : `checkbox-${m.key}`}
                                 />
@@ -1726,7 +1382,7 @@ export default function SavingsLedgerMatrixModal({
         {/* Footer Actions */}
         <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs">
           <div className="text-slate-500">
-            Perubahan checkbox langsung disimpan secara otomatis ke database (mutasi mutlak per bulan).
+            Checkbox hanya digunakan untuk membatalkan setoran yang sudah tercatat. Untuk menambah setoran simpanan baru, gunakan tombol 'Centang Semua s/d Bulan Ini' di halaman utama Matriks Simpanan.
           </div>
           <button
             onClick={onClose}
