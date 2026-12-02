@@ -1778,6 +1778,27 @@ updated: 2026-10-30T20:50:00+07:00
 
 ---
 
+### Phase 100: Penyelarasan Tampilan Pasangan Ayat Jurnal (Debet & Kredit) pada Modal "Buka Bukti Jurnal & Buku Pembantu" di Detail Pinjaman serta Kwitansi Setoran
+**Status:** 📋 Planned
+**Objective:** Menyelaraskan seluruh bukti jurnal transaksi individual pada modal **Bukti Jurnal & Buku Pembantu** (`CashFlowReferenceModal.tsx` yang dibuka dari `LoanDetailModal.tsx`, `ApprovalPinjaman.tsx`, `LoanMatrix.tsx`, `DetailPinjaman.tsx`, dan `/admin/laporan-keuangan`) serta modal/cetak/PDF **Kwitansi Setoran** (`SetoranReceiptModal.tsx` pada `/admin/setoran`) agar menggunakan satu helper pemetaan akun Debet/Kredit tunggal (`src/utils/journalAccountMapper.ts`) yang 100% identik dengan tabel **Mutasi Arus Kas Terperinci** di `/admin/laporan-keuangan`:
+1. **Utilitas Tunggal Pemetaan Akun Jurnal (`src/utils/journalAccountMapper.ts`)**: Menyatukan kamus akun Debet/Kredit untuk Setoran Simpanan (`Kas Brankas` vs `Kewajiban Simpanan Anggota (Hutang Bertambah)`), Angsuran Pinjaman Reguler (`Kas Brankas` vs `Piutang Pinjaman Anggota (Berkurang)`), Pelunasan Kompensasi Top-Up Pinjaman Lama (`Piutang Pinjaman Baru ({newLoanNumber})` / `Potongan Pencairan Pinjaman Baru` vs `Piutang Pinjaman Lama ({oldLoanNumber}) — Lunas Kompensasi`), Pencairan Pinjaman/Pembiayaan Barang penuh maupun split 3-baris Top-Up (`Piutang Pinjaman Baru` vs `Piutang Pinjaman Lama` + `Kas Brankas (Pencairan Bersih)`), serta Kwitansi Setoran multi-pos; menjaga `src/utils/cashFlowJournalMapping.ts` sebagai re-export kompatibel dan menghubungkannya ke `src/pages/admin/laporan-keuangan/index.tsx`.
+2. **Pengayaan Metadata Top-Up pada `cashFlowAuditService.ts` & Tabel Ayat Jurnal Umum + PDF di `CashFlowReferenceModal.tsx` / `DetailPinjaman.tsx`**: Menampilkan kartu/tabel **Ayat Jurnal Umum (Double-Entry)** lengkap dengan kolom `Akun Pembukuan`, `Keterangan`, `Debet (Rp)`, `Kredit (Rp)`, baris `TOTAL` seimbang (`Total Debet === Total Kredit`), lencana hijau `BALANCE`, ekspor PDF bukti jurnal, serta tombol **Buka Bukti Jurnal & Buku Pembantu** pada halaman `DetailPinjaman.tsx` (`/admin/pinjaman/:id`).
+3. **Blok Pasangan Ayat Jurnal pada Modal Pratinjau, Cetak, & PDF Kwitansi Setoran (`SetoranReceiptModal.tsx`)**: Menampilkan ringkasan pasangan Debet/Kredit seimbang untuk setiap kwitansi `KS...` (termasuk pembayaran gabungan Simpanan + Angsuran Pinjaman dalam satu kwitansi) baik pada tampilan layar/cetak (`window.print()`) maupun file PDF unduhan (`jsPDF` + `jspdf-autotable`).
+**Depends on:** Phase 99
+
+**Plans:**
+- [ ] Plan 100.1: Wave 1 - Ekstraksi `src/utils/journalAccountMapper.ts`, re-export kompatibel `cashFlowJournalMapping.ts`, wiring ke `laporan-keuangan/index.tsx`, pengayaan metadata top-up di `cashFlowAuditService.ts`, dan unit tests `journalAccountMapper.test.ts`
+- [ ] Plan 100.2: Wave 2 - Tabel Ayat Jurnal Umum (Debet/Kredit) seimbang + PDF di `CashFlowReferenceModal.tsx`, tombol buka bukti jurnal di `DetailPinjaman.tsx`, blok pasangan jurnal di `SetoranReceiptModal.tsx` (layar/print/PDF), unit tests, & verifikasi build penuh
+
+**Deliverables:**
+- `src/utils/journalAccountMapper.ts` & `src/utils/journalAccountMapper.test.ts` (serta re-export di `src/utils/cashFlowJournalMapping.ts`)
+- Wiring `src/pages/admin/laporan-keuangan/index.tsx` & pengayaan metadata top-up `src/services/cashFlowAuditService.ts`
+- Pembaruan `src/components/finance/CashFlowReferenceModal.tsx` (tabel Ayat Jurnal Umum + `BALANCE` + unduh PDF bukti jurnal) & `src/pages/admin/DetailPinjaman.tsx`
+- Pembaruan `src/components/setoran/SetoranReceiptModal.tsx` (blok Pasangan Ayat Jurnal Debet/Kredit di preview/print & PDF A5)
+- Unit tests (`CashFlowReferenceModal.test.tsx`, `SetoranReceiptModal.test.tsx`, `DetailPinjaman.test.tsx`) & build Vite bersih
+
+---
+
 ## Wave Execution Plan
 
 | Wave | Phases | Rationale |

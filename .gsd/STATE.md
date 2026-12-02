@@ -1,17 +1,12 @@
 ## Current Position
-- **Phase**: 99 (completed)
-- **Task**: All tasks complete
-- **Status**: Verified
+- **Phase**: 100
+- **Task**: Planning complete
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 99 (*Pembatasan Pembayaran Simpanan Baru via "Centang Semua s/d Bulan Ini", Penghapusan Aksi Cepat Modal, dan Penguncian Checkbox Kosong pada `/admin/compliance-matrix`*) executed successfully and verified (`PASS`, `6/6` must-haves):
-- **Wave 1 (`99-1-PLAN.md`, commits `fa48dcb4` & `2eb2b508`)**:
-  - Menghapus bilah aksi cepat massal (**"Centang Semua s/d Bulan Ini"** & **"Batal Centang Semua"**) di modal **Buku Besar Matriks Simpanan (Checkbox Grid)** (`src/components/compliance/SavingsLedgerMatrixModal.tsx`) beserta handler/import tidak terpakai, sambil mempertahankan ketiga tab jenis simpanan (`Simpanan Wajib`, `Simpanan Belanja`, `Simpanan Lebaran`).
-  - Menerapkan aturan checkbox satu arah (*uncheck-only*): checkbox kosong (`checked === false`) selalu `disabled` (`cursor-not-allowed opacity-50`) dengan tooltip penjelasan, sedangkan checkbox terbayar (`checked === true`) tetap aktif untuk membatalkan setoran dan seketika menjadi `disabled` setelah dibatalkan.
-  - Memperbarui sub-label `"Setoran Rutin"` menjadi `"Klik centang untuk batal bayar"` dan memperbarui catatan kaki modal agar mengarahkan penambahan setoran baru ke tombol **"Centang Semua s/d Bulan Ini"** pada toolbar utama `/admin/compliance-matrix`.
-  - Menyelaraskan dan menambah unit test di `src/components/compliance/SavingsLedgerMatrixModal.test.tsx`; seluruh suite Vitest, `npx tsc --noEmit`, dan `npm run build` lulus dengan exit code 0.
-- **Verifikasi Independen (`.gsd/phases/99/VERIFICATION.md`)**: `PASS` (`6/6` must-haves).
+Phase 100 (*Penyelarasan Tampilan Pasangan Ayat Jurnal (Debet & Kredit) pada Modal "Buka Bukti Jurnal & Buku Pembantu" di Detail Pinjaman serta Kwitansi Setoran*) planned into 2 waves:
+- **Wave 1 (`100-1-PLAN.md`)**: Ekstraksi utilitas pemetaan akun Debet/Kredit tunggal `src/utils/journalAccountMapper.ts` (menjaga re-export kompatibel di `src/utils/cashFlowJournalMapping.ts`), wiring ke `src/pages/admin/laporan-keuangan/index.tsx`, pengayaan metadata *Top-Up* di `src/services/cashFlowAuditService.ts`, dan unit tests `src/utils/journalAccountMapper.test.ts`.
+- **Wave 2 (`100-2-PLAN.md`)**: Rendering tabel **Ayat Jurnal Umum (Double-Entry)** yang seimbang (`BALANCE`) + ekspor PDF pada `src/components/finance/CashFlowReferenceModal.tsx`, penambahan tombol **"Buka Bukti Jurnal & Buku Pembantu"** pada `src/pages/admin/DetailPinjaman.tsx`, penambahan blok **Pasangan Ayat Jurnal (Debet & Kredit)** pada pratinjau/cetak/PDF di `src/components/setoran/SetoranReceiptModal.tsx`, unit tests terkait, dan verifikasi `tsc --noEmit` serta `npm run build`.
 
 ## Next Steps
-1. Uji visual singkat di browser pada `/admin/compliance-matrix` (buka modal **Buku Besar Matriks Simpanan** dan pastikan tombol aksi cepat tersembunyi, checkbox kosong terkunci, uncheck bulan terbayar langsung mengunci sel, dan tombol **"Centang Semua s/d Bulan Ini"** di toolbar utama tetap bekerja normal).
-2. Lanjutkan ke kebutuhan fitur berikutnya.
+1. `/execute 100`
