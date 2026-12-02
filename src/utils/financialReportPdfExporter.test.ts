@@ -285,4 +285,63 @@ describe('financialReportPdfExporter', () => {
     );
     expect(detailTable!.options.body[0][3]).toBe('Pelunasan Top-Up');
   });
+
+  it('renders General Journal counterpart rows with Debet/Kredit headers and "-" Saldo when showJournalPairs is true', () => {
+    const neraca = makeBalancedNeraca();
+    exportFinancialReportPdf({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      unitLabel: 'Semua Unit',
+      balancedNeraca: neraca,
+      showJournalPairs: true,
+      cashFlowSummary: {
+        openingBalance: 0,
+        inflowTotal: 200_000,
+        outflowTotal: 0,
+        closingBalance: 200_000,
+      },
+      cashFlowTransactions: [
+        {
+          tanggal: '02/12/2026',
+          referensi: 'CF-A7B0BCF7',
+          deskripsi: 'Setoran Simpanan Wajib [Debet: Kas Brankas]',
+          kategori: 'Setoran Simpanan',
+          kas_masuk: 200_000,
+          kas_keluar: 0,
+          saldo_berjalan: 200_000,
+        },
+        {
+          tanggal: '',
+          referensi: '',
+          deskripsi: '-> Kewajiban Simpanan Anggota (Hutang Bertambah) [KREDIT]',
+          kategori: 'Jurnal Lawan (KREDIT)',
+          kas_masuk: 0,
+          kas_keluar: 200_000,
+          saldo_berjalan: 0,
+          isCounterpart: true,
+          counterpartSide: 'KREDIT',
+        },
+      ],
+      autoSave: false,
+    });
+
+    const detailTable = autoTableCalls.find(
+      (c) => Array.isArray(c.options.head) && c.options.head[0]?.[2] === 'Deskripsi'
+    );
+    expect(detailTable).toBeDefined();
+    expect(detailTable!.options.head).toEqual([
+      ['Tanggal', 'Referensi', 'Deskripsi', 'Kategori', 'Masuk / Debet', 'Keluar / Kredit', 'Saldo'],
+    ]);
+    expect(detailTable!.options.body).toHaveLength(2);
+    const counterpartRow = detailTable!.options.body[1];
+    expect(counterpartRow[2].content).toBe(
+      '-> Kewajiban Simpanan Anggota (Hutang Bertambah) [KREDIT]'
+    );
+    expect(counterpartRow[5].content).toBe('Rp 200.000');
+    expect(counterpartRow[6].content).toBe('-');
+
+    const summaryTable = autoTableCalls[1];
+    expect(summaryTable.options.body[1][1]).toBe('Rp 200.000');
+    expect(summaryTable.options.body[2][1]).toBe('Rp 0');
+  });
 });

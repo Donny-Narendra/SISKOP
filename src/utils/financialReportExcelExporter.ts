@@ -373,7 +373,21 @@ function buildCashFlowSheet(
     { width: 18 },
   ];
   for (const row of cashFlowRows) {
-    ws.addRow(row);
+    const addedRow = ws.addRow(row);
+    if (typeof row[2] === 'string' && row[2].startsWith('↳ ')) {
+      addedRow.height = 19;
+      for (let col = 1; col <= 8; col++) {
+        const cell = addedRow.getCell(col);
+        cell.fill = SUBHEADER_FILL;
+        cell.font = {
+          name: 'Calibri',
+          size: 9.5,
+          italic: true,
+          color: { argb: 'FF475569' },
+        };
+        cell.border = DATA_BORDER;
+      }
+    }
   }
 }
 

@@ -25,6 +25,8 @@ export interface FinancialReportCashFlowPdfRow {
   kas_masuk: number;
   kas_keluar: number;
   saldo_berjalan: number;
+  isCounterpart?: boolean;
+  counterpartSide?: 'DEBET' | 'KREDIT';
 }
 
 export interface ExportFinancialReportPdfParams {
@@ -34,6 +36,7 @@ export interface ExportFinancialReportPdfParams {
   balancedNeraca: BalancedNeracaSummary;
   cashFlowSummary?: FinancialReportCashFlowPdfSummary | null;
   cashFlowTransactions?: FinancialReportCashFlowPdfRow[];
+  showJournalPairs?: boolean;
   shuData?: FinancialReportShuExportData | null;
   profile?: Partial<KoperasiProfile>;
   autoSave?: boolean;
@@ -66,6 +69,7 @@ export function exportFinancialReportPdf({
   balancedNeraca,
   cashFlowSummary,
   cashFlowTransactions,
+  showJournalPairs = false,
   shuData,
   profile,
   autoSave = true,
@@ -334,19 +338,54 @@ export function exportFinancialReportPdf({
     doc.text('MUTASI ARUS KAS TERPERINCI', margin, y);
     y += 2.5;
 
+    const hasJournalPairs =
+      Boolean(showJournalPairs) || cashFlowTransactions.some((t) => t.isCounterpart);
+
     autoTable(doc, {
       startY: y,
       margin: { left: margin, right: margin, bottom: 16 },
-      head: [['Tanggal', 'Referensi', 'Deskripsi', 'Kategori', 'Masuk', 'Keluar', 'Saldo']],
-      body: cashFlowTransactions.map((t) => [
-        t.tanggal,
-        t.referensi,
-        t.deskripsi,
-        t.kategori,
-        t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-',
-        t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-',
-        formatRpSigned(t.saldo_berjalan),
-      ]),
+      head: [
+        hasJournalPairs
+          ? ['Tanggal', 'Referensi', 'Deskripsi', 'Kategori', 'Masuk / Debet', 'Keluar / Kredit', 'Saldo']
+          : ['Tanggal', 'Referensi', 'Deskripsi', 'Kategori', 'Masuk', 'Keluar', 'Saldo'],
+      ],
+      body: cashFlowTransactions.map((t) => {
+        if (t.isCounterpart) {
+          const counterpartStyle = {
+            fillColor: [248, 250, 252] as [number, number, number],
+            textColor: [71, 85, 105] as [number, number, number],
+            fontStyle: 'italic' as const,
+          };
+          return [
+            { content: t.tanggal || '', styles: counterpartStyle },
+            { content: t.referensi || '', styles: counterpartStyle },
+            { content: t.deskripsi, styles: counterpartStyle },
+            { content: t.kategori, styles: counterpartStyle },
+            {
+              content: t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-',
+              styles: { ...counterpartStyle, halign: 'right' as const },
+            },
+            {
+              content: t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-',
+              styles: { ...counterpartStyle, halign: 'right' as const },
+            },
+            {
+              content: '-',
+              styles: { ...counterpartStyle, halign: 'right' as const },
+            },
+          ];
+        }
+
+        return [
+          t.tanggal,
+          t.referensi,
+          t.deskripsi,
+          t.kategori,
+          t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-',
+          t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-',
+          formatRpSigned(t.saldo_berjalan),
+        ];
+      }),
       theme: 'grid',
       headStyles: {
         fillColor: [15, 23, 42],

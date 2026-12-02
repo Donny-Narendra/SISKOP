@@ -26,6 +26,8 @@ import LaporanKeuangan, {
   computeMemberSavingsLiabilityAsOf,
   computeInventoryAssetSummary,
   computeCompactBalanceSummary,
+  resolveCounterpartAccount,
+  getJournalCounterpartInfo,
   type CashFlowTransaction,
   type ShuReferenceRow,
 } from './index';
@@ -6992,6 +6994,438 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
       6500000,
       0,
       6500000,
+    ]);
+  });
+});
+
+describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terperinci', () => {
+  it('resolveCounterpartAccount maps all cooperative cash inflow and outflow categories accurately', () => {
+    // Inflows -> counterpart KREDIT
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'SETORAN_SIMPANAN',
+        description: 'Setoran Simpanan Wajib Anggota',
+      })
+    ).toEqual({
+      counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Bertambah)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'angsuran_pinjaman',
+        description: 'Angsuran Pinjaman Pokok & Jasa',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Pinjaman Anggota (Berkurang)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'PELUNASAN_TOPUP',
+        description: 'Pelunasan Top-Up Pinjaman',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Pinjaman Anggota (Berkurang)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'PELUNASAN_BON_TOKO',
+        description: 'Pelunasan Bon Toko Anggota',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Bon Toko Anggota (Berkurang)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'penjualan_tunai',
+        description: 'Penjualan Tunai INV-001',
+      })
+    ).toEqual({
+      counterpartAccount: 'Pendapatan Penjualan Retail (Bertambah)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'PELUNASAN_GAGAL_DEBET',
+        description: 'Pelunasan Gagal Debet Anggota',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Talangan Gagal Debet (Berkurang)',
+      counterpartSide: 'KREDIT',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'in',
+        category: 'KATEGORI_KHUSUS_IN',
+        categoryLabel: 'Hibah Lainnya',
+        description: 'Penerimaan Khusus',
+      })
+    ).toEqual({
+      counterpartAccount: 'Akun Lawan Hibah Lainnya (Kredit)',
+      counterpartSide: 'KREDIT',
+    });
+
+    // Outflows -> counterpart DEBET
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'pembiayaan_barang',
+        description: 'Pembiayaan Barang Anggota',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Pembiayaan / Pinjaman Anggota (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'pencairan_pinjaman',
+        description: 'Pencairan Pinjaman Anggota',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Pembiayaan / Pinjaman Anggota (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'TALANGAN_GAGAL_DEBET',
+        description: 'Dana Talangan Gagal Debet',
+      })
+    ).toEqual({
+      counterpartAccount: 'Piutang Talangan Gagal Debet (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'penarikan_simpanan',
+        description: 'Penarikan Simpanan Sukarela',
+      })
+    ).toEqual({
+      counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Berkurang)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'KLIRING_ANGGOTA_KELUAR',
+        description: 'Kliring Anggota Keluar',
+      })
+    ).toEqual({
+      counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Berkurang)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'MODAL_KASIR_AWAL',
+        description: 'Penyerahan Modal Kas Kecil Awal Shift Kasir',
+      })
+    ).toEqual({
+      counterpartAccount: 'Kas Kecil / Laci Kasir (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'restock_supplier',
+        description: 'Pembelian Stok Supplier',
+      })
+    ).toEqual({
+      counterpartAccount: 'Persediaan Barang / Beban Operasional (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'beban_operasional',
+        description: 'Biaya Listrik Kantor',
+      })
+    ).toEqual({
+      counterpartAccount: 'Persediaan Barang / Beban Operasional (Bertambah)',
+      counterpartSide: 'DEBET',
+    });
+
+    expect(
+      resolveCounterpartAccount({
+        type: 'out',
+        category: 'KATEGORI_KHUSUS_OUT',
+        categoryLabel: 'Lainnya Out',
+        description: 'Pengeluaran Khusus',
+      })
+    ).toEqual({
+      counterpartAccount: 'Akun Lawan Lainnya Out (Debet)',
+      counterpartSide: 'DEBET',
+    });
+  });
+
+  it('getJournalCounterpartInfo returns null for opening rows and zero-amount rows', () => {
+    expect(
+      getJournalCounterpartInfo({
+        isOpeningRow: true,
+        kas_masuk: 3660000,
+        kas_keluar: 0,
+        kategori: 'SALDO_AWAL_SIMPANAN',
+      })
+    ).toBeNull();
+
+    expect(
+      getJournalCounterpartInfo({
+        kas_masuk: 0,
+        kas_keluar: 0,
+        kategori: 'setoran_simpanan',
+      })
+    ).toBeNull();
+
+    expect(
+      getJournalCounterpartInfo({
+        kas_masuk: 200000,
+        kas_keluar: 0,
+        kategori: 'SETORAN_SIMPANAN',
+        deskripsi: 'Setoran Simpanan Wajib',
+      })
+    ).toEqual({
+      type: 'in',
+      kasSide: 'DEBET',
+      kasPositionLabel: 'Debet: Kas Brankas',
+      counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Bertambah)',
+      counterpartSide: 'KREDIT',
+      amount: 200000,
+    });
+  });
+
+  it('UI SSR renders paired General Journal rows by default without altering Saldo Berjalan or TOTAL', () => {
+    const sampleData = {
+      openingBalance: 3660000,
+      inflowTotal: 200000,
+      outflowTotal: 13500000,
+      netCashflow: -13300000,
+      closingBalance: -9640000,
+      transactions: [
+        {
+          id: 'open-1',
+          tanggal: '01/12/2026',
+          referensi: 'CF-OPEN001',
+          deskripsi: 'Saldo Awal Simpanan Anggota (Cut-Off)',
+          kategori: 'SALDO_AWAL_SIMPANAN',
+          unit_usaha: 'Umum',
+          kas_masuk: 0,
+          kas_keluar: 0,
+          saldo_berjalan: 3660000,
+          isOpeningRow: true,
+          opening_amount: 3660000,
+        },
+        {
+          id: 'tx-in-1',
+          tanggal: '02/12/2026',
+          referensi: 'CF-A7B0BCF7',
+          deskripsi: 'Setoran Simpanan Wajib Anggota [Des 2026]',
+          kategori: 'SETORAN_SIMPANAN',
+          unit_usaha: 'Umum',
+          kas_masuk: 200000,
+          kas_keluar: 0,
+          saldo_berjalan: 3860000,
+          direction: 'in' as const,
+        },
+        {
+          id: 'tx-out-1',
+          tanggal: '02/12/2026',
+          referensi: 'CF-7EF2CF37',
+          deskripsi: 'Pencairan Pinjaman Anggota LN-001',
+          kategori: 'pencairan_pinjaman',
+          unit_usaha: 'Umum',
+          kas_masuk: 0,
+          kas_keluar: 13500000,
+          saldo_berjalan: -9640000,
+          direction: 'out' as const,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-12-01"
+          initialEndDate="2026-12-31"
+          initialCashFlowData={sampleData}
+        />
+      </MemoryRouter>
+    );
+
+    // Toggle present and active by default
+    expect(html).toContain('data-testid="cashflow-journal-pairs-toggle"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('Kas Masuk / Debet (Rp)');
+    expect(html).toContain('Kas Keluar / Kredit (Rp)');
+
+    // Opening row must NOT have a counterpart row
+    expect(html).not.toContain('data-testid="cashflow-journal-pair-row-open-1"');
+
+    // Inflow transaction pair
+    expect(html).toContain('Debet: Kas Brankas');
+    expect(html).toContain('data-testid="cashflow-journal-pair-row-tx-in-1"');
+    const inPairStart = html.indexOf('data-testid="cashflow-journal-pair-row-tx-in-1"');
+    const inPairSlice = html.slice(inPairStart, html.indexOf('</tr>', inPairStart));
+    expect(inPairSlice).toContain('Kewajiban Simpanan Anggota (Hutang Bertambah)');
+    expect(inPairSlice).toContain('KREDIT');
+    expect(inPairSlice).toContain('Rp 200.000');
+    expect(inPairSlice).toContain('(Jurnal Lawan)');
+
+    // Outflow transaction pair
+    expect(html).toContain('Kredit: Kas Brankas');
+    expect(html).toContain('data-testid="cashflow-journal-pair-row-tx-out-1"');
+    const outPairStart = html.indexOf('data-testid="cashflow-journal-pair-row-tx-out-1"');
+    const outPairSlice = html.slice(outPairStart, html.indexOf('</tr>', outPairStart));
+    expect(outPairSlice).toContain('Piutang Pembiayaan / Pinjaman Anggota (Bertambah)');
+    expect(outPairSlice).toContain('DEBET');
+    expect(outPairSlice).toContain('Rp 13.500.000');
+    expect(outPairSlice).toContain('(Jurnal Lawan)');
+
+    // Running balances & undoubled TOTAL in footer
+    expect(html).toContain('Rp 3.860.000');
+    const tfootStart = html.indexOf('<tfoot');
+    const tfootSlice = html.slice(tfootStart);
+    expect(tfootSlice).toContain('Rp 200.000');
+    expect(tfootSlice).toContain('Rp 13.500.000');
+    expect(tfootSlice).not.toContain('Rp 400.000');
+    expect(tfootSlice).not.toContain('Rp 27.000.000');
+  });
+
+  it('UI SSR omits counterpart rows when initialShowJournalPairs is false while preserving running balance and TOTAL', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-12-01"
+          initialEndDate="2026-12-31"
+          initialShowJournalPairs={false}
+          initialCashFlowData={{
+            openingBalance: 0,
+            inflowTotal: 200000,
+            outflowTotal: 13500000,
+            netCashflow: -13300000,
+            closingBalance: -13300000,
+            transactions: [
+              {
+                id: 'tx-in-off',
+                tanggal: '02/12/2026',
+                referensi: 'CF-A7B0BCF7',
+                deskripsi: 'Setoran Simpanan Wajib Anggota',
+                kategori: 'SETORAN_SIMPANAN',
+                unit_usaha: 'Umum',
+                kas_masuk: 200000,
+                kas_keluar: 0,
+                saldo_berjalan: 200000,
+                direction: 'in' as const,
+              },
+            ],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).not.toContain('data-journal-counterpart="true"');
+    expect(html).not.toContain('Debet: Kas Brankas');
+    expect(html).toContain('Rp 200.000');
+  });
+
+  it('buildCashFlowExportSheetRows appends counterpart rows when showJournalPairs is true without doubling TOTAL', () => {
+    const rows = buildCashFlowExportSheetRows({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      showJournalPairs: true,
+      inflowTotal: 200000,
+      outflowTotal: 13500000,
+      netCashflow: -13300000,
+      transactions: [
+        {
+          id: 'tx-1',
+          tanggal: '02/12/2026',
+          referensi: 'CF-A7B0BCF7',
+          deskripsi: 'Setoran Simpanan Wajib Anggota',
+          kategori: 'SETORAN_SIMPANAN',
+          unit_usaha: 'Umum',
+          kas_masuk: 200000,
+          kas_keluar: 0,
+          saldo_berjalan: 200000,
+        },
+        {
+          id: 'tx-2',
+          tanggal: '02/12/2026',
+          referensi: 'CF-7EF2CF37',
+          deskripsi: 'Pencairan Pinjaman Anggota',
+          kategori: 'pencairan_pinjaman',
+          unit_usaha: 'Umum',
+          kas_masuk: 0,
+          kas_keluar: 13500000,
+          saldo_berjalan: -13300000,
+        },
+      ],
+    });
+
+    expect(rows).toContainEqual([
+      'Tanggal',
+      'Referensi',
+      'Deskripsi',
+      'Kategori',
+      'Unit',
+      'Kas Masuk / Debet',
+      'Kas Keluar / Kredit',
+      'Saldo Berjalan',
+    ]);
+    expect(rows).toContainEqual([
+      '',
+      '',
+      '↳ Kewajiban Simpanan Anggota (Hutang Bertambah) [KREDIT]',
+      'Jurnal Lawan (KREDIT)',
+      'Umum',
+      0,
+      200000,
+      '-',
+    ]);
+    expect(rows).toContainEqual([
+      '',
+      '',
+      '↳ Piutang Pembiayaan / Pinjaman Anggota (Bertambah) [DEBET]',
+      'Jurnal Lawan (DEBET)',
+      'Umum',
+      13500000,
+      0,
+      '-',
+    ]);
+    expect(rows[rows.length - 1]).toEqual([
+      '',
+      '',
+      '',
+      '',
+      'TOTAL',
+      200000,
+      13500000,
+      -13300000,
     ]);
   });
 });

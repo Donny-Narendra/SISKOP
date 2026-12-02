@@ -1,6 +1,6 @@
 import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
-import { ArrowDown, ArrowUp, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import AdminLayout from '../../../components/layout/AdminLayout';
 import InfoTooltip from '../../../components/ui/InfoTooltip';
 import CashFlowReferenceModal from '../../../components/finance/CashFlowReferenceModal';
@@ -66,8 +66,21 @@ import {
   extractTopupRelationsFromLoans,
   type TopupLoanRelationMeta,
 } from '../../../utils/topupCashFlowGrouping';
+import {
+  getJournalCounterpartInfo,
+  resolveCounterpartAccount,
+  type CashFlowJournalCounterpartInfo,
+  type CashFlowJournalCounterpartInput,
+  type JournalSide,
+} from '../../../utils/cashFlowJournalMapping';
 
-export type { BalancedNeracaSummary };
+export type {
+  BalancedNeracaSummary,
+  CashFlowJournalCounterpartInfo,
+  CashFlowJournalCounterpartInput,
+  JournalSide,
+};
+export { getJournalCounterpartInfo, resolveCounterpartAccount };
 
 // ─── TypeScript Interfaces ───────────────────────────────────────────────────
 
@@ -608,6 +621,7 @@ export function buildCashFlowExportSheetRows(params: {
   selectedCategories?: string[];
   searchQuery?: string;
   balanceSummary?: CompactBalanceSheetSummary;
+  showJournalPairs?: boolean;
 }): Array<Array<string | number>> {
   const rows: Array<Array<string | number>> = [
     ['LAPORAN ARUS KAS SIMKOP'],
@@ -642,17 +656,31 @@ export function buildCashFlowExportSheetRows(params: {
     rows.push([`Filter Pencarian: ${trimmedSearch}`]);
   }
 
+  const includeJournalPairs = Boolean(params.showJournalPairs);
   rows.push([]);
-  rows.push([
-    'Tanggal',
-    'Referensi',
-    'Deskripsi',
-    'Kategori',
-    'Unit',
-    'Kas Masuk',
-    'Kas Keluar',
-    'Saldo Berjalan',
-  ]);
+  rows.push(
+    includeJournalPairs
+      ? [
+          'Tanggal',
+          'Referensi',
+          'Deskripsi',
+          'Kategori',
+          'Unit',
+          'Kas Masuk / Debet',
+          'Kas Keluar / Kredit',
+          'Saldo Berjalan',
+        ]
+      : [
+          'Tanggal',
+          'Referensi',
+          'Deskripsi',
+          'Kategori',
+          'Unit',
+          'Kas Masuk',
+          'Kas Keluar',
+          'Saldo Berjalan',
+        ]
+  );
 
   if (hasNonZeroOpening && !(prePeriodOpening === 0 && hasOpeningRowInTransactions)) {
     rows.push([
@@ -668,16 +696,38 @@ export function buildCashFlowExportSheetRows(params: {
   }
 
   for (const t of params.transactions) {
+    const categoryLabel = getNormalizedCategoryLabel(t.kategori);
+    const journalInfo =
+      includeJournalPairs && !t.isOpeningRow
+        ? getJournalCounterpartInfo({
+            ...t,
+            categoryLabel,
+          })
+        : null;
+
     rows.push([
       t.tanggal,
       t.referensi,
-      t.deskripsi,
-      getNormalizedCategoryLabel(t.kategori),
+      journalInfo ? `${t.deskripsi} [${journalInfo.kasPositionLabel}]` : t.deskripsi,
+      categoryLabel,
       t.unit_usaha,
       t.kas_masuk,
       t.kas_keluar,
       t.saldo_berjalan,
     ]);
+
+    if (journalInfo) {
+      rows.push([
+        '',
+        '',
+        `↳ ${journalInfo.counterpartAccount} [${journalInfo.counterpartSide}]`,
+        `Jurnal Lawan (${journalInfo.counterpartSide})`,
+        t.unit_usaha,
+        journalInfo.counterpartSide === 'DEBET' ? journalInfo.amount : 0,
+        journalInfo.counterpartSide === 'KREDIT' ? journalInfo.amount : 0,
+        '-',
+      ]);
+    }
   }
 
   rows.push([
@@ -2940,6 +2990,7 @@ export interface LaporanKeuanganProps {
   initialClosedFiscalYear?: FiscalYearClosingRecord | null;
   initialDateSortOrder?: 'asc' | 'desc';
   initialOrphanCount?: number;
+  initialShowJournalPairs?: boolean;
 }
 
 interface LaporanKeuanganContentProps extends LaporanKeuanganProps {
@@ -2973,6 +3024,7 @@ function LaporanKeuanganContent({
   initialClosedFiscalYear = null,
   initialDateSortOrder = 'asc',
   initialOrphanCount,
+  initialShowJournalPairs = true,
   urlTab = null,
   urlRef = '',
   urlReceipt = '',
@@ -3045,6 +3097,7 @@ function LaporanKeuanganContent({
   const [cashFlowPageInput, setCashFlowPageInput] = useState<string>('1');
   const [cashFlowPageSize, setCashFlowPageSize] = useState<number>(10);
   const [dateSortOrder, setDateSortOrder] = useState<'asc' | 'desc'>(initialDateSortOrder);
+  const [showJournalPairs, setShowJournalPairs] = useState<boolean>(initialShowJournalPairs);
   const [selectedCashFlowRef, setSelectedCashFlowRef] = useState<CashFlowTransaction | null>(
     initialSelectedCashFlowRef ?? null
   );
@@ -3553,6 +3606,7 @@ function LaporanKeuanganContent({
             selectedCategories,
             searchQuery: cashFlowSearchQuery.trim(),
             balanceSummary: compactBalanceSummary,
+            showJournalPairs,
           })
         : undefined;
 
@@ -3589,21 +3643,53 @@ function LaporanKeuanganContent({
           }
         : null;
 
+      const pdfCashFlowTransactions = sortedCashFlowTransactions.flatMap((t) => {
+        const categoryLabel = getNormalizedCategoryLabel(t.kategori);
+        const journalInfo =
+          showJournalPairs && !t.isOpeningRow
+            ? getJournalCounterpartInfo({
+                ...t,
+                categoryLabel,
+              })
+            : null;
+
+        const mainRow = {
+          tanggal: t.tanggal,
+          referensi: t.referensi,
+          deskripsi: journalInfo ? `${t.deskripsi} [${journalInfo.kasPositionLabel}]` : t.deskripsi,
+          kategori: categoryLabel,
+          kas_masuk: t.kas_masuk,
+          kas_keluar: t.kas_keluar,
+          saldo_berjalan: t.saldo_berjalan,
+        };
+
+        if (!journalInfo) {
+          return [mainRow];
+        }
+
+        const counterpartRow = {
+          tanggal: '',
+          referensi: '',
+          deskripsi: `-> ${journalInfo.counterpartAccount} [${journalInfo.counterpartSide}]`,
+          kategori: `Jurnal Lawan (${journalInfo.counterpartSide})`,
+          kas_masuk: journalInfo.counterpartSide === 'DEBET' ? journalInfo.amount : 0,
+          kas_keluar: journalInfo.counterpartSide === 'KREDIT' ? journalInfo.amount : 0,
+          saldo_berjalan: 0,
+          isCounterpart: true,
+          counterpartSide: journalInfo.counterpartSide,
+        };
+
+        return [mainRow, counterpartRow];
+      });
+
       exportFinancialReportPdf({
         startDate,
         endDate,
         unitLabel,
         balancedNeraca,
         cashFlowSummary,
-        cashFlowTransactions: sortedCashFlowTransactions.map((t) => ({
-          tanggal: t.tanggal,
-          referensi: t.referensi,
-          deskripsi: t.deskripsi,
-          kategori: getNormalizedCategoryLabel(t.kategori),
-          kas_masuk: t.kas_masuk,
-          kas_keluar: t.kas_keluar,
-          saldo_berjalan: t.saldo_berjalan,
-        })),
+        cashFlowTransactions: pdfCashFlowTransactions,
+        showJournalPairs,
         shuData,
       });
       showToast('Laporan keuangan berhasil diunduh ke PDF', 'success');
@@ -4264,6 +4350,28 @@ function LaporanKeuanganContent({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 w-full md:w-auto no-print">
+                <button
+                  type="button"
+                  data-testid="cashflow-journal-pairs-toggle"
+                  aria-pressed={showJournalPairs}
+                  onClick={() => setShowJournalPairs((prev) => !prev)}
+                  title="Tampilkan atau sembunyikan baris pasangan ayat jurnal (Debet / Kredit Jurnal Umum) untuk setiap mutasi kas"
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${showJournalPairs
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100/80'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Pasangan Jurnal (Debet/Kredit)</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${showJournalPairs
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-200 text-slate-600'
+                      }`}
+                  >
+                    {showJournalPairs ? 'ON' : 'OFF'}
+                  </span>
+                </button>
                 <div className="relative" ref={categoryDropdownRef}>
                   <button
                     type="button"
@@ -4517,7 +4625,7 @@ function LaporanKeuanganContent({
                         </span>
                       </button>
                     </th>
-                    {['Referensi', 'Deskripsi', 'Kategori', 'Unit', 'Kas Masuk (Rp)', 'Kas Keluar (Rp)', 'Saldo Berjalan (Rp)'].map(h => (
+                    {['Referensi', 'Deskripsi', 'Kategori', 'Unit', 'Kas Masuk / Debet (Rp)', 'Kas Keluar / Kredit (Rp)', 'Saldo Berjalan (Rp)'].map(h => (
                       <th key={h} className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant whitespace-nowrap">
                         {h}
                       </th>
@@ -4598,13 +4706,20 @@ function LaporanKeuanganContent({
                         const isHighlighted = highlightedCashFlowIds.has(t.id);
                         const hasSubRows = Boolean(t.isTopupGroup && t.subRows && t.subRows.length > 1);
                         const isExpanded = hasSubRows && expandedTopupGroupIds.has(t.id);
+                        const journalInfo =
+                          showJournalPairs && !t.isOpeningRow
+                            ? getJournalCounterpartInfo({
+                                ...t,
+                                categoryLabel: getNormalizedCategoryLabel(t.kategori),
+                              })
+                            : null;
                         return (
                           <Fragment key={t.id}>
                             <tr
                               data-highlighted-ref={isHighlighted ? 'true' : undefined}
                               data-opening-row={t.isOpeningRow ? 'true' : undefined}
                               data-topup-group={t.isTopupGroup ? 'true' : undefined}
-                              className={`border-b transition-colors ${isHighlighted
+                              className={`${journalInfo ? 'border-b border-dashed border-slate-200/80' : 'border-b'} transition-colors ${isHighlighted
                                 ? 'border-outline-variant/10 bg-amber-50/90 ring-2 ring-amber-400/70 hover:bg-amber-100/70'
                                 : t.isOpeningRow
                                   ? 'bg-indigo-50/40 border-indigo-100 hover:bg-indigo-50/70'
@@ -4665,6 +4780,19 @@ function LaporanKeuanganContent({
                                       <div className="line-clamp-2 break-words text-[13px] leading-snug">
                                         {t.deskripsi}
                                       </div>
+                                      {journalInfo && (
+                                        <div>
+                                          <span
+                                            data-testid="cashflow-kas-position-badge"
+                                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border ${journalInfo.kasSide === 'DEBET'
+                                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
+                                                : 'bg-rose-50 text-rose-700 border-rose-200/80'
+                                              }`}
+                                          >
+                                            {journalInfo.kasPositionLabel}
+                                          </span>
+                                        </div>
+                                      )}
                                       {hasSubRows && t.subRows && (
                                         <div>
                                           <button
@@ -4714,6 +4842,83 @@ function LaporanKeuanganContent({
                                 {formatRp(t.saldo_berjalan)}
                               </td>
                             </tr>
+                            {journalInfo && (
+                              <tr
+                                data-testid={`cashflow-journal-pair-row-${t.id}`}
+                                data-journal-counterpart="true"
+                                className="bg-slate-50/80 border-b border-slate-200 text-slate-600"
+                              >
+                                <td className="px-4 py-2 align-middle">
+                                  <span
+                                    className="inline-block w-px h-4 bg-slate-300 ml-2"
+                                    aria-hidden="true"
+                                  />
+                                </td>
+                                <td className="px-4 py-2 whitespace-nowrap align-middle">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200/80 font-mono text-[10px] font-medium">
+                                    Jurnal Lawan
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2 min-w-[260px] max-w-[440px] whitespace-normal align-middle">
+                                  <div className="pl-2 flex flex-wrap items-center gap-1.5 text-[12px] text-slate-700">
+                                    <span className="text-slate-400 font-mono select-none" aria-hidden="true">
+                                      ↳
+                                    </span>
+                                    <span className="font-medium">{journalInfo.counterpartAccount}</span>
+                                    <span
+                                      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide ${journalInfo.counterpartSide === 'KREDIT'
+                                          ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
+                                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
+                                        }`}
+                                    >
+                                      {journalInfo.counterpartSide}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="px-4 py-2 align-middle">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200/80">
+                                    Pasangan Jurnal
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2 text-[11px] text-slate-400 align-middle">
+                                  {t.unit_usaha}
+                                </td>
+                                <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap align-middle">
+                                  {journalInfo.counterpartSide === 'DEBET' ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <span className="font-medium text-emerald-700/80 text-[12.5px]">
+                                        {formatRp(journalInfo.amount)}
+                                      </span>
+                                      <span className="text-[10px] text-slate-400 font-normal">
+                                        (Jurnal Lawan)
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">-</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-2 text-right tabular-nums whitespace-nowrap align-middle">
+                                  {journalInfo.counterpartSide === 'KREDIT' ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <span className="font-medium text-amber-700/90 text-[12.5px]">
+                                        {formatRp(journalInfo.amount)}
+                                      </span>
+                                      <span className="text-[10px] text-slate-400 font-normal">
+                                        (Jurnal Lawan)
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">-</span>
+                                  )}
+                                </td>
+                                <td
+                                  className="px-4 py-2 text-right text-slate-400 tabular-nums whitespace-nowrap align-middle"
+                                  title="Pasangan jurnal umum — tidak mengubah saldo kas fisik brankas"
+                                >
+                                  -
+                                </td>
+                              </tr>
+                            )}
                             {isExpanded && t.subRows && (
                               <tr
                                 data-testid={`topup-subrows-panel-${t.id}`}
