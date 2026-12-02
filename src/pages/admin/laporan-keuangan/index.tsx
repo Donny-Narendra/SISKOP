@@ -72,7 +72,7 @@ import {
   type CashFlowJournalCounterpartInfo,
   type CashFlowJournalCounterpartInput,
   type JournalSide,
-} from '../../../utils/cashFlowJournalMapping';
+} from '../../../utils/journalAccountMapper';
 
 export type {
   BalancedNeracaSummary,
