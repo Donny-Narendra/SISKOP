@@ -424,6 +424,8 @@ export interface LoanMatrixMember {
   memberId: string;
   nrp: string;
   nama: string;
+  satker?: string | null;
+  nomor_referensi?: string | null;
   tanggal_lahir?: string | null;
   loanTypeName?: string;
   loanTypeCode?: string;
@@ -462,6 +464,8 @@ export interface LoanMatrixMember {
     id: string;
     nrp: string;
     nama: string;
+    satker?: string | null;
+    nomor_referensi?: string | null;
     tanggal_lahir?: string | null;
     status?: string;
     membership_status?: string;
@@ -718,6 +722,8 @@ export const getLoanMatrix = async (
           id,
           nrp,
           nama,
+          satker,
+          nomor_referensi,
           tanggal_lahir,
           status,
           membership_status,
@@ -999,7 +1005,7 @@ export const getLoanMatrix = async (
             topup_settlement_amount,
             notes,
             loan_types ( id, code, name, financing_scheme ),
-            member:anggota ( id, nrp, nama, tanggal_lahir, status, membership_status, suspended_at, suspension_reason )
+            member:anggota ( id, nrp, nama, satker, nomor_referensi, tanggal_lahir, status, membership_status, suspended_at, suspension_reason )
           `
           : `
             id,
@@ -1133,6 +1139,8 @@ export const getLoanMatrix = async (
         memberId: member.id,
         nrp: member.nrp,
         nama: member.nama,
+        satker: member.satker ?? null,
+        nomor_referensi: member.nomor_referensi ?? null,
         tanggal_lahir: member.tanggal_lahir ?? loan.tanggal_lahir ?? null,
         loanTypeName: loanType?.name || loan.loanTypeName || 'Pinjaman Reguler',
         loanTypeCode: loanType?.code || loan.loanTypeCode || 'REGULER',
@@ -1403,6 +1411,8 @@ export const getLoanMatrix = async (
         memberId: member.id,
         nrp: member.nrp,
         nama: member.nama,
+        satker: member.satker ?? null,
+        nomor_referensi: member.nomor_referensi ?? null,
         tanggal_lahir: member.tanggal_lahir ?? loan.tanggal_lahir ?? null,
         loanTypeName: loanType?.name || 'Pinjaman Reguler',
         loanTypeCode: loanType?.code || 'REGULER',

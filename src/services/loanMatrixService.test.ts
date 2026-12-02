@@ -4566,7 +4566,15 @@ describe('loanMatrixService - Sinkronisasi Realisasi Angsuran antara getLoanMatr
       sisa_pinjaman: 55125000,
       status: 'paid_off',
       notes: 'Saldo Awal Pinjaman',
-      member: { id: 'mem-yuswan', nrp: '83010313', nama: 'YUSWAN EFENDI', status: 'aktif', membership_status: 'ACTIVE' },
+      member: {
+        id: 'mem-yuswan',
+        nrp: '83010313',
+        nama: 'YUSWAN EFENDI',
+        satker: 'NGAWI',
+        nomor_referensi: 'REF-83010313',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+      },
     };
 
     const schedules = [
@@ -4621,6 +4629,8 @@ describe('loanMatrixService - Sinkronisasi Realisasi Angsuran antara getLoanMatr
     expect(matrix.members).toHaveLength(1);
     expect(matrix.members[0].nrp).toBe('83010313');
     expect(matrix.members[0].nama).toBe('YUSWAN EFENDI');
+    expect(matrix.members[0].satker).toBe('NGAWI');
+    expect(matrix.members[0].nomor_referensi).toBe('REF-83010313');
     expect(matrix.members[0].isLoanActive).toBe(true);
     expect(matrix.members[0].status).toBe('active');
     expect(updateMock).toHaveBeenCalledWith({ status: 'active', sisa_pinjaman: 55125000 });

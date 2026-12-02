@@ -39,6 +39,13 @@ import {
   MonthLoanCell,
 } from '../../services/loanMatrixService';
 import { formatCurrency } from '../../utils/formatCurrency';
+import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  getSatkerFileSlug,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
 import * as ExcelJS from 'exceljs';
 import AdminLayout from '../../components/layout/AdminLayout';
 
@@ -480,6 +487,85 @@ const getRowComplianceInfo = (row: LoanMatrixMember, fallbackYear: number) => {
   };
 };
 
+export interface LoanMatrixKpiSummary {
+  complianceYTD: number;
+  totalCollectedYTD: number;
+  projectedNextMonth: number;
+  unpaidMembersCount: number;
+}
+
+export const computeLoanMatrixKpi = (
+  rows: LoanMatrixMember[],
+  year: number,
+  fallbackSummary?: Pick<
+    LoanMatrixSummary,
+    'complianceYTD' | 'totalCollectedYTD' | 'projectedNextMonth' | 'unpaidMembersCount'
+  > | null,
+  isUnfiltered = false
+): LoanMatrixKpiSummary => {
+  if (!fallbackSummary) {
+    return {
+      complianceYTD: 0,
+      totalCollectedYTD: 0,
+      projectedNextMonth: 0,
+      unpaidMembersCount: 0,
+    };
+  }
+
+  if (isUnfiltered) {
+    return {
+      complianceYTD: fallbackSummary.complianceYTD ?? 0,
+      totalCollectedYTD: fallbackSummary.totalCollectedYTD ?? 0,
+      projectedNextMonth: fallbackSummary.projectedNextMonth ?? 0,
+      unpaidMembersCount: fallbackSummary.unpaidMembersCount ?? 0,
+    };
+  }
+
+  const now = new Date();
+  const currentMonth = now.getMonth() + 1;
+  const currentYear = now.getFullYear();
+
+  let totalTargetYTD = 0;
+  let totalCollectedYTD = 0;
+  let projectedNextMonth = 0;
+  const unpaidMembersSet = new Set<string>();
+
+  for (const row of rows) {
+    const { isLoanCompleted } = getRowComplianceInfo(row, year);
+    for (let m = 1; m <= 12; m++) {
+      const cell = row.months?.[m];
+      if (!cell) continue;
+      const evalInfo = evaluateInstallmentStatus(cell);
+      const st = evalInfo.effectiveStatus;
+      const cellYear = cell.year ?? year;
+
+      if (st === 'PAID' || st === 'PARTIAL' || st === 'UNPAID' || st === 'FINISHED') {
+        totalTargetYTD += evalInfo.targetAmt;
+        totalCollectedYTD += evalInfo.paidAmt;
+        if (st === 'UNPAID' && !isLoanCompleted && m === currentMonth && cellYear === currentYear) {
+          unpaidMembersSet.add(row.memberId || row.nrp);
+        }
+      } else if (
+        st === 'PROJECTED' &&
+        !isLoanCompleted &&
+        m === currentMonth + 1 &&
+        cellYear === currentYear
+      ) {
+        projectedNextMonth += evalInfo.targetAmt;
+      }
+    }
+  }
+
+  const complianceYTD = totalTargetYTD > 0 ? (totalCollectedYTD / totalTargetYTD) * 100 : 0;
+
+  return {
+    complianceYTD,
+    totalCollectedYTD,
+    projectedNextMonth,
+    unpaidMembersCount: unpaidMembersSet.size,
+  };
+};
+
 export interface LoanMatrixProps {
   initialYear?: number;
   initialAvailableYears?: number[];
@@ -487,6 +573,7 @@ export interface LoanMatrixProps {
   initialSelectedLoan?: { loanId: string; nrp: string; nama: string } | null;
   initialCutoffDate?: string | null;
   initialSearch?: string;
+  initialSatker?: string;
   onYearChange?: (year: number) => void;
 }
 
@@ -553,6 +640,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   initialSelectedLoan,
   initialCutoffDate,
   initialSearch,
+  initialSatker,
   onYearChange,
   urlSearchQuery = '',
   urlTraceRef = '',
@@ -589,6 +677,33 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   
   const [loading, setLoading] = useState(initialData !== undefined ? false : true);
   const [data, setData] = useState<LoanMatrixSummary | null>(initialData ?? null);
+  const satkerSummary = useMemo(
+    () =>
+      buildSatkerOptions(
+        (data?.members || []).map((m) => ({
+          satker: m.satker ?? m.anggota?.satker ?? null,
+        }))
+      ),
+    [data?.members]
+  );
+  const [selectedSatker, setSelectedSatker] = useState<string>(() => {
+    if (urlSearchQuery || urlTraceRef) {
+      return SATKER_ALL;
+    }
+    return (
+      initialSatker ||
+      buildSatkerOptions(
+        (initialData?.members || []).map((m) => ({
+          satker: m.satker ?? m.anggota?.satker ?? null,
+        }))
+      ).defaultSatker
+    );
+  });
+  const hasInitializedSatkerRef = React.useRef<boolean>(
+    Boolean(initialSatker) ||
+      Boolean(urlSearchQuery || urlTraceRef) ||
+      (initialData !== undefined && (initialData?.members?.length ?? 0) > 0)
+  );
   const [selectedLoan, setSelectedLoan] = useState<{loanId: string, nrp: string, nama: string} | null>(initialSelectedLoan ?? null);
   const [journalModalItem, setJournalModalItem] = useState<CashFlowReferenceModalItem | null>(null);
   const [journalRelatedItems, setJournalRelatedItems] = useState<CashFlowReferenceModalItem[]>([]);
@@ -703,11 +818,22 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   }, [urlSearchQuery, statusFilter]);
 
   useEffect(() => {
-    if (urlSearchQuery) {
-      setSearch(urlSearchQuery);
-      setStatusFilter('ALL');
+    if (!hasInitializedSatkerRef.current && (data?.members?.length ?? 0) > 0) {
+      setSelectedSatker(satkerSummary.defaultSatker);
+      hasInitializedSatkerRef.current = true;
     }
-  }, [urlSearchQuery]);
+  }, [data?.members?.length, satkerSummary.defaultSatker]);
+
+  useEffect(() => {
+    if (urlSearchQuery || urlTraceRef) {
+      if (urlSearchQuery) {
+        setSearch(urlSearchQuery);
+        setStatusFilter('ALL');
+      }
+      setSelectedSatker(SATKER_ALL);
+      hasInitializedSatkerRef.current = true;
+    }
+  }, [urlSearchQuery, urlTraceRef]);
 
   useEffect(() => {
     if (urlTraceYear && urlTraceYear >= 2000 && urlTraceYear <= 2100) {
@@ -756,14 +882,24 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
 
   const filteredMembers = useMemo(() => {
     if (!data) return [];
+    const q = search.trim().toLowerCase();
     return data.members.filter(m => {
-      const matchSearch = 
-        m.nrp.toLowerCase().includes(search.toLowerCase()) || 
-        m.nama.toLowerCase().includes(search.toLowerCase()) ||
-        (m.loanNumber || '').toLowerCase().includes(search.toLowerCase()) ||
-        (m.loan_number || '').toLowerCase().includes(search.toLowerCase()) ||
-        (m.loanTypeName || m.loan_types?.name || '').toLowerCase().includes(search.toLowerCase()) ||
-        (m.loanTypeCode || m.loan_types?.code || '').toLowerCase().includes(search.toLowerCase());
+      const rowSatker = m.satker ?? m.anggota?.satker ?? null;
+      const rowNoRef = m.nomor_referensi ?? m.anggota?.nomor_referensi ?? '';
+      const rowNrp = String(m.anggota?.nrp || m.nrp || '');
+      const rowNama = String(m.anggota?.nama || m.nama || '');
+
+      const matchSatker = Boolean(urlTraceRef) ? true : matchesSatkerFilter(rowSatker, selectedSatker);
+      const matchSearch =
+        !q ||
+        rowNoRef.toLowerCase().includes(q) ||
+        rowNrp.toLowerCase().includes(q) ||
+        rowNama.toLowerCase().includes(q) ||
+        String(rowSatker || '').toLowerCase().includes(q) ||
+        (m.loanNumber || '').toLowerCase().includes(q) ||
+        (m.loan_number || '').toLowerCase().includes(q) ||
+        (m.loanTypeName || m.loan_types?.name || '').toLowerCase().includes(q) ||
+        (m.loanTypeCode || m.loan_types?.code || '').toLowerCase().includes(q);
       const rowStatusLower = String(m.status || '').trim().toLowerCase();
       const hasUnpaid = hasRowUnpaidInstallment(m);
       const isRowCompleted =
@@ -783,9 +919,21 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           Object.values(m.months).some(mo => (mo.status || '').toUpperCase() === 'FROZEN')
         ) : true;
       
-      return matchSearch && matchStatus;
+      return matchSatker && matchSearch && matchStatus;
     });
-  }, [data, search, statusFilter]);
+  }, [data, search, statusFilter, selectedSatker, urlTraceRef]);
+
+  const isUnfilteredView =
+    Boolean(data) &&
+    selectedSatker === SATKER_ALL &&
+    statusFilter === 'ALL' &&
+    !search.trim() &&
+    filteredMembers.length === (data?.members.length ?? 0);
+
+  const kpiSummary = useMemo(
+    () => computeLoanMatrixKpi(filteredMembers, year, data, isUnfilteredView),
+    [filteredMembers, year, data, isUnfilteredView]
+  );
 
   const bulkUnpaidStats = useMemo(
     () => computeBulkUnpaidStatsByMonth(filteredMembers, year),
@@ -883,7 +1031,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   // Reset page when search or filter changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, statusFilter]);
+  }, [search, statusFilter, selectedSatker]);
 
   const totalFiltered = filteredMembers.length;
   const totalPages = Math.ceil(totalFiltered / itemsPerPage);
@@ -1016,10 +1164,11 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   const handleResetTraceBack = React.useCallback(() => {
     setSearch('');
     setStatusFilter('ALL');
+    setSelectedSatker(satkerSummary.defaultSatker);
     setCurrentPage(1);
     lastScrolledKeyRef.current = '';
     onClearUrlSearch?.();
-  }, [onClearUrlSearch]);
+  }, [onClearUrlSearch, satkerSummary.defaultSatker]);
 
   useEffect(() => {
     if (!urlTraceRef) {
@@ -1054,8 +1203,10 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     const worksheet = workbook.addWorksheet(`Matriks Pinjaman ${year}`);
 
     worksheet.columns = [
+      { header: 'No. Ref', key: 'nomorReferensi', width: 16 },
       { header: 'NRP', key: 'nrp', width: 15 },
       { header: 'Nama', key: 'nama', width: 25 },
+      { header: 'Satker', key: 'satker', width: 18 },
       { header: 'No. Pinjaman', key: 'loanNumber', width: 20 },
       { header: 'Jenis Pinjaman', key: 'loanType', width: 20 },
       { header: 'Tenor (Bulan)', key: 'tenor', width: 15 },
@@ -1070,8 +1221,10 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
       const { isLoanCompleted: isMemberCompleted, rowCompliance: memberCompliance } = getRowComplianceInfo(m, year);
       const tenorVal = m.totalInstallmentsCount || m.agreedTenorMonths || m.agreed_tenor_months || m.tenor || 0;
       const row: any = {
+        nomorReferensi: m.nomor_referensi || m.anggota?.nomor_referensi || '-',
         nrp: m.anggota?.nrp || m.nrp,
         nama: m.anggota?.nama || m.nama,
+        satker: m.satker || m.anggota?.satker || '-',
         loanNumber: m.loan_number || m.loanNumber || '-',
         loanType: m.loan_types?.name || m.loanTypeName || 'Pinjaman Reguler',
         tenor: m.agreedTenorMonths || m.agreed_tenor_months || m.tenor || '-',
@@ -1091,7 +1244,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = `Matriks_Pinjaman_${year}.xlsx`;
+    link.download = `Matriks_Pinjaman_${getSatkerFileSlug(selectedSatker)}_${year}.xlsx`;
     link.click();
   };
 
@@ -1113,7 +1266,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             <h3 className="font-semibold text-sm">Kepatuhan YTD</h3>
           </div>
           <p className="text-3xl font-bold text-slate-800">
-            {data?.complianceYTD.toFixed(1) ?? '0.0'}%
+            {kpiSummary.complianceYTD.toFixed(1)}%
           </p>
         </div>
         <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm flex flex-col">
@@ -1122,7 +1275,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             <h3 className="font-semibold text-sm">Realisasi YTD</h3>
           </div>
           <p className="text-2xl font-bold text-slate-800">
-            {formatCurrency(data?.totalCollectedYTD ?? 0)}
+            {formatCurrency(kpiSummary.totalCollectedYTD)}
           </p>
         </div>
         <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm flex flex-col">
@@ -1131,7 +1284,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             <h3 className="font-semibold text-sm">Proyeksi Bulan Depan</h3>
           </div>
           <p className="text-2xl font-bold text-slate-800">
-            {formatCurrency(data?.projectedNextMonth ?? 0)}
+            {formatCurrency(kpiSummary.projectedNextMonth)}
           </p>
         </div>
         <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm flex flex-col">
@@ -1140,7 +1293,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             <h3 className="font-semibold text-sm">Anggota Menunggak</h3>
           </div>
           <p className="text-3xl font-bold text-slate-800">
-            {data?.unpaidMembersCount ?? 0}
+            {kpiSummary.unpaidMembersCount}
           </p>
         </div>
       </div>
@@ -1152,8 +1305,8 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
             <input 
               type="text" 
-              placeholder="Cari NRP atau Nama..."
-              title="Cari NRP, Nama, atau No. Pinjaman (LOAN-...)"
+              placeholder="Cari No. Ref, NRP, Nama, atau Satker..."
+              title="Cari No. Ref, NRP, Nama, Satker, atau No. Pinjaman (LOAN-...)"
               value={search}
               onChange={e => setSearch(e.target.value)}
               className="pl-9 pr-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
@@ -1173,6 +1326,27 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
               <option value="FROZEN">Dibekukan Sementara</option>
             </select>
           </div>
+          <select
+            data-testid="satker-filter-select"
+            aria-label="Filter Satker"
+            value={selectedSatker}
+            onChange={(e) => setSelectedSatker(e.target.value)}
+            className="border border-slate-300 rounded-lg py-2 px-3 bg-slate-50 text-sm font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
+          >
+            {satkerSummary.options.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count} Pinjaman)
+              </option>
+            ))}
+            <option value={SATKER_ALL}>
+              Semua Satker ({satkerSummary.totalCount} Pinjaman)
+            </option>
+            {satkerSummary.unassignedCount > 0 && (
+              <option value={SATKER_UNASSIGNED}>
+                Belum Diisi Satker ({satkerSummary.unassignedCount})
+              </option>
+            )}
+          </select>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -1462,6 +1636,22 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                         </div>
                         <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-500 mt-0.5">
                           <span>NRP: {row.anggota?.nrp || row.nrp}</span>
+                          {(row.nomor_referensi || row.anggota?.nomor_referensi) && (
+                            <span
+                              data-testid="loan-member-noref-badge"
+                              className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono text-[10px] font-semibold"
+                            >
+                              Ref: {row.nomor_referensi || row.anggota?.nomor_referensi}
+                            </span>
+                          )}
+                          {String(row.satker ?? row.anggota?.satker ?? '').trim() !== '' && (
+                            <span
+                              data-testid="loan-member-satker-badge"
+                              className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold"
+                            >
+                              {String(row.satker ?? row.anggota?.satker ?? '').trim().toUpperCase()}
+                            </span>
+                          )}
                           <span>•</span>
                           <span className="font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.2 rounded">
                             ({tenorDisplay} Bln)

@@ -12,6 +12,7 @@ import {
   computeBulkPreviewSummary,
   computeBulkUnpaidStatsByMonth,
   getSmartDefaultBulkTargetMonth,
+  computeLoanMatrixKpi,
 } from './LoanMatrix';
 import {
   getLoanMatrix,
@@ -265,7 +266,8 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       expect(html).toContain('Anggota Menunggak');
 
       // Filter Toolbar elements
-      expect(html).toContain('Cari NRP atau Nama...');
+      expect(html).toContain('Cari No. Ref, NRP, Nama, atau Satker...');
+      expect(html).toContain('data-testid="satker-filter-select"');
       expect(html).toContain('Semua Status');
       expect(html).toContain('Pinjaman Aktif');
       expect(html).toContain('Ada Tunggakan');
@@ -637,7 +639,7 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       const html = renderToStaticMarkup(<LoanMatrix initialData={mockSummaryData as any} />);
 
       // Find the filter toolbar segment (between Filter Toolbar container and Status Legend)
-      const toolbarStartIndex = html.indexOf('Cari NRP atau Nama...');
+      const toolbarStartIndex = html.indexOf('Cari No. Ref, NRP, Nama, atau Satker...');
       const legendStartIndex = html.indexOf('Keterangan Status:');
       expect(toolbarStartIndex).toBeGreaterThan(-1);
       expect(legendStartIndex).toBeGreaterThan(toolbarStartIndex);
@@ -645,8 +647,9 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       const toolbarSlice = html.slice(toolbarStartIndex, legendStartIndex);
 
       // Verify presence of all key components within the toolbar
-      expect(toolbarSlice).toContain('Cari NRP atau Nama...');
+      expect(toolbarSlice).toContain('Cari No. Ref, NRP, Nama, atau Satker...');
       expect(toolbarSlice).toContain('Semua Status');
+      expect(toolbarSlice).toContain('data-testid="satker-filter-select"');
       expect(toolbarSlice).toContain('data-testid="bulk-check-all-btn"');
       expect(toolbarSlice).toContain('Centang Semua s/d Bulan Tertentu');
       expect(toolbarSlice).not.toContain('data-testid="bulk-reconcile-btn"');
@@ -656,15 +659,17 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       expect(toolbarSlice).toContain('Tahun:');
 
       // Verify chronological / DOM ordering in toolbar:
-      // Search -> Status Filter -> Bulk Check -> Export Excel -> Year Selector
-      const searchPos = toolbarSlice.indexOf('Cari NRP atau Nama...');
+      // Search -> Status Filter -> Satker Filter -> Bulk Check -> Export Excel -> Year Selector
+      const searchPos = toolbarSlice.indexOf('Cari No. Ref, NRP, Nama, atau Satker...');
       const filterPos = toolbarSlice.indexOf('Semua Status');
+      const satkerPos = toolbarSlice.indexOf('data-testid="satker-filter-select"');
       const checkAllPos = toolbarSlice.indexOf('data-testid="bulk-check-all-btn"');
       const exportPos = toolbarSlice.indexOf('data-testid="export-excel-btn"');
       const yearPos = toolbarSlice.indexOf('Tahun:');
 
       expect(searchPos).toBeLessThan(filterPos);
-      expect(filterPos).toBeLessThan(checkAllPos);
+      expect(filterPos).toBeLessThan(satkerPos);
+      expect(satkerPos).toBeLessThan(checkAllPos);
       expect(checkAllPos).toBeLessThan(exportPos);
       expect(exportPos).toBeLessThan(yearPos);
     });
@@ -2037,6 +2042,163 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       expect(html).toContain('data-testid="installment-journal-btn-SALDO-AWAL-84110801-GAJISIPA-8"');
       expect(html).not.toContain('data-testid="installment-journal-btn-SALDO-AWAL-84110801-GAJISIPA-9"');
       expect(html).toContain('Klik untuk buka Bukti Jurnal Kas');
+    });
+  });
+
+  describe('Satker Filter (Default Most-Populous), Badges, Multi-Field Search & KPI Sync', () => {
+    const buildRow = (opts: {
+      id: string;
+      nrp: string;
+      nama: string;
+      satker?: string | null;
+      nomor_referensi?: string | null;
+      paidTarget?: number;
+      paidAmt?: number;
+      unpaidTarget?: number;
+      projTarget?: number;
+    }) => ({
+      id: opts.id,
+      loanId: opts.id,
+      loanNumber: `LOAN-${opts.id}`,
+      status: 'active',
+      memberId: `mem-${opts.id}`,
+      nrp: opts.nrp,
+      nama: opts.nama,
+      satker: opts.satker ?? null,
+      nomor_referensi: opts.nomor_referensi ?? null,
+      loanTypeName: 'Pinjaman Reguler',
+      agreedTenorMonths: 12,
+      tenor: 12,
+      principalAmount: 12000000,
+      isLoanActive: true,
+      totalLoans: 1,
+      complianceYTD: 100,
+      months: {
+        1: {
+          month: 1,
+          year: 2026,
+          status: 'PAID' as const,
+          targetAmount: opts.paidTarget ?? 1000000,
+          paidAmount: opts.paidAmt ?? 1000000,
+          loanId: opts.id,
+          loanNumber: `LOAN-${opts.id}`,
+          periodNumber: 1,
+          tenor: 12,
+        },
+        ...(opts.unpaidTarget
+          ? {
+              2: {
+                month: 2,
+                year: 2026,
+                status: 'UNPAID' as const,
+                targetAmount: opts.unpaidTarget,
+                paidAmount: 0,
+                loanId: opts.id,
+                loanNumber: `LOAN-${opts.id}`,
+                periodNumber: 2,
+                tenor: 12,
+              },
+            }
+          : {}),
+        ...(opts.projTarget
+          ? {
+              3: {
+                month: 3,
+                year: 2026,
+                status: 'PROJECTED' as const,
+                targetAmount: opts.projTarget,
+                paidAmount: 0,
+                loanId: opts.id,
+                loanNumber: `LOAN-${opts.id}`,
+                periodNumber: 3,
+                tenor: 12,
+              },
+            }
+          : {}),
+      },
+    });
+
+    const satkerSummaryData: LoanMatrixSummary = {
+      year: 2026,
+      complianceYTD: 75,
+      totalCollectedYTD: 3000000,
+      projectedNextMonth: 500000,
+      unpaidMembersCount: 1,
+      members: [
+        buildRow({ id: 'l1', nrp: '111', nama: 'Budi Ngawi', satker: 'NGAWI', nomor_referensi: 'REF-001', paidTarget: 1000000, paidAmt: 1000000 }),
+        buildRow({ id: 'l2', nrp: '222', nama: 'Siti Ngawi', satker: 'ngawi', nomor_referensi: 'REF-002', paidTarget: 1000000, paidAmt: 1000000 }),
+        buildRow({ id: 'l3', nrp: '333', nama: 'Andi Pitu', satker: 'PITU', nomor_referensi: 'REF-003', paidTarget: 500000, paidAmt: 500000, unpaidTarget: 500000 }),
+        buildRow({ id: 'l4', nrp: '444', nama: 'Dodi Tanpa Satker', satker: null, nomor_referensi: null, paidTarget: 500000, paidAmt: 500000 }),
+      ],
+    };
+
+    it('defaults satker dropdown to most-populous satker, renders badges, and hides other satkers initially', () => {
+      const html = renderToStaticMarkup(
+        <LoanMatrix initialData={satkerSummaryData} initialYear={2026} />
+      );
+
+      expect(html).toContain('data-testid="satker-filter-select"');
+      expect(html).toMatch(/<option [^>]*value="NGAWI"[^>]*selected[^>]*>NGAWI \(2 Pinjaman\)<\/option>/);
+      expect(html).toContain('PITU (1 Pinjaman)');
+      expect(html).toContain('Semua Satker (4 Pinjaman)');
+      expect(html).toContain('Belum Diisi Satker (1)');
+
+      expect(html).toContain('Budi Ngawi');
+      expect(html).toContain('Siti Ngawi');
+      expect(html).not.toContain('Andi Pitu');
+      expect(html).not.toContain('Dodi Tanpa Satker');
+
+      expect(html).toContain('data-testid="loan-member-satker-badge"');
+      expect(html).toContain('data-testid="loan-member-noref-badge"');
+      expect(html).toContain('Ref: REF-001');
+      expect(html).toContain('>NGAWI<');
+      // Filtered KPI for NGAWI only: 2.000.000 / 2.000.000 = 100.0%
+      expect(html).toContain('100.0%');
+      expect(html).toContain('2.000.000');
+    });
+
+    it('filters by nomor_referensi and satker when initialSatker is ALL', () => {
+      const htmlByRef = renderToStaticMarkup(
+        <LoanMatrix
+          initialData={satkerSummaryData}
+          initialYear={2026}
+          initialSatker="ALL"
+          initialSearch="REF-003"
+        />
+      );
+      expect(htmlByRef).toContain('Andi Pitu');
+      expect(htmlByRef).not.toContain('Budi Ngawi');
+
+      const htmlBySatkerText = renderToStaticMarkup(
+        <LoanMatrix
+          initialData={satkerSummaryData}
+          initialYear={2026}
+          initialSatker="ALL"
+          initialSearch="pitu"
+        />
+      );
+      expect(htmlBySatkerText).toContain('Andi Pitu');
+      expect(htmlBySatkerText).not.toContain('Budi Ngawi');
+    });
+
+    it('computeLoanMatrixKpi computes scoped metrics when filtered and preserves fallbackSummary when unfiltered', () => {
+      const unfiltered = computeLoanMatrixKpi(
+        satkerSummaryData.members,
+        2026,
+        satkerSummaryData,
+        true
+      );
+      expect(unfiltered).toEqual({
+        complianceYTD: 75,
+        totalCollectedYTD: 3000000,
+        projectedNextMonth: 500000,
+        unpaidMembersCount: 1,
+      });
+
+      const pituRows = satkerSummaryData.members.filter((m) => m.satker === 'PITU');
+      const filtered = computeLoanMatrixKpi(pituRows, 2026, satkerSummaryData, false);
+      expect(filtered.totalCollectedYTD).toBe(500000);
+      expect(filtered.complianceYTD).toBe(50);
     });
   });
 });
