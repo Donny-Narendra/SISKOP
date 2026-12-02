@@ -2518,28 +2518,67 @@ export const loanService = {
       }
     }
 
-    // 4b. Pelunasan otomatis penuh kontrak pinjaman lama sejenis (termasuk status 'berjalan' & skema pembiayaan)
-    let totalSettlementAmt = 0;
-    const settledOldLoanNumbers: string[] = [];
-    const settledOldLoanIds: string[] = [];
+    let memberInfo: any = Array.isArray(existingLoan?.anggota)
+      ? existingLoan.anggota[0]
+      : existingLoan?.anggota || (Array.isArray(loanRecord?.anggota) ? loanRecord.anggota[0] : loanRecord?.anggota);
+
     const memberIdForTopup = loanRecord.member_id || existingLoan?.member_id;
     const loanTypeIdForTopup = loanRecord.loan_type_id || existingLoan?.loan_type_id;
     const refinancedLoanId = loanRecord.refinanced_loan_id || existingLoan?.refinanced_loan_id || null;
+
+    if (!memberInfo && memberIdForTopup) {
+      try {
+        const memberTable: any = supabase.from('anggota');
+        if (memberTable && typeof memberTable.select === 'function') {
+          const mQ = memberTable.select('nrp, nama').eq('id', memberIdForTopup);
+          const mRes = typeof mQ?.maybeSingle === 'function'
+            ? await mQ.maybeSingle()
+            : typeof mQ?.single === 'function'
+              ? await mQ.single()
+              : await mQ;
+          if (mRes?.data) {
+            memberInfo = Array.isArray(mRes.data) ? mRes.data[0] : mRes.data;
+          }
+        }
+      } catch {
+        // Non-blocking member lookup
+      }
+    }
+
+    const nrpStr = String(memberInfo?.nrp || '').trim();
+    const namaStr = String(memberInfo?.nama || '').trim();
+    const memberSegment = [nrpStr, namaStr].filter(Boolean).join(' - ') || 'Anggota';
+
+    // 4b. Pelunasan otomatis penuh kontrak pinjaman lama sejenis (termasuk status 'berjalan' & skema pembiayaan)
+    let totalSettlementAmt = 0;
+    let recordedSettlementCashIn = 0;
+    const settledOldLoanNumbers: string[] = [];
+    const settledOldLoanIds: string[] = [];
 
     if (memberIdForTopup && (loanTypeIdForTopup || refinancedLoanId)) {
       try {
         const oldLoansMap = new Map<string, any>();
 
         if (loanTypeIdForTopup) {
-          const sameTypeRes: any = await runEnumSafeLoanStatusQuery(async (statuses) =>
-            await supabase
-              .from('loans')
-              .select('id, loan_number, principal_amount, amount, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )')
-              .eq('member_id', memberIdForTopup)
-              .eq('loan_type_id', loanTypeIdForTopup)
-              .in('status', statuses)
-              .neq('id', targetLoanId)
-          );
+          const runSameTypeQuery = async (withGoodsCols: boolean) => {
+            const cols = withGoodsCols
+              ? 'id, loan_number, principal_amount, amount, cost_price, markup_amount, item_description, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )'
+              : 'id, loan_number, principal_amount, amount, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )';
+            return await runEnumSafeLoanStatusQuery(async (statuses) =>
+              await supabase
+                .from('loans')
+                .select(cols)
+                .eq('member_id', memberIdForTopup)
+                .eq('loan_type_id', loanTypeIdForTopup)
+                .in('status', statuses)
+                .neq('id', targetLoanId)
+            );
+          };
+
+          let sameTypeRes: any = await runSameTypeQuery(true);
+          if (sameTypeRes?.error && isMissingColumnError(sameTypeRes.error)) {
+            sameTypeRes = await runSameTypeQuery(false);
+          }
 
           for (const row of sameTypeRes?.data || []) {
             if (
@@ -2554,11 +2593,20 @@ export const loanService = {
         }
 
         if (refinancedLoanId && !oldLoansMap.has(String(refinancedLoanId))) {
-          const refRes: any = await supabase
-            .from('loans')
-            .select('id, loan_number, principal_amount, amount, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )')
-            .eq('id', refinancedLoanId)
-            .maybeSingle();
+          const runRefQuery = async (withGoodsCols: boolean) => {
+            const cols = withGoodsCols
+              ? 'id, loan_number, principal_amount, amount, cost_price, markup_amount, item_description, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )'
+              : 'id, loan_number, principal_amount, amount, sisa_pinjaman, status, notes, loan_schedules ( id, target_amount, paid_amount, status )';
+            return await supabase
+              .from('loans')
+              .select(cols)
+              .eq('id', refinancedLoanId)
+              .maybeSingle();
+          };
+          let refRes: any = await runRefQuery(true);
+          if (refRes?.error && isMissingColumnError(refRes.error)) {
+            refRes = await runRefQuery(false);
+          }
           const refRow = refRes?.data;
           const refStatusLower = String(refRow?.status || '').trim().toLowerCase();
           if (
@@ -2574,31 +2622,166 @@ export const loanService = {
           loanRecord.loan_number || existingLoan?.loan_number || targetLoanId
         );
         const usedTopupReceipts: string[] = [];
+        const effectiveYm = extractYearMonthFromDate(effectiveDate);
+        const topupPaymentDateIso = `${effectiveDate}T08:00:00.000Z`;
+
+        const insertTopupRepaymentWithFallback = async (
+          basePayload: Record<string, any>,
+          initialReceiptNo: string
+        ): Promise<{ error: any; insertedId: string | null; receiptNo: string }> => {
+          const repayTable: any = supabase.from('loan_repayments');
+          if (!repayTable || typeof repayTable.insert !== 'function') {
+            return { error: null, insertedId: null, receiptNo: initialReceiptNo };
+          }
+          const runInsert = async (payload: Record<string, any>) => {
+            const call: any = repayTable.insert(payload);
+            if (call && typeof call.select === 'function') {
+              const sel = call.select('id');
+              if (sel && typeof sel.single === 'function') {
+                return await sel.single();
+              }
+              return await sel;
+            }
+            return await call;
+          };
+
+          let currentReceipt = initialReceiptNo;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const attemptPayload: Record<string, any> = {
+              ...basePayload,
+              receipt_number: currentReceipt,
+            };
+            let res = await runInsert(attemptPayload);
+            if (res?.error && isMissingColumnError(res.error)) {
+              const {
+                period_year: _py,
+                period_month: _pm,
+                transaction_date: _td,
+                ...withoutPeriodPayload
+              } = attemptPayload;
+              res = await runInsert(withoutPeriodPayload);
+              if (res?.error && isMissingColumnError(res.error)) {
+                const {
+                  principal_portion: _pp,
+                  margin_portion: _mp,
+                  ...withoutPortionPayload
+                } = withoutPeriodPayload;
+                res = await runInsert(withoutPortionPayload);
+                if (res?.error && isMissingColumnError(res.error)) {
+                  const { receipt_number: _rn, ...legacyPayload } = withoutPortionPayload;
+                  res = await runInsert(legacyPayload);
+                }
+              }
+            }
+            if (res?.error && isUniqueConstraintError(res.error) && attempt < 2) {
+              currentReceipt = incrementCompactRegister(currentReceipt, 1);
+              usedTopupReceipts.push(currentReceipt);
+              continue;
+            }
+            const insertedData = Array.isArray(res?.data) ? res.data[0] : res?.data;
+            return {
+              error: res?.error ?? null,
+              insertedId: insertedData?.id ? String(insertedData.id) : null,
+              receiptNo: currentReceipt,
+            };
+          }
+          return { error: null, insertedId: null, receiptNo: currentReceipt };
+        };
+
+        const insertTopupCashFlowIn = async (row: {
+          amount: number;
+          reference_id: string;
+          description: string;
+          transaction_date: string;
+        }): Promise<boolean> => {
+          const cfTable: any = supabase.from('cash_flow');
+          if (!cfTable || typeof cfTable.insert !== 'function') {
+            return false;
+          }
+          const createdAtIso = new Date().toISOString();
+          let cfInRes: any = await cfTable.insert([
+            {
+              direction: 'in',
+              amount: row.amount,
+              category: 'angsuran_pinjaman',
+              reference_id: row.reference_id,
+              description: row.description,
+              transaction_date: row.transaction_date,
+              created_at: createdAtIso,
+            },
+          ]);
+          if (cfInRes?.error && isMissingColumnError(cfInRes.error)) {
+            cfInRes = await cfTable.insert([
+              {
+                direction: 'in',
+                amount: row.amount,
+                category: 'angsuran_pinjaman',
+                reference_id: row.reference_id,
+                description: row.description,
+                created_at: createdAtIso,
+              },
+            ]);
+            if (cfInRes?.error && isMissingColumnError(cfInRes.error)) {
+              cfInRes = await cfTable.insert([
+                {
+                  direction: 'in',
+                  amount: row.amount,
+                  category: 'angsuran_pinjaman',
+                  reference_id: row.reference_id,
+                  created_at: createdAtIso,
+                },
+              ]);
+            }
+          }
+          if (cfInRes?.error) {
+            console.warn('[approveLoan -> cash_flow] Gagal mencatat kas masuk pelunasan top-up:', cfInRes.error);
+            return false;
+          }
+          return true;
+        };
 
         for (const oldLoan of oldLoansMap.values()) {
           const settlementAmt = computeRealRemainingPrincipal(oldLoan);
           totalSettlementAmt += settlementAmt;
           settledOldLoanIds.push(String(oldLoan.id));
-          settledOldLoanNumbers.push(String(oldLoan.loan_number || oldLoan.id));
+          const oldLoanNumber = String(oldLoan.loan_number || oldLoan.id);
+          settledOldLoanNumbers.push(oldLoanNumber);
 
-          const oldSchedQuery: any = supabase
-            .from('loan_schedules')
-            .select('id, period_number, target_amount, paid_amount, status')
-            .eq('loan_id', oldLoan.id);
-          const oldSchedRes =
-            typeof oldSchedQuery?.then === 'function'
-              ? await oldSchedQuery
-              : typeof oldSchedQuery?.neq === 'function'
-                ? await oldSchedQuery.neq('status', 'paid')
+          const runOldSchedQuery = async (withPortionCols: boolean) => {
+            const cols = withPortionCols
+              ? 'id, period_number, due_date, target_amount, paid_amount, principal_portion, margin_portion, status'
+              : 'id, period_number, target_amount, paid_amount, status';
+            const q: any = supabase
+              .from('loan_schedules')
+              .select(cols)
+              .eq('loan_id', oldLoan.id);
+            return typeof q?.then === 'function'
+              ? await q
+              : typeof q?.neq === 'function'
+                ? await q.neq('status', 'paid')
                 : { data: [] };
+          };
+          let oldSchedRes: any = await runOldSchedQuery(true);
+          if (oldSchedRes?.error && isMissingColumnError(oldSchedRes.error)) {
+            oldSchedRes = await runOldSchedQuery(false);
+          }
 
-          const schedulesToSettle = (oldSchedRes?.data || []).filter(
-            (sch: any) =>
-              String(sch?.status || '').trim().toLowerCase() !== 'paid' ||
-              Number(sch?.paid_amount || 0) < Number(sch?.target_amount || 0)
-          );
+          const schedulesToSettle = (oldSchedRes?.data || [])
+            .filter(
+              (sch: any) =>
+                String(sch?.status || '').trim().toLowerCase() !== 'paid' ||
+                Number(sch?.paid_amount || 0) < Number(sch?.target_amount || 0)
+            )
+            .sort((a: any, b: any) => Number(a?.period_number || 0) - Number(b?.period_number || 0));
 
-          for (const sch of schedulesToSettle) {
+          let sumSchedulesSettled = 0;
+          for (let idx = 0; idx < schedulesToSettle.length; idx++) {
+            const sch = schedulesToSettle[idx];
+            const scheduleSettledAmt = Math.max(
+              0,
+              Math.round(Number(sch.target_amount || 0) - Number(sch.paid_amount || 0))
+            );
+
             await supabase
               .from('loan_schedules')
               .update({
@@ -2606,6 +2789,63 @@ export const loanService = {
                 status: 'paid',
               })
               .eq('id', sch.id);
+
+            if (scheduleSettledAmt <= 0) continue;
+
+            sumSchedulesSettled += scheduleSettledAmt;
+            const periodNum = Number(sch.period_number || idx + 1);
+            const initialReceiptNo = await generateNextCompactRegister(supabase, {
+              table: 'loan_repayments',
+              column: 'receipt_number',
+              prefix: 'KW',
+              date: effectiveDate,
+              extraCodes: usedTopupReceipts,
+            });
+            usedTopupReceipts.push(initialReceiptNo);
+
+            const portions = calculateRepaymentPortions({
+              amountPaid: scheduleSettledAmt,
+              targetAmount: Number(sch.target_amount || scheduleSettledAmt),
+              schedulePrincipalPortion: sch.principal_portion,
+              scheduleMarginPortion: sch.margin_portion,
+              loanCostPrice: oldLoan.cost_price,
+              loanMarkupAmount: oldLoan.markup_amount,
+              loanTotalAmount: Number(oldLoan.principal_amount ?? oldLoan.amount ?? 0),
+            });
+
+            const repayBasePayload: Record<string, any> = {
+              loan_id: oldLoan.id,
+              schedule_id: sch.id,
+              amount_paid: scheduleSettledAmt,
+              payment_method: 'Kompensasi Top-Up',
+              payment_date: topupPaymentDateIso,
+              transaction_date: effectiveDate,
+              notes: `Pelunasan otomatis (Kompensasi Top-Up) Bln ke-${periodNum} melalui pinjaman baru ${newLoanNumber}`,
+            };
+            if (effectiveYm) {
+              repayBasePayload.period_year = effectiveYm.year;
+              repayBasePayload.period_month = effectiveYm.month;
+            }
+            if (portions.marginPortion > 0) {
+              repayBasePayload.principal_portion = portions.principalPortion;
+              repayBasePayload.margin_portion = portions.marginPortion;
+            }
+
+            const repayRes = await insertTopupRepaymentWithFallback(
+              repayBasePayload,
+              initialReceiptNo
+            );
+            const finalReceiptNo = repayRes.receiptNo || initialReceiptNo;
+
+            const cfInRecorded = await insertTopupCashFlowIn({
+              amount: scheduleSettledAmt,
+              reference_id: repayRes.insertedId || String(sch.id),
+              description: `Angsuran Pinjaman (${oldLoanNumber}) Bln ke-${periodNum} — ${memberSegment} [Kompensasi Top-Up ${newLoanNumber}] [${finalReceiptNo}]`,
+              transaction_date: effectiveDate,
+            });
+            if (cfInRecorded) {
+              recordedSettlementCashIn += scheduleSettledAmt;
+            }
           }
 
           // Sinkronkan tabel loan_installments secara non-blocking jika digunakan
@@ -2632,29 +2872,45 @@ export const loanService = {
             // Non-blocking jika tabel loan_installments tidak digunakan atau tidak tersedia
           }
 
-          if (settlementAmt > 0) {
-            const topupReceiptNo = await generateNextCompactRegister(supabase, {
+          const residualAmt = Math.max(0, Math.round(settlementAmt - sumSchedulesSettled));
+          if (residualAmt > 0) {
+            const initialResidualReceiptNo = await generateNextCompactRegister(supabase, {
               table: 'loan_repayments',
               column: 'receipt_number',
               prefix: 'KW',
+              date: effectiveDate,
               extraCodes: usedTopupReceipts,
             });
-            usedTopupReceipts.push(topupReceiptNo);
+            usedTopupReceipts.push(initialResidualReceiptNo);
 
-            const topupRepayPayload = {
+            const residualRepayPayload: Record<string, any> = {
               loan_id: oldLoan.id,
               schedule_id: null,
-              amount_paid: settlementAmt,
-              payment_method: 'TOPUP_COMPENSATION',
-              payment_date: new Date().toISOString(),
+              amount_paid: residualAmt,
+              payment_method: 'Kompensasi Top-Up',
+              payment_date: topupPaymentDateIso,
               transaction_date: effectiveDate,
-              receipt_number: topupReceiptNo,
-              notes: `Pelunasan otomatis s/d angsuran terakhir melalui pinjaman baru ${newLoanNumber}`,
+              notes: `Pelunasan otomatis s/d angsuran terakhir (Kompensasi Top-Up) melalui pinjaman baru ${newLoanNumber}`,
             };
-            const topupRepayRes = await supabase.from('loan_repayments').insert(topupRepayPayload);
-            if (topupRepayRes?.error && isMissingColumnError(topupRepayRes.error)) {
-              const { transaction_date: _td, ...legacyTopupRepay } = topupRepayPayload;
-              await supabase.from('loan_repayments').insert(legacyTopupRepay);
+            if (effectiveYm) {
+              residualRepayPayload.period_year = effectiveYm.year;
+              residualRepayPayload.period_month = effectiveYm.month;
+            }
+
+            const residualRepayRes = await insertTopupRepaymentWithFallback(
+              residualRepayPayload,
+              initialResidualReceiptNo
+            );
+            const finalResidualReceiptNo = residualRepayRes.receiptNo || initialResidualReceiptNo;
+
+            const residualCfInRecorded = await insertTopupCashFlowIn({
+              amount: residualAmt,
+              reference_id: residualRepayRes.insertedId || String(oldLoan.id),
+              description: `Pelunasan Top-Up Pinjaman (${oldLoanNumber}) — ${memberSegment} [Kompensasi Top-Up ${newLoanNumber}] [${finalResidualReceiptNo}]`,
+              transaction_date: effectiveDate,
+            });
+            if (residualCfInRecorded) {
+              recordedSettlementCashIn += residualAmt;
             }
           }
 
@@ -2736,14 +2992,15 @@ export const loanService = {
       }
     }
 
-    // 4c. Catat pengeluaran kas riil ke public.cash_flow secara idempoten
+    // 4c. Catat pengeluaran kas ke public.cash_flow secara idempoten (penuh jika kas masuk pelunasan sudah tercatat agar saldo brankas bersih tetap tepat)
     // Untuk Pembiayaan Barang: dasar pencairan adalah Harga Beli/Modal ke Supplier (cost_price)
     const effectiveSettlement =
       totalSettlementAmt > 0
         ? totalSettlementAmt
         : Math.max(0, Number(loanRecord.topup_settlement_amount ?? existingLoan?.topup_settlement_amount ?? 0));
     const grossDisbursementBase = isGoodsMarkup ? costPrice : finalPrincipal;
-    const disbursementOutflowAmount = Math.max(0, grossDisbursementBase - effectiveSettlement);
+    const unrecordedSettlementOffset = Math.max(0, effectiveSettlement - recordedSettlementCashIn);
+    const disbursementOutflowAmount = Math.max(0, grossDisbursementBase - unrecordedSettlementOffset);
 
     if (disbursementOutflowAmount > 0) {
       let cashFlowInsertError: Error | null = null;
@@ -2780,32 +3037,6 @@ export const loanService = {
           }
 
           if (!alreadyRecorded) {
-            let memberInfo: any = Array.isArray(existingLoan?.anggota)
-              ? existingLoan.anggota[0]
-              : existingLoan?.anggota || (Array.isArray(loanRecord?.anggota) ? loanRecord.anggota[0] : loanRecord?.anggota);
-
-            if (!memberInfo && memberIdForTopup) {
-              try {
-                const memberTable: any = supabase.from('anggota');
-                if (memberTable && typeof memberTable.select === 'function') {
-                  const mQ = memberTable.select('nrp, nama').eq('id', memberIdForTopup);
-                  const mRes = typeof mQ?.maybeSingle === 'function'
-                    ? await mQ.maybeSingle()
-                    : typeof mQ?.single === 'function'
-                      ? await mQ.single()
-                      : await mQ;
-                  if (mRes?.data) {
-                    memberInfo = Array.isArray(mRes.data) ? mRes.data[0] : mRes.data;
-                  }
-                }
-              } catch {
-                // Non-blocking member lookup
-              }
-            }
-
-            const nrpStr = String(memberInfo?.nrp || '').trim();
-            const namaStr = String(memberInfo?.nama || '').trim();
-            const memberSegment = [nrpStr, namaStr].filter(Boolean).join(' - ') || 'Anggota';
             const loanNumber = String(loanRecord.loan_number || existingLoan?.loan_number || '').trim();
             const loanNumberSeg = loanNumber ? ` [${loanNumber}]` : '';
             const itemDesc = String(

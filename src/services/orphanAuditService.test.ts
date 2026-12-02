@@ -1128,4 +1128,283 @@ describe('orphanAuditService', () => {
     expect(deleteMock).toHaveBeenCalled();
     expect(deleteInMock).toHaveBeenCalledWith('id', ['rep-legacy-agg']);
   });
+
+  it('produces 0 orphans for balanced top-up rollover with per-schedule Kompensasi Top-Up and balanced cash_flow', () => {
+    const dataset = makeEmptyDataset({
+      members: [{ id: 'mem-1', nrp: '19880101', nama: 'Budi', status: 'aktif' }],
+      loans: [
+        {
+          id: 'loan-old',
+          loan_number: 'LN2610-0001',
+          member_id: 'mem-1',
+          principal_amount: 1000000,
+          status: 'paid_off',
+          disbursed_at: '2026-10-01',
+        },
+        {
+          id: 'loan-new',
+          loan_number: 'LN2612-0001',
+          member_id: 'mem-1',
+          refinanced_loan_id: 'loan-old',
+          topup_settlement_amount: 500000,
+          principal_amount: 2000000,
+          status: 'active',
+          disbursed_at: '2026-12-02',
+          transaction_date: '2026-12-02',
+        },
+      ],
+      loanSchedules: [
+        { id: 'sch-old-1', loan_id: 'loan-old', period_number: 1, due_date: '2026-11-01', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+        { id: 'sch-old-2', loan_id: 'loan-old', period_number: 2, due_date: '2026-12-01', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+      ],
+      loanRepayments: [
+        {
+          id: 'rep-1',
+          loan_id: 'loan-old',
+          schedule_id: 'sch-old-1',
+          amount_paid: 500000,
+          payment_method: 'POTONG_GAJI',
+          receipt_number: 'KW2611-0001',
+          payment_date: '2026-11-01T08:00:00.000Z',
+        },
+        {
+          id: 'rep-2',
+          loan_id: 'loan-old',
+          schedule_id: 'sch-old-2',
+          amount_paid: 500000,
+          payment_method: 'Kompensasi Top-Up',
+          receipt_number: 'KW2612-0001',
+          transaction_date: '2026-12-02',
+          payment_date: '2026-12-02T08:00:00.000Z',
+        },
+      ],
+      cashFlows: [
+        {
+          id: 'cf-rep-1',
+          direction: 'in',
+          amount: 500000,
+          category: 'angsuran_pinjaman',
+          reference_id: 'rep-1',
+          description: 'Angsuran Pinjaman (LN2610-0001) Bln ke-1 [KW2611-0001]',
+          transaction_date: '2026-11-01',
+          created_at: '2026-11-01T08:00:00.000Z',
+        },
+        {
+          id: 'cf-rep-2',
+          direction: 'in',
+          amount: 500000,
+          category: 'angsuran_pinjaman',
+          reference_id: 'rep-2',
+          description: 'Angsuran Pinjaman (LN2610-0001) Bln ke-2 [Kompensasi Top-Up LN2612-0001] [KW2612-0001]',
+          transaction_date: '2026-12-02',
+          created_at: '2026-12-02T08:00:00.000Z',
+        },
+        {
+          id: 'cf-new-out',
+          direction: 'out',
+          amount: 2000000,
+          category: 'pencairan_pinjaman',
+          reference_id: 'loan-new',
+          description: 'Pencairan Pinjaman [LN2612-0001] — 19880101 - Budi (Potong Top-Up: Rp 500.000)',
+          transaction_date: '2026-12-02',
+          created_at: '2026-12-02T08:00:00.000Z',
+        },
+      ],
+    });
+
+    expect(analyzeOrphanRecords(dataset)).toEqual([]);
+  });
+
+  it('syncs legacy netted top-up schedules by linking Kompensasi Top-Up receipts without duplicating cash_flow and cleans up lump-sum TOPUP_COMPENSATION row', async () => {
+    const members = [{ id: 'mem-1', nrp: '19880101', nama: 'Budi', status: 'aktif' }];
+    const loans = [
+      {
+        id: 'loan-old-legacy',
+        loan_number: 'LN2610-0002',
+        member_id: 'mem-1',
+        principal_amount: 1000000,
+        status: 'paid_off',
+        disbursed_at: '2026-10-01',
+        notes: '[LUNAS KOMPENSASI] Dilunasi penuh sebesar Rp 1.000.000 dari pencairan pinjaman baru LN2612-0002',
+      },
+      {
+        id: 'loan-new-legacy',
+        loan_number: 'LN2612-0002',
+        member_id: 'mem-1',
+        refinanced_loan_id: 'loan-old-legacy',
+        topup_settlement_amount: 1000000,
+        principal_amount: 3000000,
+        status: 'active',
+        disbursed_at: '2026-12-02',
+        transaction_date: '2026-12-02',
+      },
+    ];
+    const loanSchedules = [
+      { id: 'sch-l-1', loan_id: 'loan-old-legacy', period_number: 1, due_date: '2026-11-01', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+      { id: 'sch-l-2', loan_id: 'loan-old-legacy', period_number: 2, due_date: '2026-12-01', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+    ];
+    const loanRepayments: any[] = [
+      {
+        id: 'rep-legacy-lump',
+        loan_id: 'loan-old-legacy',
+        schedule_id: null,
+        amount_paid: 1000000,
+        payment_method: 'TOPUP_COMPENSATION',
+        receipt_number: 'KW2612-0010',
+        transaction_date: '2026-12-02',
+        payment_date: '2026-12-02T08:00:00.000Z',
+        notes: 'Pelunasan otomatis s/d angsuran terakhir melalui pinjaman baru LN2612-0002',
+      },
+    ];
+    const cashFlows: any[] = [
+      {
+        id: 'cf-legacy-net-out',
+        direction: 'out',
+        amount: 2000000, // 3,000,000 - 1,000,000 netted outflow
+        category: 'pencairan_pinjaman',
+        reference_id: 'loan-new-legacy',
+        description: 'Pencairan Pinjaman [LN2612-0002] — 19880101 - Budi (Tenor 6 Bln, Potong Top-Up: Rp 1.000.000)',
+        transaction_date: '2026-12-02',
+        created_at: '2026-12-02T08:00:00.000Z',
+      },
+    ];
+
+    const items = analyzeOrphanRecords(
+      makeEmptyDataset({ members, loans, loanSchedules, loanRepayments, cashFlows })
+    );
+    expect(items).toHaveLength(2);
+    for (const item of items) {
+      expect(item.anomalyType).toBe('missing_receipt_and_cashflow');
+      expect(item.missingTarget).toBe('loan_repayments');
+      expect(item.rawRecord.hasCashFlow).toBe(true);
+      expect(item.rawRecord.isTopupRollover).toBe(true);
+      expect(item.rawRecord.previewCashFlowDate).toBe('2026-12-02');
+    }
+
+    const insertedCashFlows: any[] = [];
+    let seq = 0;
+    (supabase.from as any).mockImplementation((table: string) => {
+      if (table === 'loan_repayments') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(async (_c: string, val: string) => ({
+              data: loanRepayments.filter((r) => r.loan_id === val),
+              error: null,
+            })),
+          })),
+          insert: vi.fn((payload: any) => {
+            const created = { id: `rep-sync-${++seq}`, ...payload };
+            loanRepayments.push(created);
+            return {
+              select: () => ({
+                single: vi.fn().mockResolvedValue({ data: created, error: null }),
+              }),
+            };
+          }),
+          delete: vi.fn(() => ({
+            in: vi.fn(async (_c: string, ids: string[]) => {
+              for (const id of ids) {
+                const idx = loanRepayments.findIndex((r) => r.id === id);
+                if (idx >= 0) loanRepayments.splice(idx, 1);
+              }
+              return { error: null };
+            }),
+          })),
+        };
+      }
+      if (table === 'loan_schedules') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(async (_c: string, val: string) => ({
+              data: loanSchedules.filter((s) => s.loan_id === val),
+              error: null,
+            })),
+          })),
+        };
+      }
+      if (table === 'cash_flow') {
+        return {
+          insert: vi.fn(async (payload: any) => {
+            insertedCashFlows.push(payload);
+            return { error: null };
+          }),
+        };
+      }
+      return {};
+    });
+
+    const res = await syncUnreceiptedInstallments(items);
+    expect(res.errors).toEqual([]);
+    expect(res.syncedCount).toBe(2);
+    expect(res.createdReceiptsCount).toBe(2);
+    expect(res.createdCashFlowsCount).toBe(0);
+    expect(insertedCashFlows).toHaveLength(0);
+    expect(loanRepayments.some((r) => r.id === 'rep-legacy-lump')).toBe(false);
+    expect(loanRepayments.every((r) => r.payment_method === 'Kompensasi Top-Up' && r.transaction_date === '2026-12-02')).toBe(true);
+
+    const rescanItems = analyzeOrphanRecords(
+      makeEmptyDataset({ members, loans, loanSchedules, loanRepayments, cashFlows })
+    );
+    expect(rescanItems).toEqual([]);
+  });
+
+  it('distinguishes earlier migration periods (needing receipt + cash_flow) from later netted top-up periods on the same old loan', () => {
+    const items = analyzeOrphanRecords(
+      makeEmptyDataset({
+        members: [{ id: 'mem-1', nrp: '19880101', nama: 'Budi' }],
+        loans: [
+          {
+            id: 'loan-mixed-old',
+            loan_number: 'SALDO-AWAL-19880101-REG',
+            member_id: 'mem-1',
+            principal_amount: 2000000,
+            status: 'paid_off',
+            disbursed_at: '2026-01-15',
+          },
+          {
+            id: 'loan-mixed-new',
+            loan_number: 'LN2612-0005',
+            member_id: 'mem-1',
+            refinanced_loan_id: 'loan-mixed-old',
+            topup_settlement_amount: 1000000,
+            principal_amount: 3000000,
+            status: 'active',
+            transaction_date: '2026-12-02',
+          },
+        ],
+        loanSchedules: [
+          { id: 'sch-m-1', loan_id: 'loan-mixed-old', period_number: 1, due_date: '2026-02-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+          { id: 'sch-m-2', loan_id: 'loan-mixed-old', period_number: 2, due_date: '2026-03-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+          { id: 'sch-m-3', loan_id: 'loan-mixed-old', period_number: 3, due_date: '2026-04-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+          { id: 'sch-m-4', loan_id: 'loan-mixed-old', period_number: 4, due_date: '2026-05-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+        ],
+        cashFlows: [
+          {
+            id: 'cf-mixed-net-out',
+            direction: 'out',
+            amount: 2000000,
+            category: 'pencairan_pinjaman',
+            reference_id: 'loan-mixed-new',
+            description: 'Pencairan Pinjaman [LN2612-0005] — Potong Top-Up: Rp 1.000.000',
+            transaction_date: '2026-12-02',
+            created_at: '2026-12-02T08:00:00.000Z',
+          },
+        ],
+      })
+    );
+
+    expect(items).toHaveLength(4);
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get('sch-m-1')?.missingTarget).toBe('loan_repayments & cash_flow');
+    expect(byId.get('sch-m-1')?.rawRecord.isTopupRollover).toBeUndefined();
+    expect(byId.get('sch-m-2')?.missingTarget).toBe('loan_repayments & cash_flow');
+    expect(byId.get('sch-m-2')?.rawRecord.isTopupRollover).toBeUndefined();
+
+    expect(byId.get('sch-m-3')?.missingTarget).toBe('loan_repayments');
+    expect(byId.get('sch-m-3')?.rawRecord.isTopupRollover).toBe(true);
+    expect(byId.get('sch-m-3')?.rawRecord.hasCashFlow).toBe(true);
+    expect(byId.get('sch-m-4')?.missingTarget).toBe('loan_repayments');
+    expect(byId.get('sch-m-4')?.rawRecord.isTopupRollover).toBe(true);
+    expect(byId.get('sch-m-4')?.rawRecord.hasCashFlow).toBe(true);
+  });
 });

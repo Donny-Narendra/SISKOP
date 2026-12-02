@@ -7,6 +7,7 @@ import {
   getMonthlyClosingsByYear,
   getMonthlyMemberSummaries,
 } from './monthlyClosingService';
+import { isTopupCompensationPaymentMethod } from './orphanAuditService';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
@@ -1430,7 +1431,7 @@ export async function computeYearEndPreview(
   const repaidAfterYearEndByLoan = new Map<string, number>();
   for (const r of allRepayments || []) {
     const method = String(r?.payment_method || '').toUpperCase();
-    if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') continue;
+    if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) continue;
     const lid = String(r?.loan_id || '');
     if (!lid) continue;
     const amt = Math.max(0, Number(r?.amount_paid || 0));
@@ -1673,7 +1674,7 @@ export async function computeYearEndPreview(
   // Realisasi Margin Pembiayaan Barang pada tahun {fiscalYear}
   const repaymentsInYear = (allRepayments || []).filter((r: any) => {
     const method = String(r?.payment_method || '').toUpperCase();
-    if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') return false;
+    if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) return false;
     if (Number(r?.amount_paid || 0) <= 0) return false;
     const pDate = r?.payment_date ? String(r.payment_date).slice(0, 10) : '';
     if (pDate && /^\d{4}-\d{2}-\d{2}$/.test(pDate)) {

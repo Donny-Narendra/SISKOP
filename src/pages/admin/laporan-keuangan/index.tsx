@@ -51,6 +51,8 @@ import {
   scanAllOrphanRecords,
   ORPHAN_AUDIT_UPDATED_EVENT,
   filterRedundantLegacySaldoAwalRepayments,
+  filterRedundantLegacyTopupRepayments,
+  isTopupCompensationPaymentMethod,
 } from '../../../services/orphanAuditService';
 import { fetchAllPaginatedSafe } from '../../../utils/supabasePagination';
 import { getMonthNameId } from '../../../services/monthlyClosingService';
@@ -1245,7 +1247,8 @@ export function computeOutstandingLoanReceivableAsOf(
     );
     const lid = String(loan?.id || '');
     const rawLoanRepays = lid ? repaymentsByLoanId.get(lid) || [] : [];
-    const { cleaned: cleanedRepays } = filterRedundantLegacySaldoAwalRepayments(rawLoanRepays);
+    const { cleaned: afterSaldoAwalRepays } = filterRedundantLegacySaldoAwalRepayments(rawLoanRepays);
+    const { cleaned: cleanedRepays } = filterRedundantLegacyTopupRepayments(afterSaldoAwalRepays);
 
     let paidUpToEndDate = 0;
     let paidAfterEndDate = 0;
@@ -1255,7 +1258,7 @@ export function computeOutstandingLoanReceivableAsOf(
 
       const method = String(r?.payment_method || '').toUpperCase().trim();
       let repayEffDate: string | null = null;
-      if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+      if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
         const py = Number(r?.period_year);
         const pm = Number(r?.period_month);
         if (
@@ -2242,7 +2245,7 @@ export async function getShuEstimation(
     if (repayTable && typeof repayTable.select === 'function') {
       const resolveRepaymentEffectiveDateYmd = (r: any): string | null => {
         const method = String(r?.payment_method || '').trim().toUpperCase();
-        if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+        if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
           const py = Number(r?.period_year);
           const pm = Number(r?.period_month);
           if (
@@ -2321,12 +2324,14 @@ export async function getShuEstimation(
       for (const bucket of repaymentsByLoan.values()) {
         const { redundant } = filterRedundantLegacySaldoAwalRepayments(bucket);
         for (const red of redundant) redundantLegacySet.add(red);
+        const { redundant: redundantTopup } = filterRedundantLegacyTopupRepayments(bucket);
+        for (const red of redundantTopup) redundantLegacySet.add(red);
       }
 
       const validRepayments = rawRepayments.filter((r: any) => {
         if (redundantLegacySet.has(r)) return false;
         const method = String(r?.payment_method || '').toUpperCase();
-        if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') return false;
+        if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) return false;
         const pDate = resolveRepaymentEffectiveDateYmd(r);
         if (pDate && (pDate < startDate || pDate > endDate)) {
           return false;
@@ -2485,7 +2490,7 @@ export async function getShuEstimation(
         const methodUpper = String(r?.payment_method || '').trim().toUpperCase();
         const hasValidPaidPeriod =
           methodUpper !== 'POTONG_SIMPANAN_KLIRING' &&
-          methodUpper !== 'TOPUP_COMPENSATION' &&
+          !isTopupCompensationPaymentMethod(methodUpper) &&
           Number.isInteger(Number(r?.period_year)) &&
           Number(r?.period_year) >= 1900 &&
           Number(r?.period_year) <= 2100 &&

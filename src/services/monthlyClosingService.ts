@@ -12,7 +12,11 @@ import {
 import { isPosCashSaleCategory } from '../utils/posCashFlowFormat';
 import { normalizeDepositTypeCode } from './savingsRateService';
 import { calculateRepaymentPortions } from './loanService';
-import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
+import {
+  filterRedundantLegacySaldoAwalRepayments,
+  filterRedundantLegacyTopupRepayments,
+  isTopupCompensationPaymentMethod,
+} from './orphanAuditService';
 import {
   getEffectivePeriodDateIso,
   isOpeningBalanceLoanRecord,
@@ -428,7 +432,7 @@ function resolveLoanEffectiveDate(loan: any): string {
 
 function resolveLoanRepaymentEffectiveDate(r: any): string {
   const method = String(r?.payment_method || '').toUpperCase().trim();
-  if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+  if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
     const py = Number(r?.period_year);
     const pm = Number(r?.period_month);
     if (
@@ -457,7 +461,7 @@ function classifyLoanRepaymentPeriod(
   monthEndDate: string
 ): 'before' | 'in_month' | 'after' {
   const method = String(r?.payment_method || '').toUpperCase().trim();
-  if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+  if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
     const py = Number(r?.period_year);
     const pm = Number(r?.period_month);
     if (
@@ -1470,7 +1474,8 @@ export async function calculateMonthlySnapshot(
   const cleanedRepaymentsByLoanId = new Map<string, any[]>();
   const cleanedRepayments: any[] = [];
   for (const [lid, list] of rawRepaymentsByLoanId.entries()) {
-    const { cleaned } = filterRedundantLegacySaldoAwalRepayments(list);
+    const { cleaned: afterSaldoAwal } = filterRedundantLegacySaldoAwalRepayments(list);
+    const { cleaned } = filterRedundantLegacyTopupRepayments(afterSaldoAwal);
     cleanedRepaymentsByLoanId.set(lid, cleaned);
     cleanedRepayments.push(...cleaned);
   }
@@ -1790,7 +1795,7 @@ export async function calculateMonthlySnapshot(
   // 3. Realisasi Margin Pembiayaan Barang (bulan M & scan YTD jika diperlukan)
   const repaymentsForMargin = cleanedRepayments.filter((r: any) => {
     const method = String(r?.payment_method || '').toUpperCase();
-    if (method === 'SALDO_AWAL' || method === 'TOPUP_COMPENSATION') return false;
+    if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) return false;
     if (Number(r?.amount_paid || 0) <= 0) return false;
     const pDate = resolveLoanRepaymentEffectiveDate(r);
     if (needFullYtdScan) {

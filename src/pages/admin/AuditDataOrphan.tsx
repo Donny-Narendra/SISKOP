@@ -798,8 +798,14 @@ export default function AuditDataOrphan({
 
             <div className="p-5 space-y-4 text-xs">
               <p className="text-slate-700 leading-relaxed">
-                Sistem akan menerbitkan rekaman kwitansi (<span className="font-mono">loan_repayments</span>) dan/atau mutasi kas masuk (<span className="font-mono">cash_flow</span>) secara idempoten sesuai tanggal jatuh tempo masing-masing periode:
+                Sistem akan menerbitkan rekaman kwitansi (<span className="font-mono">loan_repayments</span>) dan/atau mutasi kas masuk (<span className="font-mono">cash_flow</span>) secara idempoten sesuai tanggal efektif masing-masing periode:
               </p>
+
+              {pendingSyncItems.some((item) => item.rawRecord?.isTopupRollover === true) && (
+                <div className="p-3 rounded-xl bg-teal-50 border border-teal-200 text-teal-900 leading-relaxed">
+                  Termin lunas hasil <strong>Kompensasi Top-Up</strong> akan ditautkan kwitansinya per termin dengan metode <span className="font-mono">Kompensasi Top-Up</span> tanpa menduplikasi mutasi kas yang sudah tercatat bersih pada pinjaman baru.
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
                 <div>
@@ -822,9 +828,12 @@ export default function AuditDataOrphan({
                   const loan = item.rawRecord?.loan;
                   const loanNumber = String(loan?.loan_number || item.referenceCode);
                   const periodNum = Number(sch?.period_number || 0);
+                  const isTopupRollover = item.rawRecord?.isTopupRollover === true;
                   const previewReceipt =
                     item.rawRecord?.previewReceiptNumber ||
-                    `KW-MIGRASI/${loanNumber}/B${periodNum}`;
+                    (isTopupRollover
+                      ? `KW-TOPUP/${loanNumber}/B${periodNum}`
+                      : `KW-MIGRASI/${loanNumber}/B${periodNum}`);
                   const previewDate =
                     item.rawRecord?.previewCashFlowDate ||
                     String(sch?.due_date || item.transactionDate || '-').slice(0, 10);
@@ -863,7 +872,11 @@ export default function AuditDataOrphan({
                                 : 'bg-teal-50 text-teal-700 border border-teal-200'
                             }`}
                           >
-                            {hasCashFlow ? 'Kas Ada' : 'Catat Arus Kas'}
+                            {hasCashFlow
+                              ? isTopupRollover
+                                ? 'Kas Tercakup Top-Up'
+                                : 'Kas Ada'
+                              : 'Catat Arus Kas'}
                           </span>
                         </div>
                       </div>

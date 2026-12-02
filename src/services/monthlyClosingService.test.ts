@@ -1244,8 +1244,9 @@ describe('monthlyClosingService', () => {
           loan_id: 'loan-a',
           amount_paid: 800000,
           margin_portion: 80000, // MUST be excluded from SHU margin!
+          transaction_date: '2026-11-10',
           payment_date: '2026-11-10',
-          payment_method: 'TOPUP_COMPENSATION',
+          payment_method: 'Kompensasi Top-Up',
         },
         {
           id: 'rep-b-dec',

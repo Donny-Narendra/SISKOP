@@ -13,6 +13,7 @@ import {
   rebalanceGoodsMarkupSchedulePortions
 } from './loanService';
 import { supabase } from '../lib/supabaseClient';
+import { analyzeOrphanRecords } from './orphanAuditService';
 
 vi.mock('../lib/supabaseClient', () => {
   return {
@@ -1623,13 +1624,37 @@ describe('loanService', () => {
         { id: 'sch-old-1', payload: { paid_amount: 625000, status: 'paid' } },
       ]);
       expect(insertedRepayments).toHaveLength(1);
-      expect(insertedRepayments[0].loan_id).toBe('loan-old-1');
-      expect(insertedRepayments[0].amount_paid).toBe(625000);
-      expect(insertedRepayments[0].payment_method).toBe('TOPUP_COMPENSATION');
+      expect(insertedRepayments[0]).toMatchObject({
+        loan_id: 'loan-old-1',
+        schedule_id: 'sch-old-1',
+        amount_paid: 625000,
+        payment_method: 'Kompensasi Top-Up',
+        transaction_date: '2026-11-16',
+        period_year: 2026,
+        period_month: 11,
+      });
+      expect(insertedRepayments[0].notes).toContain('LOAN-NEW-001');
       expect(updatedLoans.some((u) => u.id === 'loan-old-1' && u.payload.status === 'paid_off' && u.payload.sisa_pinjaman === 0)).toBe(true);
-      expect(insertedCashFlows).toHaveLength(1);
-      expect(insertedCashFlows[0].direction).toBe('out');
-      expect(insertedCashFlows[0].amount).toBe(1375000);
+
+      const cfInRows = insertedCashFlows.filter((cf) => cf.direction === 'in');
+      const cfOutRows = insertedCashFlows.filter((cf) => cf.direction === 'out');
+      expect(cfInRows).toHaveLength(1);
+      expect(cfInRows[0]).toMatchObject({
+        direction: 'in',
+        category: 'angsuran_pinjaman',
+        amount: 625000,
+        transaction_date: '2026-11-16',
+      });
+      expect(cfOutRows).toHaveLength(1);
+      expect(cfOutRows[0]).toMatchObject({
+        direction: 'out',
+        amount: 2000000,
+        transaction_date: '2026-11-16',
+      });
+      const netCashImpact =
+        cfInRows.reduce((s, r) => s + r.amount, 0) -
+        cfOutRows.reduce((s, r) => s + r.amount, 0);
+      expect(netCashImpact).toBe(-1375000);
     });
 
     it('recalculates topup settlement from loan_schedules (principal - SUM(paid_amount)) instead of stale sisa_pinjaman', async () => {
@@ -1794,8 +1819,12 @@ describe('loanService', () => {
 
       const approved = await loanService.approveLoan('loan-fajar-new', '2026-11-16');
       expect(approved.topup_settlement_amount).toBe(1125000);
-      expect(insertedRepayments).toHaveLength(1);
-      expect(insertedRepayments[0].amount_paid).toBe(1125000);
+      // 1 schedule row (125k) + 1 residual row (1,000k) = 1,125,000
+      expect(insertedRepayments).toHaveLength(2);
+      expect(
+        insertedRepayments.reduce((sum, r) => sum + Number(r.amount_paid || 0), 0)
+      ).toBe(1125000);
+      expect(insertedRepayments.every((r) => r.payment_method === 'Kompensasi Top-Up')).toBe(true);
       expect(
         updatedLoans.some(
           (u) => u.id === 'loan-fajar-new' && u.payload.topup_settlement_amount === 1125000
@@ -1806,8 +1835,15 @@ describe('loanService', () => {
           (u) => u.id === 'loan-fajar-old' && u.payload.status === 'paid_off' && u.payload.sisa_pinjaman === 0
         )
       ).toBe(true);
-      expect(insertedCashFlows).toHaveLength(1);
-      expect(insertedCashFlows[0].amount).toBe(875000);
+      const cfInTotal = insertedCashFlows
+        .filter((cf) => cf.direction === 'in')
+        .reduce((s, r) => s + r.amount, 0);
+      const cfOutTotal = insertedCashFlows
+        .filter((cf) => cf.direction === 'out')
+        .reduce((s, r) => s + r.amount, 0);
+      expect(cfInTotal).toBe(1125000);
+      expect(cfOutTotal).toBe(2000000);
+      expect(cfInTotal - cfOutTotal).toBe(-875000);
     });
 
     it('approveLoan settles running old same-type loan with status "berjalan" through last installment, logs TOPUP_COMPENSATION, writes notes on both loans, and records net cash_flow', async () => {
@@ -1946,13 +1982,18 @@ describe('loanService', () => {
       expect(updatedSchedules).toHaveLength(10);
       expect(updatedSchedules.every((s) => s.payload.status === 'paid' && s.payload.paid_amount === 200000)).toBe(true);
 
-      expect(insertedRepayments).toHaveLength(1);
-      expect(insertedRepayments[0]).toMatchObject({
-        loan_id: 'loan-old-tes1',
-        amount_paid: 2000000,
-        payment_method: 'TOPUP_COMPENSATION',
-      });
-      expect(insertedRepayments[0].notes).toContain('LOAN-1795422216507');
+      // 10 per-schedule loan_repayments rows emitted with Kompensasi Top-Up
+      expect(insertedRepayments).toHaveLength(10);
+      expect(insertedRepayments.every((r, idx) =>
+        r.loan_id === 'loan-old-tes1' &&
+        r.schedule_id === `sch-tes1-${idx + 2}` &&
+        r.amount_paid === 200000 &&
+        r.payment_method === 'Kompensasi Top-Up' &&
+        r.transaction_date === '2026-11-23' &&
+        r.period_year === 2026 &&
+        r.period_month === 11 &&
+        String(r.notes || '').includes('LOAN-1795422216507')
+      )).toBe(true);
 
       const oldLoanUpd = updatedLoans.find((u) => u.id === 'loan-old-tes1');
       expect(oldLoanUpd?.payload.status).toBe('paid_off');
@@ -1967,9 +2008,15 @@ describe('loanService', () => {
       expect(newLoanCompUpd?.payload.notes).toContain('LOAN-1795333396946');
       expect(newLoanCompUpd?.payload.notes).toContain('3.000.000');
 
-      expect(insertedCashFlows).toHaveLength(1);
-      expect(insertedCashFlows[0].direction).toBe('out');
-      expect(insertedCashFlows[0].amount).toBe(3000000);
+      const cfInRows = insertedCashFlows.filter((cf) => cf.direction === 'in');
+      const cfOutRows = insertedCashFlows.filter((cf) => cf.direction === 'out');
+      expect(cfInRows).toHaveLength(10);
+      expect(cfInRows.every((cf) => cf.category === 'angsuran_pinjaman' && cf.transaction_date === '2026-11-23')).toBe(true);
+      expect(cfInRows.reduce((s, r) => s + r.amount, 0)).toBe(2000000);
+      expect(cfOutRows).toHaveLength(1);
+      expect(cfOutRows[0].amount).toBe(5000000);
+      expect(cfOutRows[0].transaction_date).toBe('2026-11-23');
+      expect(cfInRows.reduce((s, r) => s + r.amount, 0) - cfOutRows[0].amount).toBe(-3000000);
     });
 
     it('approveLoan settles same-type old GOODS_MARKUP loan using cost_price and records net cash_flow outflow', async () => {
@@ -2099,10 +2146,223 @@ describe('loanService', () => {
 
       await loanService.approveLoan('loan-new-brg', '2026-11-23');
       expect(updatedLoans.some((u) => u.id === 'loan-old-brg' && u.payload.status === 'paid_off')).toBe(true);
-      expect(insertedCashFlows).toHaveLength(1);
-      // 5,000,000 cost_price - 2,000,000 old settlement = 3,000,000 net cash outflow
-      expect(insertedCashFlows[0].amount).toBe(3000000);
-      expect(insertedCashFlows[0].description).toContain('Potong Top-Up: Rp 2.000.000');
+      const cfInRows = insertedCashFlows.filter((cf) => cf.direction === 'in');
+      const cfOutRows = insertedCashFlows.filter((cf) => cf.direction === 'out');
+      expect(cfInRows).toHaveLength(4);
+      expect(cfInRows.reduce((s, r) => s + r.amount, 0)).toBe(2000000);
+      expect(cfOutRows).toHaveLength(1);
+      // 5,000,000 full cost_price out - 2,000,000 settlement in = -3,000,000 net cash outflow
+      expect(cfOutRows[0].amount).toBe(5000000);
+      expect(cfOutRows[0].description).toContain('Potong Top-Up: Rp 2.000.000');
+      expect(cfInRows.reduce((s, r) => s + r.amount, 0) - cfOutRows[0].amount).toBe(-3000000);
+    });
+
+    it('approveLoan top-up produces 0 orphan findings when fed into analyzeOrphanRecords', async () => {
+      const members = [{ id: 'mem-int', nrp: '19880101', nama: 'Budi Topup', status: 'aktif' }];
+      const loansState: any[] = [
+        {
+          id: 'loan-int-old',
+          loan_number: 'LN2610-0001',
+          member_id: 'mem-int',
+          loan_type_id: 'lt-reg',
+          principal_amount: 1000000,
+          amount: 1000000,
+          sisa_pinjaman: 750000,
+          status: 'active',
+          disbursed_at: '2026-10-01',
+          transaction_date: '2026-10-01',
+        },
+        {
+          id: 'loan-int-new',
+          loan_number: 'LN2612-0001',
+          member_id: 'mem-int',
+          loan_type_id: 'lt-reg',
+          refinanced_loan_id: 'loan-int-old',
+          topup_settlement_amount: 750000,
+          principal_amount: 2000000,
+          amount: 2000000,
+          tenor: 4,
+          agreed_tenor_months: 4,
+          monthly_target: 500000,
+          planned_installment_amount: 500000,
+          transaction_date: '2026-12-02',
+          status: 'draft',
+        },
+      ];
+      const schedulesState: any[] = [
+        { id: 'sch-int-1', loan_id: 'loan-int-old', period_number: 1, due_date: '2026-11-01', target_amount: 250000, paid_amount: 250000, status: 'paid' },
+        { id: 'sch-int-2', loan_id: 'loan-int-old', period_number: 2, due_date: '2026-12-01', target_amount: 250000, paid_amount: 0, status: 'unpaid' },
+        { id: 'sch-int-3', loan_id: 'loan-int-old', period_number: 3, due_date: '2027-01-01', target_amount: 250000, paid_amount: 0, status: 'unpaid' },
+        { id: 'sch-int-4', loan_id: 'loan-int-old', period_number: 4, due_date: '2027-02-01', target_amount: 250000, paid_amount: 0, status: 'unpaid' },
+      ];
+      const repaymentsState: any[] = [
+        {
+          id: 'rep-int-1',
+          loan_id: 'loan-int-old',
+          schedule_id: 'sch-int-1',
+          amount_paid: 250000,
+          payment_method: 'POTONG_GAJI',
+          receipt_number: 'KW2611-0001',
+          payment_date: '2026-11-01T08:00:00.000Z',
+        },
+      ];
+      const cashFlowsState: any[] = [
+        {
+          id: 'cf-int-old-out',
+          direction: 'out',
+          amount: 1000000,
+          category: 'pencairan_pinjaman',
+          reference_id: 'loan-int-old',
+          description: 'Pencairan Pinjaman [LN2610-0001] — 19880101 - Budi Topup',
+          transaction_date: '2026-10-01',
+          created_at: '2026-10-01T08:00:00.000Z',
+        },
+        {
+          id: 'cf-int-rep-1',
+          direction: 'in',
+          amount: 250000,
+          category: 'angsuran_pinjaman',
+          reference_id: 'rep-int-1',
+          description: 'Angsuran Pinjaman (LN2610-0001) Bln ke-1 — 19880101 - Budi Topup [KW2611-0001]',
+          transaction_date: '2026-11-01',
+          created_at: '2026-11-01T08:00:00.000Z',
+        },
+      ];
+
+      let seq = 100;
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: (col: string, val: any) => {
+                if (col === 'id') {
+                  const found = loansState.find((l) => l.id === val);
+                  const enriched = found
+                    ? { ...found, loan_schedules: schedulesState.filter((s) => s.loan_id === found.id) }
+                    : null;
+                  return {
+                    maybeSingle: vi.fn().mockResolvedValue({ data: enriched, error: null }),
+                    single: vi.fn().mockResolvedValue({ data: enriched, error: null }),
+                  };
+                }
+                if (col === 'member_id') {
+                  return {
+                    eq: () => ({
+                      in: () => ({
+                        neq: vi.fn().mockResolvedValue({
+                          data: loansState
+                            .filter((l) => l.member_id === val && l.id !== 'loan-int-new' && l.status === 'active')
+                            .map((l) => ({ ...l, loan_schedules: schedulesState.filter((s) => s.loan_id === l.id) })),
+                          error: null,
+                        }),
+                      }),
+                    }),
+                  };
+                }
+                return { maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }) };
+              },
+            }),
+            update: (payload: any) => ({
+              eq: (_col: string, val: any) => {
+                const target = loansState.find((l) => l.id === val);
+                if (target) Object.assign(target, payload);
+                return {
+                  select: () => ({
+                    single: vi.fn().mockResolvedValue({ data: target, error: null }),
+                  }),
+                  then: (cb: any) => Promise.resolve({ data: target, error: null }).then(cb),
+                };
+              },
+            }),
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: () => ({
+              eq: (_c: string, val: any) => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: members.find((m) => m.id === val) || null,
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: () => ({
+              eq: (_col: string, val: any) => {
+                if (val === 'loan-int-new') {
+                  return { limit: vi.fn().mockResolvedValue({ data: [], error: null }) };
+                }
+                return Promise.resolve({
+                  data: schedulesState.filter((s) => s.loan_id === val),
+                  error: null,
+                });
+              },
+            }),
+            insert: vi.fn(async (rows: any[]) => {
+              rows.forEach((r) => schedulesState.push({ id: `sch-new-${++seq}`, ...r }));
+              return { data: rows, error: null };
+            }),
+            update: (payload: any) => ({
+              eq: (_col: string, val: any) => {
+                const target = schedulesState.find((s) => s.id === val);
+                if (target) Object.assign(target, payload);
+                return Promise.resolve({ data: null, error: null });
+              },
+            }),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: (payload: any) => {
+              const row = { id: `rep-topup-${++seq}`, ...payload };
+              repaymentsState.push(row);
+              return {
+                select: () => ({
+                  single: vi.fn().mockResolvedValue({ data: row, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+                }),
+              }),
+            }),
+            insert: (rows: any[]) => {
+              rows.forEach((r) => cashFlowsState.push({ id: `cf-topup-${++seq}`, ...r }));
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'audit_logs') {
+          return { insert: vi.fn().mockResolvedValue({ error: null }) };
+        }
+        return {};
+      });
+
+      await loanService.approveLoan('loan-int-new', '2026-12-02');
+
+      const orphans = analyzeOrphanRecords({
+        cashFlows: cashFlowsState,
+        loans: loansState,
+        loanSchedules: schedulesState,
+        loanRepayments: repaymentsState,
+        members,
+        memberDeposits: [],
+        depositTransactions: [],
+        lebaranCycles: [],
+        sales: [],
+        storeCreditPayments: [],
+      });
+      expect(orphans).toEqual([]);
     });
   });
 

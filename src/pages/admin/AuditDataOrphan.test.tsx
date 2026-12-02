@@ -181,4 +181,45 @@ describe('AuditDataOrphan Page', () => {
     expect(html).toContain('SALDO-AWAL-197006162009101001-GAJISIPA');
     expect(html).toContain('1.000.000');
   });
+
+  it('renders top-up rollover sync item with Tautkan Kwitansi Top-Up without inflating cash impact', () => {
+    const topupSyncItems: OrphanRecordItem[] = [
+      {
+        id: 'sch-topup-2',
+        sourceTable: 'loan_schedules',
+        anomalyType: 'missing_receipt_and_cashflow',
+        recommendedActionLabel: 'Tautkan Kwitansi Top-Up',
+        referenceCode: 'LN2610-0002 • Bln Ke-2',
+        transactionDate: '2026-12-02',
+        moduleCategory: 'Angsuran Tanpa Kwitansi/Kas',
+        description: 'Angsuran Ke-2 (LN2610-0002) — 19880101 - Budi',
+        amount: 500000,
+        direction: 'neutral',
+        missingTarget: 'loan_repayments',
+        reason: 'Termin lunas hasil Kompensasi Top-Up (LN2612-0002) belum memiliki kwitansi per termin di loan_repayments.',
+        rawRecord: {
+          hasReceipt: false,
+          hasCashFlow: true,
+          isTopupRollover: true,
+          topupNewLoanNumber: 'LN2612-0002',
+          previewReceiptNumber: 'KW-TOPUP/LN2610-0002/B2',
+          previewCashFlowDate: '2026-12-02',
+        },
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/admin/audit-orphan']}>
+        <AuditDataOrphan
+          initialItems={topupSyncItems}
+          initialScannedAt="2026-12-02T10:00:00.000Z"
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('LN2610-0002');
+    expect(html).toContain('Kompensasi Top-Up');
+    expect(html).toContain('500.000');
+    expect(html).toContain('Sinkronkan Terpilih (0)');
+  });
 });
