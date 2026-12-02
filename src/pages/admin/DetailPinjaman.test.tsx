@@ -1,8 +1,10 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import {
+import DetailPinjaman, {
   BulkAuditSettlementModal,
+  isLoanJournalEligibleStatus,
   isSchedulePastDueBeforeCurrentMonth,
   selectInstallmentIdsUpToPeriod,
   formatInstallmentPeriodRange,
@@ -94,5 +96,86 @@ describe('DetailPinjaman Bulk Audit Settlement Helpers & Modal', () => {
     expect(html).toContain('Potong Gaji');
     expect(html).toContain('Tunai');
     expect(html).toContain('Transfer Bank');
+  });
+
+  it('shows Buka Bukti Jurnal & Buku Pembantu button only for active/approved/completed loans and hides it for pending/rejected', () => {
+    for (const status of ['active', 'approved', 'berjalan', 'disbursed', 'completed', 'paid_off', 'lunas', 'paid']) {
+      expect(isLoanJournalEligibleStatus(status)).toBe(true);
+    }
+    for (const status of ['pending', 'draft', 'rejected', 'ditolak', 'suspended', '', null]) {
+      expect(isLoanJournalEligibleStatus(status)).toBe(false);
+    }
+
+    const activeHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-active-1',
+            loan_number: 'LN2612-0101',
+            status: 'active',
+            principal_amount: 5000000,
+            tenor: 10,
+            anggota: { nama: 'Budi Santoso', nrp: '88010001' },
+            loan_types: { name: 'Pinjaman Reguler' },
+          }}
+          initialSchedules={[]}
+        />
+      </MemoryRouter>
+    );
+    expect(activeHtml).toContain('data-testid="btn-open-loan-journal"');
+    expect(activeHtml).toContain('Buka Bukti Jurnal &amp; Buku Pembantu');
+
+    const paidOffHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-paid-1',
+            loan_number: 'LN2612-0102',
+            status: 'paid_off',
+            principal_amount: 3000000,
+            tenor: 6,
+            anggota: { nama: 'Siti Aminah', nrp: '88010002' },
+            loan_types: { name: 'Pinjaman Reguler' },
+          }}
+          initialSchedules={[]}
+        />
+      </MemoryRouter>
+    );
+    expect(paidOffHtml).toContain('data-testid="btn-open-loan-journal"');
+    expect(paidOffHtml).toContain('Buka Bukti Jurnal &amp; Buku Pembantu');
+
+    const pendingHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-pending-1',
+            loan_number: 'LN2612-0103',
+            status: 'pending',
+            principal_amount: 2000000,
+            tenor: 4,
+            anggota: { nama: 'Agus Setiawan', nrp: '88010003' },
+          }}
+          initialSchedules={[]}
+        />
+      </MemoryRouter>
+    );
+    expect(pendingHtml).not.toContain('data-testid="btn-open-loan-journal"');
+
+    const rejectedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-rejected-1',
+            loan_number: 'LN2612-0104',
+            status: 'rejected',
+            principal_amount: 2000000,
+            tenor: 4,
+            anggota: { nama: 'Dedi Kurniawan', nrp: '88010004' },
+          }}
+          initialSchedules={[]}
+        />
+      </MemoryRouter>
+    );
+    expect(rejectedHtml).not.toContain('data-testid="btn-open-loan-journal"');
   });
 });

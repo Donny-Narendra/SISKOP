@@ -2,9 +2,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect } from 'vitest';
 import CashFlowReferenceModal, {
+  exportJournalReferencePdf,
   type CashFlowReferenceModalItem,
 } from './CashFlowReferenceModal';
 import type { CashFlowReferenceBreakdown } from '../../services/cashFlowAuditService';
+import { buildLoanVoucherJournal } from '../../utils/journalAccountMapper';
 
 const baseOpeningItem: CashFlowReferenceModalItem = {
   id: 'b27310a3-1111-2222-3333-444455556666',
@@ -1547,5 +1549,375 @@ describe('CashFlowReferenceModal Component', () => {
     expect(html).toContain('KW-GD-001');
     expect(html).toContain('data-testid="btn-trace-gagal-debet"');
     expect(html).toContain('Telusuri di Menu Gagal Debet →');
+  });
+
+  describe('Ayat Jurnal Umum (Double-Entry) Card & PDF Export', () => {
+    it('renders balanced DEBET & KREDIT journal table for full loan disbursement and footer PDF export button', () => {
+      const item: CashFlowReferenceModalItem = {
+        ...baseOpeningItem,
+        id: 'cf-disb-full-1',
+        referensi: 'CF-DISBFULL',
+        kategori: 'pencairan_pinjaman',
+        deskripsi: 'Pencairan Pinjaman [LN2612-0005] — 88010001 - Budi',
+        kas_masuk: 0,
+        kas_keluar: 10000000,
+        direction: 'out',
+        created_at: '2026-12-01T08:00:00.000Z',
+      };
+      const breakdown: CashFlowReferenceBreakdown = {
+        kind: 'loan_disbursement',
+        journal: {
+          id: item.id,
+          refCode: item.referensi,
+          category: item.kategori,
+          direction: 'out',
+          amount: 10000000,
+          description: item.deskripsi,
+          unitUsaha: 'Simpan Pinjam',
+          referenceId: 'loan-full-1',
+          createdAt: '2026-12-01T08:00:00.000Z',
+        },
+        loanDisbursement: {
+          loanId: 'loan-full-1',
+          loanNumber: 'LN2612-0005',
+          loanTypeName: 'Pinjaman Reguler',
+          amount: 10000000,
+          principalAmount: 10000000,
+          tenor: 10,
+          status: 'active',
+          disbursedAt: '2026-12-01T08:00:00.000Z',
+          description: item.deskripsi,
+          member: { nrp: '88010001', nama: 'Budi' },
+        },
+      };
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <CashFlowReferenceModal
+            cashFlowItem={item}
+            onClose={() => {}}
+            initialBreakdown={breakdown}
+          />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('data-testid="double-entry-journal-card"');
+      expect(html).toContain('Ayat Jurnal Umum (Double-Entry)');
+      expect(html).toContain('data-testid="journal-balance-badge"');
+      expect(html).toContain('BALANCE');
+      expect(html).toContain('Piutang Pembiayaan / Pinjaman Anggota (Bertambah)');
+      expect(html).toContain('↳');
+      expect(html).toContain('Kas Brankas');
+      expect(html).toContain('Rp 10.000.000');
+      expect(html).toContain('TOTAL');
+      expect(html).toContain('data-testid="btn-download-journal-pdf"');
+      expect(html).toContain('Unduh Bukti Jurnal (.pdf)');
+
+      const voucher = buildLoanVoucherJournal({
+        kind: 'disbursement',
+        amount: 10000000,
+        loanNumber: 'LN2612-0005',
+      });
+      const pdfDoc = exportJournalReferencePdf({
+        item,
+        breakdown,
+        doubleEntryVoucher: voucher,
+        autoSave: false,
+      });
+      expect((pdfDoc as any).lastAutoTable).toBeDefined();
+      expect(pdfDoc.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+    });
+
+    it('renders 3-line balanced journal table for top-up loan disbursement (settled old loan + net cash disbursed)', () => {
+      const item: CashFlowReferenceModalItem = {
+        ...baseOpeningItem,
+        id: 'cf-disb-topup-1',
+        referensi: 'CF-TOPUP01',
+        kategori: 'pencairan_pinjaman',
+        deskripsi:
+          'Pencairan Pinjaman [LN2612-0001] — 79060276 - ANWARUL MUSTOFA (Potong Pelunasan SALDO-AWAL-79060276-PINJAMANREGULER Rp 6.500.000)',
+        kas_masuk: 0,
+        kas_keluar: 13500000,
+        direction: 'out',
+        created_at: '2026-12-01T09:00:00.000Z',
+      };
+      const breakdown: CashFlowReferenceBreakdown = {
+        kind: 'loan_disbursement',
+        journal: {
+          id: item.id,
+          refCode: item.referensi,
+          category: item.kategori,
+          direction: 'out',
+          amount: 13500000,
+          description: item.deskripsi,
+          unitUsaha: 'Simpan Pinjam',
+          referenceId: 'loan-new-topup',
+          createdAt: '2026-12-01T09:00:00.000Z',
+        },
+        loanDisbursement: {
+          loanId: 'loan-new-topup',
+          loanNumber: 'LN2612-0001',
+          loanTypeName: 'Pinjaman Reguler',
+          amount: 13500000,
+          principalAmount: 20000000,
+          tenor: 20,
+          status: 'active',
+          disbursedAt: '2026-12-01T09:00:00.000Z',
+          description: item.deskripsi,
+          member: { nrp: '79060276', nama: 'ANWARUL MUSTOFA' },
+          refinancedLoanId: 'loan-old-topup',
+          refinancedLoanNumber: 'SALDO-AWAL-79060276-PINJAMANREGULER',
+          topupSettlementAmount: 6500000,
+          netDisbursementAmount: 13500000,
+        },
+      };
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <CashFlowReferenceModal
+            cashFlowItem={item}
+            onClose={() => {}}
+            initialBreakdown={breakdown}
+          />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('data-testid="double-entry-journal-card"');
+      expect(html).toContain('data-testid="journal-balance-badge"');
+      expect(html).toContain('Piutang Pinjaman Baru (LN2612-0001)');
+      expect(html).toContain('Piutang Pinjaman Lama (SALDO-AWAL-79060276-PINJAMANREGULER)');
+      expect(html).toContain('Kas Brankas (Pencairan Bersih)');
+      expect(html).toContain('Rp 20.000.000');
+      expect(html).toContain('Rp 6.500.000');
+      expect(html).toContain('Rp 13.500.000');
+    });
+
+    it('renders balanced journal table for regular installment and top-up compensation settlement', () => {
+      const regItem: CashFlowReferenceModalItem = {
+        ...baseOpeningItem,
+        id: 'cf-inst-reg-1',
+        referensi: 'CF-INSTREG',
+        kategori: 'angsuran_pinjaman',
+        deskripsi: 'Angsuran Pinjaman [LN2612-0005] Bln ke-1 — 88010001 - Budi',
+        kas_masuk: 850000,
+        kas_keluar: 0,
+        direction: 'in',
+        created_at: '2026-12-01T10:00:00.000Z',
+      };
+      const regBreakdown: CashFlowReferenceBreakdown = {
+        kind: 'loan_installment',
+        journal: {
+          id: regItem.id,
+          refCode: regItem.referensi,
+          category: regItem.kategori,
+          direction: 'in',
+          amount: 850000,
+          description: regItem.deskripsi,
+          unitUsaha: 'Simpan Pinjam',
+          referenceId: 'sched-reg-1',
+          createdAt: '2026-12-01T10:00:00.000Z',
+        },
+        loanInstallment: {
+          loanId: 'loan-full-1',
+          scheduleId: 'sched-reg-1',
+          loanNumber: 'LN2612-0005',
+          loanTypeName: 'Pinjaman Reguler',
+          isGoodsFinancing: false,
+          periodNumber: 1,
+          tenor: 10,
+          amount: 850000,
+          principalPortion: 850000,
+          marginPortion: 0,
+          createdAt: '2026-12-01T10:00:00.000Z',
+          description: regItem.deskripsi,
+          member: { nrp: '88010001', nama: 'Budi' },
+        },
+      };
+
+      const regHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <CashFlowReferenceModal
+            cashFlowItem={regItem}
+            onClose={() => {}}
+            initialBreakdown={regBreakdown}
+          />
+        </MemoryRouter>
+      );
+
+      expect(regHtml).toContain('data-testid="double-entry-journal-card"');
+      expect(regHtml).toContain('data-testid="journal-balance-badge"');
+      expect(regHtml).toContain('Kas Brankas');
+      expect(regHtml).toContain('Piutang Pinjaman Anggota (Berkurang)');
+      expect(regHtml).toContain('Rp 850.000');
+
+      const compItem: CashFlowReferenceModalItem = {
+        ...baseOpeningItem,
+        id: 'cf-inst-comp-1',
+        referensi: 'CF-COMP001',
+        kategori: 'PELUNASAN_TOPUP',
+        deskripsi:
+          '[LUNAS KOMPENSASI] Pinjaman LOAN-OLD-100 dilunasi penuh dari pencairan pinjaman baru LOAN-NEW-200',
+        kas_masuk: 2000000,
+        kas_keluar: 0,
+        direction: 'in',
+        created_at: '2026-12-01T11:00:00.000Z',
+      };
+      const compBreakdown: CashFlowReferenceBreakdown = {
+        kind: 'loan_installment',
+        journal: {
+          id: compItem.id,
+          refCode: compItem.referensi,
+          category: compItem.kategori,
+          direction: 'in',
+          amount: 2000000,
+          description: compItem.deskripsi,
+          unitUsaha: 'Simpan Pinjam',
+          referenceId: 'sched-comp-1',
+          createdAt: '2026-12-01T11:00:00.000Z',
+        },
+        loanInstallment: {
+          loanId: 'loan-old-100',
+          scheduleId: 'sched-comp-1',
+          loanNumber: 'LOAN-OLD-100',
+          loanTypeName: 'Pinjaman Reguler',
+          isGoodsFinancing: false,
+          periodNumber: 4,
+          tenor: 10,
+          amount: 2000000,
+          principalPortion: 2000000,
+          marginPortion: 0,
+          createdAt: '2026-12-01T11:00:00.000Z',
+          description: compItem.deskripsi,
+          member: { nrp: '88010001', nama: 'Budi' },
+          isTopupCompensation: true,
+          newLoanNumber: 'LOAN-NEW-200',
+        },
+      };
+
+      const compHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <CashFlowReferenceModal
+            cashFlowItem={compItem}
+            onClose={() => {}}
+            initialBreakdown={compBreakdown}
+          />
+        </MemoryRouter>
+      );
+
+      expect(compHtml).toContain('data-testid="double-entry-journal-card"');
+      expect(compHtml).toContain('data-testid="journal-balance-badge"');
+      expect(compHtml).toContain('Piutang Pinjaman Baru (LOAN-NEW-200)');
+      expect(compHtml).toContain('Piutang Pinjaman Lama (LOAN-OLD-100) — Lunas Kompensasi');
+      expect(compHtml).toContain('Rp 2.000.000');
+    });
+
+    it('renders balanced journal table for member deposit and hides card on opening_savings rows', () => {
+      const depItem: CashFlowReferenceModalItem = {
+        ...baseOpeningItem,
+        id: 'cf-dep-journal-1',
+        referensi: 'CF-DEPJ001',
+        kategori: 'SETORAN_ANGGOTA',
+        deskripsi: 'Setoran Anggota Budi (88010001) [KW-SETOR-001]',
+        kas_masuk: 450000,
+        kas_keluar: 0,
+        direction: 'in',
+        created_at: '2026-12-01T12:00:00.000Z',
+      };
+      const depBreakdown: CashFlowReferenceBreakdown = {
+        kind: 'MEMBER_DEPOSIT_BATCH',
+        journal: {
+          id: depItem.id,
+          refCode: depItem.referensi,
+          category: depItem.kategori,
+          direction: 'in',
+          amount: 450000,
+          description: depItem.deskripsi,
+          unitUsaha: 'Simpan Pinjam',
+          referenceId: null,
+          createdAt: '2026-12-01T12:00:00.000Z',
+        },
+        memberDepositBatch: {
+          sourceMenu: 'Simpanan & Buku Besar → Setoran Simpanan',
+          receiptNumber: 'KW-SETOR-001',
+          paymentMethod: 'tunai',
+          member: { id: 'm-1', nrp: '88010001', nama: 'Budi' },
+          items: [
+            {
+              id: 'tx-1',
+              depositTypeName: 'Simpanan Wajib',
+              depositTypeCode: 'WAJIB',
+              forMonth: 12,
+              forYear: 2026,
+              periodLabel: 'Desember 2026',
+              paymentMethod: 'tunai',
+              referenceNo: 'KW-SETOR-001',
+              description: 'Setoran Wajib Des 2026',
+              notes: null,
+              amount: 450000,
+              createdAt: '2026-12-01T12:00:00.000Z',
+            },
+          ],
+          totalAmount: 450000,
+          journalAmount: 450000,
+          difference: 0,
+          isMatched: true,
+        },
+      };
+
+      const depHtml = renderToStaticMarkup(
+        <CashFlowReferenceModal
+          cashFlowItem={depItem}
+          onClose={() => {}}
+          initialBreakdown={depBreakdown}
+        />
+      );
+
+      expect(depHtml).toContain('data-testid="double-entry-journal-card"');
+      expect(depHtml).toContain('data-testid="journal-balance-badge"');
+      expect(depHtml).toContain('Kas Brankas');
+      expect(depHtml).toContain('Kewajiban Simpanan Anggota (Hutang Bertambah)');
+      expect(depHtml).toContain('Rp 450.000');
+      expect(depHtml).toContain('data-testid="btn-download-journal-pdf"');
+
+      const openingBreakdown: CashFlowReferenceBreakdown = {
+        kind: 'opening_savings',
+        journal: {
+          id: baseOpeningItem.id,
+          refCode: baseOpeningItem.referensi,
+          category: baseOpeningItem.kategori,
+          direction: 'in',
+          amount: 26840000,
+          description: baseOpeningItem.deskripsi,
+          unitUsaha: 'Umum',
+          referenceId: null,
+          createdAt: '2026-03-01T00:00:00.000Z',
+        },
+        openingSavings: {
+          byDepositType: {
+            pokok: 5000000,
+            wajib: 15000000,
+            belanja: 3840000,
+            lebaran: 3000000,
+            lainnya: 0,
+            items: [],
+          },
+          memberRows: [],
+          calculatedTotal: 26840000,
+          journalAmount: 26840000,
+          difference: 0,
+          isMatched: true,
+          transactionCount: 4,
+        },
+      };
+
+      const openingHtml = renderToStaticMarkup(
+        <CashFlowReferenceModal
+          cashFlowItem={baseOpeningItem}
+          onClose={() => {}}
+          initialBreakdown={openingBreakdown}
+        />
+      );
+      expect(openingHtml).not.toContain('data-testid="double-entry-journal-card"');
+    });
   });
 });
