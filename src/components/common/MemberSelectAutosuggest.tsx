@@ -5,9 +5,11 @@ import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 
 export interface MemberAutosuggestOption {
   id: string;
+  nomor_referensi?: string | number | null;
   nrp?: string;
   nama?: string;
   name?: string;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   take_home_pay?: number | string | null;
   master_thp?: number | string | null;
@@ -22,10 +24,59 @@ export interface MemberSelectAutosuggestProps {
   disabled?: boolean;
 }
 
-const MAX_SUGGESTIONS = 15;
+const MAX_SUGGESTIONS = 20;
 
 const formatMemberName = (member: MemberAutosuggestOption): string =>
   member.nama || member.name || '';
+
+const normalizeSearchField = (value: unknown): string =>
+  String(value ?? '').trim().toLowerCase();
+
+/**
+ * Filters members by No. Referensi, NRP, Nama, or Satker (case-insensitive)
+ * and ranks exact/prefix matches on No. Referensi or NRP first.
+ */
+export function filterAndSortMemberSuggestions(
+  members: MemberAutosuggestOption[],
+  query: string,
+  limit = MAX_SUGGESTIONS
+): MemberAutosuggestOption[] {
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return members.slice(0, limit);
+  }
+
+  const ranked: Array<{ member: MemberAutosuggestOption; rank: number; index: number }> = [];
+
+  members.forEach((member, index) => {
+    const noRef = normalizeSearchField(member.nomor_referensi);
+    const nrp = normalizeSearchField(member.nrp);
+    const nama = normalizeSearchField(formatMemberName(member));
+    const satker = normalizeSearchField(member.satker);
+
+    const matches =
+      noRef.includes(q) ||
+      nrp.includes(q) ||
+      nama.includes(q) ||
+      satker.includes(q);
+
+    if (!matches) return;
+
+    let rank = 3;
+    if (noRef === q || nrp === q) {
+      rank = 0;
+    } else if (noRef.startsWith(q) || nrp.startsWith(q)) {
+      rank = 1;
+    } else if (nama === q || satker === q || nama.startsWith(q) || satker.startsWith(q)) {
+      rank = 2;
+    }
+
+    ranked.push({ member, rank, index });
+  });
+
+  ranked.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index));
+  return ranked.slice(0, limit).map((item) => item.member);
+}
 
 const formatMemberLabel = (member: MemberAutosuggestOption): string => {
   const nrp = member.nrp?.trim() || '';
@@ -45,7 +96,7 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
   members,
   selectedMemberId,
   onSelectMember,
-  placeholder = 'Ketik NRP atau Nama Anggota...',
+  placeholder = 'Cari No. Referensi, NRP, Nama, atau Satker Anggota...',
   disabled = false
 }) => {
   const selectedMember = useMemo(
@@ -82,7 +133,7 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
   }, []);
 
   const filteredMembers = useMemo(() => {
-    const trimmed = query.trim().toLowerCase();
+    const trimmed = query.trim();
     const isShowingSelectedLabel =
       selectedMember !== null && query === formatMemberLabel(selectedMember);
 
@@ -90,13 +141,7 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
       return members.slice(0, MAX_SUGGESTIONS);
     }
 
-    return members
-      .filter(member => {
-        const nama = formatMemberName(member).toLowerCase();
-        const nrp = (member.nrp || '').toLowerCase();
-        return nama.includes(trimmed) || nrp.includes(trimmed);
-      })
-      .slice(0, MAX_SUGGESTIONS);
+    return filterAndSortMemberSuggestions(members, query, MAX_SUGGESTIONS);
   }, [members, query, selectedMember]);
 
   useEffect(() => {
@@ -213,6 +258,13 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
               const isSelected = String(member.id) === String(selectedMemberId);
               const thpValue = extractMemberTHP(member);
               const memberName = formatMemberName(member) || '-';
+              const noRefText =
+                member.nomor_referensi !== null &&
+                member.nomor_referensi !== undefined &&
+                String(member.nomor_referensi).trim() !== ''
+                  ? String(member.nomor_referensi).trim()
+                  : '-';
+              const satkerText = member.satker ? String(member.satker).trim() : '';
 
               return (
                 <li
@@ -233,15 +285,23 @@ export const MemberSelectAutosuggest: React.FC<MemberSelectAutosuggestProps> = (
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="font-semibold text-sm text-slate-900 truncate">
-                      {memberName}
-                    </div>
-                    <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                      {member.nrp && (
-                        <span className="font-mono text-xs bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
-                          {member.nrp}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                        No. Ref: {noRefText}
+                      </span>
+                      <span className="font-semibold text-sm text-slate-900 truncate">
+                        {memberName}
+                      </span>
+                      {satkerText && (
+                        <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                          {satkerText}
                         </span>
                       )}
+                    </div>
+                    <div className="flex items-center gap-2 mt-1 flex-wrap">
+                      <span className="font-mono text-xs bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                        NRP: {member.nrp || '-'}
+                      </span>
                       {member.tanggal_lahir && (
                         <span className="text-xs text-slate-600 truncate">
                           Tgl Lahir: {formatTanggalLahirWithAge(member.tanggal_lahir)}

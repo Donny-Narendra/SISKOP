@@ -9,6 +9,7 @@ import PengajuanPinjaman, {
   getTodayLocalIso,
   isBackdatedLoanDate,
   computeInstallmentScheduleRange,
+  isActiveApplicantMember,
 } from './PengajuanPinjaman';
 import { loanService, MIN_REMAINING_THP } from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
@@ -63,7 +64,7 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(html).toContain('Pengajuan Pinjaman Baru');
       expect(html).toContain('Ajukan pinjaman dengan validasi sisa THP otomatis.');
       expect(html).toContain('Anggota Pemohon');
-      expect(html).toContain('Ketik NRP atau Nama Anggota...');
+      expect(html).toContain('Cari No. Referensi, NRP, Nama, atau Satker Anggota...');
       expect(html).toContain('Keperluan Pinjaman (Tujuan Pembelian)');
       expect(html).toContain('Plafon Pinjaman (Rp)');
       expect(html).toContain('Tenor (Bulan)');
@@ -1543,6 +1544,51 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
 
       expect(html).toContain('data-testid="loan-date-floor-error"');
       expect(html).toMatch(/<button[^>]*disabled=""[^>]*>\s*<svg[^>]*>.*?<\/svg>\s*Ajukan Pinjaman/s);
+    });
+  });
+
+  describe('isActiveApplicantMember & Member Identity Display', () => {
+    it('accepts ACTIVE/AKTIF/aktif/empty statuses and rejects RESIGNED/KELUAR/NONAKTIF/SUSPENDED', () => {
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'ACTIVE' })).toBe(true);
+      expect(isActiveApplicantMember({ status: 'ACTIVE', membership_status: 'AKTIF' })).toBe(true);
+      expect(isActiveApplicantMember({ status: null, membership_status: null })).toBe(true);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'RESIGNED' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'KELUAR' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'nonaktif', membership_status: 'ACTIVE' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'SUSPENDED' })).toBe(false);
+    });
+
+    it('displays No. Ref, NRP, Nama, and Satker in both selected member summary and SimulationPanel', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-933"
+          initialAnggotaList={[
+            {
+              id: 'm-933',
+              nomor_referensi: '933',
+              nrp: '79060276',
+              nama: 'Sertu Agus',
+              satker: 'PITU',
+              take_home_pay: 5200000,
+            },
+          ]}
+          initialThpData={{
+            master_thp: 5200000,
+            active_installments: 0,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 5000000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="selected-member-summary"');
+      expect(html).toContain('data-testid="simulation-member-identity"');
+      expect(html).toContain('No. Ref:');
+      expect(html).toContain('933');
+      expect(html).toContain('79060276');
+      expect(html).toContain('Sertu Agus');
+      expect(html).toContain('Satker: PITU');
     });
   });
 });

@@ -25,6 +25,7 @@ import { supabase } from '../../lib/supabaseClient';
 import { Loader2, Plus, Calculator, AlertCircle, CheckCircle } from 'lucide-react';
 import MemberSelectAutosuggest from '../../components/common/MemberSelectAutosuggest';
 import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loanEligibility';
+import { fetchAllPaginatedSafe } from '../../utils/supabasePagination';
 
 export const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val);
@@ -112,6 +113,39 @@ export const calculateAvailableTenors = (maxTenor?: number): number[] => {
   return tenors.length > 0 ? tenors : [6];
 };
 
+const INACTIVE_MEMBER_STATUS_VALUES = new Set([
+  'NONAKTIF',
+  'INACTIVE',
+  'RESIGNED',
+  'KELUAR',
+  'SUSPENDED',
+  'PENDING_RESIGNED',
+  'READY_TO_RESIGN',
+  'BERHENTI',
+]);
+
+export function isActiveApplicantMember(member: {
+  status?: string | null;
+  membership_status?: string | null;
+}): boolean {
+  const rawStatus = String(member.status ?? '').trim().toUpperCase();
+  const rawMembership = String(member.membership_status ?? '').trim().toUpperCase();
+
+  if (INACTIVE_MEMBER_STATUS_VALUES.has(rawStatus) || INACTIVE_MEMBER_STATUS_VALUES.has(rawMembership)) {
+    return false;
+  }
+
+  if (rawMembership && rawMembership !== 'ACTIVE' && rawMembership !== 'AKTIF') {
+    return false;
+  }
+
+  if (rawStatus && rawStatus !== 'AKTIF' && rawStatus !== 'ACTIVE') {
+    return false;
+  }
+
+  return true;
+}
+
 export interface ActiveLoanBreakdownItem {
   id: string;
   loanNumber: string;
@@ -126,6 +160,14 @@ export interface ActiveLoanBreakdownItem {
   minAllowedDateLabel?: string | null;
 }
 
+export interface SimulationSelectedMember {
+  nama?: string;
+  name?: string;
+  nrp?: string;
+  nomor_referensi?: string | number | null;
+  satker?: string | null;
+}
+
 export interface SimulationPanelProps {
   thpData: {
     master_thp: number;
@@ -134,6 +176,7 @@ export interface SimulationPanelProps {
     savings_deduction?: number;
     remaining_thp: number;
   } | null;
+  selectedMember?: SimulationSelectedMember | null;
   activeLoanBreakdown?: ActiveLoanBreakdownItem[];
   sameTypeActiveLoans?: ActiveLoanBreakdownItem[];
   selectedLoanTypeName?: string;
@@ -152,6 +195,7 @@ export interface SimulationPanelProps {
 
 export function SimulationPanel({
   thpData,
+  selectedMember = null,
   activeLoanBreakdown = [],
   sameTypeActiveLoans = [],
   selectedLoanTypeName,
@@ -238,6 +282,36 @@ export function SimulationPanel({
         </p>
       ) : (
         <div className="space-y-4 text-sm">
+          {selectedMember && (
+            <div
+              data-testid="simulation-member-identity"
+              className="p-3 rounded-lg bg-white border border-slate-200 space-y-1.5 text-xs"
+            >
+              <div className="font-semibold text-slate-900 text-sm truncate">
+                {selectedMember.nama || selectedMember.name || '-'}
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-mono font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded">
+                  No. Ref:{' '}
+                  {selectedMember.nomor_referensi !== null &&
+                  selectedMember.nomor_referensi !== undefined &&
+                  String(selectedMember.nomor_referensi).trim() !== ''
+                    ? String(selectedMember.nomor_referensi).trim()
+                    : '-'}
+                </span>
+                <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                  NRP: {selectedMember.nrp || '-'}
+                </span>
+                {selectedMember.satker && String(selectedMember.satker).trim() ? (
+                  <span className="font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full">
+                    Satker: {String(selectedMember.satker).trim()}
+                  </span>
+                ) : (
+                  <span className="text-slate-500">Satker: -</span>
+                )}
+              </div>
+            </div>
+          )}
           <div className="flex justify-between pb-2 border-b border-gray-200">
             <span className="text-gray-600">Gaji Pokok (Master THP)</span>
             <span className="font-semibold">{formatCurrency(thpData.master_thp)}</span>
@@ -780,27 +854,27 @@ export default function PengajuanPinjaman({
   }, [selectedAnggota]);
 
   async function loadAnggota() {
-    let { data, error } = await supabase
-      .from('anggota')
-      .select('id, nrp, nama, tanggal_lahir, take_home_pay, master_thp, salary, angsuran_lain_lain, bank_account_number, status, membership_status')
-      .eq('status', 'aktif')
-      .order('nama');
+    let { data, error } = await fetchAllPaginatedSafe<any>(() =>
+      supabase
+        .from('anggota')
+        .select(
+          'id, nomor_referensi, nrp, nama, satker, tanggal_lahir, take_home_pay, master_thp, salary, angsuran_lain_lain, bank_account_number, status, membership_status'
+        )
+        .order('nama', { ascending: true })
+    );
 
     if (error) {
-      const fallback = await supabase
-        .from('anggota')
-        .select('*')
-        .eq('status', 'aktif')
-        .order('nama');
+      const fallback = await fetchAllPaginatedSafe<any>(() =>
+        supabase
+          .from('anggota')
+          .select('*')
+          .order('nama', { ascending: true })
+      );
       data = fallback.data;
     }
 
-    if (data) {
-      const activeOnly = data.filter(
-        (m: any) =>
-          (!m.status || String(m.status).toLowerCase() === 'aktif') &&
-          (!m.membership_status || String(m.membership_status).toUpperCase() === 'ACTIVE')
-      );
+    if (data && data.length > 0) {
+      const activeOnly = data.filter((m: any) => isActiveApplicantMember(m));
       setAnggotaList(activeOnly);
     }
   }
@@ -1190,8 +1264,40 @@ export default function PengajuanPinjaman({
                   members={anggotaList}
                   selectedMemberId={selectedAnggota}
                   onSelectMember={(member) => handleSelectMember(member ? member.id : '')}
-                  placeholder="Ketik NRP atau Nama Anggota..."
+                  placeholder="Cari No. Referensi, NRP, Nama, atau Satker Anggota..."
                 />
+                {selectedMemberObj && (
+                  <div
+                    data-testid="selected-member-summary"
+                    className="mt-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-2 py-0.5 rounded">
+                        No. Ref:{' '}
+                        {selectedMemberObj.nomor_referensi !== null &&
+                        selectedMemberObj.nomor_referensi !== undefined &&
+                        String(selectedMemberObj.nomor_referensi).trim() !== ''
+                          ? String(selectedMemberObj.nomor_referensi).trim()
+                          : '-'}
+                      </span>
+                      <span className="font-mono bg-white text-slate-700 border border-slate-200 px-2 py-0.5 rounded">
+                        NRP: {selectedMemberObj.nrp || '-'}
+                      </span>
+                      <span className="font-semibold text-slate-900">
+                        {selectedMemberObj.nama || selectedMemberObj.name || '-'}
+                      </span>
+                    </div>
+                    <div>
+                      {selectedMemberObj.satker && String(selectedMemberObj.satker).trim() ? (
+                        <span className="inline-flex items-center font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2.5 py-0.5 rounded-full">
+                          Satker: {String(selectedMemberObj.satker).trim()}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">Satker: -</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1605,6 +1711,7 @@ export default function PengajuanPinjaman({
         <div className="lg:col-span-1">
           <SimulationPanel
             thpData={thpData}
+            selectedMember={selectedMemberObj || null}
             activeLoanBreakdown={activeLoanBreakdown}
             sameTypeActiveLoans={sameTypeActiveLoans}
             selectedLoanTypeName={selectedLoanType?.name}
