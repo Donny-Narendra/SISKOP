@@ -261,7 +261,7 @@ describe('monthlyClosingPdfExporter', () => {
     saveSpyCalls.length = 0;
   });
 
-  it('keeps Page 1 Portrait A4 and adds multi-page Landscape A4 11-column Appendix with reconciled TOTAL and per-page dynamic footers', () => {
+  it('keeps Page 1 Portrait F4 and adds multi-page Landscape F4 11-column Appendix with reconciled TOTAL and per-page dynamic footers', () => {
     const members = buildMemberSummaries(45);
     const snapshot = buildSnapshot(members);
     const record = buildRecord(snapshot);
@@ -281,15 +281,15 @@ describe('monthlyClosingPdfExporter', () => {
     const totalPages = doc.getNumberOfPages();
     expect(totalPages).toBeGreaterThanOrEqual(3);
 
-    // 1. Verifikasi orientasi: Halaman 1 Portrait, Halaman 2+ Landscape
+    // 1. Verifikasi orientasi & ukuran F4: Halaman 1 Portrait (215x330), Halaman 2+ Landscape (330x215)
     const p1Box = doc.getPageInfo(1).pageContext.mediaBox;
     expect(p1Box.topRightX).toBeLessThan(p1Box.topRightY);
     doc.setPage(1);
     expect(doc.internal.pageSize.getWidth()).toBeLessThan(
       doc.internal.pageSize.getHeight()
     );
-    expect(doc.internal.pageSize.getWidth()).toBeCloseTo(210, 0);
-    expect(doc.internal.pageSize.getHeight()).toBeCloseTo(297, 0);
+    expect(doc.internal.pageSize.getWidth()).toBeCloseTo(215, 0);
+    expect(doc.internal.pageSize.getHeight()).toBeCloseTo(330, 0);
 
     for (let p = 2; p <= totalPages; p += 1) {
       const box = doc.getPageInfo(p).pageContext.mediaBox;
@@ -298,8 +298,8 @@ describe('monthlyClosingPdfExporter', () => {
       expect(doc.internal.pageSize.getWidth()).toBeGreaterThan(
         doc.internal.pageSize.getHeight()
       );
-      expect(doc.internal.pageSize.getWidth()).toBeCloseTo(297, 0);
-      expect(doc.internal.pageSize.getHeight()).toBeCloseTo(210, 0);
+      expect(doc.internal.pageSize.getWidth()).toBeCloseTo(330, 0);
+      expect(doc.internal.pageSize.getHeight()).toBeCloseTo(215, 0);
     }
 
     // 2. Verifikasi Tabel I Neraca Aktiva = Passiva + Lampiran 11 kolom
@@ -387,14 +387,14 @@ describe('monthlyClosingPdfExporter', () => {
       expect(footerMatch!.y).toBeGreaterThan(0);
       expect(footerMatch!.y).toBeLessThanOrEqual(footerMatch!.pageHeight);
       if (p === 1) {
-        expect(footerMatch!.pageHeight).toBeCloseTo(297, 0);
-        expect(footerMatch!.y).toBeCloseTo(290, 0);
-        expect(footerMatch!.x).toBeCloseTo(210 - 14, 0);
+        expect(footerMatch!.pageHeight).toBeCloseTo(330, 0);
+        expect(footerMatch!.y).toBeCloseTo(323, 0);
+        expect(footerMatch!.x).toBeCloseTo(215 - 14, 0);
       } else {
-        expect(footerMatch!.pageHeight).toBeCloseTo(210, 0);
-        expect(footerMatch!.y).toBeLessThan(210);
-        expect(footerMatch!.y).toBeCloseTo(203, 0);
-        expect(footerMatch!.x).toBeCloseTo(297 - 12, 0);
+        expect(footerMatch!.pageHeight).toBeCloseTo(215, 0);
+        expect(footerMatch!.y).toBeLessThan(215);
+        expect(footerMatch!.y).toBeCloseTo(208, 0);
+        expect(footerMatch!.x).toBeCloseTo(330 - 12, 0);
       }
     }
 
@@ -479,7 +479,7 @@ describe('monthlyClosingPdfExporter', () => {
     expect(doc.output().startsWith('%PDF-')).toBe(true);
   });
 
-  it('exports Landscape A4 combined attachments (3A Savings > 0 & 3B Receivables > 0) with reconciled totals, signatures, and footers', () => {
+  it('exports Landscape F4 combined attachments (3A Savings > 0 & 3B Receivables > 0) with reconciled totals, signatures, and footers', () => {
     const members: MonthlyMemberSummaryRow[] = [
       {
         ...buildMemberSummaries(1)[0],
@@ -550,8 +550,8 @@ describe('monthlyClosingPdfExporter', () => {
     expect(totalPages).toBeGreaterThanOrEqual(2);
     for (let p = 1; p <= totalPages; p += 1) {
       doc.setPage(p);
-      expect(doc.internal.pageSize.getWidth()).toBeCloseTo(297, 0);
-      expect(doc.internal.pageSize.getHeight()).toBeCloseTo(210, 0);
+      expect(doc.internal.pageSize.getWidth()).toBeCloseTo(330, 0);
+      expect(doc.internal.pageSize.getHeight()).toBeCloseTo(215, 0);
     }
 
     expect(autoTableCalls).toHaveLength(2);

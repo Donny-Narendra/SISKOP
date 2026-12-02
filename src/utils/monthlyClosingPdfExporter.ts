@@ -35,6 +35,9 @@ const formatRpSigned = (n: number): string => {
   return `Rp ${rounded.toLocaleString('id-ID')}`;
 };
 
+/** Ukuran kertas F4 / Folio Indonesia dalam mm (215mm × 330mm). */
+const F4_PAPER_FORMAT: [number, number] = [215, 330];
+
 /**
  * Mencetak dokumen PDF resmi Berita Acara Rekapitulasi Keuangan & Evaluasi Bulanan Pengurus.
  */
@@ -52,7 +55,7 @@ export function exportMonthlyClosingPdf({
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: 'a4',
+    format: F4_PAPER_FORMAT,
   });
 
   const namaKoperasi =
@@ -430,8 +433,8 @@ export function exportMonthlyClosingPdf({
     doc.text('( .............................. )', cx, y + 16, { align: 'center' });
   });
 
-  // 7. Lampiran Halaman 2+: Daftar Rincian Posisi Keuangan per Anggota (Landscape A4)
-  doc.addPage('a4', 'landscape');
+  // 7. Lampiran Halaman 2+: Daftar Rincian Posisi Keuangan per Anggota (Landscape F4)
+  doc.addPage(F4_PAPER_FORMAT, 'landscape');
   const landWidth = doc.internal.pageSize.getWidth();
   const landMargin = 12;
   let landY = 14;
@@ -554,17 +557,17 @@ export function exportMonthlyClosingPdf({
       cellPadding: 1.6,
     },
     columnStyles: {
-      0: { halign: 'center', cellWidth: 9 },
-      1: { cellWidth: 22 },
-      2: { cellWidth: 46 },
+      0: { halign: 'center', cellWidth: 10 },
+      1: { cellWidth: 24 },
+      2: { cellWidth: 56 },
       3: { halign: 'center', cellWidth: 18 },
-      4: { halign: 'right', cellWidth: 24 },
-      5: { halign: 'right', cellWidth: 25 },
-      6: { halign: 'right', cellWidth: 25 },
-      7: { halign: 'right', cellWidth: 25 },
-      8: { halign: 'right', cellWidth: 27, fontStyle: 'bold' },
-      9: { halign: 'right', cellWidth: 26 },
-      10: { halign: 'right', cellWidth: 26 },
+      4: { halign: 'right', cellWidth: 28 },
+      5: { halign: 'right', cellWidth: 28 },
+      6: { halign: 'right', cellWidth: 28 },
+      7: { halign: 'right', cellWidth: 28 },
+      8: { halign: 'right', cellWidth: 30, fontStyle: 'bold' },
+      9: { halign: 'right', cellWidth: 28 },
+      10: { halign: 'right', cellWidth: 28 },
     },
   });
 
@@ -621,7 +624,7 @@ export interface ExportMonthlyMemberAttachmentsPdfParams {
 
 /**
  * Mengekspor Lampiran Rincian Posisi Simpanan (3A) dan/atau Kewajiban Pinjaman,
- * Bon Toko, & Talangan Gagal Debet Anggota (3B) dengan filter non-nol dalam PDF A4 Landscape.
+ * Bon Toko, & Talangan Gagal Debet Anggota (3B) dengan filter non-nol dalam PDF F4 Landscape.
  */
 export function exportMonthlyMemberAttachmentsLandscapePdf({
   snapshot,
@@ -637,7 +640,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',
-    format: 'a4',
+    format: F4_PAPER_FORMAT,
   });
 
   const namaKoperasi =
@@ -833,17 +836,17 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
         cellPadding: 1.6,
       },
       columnStyles: {
-        0: { halign: 'center', cellWidth: 9 },
-        1: { cellWidth: 20 },
-        2: { cellWidth: 22 },
-        3: { cellWidth: 44 },
-        4: { cellWidth: 26 },
-        5: { halign: 'center', cellWidth: 16 },
-        6: { halign: 'right', cellWidth: 26 },
-        7: { halign: 'right', cellWidth: 27 },
-        8: { halign: 'right', cellWidth: 27 },
-        9: { halign: 'right', cellWidth: 27 },
-        10: { halign: 'right', cellWidth: 29, fontStyle: 'bold' },
+        0: { halign: 'center', cellWidth: 10 },
+        1: { cellWidth: 22 },
+        2: { cellWidth: 24 },
+        3: { cellWidth: 52 },
+        4: { cellWidth: 30 },
+        5: { halign: 'center', cellWidth: 18 },
+        6: { halign: 'right', cellWidth: 29 },
+        7: { halign: 'right', cellWidth: 30 },
+        8: { halign: 'right', cellWidth: 29 },
+        9: { halign: 'right', cellWidth: 29 },
+        10: { halign: 'right', cellWidth: 33, fontStyle: 'bold' },
       },
     });
 
@@ -853,7 +856,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
   // Lampiran 3B: Kewajiban Pinjaman, Bon Toko, & Talangan Gagal Debet Anggota (Tagihan > 0)
   if (mode === 'ALL' || mode === 'RECEIVABLES_ONLY') {
     if (renderedFirstSection) {
-      doc.addPage('a4', 'landscape');
+      doc.addPage(F4_PAPER_FORMAT, 'landscape');
     }
     const startY = renderLandscapeHeader(
       'LAMPIRAN 3B: DAFTAR RINCIAN PINJAMAN, BON TOKO, & TALANGAN GAGAL DEBET ANGGOTA (TAGIHAN > 0)'
@@ -962,16 +965,16 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
         cellPadding: 1.6,
       },
       columnStyles: {
-        0: { halign: 'center', cellWidth: 9 },
-        1: { cellWidth: 20 },
-        2: { cellWidth: 22 },
-        3: { cellWidth: 42 },
-        4: { cellWidth: 25 },
-        5: { halign: 'center', cellWidth: 16 },
-        6: { halign: 'right', cellWidth: 45 },
-        7: { halign: 'right', cellWidth: 30 },
-        8: { halign: 'right', cellWidth: 31 },
-        9: { halign: 'right', cellWidth: 33, fontStyle: 'bold' },
+        0: { halign: 'center', cellWidth: 10 },
+        1: { cellWidth: 22 },
+        2: { cellWidth: 24 },
+        3: { cellWidth: 50 },
+        4: { cellWidth: 28 },
+        5: { halign: 'center', cellWidth: 18 },
+        6: { halign: 'right', cellWidth: 54 },
+        7: { halign: 'right', cellWidth: 32 },
+        8: { halign: 'right', cellWidth: 33 },
+        9: { halign: 'right', cellWidth: 35, fontStyle: 'bold' },
       },
     });
 
@@ -981,7 +984,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
   // Blok Pengesahan Pengurus setelah tabel terakhir
   let sigY = lastTableFinalY + 8;
   if (sigY + 30 > pageHeight - 14) {
-    doc.addPage('a4', 'landscape');
+    doc.addPage(F4_PAPER_FORMAT, 'landscape');
     sigY = 22;
   }
 

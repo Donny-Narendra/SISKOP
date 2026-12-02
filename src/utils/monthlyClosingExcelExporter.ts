@@ -24,22 +24,35 @@ export interface ExportMonthlyClosingExcelParams {
 }
 
 export const MONTHLY_CLOSING_SHEET_SUMMARY = 'Ringkasan Neraca & SHU';
-export const MONTHLY_CLOSING_SHEET_MEMBERS = 'Rincian Per Anggota';
+export const MONTHLY_CLOSING_SHEET_SAVINGS = 'Posisi Simpanan Anggota';
+export const MONTHLY_CLOSING_SHEET_RECEIVABLES = 'Pinjaman, Bon & Gagal Debet';
 
-export const MEMBER_SUMMARY_EXCEL_HEADERS = [
+export const SAVINGS_SUMMARY_EXCEL_HEADERS = [
   'No',
+  'No. Ref',
   'NRP',
   'Nama Anggota',
+  'Satker',
   'Status',
   'Simp. Pokok',
   'Simp. Wajib',
   'Simp. Belanja',
   'Simp. Lebaran',
   'Total Simpanan',
+] as const;
+
+export const RECEIVABLES_SUMMARY_EXCEL_HEADERS = [
+  'No',
+  'No. Ref',
+  'NRP',
+  'Nama Anggota',
+  'Satker',
+  'Status',
   'Sisa Pinjaman',
   'Sisa Bon Toko',
-  'Belanja YTD',
-  'Margin Angs. YTD',
+  'Talangan Gagal Debet',
+  'Total Kewajiban',
+  'Rincian Jenis Pinjaman',
 ] as const;
 
 const HEADER_FILL: ExcelJSType.Fill = {
@@ -58,6 +71,18 @@ const HIGHLIGHT_ROW_FILL: ExcelJSType.Fill = {
   type: 'pattern',
   pattern: 'solid',
   fgColor: { argb: 'FFF8FAFC' },
+};
+
+const SAVINGS_TOTAL_FILL: ExcelJSType.Fill = {
+  type: 'pattern',
+  pattern: 'solid',
+  fgColor: { argb: 'FFECFDF5' },
+};
+
+const RECEIVABLES_TOTAL_FILL: ExcelJSType.Fill = {
+  type: 'pattern',
+  pattern: 'solid',
+  fgColor: { argb: 'FFFEF3C7' },
 };
 
 const DATA_BORDER: Partial<ExcelJSType.Borders> = {
@@ -486,7 +511,85 @@ function buildSummarySheet(
   disclaimerRow.alignment = { horizontal: 'left', vertical: 'middle' };
 }
 
-function buildMembersSheet(
+function sumRangeOrZero(
+  colLetter: string,
+  firstDataRow: number,
+  lastDataRow: number,
+  rowCount: number,
+  result: number
+): ExcelJSType.CellFormulaValue | number {
+  return rowCount > 0
+    ? { formula: `SUM(${colLetter}${firstDataRow}:${colLetter}${lastDataRow})`, result }
+    : 0;
+}
+
+function createMemberDetailWorksheet(
+  wb: ExcelJSType.Workbook,
+  params: {
+    sheetName: string;
+    title: string;
+    subtitle: string;
+    headers: readonly string[];
+    widths: number[];
+  }
+): { ws: ExcelJSType.Worksheet; headerRowNumber: number; colCount: number } {
+  const headerRowNumber = 4;
+  const colCount = params.headers.length;
+
+  const ws = wb.addWorksheet(params.sheetName, {
+    views: [{ state: 'frozen', ySplit: headerRowNumber, showGridLines: true }],
+  });
+
+  ws.columns = params.widths.map((width) => ({ width }));
+
+  const titleRow = ws.addRow([params.title]);
+  ws.mergeCells(titleRow.number, 1, titleRow.number, colCount);
+  titleRow.height = 24;
+  titleRow.font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  titleRow.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  const subtitleRow = ws.addRow([params.subtitle]);
+  ws.mergeCells(subtitleRow.number, 1, subtitleRow.number, colCount);
+  subtitleRow.height = 18;
+  subtitleRow.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF475569' } };
+  subtitleRow.alignment = { horizontal: 'left', vertical: 'middle' };
+
+  ws.addRow([]);
+
+  const headerRow = ws.addRow([...params.headers]);
+  styleTableHeaderRow(headerRow, colCount);
+  headerRow.height = 26;
+
+  return { ws, headerRowNumber, colCount };
+}
+
+function formatCommonMemberColumns(
+  row: ExcelJSType.Row,
+  isResigned: boolean
+): void {
+  row.height = 20;
+  row.font = { name: 'Calibri', size: 10 };
+
+  row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+  row.getCell(1).numFmt = '#,##0';
+  row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
+  row.getCell(2).numFmt = '@';
+  row.getCell(3).alignment = { horizontal: 'center', vertical: 'middle' };
+  row.getCell(3).numFmt = '@';
+  row.getCell(4).alignment = { horizontal: 'left', vertical: 'middle' };
+  row.getCell(5).alignment = { horizontal: 'left', vertical: 'middle' };
+  row.getCell(6).alignment = { horizontal: 'center', vertical: 'middle' };
+  if (isResigned) {
+    row.getCell(6).font = {
+      name: 'Calibri',
+      size: 10,
+      bold: true,
+      color: { argb: 'FFB45309' },
+    };
+  }
+}
+
+function buildSavingsSheet(
   wb: ExcelJSType.Workbook,
   params: {
     snapshot: MonthlyClosingSnapshot;
@@ -497,51 +600,17 @@ function buildMembersSheet(
   }
 ): void {
   const { snapshot, memberRows, namaKoperasi, monthName, statusLabel } = params;
-  const headerRowNumber = 4;
-  const colCount = MEMBER_SUMMARY_EXCEL_HEADERS.length;
+  const savingsRows = memberRows.filter(
+    (r) => toMoney(r.closingSavingsTotal) > 0
+  );
 
-  const ws = wb.addWorksheet(MONTHLY_CLOSING_SHEET_MEMBERS, {
-    views: [{ state: 'frozen', ySplit: headerRowNumber, showGridLines: true }],
+  const { ws, headerRowNumber, colCount } = createMemberDetailWorksheet(wb, {
+    sheetName: MONTHLY_CLOSING_SHEET_SAVINGS,
+    title: 'POSISI SIMPANAN ANGGOTA (SALDO > 0)',
+    subtitle: `${namaKoperasi.toUpperCase()} — Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate} | Status: ${statusLabel} | Total: ${savingsRows.length} Anggota`,
+    headers: SAVINGS_SUMMARY_EXCEL_HEADERS,
+    widths: [6, 16, 16, 30, 22, 18, 16, 16, 16, 16, 18],
   });
-
-  ws.columns = [
-    { width: 6 },
-    { width: 16 },
-    { width: 30 },
-    { width: 18 },
-    { width: 16 },
-    { width: 16 },
-    { width: 16 },
-    { width: 16 },
-    { width: 18 },
-    { width: 18 },
-    { width: 18 },
-    { width: 18 },
-    { width: 18 },
-  ];
-
-  // Baris 1-2: Judul Periode
-  const titleRow = ws.addRow(['RINCIAN POSISI KEUANGAN & KONTRIBUSI SHU PER ANGGOTA']);
-  ws.mergeCells(titleRow.number, 1, titleRow.number, colCount);
-  titleRow.height = 24;
-  titleRow.font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FF0F172A' } };
-  titleRow.alignment = { horizontal: 'left', vertical: 'middle' };
-
-  const subtitleRow = ws.addRow([
-    `${namaKoperasi.toUpperCase()} — Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate} | Status: ${statusLabel}`,
-  ]);
-  ws.mergeCells(subtitleRow.number, 1, subtitleRow.number, colCount);
-  subtitleRow.height = 18;
-  subtitleRow.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF475569' } };
-  subtitleRow.alignment = { horizontal: 'left', vertical: 'middle' };
-
-  // Baris 3: Spacer
-  ws.addRow([]);
-
-  // Baris 4: Header 13 kolom (frozen)
-  const headerRow = ws.addRow([...MEMBER_SUMMARY_EXCEL_HEADERS]);
-  styleTableHeaderRow(headerRow, colCount);
-  headerRow.height = 26;
 
   const totals = {
     pokok: 0,
@@ -549,106 +618,202 @@ function buildMembersSheet(
     belanja: 0,
     lebaran: 0,
     savingsTotal: 0,
-    loan: 0,
-    storeCredit: 0,
-    ytdShopping: 0,
-    ytdLoanMargin: 0,
   };
 
-  memberRows.forEach((member, idx) => {
+  const firstDataRow = headerRowNumber + 1;
+
+  savingsRows.forEach((member, idx) => {
+    const rowNum = firstDataRow + idx;
     const pokok = toMoney(member.closingPokok);
     const wajib = toMoney(member.closingWajib);
     const belanja = toMoney(member.closingBelanja);
     const lebaran = toMoney(member.closingLebaran);
-    const savingsTotal = toMoney(member.closingSavingsTotal);
-    const loan = toMoney(member.closingLoan);
-    const storeCredit = toMoney(member.closingStoreCredit);
-    const ytdShopping = toMoney(member.ytdShopping);
-    const ytdLoanMargin = toMoney(member.ytdLoanMargin);
+    const savingsTotal = pokok + wajib + belanja + lebaran;
 
     totals.pokok += pokok;
     totals.wajib += wajib;
     totals.belanja += belanja;
     totals.lebaran += lebaran;
     totals.savingsTotal += savingsTotal;
-    totals.loan += loan;
-    totals.storeCredit += storeCredit;
-    totals.ytdShopping += ytdShopping;
-    totals.ytdLoanMargin += ytdLoanMargin;
 
-    const statusText =
-      member.memberStatus === 'RESIGNED' ? 'Keluar / Kliring' : 'Aktif';
+    const noRef = member.nomorReferensi?.trim() || '-';
+    const nrp = String(member.memberNrp || '');
+    const name = String(member.memberName || '');
+    const satker = member.satker?.trim() || '-';
+    const isResigned = member.memberStatus === 'RESIGNED';
+    const statusText = isResigned ? 'Keluar / Kliring' : 'Aktif';
 
     const row = ws.addRow([
       idx + 1,
-      String(member.memberNrp || ''),
-      String(member.memberName || ''),
+      noRef,
+      nrp,
+      name,
+      satker,
       statusText,
       pokok,
       wajib,
       belanja,
       lebaran,
-      savingsTotal,
-      loan,
-      storeCredit,
-      ytdShopping,
-      ytdLoanMargin,
+      { formula: `SUM(G${rowNum}:J${rowNum})`, result: savingsTotal },
     ]);
 
-    row.height = 20;
-    row.font = { name: 'Calibri', size: 10 };
+    formatCommonMemberColumns(row, isResigned);
 
-    row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(1).numFmt = '#,##0';
-    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell(2).numFmt = '@';
-    row.getCell(3).alignment = { horizontal: 'left', vertical: 'middle' };
-    row.getCell(4).alignment = { horizontal: 'center', vertical: 'middle' };
-    if (member.memberStatus === 'RESIGNED') {
-      row.getCell(4).font = {
-        name: 'Calibri',
-        size: 10,
-        bold: true,
-        color: { argb: 'FFB45309' },
-      };
-    }
-
-    for (let col = 5; col <= colCount; col++) {
+    for (let col = 7; col <= colCount; col++) {
       const cell = row.getCell(col);
       cell.alignment = { horizontal: 'right', vertical: 'middle' };
       cell.numFmt = '#,##0';
     }
-    row.getCell(9).font = { name: 'Calibri', size: 10, bold: true };
+    row.getCell(11).font = { name: 'Calibri', size: 10, bold: true };
 
     applyRowBorders(row, colCount);
   });
 
-  // Baris penutup TOTAL SELURUH ANGGOTA
+  const lastDataRow = firstDataRow + savingsRows.length - 1;
   const totalRow = ws.addRow([
-    'TOTAL SELURUH ANGGOTA',
+    'TOTAL SIMPANAN',
     '',
     '',
     '',
-    totals.pokok,
-    totals.wajib,
-    totals.belanja,
-    totals.lebaran,
-    totals.savingsTotal,
-    totals.loan,
-    totals.storeCredit,
-    totals.ytdShopping,
-    totals.ytdLoanMargin,
+    '',
+    `${savingsRows.length} Angg.`,
+    sumRangeOrZero('G', firstDataRow, lastDataRow, savingsRows.length, totals.pokok),
+    sumRangeOrZero('H', firstDataRow, lastDataRow, savingsRows.length, totals.wajib),
+    sumRangeOrZero('I', firstDataRow, lastDataRow, savingsRows.length, totals.belanja),
+    sumRangeOrZero('J', firstDataRow, lastDataRow, savingsRows.length, totals.lebaran),
+    sumRangeOrZero('K', firstDataRow, lastDataRow, savingsRows.length, totals.savingsTotal),
   ]);
 
-  ws.mergeCells(totalRow.number, 1, totalRow.number, 4);
+  ws.mergeCells(totalRow.number, 1, totalRow.number, 5);
   totalRow.height = 22;
-  totalRow.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+  totalRow.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF065F46' } };
   totalRow.getCell(1).alignment = { horizontal: 'right', vertical: 'middle' };
+  totalRow.getCell(6).alignment = { horizontal: 'center', vertical: 'middle' };
 
   for (let col = 1; col <= colCount; col++) {
     const cell = totalRow.getCell(col);
-    cell.fill = TOTAL_ROW_FILL;
-    if (col >= 5) {
+    cell.fill = SAVINGS_TOTAL_FILL;
+    if (col >= 7) {
+      cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      cell.numFmt = '#,##0';
+    }
+  }
+  applyRowBorders(totalRow, colCount, TOTAL_BORDER);
+}
+
+function buildReceivablesSheet(
+  wb: ExcelJSType.Workbook,
+  params: {
+    snapshot: MonthlyClosingSnapshot;
+    memberRows: MonthlyMemberSummaryRow[];
+    namaKoperasi: string;
+    monthName: string;
+    statusLabel: string;
+  }
+): void {
+  const { snapshot, memberRows, namaKoperasi, monthName, statusLabel } = params;
+  const receivablesRows = memberRows.filter((r) => {
+    const total =
+      toMoney(r.closingLoan) +
+      toMoney(r.closingStoreCredit) +
+      toMoney(r.closingFailedDebit);
+    return total > 0;
+  });
+
+  const { ws, headerRowNumber, colCount } = createMemberDetailWorksheet(wb, {
+    sheetName: MONTHLY_CLOSING_SHEET_RECEIVABLES,
+    title: 'POSISI PINJAMAN, BON TOKO, & GAGAL DEBET ANGGOTA (SALDO > 0)',
+    subtitle: `${namaKoperasi.toUpperCase()} — Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate} | Status: ${statusLabel} | Total: ${receivablesRows.length} Anggota`,
+    headers: RECEIVABLES_SUMMARY_EXCEL_HEADERS,
+    widths: [6, 16, 16, 30, 22, 18, 18, 18, 20, 18, 36],
+  });
+
+  const totals = {
+    loan: 0,
+    storeCredit: 0,
+    failedDebit: 0,
+    totalObligation: 0,
+  };
+
+  const firstDataRow = headerRowNumber + 1;
+
+  receivablesRows.forEach((member, idx) => {
+    const rowNum = firstDataRow + idx;
+    const loan = toMoney(member.closingLoan);
+    const storeCredit = toMoney(member.closingStoreCredit);
+    const failedDebit = toMoney(member.closingFailedDebit);
+    const totalObligation = loan + storeCredit + failedDebit;
+
+    totals.loan += loan;
+    totals.storeCredit += storeCredit;
+    totals.failedDebit += failedDebit;
+    totals.totalObligation += totalObligation;
+
+    const noRef = member.nomorReferensi?.trim() || '-';
+    const nrp = String(member.memberNrp || '');
+    const name = String(member.memberName || '');
+    const satker = member.satker?.trim() || '-';
+    const isResigned = member.memberStatus === 'RESIGNED';
+    const statusText = isResigned ? 'Keluar / Kliring' : 'Aktif';
+    const loanTypesText =
+      loan > 0 && Array.isArray(member.activeLoanTypes) && member.activeLoanTypes.length > 0
+        ? member.activeLoanTypes
+            .map((lt) => `${lt.typeName}: Rp ${toMoney(lt.remaining).toLocaleString('id-ID')}`)
+            .join(' | ')
+        : '-';
+
+    const row = ws.addRow([
+      idx + 1,
+      noRef,
+      nrp,
+      name,
+      satker,
+      statusText,
+      loan,
+      storeCredit,
+      failedDebit,
+      { formula: `SUM(G${rowNum}:I${rowNum})`, result: totalObligation },
+      loanTypesText,
+    ]);
+
+    formatCommonMemberColumns(row, isResigned);
+
+    for (let col = 7; col <= 10; col++) {
+      const cell = row.getCell(col);
+      cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      cell.numFmt = '#,##0';
+    }
+    row.getCell(10).font = { name: 'Calibri', size: 10, bold: true };
+    row.getCell(11).alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+
+    applyRowBorders(row, colCount);
+  });
+
+  const lastDataRow = firstDataRow + receivablesRows.length - 1;
+  const totalRow = ws.addRow([
+    'TOTAL KEWAJIBAN',
+    '',
+    '',
+    '',
+    '',
+    `${receivablesRows.length} Angg.`,
+    sumRangeOrZero('G', firstDataRow, lastDataRow, receivablesRows.length, totals.loan),
+    sumRangeOrZero('H', firstDataRow, lastDataRow, receivablesRows.length, totals.storeCredit),
+    sumRangeOrZero('I', firstDataRow, lastDataRow, receivablesRows.length, totals.failedDebit),
+    sumRangeOrZero('J', firstDataRow, lastDataRow, receivablesRows.length, totals.totalObligation),
+    '',
+  ]);
+
+  ws.mergeCells(totalRow.number, 1, totalRow.number, 5);
+  totalRow.height = 22;
+  totalRow.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF78350F' } };
+  totalRow.getCell(1).alignment = { horizontal: 'right', vertical: 'middle' };
+  totalRow.getCell(6).alignment = { horizontal: 'center', vertical: 'middle' };
+
+  for (let col = 1; col <= colCount; col++) {
+    const cell = totalRow.getCell(col);
+    cell.fill = RECEIVABLES_TOTAL_FILL;
+    if (col >= 7 && col <= 10) {
       cell.alignment = { horizontal: 'right', vertical: 'middle' };
       cell.numFmt = '#,##0';
     }
@@ -657,8 +822,11 @@ function buildMembersSheet(
 }
 
 /**
- * Mengekspor Rekap Akhir Bulan & Rincian Per Anggota menjadi workbook Excel (.xlsx)
- * multi-sheet ('Ringkasan Neraca & SHU' dan 'Rincian Per Anggota') via dynamic import exceljs.
+ * Mengekspor Rekap Akhir Bulan menjadi workbook Excel (.xlsx) 3 sheet:
+ * 1. Ringkasan Neraca & SHU
+ * 2. Posisi Simpanan Anggota (Saldo > 0)
+ * 3. Pinjaman, Bon & Gagal Debet (Saldo > 0)
+ * via dynamic import exceljs.
  */
 export async function exportMonthlyClosingExcel(
   params: ExportMonthlyClosingExcelParams
@@ -710,7 +878,14 @@ export async function exportMonthlyClosingExcel(
   });
 
   const rows = memberSummaries ?? snapshot.memberSummaries ?? [];
-  buildMembersSheet(wb, {
+  buildSavingsSheet(wb, {
+    snapshot,
+    memberRows: rows,
+    namaKoperasi,
+    monthName,
+    statusLabel,
+  });
+  buildReceivablesSheet(wb, {
     snapshot,
     memberRows: rows,
     namaKoperasi,

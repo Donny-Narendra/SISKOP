@@ -814,6 +814,7 @@ function MonthlyClosingContent({
                 onClick={handleExportExcel}
                 disabled={loading || !snapshot || exportingExcel}
                 data-testid="export-monthly-excel-btn"
+                title="Ekspor Excel 3 sheet: Ringkasan Neraca & SHU, Posisi Simpanan Anggota, dan Pinjaman, Bon & Gagal Debet"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50"
               >
                 <FileSpreadsheet className="w-4 h-4" />
