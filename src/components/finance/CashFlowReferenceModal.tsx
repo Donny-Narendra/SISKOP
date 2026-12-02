@@ -667,7 +667,7 @@ export function exportJournalReferencePdf({
       },
       head: [['Akun Pembukuan', 'Keterangan', 'Posisi', 'Debet (Rp)', 'Kredit (Rp)']],
       body: doubleEntryVoucher.lines.map((line) => [
-        line.side === 'KREDIT' ? `    ↳ ${line.accountName}` : line.accountName,
+        line.side === 'KREDIT' ? `    -> ${line.accountName}` : line.accountName,
         getJournalLineDescription(line, doubleEntryVoucher, item, breakdown),
         line.side,
         line.debit > 0 ? formatRp(line.debit) : '-',
