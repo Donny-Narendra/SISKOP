@@ -28,6 +28,8 @@ export interface MonthlyMemberSummaryRow {
   memberId: string;
   memberNrp: string;
   memberName: string;
+  satker?: string | null;
+  nomorReferensi?: string | null;
   memberStatus: MonthlyMemberSummaryStatus;
   openingPokok: number;
   inPokok: number;
@@ -72,6 +74,8 @@ export interface MonthlyMemberSummaryRecord {
   member_id: string;
   member_nrp: string;
   member_name: string;
+  satker?: string | null;
+  nomor_referensi?: string | null;
   member_status: MonthlyMemberSummaryStatus;
   opening_pokok: number;
   in_pokok: number;
@@ -604,6 +608,8 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
     member_id: String(row.member_id || ''),
     member_nrp: String(row.member_nrp || ''),
     member_name: String(row.member_name || ''),
+    satker: row.satker ? String(row.satker).trim() : null,
+    nomor_referensi: row.nomor_referensi ? String(row.nomor_referensi).trim() : null,
     member_status: normalizeMemberSummaryStatus(row.member_status),
     opening_pokok: Number(row.opening_pokok ?? 0),
     in_pokok: Number(row.in_pokok ?? 0),
@@ -656,6 +662,8 @@ export function toMonthlyMemberSummaryRow(
     memberId: rec.member_id,
     memberNrp: rec.member_nrp,
     memberName: rec.member_name,
+    satker: rec.satker ?? null,
+    nomorReferensi: rec.nomor_referensi ?? null,
     memberStatus: normalizeMemberSummaryStatus(rec.member_status),
     openingPokok: Number(rec.opening_pokok ?? 0),
     inPokok: Number(rec.in_pokok ?? 0),
@@ -819,7 +827,7 @@ export async function getMonthlyMemberSummaries(
       }
       return [];
     }
-    return (res.data || [])
+    const records: MonthlyMemberSummaryRecord[] = (res.data || [])
       .filter(
         (r: any) =>
           (r?.fiscal_year === undefined || r?.fiscal_year === null || Number(r.fiscal_year) === year) &&
@@ -832,6 +840,52 @@ export async function getMonthlyMemberSummaries(
           sensitivity: 'base',
         })
       );
+
+    if (records.length > 0 && records.some((r) => !r.satker || !r.nomor_referensi)) {
+      const memberIds = Array.from(
+        new Set(records.map((r) => r.member_id).filter((id) => Boolean(id)))
+      );
+      if (memberIds.length > 0) {
+        try {
+          let anggotaLookupRes = await fetchInChunks<any>(
+            'anggota',
+            'id, satker, nomor_referensi',
+            'id',
+            memberIds
+          );
+          if (anggotaLookupRes.error && isMissingColumnErr(anggotaLookupRes.error)) {
+            anggotaLookupRes = await fetchInChunks<any>(
+              'anggota',
+              'id, satker',
+              'id',
+              memberIds
+            );
+          }
+          if (!anggotaLookupRes.error && anggotaLookupRes.data.length > 0) {
+            const anggotaById = new Map<string, { satker: string | null; nomorReferensi: string | null }>();
+            for (const a of anggotaLookupRes.data) {
+              if (!a?.id) continue;
+              anggotaById.set(String(a.id), {
+                satker: a.satker ? String(a.satker).trim() : null,
+                nomorReferensi: a.nomor_referensi ? String(a.nomor_referensi).trim() : null,
+              });
+            }
+            for (const rec of records) {
+              const info = anggotaById.get(rec.member_id);
+              if (!info) continue;
+              if (!rec.satker && info.satker) rec.satker = info.satker;
+              if (!rec.nomor_referensi && info.nomorReferensi) {
+                rec.nomor_referensi = info.nomorReferensi;
+              }
+            }
+          }
+        } catch {
+          // Abaikan kegagalan lookup pengayaan satker/nomor_referensi agar arsip tetap terbaca
+        }
+      }
+    }
+
+    return records;
   } catch {
     return [];
   }
@@ -839,6 +893,8 @@ export async function getMonthlyMemberSummaries(
 
 async function fetchAnggotaForSnapshot(): Promise<any[]> {
   const selectCandidates = [
+    'id, nrp, nama, satker, nomor_referensi, status, membership_status, updated_at',
+    'id, nrp, nama, satker, status, membership_status, updated_at',
     'id, nrp, nama, status, membership_status, updated_at',
     'id, nrp, nama, status, membership_status',
     'id, status, membership_status',
@@ -1876,6 +1932,8 @@ export async function calculateMonthlySnapshot(
     memberId: string;
     memberNrp: string;
     memberName: string;
+    satker?: string | null;
+    nomorReferensi?: string | null;
     memberStatus: MonthlyMemberSummaryStatus;
     needsResignationClearance: boolean;
   }
@@ -1887,6 +1945,8 @@ export async function calculateMonthlySnapshot(
     if (!m?.id) continue;
     const mId = String(m.id);
     seenMemberIds.add(mId);
+    const satker = m?.satker ? String(m.satker).trim() : null;
+    const nomorReferensi = m?.nomor_referensi ? String(m.nomor_referensi).trim() : null;
 
     const prevMember = prevMemberById.get(mId);
     const prevTotalBalance = prevMember
@@ -1901,6 +1961,8 @@ export async function calculateMonthlySnapshot(
         memberId: mId,
         memberNrp: stripResignedNrpPrefix(m?.nrp),
         memberName: String(m?.nama || m?.name || '').trim(),
+        satker,
+        nomorReferensi,
         memberStatus: 'ACTIVE',
         needsResignationClearance: false,
       });
@@ -1913,6 +1975,8 @@ export async function calculateMonthlySnapshot(
         memberId: mId,
         memberNrp: stripResignedNrpPrefix(m?.nrp),
         memberName: String(m?.nama || m?.name || '').trim(),
+        satker,
+        nomorReferensi,
         memberStatus: 'ACTIVE',
         needsResignationClearance: false,
       });
@@ -1931,6 +1995,8 @@ export async function calculateMonthlySnapshot(
         memberId: mId,
         memberNrp: stripResignedNrpPrefix(m?.nrp),
         memberName: String(m?.nama || m?.name || '').trim(),
+        satker,
+        nomorReferensi,
         memberStatus: 'RESIGNED',
         needsResignationClearance: true,
       });
@@ -1951,6 +2017,8 @@ export async function calculateMonthlySnapshot(
           memberId: pm.member_id,
           memberNrp: stripResignedNrpPrefix(pm.member_nrp),
           memberName: pm.member_name,
+          satker: pm.satker ?? null,
+          nomorReferensi: pm.nomor_referensi ?? null,
           memberStatus: 'ACTIVE',
           needsResignationClearance: false,
         });
@@ -2211,6 +2279,8 @@ export async function calculateMonthlySnapshot(
       memberId: mId,
       memberNrp: spec.memberNrp,
       memberName: spec.memberName,
+      satker: spec.satker ?? null,
+      nomorReferensi: spec.nomorReferensi ?? null,
       memberStatus: spec.memberStatus,
       openingPokok: buckets.POKOK.opening,
       inPokok: buckets.POKOK.inAmt,

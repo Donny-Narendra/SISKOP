@@ -42,6 +42,12 @@ import {
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingExcel } from '../../utils/monthlyClosingExcelExporter';
 import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
 
 export type MemberBreakdownStatusFilter = 'ALL' | 'ACTIVE' | 'RESIGNED';
 
@@ -103,13 +109,15 @@ function summarizeMemberBreakdown(
 }
 
 /**
- * Memfilter baris posisi keuangan per anggota berdasarkan NRP/Nama dan status keanggotaan,
- * sekaligus menghitung agregat total seluruh anggota maupun total hasil filter.
+ * Memfilter baris posisi keuangan per anggota berdasarkan No. Ref/NRP/Nama/Satker,
+ * filter Satker, dan status keanggotaan, sekaligus menghitung agregat total seluruh
+ * anggota maupun total hasil filter.
  */
 export function filterAndSummarizeMemberRows(
   rows: MonthlyMemberSummaryRow[],
   searchQuery = '',
-  statusFilter: MemberBreakdownStatusFilter = 'ALL'
+  statusFilter: MemberBreakdownStatusFilter = 'ALL',
+  satkerFilter: string = SATKER_ALL
 ): FilteredMemberSummaryResult {
   const safeRows = Array.isArray(rows) ? rows : [];
   const q = searchQuery.trim().toLowerCase();
@@ -118,10 +126,15 @@ export function filterAndSummarizeMemberRows(
     if (statusFilter !== 'ALL' && row.memberStatus !== statusFilter) {
       return false;
     }
+    if (!matchesSatkerFilter(row.satker, satkerFilter)) {
+      return false;
+    }
     if (!q) return true;
     const nrp = String(row.memberNrp || '').toLowerCase();
     const name = String(row.memberName || '').toLowerCase();
-    return nrp.includes(q) || name.includes(q);
+    const satker = String(row.satker || '').toLowerCase();
+    const refNo = String(row.nomorReferensi || '').toLowerCase();
+    return nrp.includes(q) || name.includes(q) || satker.includes(q) || refNo.includes(q);
   });
 
   return {
@@ -305,6 +318,7 @@ function MonthlyClosingContent({
   const [memberSearch, setMemberSearch] = useState<string>('');
   const [memberStatusFilter, setMemberStatusFilter] =
     useState<MemberBreakdownStatusFilter>('ALL');
+  const [memberSatkerFilter, setMemberSatkerFilter] = useState<string>(SATKER_ALL);
   const [memberPage, setMemberPage] = useState<number>(1);
   const [memberPageSize, setMemberPageSize] = useState<number>(10);
 
@@ -348,9 +362,20 @@ function MonthlyClosingContent({
     return archivedMemberRows;
   }, [hasClientLoaded, initialMemberSummaries, snapshot, archivedMemberRows]);
 
+  const memberSatkerMeta = useMemo(
+    () => buildSatkerOptions(activeMemberSummaries),
+    [activeMemberSummaries]
+  );
+
   const memberSummaryView = useMemo(
-    () => filterAndSummarizeMemberRows(activeMemberSummaries, memberSearch, memberStatusFilter),
-    [activeMemberSummaries, memberSearch, memberStatusFilter]
+    () =>
+      filterAndSummarizeMemberRows(
+        activeMemberSummaries,
+        memberSearch,
+        memberStatusFilter,
+        memberSatkerFilter
+      ),
+    [activeMemberSummaries, memberSearch, memberStatusFilter, memberSatkerFilter]
   );
 
   const memberTotalPages = useMemo(
@@ -1241,16 +1266,40 @@ function MonthlyClosingContent({
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
-                      aria-label="Cari NRP atau Nama Anggota"
+                      aria-label="Cari No. Ref, NRP, Nama, atau Satker"
                       value={memberSearch}
                       onChange={(e) => {
                         setMemberSearch(e.target.value);
                         setMemberPage(1);
                       }}
-                      placeholder="Cari NRP atau Nama..."
-                      className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 w-48 sm:w-56"
+                      placeholder="Cari No. Ref, NRP, Nama, atau Satker..."
+                      className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 w-56 sm:w-64"
                     />
                   </div>
+
+                  <select
+                    aria-label="Filter Satker"
+                    value={memberSatkerFilter}
+                    onChange={(e) => {
+                      setMemberSatkerFilter(e.target.value);
+                      setMemberPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 max-w-52"
+                  >
+                    <option value={SATKER_ALL}>
+                      Semua Satker ({memberSatkerMeta.totalCount})
+                    </option>
+                    {memberSatkerMeta.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {memberSatkerMeta.unassignedCount > 0 && (
+                      <option value={SATKER_UNASSIGNED}>
+                        Belum Diisi ({memberSatkerMeta.unassignedCount})
+                      </option>
+                    )}
+                  </select>
 
                   <select
                     aria-label="Filter Status Anggota"
@@ -1310,13 +1359,15 @@ function MonthlyClosingContent({
                         >
                           {activeMemberSummaries.length === 0
                             ? 'Belum ada rincian posisi per anggota pada periode ini.'
-                            : 'Tidak ada data anggota yang cocok dengan pencarian atau filter status.'}
+                            : 'Tidak ada data anggota yang cocok dengan pencarian, filter Satker, atau filter status.'}
                         </td>
                       </tr>
                     ) : (
                       paginatedMemberRows.map((row, idx) => {
                         const rowNumber = memberStartIdx + idx + 1;
                         const isResigned = row.memberStatus === 'RESIGNED';
+                        const satkerLabel = row.satker?.trim();
+                        const refLabel = row.nomorReferensi?.trim();
                         return (
                           <tr key={row.memberId || `${row.memberNrp}-${rowNumber}`} className="hover:bg-slate-50/70">
                             <td className="px-3 py-2.5 text-center text-slate-500">{rowNumber}</td>
@@ -1324,7 +1375,19 @@ function MonthlyClosingContent({
                               {row.memberNrp || '-'}
                             </td>
                             <td className="px-3 py-2.5 font-medium text-slate-900">
-                              {row.memberName || '-'}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{row.memberName || '-'}</span>
+                                {satkerLabel && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    {satkerLabel}
+                                  </span>
+                                )}
+                                {refLabel && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                                    Ref: {refLabel}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-3 py-2.5 text-center whitespace-nowrap">
                               {isResigned ? (

@@ -80,6 +80,8 @@ const sampleMembers: MonthlyMemberSummaryRow[] = [
     memberId: 'm-1',
     memberNrp: '000101',
     memberName: 'Budi Santoso',
+    satker: 'PITU',
+    nomorReferensi: 'REF-001',
     memberStatus: 'ACTIVE',
     openingPokok: 500_000,
     inPokok: 0,
@@ -115,6 +117,8 @@ const sampleMembers: MonthlyMemberSummaryRow[] = [
     memberId: 'm-2',
     memberNrp: '000102',
     memberName: 'Siti Rahayu',
+    satker: 'NGAWI',
+    nomorReferensi: 'REF-002',
     memberStatus: 'ACTIVE',
     openingPokok: 500_000,
     inPokok: 0,
@@ -342,11 +346,17 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(html).toContain('Sisa Pinjaman');
     expect(html).toContain('Sisa Bon Toko');
 
-    // Member rows, NRP, Names, and Status badges
+    // Member rows, NRP, Names, Satker badges, and Status badges
+    expect(html).toContain('Cari No. Ref, NRP, Nama, atau Satker...');
+    expect(html).toContain('aria-label="Filter Satker"');
+    expect(html).toContain('Semua Satker (3)');
     expect(html).toContain('000101');
     expect(html).toContain('Budi Santoso');
+    expect(html).toContain('>PITU<');
+    expect(html).toContain('Ref: REF-001');
     expect(html).toContain('000102');
     expect(html).toContain('Siti Rahayu');
+    expect(html).toContain('>NGAWI<');
     expect(html).toContain('000103');
     expect(html).toContain('Andi Wijaya');
     expect(html).toContain('>Aktif<');
@@ -442,6 +452,22 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(resignedRes.filteredRows.map((r) => r.memberId)).toEqual(['m-3']);
     expect(resignedRes.filteredTotals.savingsTotal).toBe(0);
     expect(resignedRes.allTotals.savingsTotal).toBe(sampleSnapshot.totalSavingsBalance);
+
+    const satkerSearchRes = filterAndSummarizeMemberRows(sampleMembers, 'pitu', 'ALL');
+    expect(satkerSearchRes.filteredRows.map((r) => r.memberId)).toEqual(['m-1']);
+    expect(satkerSearchRes.filteredTotals.savingsTotal).toBe(4_600_000);
+    expect(satkerSearchRes.allTotals.savingsTotal).toBe(sampleSnapshot.totalSavingsBalance);
+
+    const refSearchRes = filterAndSummarizeMemberRows(sampleMembers, 'REF-002', 'ALL');
+    expect(refSearchRes.filteredRows.map((r) => r.memberId)).toEqual(['m-2']);
+    expect(refSearchRes.filteredTotals.loan).toBe(1_800_000);
+
+    const satkerDropdownRes = filterAndSummarizeMemberRows(sampleMembers, '', 'ALL', 'NGAWI');
+    expect(satkerDropdownRes.filteredRows.map((r) => r.memberId)).toEqual(['m-2']);
+    expect(satkerDropdownRes.filteredTotals.storeCredit).toBe(250_000);
+
+    const unassignedSatkerRes = filterAndSummarizeMemberRows(sampleMembers, '', 'ALL', 'UNASSIGNED');
+    expect(unassignedSatkerRes.filteredRows.map((r) => r.memberId)).toEqual(['m-3']);
   });
 
   it('forwards memberSummaries in printCurrentMonthlyPdf from active snapshot', async () => {
