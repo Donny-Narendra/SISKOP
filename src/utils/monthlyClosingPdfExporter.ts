@@ -604,3 +604,433 @@ export function exportMonthlyClosingPdf({
 
   return doc;
 }
+
+export type MonthlyAttachmentPdfMode = 'ALL' | 'SAVINGS_ONLY' | 'RECEIVABLES_ONLY';
+
+export interface ExportMonthlyMemberAttachmentsPdfParams {
+  snapshot: MonthlyClosingSnapshot;
+  record?: MonthlyClosingRecord | null;
+  memberSummaries?: MonthlyMemberSummaryRow[];
+  profile?: Partial<KoperasiProfile>;
+  minutesNumber?: string;
+  meetingDate?: string;
+  mode?: MonthlyAttachmentPdfMode;
+  activeFilterLabel?: string;
+  autoSave?: boolean;
+}
+
+/**
+ * Mengekspor Lampiran Rincian Posisi Simpanan (3A) dan/atau Kewajiban Pinjaman,
+ * Bon Toko, & Talangan Gagal Debet Anggota (3B) dengan filter non-nol dalam PDF A4 Landscape.
+ */
+export function exportMonthlyMemberAttachmentsLandscapePdf({
+  snapshot,
+  record,
+  memberSummaries,
+  profile,
+  minutesNumber,
+  meetingDate,
+  mode = 'ALL',
+  activeFilterLabel,
+  autoSave = true,
+}: ExportMonthlyMemberAttachmentsPdfParams): jsPDF {
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const namaKoperasi =
+    profile?.nama_koperasi || DEFAULT_KOPERASI_PROFILE.nama_koperasi;
+  const alamat = profile?.alamat || DEFAULT_KOPERASI_PROFILE.alamat;
+  const telepon = profile?.telepon || DEFAULT_KOPERASI_PROFILE.telepon;
+
+  const monthName = getMonthNameId(snapshot.periodMonth);
+  const effectiveMinutesNo = minutesNumber ?? record?.minutes_number ?? '-';
+  const effectiveMeetingDate = meetingDate ?? record?.meeting_date ?? '-';
+  const isArchived = Boolean(record);
+
+  const margin = 12;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+
+  const sourceRows: MonthlyMemberSummaryRow[] =
+    memberSummaries ?? snapshot.memberSummaries ?? [];
+
+  const savingsRows = sourceRows.filter(
+    (r) => (Number(r.closingSavingsTotal) || 0) > 0
+  );
+  const receivablesRows = sourceRows.filter((r) => {
+    const total =
+      (Number(r.closingLoan) || 0) +
+      (Number(r.closingStoreCredit) || 0) +
+      (Number(r.closingFailedDebit) || 0);
+    return total > 0;
+  });
+
+  const renderLandscapeHeader = (sectionTitle: string): number => {
+    let curY = 12;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(namaKoperasi.toUpperCase(), margin, curY);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(71, 85, 105);
+    doc.text(
+      `BA: ${effectiveMinutesNo || '-'} | Tgl Rapat: ${effectiveMeetingDate || '-'} | Status: ${
+        isArchived ? 'DISAHKAN' : 'DRAFT'
+      }`,
+      pageWidth - margin,
+      curY,
+      { align: 'right' }
+    );
+    curY += 4.2;
+
+    doc.text(
+      `${alamat}${telepon ? ` | Telp: ${telepon}` : ''}`,
+      margin,
+      curY
+    );
+    doc.text(
+      `Periode: ${monthName} ${snapshot.fiscalYear} | Cut-Off: ${snapshot.cutoffDate}`,
+      pageWidth - margin,
+      curY,
+      { align: 'right' }
+    );
+    curY += 2.2;
+
+    doc.setDrawColor(15, 23, 42);
+    doc.setLineWidth(0.45);
+    doc.line(margin, curY, pageWidth - margin, curY);
+    curY += 4.8;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(15, 23, 42);
+    doc.text(sectionTitle, margin, curY);
+    curY += 4;
+
+    if (activeFilterLabel && activeFilterLabel.trim()) {
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(7.8);
+      doc.setTextColor(71, 85, 105);
+      doc.text(`Filter Aktif: ${activeFilterLabel.trim()}`, margin, curY);
+      curY += 3.8;
+    }
+
+    doc.setTextColor(0, 0, 0);
+    return curY;
+  };
+
+  let lastTableFinalY = 18;
+  let renderedFirstSection = false;
+
+  // Lampiran 3A: Posisi Simpanan Anggota (Saldo > 0)
+  if (mode === 'ALL' || mode === 'SAVINGS_ONLY') {
+    const startY = renderLandscapeHeader(
+      'LAMPIRAN 3A: DAFTAR RINCIAN POSISI SIMPANAN ANGGOTA (SALDO > 0)'
+    );
+    renderedFirstSection = true;
+
+    const totPokok = savingsRows.reduce(
+      (sum, r) => sum + (Number(r.closingPokok) || 0),
+      0
+    );
+    const totWajib = savingsRows.reduce(
+      (sum, r) => sum + (Number(r.closingWajib) || 0),
+      0
+    );
+    const totBelanja = savingsRows.reduce(
+      (sum, r) => sum + (Number(r.closingBelanja) || 0),
+      0
+    );
+    const totLebaran = savingsRows.reduce(
+      (sum, r) => sum + (Number(r.closingLebaran) || 0),
+      0
+    );
+    const totSavings = savingsRows.reduce(
+      (sum, r) => sum + (Number(r.closingSavingsTotal) || 0),
+      0
+    );
+
+    const savingsBody =
+      savingsRows.length > 0
+        ? savingsRows.map((row, idx) => [
+            String(idx + 1),
+            row.nomorReferensi || '-',
+            row.memberNrp || '-',
+            row.memberName || '-',
+            row.satker || '-',
+            row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
+            formatRp(row.closingPokok),
+            formatRp(row.closingWajib),
+            formatRp(row.closingBelanja),
+            formatRp(row.closingLebaran),
+            formatRp(row.closingSavingsTotal),
+          ])
+        : [
+            [
+              {
+                content: 'Tidak ada anggota dengan saldo simpanan > 0 pada filter ini.',
+                colSpan: 11,
+                styles: { halign: 'center' as const, fontStyle: 'italic' as const },
+              },
+            ],
+          ];
+
+    autoTable(doc, {
+      startY,
+      margin: { left: margin, right: margin, top: 14, bottom: 16 },
+      head: [
+        [
+          'No',
+          'No. Ref',
+          'NRP',
+          'Nama Anggota',
+          'Satker',
+          'Status',
+          'Simp. Pokok',
+          'Simp. Wajib',
+          'Simp. Belanja',
+          'Simp. Lebaran',
+          'Total Simpanan',
+        ],
+      ],
+      body: savingsBody as any,
+      foot: [
+        [
+          '',
+          '',
+          '',
+          'TOTAL SIMPANAN',
+          '',
+          `${savingsRows.length} Angg.`,
+          formatRp(totPokok),
+          formatRp(totWajib),
+          formatRp(totBelanja),
+          formatRp(totLebaran),
+          formatRp(totSavings),
+        ],
+      ],
+      showHead: 'everyPage',
+      showFoot: 'lastPage',
+      theme: 'grid',
+      headStyles: {
+        fillColor: [15, 30, 54],
+        textColor: 255,
+        fontSize: 7.4,
+        cellPadding: 1.6,
+        halign: 'center',
+      },
+      bodyStyles: { fontSize: 7.1, cellPadding: 1.5 },
+      footStyles: {
+        fillColor: [236, 253, 245],
+        textColor: [6, 95, 70],
+        fontStyle: 'bold',
+        fontSize: 7.3,
+        cellPadding: 1.6,
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 9 },
+        1: { cellWidth: 20 },
+        2: { cellWidth: 22 },
+        3: { cellWidth: 44 },
+        4: { cellWidth: 26 },
+        5: { halign: 'center', cellWidth: 16 },
+        6: { halign: 'right', cellWidth: 26 },
+        7: { halign: 'right', cellWidth: 27 },
+        8: { halign: 'right', cellWidth: 27 },
+        9: { halign: 'right', cellWidth: 27 },
+        10: { halign: 'right', cellWidth: 29, fontStyle: 'bold' },
+      },
+    });
+
+    lastTableFinalY = (doc as any).lastAutoTable?.finalY ?? startY + 20;
+  }
+
+  // Lampiran 3B: Kewajiban Pinjaman, Bon Toko, & Talangan Gagal Debet Anggota (Tagihan > 0)
+  if (mode === 'ALL' || mode === 'RECEIVABLES_ONLY') {
+    if (renderedFirstSection) {
+      doc.addPage('a4', 'landscape');
+    }
+    const startY = renderLandscapeHeader(
+      'LAMPIRAN 3B: DAFTAR RINCIAN PINJAMAN, BON TOKO, & TALANGAN GAGAL DEBET ANGGOTA (TAGIHAN > 0)'
+    );
+
+    const totLoan = receivablesRows.reduce(
+      (sum, r) => sum + (Number(r.closingLoan) || 0),
+      0
+    );
+    const totStoreCredit = receivablesRows.reduce(
+      (sum, r) => sum + (Number(r.closingStoreCredit) || 0),
+      0
+    );
+    const totFailedDebit = receivablesRows.reduce(
+      (sum, r) => sum + (Number(r.closingFailedDebit) || 0),
+      0
+    );
+    const totReceivables = totLoan + totStoreCredit + totFailedDebit;
+
+    const receivablesBody =
+      receivablesRows.length > 0
+        ? receivablesRows.map((row, idx) => {
+            const loanVal = Number(row.closingLoan) || 0;
+            const scVal = Number(row.closingStoreCredit) || 0;
+            const fdVal = Number(row.closingFailedDebit) || 0;
+            const rowTotal = loanVal + scVal + fdVal;
+            const loanTypesText =
+              loanVal > 0 && row.activeLoanTypes && row.activeLoanTypes.length > 0
+                ? `\n${row.activeLoanTypes
+                    .map((lt) => `${lt.typeName}: ${formatRp(lt.remaining)}`)
+                    .join(' | ')}`
+                : '';
+
+            return [
+              String(idx + 1),
+              row.nomorReferensi || '-',
+              row.memberNrp || '-',
+              row.memberName || '-',
+              row.satker || '-',
+              row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
+              `${formatRp(loanVal)}${loanTypesText}`,
+              formatRp(scVal),
+              formatRp(fdVal),
+              formatRp(rowTotal),
+            ];
+          })
+        : [
+            [
+              {
+                content:
+                  'Tidak ada anggota dengan tagihan pinjaman, bon toko, atau talangan gagal debet > 0 pada filter ini.',
+                colSpan: 10,
+                styles: { halign: 'center' as const, fontStyle: 'italic' as const },
+              },
+            ],
+          ];
+
+    autoTable(doc, {
+      startY,
+      margin: { left: margin, right: margin, top: 14, bottom: 16 },
+      head: [
+        [
+          'No',
+          'No. Ref',
+          'NRP',
+          'Nama Anggota',
+          'Satker',
+          'Status',
+          'Sisa Pinjaman (Rincian Jenis)',
+          'Sisa Bon Toko',
+          'Talangan Gagal Debet',
+          'Total Kewajiban',
+        ],
+      ],
+      body: receivablesBody as any,
+      foot: [
+        [
+          '',
+          '',
+          '',
+          'TOTAL KEWAJIBAN',
+          '',
+          `${receivablesRows.length} Angg.`,
+          formatRp(totLoan),
+          formatRp(totStoreCredit),
+          formatRp(totFailedDebit),
+          formatRp(totReceivables),
+        ],
+      ],
+      showHead: 'everyPage',
+      showFoot: 'lastPage',
+      theme: 'grid',
+      headStyles: {
+        fillColor: [15, 30, 54],
+        textColor: 255,
+        fontSize: 7.4,
+        cellPadding: 1.6,
+        halign: 'center',
+      },
+      bodyStyles: { fontSize: 7.1, cellPadding: 1.5, valign: 'top' },
+      footStyles: {
+        fillColor: [254, 243, 199],
+        textColor: [120, 53, 15],
+        fontStyle: 'bold',
+        fontSize: 7.3,
+        cellPadding: 1.6,
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 9 },
+        1: { cellWidth: 20 },
+        2: { cellWidth: 22 },
+        3: { cellWidth: 42 },
+        4: { cellWidth: 25 },
+        5: { halign: 'center', cellWidth: 16 },
+        6: { halign: 'right', cellWidth: 45 },
+        7: { halign: 'right', cellWidth: 30 },
+        8: { halign: 'right', cellWidth: 31 },
+        9: { halign: 'right', cellWidth: 33, fontStyle: 'bold' },
+      },
+    });
+
+    lastTableFinalY = (doc as any).lastAutoTable?.finalY ?? startY + 20;
+  }
+
+  // Blok Pengesahan Pengurus setelah tabel terakhir
+  let sigY = lastTableFinalY + 8;
+  if (sigY + 30 > pageHeight - 14) {
+    doc.addPage('a4', 'landscape');
+    sigY = 22;
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(15, 23, 42);
+  const sigColW = (pageWidth - margin * 2) / 3;
+  const sigRoles = ['Ketua Koperasi', 'Bendahara', 'Ketua Pengawas'];
+  sigRoles.forEach((roleLabel, idx) => {
+    const cx = margin + sigColW * idx + sigColW / 2;
+    doc.text(roleLabel, cx, sigY, { align: 'center' });
+    doc.text('( .............................. )', cx, sigY + 16, { align: 'center' });
+  });
+
+  // Footer Halaman X dari Y
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p += 1) {
+    doc.setPage(p);
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.3);
+    doc.line(margin, pageHeight - 11, pageWidth - margin, pageHeight - 11);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Lampiran Posisi Keuangan Anggota ${monthName} ${snapshot.fiscalYear} — ${namaKoperasi}`,
+      margin,
+      pageHeight - 7
+    );
+    doc.text(
+      `Halaman ${p} dari ${totalPages}`,
+      pageWidth - margin,
+      pageHeight - 7,
+      { align: 'right' }
+    );
+  }
+  doc.setTextColor(0, 0, 0);
+
+  if (autoSave) {
+    const mm = String(snapshot.periodMonth).padStart(2, '0');
+    const filename =
+      mode === 'SAVINGS_ONLY'
+        ? `Lampiran-Simpanan-Anggota-${snapshot.fiscalYear}-${mm}.pdf`
+        : mode === 'RECEIVABLES_ONLY'
+          ? `Lampiran-Kewajiban-Anggota-${snapshot.fiscalYear}-${mm}.pdf`
+          : `Lampiran-Posisi-Keuangan-Anggota-${snapshot.fiscalYear}-${mm}.pdf`;
+    doc.save(filename);
+  }
+
+  return doc;
+}

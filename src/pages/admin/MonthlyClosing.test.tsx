@@ -11,6 +11,7 @@ import type {
 const {
   mockGetKoperasiProfile,
   mockExportMonthlyClosingPdf,
+  mockExportMonthlyMemberAttachmentsLandscapePdf,
   mockExportMonthlyClosingExcel,
   mockGetMonthlyMemberSummaries,
   mockCalculateMonthlySnapshot,
@@ -19,6 +20,7 @@ const {
 } = vi.hoisted(() => ({
   mockGetKoperasiProfile: vi.fn(),
   mockExportMonthlyClosingPdf: vi.fn(),
+  mockExportMonthlyMemberAttachmentsLandscapePdf: vi.fn(),
   mockExportMonthlyClosingExcel: vi.fn(),
   mockGetMonthlyMemberSummaries: vi.fn(),
   mockCalculateMonthlySnapshot: vi.fn(),
@@ -51,6 +53,7 @@ vi.mock('../../services/settingsService', async (importOriginal) => {
 
 vi.mock('../../utils/monthlyClosingPdfExporter', () => ({
   exportMonthlyClosingPdf: mockExportMonthlyClosingPdf,
+  exportMonthlyMemberAttachmentsLandscapePdf: mockExportMonthlyMemberAttachmentsLandscapePdf,
 }));
 
 vi.mock('../../utils/monthlyClosingExcelExporter', () => ({
@@ -336,8 +339,17 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(html).toContain('Ekspor Excel (.xlsx)');
     expect(html).toContain('Cetak Berita Acara (PDF)');
 
-    // Panel 3 title & columns
+    // Panel 3 title, toolbar & split cards 3A & 3B
     expect(html).toContain('Rincian Posisi Keuangan per Anggota Akhir Bulan (2026-11-30)');
+    expect(html).toContain('data-testid="member-savings-table-card"');
+    expect(html).toContain('data-testid="member-receivables-table-card"');
+    expect(html).toContain('3A. Rincian Posisi Simpanan Anggota (Saldo &gt; 0)');
+    expect(html).toContain(
+      '3B. Rincian Kewajiban Pinjaman, Bon Toko, &amp; Talangan Gagal Debet (Tagihan &gt; 0)'
+    );
+    expect(html).toContain('Unduh PDF Lampiran (Landscape)');
+    expect(html).toContain('Unduh PDF Simpanan (Landscape)');
+    expect(html).toContain('Unduh PDF Kewajiban (Landscape)');
     expect(html).toContain('Simp. Pokok');
     expect(html).toContain('Simp. Wajib');
     expect(html).toContain('Simp. Belanja');
@@ -345,8 +357,10 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(html).toContain('Total Simpanan');
     expect(html).toContain('Sisa Pinjaman');
     expect(html).toContain('Sisa Bon Toko');
+    expect(html).toContain('Talangan Gagal Debet');
+    expect(html).toContain('Total Kewajiban');
 
-    // Member rows, NRP, Names, Satker badges, and Status badges
+    // Member rows, NRP, Names, Satker badges, and Status badges (Andi Wijaya with 0 savings & 0 receivables is filtered out)
     expect(html).toContain('Cari No. Ref, NRP, Nama, atau Satker...');
     expect(html).toContain('aria-label="Filter Satker"');
     expect(html).toContain('Semua Satker (3)');
@@ -357,27 +371,29 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(html).toContain('000102');
     expect(html).toContain('Siti Rahayu');
     expect(html).toContain('>NGAWI<');
-    expect(html).toContain('000103');
-    expect(html).toContain('Andi Wijaya');
+    expect(html).not.toContain('Andi Wijaya');
     expect(html).toContain('>Aktif<');
-    expect(html).toContain('>Keluar / Kliring<');
 
-    // Savings, Loan, Store Credit figures & TOTAL SELURUH ANGGOTA footer
+    // Savings, Loan, Store Credit figures & TOTAL SIMPANAN / TOTAL KEWAJIBAN footers
     expect(html).toContain('4.600.000');
     expect(html).toContain('3.150.000');
     expect(html).toContain('3.200.000');
     expect(html).toContain('450.000');
-    expect(html).toContain('TOTAL SELURUH ANGGOTA');
+    expect(html).toContain('3.650.000');
+    expect(html).toContain('2.050.000');
+    expect(html).toContain('TOTAL SIMPANAN');
+    expect(html).toContain('TOTAL KEWAJIBAN');
     expect(html).toContain('7.750.000');
     expect(html).toContain('5.000.000');
     expect(html).toContain('700.000');
+    expect(html).toContain('5.700.000');
 
-    // Pagination & page size options (10/25/50/100)
+    // Pagination & page size options (10/25/50/100) for non-zero filtered tables
     expect(html).toContain('10 / hal');
     expect(html).toContain('25 / hal');
     expect(html).toContain('50 / hal');
     expect(html).toContain('100 / hal');
-    expect(html).toContain('Menampilkan 1–3 dari 3 anggota');
+    expect(html).toContain('Menampilkan 1–2 dari 2 anggota');
 
     // Section 1 Balanced Neraca Panel (Aktiva = Passiva)
     expect(html).toContain('data-testid="monthly-balance-sheet-panel"');
@@ -436,6 +452,9 @@ describe('MonthlyClosing Page Component & Helpers', () => {
       savingsTotal: sampleSnapshot.totalSavingsBalance,
       loan: sampleSnapshot.totalLoanReceivable,
       storeCredit: sampleSnapshot.totalStoreCreditReceivable,
+      failedDebit: 0,
+      totalReceivables:
+        sampleSnapshot.totalLoanReceivable + sampleSnapshot.totalStoreCreditReceivable,
     });
 
     const nrpSearchRes = filterAndSummarizeMemberRows(sampleMembers, '000102', 'ALL');
@@ -576,7 +595,73 @@ describe('MonthlyClosing Page Component & Helpers', () => {
 
     expect(html).toContain('Belum Direkap');
     expect(html).not.toContain('data-testid="roll-forward-badge"');
-    expect(html).toContain('Belum ada rincian posisi per anggota pada periode ini.');
+    expect(html).toContain('Tidak ada anggota dengan saldo simpanan &gt; 0 pada periode ini.');
+    expect(html).toContain(
+      'Tidak ada anggota dengan tagihan pinjaman, bon toko, atau gagal debet &gt; 0 pada periode ini.'
+    );
     expect(html).toContain('Menampilkan 0–0 dari 0 anggota');
+  });
+
+  it('renders Talangan Gagal Debet, activeLoanTypes sub-badges, and separates savings-only vs receivables-only members', () => {
+    const richMembers: MonthlyMemberSummaryRow[] = [
+      {
+        ...sampleMembers[0],
+        closingLoan: 2_200_000,
+        activeLoanTypes: [
+          { typeName: 'Reguler', remaining: 1_500_000 },
+          { typeName: 'Pembiayaan Barang', remaining: 700_000 },
+        ],
+        closingStoreCredit: 300_000,
+        closingFailedDebit: 250_000,
+        closingTotalReceivables: 2_750_000,
+      },
+      {
+        ...sampleMembers[1],
+        closingLoan: 0,
+        closingStoreCredit: 0,
+        closingFailedDebit: 0,
+      },
+      {
+        ...sampleMembers[2],
+        memberStatus: 'RESIGNED',
+        closingSavingsTotal: 0,
+        closingPokok: 0,
+        closingWajib: 0,
+        closingBelanja: 0,
+        closingLebaran: 0,
+        closingLoan: 0,
+        closingStoreCredit: 0,
+        closingFailedDebit: 150_000,
+        closingTotalReceivables: 150_000,
+      },
+    ];
+
+    const richSnapshot: MonthlyClosingSnapshot = {
+      ...sampleSnapshot,
+      totalLoanReceivable: 2_200_000,
+      totalStoreCreditReceivable: 300_000,
+      totalFailedDebitReceivable: 400_000,
+      memberSummaries: richMembers,
+    };
+
+    const html = renderToStaticMarkup(
+      <MonthlyClosing
+        initialFiscalYear={2026}
+        initialPeriodMonth={11}
+        initialSnapshot={richSnapshot}
+        initialClosings={[sampleClosingRecord]}
+        initialMemberSummaries={richMembers}
+      />
+    );
+
+    expect(html).toContain('Reguler: Rp 1.500.000');
+    expect(html).toContain('Pembiayaan Barang: Rp 700.000');
+    expect(html).toContain('Rp 250.000');
+    expect(html).toContain('Rp 2.750.000');
+    expect(html).toContain('Rp 150.000');
+    expect(html).toContain('Rp 400.000');
+    expect(html).toContain('Rp 2.900.000');
+    // Andi Wijaya has 0 savings so appears only in 3B (2 anggota in 3A, 2 anggota in 3B)
+    expect(html).toContain('Andi Wijaya');
   });
 });

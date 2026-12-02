@@ -24,6 +24,13 @@ import {
 
 export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
 
+export interface MemberActiveLoanTypeBreakdown {
+  typeId?: string | null;
+  typeCode?: string | null;
+  typeName: string;
+  remaining: number;
+}
+
 export interface MonthlyMemberSummaryRow {
   memberId: string;
   memberNrp: string;
@@ -52,6 +59,7 @@ export interface MonthlyMemberSummaryRow {
   newLoan: number;
   paidLoan: number;
   closingLoan: number;
+  activeLoanTypes?: MemberActiveLoanTypeBreakdown[];
   openingStoreCredit: number;
   newStoreCredit: number;
   paidStoreCredit: number;
@@ -60,6 +68,7 @@ export interface MonthlyMemberSummaryRow {
   newFailedDebit?: number;
   paidFailedDebit?: number;
   closingFailedDebit?: number;
+  closingTotalReceivables?: number;
   monthlyShopping: number;
   ytdShopping: number;
   monthlyLoanMargin: number;
@@ -98,6 +107,7 @@ export interface MonthlyMemberSummaryRecord {
   new_loan: number;
   paid_loan: number;
   closing_loan: number;
+  active_loan_types?: MemberActiveLoanTypeBreakdown[];
   opening_store_credit: number;
   new_store_credit: number;
   paid_store_credit: number;
@@ -106,6 +116,7 @@ export interface MonthlyMemberSummaryRecord {
   new_failed_debit?: number;
   paid_failed_debit?: number;
   closing_failed_debit?: number;
+  closing_total_receivables?: number;
   monthly_shopping: number;
   ytd_shopping: number;
   monthly_loan_margin: number;
@@ -599,6 +610,10 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
   const closingBelanja = Number(row.closing_belanja ?? 0);
   const closingLebaran = Number(row.closing_lebaran ?? 0);
   const fallbackTotal = closingPokok + closingWajib + closingBelanja + closingLebaran;
+  const closingLoan = Number(row.closing_loan ?? 0);
+  const closingStoreCredit = Number(row.closing_store_credit ?? 0);
+  const closingFailedDebit = Number(row.closing_failed_debit ?? 0);
+  const fallbackReceivablesTotal = closingLoan + closingStoreCredit + closingFailedDebit;
 
   return {
     id: String(row.id || ''),
@@ -634,15 +649,20 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
     opening_loan: Number(row.opening_loan ?? 0),
     new_loan: Number(row.new_loan ?? 0),
     paid_loan: Number(row.paid_loan ?? 0),
-    closing_loan: Number(row.closing_loan ?? 0),
+    closing_loan: closingLoan,
+    ...(Array.isArray(row.active_loan_types) ? { active_loan_types: row.active_loan_types } : {}),
     opening_store_credit: Number(row.opening_store_credit ?? 0),
     new_store_credit: Number(row.new_store_credit ?? 0),
     paid_store_credit: Number(row.paid_store_credit ?? 0),
-    closing_store_credit: Number(row.closing_store_credit ?? 0),
+    closing_store_credit: closingStoreCredit,
     opening_failed_debit: Number(row.opening_failed_debit ?? 0),
     new_failed_debit: Number(row.new_failed_debit ?? 0),
     paid_failed_debit: Number(row.paid_failed_debit ?? 0),
-    closing_failed_debit: Number(row.closing_failed_debit ?? 0),
+    closing_failed_debit: closingFailedDebit,
+    closing_total_receivables:
+      row.closing_total_receivables !== undefined && row.closing_total_receivables !== null
+        ? Number(row.closing_total_receivables)
+        : fallbackReceivablesTotal,
     monthly_shopping: Number(row.monthly_shopping ?? 0),
     ytd_shopping: Number(row.ytd_shopping ?? 0),
     monthly_loan_margin: Number(row.monthly_loan_margin ?? 0),
@@ -658,6 +678,9 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
 export function toMonthlyMemberSummaryRow(
   rec: MonthlyMemberSummaryRecord
 ): MonthlyMemberSummaryRow {
+  const closingLoan = Number(rec.closing_loan ?? 0);
+  const closingStoreCredit = Number(rec.closing_store_credit ?? 0);
+  const closingFailedDebit = Number(rec.closing_failed_debit ?? 0);
   return {
     memberId: rec.member_id,
     memberNrp: rec.member_nrp,
@@ -685,15 +708,19 @@ export function toMonthlyMemberSummaryRow(
     openingLoan: Number(rec.opening_loan ?? 0),
     newLoan: Number(rec.new_loan ?? 0),
     paidLoan: Number(rec.paid_loan ?? 0),
-    closingLoan: Number(rec.closing_loan ?? 0),
+    closingLoan,
+    ...(rec.active_loan_types !== undefined ? { activeLoanTypes: rec.active_loan_types } : {}),
     openingStoreCredit: Number(rec.opening_store_credit ?? 0),
     newStoreCredit: Number(rec.new_store_credit ?? 0),
     paidStoreCredit: Number(rec.paid_store_credit ?? 0),
-    closingStoreCredit: Number(rec.closing_store_credit ?? 0),
+    closingStoreCredit,
     openingFailedDebit: Number(rec.opening_failed_debit ?? 0),
     newFailedDebit: Number(rec.new_failed_debit ?? 0),
     paidFailedDebit: Number(rec.paid_failed_debit ?? 0),
-    closingFailedDebit: Number(rec.closing_failed_debit ?? 0),
+    closingFailedDebit,
+    closingTotalReceivables: Number(
+      rec.closing_total_receivables ?? closingLoan + closingStoreCredit + closingFailedDebit
+    ),
     monthlyShopping: Number(rec.monthly_shopping ?? 0),
     ytdShopping: Number(rec.ytd_shopping ?? 0),
     monthlyLoanMargin: Number(rec.monthly_loan_margin ?? 0),
@@ -1278,7 +1305,7 @@ export async function calculateMonthlySnapshot(
   const closingCashBalance = openingCashBalance + monthlyCashIn - monthlyCashOut;
 
   // 2. Muat Anggota, Simpanan, Pinjaman, Angsuran, & Bon Toko untuk Snapshot Per Anggota
-  const [anggotaRows, clearanceLogs, depositTypesRes, mdRes, depositTxs, loansRes, repaymentsRes, scPayRes, failedDebitTxsRes, failedDebitsRes] =
+  const [anggotaRows, clearanceLogs, depositTypesRes, mdRes, depositTxs, loansRes, loanTypesRes, repaymentsRes, scPayRes, failedDebitTxsRes, failedDebitsRes] =
     await Promise.all([
       fetchAnggotaForSnapshot(),
       fetchClearanceLogsForSnapshot(),
@@ -1308,7 +1335,7 @@ export async function calculateMonthlySnapshot(
           const t: any = supabase?.from?.('loans');
           if (!t || typeof t.select !== 'function') return null;
           return t.select(
-            'id, loan_number, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, transaction_date, created_at, cost_price, markup_amount, notes'
+            'id, loan_number, member_id, loan_type_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, transaction_date, created_at, cost_price, markup_amount, notes'
           );
         });
         if (primary.error && isMissingColumnErr(primary.error)) {
@@ -1329,6 +1356,19 @@ export async function calculateMonthlySnapshot(
           return fbNoTxDate;
         }
         return primary;
+      })(),
+      (async () => {
+        try {
+          const res = await fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('loan_types');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select('id, code, name');
+          });
+          if (res.error) return { data: [], error: null };
+          return res;
+        } catch {
+          return { data: [], error: null };
+        }
       })(),
       (async () => {
         const primary = await fetchAllPaginatedSafe<any>(() => {
@@ -1429,10 +1469,21 @@ export async function calculateMonthlySnapshot(
   const depositTypes = depositTypesRes.data || [];
   const memberDeposits = mdRes.data || [];
   const allLoans = loansRes.data || [];
+  const loanTypes = loanTypesRes.data || [];
   const rawRepayments = repaymentsRes.data || [];
   const scPayments = scPayRes.data || [];
   const failedDebitTxs = failedDebitTxsRes.data || [];
   const failedDebits = failedDebitsRes.data || [];
+
+  const loanTypeMap = new Map<string, { code: string | null; name: string }>();
+  for (const lt of loanTypes) {
+    if (!lt?.id) continue;
+    const name = String(lt.name || lt.code || 'Reguler').trim();
+    loanTypeMap.set(String(lt.id), {
+      code: lt.code ? String(lt.code).trim() : null,
+      name: name || 'Reguler',
+    });
+  }
 
   // 2a. Indeks Simpanan & Transaksi Simpanan
   const depositTypeCodeById = new Map<string, string>();
@@ -2114,6 +2165,7 @@ export async function calculateMonthlySnapshot(
     let bootstrapClosingLoan = 0;
     let memberActiveLoans = 0;
     let memberEligibleLoanCount = 0;
+    const activeLoanTypeMap = new Map<string, MemberActiveLoanTypeBreakdown>();
 
     for (const loan of memberLoans) {
       const effectiveDate = resolveLoanEffectiveDate(loan);
@@ -2186,6 +2238,30 @@ export async function calculateMonthlySnapshot(
 
       if (remainingAtMonthEnd > 0) {
         memberActiveLoans += 1;
+        const embeddedLt = Array.isArray(loan?.loan_types) ? loan.loan_types[0] : loan?.loan_types;
+        const typeId = loan?.loan_type_id ? String(loan.loan_type_id) : embeddedLt?.id ? String(embeddedLt.id) : null;
+        const mappedLt = typeId ? loanTypeMap.get(typeId) : undefined;
+        const resolvedTypeName = String(
+          embeddedLt?.name ||
+            mappedLt?.name ||
+            (Number(loan?.cost_price || 0) > 0 || Number(loan?.markup_amount || 0) > 0
+              ? 'Pembiayaan Barang'
+              : 'Reguler')
+        ).trim();
+        const resolvedTypeCode = embeddedLt?.code
+          ? String(embeddedLt.code).trim()
+          : mappedLt?.code ?? null;
+        const existingType = activeLoanTypeMap.get(resolvedTypeName);
+        if (existingType) {
+          existingType.remaining += remainingAtMonthEnd;
+        } else {
+          activeLoanTypeMap.set(resolvedTypeName, {
+            typeId,
+            typeCode: resolvedTypeCode,
+            typeName: resolvedTypeName,
+            remaining: remainingAtMonthEnd,
+          });
+        }
       }
     }
 
@@ -2204,6 +2280,11 @@ export async function calculateMonthlySnapshot(
     } else if (closingLoan > 0 && memberEligibleLoanCount === 0) {
       activeLoanCount += 1;
     }
+
+    const activeLoanTypes: MemberActiveLoanTypeBreakdown[] =
+      spec.needsResignationClearance || closingLoan <= 0
+        ? []
+        : Array.from(activeLoanTypeMap.values()).sort((a, b) => b.remaining - a.remaining);
 
     // Piutang Bon Toko per anggota
     const openingStoreCredit = hasValidMemberRollForward
@@ -2275,6 +2356,8 @@ export async function calculateMonthlySnapshot(
           ? Math.round(prevMember?.ytd_loan_margin ?? 0) + monthlyLoanMargin
           : Math.round(memberYtdLoanMarginScanMap.get(mId) || 0);
 
+    const closingTotalReceivables = closingLoan + closingStoreCredit + closingFailedDebit;
+
     memberSummaries.push({
       memberId: mId,
       memberNrp: spec.memberNrp,
@@ -2303,6 +2386,7 @@ export async function calculateMonthlySnapshot(
       newLoan,
       paidLoan,
       closingLoan,
+      activeLoanTypes,
       openingStoreCredit,
       newStoreCredit,
       paidStoreCredit,
@@ -2311,6 +2395,7 @@ export async function calculateMonthlySnapshot(
       newFailedDebit,
       paidFailedDebit,
       closingFailedDebit,
+      closingTotalReceivables,
       monthlyShopping,
       ytdShopping,
       monthlyLoanMargin,

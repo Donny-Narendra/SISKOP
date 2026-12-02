@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Download,
   FileSpreadsheet,
   FileText,
   Info,
@@ -41,7 +42,11 @@ import {
   type MonthlyMemberSummaryRow,
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingExcel } from '../../utils/monthlyClosingExcelExporter';
-import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+import {
+  exportMonthlyClosingPdf,
+  exportMonthlyMemberAttachmentsLandscapePdf,
+  type MonthlyAttachmentPdfMode,
+} from '../../utils/monthlyClosingPdfExporter';
 import {
   buildSatkerOptions,
   matchesSatkerFilter,
@@ -60,6 +65,8 @@ export interface MemberBreakdownTotals {
   savingsTotal: number;
   loan: number;
   storeCredit: number;
+  failedDebit: number;
+  totalReceivables: number;
 }
 
 export interface FilteredMemberSummaryResult {
@@ -85,16 +92,23 @@ function summarizeMemberBreakdown(
   rows: MonthlyMemberSummaryRow[]
 ): MemberBreakdownTotals {
   return rows.reduce<MemberBreakdownTotals>(
-    (acc, row) => ({
-      count: acc.count + 1,
-      pokok: acc.pokok + (Number(row.closingPokok) || 0),
-      wajib: acc.wajib + (Number(row.closingWajib) || 0),
-      belanja: acc.belanja + (Number(row.closingBelanja) || 0),
-      lebaran: acc.lebaran + (Number(row.closingLebaran) || 0),
-      savingsTotal: acc.savingsTotal + (Number(row.closingSavingsTotal) || 0),
-      loan: acc.loan + (Number(row.closingLoan) || 0),
-      storeCredit: acc.storeCredit + (Number(row.closingStoreCredit) || 0),
-    }),
+    (acc, row) => {
+      const loan = Number(row.closingLoan) || 0;
+      const storeCredit = Number(row.closingStoreCredit) || 0;
+      const failedDebit = Number(row.closingFailedDebit) || 0;
+      return {
+        count: acc.count + 1,
+        pokok: acc.pokok + (Number(row.closingPokok) || 0),
+        wajib: acc.wajib + (Number(row.closingWajib) || 0),
+        belanja: acc.belanja + (Number(row.closingBelanja) || 0),
+        lebaran: acc.lebaran + (Number(row.closingLebaran) || 0),
+        savingsTotal: acc.savingsTotal + (Number(row.closingSavingsTotal) || 0),
+        loan: acc.loan + loan,
+        storeCredit: acc.storeCredit + storeCredit,
+        failedDebit: acc.failedDebit + failedDebit,
+        totalReceivables: acc.totalReceivables + loan + storeCredit + failedDebit,
+      };
+    },
     {
       count: 0,
       pokok: 0,
@@ -104,6 +118,8 @@ function summarizeMemberBreakdown(
       savingsTotal: 0,
       loan: 0,
       storeCredit: 0,
+      failedDebit: 0,
+      totalReceivables: 0,
     }
   );
 }
@@ -319,8 +335,10 @@ function MonthlyClosingContent({
   const [memberStatusFilter, setMemberStatusFilter] =
     useState<MemberBreakdownStatusFilter>('ALL');
   const [memberSatkerFilter, setMemberSatkerFilter] = useState<string>(SATKER_ALL);
-  const [memberPage, setMemberPage] = useState<number>(1);
-  const [memberPageSize, setMemberPageSize] = useState<number>(10);
+  const [savingsPage, setSavingsPage] = useState<number>(1);
+  const [savingsPageSize, setSavingsPageSize] = useState<number>(10);
+  const [receivablesPage, setReceivablesPage] = useState<number>(1);
+  const [receivablesPageSize, setReceivablesPageSize] = useState<number>(10);
 
   // Form notulensi rapat evaluasi bulanan
   const [minutesNumber, setMinutesNumber] = useState<string>(
@@ -378,19 +396,82 @@ function MonthlyClosingContent({
     [activeMemberSummaries, memberSearch, memberStatusFilter, memberSatkerFilter]
   );
 
-  const memberTotalPages = useMemo(
-    () => Math.max(1, Math.ceil(memberSummaryView.filteredRows.length / memberPageSize)),
-    [memberSummaryView.filteredRows.length, memberPageSize]
+  // Tabel 3A: Anggota dengan Total Simpanan > 0
+  const allSavingsRows = useMemo(
+    () => activeMemberSummaries.filter((r) => (Number(r.closingSavingsTotal) || 0) > 0),
+    [activeMemberSummaries]
   );
-  const safeMemberPage = Math.min(memberPage, memberTotalPages);
-  const memberStartIdx = (safeMemberPage - 1) * memberPageSize;
-  const paginatedMemberRows = useMemo(
+  const filteredSavingsRows = useMemo(
+    () => memberSummaryView.filteredRows.filter((r) => (Number(r.closingSavingsTotal) || 0) > 0),
+    [memberSummaryView.filteredRows]
+  );
+  const allSavingsTotals = useMemo(
+    () => summarizeMemberBreakdown(allSavingsRows),
+    [allSavingsRows]
+  );
+  const filteredSavingsTotals = useMemo(
+    () => summarizeMemberBreakdown(filteredSavingsRows),
+    [filteredSavingsRows]
+  );
+  const savingsTotalPages = useMemo(
+    () => Math.max(1, Math.ceil(filteredSavingsRows.length / savingsPageSize)),
+    [filteredSavingsRows.length, savingsPageSize]
+  );
+  const safeSavingsPage = Math.min(savingsPage, savingsTotalPages);
+  const savingsStartIdx = (safeSavingsPage - 1) * savingsPageSize;
+  const paginatedSavingsRows = useMemo(
     () =>
-      memberSummaryView.filteredRows.slice(
-        memberStartIdx,
-        memberStartIdx + memberPageSize
+      filteredSavingsRows.slice(
+        savingsStartIdx,
+        savingsStartIdx + savingsPageSize
       ),
-    [memberSummaryView.filteredRows, memberStartIdx, memberPageSize]
+    [filteredSavingsRows, savingsStartIdx, savingsPageSize]
+  );
+
+  // Tabel 3B: Anggota dengan Kewajiban Pinjaman / Bon Toko / Talangan Gagal Debet > 0
+  const allReceivablesRows = useMemo(
+    () =>
+      activeMemberSummaries.filter((r) => {
+        const total =
+          (Number(r.closingLoan) || 0) +
+          (Number(r.closingStoreCredit) || 0) +
+          (Number(r.closingFailedDebit) || 0);
+        return total > 0;
+      }),
+    [activeMemberSummaries]
+  );
+  const filteredReceivablesRows = useMemo(
+    () =>
+      memberSummaryView.filteredRows.filter((r) => {
+        const total =
+          (Number(r.closingLoan) || 0) +
+          (Number(r.closingStoreCredit) || 0) +
+          (Number(r.closingFailedDebit) || 0);
+        return total > 0;
+      }),
+    [memberSummaryView.filteredRows]
+  );
+  const allReceivablesTotals = useMemo(
+    () => summarizeMemberBreakdown(allReceivablesRows),
+    [allReceivablesRows]
+  );
+  const filteredReceivablesTotals = useMemo(
+    () => summarizeMemberBreakdown(filteredReceivablesRows),
+    [filteredReceivablesRows]
+  );
+  const receivablesTotalPages = useMemo(
+    () => Math.max(1, Math.ceil(filteredReceivablesRows.length / receivablesPageSize)),
+    [filteredReceivablesRows.length, receivablesPageSize]
+  );
+  const safeReceivablesPage = Math.min(receivablesPage, receivablesTotalPages);
+  const receivablesStartIdx = (safeReceivablesPage - 1) * receivablesPageSize;
+  const paginatedReceivablesRows = useMemo(
+    () =>
+      filteredReceivablesRows.slice(
+        receivablesStartIdx,
+        receivablesStartIdx + receivablesPageSize
+      ),
+    [filteredReceivablesRows, receivablesStartIdx, receivablesPageSize]
   );
 
   const syncFormFromRecord = useCallback(
@@ -432,7 +513,8 @@ function MonthlyClosingContent({
         setYearlyClosings(closings);
         setArchivedMemberRows(mappedArchived);
         setHasClientLoaded(true);
-        setMemberPage(1);
+        setSavingsPage(1);
+        setReceivablesPage(1);
         syncFormFromRecord(rec, targetYear, targetMonth);
       } catch (err: any) {
         console.error('Gagal memuat data rekap akhir bulan:', err);
@@ -458,7 +540,8 @@ function MonthlyClosingContent({
   const handleSelectMonth = useCallback(
     (nextMonth: number) => {
       setPeriodMonth(nextMonth);
-      setMemberPage(1);
+      setSavingsPage(1);
+      setReceivablesPage(1);
       if (searchParams && setSearchParams) {
         const nextParams = new URLSearchParams(searchParams);
         nextParams.set('year', String(fiscalYear));
@@ -472,7 +555,8 @@ function MonthlyClosingContent({
   const handleSelectYear = useCallback(
     (nextYear: number) => {
       setFiscalYear(nextYear);
-      setMemberPage(1);
+      setSavingsPage(1);
+      setReceivablesPage(1);
       if (searchParams && setSearchParams) {
         const nextParams = new URLSearchParams(searchParams);
         nextParams.set('year', String(nextYear));
@@ -573,6 +657,51 @@ function MonthlyClosingContent({
       showToast('Berita Acara Rekap Bulanan (PDF) berhasil diunduh.', 'success');
     } catch (err: any) {
       showToast(err?.message || 'Gagal mencetak PDF Berita Acara.', 'error');
+    }
+  };
+
+  const handleExportLandscapePdf = async (mode: MonthlyAttachmentPdfMode) => {
+    if (!snapshot) return;
+    try {
+      const profile = await getKoperasiProfile().catch(() => undefined);
+      const filterParts: string[] = [];
+      if (memberSearch.trim()) {
+        filterParts.push(`Pencarian: "${memberSearch.trim()}"`);
+      }
+      if (memberSatkerFilter !== SATKER_ALL) {
+        filterParts.push(
+          `Satker: ${
+            memberSatkerFilter === SATKER_UNASSIGNED ? 'Belum Diisi' : memberSatkerFilter
+          }`
+        );
+      }
+      if (memberStatusFilter !== 'ALL') {
+        filterParts.push(
+          `Status: ${memberStatusFilter === 'ACTIVE' ? 'Aktif' : 'Keluar / Kliring'}`
+        );
+      }
+      const activeFilterLabel = filterParts.length > 0 ? filterParts.join(' | ') : undefined;
+
+      exportMonthlyMemberAttachmentsLandscapePdf({
+        snapshot,
+        record: currentRecord,
+        memberSummaries: memberSummaryView.filteredRows,
+        profile,
+        minutesNumber,
+        meetingDate,
+        mode,
+        activeFilterLabel,
+        autoSave: true,
+      });
+      const modeLabel =
+        mode === 'SAVINGS_ONLY'
+          ? 'Lampiran Simpanan Anggota (PDF Landscape)'
+          : mode === 'RECEIVABLES_ONLY'
+            ? 'Lampiran Kewajiban Pinjaman/Bon/Gagal Debet (PDF Landscape)'
+            : 'Lampiran Posisi Keuangan Anggota (PDF Landscape)';
+      showToast(`${modeLabel} berhasil diunduh.`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor PDF Landscape lampiran anggota.', 'error');
     }
   };
 
@@ -1243,9 +1372,10 @@ function MonthlyClosingContent({
             {/* Bagian 3: Rincian Posisi Keuangan per Anggota Akhir Bulan */}
             <section
               data-testid="member-breakdown-panel"
-              className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
+              className="space-y-4"
             >
-              <div className="px-5 py-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+              {/* Toolbar Bersama Bagian 3 */}
+              <div className="bg-white rounded-2xl border border-slate-200 px-5 py-4 shadow-xs flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
                 <div className="flex items-start gap-2.5">
                   <span className="p-2 rounded-xl bg-slate-100 text-slate-700 mt-0.5">
                     <Users className="w-4 h-4" />
@@ -1255,8 +1385,9 @@ function MonthlyClosingContent({
                       3. Rincian Posisi Keuangan per Anggota Akhir Bulan ({snapshot.cutoffDate})
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Rekap saldo simpanan, sisa pinjaman, dan bon toko per anggota (total baris
-                      harus klop 100% dengan Bagian 1).
+                      Dipisah menjadi Tabel Simpanan (Saldo &gt; 0) dan Tabel Kewajiban Pinjaman,
+                      Bon Toko, &amp; Talangan Gagal Debet (Tagihan &gt; 0) agar ringkas dan klop
+                      100% dengan Neraca Bagian 1.
                     </p>
                   </div>
                 </div>
@@ -1270,7 +1401,8 @@ function MonthlyClosingContent({
                       value={memberSearch}
                       onChange={(e) => {
                         setMemberSearch(e.target.value);
-                        setMemberPage(1);
+                        setSavingsPage(1);
+                        setReceivablesPage(1);
                       }}
                       placeholder="Cari No. Ref, NRP, Nama, atau Satker..."
                       className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 w-56 sm:w-64"
@@ -1282,7 +1414,8 @@ function MonthlyClosingContent({
                     value={memberSatkerFilter}
                     onChange={(e) => {
                       setMemberSatkerFilter(e.target.value);
-                      setMemberPage(1);
+                      setSavingsPage(1);
+                      setReceivablesPage(1);
                     }}
                     className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 max-w-52"
                   >
@@ -1306,7 +1439,8 @@ function MonthlyClosingContent({
                     value={memberStatusFilter}
                     onChange={(e) => {
                       setMemberStatusFilter(e.target.value as MemberBreakdownStatusFilter);
-                      setMemberPage(1);
+                      setSavingsPage(1);
+                      setReceivablesPage(1);
                     }}
                     className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   >
@@ -1315,215 +1449,497 @@ function MonthlyClosingContent({
                     <option value="RESIGNED">Keluar / Kliring</option>
                   </select>
 
-                  <select
-                    aria-label="Jumlah Baris per Halaman"
-                    value={memberPageSize}
-                    onChange={(e) => {
-                      setMemberPageSize(Number(e.target.value));
-                      setMemberPage(1);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  <button
+                    type="button"
+                    data-testid="export-landscape-all-pdf-btn"
+                    onClick={() => handleExportLandscapePdf('ALL')}
+                    disabled={loading || !snapshot}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    {[10, 25, 50, 100].map((size) => (
-                      <option key={size} value={size}>
-                        {size} / hal
-                      </option>
-                    ))}
-                  </select>
+                    <Download className="w-3.5 h-3.5" />
+                    Unduh PDF Lampiran (Landscape)
+                  </button>
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs sm:text-sm text-left">
-                  <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
-                    <tr>
-                      <th className="px-3 py-3 font-semibold text-center w-12">No</th>
-                      <th className="px-3 py-3 font-semibold">NRP</th>
-                      <th className="px-3 py-3 font-semibold">Nama Anggota</th>
-                      <th className="px-3 py-3 font-semibold text-center">Status</th>
-                      <th className="px-3 py-3 font-semibold text-right">Simp. Pokok</th>
-                      <th className="px-3 py-3 font-semibold text-right">Simp. Wajib</th>
-                      <th className="px-3 py-3 font-semibold text-right">Simp. Belanja</th>
-                      <th className="px-3 py-3 font-semibold text-right">Simp. Lebaran</th>
-                      <th className="px-3 py-3 font-semibold text-right">Total Simpanan</th>
-                      <th className="px-3 py-3 font-semibold text-right">Sisa Pinjaman</th>
-                      <th className="px-3 py-3 font-semibold text-right">Sisa Bon Toko</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {paginatedMemberRows.length === 0 ? (
+              {/* Kartu 3A: Rincian Posisi Simpanan Anggota (Saldo > 0) */}
+              <div
+                data-testid="member-savings-table-card"
+                className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
+              >
+                <div className="px-5 py-3.5 border-b border-slate-100 bg-emerald-50/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <PiggyBank className="w-4 h-4 text-emerald-700" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      3A. Rincian Posisi Simpanan Anggota (Saldo &gt; 0)
+                    </h3>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                      {filteredSavingsRows.length} Anggota
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Jumlah Baris Simpanan per Halaman"
+                      value={savingsPageSize}
+                      onChange={(e) => {
+                        setSavingsPageSize(Number(e.target.value));
+                        setSavingsPage(1);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    >
+                      {[10, 25, 50, 100].map((size) => (
+                        <option key={size} value={size}>
+                          {size} / hal
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      data-testid="export-landscape-savings-pdf-btn"
+                      onClick={() => handleExportLandscapePdf('SAVINGS_ONLY')}
+                      disabled={loading || !snapshot}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Unduh PDF Simpanan (Landscape)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs sm:text-sm text-left">
+                    <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
                       <tr>
-                        <td
-                          colSpan={11}
-                          className="px-4 py-8 text-center text-xs sm:text-sm text-slate-500 italic"
-                        >
-                          {activeMemberSummaries.length === 0
-                            ? 'Belum ada rincian posisi per anggota pada periode ini.'
-                            : 'Tidak ada data anggota yang cocok dengan pencarian, filter Satker, atau filter status.'}
-                        </td>
+                        <th className="px-3 py-3 font-semibold text-center w-12">No</th>
+                        <th className="px-3 py-3 font-semibold">No. Ref &amp; NRP</th>
+                        <th className="px-3 py-3 font-semibold">Nama Anggota &amp; Satker</th>
+                        <th className="px-3 py-3 font-semibold text-center">Status</th>
+                        <th className="px-3 py-3 font-semibold text-right">Simp. Pokok</th>
+                        <th className="px-3 py-3 font-semibold text-right">Simp. Wajib</th>
+                        <th className="px-3 py-3 font-semibold text-right">Simp. Belanja</th>
+                        <th className="px-3 py-3 font-semibold text-right">Simp. Lebaran</th>
+                        <th className="px-3 py-3 font-semibold text-right">Total Simpanan</th>
                       </tr>
-                    ) : (
-                      paginatedMemberRows.map((row, idx) => {
-                        const rowNumber = memberStartIdx + idx + 1;
-                        const isResigned = row.memberStatus === 'RESIGNED';
-                        const satkerLabel = row.satker?.trim();
-                        const refLabel = row.nomorReferensi?.trim();
-                        return (
-                          <tr key={row.memberId || `${row.memberNrp}-${rowNumber}`} className="hover:bg-slate-50/70">
-                            <td className="px-3 py-2.5 text-center text-slate-500">{rowNumber}</td>
-                            <td className="px-3 py-2.5 font-mono text-xs text-slate-700 whitespace-nowrap">
-                              {row.memberNrp || '-'}
-                            </td>
-                            <td className="px-3 py-2.5 font-medium text-slate-900">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span>{row.memberName || '-'}</span>
-                                {satkerLabel && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                                    {satkerLabel}
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {paginatedSavingsRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={9}
+                            className="px-4 py-8 text-center text-xs sm:text-sm text-slate-500 italic"
+                          >
+                            {allSavingsRows.length === 0
+                              ? 'Tidak ada anggota dengan saldo simpanan > 0 pada periode ini.'
+                              : 'Tidak ada data simpanan anggota yang cocok dengan filter saat ini.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        paginatedSavingsRows.map((row, idx) => {
+                          const rowNumber = savingsStartIdx + idx + 1;
+                          const isResigned = row.memberStatus === 'RESIGNED';
+                          const satkerLabel = row.satker?.trim();
+                          const refLabel = row.nomorReferensi?.trim();
+                          return (
+                            <tr
+                              key={row.memberId || `${row.memberNrp}-${rowNumber}`}
+                              className="hover:bg-slate-50/70"
+                            >
+                              <td className="px-3 py-2.5 text-center text-slate-500">
+                                {rowNumber}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                <div className="flex flex-col gap-0.5">
+                                  <span className="font-mono text-xs font-semibold text-slate-800">
+                                    {row.memberNrp || '-'}
+                                  </span>
+                                  {refLabel && (
+                                    <span className="inline-flex w-fit items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                                      Ref: {refLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 font-medium text-slate-900">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>{row.memberName || '-'}</span>
+                                  {satkerLabel && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      {satkerLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                                {isResigned ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                                    Keluar / Kliring
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Aktif
                                   </span>
                                 )}
-                                {refLabel && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                                    Ref: {refLabel}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                              {isResigned ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
-                                  Keluar / Kliring
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                  Aktif
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingPokok)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingWajib)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingBelanja)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingLebaran)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right font-semibold text-slate-900 whitespace-nowrap">
-                              {formatRp(row.closingSavingsTotal)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingLoan)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
-                              {formatRp(row.closingStoreCredit)}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                  <tfoot>
-                    {memberSummaryView.filteredRows.length !== activeMemberSummaries.length && (
-                      <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
-                        <td colSpan={3} className="px-3 py-2 text-right">
-                          SUBTOTAL HASIL FILTER
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(row.closingPokok)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(row.closingWajib)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(row.closingBelanja)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(row.closingLebaran)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-semibold text-emerald-800 whitespace-nowrap">
+                                {formatRp(row.closingSavingsTotal)}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    <tfoot>
+                      {filteredSavingsRows.length !== allSavingsRows.length && (
+                        <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
+                          <td colSpan={3} className="px-3 py-2 text-right">
+                            SUBTOTAL HASIL FILTER
+                          </td>
+                          <td className="px-3 py-2 text-center whitespace-nowrap">
+                            {filteredSavingsTotals.count} Angg.
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredSavingsTotals.pokok)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredSavingsTotals.wajib)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredSavingsTotals.belanja)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredSavingsTotals.lebaran)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredSavingsTotals.savingsTotal)}
+                          </td>
+                        </tr>
+                      )}
+                      <tr className="bg-emerald-50/70 font-bold text-emerald-950 border-t-2 border-emerald-200">
+                        <td colSpan={3} className="px-3 py-3 text-right">
+                          TOTAL SIMPANAN
                         </td>
-                        <td className="px-3 py-2 text-center whitespace-nowrap">
-                          {memberSummaryView.filteredTotals.count} Angg.
+                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                          {allSavingsTotals.count} Angg.
                         </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.pokok)}
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allSavingsTotals.pokok)}
                         </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.wajib)}
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allSavingsTotals.wajib)}
                         </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.belanja)}
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allSavingsTotals.belanja)}
                         </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.lebaran)}
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allSavingsTotals.lebaran)}
                         </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.savingsTotal)}
-                        </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.loan)}
-                        </td>
-                        <td className="px-3 py-2 text-right whitespace-nowrap">
-                          {formatRp(memberSummaryView.filteredTotals.storeCredit)}
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allSavingsTotals.savingsTotal)}
                         </td>
                       </tr>
-                    )}
-                    <tr className="bg-slate-100 font-bold text-slate-900 border-t-2 border-slate-300">
-                      <td colSpan={3} className="px-3 py-3 text-right">
-                        TOTAL SELURUH ANGGOTA
-                      </td>
-                      <td className="px-3 py-3 text-center whitespace-nowrap">
-                        {memberSummaryView.allTotals.count} Angg.
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.pokok)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.wajib)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.belanja)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.lebaran)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.savingsTotal)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.loan)}
-                      </td>
-                      <td className="px-3 py-3 text-right whitespace-nowrap">
-                        {formatRp(memberSummaryView.allTotals.storeCredit)}
-                      </td>
-                    </tr>
-                  </tfoot>
-                </table>
+                    </tfoot>
+                  </table>
+                </div>
+
+                <div className="px-5 py-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-600">
+                  <span>
+                    Menampilkan{' '}
+                    {filteredSavingsRows.length === 0 ? 0 : savingsStartIdx + 1}–
+                    {Math.min(
+                      savingsStartIdx + savingsPageSize,
+                      filteredSavingsRows.length
+                    )}{' '}
+                    dari {filteredSavingsRows.length} anggota
+                  </span>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={safeSavingsPage <= 1}
+                      onClick={() => setSavingsPage((p) => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Prev
+                    </button>
+                    <span className="font-semibold text-slate-700">
+                      Hal {safeSavingsPage} / {savingsTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeSavingsPage >= savingsTotalPages}
+                      onClick={() =>
+                        setSavingsPage((p) => Math.min(savingsTotalPages, p + 1))
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      Next
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
               </div>
 
-              <div className="px-5 py-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-600">
-                <span>
-                  Menampilkan{' '}
-                  {memberSummaryView.filteredRows.length === 0 ? 0 : memberStartIdx + 1}–
-                  {Math.min(
-                    memberStartIdx + memberPageSize,
-                    memberSummaryView.filteredRows.length
-                  )}{' '}
-                  dari {memberSummaryView.filteredRows.length} anggota
-                </span>
+              {/* Kartu 3B: Rincian Kewajiban Pinjaman, Bon Toko, & Talangan Gagal Debet Anggota (Tagihan > 0) */}
+              <div
+                data-testid="member-receivables-table-card"
+                className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
+              >
+                <div className="px-5 py-3.5 border-b border-slate-100 bg-amber-50/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FileText className="w-4 h-4 text-amber-700" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      3B. Rincian Kewajiban Pinjaman, Bon Toko, &amp; Talangan Gagal Debet (Tagihan &gt; 0)
+                    </h3>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                      {filteredReceivablesRows.length} Anggota
+                    </span>
+                  </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={safeMemberPage <= 1}
-                    onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                    Prev
-                  </button>
-                  <span className="font-semibold text-slate-700">
-                    Hal {safeMemberPage} / {memberTotalPages}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Jumlah Baris Kewajiban per Halaman"
+                      value={receivablesPageSize}
+                      onChange={(e) => {
+                        setReceivablesPageSize(Number(e.target.value));
+                        setReceivablesPage(1);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    >
+                      {[10, 25, 50, 100].map((size) => (
+                        <option key={size} value={size}>
+                          {size} / hal
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      data-testid="export-landscape-receivables-pdf-btn"
+                      onClick={() => handleExportLandscapePdf('RECEIVABLES_ONLY')}
+                      disabled={loading || !snapshot}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Unduh PDF Kewajiban (Landscape)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs sm:text-sm text-left">
+                    <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-3 font-semibold text-center w-12">No</th>
+                        <th className="px-3 py-3 font-semibold">No. Ref &amp; NRP</th>
+                        <th className="px-3 py-3 font-semibold">Nama Anggota &amp; Satker</th>
+                        <th className="px-3 py-3 font-semibold text-center">Status</th>
+                        <th className="px-3 py-3 font-semibold text-right">Sisa Pinjaman</th>
+                        <th className="px-3 py-3 font-semibold text-right">Sisa Bon Toko</th>
+                        <th className="px-3 py-3 font-semibold text-right">Talangan Gagal Debet</th>
+                        <th className="px-3 py-3 font-semibold text-right">Total Kewajiban</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {paginatedReceivablesRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={8}
+                            className="px-4 py-8 text-center text-xs sm:text-sm text-slate-500 italic"
+                          >
+                            {allReceivablesRows.length === 0
+                              ? 'Tidak ada anggota dengan tagihan pinjaman, bon toko, atau gagal debet > 0 pada periode ini.'
+                              : 'Tidak ada data kewajiban anggota yang cocok dengan filter saat ini.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        paginatedReceivablesRows.map((row, idx) => {
+                          const rowNumber = receivablesStartIdx + idx + 1;
+                          const isResigned = row.memberStatus === 'RESIGNED';
+                          const satkerLabel = row.satker?.trim();
+                          const refLabel = row.nomorReferensi?.trim();
+                          const loanVal = Number(row.closingLoan) || 0;
+                          const storeCreditVal = Number(row.closingStoreCredit) || 0;
+                          const failedDebitVal = Number(row.closingFailedDebit) || 0;
+                          const totalObligation = loanVal + storeCreditVal + failedDebitVal;
+                          const activeTypes =
+                            loanVal > 0 && Array.isArray(row.activeLoanTypes)
+                              ? row.activeLoanTypes
+                              : [];
+
+                          return (
+                            <tr
+                              key={row.memberId || `${row.memberNrp}-${rowNumber}`}
+                              className="hover:bg-slate-50/70"
+                            >
+                              <td className="px-3 py-2.5 text-center text-slate-500">
+                                {rowNumber}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                <div className="flex flex-col gap-0.5">
+                                  <span className="font-mono text-xs font-semibold text-slate-800">
+                                    {row.memberNrp || '-'}
+                                  </span>
+                                  {refLabel && (
+                                    <span className="inline-flex w-fit items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                                      Ref: {refLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 font-medium text-slate-900">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>{row.memberName || '-'}</span>
+                                  {satkerLabel && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      {satkerLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                                {isResigned ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                                    Keluar / Kliring
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Aktif
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                <div className="flex flex-col items-end gap-1">
+                                  <span className="font-medium text-slate-800">
+                                    {formatRp(loanVal)}
+                                  </span>
+                                  {activeTypes.length > 0 && (
+                                    <div className="flex flex-wrap justify-end gap-1">
+                                      {activeTypes.map((lt) => (
+                                        <span
+                                          key={lt.typeName}
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-700 border border-blue-200"
+                                        >
+                                          {lt.typeName}: {formatRp(lt.remaining)}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(storeCreditVal)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
+                                {formatRp(failedDebitVal)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-semibold text-amber-900 whitespace-nowrap">
+                                {formatRp(totalObligation)}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    <tfoot>
+                      {filteredReceivablesRows.length !== allReceivablesRows.length && (
+                        <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
+                          <td colSpan={3} className="px-3 py-2 text-right">
+                            SUBTOTAL HASIL FILTER
+                          </td>
+                          <td className="px-3 py-2 text-center whitespace-nowrap">
+                            {filteredReceivablesTotals.count} Angg.
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredReceivablesTotals.loan)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredReceivablesTotals.storeCredit)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredReceivablesTotals.failedDebit)}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {formatRp(filteredReceivablesTotals.totalReceivables)}
+                          </td>
+                        </tr>
+                      )}
+                      <tr className="bg-amber-50/80 font-bold text-amber-950 border-t-2 border-amber-200">
+                        <td colSpan={3} className="px-3 py-3 text-right">
+                          TOTAL KEWAJIBAN
+                        </td>
+                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                          {allReceivablesTotals.count} Angg.
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allReceivablesTotals.loan)}
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allReceivablesTotals.storeCredit)}
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allReceivablesTotals.failedDebit)}
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {formatRp(allReceivablesTotals.totalReceivables)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                <div className="px-5 py-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-600">
+                  <span>
+                    Menampilkan{' '}
+                    {filteredReceivablesRows.length === 0 ? 0 : receivablesStartIdx + 1}–
+                    {Math.min(
+                      receivablesStartIdx + receivablesPageSize,
+                      filteredReceivablesRows.length
+                    )}{' '}
+                    dari {filteredReceivablesRows.length} anggota
                   </span>
-                  <button
-                    type="button"
-                    disabled={safeMemberPage >= memberTotalPages}
-                    onClick={() => setMemberPage((p) => Math.min(memberTotalPages, p + 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    Next
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={safeReceivablesPage <= 1}
+                      onClick={() => setReceivablesPage((p) => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Prev
+                    </button>
+                    <span className="font-semibold text-slate-700">
+                      Hal {safeReceivablesPage} / {receivablesTotalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeReceivablesPage >= receivablesTotalPages}
+                      onClick={() =>
+                        setReceivablesPage((p) =>
+                          Math.min(receivablesTotalPages, p + 1)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      Next
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </section>

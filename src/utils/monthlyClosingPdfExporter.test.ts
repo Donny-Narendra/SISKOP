@@ -95,7 +95,10 @@ vi.mock('jspdf-autotable', async (importOriginal) => {
   };
 });
 
-import { exportMonthlyClosingPdf } from './monthlyClosingPdfExporter';
+import {
+  exportMonthlyClosingPdf,
+  exportMonthlyMemberAttachmentsLandscapePdf,
+} from './monthlyClosingPdfExporter';
 
 const formatRp = (n: number): string =>
   'Rp ' + Math.round(Number(n) || 0).toLocaleString('id-ID');
@@ -474,5 +477,135 @@ describe('monthlyClosingPdfExporter', () => {
     }
 
     expect(doc.output().startsWith('%PDF-')).toBe(true);
+  });
+
+  it('exports Landscape A4 combined attachments (3A Savings > 0 & 3B Receivables > 0) with reconciled totals, signatures, and footers', () => {
+    const members: MonthlyMemberSummaryRow[] = [
+      {
+        ...buildMemberSummaries(1)[0],
+        memberId: 'm-1',
+        memberNrp: '1001',
+        memberName: 'Budi Santoso',
+        satker: 'PITU',
+        nomorReferensi: 'REF-001',
+        closingPokok: 500_000,
+        closingWajib: 1_000_000,
+        closingBelanja: 250_000,
+        closingLebaran: 150_000,
+        closingSavingsTotal: 1_900_000,
+        closingLoan: 2_500_000,
+        activeLoanTypes: [
+          { typeName: 'Reguler', remaining: 1_800_000 },
+          { typeName: 'Pembiayaan Barang', remaining: 700_000 },
+        ],
+        closingStoreCredit: 300_000,
+        closingFailedDebit: 100_000,
+      },
+      {
+        ...buildMemberSummaries(1)[0],
+        memberId: 'm-2',
+        memberNrp: '1002',
+        memberName: 'Siti Rahayu',
+        satker: 'NGAWI',
+        nomorReferensi: 'REF-002',
+        closingPokok: 500_000,
+        closingWajib: 500_000,
+        closingBelanja: 0,
+        closingLebaran: 0,
+        closingSavingsTotal: 1_000_000,
+        closingLoan: 0,
+        closingStoreCredit: 0,
+        closingFailedDebit: 0,
+      },
+      {
+        ...buildMemberSummaries(1)[0],
+        memberId: 'm-3',
+        memberNrp: '1003',
+        memberName: 'Andi Wijaya',
+        memberStatus: 'RESIGNED',
+        closingPokok: 0,
+        closingWajib: 0,
+        closingBelanja: 0,
+        closingLebaran: 0,
+        closingSavingsTotal: 0,
+        closingLoan: 0,
+        closingStoreCredit: 0,
+        closingFailedDebit: 0,
+      },
+    ];
+    const snapshot = buildSnapshot(members, { totalFailedDebitReceivable: 100_000 });
+    const record = buildRecord(snapshot);
+
+    const doc = exportMonthlyMemberAttachmentsLandscapePdf({
+      snapshot,
+      record,
+      memberSummaries: members,
+      profile: { nama_koperasi: 'Koperasi Tes Mandiri' },
+      mode: 'ALL',
+      activeFilterLabel: 'Satker: PITU',
+      autoSave: false,
+    });
+
+    const totalPages = doc.getNumberOfPages();
+    expect(totalPages).toBeGreaterThanOrEqual(2);
+    for (let p = 1; p <= totalPages; p += 1) {
+      doc.setPage(p);
+      expect(doc.internal.pageSize.getWidth()).toBeCloseTo(297, 0);
+      expect(doc.internal.pageSize.getHeight()).toBeCloseTo(210, 0);
+    }
+
+    expect(autoTableCalls).toHaveLength(2);
+    const table3A = autoTableCalls[0].options;
+    const table3B = autoTableCalls[1].options;
+
+    // 3A: only m-1 and m-2 (savings > 0); m-3 (0 savings) excluded
+    expect(table3A.body).toHaveLength(2);
+    expect(table3A.foot[0][3]).toBe('TOTAL SIMPANAN');
+    expect(table3A.foot[0][5]).toBe('2 Angg.');
+    expect(table3A.foot[0][10]).toBe(formatRp(2_900_000));
+
+    // 3B: only m-1 (receivables > 0); m-2 and m-3 excluded
+    expect(table3B.body).toHaveLength(1);
+    expect(table3B.body[0][6]).toContain('Reguler: Rp 1.800.000');
+    expect(table3B.body[0][6]).toContain('Pembiayaan Barang: Rp 700.000');
+    expect(table3B.foot[0][3]).toBe('TOTAL KEWAJIBAN');
+    expect(table3B.foot[0][5]).toBe('1 Angg.');
+    expect(table3B.foot[0][6]).toBe(formatRp(2_500_000));
+    expect(table3B.foot[0][7]).toBe(formatRp(300_000));
+    expect(table3B.foot[0][8]).toBe(formatRp(100_000));
+    expect(table3B.foot[0][9]).toBe(formatRp(2_900_000));
+
+    const p1Stream = getPageStream(doc, 1);
+    const p2Stream = getPageStream(doc, 2);
+    expect(p1Stream).toContain('LAMPIRAN 3A');
+    expect(p1Stream).toContain('Filter Aktif: Satker: PITU');
+    expect(p2Stream).toContain('LAMPIRAN 3B');
+    expect(p2Stream).toContain('Ketua Koperasi');
+    expect(p2Stream).toContain('Bendahara');
+    expect(p2Stream).toContain(`Halaman 2 dari ${totalPages}`);
+  });
+
+  it('supports SAVINGS_ONLY and RECEIVABLES_ONLY modes with distinct filenames', () => {
+    const members = buildMemberSummaries(4);
+    const snapshot = buildSnapshot(members);
+
+    exportMonthlyMemberAttachmentsLandscapePdf({
+      snapshot,
+      memberSummaries: members,
+      mode: 'SAVINGS_ONLY',
+      autoSave: true,
+    });
+    expect(autoTableCalls).toHaveLength(1);
+    expect(saveSpyCalls[0]).toBe('Lampiran-Simpanan-Anggota-2026-06.pdf');
+
+    autoTableCalls.length = 0;
+    exportMonthlyMemberAttachmentsLandscapePdf({
+      snapshot,
+      memberSummaries: members,
+      mode: 'RECEIVABLES_ONLY',
+      autoSave: true,
+    });
+    expect(autoTableCalls).toHaveLength(1);
+    expect(saveSpyCalls[1]).toBe('Lampiran-Kewajiban-Anggota-2026-06.pdf');
   });
 });
