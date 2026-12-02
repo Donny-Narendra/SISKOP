@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
-import { ArrowDown, ArrowUp, ChevronDown, ExternalLink, Filter, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import AdminLayout from '../../../components/layout/AdminLayout';
+import InfoTooltip from '../../../components/ui/InfoTooltip';
 import CashFlowReferenceModal from '../../../components/finance/CashFlowReferenceModal';
 import ShuReferenceDetailModal, {
   type ShuReferenceRow,
@@ -53,6 +54,13 @@ import {
 } from '../../../services/orphanAuditService';
 import { fetchAllPaginatedSafe } from '../../../utils/supabasePagination';
 import { getMonthNameId } from '../../../services/monthlyClosingService';
+import {
+  exportFinancialReportExcel,
+  type BalancedNeracaSummary,
+} from '../../../utils/financialReportExcelExporter';
+import { exportFinancialReportPdf } from '../../../utils/financialReportPdfExporter';
+
+export type { BalancedNeracaSummary };
 
 // ─── TypeScript Interfaces ───────────────────────────────────────────────────
 
@@ -88,6 +96,41 @@ export interface CashFlowData {
   netCashflow: number;
   closingBalance?: number;
   transactions: CashFlowTransaction[];
+}
+
+export interface OutstandingLoanReceivableSummary {
+  totalLoanReceivable: number;
+  activeBorrowersCount: number;
+  activeLoanCount: number;
+}
+
+export interface MemberSavingsLiabilitySummary {
+  totalMemberSavings: number;
+  totalDepositsIn: number;
+  totalWithdrawalsOut: number;
+}
+
+export interface InventoryAssetSummary {
+  totalInventoryAssetValue: number;
+  activeSkuCount: number;
+  totalStockUnits: number;
+}
+
+export interface CompactBalanceSheetSummary {
+  netCashBalance: number;
+  totalLoanReceivable: number;
+  totalStoreCreditReceivable: number;
+  totalInventoryAssetValue: number;
+  totalCurrentAssets: number;
+  totalMemberSavings: number;
+  unpaidSupplierDebt: number;
+  totalLiabilities: number;
+  currentPeriodNetShu: number;
+  initialCapitalAndReserves: number;
+  totalEquity: number;
+  totalPassiva: number;
+  isBalanced: boolean;
+  netAssetVsSavingsDiff: number;
 }
 
 export interface MarginKategori {
@@ -142,6 +185,14 @@ export interface ShuEstimationData {
 
 const formatRp = (n: number): string =>
   'Rp ' + Math.round(n).toLocaleString('id-ID');
+
+const formatRpSigned = (n: number): string => {
+  const rounded = Math.round(Number(n) || 0);
+  if (rounded < 0) {
+    return `- Rp ${Math.abs(rounded).toLocaleString('id-ID')}`;
+  }
+  return `Rp ${rounded.toLocaleString('id-ID')}`;
+};
 
 export function isOpeningCashFlowCategory(category?: string | null): boolean {
   const norm = String(category || '').toUpperCase().trim();
@@ -536,6 +587,7 @@ export function buildCashFlowExportSheetRows(params: {
   prePeriodOpeningBalance?: number;
   selectedCategories?: string[];
   searchQuery?: string;
+  balanceSummary?: CompactBalanceSheetSummary;
 }): Array<Array<string | number>> {
   const rows: Array<Array<string | number>> = [
     ['LAPORAN ARUS KAS SIMKOP'],
@@ -618,6 +670,61 @@ export function buildCashFlowExportSheetRows(params: {
     params.outflowTotal,
     params.netCashflow,
   ]);
+
+  if (params.balanceSummary) {
+    const netCashBalance = Math.round(Number(params.balanceSummary.netCashBalance) || 0);
+    const totalLoanReceivable = Math.round(Number(params.balanceSummary.totalLoanReceivable) || 0);
+    const totalStoreCreditReceivable = Math.round(
+      Number(params.balanceSummary.totalStoreCreditReceivable) || 0
+    );
+    const inventoryAssetValue = Math.max(
+      0,
+      Math.round(Number(params.balanceSummary.totalInventoryAssetValue) || 0)
+    );
+    const totalCurrentAssets =
+      netCashBalance +
+      totalLoanReceivable +
+      totalStoreCreditReceivable +
+      inventoryAssetValue;
+    const totalMemberSavings = Math.max(
+      0,
+      Math.round(Number(params.balanceSummary.totalMemberSavings) || 0)
+    );
+    const unpaidSupplierDebt = Math.max(
+      0,
+      Math.round(Number(params.balanceSummary.unpaidSupplierDebt) || 0)
+    );
+    const totalLiabilities = totalMemberSavings + unpaidSupplierDebt;
+    const currentPeriodNetShu = Math.round(
+      Number(params.balanceSummary.currentPeriodNetShu) || 0
+    );
+    const initialCapitalAndReserves =
+      totalCurrentAssets - totalLiabilities - currentPeriodNetShu;
+    const totalEquity = initialCapitalAndReserves + currentPeriodNetShu;
+    const totalPassiva = totalLiabilities + totalEquity;
+    const isBalanced = totalCurrentAssets === totalPassiva;
+
+    rows.push([]);
+    rows.push([
+      `REKAP POSISI NERACA LANCAR (PER ${formatDateDdMmYyyy(params.endDate)})`,
+      isBalanced ? 'STATUS: BALANCE (Aktiva = Passiva)' : 'STATUS: TIDAK SEIMBANG',
+    ]);
+    rows.push(['SISI AKTIVA (Harta Lancar)', 'Jumlah (Rp)']);
+    rows.push(['Kas Bersih Brankas', netCashBalance]);
+    rows.push(['Piutang Pinjaman Anggota', totalLoanReceivable]);
+    rows.push(['Piutang Bon Toko', totalStoreCreditReceivable]);
+    rows.push(['Persediaan Stok Barang (Stok × Harga Beli)', inventoryAssetValue]);
+    rows.push(['TOTAL AKTIVA', totalCurrentAssets]);
+    rows.push([]);
+    rows.push(['SISI PASSIVA (Kewajiban & Ekuitas Modal)', 'Jumlah (Rp)']);
+    rows.push(['A. Kewajiban / Hutang', totalLiabilities]);
+    rows.push(['  - Kewajiban Simpanan Anggota', totalMemberSavings]);
+    rows.push(['  - Hutang Dagang Supplier', unpaidSupplierDebt]);
+    rows.push(['B. Modal & Ekuitas Koperasi', totalEquity]);
+    rows.push(['  - Modal Awal & Cadangan Koperasi (Cut-Off)', initialCapitalAndReserves]);
+    rows.push(['  - SHU Tahun Berjalan', currentPeriodNetShu]);
+    rows.push(['TOTAL PASSIVA', totalPassiva]);
+  }
 
   return rows;
 }
@@ -1095,6 +1202,420 @@ export async function fetchApprovedMonthlyClosingForPriorMonth(
   } catch {
     return null;
   }
+}
+
+export function computeOutstandingLoanReceivableAsOf(
+  loans: any[],
+  repayments: any[],
+  endDate: string
+): OutstandingLoanReceivableSummary {
+  const cutoffEndDate = extractValidYmd(endDate) || '';
+  const repaymentsByLoanId = new Map<string, any[]>();
+  for (const r of repayments ?? []) {
+    const lid = String(r?.loan_id || '').trim();
+    if (!lid) continue;
+    const list = repaymentsByLoanId.get(lid) || [];
+    list.push(r);
+    repaymentsByLoanId.set(lid, list);
+  }
+
+  let totalLoanReceivable = 0;
+  let activeLoanCount = 0;
+  const activeBorrowerIds = new Set<string>();
+
+  for (const loan of loans ?? []) {
+    const statusLower = String(loan?.status || '').trim().toLowerCase();
+    if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(statusLower)) {
+      continue;
+    }
+
+    const effectiveDate =
+      extractValidYmd(loan?.transaction_date) ||
+      extractValidYmd(loan?.disbursed_at) ||
+      extractValidYmd(loan?.start_date) ||
+      extractValidYmd(loan?.created_at);
+
+    if (cutoffEndDate && effectiveDate && effectiveDate > cutoffEndDate) {
+      continue;
+    }
+
+    const principal = Math.max(
+      0,
+      Math.round(Number(loan?.principal_amount ?? loan?.amount ?? 0))
+    );
+    const lid = String(loan?.id || '');
+    const rawLoanRepays = lid ? repaymentsByLoanId.get(lid) || [] : [];
+    const { cleaned: cleanedRepays } = filterRedundantLegacySaldoAwalRepayments(rawLoanRepays);
+
+    let paidUpToEndDate = 0;
+    let paidAfterEndDate = 0;
+    for (const r of cleanedRepays) {
+      const amt = Math.max(0, Math.round(Number(r?.amount_paid || 0)));
+      if (amt <= 0) continue;
+
+      const method = String(r?.payment_method || '').toUpperCase().trim();
+      let repayEffDate: string | null = null;
+      if (method !== 'POTONG_SIMPANAN_KLIRING' && method !== 'TOPUP_COMPENSATION') {
+        const py = Number(r?.period_year);
+        const pm = Number(r?.period_month);
+        if (
+          Number.isInteger(py) &&
+          py >= 1900 &&
+          py <= 2100 &&
+          Number.isInteger(pm) &&
+          pm >= 1 &&
+          pm <= 12
+        ) {
+          repayEffDate = getEffectivePeriodDateIso(py, pm);
+        }
+      }
+      if (!repayEffDate) {
+        repayEffDate =
+          extractValidYmd(r?.transaction_date) ||
+          extractValidYmd(r?.payment_date) ||
+          extractValidYmd(r?.created_at);
+      }
+
+      if (cutoffEndDate && repayEffDate && repayEffDate > cutoffEndDate) {
+        paidAfterEndDate += amt;
+      } else {
+        paidUpToEndDate += amt;
+      }
+    }
+
+    const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid'].includes(statusLower);
+    let remainingAtEndDate = 0;
+    if (loan?.sisa_pinjaman !== null && loan?.sisa_pinjaman !== undefined) {
+      const currentRem = isClosedStatus ? 0 : Math.max(0, Math.round(Number(loan.sisa_pinjaman)));
+      remainingAtEndDate = Math.min(
+        principal || currentRem + paidAfterEndDate,
+        currentRem + paidAfterEndDate
+      );
+    } else {
+      remainingAtEndDate =
+        isClosedStatus && paidAfterEndDate === 0
+          ? 0
+          : Math.max(0, principal - paidUpToEndDate);
+    }
+
+    if (remainingAtEndDate > 0) {
+      totalLoanReceivable += remainingAtEndDate;
+      activeLoanCount += 1;
+      activeBorrowerIds.add(String(loan?.member_id || lid));
+    }
+  }
+
+  return {
+    totalLoanReceivable: Math.round(totalLoanReceivable),
+    activeBorrowersCount: activeBorrowerIds.size,
+    activeLoanCount,
+  };
+}
+
+export async function getOutstandingLoanReceivableSummary(
+  endDate: string
+): Promise<OutstandingLoanReceivableSummary> {
+  const [loansRes, repaymentsRes] = await Promise.all([
+    (async () => {
+      const primary = await fetchAllPaginatedSafe<any>(() => {
+        const t: any = supabase?.from?.('loans');
+        if (!t || typeof t.select !== 'function') return null;
+        return t.select(
+          'id, loan_number, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, transaction_date, created_at, notes'
+        );
+      });
+      if (primary.error && isMissingColumnErr(primary.error)) {
+        const fbNoTxDate = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('loans');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, created_at'
+          );
+        });
+        if (fbNoTxDate.error && isMissingColumnErr(fbNoTxDate.error)) {
+          return fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('loans');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select('id, member_id, amount, principal_amount, sisa_pinjaman, status, created_at');
+          });
+        }
+        return fbNoTxDate;
+      }
+      return primary;
+    })(),
+    (async () => {
+      const primary = await fetchAllPaginatedSafe<any>(() => {
+        const t: any = supabase?.from?.('loan_repayments');
+        if (!t || typeof t.select !== 'function') return null;
+        return t.select(
+          'id, loan_id, schedule_id, amount_paid, period_year, period_month, transaction_date, payment_date, payment_method, receipt_number, notes, created_at'
+        );
+      });
+      if (primary.error && isMissingColumnErr(primary.error)) {
+        const fbNoPeriod = await fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('loan_repayments');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, loan_id, schedule_id, amount_paid, payment_date, payment_method, receipt_number, notes, created_at'
+          );
+        });
+        if (fbNoPeriod.error && isMissingColumnErr(fbNoPeriod.error)) {
+          return fetchAllPaginatedSafe<any>(() => {
+            const t: any = supabase?.from?.('loan_repayments');
+            if (!t || typeof t.select !== 'function') return null;
+            return t.select('id, loan_id, schedule_id, amount_paid, payment_date, payment_method');
+          });
+        }
+        return fbNoPeriod;
+      }
+      return primary;
+    })(),
+  ]);
+
+  return computeOutstandingLoanReceivableAsOf(
+    loansRes.data || [],
+    repaymentsRes.data || [],
+    endDate
+  );
+}
+
+export function computeMemberSavingsLiabilityAsOf(
+  depositTransactions: any[],
+  endDate: string,
+  memberDeposits: any[] = []
+): MemberSavingsLiabilitySummary {
+  const endYmd = extractValidYmd(endDate);
+  const endYear = endYmd ? Number(endYmd.slice(0, 4)) : 0;
+  const endMonth = endYmd ? Number(endYmd.slice(5, 7)) : 0;
+
+  const mdIdsWithAnyTx = new Set<string>();
+  let totalDepositsIn = 0;
+  let totalWithdrawalsOut = 0;
+
+  for (const tx of depositTransactions ?? []) {
+    if (tx?.member_deposit_id) {
+      mdIdsWithAnyTx.add(String(tx.member_deposit_id));
+    }
+
+    const txType = String(tx?.transaction_type || 'deposit').toLowerCase();
+
+    if (endYmd) {
+      if (
+        txType === 'deposit' &&
+        tx?.for_year !== null &&
+        tx?.for_year !== undefined &&
+        tx?.for_month !== null &&
+        tx?.for_month !== undefined
+      ) {
+        const fy = Number(tx.for_year);
+        const fm = Number(tx.for_month);
+        if (
+          Number.isInteger(fy) &&
+          fy >= 1900 &&
+          fy <= 2100 &&
+          Number.isInteger(fm) &&
+          fm >= 1 &&
+          fm <= 12
+        ) {
+          if (fy > endYear || (fy === endYear && fm > endMonth)) {
+            continue;
+          }
+        }
+      } else {
+        const effDate = extractValidYmd(tx?.transaction_date) || extractValidYmd(tx?.created_at);
+        if (effDate) {
+          if (effDate > endYmd) {
+            continue;
+          }
+        } else if (tx?.for_year !== null && tx?.for_year !== undefined) {
+          const fy = Number(tx.for_year);
+          const fm = Number(tx.for_month ?? 12);
+          if (fy > endYear || (fy === endYear && fm > endMonth)) {
+            continue;
+          }
+        }
+      }
+    }
+
+    const amt = Number(tx?.amount || 0);
+    if (!Number.isFinite(amt) || amt <= 0) continue;
+
+    const isOut = txType === 'withdrawal' || txType === 'termination';
+    if (isOut) {
+      totalWithdrawalsOut += amt;
+    } else {
+      totalDepositsIn += amt;
+    }
+  }
+
+  for (const md of memberDeposits ?? []) {
+    if (!md?.id || mdIdsWithAnyTx.has(String(md.id))) continue;
+    const mdDate = extractValidYmd(md?.created_at);
+    if (!endYmd || !mdDate || mdDate <= endYmd) {
+      const bal = Number(md?.balance || 0);
+      if (Number.isFinite(bal) && bal > 0) {
+        totalDepositsIn += bal;
+      }
+    }
+  }
+
+  const roundedIn = Math.round(totalDepositsIn);
+  const roundedOut = Math.round(totalWithdrawalsOut);
+
+  return {
+    totalMemberSavings: Math.max(0, roundedIn - roundedOut),
+    totalDepositsIn: roundedIn,
+    totalWithdrawalsOut: roundedOut,
+  };
+}
+
+export async function getMemberSavingsLiabilitySummary(
+  endDate: string
+): Promise<MemberSavingsLiabilitySummary> {
+  const [txRes, mdRes] = await Promise.all([
+    (async () => {
+      const primary = await fetchAllPaginatedSafe<any>(() => {
+        const t: any = supabase?.from?.('deposit_transactions');
+        if (!t || typeof t.select !== 'function') return null;
+        return t.select(
+          'id, member_deposit_id, transaction_type, amount, for_year, for_month, transaction_date, created_at'
+        );
+      });
+      if (primary.error && isMissingColumnErr(primary.error)) {
+        return fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('deposit_transactions');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select(
+            'id, member_deposit_id, transaction_type, amount, for_year, for_month, created_at'
+          );
+        });
+      }
+      return primary;
+    })(),
+    (async () => {
+      const primary = await fetchAllPaginatedSafe<any>(() => {
+        const t: any = supabase?.from?.('member_deposits');
+        if (!t || typeof t.select !== 'function') return null;
+        return t.select('id, member_id, balance, created_at');
+      });
+      if (primary.error && isMissingColumnErr(primary.error)) {
+        return fetchAllPaginatedSafe<any>(() => {
+          const t: any = supabase?.from?.('member_deposits');
+          if (!t || typeof t.select !== 'function') return null;
+          return t.select('id, member_id, balance');
+        });
+      }
+      return primary;
+    })(),
+  ]);
+
+  return computeMemberSavingsLiabilityAsOf(
+    txRes.data || [],
+    endDate,
+    mdRes.data || []
+  );
+}
+
+export function computeInventoryAssetSummary(
+  products: Array<{
+    id?: string;
+    stock?: number | string | null;
+    buy_price?: number | string | null;
+    is_active?: boolean | null;
+  }>
+): InventoryAssetSummary {
+  let totalInventoryAssetValue = 0;
+  let activeSkuCount = 0;
+  let totalStockUnits = 0;
+
+  for (const p of products || []) {
+    if (p?.is_active === false) continue;
+    const stock = Number(p?.stock || 0);
+    if (!Number.isFinite(stock) || stock <= 0) continue;
+
+    activeSkuCount += 1;
+    totalStockUnits += stock;
+
+    const buyPrice = Number(p?.buy_price || 0);
+    if (Number.isFinite(buyPrice) && buyPrice > 0) {
+      totalInventoryAssetValue += stock * buyPrice;
+    }
+  }
+
+  return {
+    totalInventoryAssetValue: Math.round(totalInventoryAssetValue),
+    activeSkuCount,
+    totalStockUnits: Math.round(totalStockUnits),
+  };
+}
+
+export async function getInventoryAssetSummary(): Promise<InventoryAssetSummary> {
+  const primary = await fetchAllPaginatedSafe<any>(() => {
+    const t: any = supabase?.from?.('products');
+    if (!t || typeof t.select !== 'function') return null;
+    return t.select('id, stock, buy_price, is_active');
+  });
+
+  if (primary.error && isMissingColumnErr(primary.error)) {
+    const fallback = await fetchAllPaginatedSafe<any>(() => {
+      const t: any = supabase?.from?.('products');
+      if (!t || typeof t.select !== 'function') return null;
+      return t.select('id, stock, buy_price');
+    });
+    return computeInventoryAssetSummary(fallback.data || []);
+  }
+
+  return computeInventoryAssetSummary(primary.data || []);
+}
+
+export function computeCompactBalanceSummary(params: {
+  netCashBalance: number;
+  totalLoanReceivable: number;
+  totalStoreCreditReceivable: number;
+  totalInventoryAssetValue?: number;
+  totalMemberSavings: number;
+  unpaidSupplierDebt?: number;
+  currentPeriodNetShu?: number;
+}): CompactBalanceSheetSummary {
+  const netCashBalance = Math.round(Number(params.netCashBalance) || 0);
+  const totalLoanReceivable = Math.round(Number(params.totalLoanReceivable) || 0);
+  const totalStoreCreditReceivable = Math.round(Number(params.totalStoreCreditReceivable) || 0);
+  const totalInventoryAssetValue = Math.max(
+    0,
+    Math.round(Number(params.totalInventoryAssetValue) || 0)
+  );
+  const totalCurrentAssets =
+    netCashBalance +
+    totalLoanReceivable +
+    totalStoreCreditReceivable +
+    totalInventoryAssetValue;
+  const totalMemberSavings = Math.max(0, Math.round(Number(params.totalMemberSavings) || 0));
+  const unpaidSupplierDebt = Math.max(0, Math.round(Number(params.unpaidSupplierDebt) || 0));
+  const totalLiabilities = totalMemberSavings + unpaidSupplierDebt;
+  const currentPeriodNetShu = Math.round(Number(params.currentPeriodNetShu) || 0);
+  const initialCapitalAndReserves =
+    totalCurrentAssets - totalLiabilities - currentPeriodNetShu;
+  const totalEquity = initialCapitalAndReserves + currentPeriodNetShu;
+  const totalPassiva = totalLiabilities + totalEquity;
+  const isBalanced = totalCurrentAssets === totalPassiva;
+  const netAssetVsSavingsDiff = totalCurrentAssets - totalMemberSavings;
+
+  return {
+    netCashBalance,
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalInventoryAssetValue,
+    totalCurrentAssets,
+    totalMemberSavings,
+    unpaidSupplierDebt,
+    totalLiabilities,
+    currentPeriodNetShu,
+    initialCapitalAndReserves,
+    totalEquity,
+    totalPassiva,
+    isBalanced,
+    netAssetVsSavingsDiff,
+  };
 }
 
 export async function getCashFlowReport(
@@ -2335,6 +2856,10 @@ const ResetRefFilterButton = ({ onReset }: { onReset: () => void }) => (
 export interface LaporanKeuanganProps {
   initialSelectedCashFlowRef?: CashFlowTransaction | null;
   initialStoreCreditSummary?: OutstandingStoreCreditSummary | null;
+  initialLoanReceivableSummary?: OutstandingLoanReceivableSummary | null;
+  initialMemberSavingsSummary?: MemberSavingsLiabilitySummary | null;
+  initialInventoryAssetSummary?: InventoryAssetSummary | null;
+  initialUnpaidSupplierDebt?: number;
   initialActiveTab?: 'cashflow' | 'shu';
   initialCashFlowData?: CashFlowData | null;
   initialCashFlowSearchQuery?: string;
@@ -2364,6 +2889,10 @@ interface LaporanKeuanganContentProps extends LaporanKeuanganProps {
 function LaporanKeuanganContent({
   initialSelectedCashFlowRef = null,
   initialStoreCreditSummary = null,
+  initialLoanReceivableSummary = null,
+  initialMemberSavingsSummary = null,
+  initialInventoryAssetSummary = null,
+  initialUnpaidSupplierDebt = 0,
   initialActiveTab = 'cashflow',
   initialCashFlowData = null,
   initialCashFlowSearchQuery = '',
@@ -2417,6 +2946,30 @@ function LaporanKeuanganContent({
       totalRepaid: 0,
     }
   );
+  const [loanReceivableSummary, setLoanReceivableSummary] =
+    useState<OutstandingLoanReceivableSummary>(
+      initialLoanReceivableSummary ?? {
+        totalLoanReceivable: 0,
+        activeBorrowersCount: 0,
+        activeLoanCount: 0,
+      }
+    );
+  const [memberSavingsSummary, setMemberSavingsSummary] =
+    useState<MemberSavingsLiabilitySummary>(
+      initialMemberSavingsSummary ?? {
+        totalMemberSavings: 0,
+        totalDepositsIn: 0,
+        totalWithdrawalsOut: 0,
+      }
+    );
+  const [inventoryAssetSummary, setInventoryAssetSummary] =
+    useState<InventoryAssetSummary>(
+      initialInventoryAssetSummary ?? {
+        totalInventoryAssetValue: 0,
+        activeSkuCount: 0,
+        totalStockUnits: 0,
+      }
+    );
   const [cashFlowSearchQuery, setCashFlowSearchQuery] = useState<string>(
     (urlTab === 'cashflow' || (!urlTab && initialSearchValue)) && initialSearchValue
       ? initialSearchValue
@@ -2525,7 +3078,7 @@ function LaporanKeuanganContent({
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [cf, shu, creditSummary, fiscalClosing] = await Promise.all([
+      const [cf, shu, creditSummary, loanSummary, savingsSummary, inventorySummary, fiscalClosing] = await Promise.all([
         getCashFlowReport(startDate, endDate, unit),
         getShuEstimation(startDate, endDate),
         getOutstandingStoreCreditSummary().catch(() => ({
@@ -2534,11 +3087,29 @@ function LaporanKeuanganContent({
           totalCreditSales: 0,
           totalRepaid: 0,
         })),
+        getOutstandingLoanReceivableSummary(endDate).catch(() => ({
+          totalLoanReceivable: 0,
+          activeBorrowersCount: 0,
+          activeLoanCount: 0,
+        })),
+        getMemberSavingsLiabilitySummary(endDate).catch(() => ({
+          totalMemberSavings: 0,
+          totalDepositsIn: 0,
+          totalWithdrawalsOut: 0,
+        })),
+        getInventoryAssetSummary().catch(() => ({
+          totalInventoryAssetValue: 0,
+          activeSkuCount: 0,
+          totalStockUnits: 0,
+        })),
         getFiscalYearClosing(filteredFiscalYear).catch(() => null),
       ]);
       setCashFlowData(cf);
       setShuData(shu);
       setStoreCreditSummary(creditSummary);
+      setLoanReceivableSummary(loanSummary);
+      setMemberSavingsSummary(savingsSummary);
+      setInventoryAssetSummary(inventorySummary);
       setClosedFiscalYear(fiscalClosing);
     } catch (e) {
       console.error('fetchData error:', e);
@@ -2691,6 +3262,17 @@ function LaporanKeuanganContent({
   const endingVaultBalance = hadInMemoryClearanceDupes
     ? openingCashBalance + effectiveInflowTotal - effectiveOutflowTotal
     : (cashFlowData?.closingBalance ?? (openingCashBalance + effectiveNetCashflow));
+  // public.purchases currently records cash/paid-in-full transactions only (no tempo/debt columns)
+  const compactBalanceSummary = computeCompactBalanceSummary({
+    netCashBalance: endingVaultBalance,
+    totalLoanReceivable: loanReceivableSummary.totalLoanReceivable,
+    totalStoreCreditReceivable: storeCreditSummary.totalOutstandingReceivable,
+    totalInventoryAssetValue: inventoryAssetSummary.totalInventoryAssetValue,
+    totalMemberSavings: memberSavingsSummary.totalMemberSavings,
+    unpaidSupplierDebt: initialUnpaidSupplierDebt,
+    currentPeriodNetShu: shuData?.estimatedShu ?? 0,
+  });
+  const formattedEndDate = formatDateDdMmYyyy(endDate);
   const displayedCashFlowInflow = hasActiveCashFlowFilter
     ? filteredCashFlowInflow
     : effectiveInflowTotal;
@@ -2845,104 +3427,49 @@ function LaporanKeuanganContent({
     }
   };
 
+  const balancedNeraca: BalancedNeracaSummary = {
+    netCashBalance: compactBalanceSummary.netCashBalance,
+    totalLoanReceivable: compactBalanceSummary.totalLoanReceivable,
+    totalStoreCreditReceivable: compactBalanceSummary.totalStoreCreditReceivable,
+    totalInventoryValue: compactBalanceSummary.totalInventoryAssetValue,
+    stockedProductCount: inventoryAssetSummary.activeSkuCount,
+    totalAktiva: compactBalanceSummary.totalCurrentAssets,
+    totalMemberSavings: compactBalanceSummary.totalMemberSavings,
+    unpaidSupplierDebt: compactBalanceSummary.unpaidSupplierDebt,
+    totalLiabilities: compactBalanceSummary.totalLiabilities,
+    initialCapitalAndReserves: compactBalanceSummary.initialCapitalAndReserves,
+    currentPeriodNetShu: compactBalanceSummary.currentPeriodNetShu,
+    totalEquity: compactBalanceSummary.totalEquity,
+    totalPassiva: compactBalanceSummary.totalPassiva,
+    isBalanced: compactBalanceSummary.isBalanced,
+  };
+
   // ── Export Excel (client-side via exceljs) ───────────────────────────────
   const handleExportExcel = async () => {
     try {
-      const ExcelJS = (await import('exceljs')).default;
-      const wb = new ExcelJS.Workbook();
-      wb.creator = 'SIMKOP Enterprise';
-      wb.created = new Date();
+      const cashFlowRows = cashFlowData
+        ? buildCashFlowExportSheetRows({
+            startDate,
+            endDate,
+            transactions: sortedCashFlowTransactions,
+            inflowTotal: displayedCashFlowInflow,
+            outflowTotal: displayedCashFlowOutflow,
+            netCashflow: displayedCashFlowNet,
+            openingBalance: hasActiveCashFlowFilter ? 0 : openingCashBalance,
+            prePeriodOpeningBalance: hasActiveCashFlowFilter ? 0 : prePeriodOpeningCashBalance,
+            selectedCategories,
+            searchQuery: cashFlowSearchQuery.trim(),
+            balanceSummary: compactBalanceSummary,
+          })
+        : undefined;
 
-      if (cashFlowData) {
-        const wsCf = wb.addWorksheet('Arus Kas');
-        const cfExportRows = buildCashFlowExportSheetRows({
-          startDate,
-          endDate,
-          transactions: sortedCashFlowTransactions,
-          inflowTotal: displayedCashFlowInflow,
-          outflowTotal: displayedCashFlowOutflow,
-          netCashflow: displayedCashFlowNet,
-          openingBalance: hasActiveCashFlowFilter ? 0 : openingCashBalance,
-          prePeriodOpeningBalance: hasActiveCashFlowFilter ? 0 : prePeriodOpeningCashBalance,
-          selectedCategories,
-          searchQuery: cashFlowSearchQuery.trim(),
-        });
-        for (const row of cfExportRows) {
-          wsCf.addRow(row);
-        }
-      }
-
-      if (shuData) {
-        const wsShu = wb.addWorksheet('Estimasi SHU');
-        wsShu.addRow(['LAPORAN ESTIMASI SHU SIMKOP']);
-        wsShu.addRow([`Periode: ${startDate} s/d ${endDate}`]);
-        wsShu.addRow([]);
-        wsShu.addRow(['Komponen', 'Jumlah (Rp)']);
-        wsShu.addRow(['Total Omzet Penjualan', shuData.grossSales]);
-        wsShu.addRow(['HPP / Modal Barang', shuData.cogs]);
-        wsShu.addRow(['Laba Kotor', shuData.grossProfit]);
-        wsShu.addRow(['Pendapatan Margin Pembiayaan Barang', shuData.goodsFinancingMargin]);
-        wsShu.addRow(['Koreksi Selisih Stock Opname (Net HPP)', shuData.opnameNetImpact ?? 0]);
-        wsShu.addRow(['Beban Operasional', shuData.opex]);
-        wsShu.addRow(['Estimasi SHU Bersih', shuData.estimatedShu]);
-        wsShu.addRow([]);
-        if (shuData.shuReferenceRows) {
-          wsShu.addRow([
-            'Tanggal',
-            'No. Referensi',
-            'Sumber / Metode',
-            'Anggota / Pembeli',
-            'Omzet (Rp)',
-            'HPP / Modal (Rp)',
-            'Laba Kotor (Rp)',
-            'Margin %',
-          ]);
-          let exportOmzet = 0;
-          let exportHpp = 0;
-          let exportProfit = 0;
-          for (const row of shuData.shuReferenceRows) {
-            const buyer = row.memberNrp ? `${row.memberNrp} - ${row.memberName}` : row.memberName;
-            wsShu.addRow([
-              row.transactionDate,
-              row.referenceNumber,
-              row.paymentMethodLabel,
-              buyer,
-              row.omzet,
-              row.hpp,
-              row.grossProfit,
-              row.marginPercent.toFixed(1) + '%',
-            ]);
-            exportOmzet += row.omzet;
-            exportHpp += row.hpp;
-            exportProfit += row.grossProfit;
-          }
-          const exportMarginPct = exportOmzet > 0 ? (exportProfit / exportOmzet) * 100 : 0;
-          wsShu.addRow([
-            '',
-            '',
-            '',
-            'TOTAL',
-            exportOmzet,
-            exportHpp,
-            exportProfit,
-            exportMarginPct.toFixed(1) + '%',
-          ]);
-        } else {
-          wsShu.addRow(['Kategori Produk', 'Omzet', 'HPP', 'Laba Kotor', 'Gross Margin %']);
-          for (const m of shuData.marginPerKategori) {
-            wsShu.addRow([m.kategori, m.omzet, m.hpp, m.laba_kotor, m.gross_margin_pct.toFixed(1) + '%']);
-          }
-        }
-      }
-
-      const buf = await wb.xlsx.writeBuffer();
-      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `laporan-keuangan-${startDate}-${endDate}.xlsx`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await exportFinancialReportExcel({
+        startDate,
+        endDate,
+        balancedNeraca,
+        cashFlowRows,
+        shuData,
+      });
       showToast('Laporan keuangan berhasil diexport ke Excel', 'success');
     } catch (e) {
       console.error('Excel export error:', e);
@@ -2950,8 +3477,39 @@ function LaporanKeuanganContent({
     }
   };
 
-  // ── Print PDF (client-side) ──────────────────────────────────────────────
-  const handlePrintPDF = () => window.print();
+  // ── Download PDF (client-side via jspdf + jspdf-autotable) ───────────────
+  const handlePrintPDF = () => {
+    try {
+      const unitLabel =
+        unit === 'retail'
+          ? 'Retail Toko'
+          : unit === 'simpan_pinjam'
+            ? 'Simpan Pinjam'
+            : 'Semua Unit';
+
+      const cashFlowSummary = cashFlowData
+        ? {
+            openingBalance: hasActiveCashFlowFilter ? 0 : openingCashBalance,
+            inflowTotal: displayedCashFlowInflow,
+            outflowTotal: displayedCashFlowOutflow,
+            closingBalance: displayedCashFlowNet,
+          }
+        : null;
+
+      exportFinancialReportPdf({
+        startDate,
+        endDate,
+        unitLabel,
+        balancedNeraca,
+        cashFlowSummary,
+        shuData,
+      });
+      showToast('Laporan keuangan berhasil diunduh ke PDF', 'success');
+    } catch (e) {
+      console.error('PDF export error:', e);
+      showToast('Gagal mengunduh laporan PDF', 'error');
+    }
+  };
 
   // ─── Render ───────────────────────────────────────────────────────────────
 
@@ -3146,13 +3704,21 @@ function LaporanKeuanganContent({
       {!loading && activeTab === 'cashflow' && (
         <div className="space-y-6">
           {/* Metric Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
             {/* Kas Masuk */}
             <div className="bg-white rounded-xl border border-emerald-200 p-5 shadow-sm relative overflow-hidden">
               <div className="absolute top-0 left-0 right-0 h-1 bg-emerald-500 rounded-t-xl" />
               <div className="flex items-start justify-between">
                 <div>
-                  <p className="text-[12px] font-semibold uppercase tracking-wider text-emerald-700">Total Kas Masuk</p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-[12px] font-semibold uppercase tracking-wider text-emerald-700">Total Kas Masuk</p>
+                    <InfoTooltip
+                      title="Kaidah Arus Kas (Cash Basis)"
+                      content="Hanya mencatat penerimaan uang tunai dan transfer riil yang masuk ke brankas/rekening koperasi (setoran tunai, angsuran terbayar, dan penjualan POS tunai). Belanja POS yang dibayar dengan Potong Simpanan Belanja maupun Bon Toko tidak dicatat sebagai kas masuk agar saldo kas brankas tidak selisih dari uang fisik."
+                      iconClassName="text-emerald-600/80 hover:text-emerald-800"
+                      testId="info-tooltip-kas-masuk"
+                    />
+                  </div>
                   <p className="text-2xl font-bold text-emerald-800 mt-1 tabular-nums" style={{ fontFamily: "'IBM Plex Serif', serif" }}>
                     {formatRp(effectiveInflowTotal)}
                   </p>
@@ -3186,7 +3752,15 @@ function LaporanKeuanganContent({
               <div className={`absolute top-0 left-0 right-0 h-1 rounded-t-xl ${endingVaultBalance >= 0 ? 'bg-indigo-600' : 'bg-rose-600'}`} />
               <div className="flex items-start justify-between">
                 <div>
-                  <p className={`text-[12px] font-semibold uppercase tracking-wider ${endingVaultBalance >= 0 ? 'text-indigo-700' : 'text-rose-700'}`}>Saldo Kas Bersih Brankas</p>
+                  <div className="flex items-center gap-1.5">
+                    <p className={`text-[12px] font-semibold uppercase tracking-wider ${endingVaultBalance >= 0 ? 'text-indigo-700' : 'text-rose-700'}`}>Saldo Kas Bersih Brankas</p>
+                    <InfoTooltip
+                      title="Saldo Fisik Brankas & Rekening"
+                      content="Menunjukkan posisi kas riil koperasi (Saldo Awal + Total Kas Masuk Tunai − Total Kas Keluar Tunai). Transaksi POS non-tunai (Potong Simpanan Belanja & Bon Toko) tidak memengaruhi saldo ini sampai ada pelunasan kas riil."
+                      iconClassName={endingVaultBalance >= 0 ? 'text-indigo-600/80 hover:text-indigo-800' : 'text-rose-600/80 hover:text-rose-800'}
+                      testId="info-tooltip-saldo-brankas"
+                    />
+                  </div>
                   <p
                     data-testid="vault-balance-value"
                     className={`text-2xl font-bold mt-1 tabular-nums ${endingVaultBalance >= 0 ? 'text-indigo-800' : 'text-rose-700'}`}
@@ -3214,6 +3788,56 @@ function LaporanKeuanganContent({
                 <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${endingVaultBalance >= 0 ? 'bg-indigo-100' : 'bg-rose-100'}`}>
                   <span className={`material-symbols-outlined ${endingVaultBalance >= 0 ? 'text-indigo-600' : 'text-rose-600'}`} style={{ fontVariationSettings: "'FILL' 1" }}>account_balance_wallet</span>
                 </div>
+              </div>
+            </div>
+
+            {/* Sisa Piutang Pinjaman Anggota */}
+            <div className="bg-white rounded-xl border border-blue-200/80 p-5 shadow-sm relative overflow-hidden flex flex-col justify-between">
+              <div className="absolute top-0 left-0 right-0 h-1 bg-blue-600 rounded-t-xl" />
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      SISA PIUTANG PINJAMAN
+                    </p>
+                    <InfoTooltip
+                      title="Aset Piutang Pinjaman (Neraca)"
+                      content="Menampilkan total sisa pokok pinjaman anggota yang belum lunas hingga akhir periode laporan (termasuk saldo awal pinjaman bawaan dan pencairan baru dikurangi angsuran terbayar). Saldo awal pinjaman tahun lalu tidak mengurangi Kas Keluar tahun berjalan, namun tetap tercatat sebagai aset piutang koperasi."
+                      iconClassName="text-blue-600/80 hover:text-blue-800"
+                      testId="info-tooltip-piutang-pinjaman"
+                    />
+                  </div>
+                  <p
+                    data-testid="loan-receivable-value"
+                    className="text-2xl font-extrabold text-blue-700 mt-1.5 tabular-nums"
+                    style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                  >
+                    {formatRp(loanReceivableSummary.totalLoanReceivable)}
+                  </p>
+                </div>
+                <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 shrink-0">
+                  <HandCoins className="w-5 h-5" />
+                </div>
+              </div>
+              <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs gap-2">
+                <span className="text-blue-700 font-medium">
+                  {loanReceivableSummary.activeBorrowersCount} anggota berutang aktif
+                </span>
+                {inRouter ? (
+                  <Link
+                    className="font-semibold text-indigo-600 hover:text-indigo-700 hover:underline whitespace-nowrap"
+                    to="/admin/loan-matrix"
+                  >
+                    Lihat Matriks →
+                  </Link>
+                ) : (
+                  <a
+                    className="font-semibold text-indigo-600 hover:text-indigo-700 hover:underline whitespace-nowrap"
+                    href="/admin/loan-matrix"
+                  >
+                    Lihat Matriks →
+                  </a>
+                )}
               </div>
             </div>
 
@@ -3255,6 +3879,258 @@ function LaporanKeuanganContent({
                     Lihat Buku Bon →
                   </a>
                 )}
+              </div>
+            </div>
+          </div>
+
+          {/* Rekap Posisi Neraca Lancar (Neraca Seimbang Dua Sisi: Aktiva = Passiva) */}
+          <div
+            data-testid="compact-balance-sheet-panel"
+            className="bg-white rounded-xl border border-slate-200/90 shadow-sm overflow-hidden"
+          >
+            <div className="bg-slate-50/80 border-b border-slate-100 px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px] text-primary">balance</span>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  Rekap Posisi Neraca Lancar
+                </h2>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white border border-slate-200 text-slate-600">
+                  per {formattedEndDate}
+                </span>
+              </div>
+              <span
+                data-testid="balance-status-badge"
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                  compactBalanceSummary.isBalanced
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[14px]">
+                  {compactBalanceSummary.isBalanced ? 'check_circle' : 'error'}
+                </span>
+                {compactBalanceSummary.isBalanced
+                  ? 'BALANCE • Aktiva = Passiva'
+                  : 'TIDAK SEIMBANG'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 print:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200/80">
+              {/* Kolom Kiri: SISI AKTIVA (Harta Lancar) */}
+              <div
+                data-testid="balance-aktiva-column"
+                className="flex flex-col justify-between"
+              >
+                <div className="p-4 sm:p-5 space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                      SISI AKTIVA (Harta Lancar)
+                    </p>
+                    <span className="text-[10.5px] font-semibold text-slate-400">
+                      Harta &amp; Tagihan
+                    </span>
+                  </div>
+
+                  <div
+                    data-testid="balance-current-assets-breakdown"
+                    className="space-y-2.5 text-xs sm:text-[13px] text-slate-700 tabular-nums"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-slate-600">Kas Bersih Brankas</span>
+                      <span className="font-semibold text-slate-900">
+                        {formatRpSigned(compactBalanceSummary.netCashBalance)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-slate-600">Piutang Pinjaman Anggota</span>
+                      <span className="font-semibold text-slate-900">
+                        {formatRp(compactBalanceSummary.totalLoanReceivable)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-slate-600">Piutang Bon Toko</span>
+                      <span className="font-semibold text-slate-900">
+                        {formatRp(compactBalanceSummary.totalStoreCreditReceivable)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex flex-col gap-1">
+                        <span className="text-slate-600">Persediaan Stok Barang</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400">Stok × Harga Beli</span>
+                          {inRouter ? (
+                            <Link
+                              to="/admin/produk"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200/80 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors"
+                            >
+                              {inventoryAssetSummary.activeSkuCount} SKU tersedia
+                              {inventoryAssetSummary.totalStockUnits > 0
+                                ? ` (${inventoryAssetSummary.totalStockUnits.toLocaleString('id-ID')} unit)`
+                                : ''}
+                            </Link>
+                          ) : (
+                            <a
+                              href="/admin/produk"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200/80 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-100 transition-colors"
+                            >
+                              {inventoryAssetSummary.activeSkuCount} SKU tersedia
+                              {inventoryAssetSummary.totalStockUnits > 0
+                                ? ` (${inventoryAssetSummary.totalStockUnits.toLocaleString('id-ID')} unit)`
+                                : ''}
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <span className="font-semibold text-slate-900 whitespace-nowrap">
+                        {formatRp(compactBalanceSummary.totalInventoryAssetValue)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-50/90 border-t border-slate-200/80 px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    TOTAL AKTIVA
+                  </span>
+                  <span
+                    data-testid="balance-total-current-assets"
+                    className="text-lg sm:text-xl font-extrabold text-slate-900 tabular-nums"
+                    style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                  >
+                    {formatRpSigned(compactBalanceSummary.totalCurrentAssets)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Kolom Kanan: SISI PASSIVA (Kewajiban & Ekuitas Modal) */}
+              <div
+                data-testid="balance-passiva-column"
+                className="flex flex-col justify-between"
+              >
+                <div className="p-4 sm:p-5 space-y-3.5">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                      SISI PASSIVA (Kewajiban &amp; Ekuitas Modal)
+                    </p>
+                    <InfoTooltip
+                      title="Keseimbangan Neraca (Aktiva = Passiva)"
+                      content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota & Hutang Supplier (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan yang belum dibagikan."
+                      align="right"
+                      iconClassName="text-emerald-600/80 hover:text-emerald-800"
+                      testId="info-tooltip-neraca-ringkas"
+                    />
+                  </div>
+
+                  {/* A. Kewajiban / Hutang */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11.5px] font-bold text-indigo-800 bg-indigo-50/60 px-2.5 py-1 rounded-md">
+                      <span>A. Kewajiban / Hutang</span>
+                      <span className="tabular-nums">
+                        {formatRp(compactBalanceSummary.totalLiabilities)}
+                      </span>
+                    </div>
+                    <div className="space-y-2 pl-2 text-xs sm:text-[13px] tabular-nums">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-slate-700 font-medium">Kewajiban Simpanan Anggota</p>
+                          <p className="text-[11px] text-slate-400">
+                            Pokok, Wajib, Belanja &amp; Lebaran
+                          </p>
+                        </div>
+                        <span
+                          data-testid="balance-total-member-savings"
+                          className="font-semibold text-indigo-800 whitespace-nowrap"
+                        >
+                          {formatRp(compactBalanceSummary.totalMemberSavings)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-slate-700 font-medium">Hutang Dagang Supplier</p>
+                          <p className="text-[11px] text-slate-400">
+                            Pembelian stok tempo / belum lunas
+                          </p>
+                        </div>
+                        <span
+                          data-testid="balance-unpaid-supplier-debt"
+                          className="font-semibold text-slate-800 whitespace-nowrap"
+                        >
+                          {formatRp(compactBalanceSummary.unpaidSupplierDebt)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* B. Modal & Ekuitas Koperasi */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11.5px] font-bold text-emerald-800 bg-emerald-50/70 px-2.5 py-1 rounded-md">
+                      <span>B. Modal &amp; Ekuitas Koperasi</span>
+                      <span className="tabular-nums">
+                        {formatRpSigned(compactBalanceSummary.totalEquity)}
+                      </span>
+                    </div>
+                    <div className="space-y-2 pl-2 text-xs sm:text-[13px] tabular-nums">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-slate-700 font-medium">
+                            Modal Awal &amp; Cadangan Koperasi
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            Cut-off kas &amp; stok awal + cadangan
+                          </p>
+                        </div>
+                        <span
+                          data-testid="balance-initial-capital-reserves"
+                          className={`font-semibold whitespace-nowrap ${
+                            compactBalanceSummary.initialCapitalAndReserves < 0
+                              ? 'text-rose-700'
+                              : 'text-slate-800'
+                          }`}
+                        >
+                          {formatRpSigned(compactBalanceSummary.initialCapitalAndReserves)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-slate-700 font-medium">SHU Tahun Berjalan</p>
+                          <p className="text-[11px] text-slate-400">
+                            Sinkron tab Estimasi SHU Berjalan
+                          </p>
+                        </div>
+                        <span
+                          data-testid="balance-current-period-shu"
+                          className={`font-semibold whitespace-nowrap ${
+                            compactBalanceSummary.currentPeriodNetShu > 0
+                              ? 'text-emerald-700'
+                              : compactBalanceSummary.currentPeriodNetShu < 0
+                                ? 'text-rose-700'
+                                : 'text-slate-700'
+                          }`}
+                        >
+                          {formatRpSigned(compactBalanceSummary.currentPeriodNetShu)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-emerald-50/70 border-t border-emerald-200/80 px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-900">
+                    TOTAL PASSIVA
+                  </span>
+                  <span
+                    data-testid="balance-total-passiva"
+                    className="text-lg sm:text-xl font-extrabold text-emerald-800 tabular-nums"
+                    style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                  >
+                    {formatRpSigned(compactBalanceSummary.totalPassiva)}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -3844,15 +4720,53 @@ function LaporanKeuanganContent({
         <div className="space-y-6">
           {/* Waterfall Metric Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-7 gap-3">
-            {[
-              { label: 'Total Omzet', value: shuData.grossSales, color: 'blue', icon: 'storefront', sub: 'Pendapatan kotor penjualan' },
+            {([
+              {
+                label: 'Total Omzet',
+                value: shuData.grossSales,
+                color: 'blue',
+                icon: 'storefront',
+                sub: 'Tunai, Potong Simpanan & Bon Toko',
+                tooltip: {
+                  title: 'Pengakuan Omzet & SHU (Accrual Basis)',
+                  content: 'Mencatat seluruh pendapatan penjualan toko retail (Tunai, Potong Simpanan Belanja, dan Bon Toko) secara basis akrual karena barang telah terjual dan menghasilkan margin SHU. Transaksi Potong Simpanan mengurangi kewajiban simpanan anggota, sedangkan Bon Toko menjadi piutang potong gaji bulan berikutnya.',
+                  testId: 'info-tooltip-total-omzet',
+                },
+              },
               { label: 'HPP / Modal', value: shuData.cogs, color: 'orange', icon: 'inventory_2', sub: 'SUM(qty × buy_price)' },
               { label: 'Laba Kotor', value: shuData.grossProfit, color: 'emerald', icon: 'trending_up', sub: 'Omzet − HPP' },
               { label: 'Pendapatan Margin Pembiayaan Barang', value: shuData.goodsFinancingMargin, color: 'teal', icon: 'shopping_bag', sub: 'Realisasi margin angsuran barang (non-pokok)' },
               { label: 'Koreksi Selisih Opname', value: shuData.opnameNetImpact ?? 0, color: (shuData.opnameNetImpact ?? 0) < 0 ? 'rose' : 'indigo', icon: 'fact_check', sub: `Surplus ${formatRp(shuData.opnameSurplusGain ?? 0)} / Susut ${formatRp(shuData.opnameShrinkageLoss ?? 0)}` },
               { label: 'Beban Operasional', value: shuData.opex, color: 'rose', icon: 'payments', sub: 'Listrik, gaji, depresiasi' },
-              { label: 'Estimasi SHU Bersih', value: shuData.estimatedShu, color: 'purple', icon: 'stars', sub: `Margin ${shuData.marginPercentage.toFixed(1)}%` },
-            ].map((m, i) => {
+              {
+                label: 'Estimasi SHU Bersih',
+                value: shuData.estimatedShu,
+                color: 'purple',
+                icon: 'stars',
+                sub: `Margin ${shuData.marginPercentage.toFixed(1)}%`,
+                tooltip: {
+                  title: 'SHU Akrual vs. Likuiditas Kas Pembagian',
+                  content:
+                    'Angka ini adalah SHU Buku (basis akrual) yang sudah memperhitungkan margin dari penjualan Tunai, Potong Simpanan, maupun Bon Toko yang belum lunas. Jika SHU dibagikan sewaktu-waktu sebelum Bon Toko terpotong gaji, laba dari bon tersebut masih berbentuk piutang—sehingga pencairan tunai wajib menyesuaikan kas brankas tersedia atau memotong langsung sisa bon anggota terkait.',
+                  testId: 'info-tooltip-estimasi-shu-bersih',
+                  align: 'right',
+                  iconClassName: 'text-purple-700/80 hover:text-purple-900',
+                },
+              },
+            ] as Array<{
+              label: string;
+              value: number;
+              color: string;
+              icon: string;
+              sub: string;
+              tooltip?: {
+                title: string;
+                content: string;
+                testId: string;
+                align?: 'left' | 'center' | 'right';
+                iconClassName?: string;
+              };
+            }>).map((m, i) => {
               const cMap: Record<string, { border: string; bg: string; text: string; accent: string; badge: string }> = {
                 blue: { border: 'border-blue-200', bg: 'bg-blue-50', text: 'text-blue-800', accent: 'bg-blue-500', badge: 'bg-blue-100 text-blue-800' },
                 orange: { border: 'border-orange-200', bg: 'bg-orange-50', text: 'text-orange-800', accent: 'bg-orange-500', badge: 'bg-orange-100 text-orange-800' },
@@ -3866,10 +4780,21 @@ function LaporanKeuanganContent({
               return (
                 <div key={i} className={`bg-white rounded-xl border ${c.border} p-4 shadow-sm relative overflow-hidden`}>
                   <div className={`absolute top-0 left-0 right-0 h-1 ${c.accent} rounded-t-xl`} />
-                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold mb-2 ${c.badge}`}>
-                    <span className="material-symbols-outlined text-[13px]">{m.icon}</span>
-                    {m.label}
-                  </span>
+                  <div className="flex items-center justify-between gap-1 mb-2">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${c.badge}`}>
+                      <span className="material-symbols-outlined text-[13px]">{m.icon}</span>
+                      {m.label}
+                    </span>
+                    {m.tooltip && (
+                      <InfoTooltip
+                        title={m.tooltip.title}
+                        content={m.tooltip.content}
+                        align={m.tooltip.align}
+                        iconClassName={m.tooltip.iconClassName ?? 'text-blue-600/80 hover:text-blue-800'}
+                        testId={m.tooltip.testId}
+                      />
+                    )}
+                  </div>
                   <p className={`text-xl font-bold tabular-nums ${c.text} mt-1`} style={{ fontFamily: "'IBM Plex Serif', serif" }}>
                     {formatRp(m.value)}
                   </p>

@@ -24,10 +24,13 @@ vi.mock('./auditService', () => ({
 }));
 
 import {
+  buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
+  computeMonthlyBalanceSheet,
   getMonthlyClosingsByYear,
   getMonthlyMemberSummaries,
   saveMonthlyClosing,
+  type MonthlyClosingRecord,
 } from './monthlyClosingService';
 
 interface RecordedTableOps {
@@ -1984,5 +1987,141 @@ describe('monthlyClosingService', () => {
       paidFailedDebit: 0,
       closingFailedDebit: 300000,
     });
+  });
+
+  it('computes Aktiva = Passiva balance sheet (including failed debit, supplier debt, and negative initial capital) and persists balance columns with graceful missing-column fallback', async () => {
+    const positiveBalance = computeMonthlyBalanceSheet({
+      closingCashBalance: 13_700_000,
+      totalLoanReceivable: 5_000_000,
+      totalStoreCreditReceivable: 700_000,
+      totalFailedDebitReceivable: 300_000,
+      inventoryValuation: 6_500_000,
+      totalSavingsBalance: 7_750_000,
+      unpaidSupplierDebt: 450_000,
+      ytdNetShu: 13_000_000,
+    });
+    expect(positiveBalance.totalAssets).toBe(26_200_000);
+    expect(positiveBalance.totalLiabilities).toBe(8_200_000);
+    expect(positiveBalance.initialCapitalAndReserves).toBe(5_000_000);
+    expect(positiveBalance.totalEquity).toBe(18_000_000);
+    expect(positiveBalance.totalPassiva).toBe(26_200_000);
+    expect(positiveBalance.isBalanced).toBe(true);
+
+    const negativeEquityBalance = computeMonthlyBalanceSheet({
+      closingCashBalance: -300_000,
+      totalLoanReceivable: 0,
+      totalStoreCreditReceivable: 0,
+      totalFailedDebitReceivable: 300_000,
+      inventoryValuation: 0,
+      totalSavingsBalance: 500_000,
+      unpaidSupplierDebt: 0,
+      ytdNetShu: 100_000,
+    });
+    expect(negativeEquityBalance.totalAssets).toBe(0);
+    expect(negativeEquityBalance.totalLiabilities).toBe(500_000);
+    expect(negativeEquityBalance.initialCapitalAndReserves).toBe(-600_000);
+    expect(negativeEquityBalance.totalEquity).toBe(-500_000);
+    expect(negativeEquityBalance.totalPassiva).toBe(0);
+    expect(negativeEquityBalance.isBalanced).toBe(true);
+
+    // Legacy MonthlyClosingRecord reconstruction balances automatically
+    const legacyRecord: MonthlyClosingRecord = {
+      id: 'mc-legacy-1',
+      fiscal_year: 2026,
+      period_month: 6,
+      cutoff_date: '2026-06-30',
+      opening_cash_balance: 10_000_000,
+      monthly_cash_in: 2_000_000,
+      monthly_cash_out: 1_000_000,
+      closing_cash_balance: 11_000_000,
+      total_savings_balance: 6_000_000,
+      savings_pokok: 1_000_000,
+      savings_wajib: 3_000_000,
+      savings_belanja: 1_000_000,
+      savings_lebaran: 1_000_000,
+      active_loan_count: 1,
+      total_loan_receivable: 4_000_000,
+      total_store_credit_receivable: 500_000,
+      inventory_valuation: 3_500_000,
+      monthly_revenue: 3_000_000,
+      monthly_cogs: 2_000_000,
+      monthly_financing_margin: 200_000,
+      monthly_opex: 300_000,
+      monthly_net_shu: 900_000,
+      ytd_net_shu: 4_500_000,
+      minutes_number: 'BA/06/2026',
+      meeting_date: '2026-06-30',
+      attendees: null,
+      evaluation_notes: null,
+      approved_by: null,
+      approved_at: '2026-06-30T10:00:00Z',
+      updated_at: '2026-06-30T10:00:00Z',
+    };
+    const rebuiltSnap = buildSnapshotFromClosingRecord(legacyRecord);
+    expect(rebuiltSnap.totalAssets).toBe(19_000_000);
+    expect(rebuiltSnap.totalLiabilities).toBe(6_000_000);
+    expect(rebuiltSnap.initialCapitalAndReserves).toBe(8_500_000);
+    expect(rebuiltSnap.totalEquity).toBe(13_000_000);
+    expect(rebuiltSnap.totalPassiva).toBe(19_000_000);
+
+    // saveMonthlyClosing persists balance columns AND falls back cleanly when DB lacks new balance columns
+    let upsertCallCount = 0;
+    const recordedPayloads: any[] = [];
+    const fallbackClosingsBuilder: any = {
+      select: vi.fn(() => fallbackClosingsBuilder),
+      eq: vi.fn(() => fallbackClosingsBuilder),
+      order: vi.fn(() => fallbackClosingsBuilder),
+      upsert: vi.fn((payload: any) => {
+        recordedPayloads.push(payload);
+        upsertCallCount += 1;
+        return fallbackClosingsBuilder;
+      }),
+      single: vi.fn(async () => {
+        if (upsertCallCount === 1) {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST204',
+              message: "Could not find the 'total_assets' column of 'monthly_closings'",
+            },
+          };
+        }
+        return {
+          data: { id: 'mc-2026-01', ...recordedPayloads[recordedPayloads.length - 1] },
+          error: null,
+        };
+      }),
+      then: (resolve: any) => resolve({ data: [], error: null }),
+    };
+
+    mockFrom.mockImplementation((tableName: string) => {
+      if (tableName === 'monthly_closings') return fallbackClosingsBuilder;
+      return createTableMock([]);
+    });
+
+    const saved = await saveMonthlyClosing({
+      snapshot: {
+        ...rebuiltSnap,
+        periodMonth: 1,
+        cutoffDate: '2026-01-31',
+        memberSummaries: [],
+      },
+      minutesNumber: 'BA-EVAL/2026/01',
+    });
+
+    expect(recordedPayloads).toHaveLength(2);
+    expect(recordedPayloads[0]).toMatchObject({
+      unpaid_supplier_debt: 0,
+      total_assets: 19_000_000,
+      total_liabilities: 6_000_000,
+      initial_capital_and_reserves: 8_500_000,
+      total_equity: 13_000_000,
+      total_passiva: 19_000_000,
+    });
+    expect(recordedPayloads[1]).not.toHaveProperty('total_assets');
+    expect(recordedPayloads[1]).toHaveProperty('ytd_revenue');
+    expect(saved.total_assets).toBe(19_000_000);
+    expect(saved.total_passiva).toBe(19_000_000);
+    expect(saved.initial_capital_and_reserves).toBe(8_500_000);
   });
 });

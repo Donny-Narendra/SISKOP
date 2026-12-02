@@ -20,12 +20,43 @@ const defaultFormatRupiah = (amount: number) =>
     minimumFractionDigits: 0
   }).format(amount);
 
+const normalizeLoanDateYmd = (dateStr?: string | null): string => {
+  if (!dateStr) return '';
+  const trimmed = String(dateStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const parsed = new Date(trimmed);
+  if (isNaN(parsed.getTime())) return '';
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, '0');
+  const day = String(parsed.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+export function isBackdatedLoanDate(
+  dateStr?: string | null,
+  referenceDate: Date = new Date()
+): boolean {
+  const ymd = normalizeLoanDateYmd(dateStr);
+  if (!ymd) return false;
+  const [yStr, mStr] = ymd.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m) return false;
+  const refY = referenceDate.getFullYear();
+  const refM = referenceDate.getMonth() + 1;
+  return y < refY || (y === refY && m < refM);
+}
+
 export function buildApprovalConfirmMessage(
   loan: any,
   action: 'approved' | 'rejected',
   formatRupiahFn: (n: number) => string = defaultFormatRupiah
 ): string {
   const isApprove = action === 'approved';
+  const backdateSuffix =
+    isApprove && isBackdatedLoanDate(loan?.transaction_date)
+      ? ` Tanggal Pencairan Efektif (Backdate / Audit): ${normalizeLoanDateYmd(loan?.transaction_date)}.`
+      : '';
   const settlementAmt = Number(loan?.topup_settlement_amount || 0);
   const oldLoanNumbers =
     Array.isArray(loan?.topup_old_loan_numbers) && loan.topup_old_loan_numbers.length > 0
@@ -42,7 +73,7 @@ export function buildApprovalConfirmMessage(
       settlementAmt > 0
         ? ` Potong pelunasan pinjaman lama${oldLoanNumbers ? ` (${oldLoanNumbers})` : ''} sebesar ${formatRupiahFn(settlementAmt)} • Sisa uang diterima peminjam / kas keluar bersih: ${formatRupiahFn(netDisbursedAmt)}.`
         : ` Kas keluar koperasi akan dicatat sebesar Harga Modal Supplier (${formatRupiahFn(costPrice)}).`;
-    return `Apakah Anda yakin ingin MENYETUJUI pembiayaan barang ini? Barang: ${itemDesc} | Harga Modal Supplier: ${formatRupiahFn(costPrice)} | Margin Markup: ${formatRupiahFn(markupAmt)} | Harga Jual Akad: ${formatRupiahFn(totalAkad)}.${goodsTopupDetail}`;
+    return `Apakah Anda yakin ingin MENYETUJUI pembiayaan barang ini? Barang: ${itemDesc} | Harga Modal Supplier: ${formatRupiahFn(costPrice)} | Margin Markup: ${formatRupiahFn(markupAmt)} | Harga Jual Akad: ${formatRupiahFn(totalAkad)}.${goodsTopupDetail}${backdateSuffix}`;
   }
 
   const principalAmt = Number(loan?.amount || loan?.principal_amount || 0);
@@ -52,7 +83,7 @@ export function buildApprovalConfirmMessage(
       ? ` Nilai Pencairan: ${formatRupiahFn(principalAmt)} | Potong Pelunasan${oldLoanNumbers ? ` ${oldLoanNumbers}` : ' pinjaman lama'}: ${formatRupiahFn(settlementAmt)} | Sisa Uang Diterima Peminjam / Cair Bersih: ${formatRupiahFn(netDisbursedAmt)}.`
       : '';
 
-  return `Apakah Anda yakin ingin ${isApprove ? 'MENYETUJUI' : 'MENOLAK'} pinjaman ini?${topupConfirmDetail}`;
+  return `Apakah Anda yakin ingin ${isApprove ? 'MENYETUJUI' : 'MENOLAK'} pinjaman ini?${topupConfirmDetail}${backdateSuffix}`;
 }
 
 interface ApprovalPinjamanProps {
@@ -236,9 +267,8 @@ function ApprovalPinjamanContent({
     try {
       setActionLoading(id);
       if (action === 'approved') {
-        const now = new Date();
-        const todayDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        await loanService.approveLoan(id, todayDate);
+        const effectiveTxDate = toDateInputValue(targetLoan?.transaction_date);
+        await loanService.approveLoan(id, effectiveTxDate || undefined);
         showToast('Pengajuan pinjaman berhasil disetujui dan diaktifkan.', 'success');
       } else {
         await loanService.rejectLoan(id);
@@ -403,8 +433,8 @@ function ApprovalPinjamanContent({
       if (startDateFilter || endDateFilter) {
         const rawDate =
           activeTab === 'APPROVED'
-            ? item.approved_at || item.disbursed_at || item.created_at
-            : item.created_at;
+            ? item.approved_at || item.disbursed_at || item.transaction_date || item.created_at
+            : item.transaction_date || item.created_at;
         const dateKey = toDateInputValue(rawDate);
         if (!dateKey) return false;
         if (startDateFilter && dateKey < startDateFilter) return false;
@@ -438,7 +468,7 @@ function ApprovalPinjamanContent({
     const data = filteredApplications.map(p => ({
       'No. Anggota': p.anggota?.no_anggota || p.anggota?.nrp || '-',
       'Nama Anggota': p.anggota?.nama || '-',
-      'Tanggal Pengajuan': formatDate(p.created_at),
+      'Tanggal Pengajuan': formatDate(p.transaction_date || p.created_at),
       'Tanggal Disetujui': formatDate(p.disbursed_at),
       'Jumlah Pinjaman': p.amount || p.principal_amount || 0,
       'Tenor (Bulan)': p.tenor || p.agreed_tenor_months || 0,
@@ -453,7 +483,7 @@ function ApprovalPinjamanContent({
     const data = filteredApplications.map(p => [
       p.anggota?.no_anggota || p.anggota?.nrp || '-',
       p.anggota?.nama || '-',
-      formatDate(p.created_at),
+      formatDate(p.transaction_date || p.created_at),
       formatDate(p.disbursed_at),
       formatRupiah(p.amount || p.principal_amount || 0),
       `${p.tenor || p.agreed_tenor_months || 0} Bulan`,
@@ -680,7 +710,7 @@ function ApprovalPinjamanContent({
               <tr className="bg-gray-100 text-gray-600 text-sm">
                 <th className="py-3 px-4 font-medium border-b border-gray-200">No. Anggota</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Nama Anggota</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Tgl Pengajuan</th>
+                <th className="py-3 px-4 font-medium border-b border-gray-200">Tgl Pengajuan / Pencairan</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200">Tgl Disetujui</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200 text-right">Jumlah Pinjaman</th>
                 <th className="py-3 px-4 font-medium border-b border-gray-200 text-center">Tenor</th>
@@ -759,7 +789,17 @@ function ApprovalPinjamanContent({
                           </div>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-sm text-gray-600">{formatDate(p.created_at)}</td>
+                      <td className="py-3 px-4 text-sm text-gray-600">
+                        <div>{formatDate(p.transaction_date || p.created_at)}</div>
+                        {isBackdatedLoanDate(p.transaction_date) && (
+                          <span
+                            data-testid={`badge-approval-backdate-${p.id}`}
+                            className="mt-1 inline-block rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                          >
+                            Backdate / Audit
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-sm text-gray-600">{formatDate(p.disbursed_at)}</td>
                       <td className="py-3 px-4 text-sm font-medium text-gray-900 text-right">
                         <div>{formatRupiah(p.amount || p.principal_amount || 0)}</div>

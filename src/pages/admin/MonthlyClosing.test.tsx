@@ -369,9 +369,49 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     expect(html).toContain('100 / hal');
     expect(html).toContain('Menampilkan 1–3 dari 3 anggota');
 
+    // Section 1 Balanced Neraca Panel (Aktiva = Passiva)
+    expect(html).toContain('data-testid="monthly-balance-sheet-panel"');
+    expect(html).toContain('data-testid="monthly-balance-status-badge"');
+    expect(html).toContain('BALANCE 100% • Aktiva = Passiva');
+    expect(html).toContain('SISI AKTIVA (Harta Lancar)');
+    expect(html).toContain('SISI PASSIVA (Kewajiban &amp; Ekuitas Modal)');
+    expect(html).toContain('Modal Awal &amp; Cadangan Koperasi');
+    expect(html).toContain('SHU Tahun Berjalan (YTD)');
+    expect(html).toContain('Hutang Dagang Supplier');
+    expect(html).toContain('TOTAL AKTIVA');
+    expect(html).toContain('TOTAL PASSIVA');
+    expect(html).toContain('Rp 25.900.000');
+    expect(html).toContain('Rp 5.150.000');
+
     // Section numbering 4 (Form) and 5 (Archive Table)
     expect(html).toContain('4. Pengesahan &amp; Notulensi Rapat Evaluasi Bulanan');
     expect(html).toContain('5. Arsip Rekap Bulanan Tahun Buku 2026');
+  });
+
+  it('renders negative Modal Awal & Cadangan Koperasi cleanly while preserving BALANCE 100% Aktiva = Passiva', () => {
+    const deficitEquitySnapshot: MonthlyClosingSnapshot = {
+      ...sampleSnapshot,
+      closingCashBalance: 1_000_000,
+      totalLoanReceivable: 1_000_000,
+      totalStoreCreditReceivable: 200_000,
+      inventoryValuation: 800_000,
+      totalSavingsBalance: 4_000_000,
+      ytdNetShu: 500_000,
+    };
+
+    const html = renderToStaticMarkup(
+      <MonthlyClosing
+        initialFiscalYear={2026}
+        initialPeriodMonth={11}
+        initialSnapshot={deficitEquitySnapshot}
+        initialClosings={[sampleClosingRecord]}
+        initialMemberSummaries={sampleMembers}
+      />
+    );
+
+    expect(html).toContain('BALANCE 100% • Aktiva = Passiva');
+    expect(html).toContain('Rp 3.000.000');
+    expect(html).toContain('- Rp 1.500.000');
   });
 
   it('filters member rows by NRP/Name and status while preserving allTotals consistent with snapshot', () => {

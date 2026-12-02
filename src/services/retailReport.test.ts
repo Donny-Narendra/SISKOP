@@ -296,6 +296,336 @@ describe('Retail Report Service', () => {
       expect(shifts[0].cashier_name).toBe('Budi Kasir');
       expect(shifts[0].actual_cash).toBe(145000);
     });
+
+    it('should aggregate real-time paid_cash for an active open shift even when DB snapshot cash_sales is 0', async () => {
+      const mockFrom = supabase.from as any;
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'cashier_shifts') {
+          return {
+            select: vi.fn().mockReturnValue({
+              or: vi.fn().mockReturnThis(),
+              order: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'shift-open-1',
+                    cashier_id: 'cashier-1',
+                    shift_number: 'SHF-20261201-080000',
+                    opened_at: '2026-12-01T01:00:00.000Z',
+                    closed_at: null,
+                    initial_cash: 100000,
+                    cash_sales: 0,
+                    expected_cash: 100000,
+                    actual_cash: 0,
+                    difference: 0,
+                    status: 'open',
+                    notes: null,
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'pengelola') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: [{ id: 'cashier-1', nama: 'Kasir Aktif' }], error: null }),
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'sale-live-1',
+                    shift_id: 'shift-open-1',
+                    cashier_id: 'cashier-1',
+                    total_amount: 16000,
+                    paid_cash: 16000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-12-01T02:00:00.000Z',
+                  },
+                  {
+                    id: 'sale-live-2',
+                    shift_id: 'shift-open-1',
+                    cashier_id: 'cashier-1',
+                    total_amount: 15000,
+                    paid_cash: 20000, // termasuk uang diterima sebelum kembalian Rp 5.000 -> netto 15.000
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-12-01T02:30:00.000Z',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      const shifts = await getShiftReconciliationReport('2026-12-01', '2026-12-01');
+
+      expect(shifts).toHaveLength(1);
+      expect(shifts[0].cash_sales).toBe(31000);
+      expect(shifts[0].expected_cash).toBe(131000);
+    });
+
+    it('should aggregate orphan sales with shift_id null within shift time window and exclude cancelled/parked sales', async () => {
+      const mockFrom = supabase.from as any;
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'cashier_shifts') {
+          return {
+            select: vi.fn().mockReturnValue({
+              or: vi.fn().mockReturnThis(),
+              order: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'shift-open-2',
+                    cashier_id: 'cashier-2',
+                    shift_number: 'SHF-20261201-090000',
+                    opened_at: '2026-12-01T02:00:00.000Z',
+                    closed_at: null,
+                    initial_cash: 50000,
+                    cash_sales: 0,
+                    expected_cash: 50000,
+                    actual_cash: 0,
+                    difference: 0,
+                    status: 'open',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'sales') {
+          const chain: any = {
+            select: vi.fn().mockReturnThis(),
+            in: vi.fn().mockResolvedValue({ data: [], error: null }),
+            is: vi.fn().mockReturnThis(),
+            gte: vi.fn().mockReturnThis(),
+            lte: vi.fn().mockReturnThis(),
+            then: (resolve: any) =>
+              resolve({
+                data: [
+                  {
+                    id: 'orphan-valid',
+                    shift_id: null,
+                    cashier_id: 'cashier-2',
+                    total_amount: 25000,
+                    paid_cash: 25000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-12-01T02:15:00.000Z',
+                  },
+                  {
+                    id: 'orphan-cancelled',
+                    shift_id: null,
+                    cashier_id: 'cashier-2',
+                    total_amount: 99000,
+                    paid_cash: 99000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'cancelled',
+                    created_at: '2026-12-01T02:20:00.000Z',
+                  },
+                  {
+                    id: 'orphan-parked',
+                    shift_id: null,
+                    cashier_id: 'cashier-2',
+                    total_amount: 40000,
+                    paid_cash: 40000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'parked',
+                    created_at: '2026-12-01T02:25:00.000Z',
+                  },
+                ],
+                error: null,
+              }),
+          };
+          return chain;
+        }
+        return {};
+      });
+
+      const shifts = await getShiftReconciliationReport('2026-12-01', '2026-12-01');
+
+      expect(shifts).toHaveLength(1);
+      expect(shifts[0].cash_sales).toBe(25000);
+      expect(shifts[0].expected_cash).toBe(75000);
+    });
+
+    it('should backfill cash_sales and expected_cash for closed shift when DB snapshot cash_sales is 0', async () => {
+      const mockFrom = supabase.from as any;
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'cashier_shifts') {
+          return {
+            select: vi.fn().mockReturnValue({
+              or: vi.fn().mockReturnThis(),
+              order: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'shift-closed-0',
+                    cashier_id: 'cashier-3',
+                    shift_number: 'SHF-20261201-070000',
+                    opened_at: '2026-12-01T00:00:00.000Z',
+                    closed_at: '2026-12-01T05:00:00.000Z',
+                    initial_cash: 100000,
+                    cash_sales: 0,
+                    expected_cash: 100000,
+                    actual_cash: 131000,
+                    difference: 31000,
+                    status: 'closed',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'sale-closed-1',
+                    shift_id: 'shift-closed-0',
+                    cashier_id: 'cashier-3',
+                    total_amount: 31000,
+                    paid_cash: 31000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-12-01T01:00:00.000Z',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      const shifts = await getShiftReconciliationReport('2026-12-01', '2026-12-01');
+
+      expect(shifts).toHaveLength(1);
+      expect(shifts[0].cash_sales).toBe(31000);
+      expect(shifts[0].expected_cash).toBe(131000);
+      expect(shifts[0].difference).toBe(0);
+    });
+
+    it('should populate deposit_sales, credit_sales, non_cash_sales, total_sales, and transaction_count across Tunai, Potong Simpanan, and Bon Toko', async () => {
+      const mockFrom = supabase.from as any;
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'cashier_shifts') {
+          return {
+            select: vi.fn().mockReturnValue({
+              or: vi.fn().mockReturnThis(),
+              order: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'shift-mixed-1',
+                    cashier_id: 'cashier-1',
+                    shift_number: 'SHF-20261202-080000',
+                    opened_at: '2026-12-02T01:00:00.000Z',
+                    closed_at: '2026-12-02T08:00:00.000Z',
+                    initial_cash: 100000,
+                    cash_sales: 150000,
+                    expected_cash: 250000,
+                    actual_cash: 250000,
+                    difference: 0,
+                    status: 'closed',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'pengelola') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: [{ id: 'cashier-1', nama: 'Kasir Shift' }], error: null }),
+            }),
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'sale-cash',
+                    shift_id: 'shift-mixed-1',
+                    cashier_id: 'cashier-1',
+                    total_amount: 100000,
+                    paid_cash: 100000,
+                    paid_deposit: 0,
+                    paid_credit: 0,
+                    payment_scheme: 'cash',
+                    sale_status: 'completed',
+                    created_at: '2026-12-02T02:00:00.000Z',
+                  },
+                  {
+                    id: 'sale-deposit',
+                    shift_id: 'shift-mixed-1',
+                    cashier_id: 'cashier-1',
+                    total_amount: 75000,
+                    paid_cash: 0,
+                    paid_deposit: 75000,
+                    paid_credit: 0,
+                    payment_scheme: 'deposit',
+                    sale_status: 'completed',
+                    created_at: '2026-12-02T03:00:00.000Z',
+                  },
+                  {
+                    id: 'sale-split-credit',
+                    shift_id: 'shift-mixed-1',
+                    cashier_id: 'cashier-1',
+                    total_amount: 175000,
+                    paid_cash: 50000,
+                    paid_deposit: 25000,
+                    paid_credit: 100000,
+                    payment_scheme: 'split',
+                    sale_status: 'completed',
+                    created_at: '2026-12-02T04:00:00.000Z',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      const shifts = await getShiftReconciliationReport('2026-12-02', '2026-12-02');
+
+      expect(shifts).toHaveLength(1);
+      expect(shifts[0].cash_sales).toBe(150000);
+      expect(shifts[0].deposit_sales).toBe(100000);
+      expect(shifts[0].credit_sales).toBe(100000);
+      expect(shifts[0].non_cash_sales).toBe(200000);
+      expect(shifts[0].total_sales).toBe(350000);
+      expect(shifts[0].transaction_count).toBe(3);
+      expect(shifts[0].expected_cash).toBe(250000);
+    });
   });
 
   describe('getFastMovingProducts', () => {

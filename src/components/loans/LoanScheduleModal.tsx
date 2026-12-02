@@ -7,7 +7,6 @@ import {
   CreditCard,
   CheckCircle2,
   AlertCircle,
-  CheckSquare,
   Square,
   Receipt,
   FileText,
@@ -19,8 +18,6 @@ import {
 import {
   getLoanInteractiveGrid,
   toggleLoanSchedulePaid,
-  checkAllLoanUpToCurrentMonth,
-  uncheckAllLoanSchedules,
   calculateRemainingInstallmentDeficit,
   parseLoanCutoffDateInfo,
   isScheduleBeforeLoanCutOff,
@@ -29,11 +26,7 @@ import {
   MONTH_NAMES,
 } from '../../services/loanMatrixService';
 import { formatCurrency } from '../../utils/formatCurrency';
-import { supabase } from '../../lib/supabaseClient';
-import {
-  generateLoanReceiptNumber,
-  generateNextCompactRegister,
-} from '../../utils/receiptGenerator';
+import { generateLoanReceiptNumber } from '../../utils/receiptGenerator';
 
 export interface LoanScheduleModalProps {
   loanId: string;
@@ -124,7 +117,6 @@ export default function LoanScheduleModal({
 }: LoanScheduleModalProps) {
   const [data, setData] = useState<LoanInteractiveGridSummary | null>(initialData);
   const [loading, setLoading] = useState(initialLoading ?? (initialData ? false : true));
-  const [syncing, setSyncing] = useState(false);
 
   // Saldo referensi permanen / baseline saldo terangsur hasil impor yang tidak boleh di-nol-kan
   const baselineRepaidBalanceRef = useRef<number>(
@@ -228,87 +220,12 @@ export default function LoanScheduleModal({
     }
   }, [loading, data]);
 
-  // Quick Action 1: Centang Semua s/d Bulan Ini
-  const handleCheckAllUpToNow = async () => {
-    setSyncing(true);
-    try {
-      await checkAllLoanUpToCurrentMonth(loanId);
-      await fetchGridData();
-      onSuccess?.();
-    } catch (err) {
-      console.error('Failed to check all loan schedules up to current month:', err);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  // Quick Action 2: Batal Centang Semua
-  const handleUncheckAll = async () => {
-    setSyncing(true);
-    try {
-      await uncheckAllLoanSchedules(loanId);
-      // Reset status baris jadwal angsuran pasca cut-off dengan tetap mempertahankan saldo awal terangsur
-      setData(prev => {
-        if (!prev) return null;
-        const preservedOpening =
-          initialOpeningPaidBalance ?? prev.openingPaidBalance ?? openingPaidBalance ?? 0;
-        return {
-          ...prev,
-          totalPaid: preservedOpening,
-          forwardPaidTotal: 0,
-          sisaPinjaman: Math.max(0, prev.principalAmount - preservedOpening),
-          isBalanced: preservedOpening >= prev.principalAmount,
-          periods: prev.periods.map(p => ({
-            ...p,
-            paidAmount: 0,
-            status: 'UNPAID',
-            repayments: []
-          }))
-        };
-      });
-      await fetchGridData();
-      onSuccess?.();
-    } catch (err) {
-      console.error('Failed to uncheck all loan schedules:', err);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  // Toggle single period checkbox
+  // Toggle single period checkbox (satu arah: hanya izinkan pembatalan pada periode yang sudah lunas)
   const handleTogglePeriod = (period: LoanGridPeriod) => {
-    if (period.status === 'PAID') {
-      // Buka modal uncheck
-      setSelectedPeriodForUncheck(period);
-      setUncheckReason('');
-      setUncheckModalOpen(true);
-    } else {
-      // Buka modal bukti pelunasan
-      setSelectedPeriodForEvidence(period);
-      const target = Number(period.targetAmount || 0);
-      const paid = Number(period.paidAmount || 0);
-      // Bulatkan ke rupiah utuh (integer)
-      const roundedRemaining = Math.max(0, Math.round(target - paid));
-      const defaultNominal = roundedRemaining > 0 ? roundedRemaining : Math.round(target);
-      setEvidenceAmount(defaultNominal);
-      const syncReceipt = generateLoanReceiptNumber(data?.loanNumber, period.periodNumber);
-      setEvidenceReceiptNo(syncReceipt);
-      setEvidencePaymentMethod('potong_gaji');
-      if (roundedRemaining > 0 && paid > 0) {
-        setEvidenceNotes(`Pelunasan selisih/kekurangan pembulatan angsuran bulan ke-${period.periodNumber}`);
-      } else {
-        setEvidenceNotes('');
-      }
-      setEvidenceModalOpen(true);
-
-      generateNextCompactRegister(supabase, {
-        table: 'loan_repayments',
-        column: 'receipt_number',
-        prefix: 'KW',
-      }).then((nextCode) => {
-        setEvidenceReceiptNo((prev) => (prev === syncReceipt ? nextCode : prev));
-      }).catch(() => {});
-    }
+    if (period.status !== 'PAID') return;
+    setSelectedPeriodForUncheck(period);
+    setUncheckReason('');
+    setUncheckModalOpen(true);
   };
 
   // Submit Evidence
@@ -342,9 +259,33 @@ export default function LoanScheduleModal({
     if (!selectedPeriodForUncheck) return;
     if (!uncheckReason.trim()) return;
 
+    const targetPeriodId = selectedPeriodForUncheck.id;
     setUnchecking(true);
     try {
-      await toggleLoanSchedulePaid(selectedPeriodForUncheck.id, false);
+      await toggleLoanSchedulePaid(targetPeriodId, false);
+      setData(prev => {
+        if (!prev) return null;
+        const targetPeriod = prev.periods.find(p => p.id === targetPeriodId);
+        const removedPaid = Number(targetPeriod?.paidAmount || 0);
+        const nextTotalPaid = Math.max(0, Number(prev.totalPaid || 0) - removedPaid);
+        const nextPeriods = prev.periods.map(p =>
+          p.id === targetPeriodId
+            ? {
+                ...p,
+                paidAmount: 0,
+                status: 'UNPAID' as const,
+                repayments: [],
+              }
+            : p
+        );
+        return {
+          ...prev,
+          totalPaid: nextTotalPaid,
+          sisaPinjaman: Math.max(0, prev.principalAmount - nextTotalPaid),
+          isBalanced: nextTotalPaid >= prev.principalAmount,
+          periods: nextPeriods,
+        };
+      });
       setUncheckModalOpen(false);
       setSelectedPeriodForUncheck(null);
       setUncheckReason('');
@@ -536,32 +477,8 @@ export default function LoanScheduleModal({
           </div>
         </div>
 
-        {/* Toolbar Aksi Cepat & Keterangan Status */}
-        <div className="px-6 py-2.5 bg-slate-100/60 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-xs text-slate-600">
-            <span className="font-semibold text-slate-700">Aksi Cepat:</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleCheckAllUpToNow}
-                disabled={syncing || loading}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
-              >
-                <CheckSquare className="w-3.5 h-3.5 text-emerald-600" />
-                Centang Semua s/d Bulan Ini
-              </button>
-              <button
-                type="button"
-                onClick={handleUncheckAll}
-                disabled={syncing || loading}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
-              >
-                <Square className="w-3.5 h-3.5" />
-                Batal Centang Semua
-              </button>
-            </div>
-          </div>
-
+        {/* Keterangan Status */}
+        <div className="px-6 py-2.5 bg-slate-100/60 border-b border-slate-200 flex flex-wrap items-center justify-end gap-3">
           {/* Status Legend */}
           <div className="flex items-center gap-2 text-[11px] text-slate-600">
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-300 font-semibold">
@@ -655,7 +572,7 @@ export default function LoanScheduleModal({
                       <td className="sticky left-0 bg-white z-10 py-4 px-3 text-left font-semibold text-slate-800 border-r border-b border-slate-200 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.05)]">
                         <div>
                           <span>Angsuran Pokok</span>
-                          <div className="text-[10px] text-slate-400 font-normal">Centang jika lunas</div>
+                          <div className="text-[10px] text-slate-400 font-normal">Klik centang untuk batal bayar</div>
                         </div>
                       </td>
 
@@ -719,21 +636,22 @@ export default function LoanScheduleModal({
                                 <input
                                   type="checkbox"
                                   checked={isPaid}
+                                  disabled={!isPaid || unchecking}
                                   onChange={() => handleTogglePeriod(period)}
-                                  className={`w-4 h-4 rounded cursor-pointer transition-transform hover:scale-110 ${
-                                    isPaid
-                                      ? 'text-emerald-600 accent-emerald-600 border-emerald-400 focus:ring-emerald-500'
-                                      : isPartial
-                                      ? 'text-amber-600 accent-amber-600 border-amber-400 focus:ring-amber-500'
-                                      : 'text-slate-400 accent-emerald-600 border-slate-300 focus:ring-emerald-500'
+                                  className={`w-4 h-4 rounded ${
+                                    isPaid && !unchecking
+                                      ? 'cursor-pointer transition-transform hover:scale-110 text-emerald-600 accent-emerald-600 border-emerald-400 focus:ring-emerald-500'
+                                      : `cursor-not-allowed opacity-50 ${
+                                          isPartial
+                                            ? 'text-amber-600 accent-amber-600 border-amber-400'
+                                            : 'text-slate-400 accent-slate-400 border-slate-300'
+                                        }`
                                   }`}
                                   aria-label={`Checkbox ${period.label}`}
                                   title={
                                     isPaid
                                       ? `Lunas (${period.label}). Klik untuk membatalkan pelunasan.`
-                                      : isPartial
-                                      ? `Parsial: Rp ${period.paidAmount.toLocaleString('id-ID')} dari Rp ${period.targetAmount.toLocaleString('id-ID')}. Klik untuk pelunasan.`
-                                      : `Belum lunas (${period.label}). Klik untuk input bukti pelunasan.`
+                                      : "Penambahan pembayaran hanya dapat dilakukan melalui tombol 'Centang Semua s/d Bulan Tertentu' di halaman Matriks Pinjaman."
                                   }
                                   data-testid={`checkbox-period-${period.periodNumber}`}
                                 />
@@ -768,9 +686,9 @@ export default function LoanScheduleModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs">
+        <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4 text-xs">
           <div className="text-slate-500">
-            Perubahan checkbox angsuran langsung disimpan dan menyelaraskan status pinjaman secara otomatis.
+            Checkbox hanya digunakan untuk membatalkan status lunas yang sudah tercatat. Untuk menambah pelunasan angsuran baru, gunakan tombol &apos;Centang Semua s/d Bulan Tertentu&apos; di halaman utama Matriks Pinjaman.
           </div>
           <button
             type="button"

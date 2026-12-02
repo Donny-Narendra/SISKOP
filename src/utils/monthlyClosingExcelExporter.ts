@@ -4,6 +4,7 @@ import {
   type KoperasiProfile,
 } from '../services/settingsService';
 import {
+  computeMonthlyBalanceSheet,
   getMonthNameId,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
@@ -225,10 +226,12 @@ function buildSummarySheet(
   styleTableHeaderRow(tbl1Header, 3);
 
   const activeLoans = toMoney(snapshot.activeLoanCount);
+  const balance = computeMonthlyBalanceSheet(snapshot);
   const balanceSheetRows: Array<{
     label: string;
     note: string;
-    amount: number;
+    amount: number | string;
+    isText?: boolean;
     bold?: boolean;
     fill?: ExcelJSType.Fill;
   }> = [
@@ -291,10 +294,68 @@ function buildSummarySheet(
       note: 'Tagihan kredit toko belum terbayar',
       amount: toMoney(snapshot.totalStoreCreditReceivable),
     },
+    ...(balance.totalFailedDebitReceivable > 0
+      ? [
+          {
+            label: 'Sisa Piutang Gagal Debet (Talangan)',
+            note: 'Tagihan talangan gagal debet gaji',
+            amount: balance.totalFailedDebitReceivable,
+          },
+        ]
+      : []),
     {
       label: 'Valuasi Persediaan Barang',
       note: 'Nilai stok aktif berdasarkan harga modal (HPP)',
       amount: toMoney(snapshot.inventoryValuation),
+    },
+    {
+      label: 'TOTAL AKTIVA (Harta Lancar)',
+      note: 'Kas + Piutang Pinjaman + Bon Toko + Persediaan',
+      amount: balance.totalAssets,
+      bold: true,
+      fill: TOTAL_ROW_FILL,
+    },
+    {
+      label: 'Hutang Dagang Supplier',
+      note: 'Pembelian stok tempo / belum lunas',
+      amount: balance.unpaidSupplierDebt,
+    },
+    {
+      label: 'Subtotal Kewajiban / Hutang',
+      note: 'Simpanan Anggota + Hutang Dagang Supplier',
+      amount: balance.totalLiabilities,
+      bold: true,
+    },
+    {
+      label: 'Modal Awal & Cadangan Koperasi',
+      note: 'Cut-off kas & stok awal + cadangan koperasi',
+      amount: balance.initialCapitalAndReserves,
+    },
+    {
+      label: 'SHU Tahun Berjalan (YTD)',
+      note: `Akumulasi Jan–${monthName} ${snapshot.fiscalYear} (belum dibagi)`,
+      amount: balance.ytdNetShu,
+    },
+    {
+      label: 'Subtotal Modal & Ekuitas Koperasi',
+      note: 'Modal Awal & Cadangan + SHU Tahun Berjalan',
+      amount: balance.totalEquity,
+      bold: true,
+    },
+    {
+      label: 'TOTAL PASSIVA (Kewajiban + Ekuitas)',
+      note: 'Kewajiban / Hutang + Modal & Ekuitas',
+      amount: balance.totalPassiva,
+      bold: true,
+      fill: TOTAL_ROW_FILL,
+    },
+    {
+      label: 'Status Neraca Akhir Bulan',
+      note: 'Aktiva = Passiva',
+      amount: balance.isBalanced ? 'BALANCE 100%' : 'TIDAK SEIMBANG',
+      isText: true,
+      bold: true,
+      fill: HIGHLIGHT_ROW_FILL,
     },
   ];
 
@@ -305,7 +366,9 @@ function buildSummarySheet(
     row.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
     row.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
     row.getCell(3).alignment = { horizontal: 'right', vertical: 'middle' };
-    row.getCell(3).numFmt = '#,##0';
+    if (!item.isText) {
+      row.getCell(3).numFmt = '#,##0';
+    }
     if (item.fill) {
       for (let col = 1; col <= 3; col++) {
         row.getCell(col).fill = item.fill;

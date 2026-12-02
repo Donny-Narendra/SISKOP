@@ -10,6 +10,7 @@ import {
   getCellBadge,
   evaluateInstallmentStatus,
   computeBulkPreviewSummary,
+  computeBulkUnpaidStatsByMonth,
   getSmartDefaultBulkTargetMonth,
 } from './LoanMatrix';
 import {
@@ -1442,6 +1443,112 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
     it('picks smart default target month when installments start in December', () => {
       const picked = getSmartDefaultBulkTargetMonth(sampleRows, new Date().getFullYear());
       expect(picked).toBe(12);
+    });
+
+    it('builds Jan-Sep 2026 monthlyBreakdown with period-end effective dates for imported member arrears', () => {
+      const importedMonths: Record<number, any> = {};
+      for (let m = 1; m <= 12; m++) {
+        importedMonths[m] = {
+          month: m,
+          year: 2026,
+          status: m <= 9 ? 'UNPAID' : 'PROJECTED',
+          targetAmount: 750000,
+          paidAmount: 0,
+          loanId: 'loan-impor-1',
+          periodNumber: m,
+        };
+      }
+      const importedRow: any = {
+        id: 'loan-impor-1',
+        loanId: 'loan-impor-1',
+        loanNumber: 'PINJ-MIGRASI-31001',
+        memberId: 'mem-impor-1',
+        nrp: '31001',
+        nama: 'Anggota Impor',
+        isLoanActive: true,
+        status: 'berjalan',
+        months: importedMonths,
+      };
+
+      const sepPreview = computeBulkPreviewSummary([importedRow], 9, 2026);
+      expect(sepPreview.affectedMemberCount).toBe(1);
+      expect(sepPreview.unpaidItems).toHaveLength(9);
+      expect(sepPreview.totalCollectibleAmount).toBe(6750000);
+      expect(sepPreview.affectedLoanIds).toEqual(['loan-impor-1']);
+      expect(sepPreview.monthlyBreakdown).toEqual([
+        { month: 1, label: 'Jan 2026', effectiveDate: '2026-01-31', count: 1, amount: 750000 },
+        { month: 2, label: 'Feb 2026', effectiveDate: '2026-02-28', count: 1, amount: 750000 },
+        { month: 3, label: 'Mar 2026', effectiveDate: '2026-03-31', count: 1, amount: 750000 },
+        { month: 4, label: 'Apr 2026', effectiveDate: '2026-04-30', count: 1, amount: 750000 },
+        { month: 5, label: 'Mei 2026', effectiveDate: '2026-05-31', count: 1, amount: 750000 },
+        { month: 6, label: 'Jun 2026', effectiveDate: '2026-06-30', count: 1, amount: 750000 },
+        { month: 7, label: 'Jul 2026', effectiveDate: '2026-07-31', count: 1, amount: 750000 },
+        { month: 8, label: 'Ags 2026', effectiveDate: '2026-08-31', count: 1, amount: 750000 },
+        { month: 9, label: 'Sep 2026', effectiveDate: '2026-09-30', count: 1, amount: 750000 },
+      ]);
+    });
+
+    it('detects paid-off months vs unpaid months via computeBulkUnpaidStatsByMonth (Jan PAID, Feb-Dec UNPAID)', () => {
+      const months: Record<number, any> = {};
+      for (let m = 1; m <= 12; m++) {
+        months[m] = {
+          month: m,
+          year: 2026,
+          status: m === 1 ? 'PAID' : 'UNPAID',
+          targetAmount: 500000,
+          paidAmount: m === 1 ? 500000 : 0,
+          loanId: 'loan-jan-paid',
+          periodNumber: m,
+        };
+      }
+      const row: any = {
+        id: 'loan-jan-paid',
+        loanId: 'loan-jan-paid',
+        loanNumber: 'LP-JAN-PAID',
+        memberId: 'mem-jan',
+        nrp: '32001',
+        nama: 'Anggota Jan Lunas',
+        isLoanActive: true,
+        status: 'active',
+        months,
+      };
+
+      const stats = computeBulkUnpaidStatsByMonth([row], 2026);
+      expect(stats.byMonth[1].unpaidCount).toBe(0);
+      expect(stats.byMonth[1].paidCount).toBe(1);
+      expect(stats.byMonth[1].hasAnyInstallment).toBe(true);
+      expect(stats.byMonth[2].unpaidCount).toBe(1);
+      expect(stats.byMonth[2].unpaidAmount).toBe(500000);
+      expect(stats.firstUnpaidMonth).toBe(2);
+    });
+
+    it('skips fully-paid months in getSmartDefaultBulkTargetMonth when Jul-Dec are paid', () => {
+      const months: Record<number, any> = {};
+      for (let m = 1; m <= 12; m++) {
+        months[m] = {
+          month: m,
+          year: 2025,
+          status: m <= 6 ? 'UNPAID' : 'PAID',
+          targetAmount: 500000,
+          paidAmount: m <= 6 ? 0 : 500000,
+          loanId: 'loan-half-paid',
+          periodNumber: m,
+        };
+      }
+      const row: any = {
+        id: 'loan-half-paid',
+        loanId: 'loan-half-paid',
+        loanNumber: 'LP-HALF',
+        memberId: 'mem-half',
+        nrp: '32002',
+        nama: 'Anggota Paruh Lunas',
+        isLoanActive: true,
+        status: 'active',
+        months,
+      };
+
+      const picked = getSmartDefaultBulkTargetMonth([row], 2025);
+      expect(picked).toBe(6);
     });
   });
 

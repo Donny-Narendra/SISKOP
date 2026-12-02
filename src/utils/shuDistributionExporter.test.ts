@@ -1,0 +1,177 @@
+import { describe, it, expect } from 'vitest';
+import {
+  exportMemberShuExcel,
+  exportMemberShuPdf,
+  SHU_SHEET_RECIPIENTS,
+  SHU_SHEET_SATKER_RECAP,
+} from './shuDistributionExporter';
+import type { MemberShuPreviewRow } from '../services/yearEndClosingService';
+import { SATKER_ALL } from './satkerHelper';
+
+const sampleRows: MemberShuPreviewRow[] = [
+  {
+    memberId: 'm-1',
+    nomor_referensi: '001',
+    nrp: '78010011',
+    nama: 'Budi Santoso',
+    satker: 'PITU',
+    totalSavingsContribution: 12_000_000,
+    totalTransactionContribution: 4_500_000,
+    jasaModalAmount: 420_000,
+    jasaUsahaAmount: 315_000,
+    totalShuReceived: 735_000,
+  },
+  {
+    memberId: 'm-2',
+    nomor_referensi: '002',
+    nrp: '81020022',
+    nama: 'Siti Aminah',
+    satker: 'NGAWI',
+    totalSavingsContribution: 20_000_000,
+    totalTransactionContribution: 8_000_000,
+    jasaModalAmount: 700_000,
+    jasaUsahaAmount: 560_000,
+    totalShuReceived: 1_260_000,
+  },
+  {
+    memberId: 'm-3',
+    nomor_referensi: null,
+    nrp: '85030033',
+    nama: 'Andi Wijaya',
+    satker: 'PITU',
+    totalSavingsContribution: 5_000_000,
+    totalTransactionContribution: 1_500_000,
+    jasaModalAmount: 175_000,
+    jasaUsahaAmount: 105_000,
+    totalShuReceived: 280_000,
+  },
+];
+
+describe('shuDistributionExporter', () => {
+  it('exports Excel workbook with 2 sheets, 11 columns including Tanda Tangan Penerima, row height 24, and =SUM formulas', async () => {
+    const wb = await exportMemberShuExcel({
+      rows: sampleRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      autoSave: false,
+    });
+
+    expect(wb.worksheets.map((s) => s.name)).toEqual([
+      SHU_SHEET_RECIPIENTS,
+      SHU_SHEET_SATKER_RECAP,
+    ]);
+
+    const ws1 = wb.getWorksheet(SHU_SHEET_RECIPIENTS)!;
+    // Banner (4 rows) + blank (1) + header (row 6) + 3 data rows (7..9) + total (row 10)
+    const headerRow = ws1.getRow(6);
+    const headers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((c) =>
+      String(headerRow.getCell(c).value)
+    );
+    expect(headers).toEqual([
+      'No',
+      'No. Ref',
+      'NRP',
+      'Nama Anggota',
+      'Satker',
+      'Kontribusi Simpanan (Rp)',
+      'Kontribusi Transaksi (Rp)',
+      'Jasa Simpanan (25%) (Rp)',
+      'Jasa Usaha / Peminjam (30%) (Rp)',
+      'Total SHU Diterima (Rp)',
+      'Tanda Tangan Penerima',
+    ]);
+
+    expect(ws1.getRow(7).height).toBe(24);
+    expect(ws1.getRow(7).getCell(11).value).toBe('1. ......................');
+    expect(ws1.getRow(8).getCell(11).value).toBe('2. ......................');
+    expect(ws1.getRow(7).getCell(11).alignment?.horizontal).toBe('left');
+    expect(ws1.getRow(8).getCell(11).alignment?.horizontal).toBe('right');
+
+    const totalRow1 = ws1.getRow(10);
+    expect(totalRow1.getCell(6).value).toEqual({
+      formula: 'SUM(F7:F9)',
+      result: 37_000_000,
+    });
+    expect(totalRow1.getCell(10).value).toEqual({
+      formula: 'SUM(J7:J9)',
+      result: 2_275_000,
+    });
+
+    const ws2 = wb.getWorksheet(SHU_SHEET_SATKER_RECAP)!;
+    // Sorted descending by totalShu: NGAWI (1,260,000) before PITU (1,015,000)
+    expect(ws2.getRow(7).getCell(2).value).toBe('NGAWI');
+    expect(ws2.getRow(7).getCell(3).value).toBe(1);
+    expect(ws2.getRow(7).getCell(8).value).toBe(1_260_000);
+
+    expect(ws2.getRow(8).getCell(2).value).toBe('PITU');
+    expect(ws2.getRow(8).getCell(3).value).toBe(2);
+    expect(ws2.getRow(8).getCell(8).value).toBe(1_015_000);
+
+    const totalRow2 = ws2.getRow(9);
+    expect(totalRow2.getCell(3).value).toEqual({
+      formula: 'SUM(C7:C8)',
+      result: 3,
+    });
+    expect(totalRow2.getCell(8).value).toEqual({
+      formula: 'SUM(H7:H8)',
+      result: 2_275_000,
+    });
+  });
+
+  it('handles empty rows gracefully in Excel without broken SUM formulas', async () => {
+    const wb = await exportMemberShuExcel({
+      rows: [],
+      fiscalYear: 2026,
+      satkerFilter: 'PITU',
+      basisLabel: 'Akrual (Laba Buku Penuh)',
+      autoSave: false,
+    });
+
+    const ws1 = wb.getWorksheet(SHU_SHEET_RECIPIENTS)!;
+    const totalRow1 = ws1.getRow(7);
+    expect(totalRow1.getCell(4).value).toBe('TOTAL (0 Anggota)');
+    expect(totalRow1.getCell(10).value).toBe(0);
+
+    const ws2 = wb.getWorksheet(SHU_SHEET_SATKER_RECAP)!;
+    const totalRow2 = ws2.getRow(7);
+    expect(totalRow2.getCell(2).value).toBe('TOTAL KESELURUHAN');
+    expect(totalRow2.getCell(8).value).toBe(0);
+  });
+
+  it('generates Landscape A4 PDF for all satker, specific satker, and empty rows', () => {
+    const docAll = exportMemberShuPdf({
+      rows: sampleRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      autoSave: false,
+    });
+    expect(docAll.internal.pageSize.getWidth()).toBeGreaterThan(
+      docAll.internal.pageSize.getHeight()
+    );
+    expect(docAll.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+
+    const docPitu = exportMemberShuPdf({
+      rows: sampleRows.filter((r) => r.satker === 'PITU'),
+      fiscalYear: 2026,
+      satkerFilter: 'PITU',
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      autoSave: false,
+    });
+    expect(docPitu.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+
+    const docEmpty = exportMemberShuPdf({
+      rows: [],
+      fiscalYear: 2026,
+      satkerFilter: 'PITU',
+      basisLabel: 'Akrual (Laba Buku Penuh)',
+      autoSave: false,
+    });
+    expect(docEmpty.getNumberOfPages()).toBe(1);
+  });
+});

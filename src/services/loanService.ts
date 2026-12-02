@@ -99,6 +99,33 @@ export interface GoodsMarkupScheduleItem {
   target_amount: number;
 }
 
+export interface BulkSettleLoanInstallmentsParams {
+  loanId: string;
+  installmentIds: string[];
+  paymentMethod: string;
+  recordCashFlow: boolean;
+  notes?: string;
+}
+
+export interface BulkSettledInstallmentDetail {
+  scheduleId: string;
+  periodNumber: number;
+  dueDate: string;
+  periodYear: number | null;
+  periodMonth: number | null;
+  effectiveDate: string;
+  settledAmount: number;
+  repaymentId: string | null;
+}
+
+export interface BulkSettleLoanInstallmentsResult {
+  settledCount: number;
+  totalAmount: number;
+  isLoanFullyPaid: boolean;
+  sisaPinjaman: number;
+  details: BulkSettledInstallmentDetail[];
+}
+
 export const ACTIVE_RUNNING_LOAN_STATUSES = ['berjalan', 'active', 'approved', 'disbursed'];
 export const ACTIVE_RUNNING_LOAN_STATUSES_ENUM_SAFE = ['active', 'approved'];
 
@@ -1141,9 +1168,642 @@ async function enrichPendingTopupSettlements(applications: any[]): Promise<any[]
   }
 }
 
+const ID_MONTH_NAMES = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+] as const;
+
+export interface EarliestUnpaidScheduleInfo {
+  unpaidCount: number;
+  minAllowedDateIso: string | null;
+  earliestUnpaidPeriodLabel: string | null;
+  minAllowedDateLabel: string | null;
+}
+
+export interface ActiveSameTypeLoanSummary {
+  hasActiveLoan: boolean;
+  loanId: string | null;
+  loanCode: string | null;
+  loanIds: string[];
+  loanCodes: string[];
+  remainingBalance: number;
+  unpaidCount: number;
+  oldMonthlyInstallment: number;
+  earliestUnpaidPeriodLabel: string | null;
+  minAllowedDateIso: string | null;
+  minAllowedDateLabel: string | null;
+}
+
+/**
+ * Menghitung informasi periode tunggakan paling awal dan jumlah termin belum lunas
+ * dari jadwal angsuran kontrak pinjaman (`loan_schedules` atau `loan_installments`).
+ */
+export function computeEarliestUnpaidScheduleInfo(loan: any): EarliestUnpaidScheduleInfo {
+  const rows: any[] =
+    Array.isArray(loan?.loan_schedules) && loan.loan_schedules.length > 0
+      ? loan.loan_schedules
+      : Array.isArray(loan?.loan_installments)
+        ? loan.loan_installments
+        : [];
+
+  const unfinished = rows.filter((row: any) => {
+    const statusLower = String(row?.status || '').trim().toLowerCase();
+    const targetAmt = Number(row?.target_amount ?? row?.amount ?? 0);
+    const paidAmt = Number(row?.paid_amount ?? row?.amount_paid ?? 0);
+    return statusLower !== 'paid' || (targetAmt > 0 && paidAmt < targetAmt);
+  });
+
+  if (unfinished.length === 0) {
+    return {
+      unpaidCount: 0,
+      minAllowedDateIso: null,
+      earliestUnpaidPeriodLabel: null,
+      minAllowedDateLabel: null,
+    };
+  }
+
+  const datedRows = unfinished
+    .map((row: any) => {
+      const explicitYear = Number(row?.period_year);
+      const explicitMonth = Number(row?.period_month);
+      let ym: { year: number; month: number } | null = null;
+      if (
+        Number.isInteger(explicitYear) &&
+        explicitYear >= 1900 &&
+        Number.isInteger(explicitMonth) &&
+        explicitMonth >= 1 &&
+        explicitMonth <= 12
+      ) {
+        ym = { year: explicitYear, month: explicitMonth };
+      } else {
+        ym = extractYearMonthFromDate(row?.due_date);
+      }
+      if (!ym) return null;
+      return {
+        year: ym.year,
+        month: ym.month,
+        sortKey: ym.year * 12 + ym.month,
+        periodNumber: Number(row?.period_number || 0),
+      };
+    })
+    .filter((item): item is { year: number; month: number; sortKey: number; periodNumber: number } => item !== null)
+    .sort((a, b) => a.sortKey - b.sortKey || a.periodNumber - b.periodNumber);
+
+  if (datedRows.length === 0) {
+    return {
+      unpaidCount: unfinished.length,
+      minAllowedDateIso: null,
+      earliestUnpaidPeriodLabel: null,
+      minAllowedDateLabel: null,
+    };
+  }
+
+  const earliest = datedRows[0];
+  const monthName = ID_MONTH_NAMES[earliest.month - 1];
+  const monthPadded = String(earliest.month).padStart(2, '0');
+
+  return {
+    unpaidCount: unfinished.length,
+    minAllowedDateIso: `${earliest.year}-${monthPadded}-01`,
+    earliestUnpaidPeriodLabel: `${monthName} ${earliest.year}`,
+    minAllowedDateLabel: `01 ${monthName} ${earliest.year}`,
+  };
+}
+
+/**
+ * Mengambil ringkasan pinjaman sejenis yang masih aktif untuk anggota & jenis pinjaman tertentu,
+ * mencakup sisa kewajiban, jumlah termin tersisa, cicilan bulanan lama, dan batas tanggal mundur minimum.
+ */
+export async function getActiveSameTypeLoanSummary(
+  memberId: string,
+  loanTypeId: string
+): Promise<ActiveSameTypeLoanSummary> {
+  const emptySummary: ActiveSameTypeLoanSummary = {
+    hasActiveLoan: false,
+    loanId: null,
+    loanCode: null,
+    loanIds: [],
+    loanCodes: [],
+    remainingBalance: 0,
+    unpaidCount: 0,
+    oldMonthlyInstallment: 0,
+    earliestUnpaidPeriodLabel: null,
+    minAllowedDateIso: null,
+    minAllowedDateLabel: null,
+  };
+
+  if (!memberId || !loanTypeId) {
+    return emptySummary;
+  }
+
+  const res: any = await runEnumSafeLoanStatusQuery(async (statuses) =>
+    await supabase
+      .from('loans')
+      .select(`
+        id,
+        loan_number,
+        loan_type_id,
+        principal_amount,
+        amount,
+        agreed_tenor_months,
+        tenor,
+        planned_installment_amount,
+        monthly_target,
+        sisa_pinjaman,
+        status,
+        loan_schedules (
+          id,
+          period_number,
+          due_date,
+          target_amount,
+          paid_amount,
+          status
+        )
+      `)
+      .eq('member_id', memberId)
+      .eq('loan_type_id', loanTypeId)
+      .in('status', statuses)
+  );
+
+  if (res?.error) {
+    throw new Error(res.error.message || 'Gagal memeriksa pinjaman sejenis aktif.');
+  }
+
+  const matchedLoans = (res?.data || []).filter(
+    (loan: any) =>
+      loan?.id &&
+      (!loan?.status || isRunningLoanStatus(loan.status)) &&
+      computeRealRemainingPrincipal(loan) > 0
+  );
+
+  if (matchedLoans.length === 0) {
+    return emptySummary;
+  }
+
+  let remainingBalance = 0;
+  let unpaidCount = 0;
+  let oldMonthlyInstallment = 0;
+  const loanIds: string[] = [];
+  const loanCodes: string[] = [];
+  let latestFloorInfo: EarliestUnpaidScheduleInfo | null = null;
+
+  for (const loan of matchedLoans) {
+    const loanId = String(loan.id);
+    const loanCode = String(loan.loan_number || loan.id);
+    const principal = Number(loan.principal_amount ?? loan.amount ?? 0);
+    const months = Number(loan.agreed_tenor_months ?? loan.tenor ?? 1);
+    const monthly = Math.round(
+      Number(loan.planned_installment_amount ?? loan.monthly_target ?? (months > 0 ? principal / months : 0))
+    );
+    const schedInfo = computeEarliestUnpaidScheduleInfo(loan);
+
+    loanIds.push(loanId);
+    loanCodes.push(loanCode);
+    remainingBalance += computeRealRemainingPrincipal(loan);
+    unpaidCount += schedInfo.unpaidCount;
+    oldMonthlyInstallment += monthly;
+
+    if (
+      schedInfo.minAllowedDateIso &&
+      (!latestFloorInfo?.minAllowedDateIso ||
+        schedInfo.minAllowedDateIso > latestFloorInfo.minAllowedDateIso)
+    ) {
+      latestFloorInfo = schedInfo;
+    }
+  }
+
+  return {
+    hasActiveLoan: true,
+    loanId: loanIds[0] || null,
+    loanCode: loanCodes[0] || null,
+    loanIds,
+    loanCodes,
+    remainingBalance,
+    unpaidCount,
+    oldMonthlyInstallment,
+    earliestUnpaidPeriodLabel: latestFloorInfo?.earliestUnpaidPeriodLabel ?? null,
+    minAllowedDateIso: latestFloorInfo?.minAllowedDateIso ?? null,
+    minAllowedDateLabel: latestFloorInfo?.minAllowedDateLabel ?? null,
+  };
+}
+
+export async function bulkSettleLoanInstallments(
+  params: BulkSettleLoanInstallmentsParams
+): Promise<BulkSettleLoanInstallmentsResult> {
+  const cleanLoanId = String(params?.loanId || '').trim();
+  if (!cleanLoanId) {
+    throw new Error('ID pinjaman tidak valid.');
+  }
+
+  const uniqueInstallmentIds = Array.from(
+    new Set(
+      (params?.installmentIds || [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (uniqueInstallmentIds.length === 0) {
+    throw new Error('Pilih minimal satu termin angsuran yang akan dilunasi.');
+  }
+
+  const paymentMethod = String(params?.paymentMethod || '').trim() || 'Potong Gaji';
+  const recordCashFlow = Boolean(params?.recordCashFlow);
+  const resolvedNotes =
+    String(params?.notes || '').trim() ||
+    (recordCashFlow ? 'Pelunasan Audit Termin Lampau' : 'Pelunasan Histori / Audit');
+
+  // 1. Ambil data pinjaman induk
+  let { data: loanData, error: loanFetchErr } = await supabase
+    .from('loans')
+    .select(
+      'id, loan_number, amount, principal_amount, cost_price, markup_amount, item_description, status, member_id, anggota:member_id(nrp, nama)'
+    )
+    .eq('id', cleanLoanId)
+    .single();
+
+  if (loanFetchErr && isMissingColumnError(loanFetchErr)) {
+    const fbLoan = await supabase
+      .from('loans')
+      .select('id, amount, principal_amount, status, member_id')
+      .eq('id', cleanLoanId)
+      .single();
+    loanData = fbLoan.data as any;
+    loanFetchErr = fbLoan.error;
+  }
+
+  if (loanFetchErr || !loanData) {
+    throw new Error(loanFetchErr?.message || 'Data pinjaman tidak ditemukan.');
+  }
+
+  const memberObj = Array.isArray((loanData as any).anggota)
+    ? (loanData as any).anggota[0]
+    : (loanData as any).anggota;
+  const memberSeg = [memberObj?.nrp, memberObj?.nama].filter(Boolean).join(' - ');
+  const principalAmount = Math.round(
+    Number((loanData as any).principal_amount || (loanData as any).amount || 0)
+  );
+
+  // 2. Ambil seluruh jadwal angsuran pinjaman dari loan_schedules
+  let { data: allSchedules, error: allSchedulesErr } = await supabase
+    .from('loan_schedules')
+    .select(
+      'id, loan_id, period_number, due_date, target_amount, paid_amount, status, principal_portion, margin_portion'
+    )
+    .eq('loan_id', cleanLoanId)
+    .order('period_number', { ascending: true });
+
+  if (allSchedulesErr && isMissingColumnError(allSchedulesErr)) {
+    const fbSched = await supabase
+      .from('loan_schedules')
+      .select('id, loan_id, period_number, due_date, target_amount, paid_amount, status')
+      .eq('loan_id', cleanLoanId)
+      .order('period_number', { ascending: true });
+    allSchedules = fbSched.data as any;
+    allSchedulesErr = fbSched.error;
+  }
+
+  if (allSchedulesErr) {
+    throw new Error(allSchedulesErr.message || 'Gagal memuat jadwal angsuran pinjaman.');
+  }
+
+  const workingSchedules = (allSchedules || []).map((s: any) => ({ ...s }));
+  const selectedIdSet = new Set(uniqueInstallmentIds);
+
+  const targetSchedules = workingSchedules
+    .filter((s: any) => {
+      if (!selectedIdSet.has(String(s.id))) return false;
+      const statusLower = String(s.status || '').trim().toLowerCase();
+      if (statusLower === 'paid') return false;
+      const remaining = Math.max(
+        0,
+        Math.round(Number(s.target_amount || 0) - Number(s.paid_amount || 0))
+      );
+      return remaining > 0;
+    })
+    .sort((a: any, b: any) => Number(a.period_number || 0) - Number(b.period_number || 0));
+
+  if (targetSchedules.length === 0) {
+    throw new Error('Tidak ada termin belum lunas yang dapat dilunasi dari pilihan tersebut.');
+  }
+
+  // 3. Proses setiap termin terpilih secara berurutan (period_number ASC)
+  const details: BulkSettledInstallmentDetail[] = [];
+  let settledCount = 0;
+  let totalAmount = 0;
+
+  for (const sched of targetSchedules) {
+    const targetAmt = Math.round(Number(sched.target_amount || 0));
+    const currentPaid = Math.round(Number(sched.paid_amount || 0));
+    const remainingAmt = Math.max(0, targetAmt - currentPaid);
+
+    const rawPeriodYear = Number((sched as any).period_year);
+    const rawPeriodMonth = Number((sched as any).period_month);
+    const hasValidRowPeriod =
+      Number.isInteger(rawPeriodYear) &&
+      rawPeriodYear >= 1900 &&
+      rawPeriodYear <= 2100 &&
+      Number.isInteger(rawPeriodMonth) &&
+      rawPeriodMonth >= 1 &&
+      rawPeriodMonth <= 12;
+
+    const ym = hasValidRowPeriod
+      ? { year: rawPeriodYear, month: rawPeriodMonth }
+      : extractYearMonthFromDate(sched.due_date);
+
+    const effectiveDate = ym
+      ? getEffectivePeriodDateIso(ym.year, ym.month, sched.due_date)
+      : formatDateYmd(new Date());
+
+    const portions = calculateRepaymentPortions({
+      amountPaid: remainingAmt,
+      targetAmount: targetAmt,
+      schedulePrincipalPortion: sched.principal_portion,
+      scheduleMarginPortion: sched.margin_portion,
+      loanCostPrice: (loanData as any).cost_price,
+      loanMarkupAmount: (loanData as any).markup_amount,
+      loanTotalAmount: principalAmount,
+    });
+    const hasMarginSplit =
+      portions.marginPortion > 0 || Number(sched.margin_portion || 0) > 0;
+
+    // 3a. Update baris loan_schedules menjadi lunas
+    const { error: updateSchedErr } = await supabase
+      .from('loan_schedules')
+      .update({
+        paid_amount: targetAmt,
+        status: 'paid',
+      })
+      .eq('id', sched.id);
+
+    if (updateSchedErr) {
+      throw new Error(
+        updateSchedErr.message ||
+          `Gagal memperbarui status termin ke-${sched.period_number ?? '-'}.`
+      );
+    }
+
+    sched.paid_amount = targetAmt;
+    sched.status = 'paid';
+
+    // 3b. Catat entri pada loan_repayments
+    const repayPayload: Record<string, any> = {
+      loan_id: cleanLoanId,
+      schedule_id: sched.id,
+      amount_paid: remainingAmt,
+      payment_method: paymentMethod,
+      payment_date: `${effectiveDate}T08:00:00.000Z`,
+      notes: resolvedNotes,
+      transaction_date: effectiveDate,
+    };
+    if (ym) {
+      repayPayload.period_year = ym.year;
+      repayPayload.period_month = ym.month;
+    }
+    if (hasMarginSplit) {
+      repayPayload.principal_portion = portions.principalPortion;
+      repayPayload.margin_portion = portions.marginPortion;
+    }
+
+    const executeRepayInsert = async (payload: Record<string, any>) => {
+      const call: any = supabase.from('loan_repayments').insert([payload]);
+      if (call && typeof call.select === 'function') {
+        const sel = call.select('id');
+        if (sel && typeof sel.single === 'function') {
+          return await sel.single();
+        }
+        return await sel;
+      }
+      return await call;
+    };
+
+    let repayRes = await executeRepayInsert(repayPayload);
+    if (repayRes?.error && isMissingColumnError(repayRes.error)) {
+      const {
+        period_year: _py,
+        period_month: _pm,
+        transaction_date: _td,
+        payment_date: _pd,
+        ...withoutPeriodPayload
+      } = repayPayload;
+      repayRes = await executeRepayInsert(withoutPeriodPayload);
+
+      if (repayRes?.error && hasMarginSplit && isMissingColumnError(repayRes.error)) {
+        const {
+          principal_portion: _pp,
+          margin_portion: _mp,
+          ...legacyRepayPayload
+        } = withoutPeriodPayload;
+        repayRes = await executeRepayInsert(legacyRepayPayload);
+      }
+    }
+
+    if (repayRes?.error) {
+      throw new Error(
+        repayRes.error.message ||
+          `Gagal mencatat pembayaran angsuran termin ke-${sched.period_number ?? '-'}.`
+      );
+    }
+
+    const insertedRepayData = Array.isArray(repayRes?.data)
+      ? repayRes.data[0]
+      : repayRes?.data;
+    const insertedRepaymentId: string | null = insertedRepayData?.id
+      ? String(insertedRepayData.id)
+      : null;
+
+    // 3c. Catat mutasi kas masuk hanya jika Mode 1 (recordCashFlow === true)
+    if (recordCashFlow) {
+      const periodNum = sched.period_number ?? '-';
+      const methodSeg = paymentMethod ? ` [${paymentMethod}]` : '';
+      const cfDescription =
+        portions.marginPortion > 0
+          ? `Angsuran Pembiayaan Barang (${(loanData as any).item_description || (loanData as any).loan_number || 'Barang'}) Bln ke-${periodNum}${memberSeg ? ` — ${memberSeg}` : ''}${methodSeg} | Pokok: Rp ${formatRupiahPlain(portions.principalPortion)} | Margin: Rp ${formatRupiahPlain(portions.marginPortion)}`
+          : `Angsuran Pinjaman (${(loanData as any).loan_number || cleanLoanId}) Bln ke-${periodNum}${memberSeg ? ` — ${memberSeg}` : ''}${methodSeg}`;
+
+      const createdAtIso = new Date().toISOString();
+      const cfRefId = insertedRepaymentId || sched.id || cleanLoanId;
+      const cfTable: any = supabase.from('cash_flow');
+
+      if (cfTable && typeof cfTable.insert === 'function') {
+        let cfRes = await cfTable.insert([
+          {
+            direction: 'in',
+            amount: remainingAmt,
+            category: 'angsuran_pinjaman',
+            reference_id: cfRefId,
+            description: cfDescription,
+            transaction_date: effectiveDate,
+            created_at: createdAtIso,
+          },
+        ]);
+
+        if (cfRes?.error && isMissingColumnError(cfRes.error)) {
+          cfRes = await cfTable.insert([
+            {
+              direction: 'in',
+              amount: remainingAmt,
+              category: 'angsuran_pinjaman',
+              reference_id: cfRefId,
+              description: cfDescription,
+              created_at: createdAtIso,
+            },
+          ]);
+
+          if (cfRes?.error && isMissingColumnError(cfRes.error)) {
+            cfRes = await cfTable.insert([
+              {
+                direction: 'in',
+                amount: remainingAmt,
+                category: 'angsuran_pinjaman',
+                reference_id: cfRefId,
+                created_at: createdAtIso,
+              },
+            ]);
+          }
+        }
+
+        if (cfRes?.error) {
+          throw new Error(
+            cfRes.error.message ||
+              `Gagal mencatat arus kas masuk untuk termin ke-${periodNum}.`
+          );
+        }
+      }
+    }
+
+    details.push({
+      scheduleId: String(sched.id),
+      periodNumber: Number(sched.period_number || 0),
+      dueDate: String(sched.due_date || ''),
+      periodYear: ym?.year ?? null,
+      periodMonth: ym?.month ?? null,
+      effectiveDate,
+      settledAmount: remainingAmt,
+      repaymentId: insertedRepaymentId,
+    });
+    settledCount += 1;
+    totalAmount += remainingAmt;
+  }
+
+  // 4. Hitung ulang sisa pinjaman dan perbarui status pinjaman induk
+  const totalPaidAll = workingSchedules.reduce(
+    (sum: number, s: any) => sum + Math.round(Number(s.paid_amount || 0)),
+    0
+  );
+  const totalTargetAll = workingSchedules.reduce(
+    (sum: number, s: any) => sum + Math.round(Number(s.target_amount || 0)),
+    0
+  );
+  const effectivePrincipal = principalAmount > 0 ? principalAmount : totalTargetAll;
+  const sisaPinjaman = Math.max(0, effectivePrincipal - totalPaidAll);
+
+  const isLoanFullyPaid =
+    sisaPinjaman <= 0 ||
+    (workingSchedules.length > 0 &&
+      workingSchedules.every((s: any) => {
+        const sStatus = String(s.status || '').trim().toLowerCase();
+        const sPaid = Math.round(Number(s.paid_amount || 0));
+        const sTarget = Math.round(Number(s.target_amount || 0));
+        return sStatus === 'paid' || sPaid >= sTarget || Math.abs(sTarget - sPaid) <= 5;
+      }));
+
+  const newLoanStatus: 'paid_off' | 'active' = isLoanFullyPaid ? 'paid_off' : 'active';
+  const { error: updateLoanErr } = await supabase
+    .from('loans')
+    .update({
+      status: newLoanStatus,
+      sisa_pinjaman: sisaPinjaman,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', cleanLoanId);
+
+  if (updateLoanErr) {
+    const fallbackLoanStatus: 'completed' | 'active' = isLoanFullyPaid ? 'completed' : 'active';
+    await supabase
+      .from('loans')
+      .update({
+        status: fallbackLoanStatus,
+      })
+      .eq('id', cleanLoanId);
+  }
+
+  // 5. Auto-Detection status resign anggota (non-blocking)
+  try {
+    if (isLoanFullyPaid && (loanData as any)?.member_id) {
+      const { data: otherLoans } = await supabase
+        .from('loans')
+        .select('id')
+        .eq('member_id', (loanData as any).member_id)
+        .in('status', ['approved', 'active']);
+
+      if (!otherLoans || otherLoans.length === 0) {
+        const { data: memberData } = await supabase
+          .from('anggota')
+          .select('membership_status')
+          .eq('id', (loanData as any).member_id)
+          .single();
+        if (memberData && memberData.membership_status === 'PENDING_RESIGNED') {
+          await supabase
+            .from('anggota')
+            .update({ membership_status: 'READY_TO_RESIGN' })
+            .eq('id', (loanData as any).member_id);
+        }
+      }
+    }
+  } catch (resignErr) {
+    console.warn('Gagal memeriksa status pengunduran diri anggota setelah pelunasan massal:', resignErr);
+  }
+
+  // 6. Catat ringkasan audit log (non-blocking)
+  try {
+    const auditTable: any = supabase.from('audit_logs');
+    if (auditTable && typeof auditTable.insert === 'function') {
+      await auditTable.insert({
+        table_name: 'loans',
+        action: 'BULK_AUDIT_SETTLEMENT',
+        record_id: cleanLoanId,
+        entity_name: 'loans',
+        entity_id: cleanLoanId,
+        new_data: {
+          settled_count: settledCount,
+          total_amount: totalAmount,
+          is_loan_fully_paid: isLoanFullyPaid,
+          sisa_pinjaman: sisaPinjaman,
+          record_cash_flow: recordCashFlow,
+          payment_method: paymentMethod,
+          schedule_ids: details.map((d) => d.scheduleId),
+        },
+        notes: resolvedNotes,
+      });
+    }
+  } catch (auditErr) {
+    console.warn('Gagal mencatat BULK_AUDIT_SETTLEMENT ke audit_logs:', auditErr);
+  }
+
+  return {
+    settledCount,
+    totalAmount,
+    isLoanFullyPaid,
+    sisaPinjaman,
+    details,
+  };
+}
+
 export const loanService = {
   getActiveLoanTypes,
+  getActiveSameTypeLoanSummary,
   syncInitialLoanBalances,
+  bulkSettleLoanInstallments,
   async getLoanApplications(statusTab: LoanApplicationStatusTab = 'PENDING') {
     const buildQuery = (withGoodsColumns: boolean) => {
       const selectFields = withGoodsColumns
@@ -1164,6 +1824,7 @@ export const loanService = {
         planned_installment_amount,
         monthly_target,
         disbursed_at,
+        transaction_date,
         created_at,
         status,
         sisa_pinjaman,
@@ -1469,13 +2130,15 @@ export const loanService = {
       refinancedLoanId?: string | null;
       topupSettlementAmount?: number;
       replacedMonthlyInstallment?: number;
+      minAllowedDateIso?: string | null;
     },
     goodsOptions?: {
       financingScheme?: FinancingScheme;
       itemDescription?: string;
       costPrice?: number;
       markupAmount?: number;
-    }
+    },
+    transactionDate?: string
   ) {
     const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
     let effectiveAmount = Number(amount || 0);
@@ -1548,6 +2211,21 @@ export const loanService = {
       prefix: 'LN',
     });
 
+    const trimmedTxDate = typeof transactionDate === 'string' ? transactionDate.trim() : '';
+    const effectiveTransactionDate = isValidYmdString(trimmedTxDate)
+      ? trimmedTxDate
+      : formatDateYmd(new Date());
+
+    if (
+      topUpOptions?.minAllowedDateIso &&
+      isValidYmdString(topUpOptions.minAllowedDateIso) &&
+      effectiveTransactionDate < topUpOptions.minAllowedDateIso
+    ) {
+      throw new Error(
+        `Tanggal pengajuan/pencairan (${effectiveTransactionDate}) tidak boleh lebih awal dari batas periode tunggakan pertama pinjaman sejenis (${topUpOptions.minAllowedDateIso}).`
+      );
+    }
+
     const baseInsertPayload: Record<string, any> = {
       member_id: memberId,
       loan_type_id: targetLoanTypeId,
@@ -1558,6 +2236,7 @@ export const loanService = {
       tenor: tenor,
       monthly_target: monthlyTarget,
       notes: effectiveNotes,
+      transaction_date: effectiveTransactionDate,
       status: 'draft'
     };
 
@@ -1600,6 +2279,7 @@ export const loanService = {
           item_description: _id,
           cost_price: _cp,
           markup_amount: _ma,
+          transaction_date: _td,
           ...legacyPayload
         } = insertPayload;
         const fallbackRes = await supabase
@@ -1638,11 +2318,13 @@ export const loanService = {
       refinancedLoanId?: string | null;
       topupSettlementAmount?: number;
       replacedMonthlyInstallment?: number;
+      minAllowedDateIso?: string | null;
     };
     financingScheme?: FinancingScheme;
     itemDescription?: string;
     costPrice?: number;
     markupAmount?: number;
+    transactionDate?: string;
   }) {
     return this.applyLoan(
       params.memberId,
@@ -1659,25 +2341,21 @@ export const loanService = {
             costPrice: params.costPrice,
             markupAmount: params.markupAmount,
           }
-        : undefined
+        : undefined,
+      params.transactionDate
     );
   },
 
   async approveLoan(loanId: string, disbursedDate?: string): Promise<Loan> {
-    const todayDate =
-      disbursedDate && /^\d{4}-\d{2}-\d{2}$/.test(disbursedDate.trim())
-        ? disbursedDate.trim()
-        : formatDateYmd(new Date());
-
-    // 1. Ambil data pinjaman saat ini untuk membaca pokok pinjaman dan parameter tenor
+    // 1. Ambil data pinjaman saat ini untuk membaca pokok pinjaman, parameter tenor, dan tanggal pengajuan efektif
     let existingLoan: any = null;
     try {
       const loansFetchTable: any = supabase.from('loans');
       if (loansFetchTable && typeof loansFetchTable.select === 'function') {
         const runLoanFetch = async (withGoodsCols: boolean) => {
           const cols = withGoodsCols
-            ? 'id, loan_number, member_id, loan_type_id, refinanced_loan_id, topup_settlement_amount, principal_amount, amount, item_description, cost_price, markup_amount, notes, tenor, agreed_tenor_months, monthly_target, planned_installment_amount, status, loan_types:loan_type_id ( id, code, name, financing_scheme ), anggota:member_id ( nrp, nama )'
-            : 'id, loan_number, member_id, loan_type_id, refinanced_loan_id, topup_settlement_amount, principal_amount, amount, tenor, agreed_tenor_months, monthly_target, planned_installment_amount, status';
+            ? 'id, loan_number, member_id, loan_type_id, refinanced_loan_id, topup_settlement_amount, principal_amount, amount, item_description, cost_price, markup_amount, notes, tenor, agreed_tenor_months, monthly_target, planned_installment_amount, transaction_date, disbursed_at, status, loan_types:loan_type_id ( id, code, name, financing_scheme ), anggota:member_id ( nrp, nama )'
+            : 'id, loan_number, member_id, loan_type_id, refinanced_loan_id, topup_settlement_amount, principal_amount, amount, tenor, agreed_tenor_months, monthly_target, planned_installment_amount, disbursed_at, status';
           const fetchQuery = loansFetchTable.select(cols).eq('id', loanId);
           return typeof fetchQuery?.maybeSingle === 'function'
             ? await fetchQuery.maybeSingle()
@@ -1698,6 +2376,18 @@ export const loanService = {
       // Fallback jika environment mock tidak menyediakan select pada loans
     }
 
+    const normalizeYmdCandidate = (val: unknown): string | null => {
+      if (typeof val !== 'string') return null;
+      const candidate = val.trim().slice(0, 10);
+      return isValidYmdString(candidate) ? candidate : null;
+    };
+
+    const effectiveDate =
+      normalizeYmdCandidate(disbursedDate) ||
+      normalizeYmdCandidate(existingLoan?.transaction_date) ||
+      normalizeYmdCandidate(existingLoan?.disbursed_at) ||
+      formatDateYmd(new Date());
+
     const principalAmount = Number(existingLoan?.principal_amount) || Number(existingLoan?.amount) || 0;
 
     // 2. Perbarui status pinjaman ke 'active' dan isi disbursed_at serta transaction_date sesuai skema public.loans
@@ -1705,8 +2395,8 @@ export const loanService = {
       .from('loans')
       .update({
         status: 'active',
-        disbursed_at: todayDate,
-        transaction_date: todayDate,
+        disbursed_at: effectiveDate,
+        transaction_date: effectiveDate,
         sisa_pinjaman: principalAmount,
         updated_at: new Date().toISOString(),
       })
@@ -1719,7 +2409,7 @@ export const loanService = {
         .from('loans')
         .update({
           status: 'active',
-          disbursed_at: todayDate,
+          disbursed_at: effectiveDate,
           sisa_pinjaman: principalAmount,
           updated_at: new Date().toISOString(),
         })
@@ -1791,7 +2481,7 @@ export const loanService = {
         schedules = splitItems.map((item) => ({
           loan_id: targetLoanId,
           period_number: item.period_number,
-          due_date: buildMonthlyDueDate(todayDate, item.period_number),
+          due_date: buildMonthlyDueDate(effectiveDate, item.period_number),
           target_amount: item.target_amount,
           principal_portion: item.principal_portion,
           margin_portion: item.margin_portion,
@@ -1803,7 +2493,7 @@ export const loanService = {
           schedules.push({
             loan_id: targetLoanId,
             period_number: period,
-            due_date: buildMonthlyDueDate(todayDate, period),
+            due_date: buildMonthlyDueDate(effectiveDate, period),
             target_amount: monthlyInstallment,
             paid_amount: 0,
             status: 'unpaid',
@@ -1957,7 +2647,7 @@ export const loanService = {
               amount_paid: settlementAmt,
               payment_method: 'TOPUP_COMPENSATION',
               payment_date: new Date().toISOString(),
-              transaction_date: todayDate,
+              transaction_date: effectiveDate,
               receipt_number: topupReceiptNo,
               notes: `Pelunasan otomatis s/d angsuran terakhir melalui pinjaman baru ${newLoanNumber}`,
             };
@@ -2140,7 +2830,7 @@ export const loanService = {
               category: cfCategory,
               reference_id: targetLoanId,
               description: cfDescription,
-              transaction_date: todayDate,
+              transaction_date: effectiveDate,
               created_at: createdAtIso,
             }]);
             if (cfRes?.error && isMissingColumnError(cfRes.error)) {
@@ -2192,7 +2882,8 @@ export const loanService = {
           new_data: {
             id: targetLoanId,
             status: 'active',
-            disbursed_at: todayDate,
+            disbursed_at: effectiveDate,
+            transaction_date: effectiveDate,
             sisa_pinjaman: finalPrincipal,
             tenor,
             monthly_target: monthlyInstallment,
@@ -2204,7 +2895,7 @@ export const loanService = {
                 }
               : {}),
           },
-          notes: `Pengajuan pinjaman disetujui dan diaktifkan (${todayDate})`,
+          notes: `Pengajuan pinjaman disetujui dan diaktifkan (${effectiveDate})`,
         });
         if (auditRes?.error) {
           console.warn('Gagal mencatat APPROVE ke audit_logs:', auditRes.error);

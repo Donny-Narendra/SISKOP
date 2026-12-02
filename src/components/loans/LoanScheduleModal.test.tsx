@@ -245,8 +245,8 @@ describe('LoanScheduleModal Component Tests', () => {
     });
   });
 
-  describe('Quick Actions Toolbar & Status Legend', () => {
-    it('renders quick action buttons and status legend labels', () => {
+  describe('Status Legend & Hidden Quick Actions Toolbar', () => {
+    it('hides quick action buttons and retains status legend labels', () => {
       const html = renderToStaticMarkup(
         <LoanScheduleModal
           loanId="loan-123"
@@ -257,9 +257,10 @@ describe('LoanScheduleModal Component Tests', () => {
         />
       );
 
-      expect(html).toContain('Centang Semua s/d Bulan Ini');
+      expect(html).not.toContain('Aksi Cepat:');
+      expect(html).not.toContain('Centang Semua s/d Bulan Ini');
       expect(html).not.toContain('Cocokkan Otomatis dengan Saldo Terangsur');
-      expect(html).toContain('Batal Centang Semua');
+      expect(html).not.toContain('Batal Centang Semua');
 
       // Status Legend
       expect(html).toContain('Lunas');
@@ -323,6 +324,35 @@ describe('LoanScheduleModal Component Tests', () => {
       // History buttons exist
       expect(html).toContain('data-testid="history-btn-period-1"');
       expect(html).toContain('data-testid="history-btn-period-4"');
+
+      // Uncheck-only copy and footer guidance
+      expect(html).toContain('Klik centang untuk batal bayar');
+      expect(html).not.toContain('Centang jika lunas');
+      expect(html).toContain('Checkbox hanya digunakan untuk membatalkan status lunas yang sudah tercatat.');
+      expect(html).toContain('Centang Semua s/d Bulan Tertentu');
+
+      // Paid checkboxes (1, 2, 3) are checked and enabled; unpaid/partial/projected (4, 5, 6) are unchecked and disabled
+      const getCheckboxTag = (periodNum: number): string => {
+        const match = html.match(
+          new RegExp(`<input[^>]*data-testid="checkbox-period-${periodNum}"[^>]*>`)
+        );
+        return match ? match[0] : '';
+      };
+
+      for (const paidPeriod of [1, 2, 3]) {
+        const tag = getCheckboxTag(paidPeriod);
+        expect(tag).toContain('checked=""');
+        expect(tag).not.toContain('disabled=""');
+      }
+
+      for (const unpaidPeriod of [4, 5, 6]) {
+        const tag = getCheckboxTag(unpaidPeriod);
+        expect(tag).not.toContain('checked=""');
+        expect(tag).toContain('disabled=""');
+        expect(tag).toContain('cursor-not-allowed');
+        expect(tag).toContain('opacity-50');
+        expect(tag).toContain('Centang Semua s/d Bulan Tertentu');
+      }
     });
   });
 

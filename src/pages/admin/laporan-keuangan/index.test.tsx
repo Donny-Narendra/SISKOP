@@ -23,6 +23,9 @@ import LaporanKeuangan, {
   filterShuRowsBySource,
   resolvePriorMonthlyClosingPeriod,
   fetchApprovedMonthlyClosingForPriorMonth,
+  computeMemberSavingsLiabilityAsOf,
+  computeInventoryAssetSummary,
+  computeCompactBalanceSummary,
   type CashFlowTransaction,
   type ShuReferenceRow,
 } from './index';
@@ -6559,5 +6562,294 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
         (supabase.from as any).mockImplementation(defaultFromImpl);
       }
     }
+  });
+
+  it('computes member savings liability up to endDate including deposits, withdrawals, and legacy fallback', () => {
+    const txs = [
+      {
+        id: 'tx-1',
+        member_deposit_id: 'md-1',
+        transaction_type: 'deposit',
+        amount: 5000000,
+        for_year: 2026,
+        for_month: 11,
+        transaction_date: '2026-11-10',
+      },
+      {
+        id: 'tx-2',
+        member_deposit_id: 'md-2',
+        transaction_type: 'deposit',
+        amount: 4500000,
+        for_year: 2026,
+        for_month: 12,
+        transaction_date: '2026-12-05',
+      },
+      {
+        id: 'tx-3',
+        member_deposit_id: 'md-1',
+        transaction_type: 'withdrawal',
+        amount: 500000,
+        transaction_date: '2026-12-20',
+      },
+      {
+        id: 'tx-4',
+        member_deposit_id: 'md-2',
+        transaction_type: 'deposit',
+        amount: 1000000,
+        for_year: 2027,
+        for_month: 1,
+        transaction_date: '2027-01-05',
+      },
+      {
+        id: 'tx-5',
+        member_deposit_id: 'md-1',
+        transaction_type: 'termination',
+        amount: 200000,
+        transaction_date: '2027-01-10',
+      },
+    ];
+    const memberDeposits = [
+      { id: 'md-1', balance: 4500000, created_at: '2026-01-01T00:00:00Z' },
+      { id: 'md-2', balance: 4500000, created_at: '2026-01-01T00:00:00Z' },
+      { id: 'md-legacy', balance: 250000, created_at: '2026-06-01T00:00:00Z' },
+      { id: 'md-future', balance: 999000, created_at: '2027-02-01T00:00:00Z' },
+    ];
+
+    const summary = computeMemberSavingsLiabilityAsOf(txs, '2026-12-31', memberDeposits);
+    expect(summary.totalDepositsIn).toBe(5000000 + 4500000 + 250000);
+    expect(summary.totalWithdrawalsOut).toBe(500000);
+    expect(summary.totalMemberSavings).toBe(9250000);
+  });
+
+  it('computes inventory asset valuation (stock * buy_price) only for active stocked products', () => {
+    const summary = computeInventoryAssetSummary([
+      { id: 'p1', stock: 10, buy_price: 15000, is_active: true },
+      { id: 'p2', stock: 5, buy_price: 20000, is_active: null },
+      { id: 'p3', stock: 8, buy_price: 50000, is_active: false }, // inactive ignored
+      { id: 'p4', stock: 0, buy_price: 30000, is_active: true }, // zero stock ignored
+      { id: 'p5', stock: -2, buy_price: 10000, is_active: true }, // negative stock ignored
+      { id: 'p6', stock: 3, buy_price: 0, is_active: true }, // counted in SKU/units, 0 valuation
+    ]);
+
+    expect(summary.totalInventoryAssetValue).toBe(10 * 15000 + 5 * 20000);
+    expect(summary.activeSkuCount).toBe(3);
+    expect(summary.totalStockUnits).toBe(18);
+  });
+
+  it('computes compact balance sheet summary with balanced Aktiva = Passiva breakdown (including benchmark, supplier debt, and negative equity)', () => {
+    const benchmarkSummary = computeCompactBalanceSummary({
+      netCashBalance: 100000000,
+      totalLoanReceivable: 500000000,
+      totalStoreCreditReceivable: 196073,
+      totalInventoryAssetValue: 869000000,
+      totalMemberSavings: 3650000,
+      unpaidSupplierDebt: 0,
+      currentPeriodNetShu: 9734,
+    });
+    expect(benchmarkSummary.totalCurrentAssets).toBe(1469196073);
+    expect(benchmarkSummary.totalMemberSavings).toBe(3650000);
+    expect(benchmarkSummary.unpaidSupplierDebt).toBe(0);
+    expect(benchmarkSummary.totalLiabilities).toBe(3650000);
+    expect(benchmarkSummary.currentPeriodNetShu).toBe(9734);
+    expect(benchmarkSummary.initialCapitalAndReserves).toBe(1465536339);
+    expect(benchmarkSummary.totalEquity).toBe(1465546073);
+    expect(benchmarkSummary.totalPassiva).toBe(1469196073);
+    expect(benchmarkSummary.isBalanced).toBe(true);
+    expect(benchmarkSummary.totalCurrentAssets).toBe(benchmarkSummary.totalPassiva);
+
+    const supplierDebtSummary = computeCompactBalanceSummary({
+      netCashBalance: 3591000,
+      totalLoanReceivable: 7000000,
+      totalStoreCreditReceivable: 18000,
+      totalInventoryAssetValue: 1250000,
+      totalMemberSavings: 9500000,
+      unpaidSupplierDebt: 450000,
+      currentPeriodNetShu: 350000,
+    });
+    expect(supplierDebtSummary.totalCurrentAssets).toBe(11859000);
+    expect(supplierDebtSummary.totalLiabilities).toBe(9950000);
+    expect(supplierDebtSummary.initialCapitalAndReserves).toBe(1559000);
+    expect(supplierDebtSummary.totalEquity).toBe(1909000);
+    expect(supplierDebtSummary.totalPassiva).toBe(11859000);
+    expect(supplierDebtSummary.isBalanced).toBe(true);
+    expect(supplierDebtSummary.netAssetVsSavingsDiff).toBe(2359000);
+
+    const deficitSummary = computeCompactBalanceSummary({
+      netCashBalance: 1000000,
+      totalLoanReceivable: 2000000,
+      totalStoreCreditReceivable: 0,
+      totalMemberSavings: 4500000,
+      unpaidSupplierDebt: 0,
+      currentPeriodNetShu: 0,
+    });
+    expect(deficitSummary.totalInventoryAssetValue).toBe(0);
+    expect(deficitSummary.totalCurrentAssets).toBe(3000000);
+    expect(deficitSummary.initialCapitalAndReserves).toBe(-1500000);
+    expect(deficitSummary.totalEquity).toBe(-1500000);
+    expect(deficitSummary.totalPassiva).toBe(3000000);
+    expect(deficitSummary.isBalanced).toBe(true);
+    expect(deficitSummary.netAssetVsSavingsDiff).toBe(-1500000);
+  });
+
+  it('renders Rekap Posisi Neraca Lancar panel as balanced two-sided Aktiva vs Passiva layout with positive and negative equity states', () => {
+    const balancedHtml = renderToStaticMarkup(
+      <LaporanKeuangan
+        initialActiveTab="cashflow"
+        initialStartDate="2026-12-01"
+        initialEndDate="2026-12-31"
+        initialCashFlowData={{
+          openingBalance: 0,
+          inflowTotal: 100000000,
+          outflowTotal: 0,
+          netCashflow: 100000000,
+          closingBalance: 100000000,
+          transactions: [],
+        }}
+        initialLoanReceivableSummary={{
+          totalLoanReceivable: 500000000,
+          activeBorrowersCount: 10,
+          activeLoanCount: 10,
+        }}
+        initialStoreCreditSummary={{
+          totalOutstandingReceivable: 196073,
+          activeDebtorsCount: 2,
+          totalCreditSales: 196073,
+          totalRepaid: 0,
+        }}
+        initialInventoryAssetSummary={{
+          totalInventoryAssetValue: 869000000,
+          activeSkuCount: 14,
+          totalStockUnits: 120,
+        }}
+        initialMemberSavingsSummary={{
+          totalMemberSavings: 3650000,
+          totalDepositsIn: 3650000,
+          totalWithdrawalsOut: 0,
+        }}
+        initialShuData={{
+          grossSales: 500000,
+          cogs: 490266,
+          grossProfit: 9734,
+          goodsFinancingMargin: 0,
+          opex: 0,
+          estimatedShu: 9734,
+          marginPercentage: 1.9,
+          marginPerKategori: [],
+          shuReferenceRows: [],
+        }}
+      />
+    );
+
+    expect(balancedHtml).toContain('data-testid="compact-balance-sheet-panel"');
+    expect(balancedHtml).toContain('Rekap Posisi Neraca Lancar');
+    expect(balancedHtml).toContain('per 31/12/2026');
+    expect(balancedHtml).toContain('BALANCE • Aktiva = Passiva');
+    expect(balancedHtml).toContain('SISI AKTIVA (Harta Lancar)');
+    expect(balancedHtml).toContain('Kas Bersih Brankas');
+    expect(balancedHtml).toContain('Rp 100.000.000');
+    expect(balancedHtml).toContain('Piutang Pinjaman Anggota');
+    expect(balancedHtml).toContain('Rp 500.000.000');
+    expect(balancedHtml).toContain('Piutang Bon Toko');
+    expect(balancedHtml).toContain('Rp 196.073');
+    expect(balancedHtml).toContain('Persediaan Stok Barang');
+    expect(balancedHtml).toContain('Rp 869.000.000');
+    expect(balancedHtml).toContain('14 SKU tersedia (120 unit)');
+    expect(balancedHtml).toContain('href="/admin/produk"');
+    expect(balancedHtml).toContain('TOTAL AKTIVA');
+    expect(balancedHtml).toContain('Rp 1.469.196.073');
+    expect(balancedHtml).toContain('SISI PASSIVA (Kewajiban &amp; Ekuitas Modal)');
+    expect(balancedHtml).toContain('A. Kewajiban / Hutang');
+    expect(balancedHtml).toContain('Kewajiban Simpanan Anggota');
+    expect(balancedHtml).toContain('Rp 3.650.000');
+    expect(balancedHtml).toContain('Hutang Dagang Supplier');
+    expect(balancedHtml).toContain('Rp 0');
+    expect(balancedHtml).toContain('B. Modal &amp; Ekuitas Koperasi');
+    expect(balancedHtml).toContain('Modal Awal &amp; Cadangan Koperasi');
+    expect(balancedHtml).toContain('Rp 1.465.536.339');
+    expect(balancedHtml).toContain('SHU Tahun Berjalan');
+    expect(balancedHtml).toContain('Rp 9.734');
+    expect(balancedHtml).toContain('TOTAL PASSIVA');
+    expect(balancedHtml).toContain('data-testid="info-tooltip-neraca-ringkas"');
+
+    const negativeEquityHtml = renderToStaticMarkup(
+      <LaporanKeuangan
+        initialActiveTab="cashflow"
+        initialStartDate="2026-12-01"
+        initialEndDate="2026-12-31"
+        initialCashFlowData={{
+          openingBalance: 0,
+          inflowTotal: 1000000,
+          outflowTotal: 0,
+          netCashflow: 1000000,
+          closingBalance: 1000000,
+          transactions: [],
+        }}
+        initialLoanReceivableSummary={{
+          totalLoanReceivable: 2000000,
+          activeBorrowersCount: 1,
+          activeLoanCount: 1,
+        }}
+        initialStoreCreditSummary={{
+          totalOutstandingReceivable: 0,
+          activeDebtorsCount: 0,
+          totalCreditSales: 0,
+          totalRepaid: 0,
+        }}
+        initialInventoryAssetSummary={{
+          totalInventoryAssetValue: 0,
+          activeSkuCount: 0,
+          totalStockUnits: 0,
+        }}
+        initialMemberSavingsSummary={{
+          totalMemberSavings: 4500000,
+          totalDepositsIn: 4500000,
+          totalWithdrawalsOut: 0,
+        }}
+      />
+    );
+
+    expect(negativeEquityHtml).toContain('BALANCE • Aktiva = Passiva');
+    expect(negativeEquityHtml).toContain('Rp 3.000.000');
+    expect(negativeEquityHtml).toContain('- Rp 1.500.000');
+    expect(negativeEquityHtml).toContain('text-rose-700');
+  });
+
+  it('appends balanced Aktiva = Passiva breakdown rows in buildCashFlowExportSheetRows when balanceSummary is provided', () => {
+    const balanceSummary = computeCompactBalanceSummary({
+      netCashBalance: 3591000,
+      totalLoanReceivable: 7000000,
+      totalStoreCreditReceivable: 18000,
+      totalInventoryAssetValue: 1250000,
+      totalMemberSavings: 9500000,
+      unpaidSupplierDebt: 0,
+      currentPeriodNetShu: 359000,
+    });
+
+    const rows = buildCashFlowExportSheetRows({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      transactions: [],
+      inflowTotal: 3591000,
+      outflowTotal: 0,
+      netCashflow: 3591000,
+      balanceSummary,
+    });
+
+    expect(rows).toContainEqual([
+      'REKAP POSISI NERACA LANCAR (PER 31/12/2026)',
+      'STATUS: BALANCE (Aktiva = Passiva)',
+    ]);
+    expect(rows).toContainEqual(['Kas Bersih Brankas', 3591000]);
+    expect(rows).toContainEqual(['Piutang Pinjaman Anggota', 7000000]);
+    expect(rows).toContainEqual(['Piutang Bon Toko', 18000]);
+    expect(rows).toContainEqual(['Persediaan Stok Barang (Stok × Harga Beli)', 1250000]);
+    expect(rows).toContainEqual(['TOTAL AKTIVA', 11859000]);
+    expect(rows).toContainEqual(['A. Kewajiban / Hutang', 9500000]);
+    expect(rows).toContainEqual(['  - Kewajiban Simpanan Anggota', 9500000]);
+    expect(rows).toContainEqual(['  - Hutang Dagang Supplier', 0]);
+    expect(rows).toContainEqual(['B. Modal & Ekuitas Koperasi', 2359000]);
+    expect(rows).toContainEqual(['  - Modal Awal & Cadangan Koperasi (Cut-Off)', 2000000]);
+    expect(rows).toContainEqual(['  - SHU Tahun Berjalan', 359000]);
+    expect(rows).toContainEqual(['TOTAL PASSIVA', 11859000]);
   });
 });

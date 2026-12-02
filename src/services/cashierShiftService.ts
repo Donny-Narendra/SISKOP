@@ -8,6 +8,11 @@ export interface CashierShift {
   closed_at?: string | null;
   initial_cash: number;
   cash_sales: number;
+  deposit_sales?: number;
+  credit_sales?: number;
+  non_cash_sales?: number;
+  total_sales?: number;
+  transaction_count?: number;
   expected_cash: number;
   actual_cash: number;
   difference: number;
@@ -518,13 +523,13 @@ export async function getShiftSalesSummary(
   let transactionCount = 0;
 
   for (const s of validSales) {
-    const d = sanitizeNumber(s.paid_deposit);
-    const cr = sanitizeNumber(s.paid_credit);
-    const tot = sanitizeNumber(s.total_amount, sanitizeNumber(s.paid_cash) + d + cr);
+    const d = Math.max(0, sanitizeNumber(s.paid_deposit));
+    const cr = Math.max(0, sanitizeNumber(s.paid_credit));
+    const tot = Math.max(0, sanitizeNumber(s.total_amount, sanitizeNumber(s.paid_cash) + d + cr));
     const nonCash = d + cr;
     const maxCashPortion = Math.max(0, tot - nonCash);
 
-    let c = sanitizeNumber(s.paid_cash);
+    let c = Math.max(0, sanitizeNumber(s.paid_cash));
 
     // Jika paid_cash > 0, uang fisik yang masuk ke kasir adalah nominal belanja tunai riil (setelah dipotong kembalian)
     if (c > 0) {
@@ -627,6 +632,11 @@ export async function closeShift(payload: CloseShiftPayload): Promise<CashierShi
 
   shift.closed_at = closedAt;
   shift.cash_sales = cashSales;
+  shift.deposit_sales = summary.depositSales ?? 0;
+  shift.credit_sales = summary.creditSales ?? 0;
+  shift.non_cash_sales = summary.nonCashSales;
+  shift.total_sales = summary.totalSales;
+  shift.transaction_count = summary.transactionCount;
   shift.expected_cash = expectedCash;
   shift.actual_cash = actualCash;
   shift.difference = difference;

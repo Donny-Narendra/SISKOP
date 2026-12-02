@@ -1,7 +1,15 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import PengajuanPinjaman, { SimulationPanel, formatCurrency, calculateAvailableTenors, submitLoanApplication } from './PengajuanPinjaman';
+import PengajuanPinjaman, {
+  SimulationPanel,
+  formatCurrency,
+  calculateAvailableTenors,
+  submitLoanApplication,
+  getTodayLocalIso,
+  isBackdatedLoanDate,
+  computeInstallmentScheduleRange,
+} from './PengajuanPinjaman';
 import { loanService, MIN_REMAINING_THP } from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
 
@@ -1320,6 +1328,220 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
 
       expect(html).toContain('Pengajuan ditolak:');
       expect(html).toContain('melebihi batas usia maksimal 58 tahun');
+      expect(html).toMatch(/<button[^>]*disabled=""[^>]*>\s*<svg[^>]*>.*?<\/svg>\s*Ajukan Pinjaman/s);
+    });
+  });
+
+  describe('Effective Application / Disbursement Date (Default Today & Backdate Audit)', () => {
+    it('defaults loanDate input to local today YYYY-MM-DD when initialLoanDate is not passed', () => {
+      const html = renderToStaticMarkup(<PengajuanPinjaman />);
+      const todayIso = getTodayLocalIso();
+      expect(html).toContain('data-testid="input-loan-date"');
+      expect(html).toContain(`value="${todayIso}"`);
+      expect(html).not.toContain('data-testid="badge-backdate-audit"');
+    });
+
+    it('computes installment schedule range starting month + 1 (e.g. 2026-01-15 tenor 12 -> Februari 2026 to Januari 2027)', () => {
+      const range = computeInstallmentScheduleRange('2026-01-15', 12);
+      expect(range).toEqual({
+        firstMonthLabel: 'Februari 2026',
+        lastMonthLabel: 'Januari 2027',
+      });
+      expect(isBackdatedLoanDate('2026-01-15', new Date(2026, 11, 1))).toBe(true);
+      expect(isBackdatedLoanDate('2026-12-01', new Date(2026, 11, 1))).toBe(false);
+    });
+
+    it('renders backdate audit badge and installment start/end preview when initialLoanDate is in a past month', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '11111', nama: 'Sertu Bambang' }]}
+          initialLoanTypes={[
+            {
+              id: 'lt-brg',
+              code: 'PEMBIAYAAN_BARANG',
+              name: 'Pembiayaan Barang',
+              max_duration_months: 24,
+              is_active: true,
+              financing_scheme: 'GOODS_MARKUP',
+            },
+          ]}
+          initialSelectedLoanTypeId="lt-brg"
+          initialItemDescription="Laptop"
+          initialCostPrice={6000000}
+          initialMarkupAmount={600000}
+          initialTenor={12}
+          initialLoanDate="2026-01-15"
+          initialThpData={{
+            master_thp: 8000000,
+            active_installments: 0,
+            savings_deduction: 200000,
+            remaining_thp: 7800000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="badge-backdate-audit"');
+      expect(html).toContain('Mode Pendataan Susulan / Audit:');
+      expect(html).toContain('Februari 2026');
+      expect(html).toContain('Januari 2027');
+    });
+
+    it('submitLoanApplication forwards transactionDate when provided', async () => {
+      const spyApplyLoan = vi.spyOn(loanService, 'applyLoan').mockResolvedValueOnce({
+        id: 'loan-backdate-1',
+        loan_number: 'LN2601-0001',
+        status: 'draft',
+        transaction_date: '2026-01-15',
+      } as any);
+
+      const result = await submitLoanApplication(
+        'm-1',
+        'Pembiayaan Barang Audit',
+        6600000,
+        12,
+        'lt-brg',
+        24,
+        MIN_REMAINING_THP,
+        undefined,
+        {
+          financingScheme: 'GOODS_MARKUP',
+          itemDescription: 'Kulkas',
+          costPrice: 6000000,
+          markupAmount: 600000,
+        },
+        '2026-01-15'
+      );
+
+      expect(spyApplyLoan).toHaveBeenCalledWith(
+        'm-1',
+        'Pembiayaan Barang Audit',
+        6600000,
+        12,
+        'lt-brg',
+        MIN_REMAINING_THP,
+        undefined,
+        {
+          financingScheme: 'GOODS_MARKUP',
+          itemDescription: 'Kulkas',
+          costPrice: 6000000,
+          markupAmount: 600000,
+        },
+        '2026-01-15'
+      );
+      expect(result.id).toBe('loan-backdate-1');
+    });
+  });
+
+  describe('Top-Up Date Floor & Active Same-Type Alert', () => {
+    const loanTypes: LoanType[] = [
+      {
+        id: 'lt-reg',
+        code: 'REGULER',
+        name: 'Pinjaman Reguler',
+        max_duration_months: 12,
+        is_active: true,
+      },
+    ];
+
+    const sameTypeLoanWithFloor = [
+      {
+        id: 'loan-reg-old',
+        loanNumber: 'LN2601-0010',
+        loanTypeId: 'lt-reg',
+        typeName: 'Pinjaman Reguler',
+        tenor: 12,
+        monthlyInstallment: 500000,
+        remainingPrincipal: 1500000,
+        unpaidCount: 3,
+        earliestUnpaidPeriodLabel: 'Oktober 2026',
+        minAllowedDateIso: '2026-10-01',
+        minAllowedDateLabel: '01 Oktober 2026',
+      },
+    ];
+
+    it('sets min="2026-10-01" on loan date input and shows date floor notice and active loan alert', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '11111', nama: 'Sertu Bambang' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-reg"
+          initialPurpose="Top-Up Reguler"
+          initialAmount={5000000}
+          initialTenor={10}
+          initialLoanDate="2026-10-05"
+          initialActiveLoanBreakdown={sameTypeLoanWithFloor}
+          initialThpData={{
+            master_thp: 6000000,
+            active_installments: 500000,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 5300000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="input-loan-date"');
+      expect(html).toContain('min="2026-10-01"');
+      expect(html).toContain('data-testid="loan-date-floor-notice"');
+      expect(html).toContain('Oktober 2026');
+      expect(html).toContain('01 Oktober 2026');
+      expect(html).toContain('data-testid="same-type-active-loan-alert"');
+      expect(html).toContain('3 termin tersisa');
+      expect(html).toContain('3 termin');
+    });
+
+    it('omits min attribute on loan date input when there is no active same-type loan', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '11111', nama: 'Sertu Bambang' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-reg"
+          initialPurpose="Pinjaman Audit"
+          initialAmount={5000000}
+          initialTenor={10}
+          initialLoanDate="2026-01-15"
+          initialActiveLoanBreakdown={[]}
+          initialThpData={{
+            master_thp: 6000000,
+            active_installments: 0,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 5800000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="input-loan-date"');
+      expect(html).not.toMatch(/<input[^>]*data-testid="input-loan-date"[^>]*\bmin="/);
+      expect(html).not.toContain('data-testid="loan-date-floor-notice"');
+    });
+
+    it('disables submit button when initialLoanDate is earlier than minAllowedDateIso', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '11111', nama: 'Sertu Bambang' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-reg"
+          initialPurpose="Top-Up Reguler"
+          initialAmount={5000000}
+          initialTenor={10}
+          initialLoanDate="2026-09-15"
+          initialActiveLoanBreakdown={sameTypeLoanWithFloor}
+          initialThpData={{
+            master_thp: 6000000,
+            active_installments: 500000,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 5300000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="loan-date-floor-error"');
       expect(html).toMatch(/<button[^>]*disabled=""[^>]*>\s*<svg[^>]*>.*?<\/svg>\s*Ajukan Pinjaman/s);
     });
   });

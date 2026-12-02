@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   calculateShuAllocation,
+  computeAnnualShuLiquidityFromRows,
   computeYearEndPreview,
   createDefaultRatSettings,
   distributeMemberShuRows,
   executeYearEndClosing,
+  getAnnualShuLiquidityBreakdown,
   getFiscalYearClosing,
   recalculatePreviewWithSettings,
   validateRatSettings,
@@ -826,5 +828,199 @@ describe('yearEndClosingService — Preview & 1-Click Execution Integration', ()
     expect(budi.totalTransactionContribution).toBe(5_250_000);
     expect(ani.totalSavingsContribution).toBe(18_000_000);
     expect(ani.totalTransactionContribution).toBe(3_250_000);
+  });
+});
+
+describe('yearEndClosingService — SHU Liquidity Breakdown (Store Credit Deferred Margin)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('computes unpaid store credit balance and deferred gross margin for unpaid bon toko (Rp 18.000 nota, HPP Rp 16.050 => margin Rp 1.950)', () => {
+    const result = computeAnnualShuLiquidityFromRows({
+      fiscalYear: 2026,
+      sales: [
+        {
+          id: 'sale-bon-1',
+          member_id: 'm-1',
+          total_amount: 18_000,
+          paid_credit: 18_000,
+          sale_status: 'completed',
+          transaction_date: '2026-06-15',
+        },
+      ],
+      saleItems: [
+        {
+          sale_id: 'sale-bon-1',
+          product_id: 'prod-1',
+          quantity: 1,
+          buy_price: 16_050,
+        },
+      ],
+      products: [{ id: 'prod-1', buy_price: 16_050 }],
+      storeCreditPayments: [],
+    });
+
+    expect(result.unpaidStoreCreditBalance).toBe(18_000);
+    expect(result.deferredStoreCreditMargin).toBe(1_950);
+    expect(result.activeStoreCreditCount).toBe(1);
+    expect(result.activeDebtorCount).toBe(1);
+  });
+
+  it('scales deferred margin proportionally for partial payments and returns 0 when fully paid', () => {
+    const baseInput = {
+      fiscalYear: 2026,
+      sales: [
+        {
+          id: 'sale-bon-1',
+          member_id: 'm-1',
+          total_amount: 20_000,
+          paid_credit: 20_000,
+          sale_status: 'completed',
+          created_at: '2026-05-10T10:00:00Z',
+        },
+      ],
+      saleItems: [{ sale_id: 'sale-bon-1', product_id: 'prod-1', qty: 2 }],
+      products: [{ id: 'prod-1', buy_price: 8_000 }], // HPP 16.000, gross margin 4.000
+    };
+
+    const partial = computeAnnualShuLiquidityFromRows({
+      ...baseInput,
+      storeCreditPayments: [
+        { id: 'pay-1', sale_id: 'sale-bon-1', amount: 10_000, payment_date: '2026-06-01' },
+      ],
+    });
+    expect(partial.unpaidStoreCreditBalance).toBe(10_000);
+    expect(partial.deferredStoreCreditMargin).toBe(2_000);
+    expect(partial.activeStoreCreditCount).toBe(1);
+
+    const paidOff = computeAnnualShuLiquidityFromRows({
+      ...baseInput,
+      storeCreditPayments: [
+        { id: 'pay-1', sale_id: 'sale-bon-1', amount: 20_000, payment_date: '2026-06-01' },
+      ],
+    });
+    expect(paidOff.unpaidStoreCreditBalance).toBe(0);
+    expect(paidOff.deferredStoreCreditMargin).toBe(0);
+    expect(paidOff.activeStoreCreditCount).toBe(0);
+    expect(paidOff.activeDebtorCount).toBe(0);
+  });
+
+  it('fetches and calculates getAnnualShuLiquidityBreakdown from Supabase tables', async () => {
+    const fromMock = supabase.from as unknown as ReturnType<typeof vi.fn>;
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'sales') {
+        return createChain({
+          data: [
+            {
+              id: 's-1',
+              member_id: 'm-1',
+              total_amount: 18_000,
+              paid_credit: 18_000,
+              sale_status: 'completed',
+              transaction_date: '2026-08-12',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'sale_items') {
+        return createChain({
+          data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 1 }],
+          error: null,
+        });
+      }
+      if (table === 'products') {
+        return createChain({
+          data: [{ id: 'p-1', buy_price: 16_050 }],
+          error: null,
+        });
+      }
+      if (table === 'store_credit_payments') {
+        return createChain({ data: [], error: null });
+      }
+      return createChain({ data: [], error: null });
+    });
+
+    const breakdown = await getAnnualShuLiquidityBreakdown(2026);
+    expect(breakdown).toEqual({
+      fiscalYear: 2026,
+      unpaidStoreCreditBalance: 18_000,
+      deferredStoreCreditMargin: 1_950,
+      activeStoreCreditCount: 1,
+      activeDebtorCount: 1,
+    });
+  });
+
+  it('recalculates member SHU pools using realizedCashShu when shu_distribution_basis is REALIZED_CASH', () => {
+    const basePreview: YearEndClosingPreview = {
+      fiscalYear: 2026,
+      closingDate: '2026-12-31',
+      openingNextYearDate: '2027-01-01',
+      isClosed: false,
+      closingRecord: null,
+      closingCashBalance: 50_000,
+      postShuCashBalance: 50_000,
+      closingLoanReceivable: 0,
+      closingStoreReceivable: 18_000,
+      closingMemberSavings: 100_000,
+      postShuMemberSavings: 100_000,
+      grossSales: 50_000,
+      cogs: 40_266,
+      grossProfit: 9_734,
+      goodsFinancingMargin: 0,
+      opex: 0,
+      netShuAmount: 9_734,
+      deferredStoreCreditMargin: 1_950,
+      unpaidStoreCreditBalance: 18_000,
+      activeStoreCreditCount: 1,
+      activeDebtorCount: 1,
+      reserveFundAmount: 0,
+      memberBorrowerPool: 0,
+      memberDepositorPool: 0,
+      managementFundAmount: 0,
+      employeeFundAmount: 0,
+      socialFundAmount: 0,
+      educationFundAmount: 0,
+      otherFundAmount: 0,
+      memberShuTotal: 0,
+      jasaUsahaPool: 0,
+      jasaModalPool: 0,
+      totalDistributedToMembers: 0,
+      totalAllMembersSavings: 100_000,
+      totalAllMembersTransactions: 50_000,
+      memberRows: [
+        {
+          memberId: 'm-1',
+          nrp: '001',
+          nama: 'Budi',
+          totalSavingsContribution: 100_000,
+          totalTransactionContribution: 50_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+      ],
+    };
+
+    const accrualRecalc = recalculatePreviewWithSettings(basePreview, {
+      ...createDefaultRatSettings(2026),
+      shu_distribution_basis: 'ACCRUAL',
+    });
+    expect(accrualRecalc.realizedCashShu).toBe(7_784);
+    expect(accrualRecalc.distributableShuBase).toBe(9_734);
+    expect(accrualRecalc.shuDistributionBasis).toBe('ACCRUAL');
+
+    const cashRecalc = recalculatePreviewWithSettings(basePreview, {
+      ...createDefaultRatSettings(2026),
+      shu_distribution_basis: 'REALIZED_CASH',
+    });
+    expect(cashRecalc.realizedCashShu).toBe(7_784);
+    expect(cashRecalc.distributableShuBase).toBe(7_784);
+    expect(cashRecalc.shuDistributionBasis).toBe('REALIZED_CASH');
+    expect(cashRecalc.memberBorrowerPool).toBe(Math.round(7_784 * 0.3));
+    expect(cashRecalc.memberDepositorPool).toBe(Math.round(7_784 * 0.25));
+    expect(cashRecalc.memberRows[0].jasaUsahaAmount).toBe(Math.round(7_784 * 0.3));
+    expect(cashRecalc.memberRows[0].jasaModalAmount).toBe(Math.round(7_784 * 0.25));
   });
 });

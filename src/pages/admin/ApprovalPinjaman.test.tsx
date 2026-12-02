@@ -617,4 +617,34 @@ describe('ApprovalPinjaman Page Component', () => {
       expect(html).toMatch(/data-testid="tab-all"[^>]*border-\[var\(--color-primary\)\]/);
     });
   });
+
+  describe('Effective Application / Backdate Display', () => {
+    it('renders effective transaction_date and Backdate / Audit badge for past-month pending loans', () => {
+      const backdatedLoan = {
+        id: 'loan-backdate-1',
+        loan_number: 'LN2601-0099',
+        status: 'draft',
+        amount: 5000000,
+        tenor: 12,
+        transaction_date: '2026-01-15',
+        created_at: '2026-12-01T08:00:00Z',
+        anggota: { nama: 'Kopda Audit', nrp: '777888' },
+      };
+
+      const html = renderToStaticMarkup(
+        <ApprovalPinjaman
+          initialTab="PENDING"
+          initialPinjamanList={[backdatedLoan]}
+        />
+      );
+
+      expect(html).toContain('Tgl Pengajuan / Pencairan');
+      expect(html).toContain('15 Jan 2026');
+      expect(html).toContain('data-testid="badge-approval-backdate-loan-backdate-1"');
+      expect(html).toContain('Backdate / Audit');
+
+      const msg = buildApprovalConfirmMessage(backdatedLoan, 'approved');
+      expect(msg).toContain('2026-01-15');
+    });
+  });
 });

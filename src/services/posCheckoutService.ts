@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabaseClient';
 import { getMemberFinancials } from './posCreditService';
-import { getLocalActiveShift, getActiveShiftId } from './cashierShiftService';
+import { getLocalActiveShift, getActiveShiftId, saveLocalActiveShift } from './cashierShiftService';
 import {
   getMemberUnpaidStoreCreditSummary,
   createOrTakeoverStoreCreditPlan
@@ -113,6 +113,61 @@ async function resolveBuyerIdentity(
     nrp: cleanNrp || null,
     nama: cleanNama || null,
   };
+}
+
+async function syncActiveShiftCashSales(shiftId: string, addedCash: number): Promise<void> {
+  if (!shiftId || !Number.isFinite(addedCash) || addedCash <= 0) return;
+
+  try {
+    const csTable: any = supabase?.from?.('cashier_shifts');
+    if (csTable && typeof csTable.select === 'function' && typeof csTable.update === 'function') {
+      const selQ: any = csTable.select('id, initial_cash, cash_sales, status');
+      if (selQ && typeof selQ.eq === 'function') {
+        const eqQ: any = selQ.eq('id', shiftId);
+        const res: any =
+          eqQ && typeof eqQ.maybeSingle === 'function'
+            ? await eqQ.maybeSingle()
+            : eqQ && typeof eqQ.single === 'function'
+            ? await eqQ.single()
+            : await eqQ;
+        const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        if (row && String(row.status || '').toLowerCase() === 'open') {
+          const nextCashSales = Number(row.cash_sales || 0) + addedCash;
+          const nextExpectedCash = Number(row.initial_cash || 0) + nextCashSales;
+          const updTable: any = supabase.from('cashier_shifts');
+          if (updTable && typeof updTable.update === 'function') {
+            let updQ: any = updTable.update({
+              cash_sales: nextCashSales,
+              expected_cash: nextExpectedCash,
+            });
+            if (updQ && typeof updQ.eq === 'function') {
+              updQ = updQ.eq('id', shiftId);
+              if (updQ && typeof updQ.eq === 'function') {
+                updQ = updQ.eq('status', 'open');
+              }
+              await updQ;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-blocking sync; retail-report also aggregates live sales.paid_cash
+  }
+
+  try {
+    const localShift = getLocalActiveShift();
+    if (localShift && localShift.id === shiftId && String(localShift.status || '').toLowerCase() === 'open') {
+      const nextCashSales = Number(localShift.cash_sales || 0) + addedCash;
+      saveLocalActiveShift({
+        ...localShift,
+        cash_sales: nextCashSales,
+        expected_cash: Number(localShift.initial_cash || 0) + nextCashSales,
+      });
+    }
+  } catch {
+    // ignore local cache update failures
+  }
 }
 
 export const processCheckout = async (payload: CheckoutPayload): Promise<CheckoutResult> => {
@@ -607,6 +662,11 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       } catch (creditPlanErr) {
         console.error('Failed to create or takeover store credit plan:', creditPlanErr);
       }
+    }
+
+    // 6. Sinkronkan akumulasi penjualan tunai pada shift aktif agar laporan & modal tutup kasir selalu up-to-date
+    if (effectivePaidCash > 0 && effectiveShiftId && resolvedSaleId) {
+      await syncActiveShiftCashSales(effectiveShiftId, effectivePaidCash);
     }
 
     return { success: true, saleId: resolvedSaleId, saleNumber: resolvedSaleNumber };

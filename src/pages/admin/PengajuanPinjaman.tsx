@@ -11,7 +11,8 @@ import {
   ACTIVE_RUNNING_LOAN_STATUSES,
   ACTIVE_RUNNING_LOAN_STATUSES_ENUM_SAFE,
   isRunningLoanStatus,
-  computeRealRemainingPrincipal
+  computeRealRemainingPrincipal,
+  computeEarliestUnpaidScheduleInfo
 } from '../../services/loanService';
 import { LoanType, FinancingScheme } from '../../services/koperasiService';
 import { extractMemberTHP } from '../../services/memberService';
@@ -27,6 +28,78 @@ import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loan
 
 export const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val);
+};
+
+const ID_MONTH_NAMES = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+export const getTodayLocalIso = (): string => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+export const isBackdatedLoanDate = (
+  dateStr?: string | null,
+  referenceDate: Date = new Date()
+): boolean => {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) return false;
+  const [yStr, mStr] = dateStr.trim().split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m) return false;
+  const refY = referenceDate.getFullYear();
+  const refM = referenceDate.getMonth() + 1;
+  return y < refY || (y === refY && m < refM);
+};
+
+export const formatMonthOffsetLabel = (
+  loanDate: string,
+  offsetMonths: number
+): string | null => {
+  if (!loanDate || !/^\d{4}-\d{2}-\d{2}$/.test(loanDate.trim())) return null;
+  const [yStr, mStr, dStr] = loanDate.trim().split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!y || !m || !d) return null;
+  const totalMonths = y * 12 + (m - 1) + offsetMonths;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+  return `${ID_MONTH_NAMES[targetMonthIdx]} ${targetYear}`;
+};
+
+export const computeInstallmentScheduleRange = (
+  loanDate: string,
+  tenor: number
+): { firstMonthLabel: string; lastMonthLabel: string } | null => {
+  const safeTenor = Math.floor(Number(tenor) || 0);
+  if (safeTenor < 1) return null;
+  const firstMonthLabel = formatMonthOffsetLabel(loanDate, 1);
+  const lastMonthLabel = formatMonthOffsetLabel(loanDate, safeTenor);
+  if (!firstMonthLabel || !lastMonthLabel) return null;
+  return { firstMonthLabel, lastMonthLabel };
+};
+
+const formatDisplayLoanDate = (dateStr?: string): string => {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) return '-';
+  const [yStr, mStr, dStr] = dateStr.trim().split('-');
+  const mIdx = Number(mStr) - 1;
+  return `${dStr} ${ID_MONTH_NAMES[mIdx] || mStr} ${yStr}`;
 };
 
 export const calculateAvailableTenors = (maxTenor?: number): number[] => {
@@ -47,6 +120,10 @@ export interface ActiveLoanBreakdownItem {
   tenor: number;
   monthlyInstallment: number;
   remainingPrincipal: number;
+  unpaidCount?: number;
+  earliestUnpaidPeriodLabel?: string | null;
+  minAllowedDateIso?: string | null;
+  minAllowedDateLabel?: string | null;
 }
 
 export interface SimulationPanelProps {
@@ -70,6 +147,7 @@ export interface SimulationPanelProps {
   itemDescription?: string;
   costPrice?: number;
   markupAmount?: number;
+  loanDate?: string;
 }
 
 export function SimulationPanel({
@@ -86,7 +164,8 @@ export function SimulationPanel({
   isGoodsMarkup = false,
   itemDescription,
   costPrice,
-  markupAmount
+  markupAmount,
+  loanDate
 }: SimulationPanelProps) {
   const externalInstallments = Number(thpData?.angsuran_lain_lain ?? 0);
   const sameTypeLoanIds = new Set(sameTypeActiveLoans.map((l) => l.id));
@@ -124,6 +203,12 @@ export function SimulationPanel({
   const effectiveMaxTenor = typeof maxTenor === 'number' ? maxTenor : 36;
   const availableTenors = calculateAvailableTenors(effectiveMaxTenor);
   let recommendedTenor: number | null = null;
+  const firstInstallmentMonth = loanDate ? formatMonthOffsetLabel(loanDate, 1) : null;
+  const scheduleRange =
+    loanDate && Number(tenor) > 0
+      ? computeInstallmentScheduleRange(loanDate, Number(tenor))
+      : null;
+  const isBackdated = isBackdatedLoanDate(loanDate);
 
   const principal = typeof amount === 'number' && amount > 0
     ? amount
@@ -266,7 +351,14 @@ export function SimulationPanel({
                 </div>
                 {sameTypeActiveLoans.map((oldLoan) => (
                   <div key={oldLoan.id} className="flex justify-between text-rose-700">
-                    <span>Potongan Pelunasan {oldLoan.loanNumber}:</span>
+                    <span>
+                      Potongan Pelunasan {oldLoan.loanNumber}:
+                      {Number(oldLoan.unpaidCount || 0) > 0 && (
+                        <span className="ml-1 text-[11px] font-medium opacity-85">
+                          ({oldLoan.unpaidCount} termin)
+                        </span>
+                      )}
+                    </span>
                     <span className="font-semibold">
                       - Rp {Number(oldLoan.remainingPrincipal).toLocaleString('id-ID')}
                     </span>
@@ -283,6 +375,38 @@ export function SimulationPanel({
                     ? `Harga modal / nilai pencairan baru harus lebih besar dari sisa pinjaman lama (Rp ${sameTypeSettlementTotal.toLocaleString('id-ID')}).`
                     : `Plafon pinjaman baru harus lebih besar dari sisa pinjaman lama (Rp ${sameTypeSettlementTotal.toLocaleString('id-ID')}).`}
                 </p>
+              )}
+            </div>
+          )}
+
+          {loanDate && firstInstallmentMonth && (
+            <div className="p-3 rounded-xl bg-slate-100/80 border border-slate-200 space-y-1.5 text-xs">
+              <div className="flex justify-between text-slate-600">
+                <span>Tgl Pengajuan / Pencairan</span>
+                <span className="font-semibold text-slate-900">{formatDisplayLoanDate(loanDate)}</span>
+              </div>
+              {scheduleRange ? (
+                <>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Mulai Angsuran Ke-1</span>
+                    <span className="font-semibold text-blue-700">{scheduleRange.firstMonthLabel}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Angsuran Terakhir (Ke-{Number(tenor)})</span>
+                    <span className="font-semibold text-slate-800">{scheduleRange.lastMonthLabel}</span>
+                  </div>
+                </>
+              ) : (
+                <div className="flex justify-between text-slate-600">
+                  <span>Mulai Angsuran Ke-1</span>
+                  <span className="font-semibold text-blue-700">{firstInstallmentMonth}</span>
+                </div>
+              )}
+              {isBackdated && (
+                <div className="mt-1.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 leading-relaxed">
+                  <strong>Mode Pendataan Susulan / Audit:</strong> Jadwal angsuran pertama akan dimulai pada{' '}
+                  <strong>{firstInstallmentMonth}</strong>.
+                </div>
               )}
             </div>
           )}
@@ -357,13 +481,15 @@ export async function submitLoanApplication(
     refinancedLoanId?: string | null;
     topupSettlementAmount?: number;
     replacedMonthlyInstallment?: number;
+    minAllowedDateIso?: string | null;
   },
   goodsOptions?: {
     financingScheme?: FinancingScheme;
     itemDescription?: string;
     costPrice?: number;
     markupAmount?: number;
-  }
+  },
+  transactionDate?: string
 ) {
   const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
 
@@ -386,18 +512,46 @@ export async function submitLoanApplication(
     throw new Error(`Tenor yang dipilih (${tenor} bulan) melebihi batas maksimal ${maxTenor} bulan untuk jenis pinjaman ini.`);
   }
 
+  const trimmedTxDate = typeof transactionDate === 'string' ? transactionDate.trim() : '';
+
   if (isGoodsMarkup) {
     const totalAkad = Math.round(Number(goodsOptions?.costPrice || 0)) + Math.round(Number(goodsOptions?.markupAmount ?? 0));
     const effectivePurpose = purpose.trim() || `Pembiayaan Barang: ${String(goodsOptions?.itemDescription || '').trim()}`;
+    return trimmedTxDate
+      ? await loanService.applyLoan(
+          selectedAnggota,
+          effectivePurpose,
+          totalAkad,
+          Number(tenor),
+          selectedLoanTypeId,
+          minThreshold ?? MIN_REMAINING_THP,
+          topUpOptions,
+          goodsOptions,
+          trimmedTxDate
+        )
+      : await loanService.applyLoan(
+          selectedAnggota,
+          effectivePurpose,
+          totalAkad,
+          Number(tenor),
+          selectedLoanTypeId,
+          minThreshold ?? MIN_REMAINING_THP,
+          topUpOptions,
+          goodsOptions
+        );
+  }
+
+  if (trimmedTxDate) {
     return await loanService.applyLoan(
       selectedAnggota,
-      effectivePurpose,
-      totalAkad,
+      purpose,
+      Number(amount),
       Number(tenor),
       selectedLoanTypeId,
       minThreshold ?? MIN_REMAINING_THP,
       topUpOptions,
-      goodsOptions
+      undefined,
+      trimmedTxDate
     );
   }
 
@@ -443,6 +597,7 @@ export interface PengajuanPinjamanProps {
   initialMarkupAmount?: number | '';
   initialMarkupPercent?: number | '';
   initialActiveLoanBreakdown?: ActiveLoanBreakdownItem[];
+  initialLoanDate?: string;
 }
 
 export default function PengajuanPinjaman({
@@ -463,12 +618,14 @@ export default function PengajuanPinjaman({
   initialMarkupMode,
   initialMarkupAmount,
   initialMarkupPercent,
-  initialActiveLoanBreakdown
+  initialActiveLoanBreakdown,
+  initialLoanDate
 }: PengajuanPinjamanProps = {}) {
   const [loanTypes, setLoanTypes] = useState<LoanType[]>(initialLoanTypes || []);
   const [selectedLoanTypeId, setSelectedLoanTypeId] = useState<string>(initialSelectedLoanTypeId || '');
   const [anggotaList, setAnggotaList] = useState<any[]>(initialAnggotaList || []);
   const [selectedAnggota, setSelectedAnggota] = useState<string>(initialSelectedAnggota || '');
+  const [loanDate, setLoanDate] = useState<string>(() => initialLoanDate || getTodayLocalIso());
   
   const [purpose, setPurpose] = useState(initialPurpose || '');
   const [amount, setAmount] = useState<number | ''>(initialAmount ?? '');
@@ -704,6 +861,8 @@ export default function PengajuanPinjaman({
             ),
             loan_schedules (
               id,
+              period_number,
+              due_date,
               target_amount,
               paid_amount,
               status
@@ -738,6 +897,7 @@ export default function PengajuanPinjaman({
           const principal = Number(loan.principal_amount ?? loan.amount ?? 0);
           const months = Number(loan.agreed_tenor_months ?? loan.tenor ?? 1);
           const actualRemainingPrincipal = computeRealRemainingPrincipal(loan);
+          const scheduleInfo = computeEarliestUnpaidScheduleInfo(loan);
 
           const monthlyInstallment = Math.round(
             Number(loan.planned_installment_amount ?? loan.monthly_target ?? (months > 0 ? principal / months : 0))
@@ -756,6 +916,10 @@ export default function PengajuanPinjaman({
             tenor: months,
             monthlyInstallment,
             remainingPrincipal: actualRemainingPrincipal,
+            unpaidCount: scheduleInfo.unpaidCount,
+            earliestUnpaidPeriodLabel: scheduleInfo.earliestUnpaidPeriodLabel,
+            minAllowedDateIso: scheduleInfo.minAllowedDateIso,
+            minAllowedDateLabel: scheduleInfo.minAllowedDateLabel,
           };
         })
         .filter((item) => item.remainingPrincipal > 0);
@@ -829,10 +993,36 @@ export default function PengajuanPinjaman({
     (sum, item) => sum + Number(item.remainingPrincipal || 0),
     0
   );
+  const sameTypeUnpaidCount = sameTypeActiveLoans.reduce(
+    (sum, item) => sum + Number(item.unpaidCount || 0),
+    0
+  );
   const replacedMonthlyInstallment = sameTypeActiveLoans.reduce(
     (sum, item) => sum + Number(item.monthlyInstallment || 0),
     0
   );
+  const floorLoanItem = sameTypeActiveLoans.reduce<ActiveLoanBreakdownItem | null>((latest, item) => {
+    if (!item.minAllowedDateIso) return latest;
+    if (!latest?.minAllowedDateIso || item.minAllowedDateIso > latest.minAllowedDateIso) {
+      return item;
+    }
+    return latest;
+  }, null);
+  const minAllowedLoanDate = floorLoanItem?.minAllowedDateIso || null;
+  const earliestUnpaidPeriodLabel = floorLoanItem?.earliestUnpaidPeriodLabel || null;
+  const minAllowedDateLabel =
+    floorLoanItem?.minAllowedDateLabel ||
+    (minAllowedLoanDate ? formatDisplayLoanDate(minAllowedLoanDate) : null);
+  const isLoanDateBeforeFloor = Boolean(
+    minAllowedLoanDate && loanDate && loanDate < minAllowedLoanDate
+  );
+
+  useEffect(() => {
+    if (minAllowedLoanDate && loanDate && loanDate < minAllowedLoanDate) {
+      setLoanDate(minAllowedLoanDate);
+    }
+  }, [minAllowedLoanDate, selectedAnggota, selectedLoanTypeId]);
+
   const grossDisbursementBase = isGoodsMarkup ? numericCostPrice : Number(amount || 0);
   const isTopUpValid =
     sameTypeSettlementTotal === 0 || grossDisbursementBase > sameTypeSettlementTotal;
@@ -882,6 +1072,12 @@ export default function PengajuanPinjaman({
       );
       return;
     }
+    if (isLoanDateBeforeFloor && minAllowedLoanDate) {
+      setError(
+        `Tanggal pengajuan/pencairan tidak boleh lebih awal dari ${minAllowedDateLabel || minAllowedLoanDate} (periode tunggakan pertama pinjaman sejenis: ${earliestUnpaidPeriodLabel || minAllowedLoanDate}).`
+      );
+      return;
+    }
     if (thpData !== null && !isTHPEligible()) {
       setError(`Pengajuan ditolak: Sisa THP setelah pemotongan (${formatCurrency(eligibility.finalRemainingThp)}) kurang dari batas minimal ${formatCurrency(minRemainingThp)}.`);
       return;
@@ -895,6 +1091,7 @@ export default function PengajuanPinjaman({
             refinancedLoanId: sameTypeActiveLoans[0]?.id || null,
             topupSettlementAmount: sameTypeSettlementTotal,
             replacedMonthlyInstallment,
+            minAllowedDateIso: minAllowedLoanDate || undefined,
           }
         : undefined;
       const settlementSummary = sameTypeActiveLoans
@@ -924,7 +1121,8 @@ export default function PengajuanPinjaman({
         maxTenor,
         minRemainingThp,
         topUpOptions,
-        goodsOptions
+        goodsOptions,
+        loanDate
       );
       setSuccess(
         isGoodsMarkup
@@ -934,6 +1132,7 @@ export default function PengajuanPinjaman({
       
       // Reset form
       setSelectedLoanTypeId('');
+      setLoanDate(getTodayLocalIso());
       setPurpose('');
       setAmount('');
       setTenor('');
@@ -995,36 +1194,109 @@ export default function PengajuanPinjaman({
                 />
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Jenis Pinjaman <span className="text-red-500">*</span>
-                </label>
-                <select 
-                  required
-                  value={selectedLoanTypeId}
-                  onChange={e => handleLoanTypeChange(e.target.value)}
-                  className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                >
-                  <option value="">-- Pilih Jenis Pinjaman --</option>
-                  {loanTypes.map(lt => (
-                    <option key={lt.id} value={lt.id}>
-                      {lt.name} (Maks. {lt.max_duration_months} Bulan)
-                    </option>
-                  ))}
-                </select>
-                {selectedLoanType && (
-                  <div className="mt-2">
-                    {isGoodsMarkup ? (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
-                        Pembiayaan Barang (Markup Margin) — 0% Bunga (Murabahah)
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Jenis Pinjaman <span className="text-red-500">*</span>
+                  </label>
+                  <select 
+                    required
+                    value={selectedLoanTypeId}
+                    onChange={e => handleLoanTypeChange(e.target.value)}
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  >
+                    <option value="">-- Pilih Jenis Pinjaman --</option>
+                    {loanTypes.map(lt => (
+                      <option key={lt.id} value={lt.id}>
+                        {lt.name} (Maks. {lt.max_duration_months} Bulan)
+                      </option>
+                    ))}
+                  </select>
+                  {selectedLoanType && (
+                    <div className="mt-2">
+                      {isGoodsMarkup ? (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+                          Pembiayaan Barang (Markup Margin) — 0% Bunga (Murabahah)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          0% Bunga — Tanpa Biaya Tambahan
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {sameTypeSettlementTotal > 0 && (
+                    <div
+                      data-testid="same-type-active-loan-alert"
+                      className="mt-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1"
+                    >
+                      <div className="font-semibold">
+                        Pinjaman Sejenis Aktif Terdeteksi ({sameTypeActiveLoans.map((l) => l.loanNumber).join(', ')})
+                      </div>
+                      <p className="text-amber-800 leading-relaxed">
+                        Sisa kewajiban sebesar{' '}
+                        <strong className="font-bold">
+                          {formatCurrency(sameTypeSettlementTotal)}
+                        </strong>
+                        {sameTypeUnpaidCount > 0 ? (
+                          <> ({sameTypeUnpaidCount} termin tersisa)</>
+                        ) : null}{' '}
+                        akan otomatis dilunasi dari pencairan pengajuan baru ini.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="loan-effective-date"
+                    className="block text-sm font-medium text-gray-700 mb-1"
+                  >
+                    Tanggal Pengajuan / Pencairan <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    id="loan-effective-date"
+                    data-testid="input-loan-date"
+                    type="date"
+                    required
+                    min={minAllowedLoanDate || undefined}
+                    value={loanDate}
+                    onChange={(e) => setLoanDate(e.target.value || getTodayLocalIso())}
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  />
+                  <p className="mt-1.5 text-xs text-slate-500">
+                    Default hari ini. Ubah ke tanggal lampau jika sedang mendata ulang pinjaman audit.
+                  </p>
+                  {minAllowedLoanDate && (
+                    <div
+                      data-testid="loan-date-floor-notice"
+                      className="mt-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed"
+                    >
+                      Anggota masih memiliki pinjaman sejenis aktif dengan tunggakan mulai{' '}
+                      <strong>{earliestUnpaidPeriodLabel || minAllowedLoanDate}</strong>. Tanggal pengajuan/pencairan paling awal adalah{' '}
+                      <strong>{minAllowedDateLabel || minAllowedLoanDate}</strong>.
+                    </div>
+                  )}
+                  {isLoanDateBeforeFloor && (
+                    <p
+                      data-testid="loan-date-floor-error"
+                      className="mt-1.5 text-xs font-semibold text-rose-600"
+                    >
+                      Tanggal pengajuan/pencairan tidak boleh lebih awal dari {minAllowedDateLabel || minAllowedLoanDate}.
+                    </p>
+                  )}
+                  {isBackdatedLoanDate(loanDate) && (
+                    <div
+                      data-testid="badge-backdate-audit"
+                      className="mt-2 inline-flex items-start gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
+                    >
+                      <span>
+                        Mode Pendataan Susulan / Audit: Jadwal angsuran pertama akan dimulai pada{' '}
+                        <strong>{formatMonthOffsetLabel(loanDate, 1)}</strong>
                       </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                        0% Bunga — Tanpa Biaya Tambahan
-                      </span>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {isGoodsMarkup ? (
@@ -1147,6 +1419,22 @@ export default function PengajuanPinjaman({
                     {monthlySplitPreview && (
                       <div className="text-[11px] text-slate-500 flex justify-end">
                         Rincian bln ke-1: Pokok {formatCurrency(monthlySplitPreview.principal_portion)} + Margin {formatCurrency(monthlySplitPreview.margin_portion)}
+                      </div>
+                    )}
+                    {sameTypeSettlementTotal > 0 && (
+                      <div className="pt-2 border-t border-indigo-100 space-y-1.5">
+                        <div className="flex justify-between text-rose-700">
+                          <span>Potongan Pelunasan Pinjaman Lama</span>
+                          <span className="font-semibold tabular-nums">
+                            - {formatCurrency(sameTypeSettlementTotal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-emerald-800 font-bold">
+                          <span>Sisa Bersih Pencairan / Diterima</span>
+                          <span className="tabular-nums">
+                            {formatCurrency(Math.max(0, numericCostPrice - sameTypeSettlementTotal))}
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1303,7 +1591,7 @@ export default function PengajuanPinjaman({
               <div className="pt-4 border-t border-gray-100 flex justify-end">
                 <button
                   type="submit"
-                  disabled={submitting || !selectedAnggota || !selectedLoanTypeId || !isGoodsFormValid || !isTenorValid || !isTopUpValid || !ageEligibility.eligible || (thpData !== null && !isTHPEligible())}
+                  disabled={submitting || !selectedAnggota || !selectedLoanTypeId || !isGoodsFormValid || !isTenorValid || !isTopUpValid || isLoanDateBeforeFloor || !ageEligibility.eligible || (thpData !== null && !isTHPEligible())}
                   className="flex items-center gap-2 px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium disabled:opacity-50 transition-colors"
                 >
                   {submitting ? <Loader2 className="w-5 h-5 animate-spin" /> : <Plus className="w-5 h-5" />}
@@ -1333,6 +1621,7 @@ export default function PengajuanPinjaman({
             itemDescription={itemDescription}
             costPrice={numericCostPrice}
             markupAmount={computedMarkupAmount}
+            loanDate={loanDate}
           />
         </div>
       </div>

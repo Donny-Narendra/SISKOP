@@ -8,7 +8,12 @@ import {
   BookCheck,
   CalendarCheck2,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Clock,
+  FileSpreadsheet,
   FileText,
   Landmark,
   Lock,
@@ -25,14 +30,22 @@ import {
   X,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { supabase } from '../../lib/supabaseClient';
 import { getKoperasiProfile, type KoperasiProfile } from '../../services/settingsService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
+  buildSatkerOptions,
+  matchesSatkerFilter,
+  SATKER_ALL,
+  SATKER_UNASSIGNED,
+} from '../../utils/satkerHelper';
+import {
   computeYearEndPreview,
   createDefaultRatSettings,
   executeYearEndClosing,
+  getAnnualShuLiquidityBreakdown,
   getFiscalYearClosingsHistory,
   getOrInitYearEndSettings,
   getPriorYearAdjustments,
@@ -40,11 +53,13 @@ import {
   recordPriorYearAdjustment,
   saveYearEndSettings,
   validateRatSettings,
+  type AnnualShuLiquidityBreakdown,
   type FiscalYearClosingRecord,
   type PriorYearAdjustmentDirection,
   type PriorYearAdjustmentRecord,
   type PriorYearAdjustmentTarget,
   type RatShuSettings,
+  type ShuDistributionBasis,
   type ShuPayoutMethod,
   type YearEndClosingPreview,
 } from '../../services/yearEndClosingService';
@@ -61,6 +76,10 @@ import {
   type MonthlyClosingSnapshot,
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
+import {
+  exportMemberShuExcel,
+  exportMemberShuPdf,
+} from '../../utils/shuDistributionExporter';
 
 /**
  * Mengekspor PDF Berita Acara Rekapitulasi Bulanan untuk baris arsip tertentu
@@ -113,6 +132,7 @@ export interface TutupBukuProps {
   initialFiscalYear?: number;
   initialSettings?: RatShuSettings | null;
   initialPreview?: YearEndClosingPreview | null;
+  initialLiquidityBreakdown?: AnnualShuLiquidityBreakdown | null;
   initialClosingsHistory?: FiscalYearClosingRecord[];
   initialMonthlyArchives?: MonthlyClosingRecord[];
   initialConfirmModalOpen?: boolean;
@@ -156,6 +176,7 @@ export default function TutupBuku({
   initialFiscalYear,
   initialSettings = null,
   initialPreview = null,
+  initialLiquidityBreakdown = null,
   initialClosingsHistory = [],
   initialMonthlyArchives = [],
   initialConfirmModalOpen = false,
@@ -172,6 +193,8 @@ export default function TutupBuku({
   const [rawPreview, setRawPreview] = useState<YearEndClosingPreview | null>(
     initialPreview
   );
+  const [liquidityBreakdown, setLiquidityBreakdown] =
+    useState<AnnualShuLiquidityBreakdown | null>(initialLiquidityBreakdown);
   const [closingsHistory, setClosingsHistory] = useState<FiscalYearClosingRecord[]>(
     initialClosingsHistory
   );
@@ -180,6 +203,7 @@ export default function TutupBuku({
   );
   const [isLoadingArchives, setIsLoadingArchives] = useState<boolean>(false);
   const [printingArchiveMonth, setPrintingArchiveMonth] = useState<number | null>(null);
+  const [exportingShuExcel, setExportingShuExcel] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(!initialPreview);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
   const [executing, setExecuting] = useState<boolean>(false);
@@ -189,6 +213,9 @@ export default function TutupBuku({
   const [confirmClosingPhrase, setConfirmClosingPhrase] = useState<string>('');
   const [closingNotes, setClosingNotes] = useState<string>(initialNotes);
   const [memberSearch, setMemberSearch] = useState<string>('');
+  const [selectedShuSatker, setSelectedShuSatker] = useState<string>(SATKER_ALL);
+  const [shuCurrentPage, setShuCurrentPage] = useState<number>(1);
+  const [shuPageSize, setShuPageSize] = useState<number>(25);
   const [koperasiProfile, setKoperasiProfile] = useState<Partial<KoperasiProfile> | undefined>(
     undefined
   );
@@ -218,10 +245,11 @@ export default function TutupBuku({
         profilePromise,
       ]);
 
-      const [preview, archives, loadedAdjustments] = await Promise.all([
+      const [preview, archives, loadedAdjustments, loadedLiquidity] = await Promise.all([
         computeYearEndPreview(targetYear, loadedSettings),
         archivesPromise,
         adjustmentsPromise,
+        getAnnualShuLiquidityBreakdown(targetYear).catch(() => null),
       ]);
 
       if (preview.isClosed && preview.closingRecord) {
@@ -246,6 +274,7 @@ export default function TutupBuku({
         setKoperasiProfile(loadedProfile);
       }
       setRawPreview(preview);
+      setLiquidityBreakdown(loadedLiquidity);
       setClosingsHistory(history);
       setMonthlyArchives(archives);
       setPriorAdjustments(loadedAdjustments);
@@ -265,11 +294,59 @@ export default function TutupBuku({
     loadYearData(fiscalYear);
   }, [fiscalYear, initialPreview, defaultYear, loadYearData]);
 
+  const effectiveDeferredMargin = useMemo(() => {
+    return Math.max(
+      0,
+      Math.round(
+        liquidityBreakdown?.deferredStoreCreditMargin ??
+          rawPreview?.deferredStoreCreditMargin ??
+          0
+      )
+    );
+  }, [liquidityBreakdown, rawPreview]);
+
+  const effectiveUnpaidStoreCreditBalance = useMemo(() => {
+    return Math.max(
+      0,
+      Math.round(
+        liquidityBreakdown?.unpaidStoreCreditBalance ??
+          rawPreview?.unpaidStoreCreditBalance ??
+          0
+      )
+    );
+  }, [liquidityBreakdown, rawPreview]);
+
+  const effectiveActiveStoreCreditCount =
+    liquidityBreakdown?.activeStoreCreditCount ?? rawPreview?.activeStoreCreditCount ?? 0;
+  const effectiveActiveDebtorCount =
+    liquidityBreakdown?.activeDebtorCount ?? rawPreview?.activeDebtorCount ?? 0;
+
   const preview = useMemo(() => {
     if (!rawPreview) return null;
-    if (rawPreview.isClosed) return rawPreview;
-    return recalculatePreviewWithSettings(rawPreview, settings);
-  }, [rawPreview, settings]);
+    const enrichedPreview: YearEndClosingPreview = {
+      ...rawPreview,
+      deferredStoreCreditMargin: effectiveDeferredMargin,
+      unpaidStoreCreditBalance: effectiveUnpaidStoreCreditBalance,
+      activeStoreCreditCount: effectiveActiveStoreCreditCount,
+      activeDebtorCount: effectiveActiveDebtorCount,
+    };
+    if (enrichedPreview.isClosed) return enrichedPreview;
+    return recalculatePreviewWithSettings(enrichedPreview, settings);
+  }, [
+    rawPreview,
+    settings,
+    effectiveDeferredMargin,
+    effectiveUnpaidStoreCreditBalance,
+    effectiveActiveStoreCreditCount,
+    effectiveActiveDebtorCount,
+  ]);
+
+  const realizedCashShu = useMemo(() => {
+    return Math.max(0, Math.round((preview?.netShuAmount ?? 0) - effectiveDeferredMargin));
+  }, [preview?.netShuAmount, effectiveDeferredMargin]);
+
+  const distributionBasis: ShuDistributionBasis =
+    settings.shu_distribution_basis === 'REALIZED_CASH' ? 'REALIZED_CASH' : 'ACCRUAL';
 
   const validation = useMemo(() => validateRatSettings(settings), [settings]);
   const isClosed = Boolean(preview?.isClosed);
@@ -278,16 +355,56 @@ export default function TutupBuku({
     [fiscalYear, closingsHistory]
   );
 
+  const shuSatkerOptions = useMemo(
+    () => buildSatkerOptions(preview?.memberRows ?? []),
+    [preview?.memberRows]
+  );
+
   const filteredMemberRows = useMemo(() => {
     const rows = preview?.memberRows ?? [];
     const q = memberSearch.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) =>
-        r.nama.toLowerCase().includes(q) ||
-        r.nrp.toLowerCase().includes(q)
-    );
-  }, [preview, memberSearch]);
+    return rows.filter((r) => {
+      if (!matchesSatkerFilter(r.satker, selectedShuSatker)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(r.nomor_referensi || '').toLowerCase().includes(q) ||
+        String(r.nrp || '').toLowerCase().includes(q) ||
+        String(r.nama || '').toLowerCase().includes(q) ||
+        String(r.satker || '').toLowerCase().includes(q)
+      );
+    });
+  }, [preview, memberSearch, selectedShuSatker]);
+
+  useEffect(() => {
+    setShuCurrentPage(1);
+  }, [memberSearch, selectedShuSatker, shuPageSize, fiscalYear]);
+
+  const shuTotalPages = Math.max(1, Math.ceil(filteredMemberRows.length / shuPageSize));
+  const safeShuPage = Math.min(shuCurrentPage, shuTotalPages);
+  const shuStartIdx =
+    filteredMemberRows.length === 0 ? 0 : (safeShuPage - 1) * shuPageSize + 1;
+  const shuEndIdx = Math.min(filteredMemberRows.length, safeShuPage * shuPageSize);
+
+  const paginatedMemberRows = useMemo(() => {
+    const start = (safeShuPage - 1) * shuPageSize;
+    return filteredMemberRows.slice(start, start + shuPageSize);
+  }, [filteredMemberRows, safeShuPage, shuPageSize]);
+
+  const shuPageNumbers = useMemo(() => {
+    const maxButtons = 5;
+    if (shuTotalPages <= maxButtons) {
+      return Array.from({ length: shuTotalPages }, (_, i) => i + 1);
+    }
+    const half = Math.floor(maxButtons / 2);
+    let startPage = Math.max(1, safeShuPage - half);
+    const endPage = Math.min(shuTotalPages, startPage + maxButtons - 1);
+    if (endPage - startPage + 1 < maxButtons) {
+      startPage = Math.max(1, endPage - maxButtons + 1);
+    }
+    return Array.from({ length: endPage - startPage + 1 }, (_, i) => startPage + i);
+  }, [shuTotalPages, safeShuPage]);
 
   const filteredTotals = useMemo(() => {
     return filteredMemberRows.reduce(
@@ -394,6 +511,7 @@ export default function TutupBuku({
       id: prev.id,
       payout_method: prev.payout_method,
       target_deposit_type_code: prev.target_deposit_type_code,
+      shu_distribution_basis: prev.shu_distribution_basis,
     }));
   };
 
@@ -402,6 +520,14 @@ export default function TutupBuku({
     setSettings((prev) => ({
       ...prev,
       payout_method: method,
+    }));
+  };
+
+  const handleDistributionBasisChange = (basis: ShuDistributionBasis) => {
+    if (isClosed) return;
+    setSettings((prev) => ({
+      ...prev,
+      shu_distribution_basis: basis,
     }));
   };
 
@@ -443,6 +569,83 @@ export default function TutupBuku({
     } catch (err: any) {
       console.error('PDF export error:', err);
       showToast(err?.message || 'Gagal mencetak Berita Acara RAT (PDF).', 'error');
+    }
+  };
+
+  const shuBasisLabel =
+    distributionBasis === 'REALIZED_CASH'
+      ? 'Terealisasi Kas (Realized Cash)'
+      : 'Akrual (Laba Buku Penuh)';
+
+  const selectedSatkerToastLabel =
+    selectedShuSatker === SATKER_ALL
+      ? 'Semua Satker'
+      : selectedShuSatker === SATKER_UNASSIGNED
+        ? 'Belum Diisi Satker'
+        : `Satker ${selectedShuSatker}`;
+
+  const handleExportMemberShuExcel = async () => {
+    if (filteredMemberRows.length === 0 || exportingShuExcel) return;
+    setExportingShuExcel(true);
+    try {
+      const profile =
+        koperasiProfile ?? (await getKoperasiProfile().catch(() => undefined));
+      if (profile && !koperasiProfile) {
+        setKoperasiProfile(profile);
+      }
+      await exportMemberShuExcel({
+        rows: filteredMemberRows,
+        fiscalYear,
+        satkerFilter: selectedShuSatker,
+        basisLabel: shuBasisLabel,
+        depositorPct: settings.member_depositor_pct,
+        borrowerPct: settings.member_borrower_pct,
+        profile,
+        autoSave: true,
+      });
+      showToast(
+        `Daftar pembagian SHU untuk ${selectedSatkerToastLabel} (${filteredMemberRows.length} anggota) berhasil diekspor ke Excel.`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('SHU Excel export error:', err);
+      showToast(
+        err?.message || 'Gagal mengekspor daftar pembagian SHU ke Excel.',
+        'error'
+      );
+    } finally {
+      setExportingShuExcel(false);
+    }
+  };
+
+  const handleExportMemberShuPdf = async () => {
+    if (filteredMemberRows.length === 0) return;
+    try {
+      const profile =
+        koperasiProfile ?? (await getKoperasiProfile().catch(() => undefined));
+      if (profile && !koperasiProfile) {
+        setKoperasiProfile(profile);
+      }
+      exportMemberShuPdf({
+        rows: filteredMemberRows,
+        fiscalYear,
+        satkerFilter: selectedShuSatker,
+        basisLabel: shuBasisLabel,
+        depositorPct: settings.member_depositor_pct,
+        borrowerPct: settings.member_borrower_pct,
+        profile,
+        autoSave: true,
+      });
+      showToast(
+        `Daftar penerima SHU (PDF) untuk ${selectedSatkerToastLabel} (${filteredMemberRows.length} anggota) berhasil diunduh.`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('SHU PDF export error:', err);
+      showToast(
+        err?.message || 'Gagal mencetak PDF Daftar Penerima SHU.',
+        'error'
+      );
     }
   };
 
@@ -1045,6 +1248,105 @@ export default function TutupBuku({
               </div>
             </div>
 
+            {/* Basis Nilai SHU yang Dibagikan */}
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-1.5">
+                <span className="block text-xs font-bold uppercase tracking-wider text-slate-600">
+                  3. BASIS NILAI SHU YANG DIBAGIKAN
+                </span>
+                <InfoTooltip
+                  title="Basis Pembagian SHU Anggota"
+                  content="Pilih apakah pembagian 7 pos RAT serta Jasa Modal & Jasa Usaha anggota dihitung dari SHU Terealisasi Kas (menahan margin bon toko yang belum terbayar) atau dari SHU Buku / Akrual Penuh."
+                />
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <label
+                  className={`flex items-start gap-3 p-4 rounded-xl border-2 transition-all ${
+                    distributionBasis === 'REALIZED_CASH'
+                      ? 'border-emerald-500 bg-emerald-50/60 shadow-xs'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  } ${isClosed ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="radio"
+                    name="shu_distribution_basis"
+                    value="REALIZED_CASH"
+                    disabled={isClosed}
+                    checked={distributionBasis === 'REALIZED_CASH'}
+                    onChange={() => handleDistributionBasisChange('REALIZED_CASH')}
+                    className="mt-1 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-slate-900">
+                        Basis SHU Terealisasi Kas (Likuid)
+                      </span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        Direkomendasikan bila masih ada bon belum lunas
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Membagikan hanya SHU yang sudah masuk tunai ({formatRp(realizedCashShu)}) dan menahan margin laba kotor bon toko belum lunas ({formatRp(effectiveDeferredMargin)}).
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-3 p-4 rounded-xl border-2 transition-all ${
+                    distributionBasis === 'ACCRUAL'
+                      ? 'border-purple-500 bg-purple-50/60 shadow-xs'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  } ${isClosed ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="radio"
+                    name="shu_distribution_basis"
+                    value="ACCRUAL"
+                    disabled={isClosed}
+                    checked={distributionBasis === 'ACCRUAL'}
+                    onChange={() => handleDistributionBasisChange('ACCRUAL')}
+                    className="mt-1 text-purple-600 focus:ring-purple-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold text-slate-900">
+                        Basis SHU Buku / Akrual Penuh
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Membagikan seluruh SHU Buku ({formatRp(preview?.netShuAmount ?? 0)}), cocok bila seluruh bon akhir tahun dipastikan terpotong gaji sebelum pencairan RAT.
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {distributionBasis === 'ACCRUAL' && effectiveDeferredMargin > 0 && (
+                <div
+                  data-testid="accrual-deferred-warning"
+                  className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Perhatian: Sebesar <strong>{formatRp(effectiveDeferredMargin)}</strong> dari SHU Buku masih tertahan di piutang Bon Toko belum lunas ({formatRp(effectiveUnpaidStoreCreditBalance)}). Pastikan saldo kas brankas mencukupi atau potong kewajiban bon anggota terkait saat pencairan.
+                  </span>
+                </div>
+              )}
+
+              {preview &&
+                settings.payout_method === 'CASH_PAYOUT' &&
+                preview.memberShuTotal > preview.closingCashBalance && (
+                  <div
+                    data-testid="cash-insufficiency-warning"
+                    className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex items-start gap-2.5"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>
+                      Peringatan Likuiditas Kas: Total SHU anggota yang hendak dicairkan tunai ({formatRp(preview.memberShuTotal)}) melebihi Saldo Kas Brankas tersedia ({formatRp(preview.closingCashBalance)}). Pertimbangkan beralih ke Basis SHU Terealisasi Kas atau metode Dikreditkan ke Simpanan Anggota.
+                    </span>
+                  </div>
+                )}
+            </div>
+
             {!validation.valid && (
               <div
                 data-testid="rat-validation-error"
@@ -1240,20 +1542,144 @@ export default function TutupBuku({
                 </div>
               </div>
 
+              {/* 3 KARTU PERBANDINGAN LIKUIDITAS SHU: AKRUAL VS TERTAHAN BON TOKO VS TEREALISASI KAS */}
+              <div
+                data-testid="shu-liquidity-breakdown-panel"
+                className="grid grid-cols-1 md:grid-cols-3 gap-4"
+              >
+                {/* Kartu 1: Total SHU Buku (Akrual) */}
+                <div className="rounded-xl border border-purple-200 bg-purple-50/60 p-4 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-purple-800">
+                        Total SHU Buku (Akrual)
+                      </p>
+                      <InfoTooltip
+                        title="Total SHU Buku (Akrual)"
+                        content="Keseluruhan SHU bersih tahun buku dari transaksi Tunai, Potong Simpanan, dan Bon Toko ditambah realisasi margin pembiayaan barang dikurangi beban operasional."
+                      />
+                    </div>
+                    <p
+                      data-testid="shu-accrual-amount"
+                      className="text-2xl font-bold text-purple-950 mt-1.5 tabular-nums"
+                      style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                    >
+                      {formatRp(preview.netShuAmount)}
+                    </p>
+                  </div>
+                  <p className="text-[11px] text-purple-700 mt-2">
+                    Tunai + Potong Simpanan + Bon Toko
+                  </p>
+                </div>
+
+                {/* Kartu 2: SHU Tertahan di Piutang Bon Toko */}
+                <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-4 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                        SHU Tertahan di Piutang Bon Toko
+                      </p>
+                      <InfoTooltip
+                        title="SHU Tertahan di Piutang Bon Toko"
+                        content="Porsi margin laba kotor dari transaksi Bon Toko yang belum terpotong gaji atau belum dilunasi. Nilai ini masih berbentuk piutang anggota, belum menjadi uang tunai."
+                      />
+                    </div>
+                    <p
+                      data-testid="shu-deferred-margin-amount"
+                      className="text-2xl font-bold text-amber-900 mt-1.5 tabular-nums"
+                      style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                    >
+                      {effectiveDeferredMargin > 0
+                        ? `- ${formatRp(effectiveDeferredMargin)}`
+                        : formatRp(0)}
+                    </p>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-amber-800">
+                      Dari {formatRp(effectiveUnpaidStoreCreditBalance)} piutang bon belum lunas ({effectiveActiveStoreCreditCount} transaksi{effectiveActiveDebtorCount > 0 ? ` • ${effectiveActiveDebtorCount} anggota` : ''})
+                    </p>
+                    {inRouter ? (
+                      <Link
+                        to="/admin/buku-besar-bon-toko"
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 hover:underline whitespace-nowrap"
+                      >
+                        Buku Besar Bon Toko →
+                      </Link>
+                    ) : (
+                      <a
+                        href="/admin/buku-besar-bon-toko"
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 hover:underline whitespace-nowrap"
+                      >
+                        Buku Besar Bon Toko →
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {/* Kartu 3: SHU Terealisasi Kas (Siap Cair) */}
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-4 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                        SHU Terealisasi Kas (Siap Cair)
+                      </p>
+                      <InfoTooltip
+                        title="SHU Terealisasi Kas (Likuid)"
+                        content="Nominal SHU bersih yang sudah masuk menjadi uang tunai di brankas/rekening koperasi (Total SHU Buku dikurangi margin laba kotor yang masih tertahan di piutang Bon Toko)."
+                      />
+                    </div>
+                    <p
+                      data-testid="shu-realized-cash-amount"
+                      className="text-2xl font-bold text-emerald-950 mt-1.5 tabular-nums"
+                      style={{ fontFamily: "'IBM Plex Serif', serif" }}
+                    >
+                      {formatRp(realizedCashShu)}
+                    </p>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+                    {preview.closingCashBalance >= realizedCashShu ? (
+                      <span
+                        data-testid="shu-cash-sufficiency-badge"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300"
+                      >
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        Kas Brankas Mencukupi ({formatRp(preview.closingCashBalance)})
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="shu-cash-sufficiency-badge"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Kas Brankas Kurang ({formatRp(preview.closingCashBalance)})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <div className="rounded-xl border border-purple-200 bg-purple-50/70 p-4">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-purple-700">
-                    SHU Bersih Tahun Buku
+                    {distributionBasis === 'REALIZED_CASH'
+                      ? 'Basis SHU Dibagikan (Kas)'
+                      : 'SHU Bersih Tahun Buku'}
                   </p>
                   <p
                     data-testid="net-shu-amount"
                     className="text-xl font-bold text-purple-950 mt-1 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
-                    {formatRp(preview.netShuAmount)}
+                    {formatRp(
+                      distributionBasis === 'REALIZED_CASH'
+                        ? realizedCashShu
+                        : preview.netShuAmount
+                    )}
                   </p>
                   <p className="text-[11px] text-purple-700 mt-1">
-                    Laba Kotor + Margin Barang − Opex
+                    {distributionBasis === 'REALIZED_CASH'
+                      ? `Dari SHU Buku ${formatRp(preview.netShuAmount)} − Tertahan ${formatRp(effectiveDeferredMargin)}`
+                      : 'Laba Kotor + Margin Barang − Opex'}
                   </p>
                 </div>
 
@@ -1590,29 +2016,85 @@ export default function TutupBuku({
                     )}
                   </div>
                   <p className="text-xs text-on-surface-variant mt-0.5">
-                    Menampilkan {filteredMemberRows.length} dari {preview.memberRows.length} anggota aktif
+                    {filteredMemberRows.length === 0
+                      ? `Menampilkan 0 dari ${preview.memberRows.length} anggota aktif`
+                      : `Menampilkan ${shuStartIdx}–${shuEndIdx} dari ${preview.memberRows.length} anggota aktif${
+                          filteredMemberRows.length !== preview.memberRows.length
+                            ? ` (terfilter: ${filteredMemberRows.length})`
+                            : ''
+                        }`}
                   </p>
                 </div>
 
-                <div className="relative w-full md:w-80">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={memberSearch}
-                    onChange={(e) => setMemberSearch(e.target.value)}
-                    placeholder="Cari NRP atau Nama Anggota..."
-                    className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
-                  {memberSearch && (
+                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full md:w-auto">
+                  <select
+                    data-testid="shu-satker-filter"
+                    aria-label="Filter Satker SHU"
+                    value={selectedShuSatker}
+                    onChange={(e) => setSelectedShuSatker(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                  >
+                    <option value={SATKER_ALL}>
+                      Semua Satker ({shuSatkerOptions.totalCount} Anggota)
+                    </option>
+                    {shuSatkerOptions.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {shuSatkerOptions.unassignedCount > 0 && (
+                      <option value={SATKER_UNASSIGNED}>
+                        Belum Diisi Satker ({shuSatkerOptions.unassignedCount})
+                      </option>
+                    )}
+                  </select>
+
+                  <div className="relative w-full sm:w-64 md:w-72">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={memberSearch}
+                      onChange={(e) => setMemberSearch(e.target.value)}
+                      placeholder="Cari No. Ref, NRP, Nama, atau Satker..."
+                      className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    {memberSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setMemberSearch('')}
+                        aria-label="Hapus pencarian anggota"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setMemberSearch('')}
-                      aria-label="Hapus pencarian anggota"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      data-testid="export-shu-excel-btn"
+                      onClick={handleExportMemberShuExcel}
+                      disabled={filteredMemberRows.length === 0 || exportingShuExcel}
+                      title="Ekspor seluruh baris hasil filter aktif ke Excel (.xlsx) lengkap dengan kolom tanda tangan & rekap per Satker"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      {exportingShuExcel ? 'Mengekspor...' : 'Ekspor Excel'}
                     </button>
-                  )}
+
+                    <button
+                      type="button"
+                      data-testid="export-shu-pdf-btn"
+                      onClick={handleExportMemberShuPdf}
+                      disabled={filteredMemberRows.length === 0}
+                      title="Cetak PDF Landscape A4 Lampiran Daftar Pembagian & Tanda Terima SHU Anggota"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      PDF Penerima SHU
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1621,7 +2103,7 @@ export default function TutupBuku({
                   <thead className="bg-slate-50 border-b border-slate-200">
                     <tr>
                       <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        NRP &amp; Nama Anggota
+                        No. Ref, NRP, Nama &amp; Satker
                       </th>
                       <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                         Kontribusi Simpanan
@@ -1641,14 +2123,14 @@ export default function TutupBuku({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredMemberRows.length === 0 ? (
+                    {paginatedMemberRows.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-10 text-center text-sm text-slate-500">
                           Tidak ada data anggota aktif yang cocok.
                         </td>
                       </tr>
                     ) : (
-                      filteredMemberRows.map((row, idx) => (
+                      paginatedMemberRows.map((row, idx) => (
                         <tr
                           key={row.memberId}
                           className={`border-b border-slate-100 hover:bg-slate-50/80 transition-colors ${
@@ -1656,10 +2138,22 @@ export default function TutupBuku({
                           }`}
                         >
                           <td className="px-4 py-3">
-                            <div className="font-semibold text-slate-900 text-xs sm:text-sm">
-                              {row.nama}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {row.nomor_referensi && String(row.nomor_referensi).trim() && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                                  [{String(row.nomor_referensi).trim()}]
+                                </span>
+                              )}
+                              <span className="font-semibold text-slate-900 text-xs sm:text-sm">
+                                {row.nama}
+                              </span>
+                              {row.satker && String(row.satker).trim() && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-200">
+                                  {String(row.satker).trim()}
+                                </span>
+                              )}
                             </div>
-                            <div className="text-[11px] font-mono text-slate-500">
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
                               NRP: {row.nrp || '-'}
                               {row.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(row.tanggal_lahir)}` : ''}
                             </div>
@@ -1686,8 +2180,10 @@ export default function TutupBuku({
                   {filteredMemberRows.length > 0 && (
                     <tfoot className="bg-primary/5 border-t-2 border-primary/20">
                       <tr>
-                        <td className="px-4 py-3 font-bold text-primary text-sm">
-                          TOTAL ({filteredMemberRows.length} Anggota)
+                        <td className="px-4 py-3 font-bold text-primary text-xs sm:text-sm">
+                          {filteredMemberRows.length !== preview.memberRows.length
+                            ? `TOTAL (SELURUH HASIL FILTER • ${filteredMemberRows.length} Anggota)`
+                            : `TOTAL (${filteredMemberRows.length} Anggota)`}
                         </td>
                         <td className="px-4 py-3 text-right font-bold text-slate-800 tabular-nums">
                           {formatRp(filteredTotals.savings)}
@@ -1709,6 +2205,96 @@ export default function TutupBuku({
                   )}
                 </table>
               </div>
+
+              {filteredMemberRows.length > 0 && (
+                <div
+                  data-testid="shu-pagination-bar"
+                  className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600"
+                >
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <label htmlFor="shu-page-size-select" className="font-medium text-slate-600">
+                      Baris/halaman:
+                    </label>
+                    <select
+                      id="shu-page-size-select"
+                      data-testid="shu-page-size-select"
+                      aria-label="Baris per halaman"
+                      value={shuPageSize}
+                      onChange={(e) => setShuPageSize(Number(e.target.value))}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                    >
+                      <option value={10}>10</option>
+                      <option value={25}>25</option>
+                      <option value={50}>50</option>
+                      <option value={100}>100</option>
+                    </select>
+                    <span>
+                      Menampilkan <strong>{shuStartIdx}–{shuEndIdx}</strong> dari{' '}
+                      <strong>{filteredMemberRows.length}</strong> anggota
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setShuCurrentPage(1)}
+                      disabled={safeShuPage <= 1}
+                      aria-label="Halaman pertama"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <ChevronsLeft className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Awal</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShuCurrentPage((p) => Math.max(1, p - 1))}
+                      disabled={safeShuPage <= 1}
+                      aria-label="Halaman sebelumnya"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Prev</span>
+                    </button>
+
+                    {shuPageNumbers.map((pageNum) => (
+                      <button
+                        key={pageNum}
+                        type="button"
+                        onClick={() => setShuCurrentPage(pageNum)}
+                        aria-current={pageNum === safeShuPage ? 'page' : undefined}
+                        className={`min-w-[28px] px-2 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                          pageNum === safeShuPage
+                            ? 'bg-primary text-white border-primary shadow-xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {pageNum}
+                      </button>
+                    ))}
+
+                    <button
+                      type="button"
+                      onClick={() => setShuCurrentPage((p) => Math.min(shuTotalPages, p + 1))}
+                      disabled={safeShuPage >= shuTotalPages}
+                      aria-label="Halaman berikutnya"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <span className="hidden sm:inline">Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShuCurrentPage(shuTotalPages)}
+                      disabled={safeShuPage >= shuTotalPages}
+                      aria-label="Halaman terakhir"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <span className="hidden sm:inline">Akhir</span>
+                      <ChevronsRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* 1-CLICK EXECUTION PANEL */}

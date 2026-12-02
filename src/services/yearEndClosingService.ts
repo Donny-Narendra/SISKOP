@@ -9,6 +9,15 @@ import {
 } from './monthlyClosingService';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
+export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
+
+export interface AnnualShuLiquidityBreakdown {
+  fiscalYear: number;
+  unpaidStoreCreditBalance: number;
+  deferredStoreCreditMargin: number;
+  activeStoreCreditCount: number;
+  activeDebtorCount: number;
+}
 
 export interface RatShuSettings {
   id?: string;
@@ -26,6 +35,7 @@ export interface RatShuSettings {
   member_capital_pct: number;
   payout_method: ShuPayoutMethod;
   target_deposit_type_code: string;
+  shu_distribution_basis?: ShuDistributionBasis;
   updated_at?: string;
 }
 
@@ -55,6 +65,8 @@ export interface MemberContributionInput {
   memberId: string;
   nrp: string;
   nama: string;
+  nomor_referensi?: string | null;
+  satker?: string | null;
   tanggal_lahir?: string | null;
   totalSavingsContribution: number;
   totalTransactionContribution: number;
@@ -144,6 +156,13 @@ export interface YearEndClosingPreview {
   totalAllMembersSavings: number;
   totalAllMembersTransactions: number;
   memberRows: MemberShuPreviewRow[];
+  unpaidStoreCreditBalance?: number;
+  deferredStoreCreditMargin?: number;
+  activeStoreCreditCount?: number;
+  activeDebtorCount?: number;
+  realizedCashShu?: number;
+  shuDistributionBasis?: ShuDistributionBasis;
+  distributableShuBase?: number;
   memberSnapshotSource?: {
     source: 'monthly_member_summaries' | 'live_recalculation';
     fiscalYear?: number;
@@ -222,6 +241,12 @@ function normalizePayoutMethod(raw?: string | null): ShuPayoutMethod {
     : 'CASH_PAYOUT';
 }
 
+function normalizeShuDistributionBasis(raw?: string | null): ShuDistributionBasis {
+  return String(raw || '').toUpperCase() === 'REALIZED_CASH'
+    ? 'REALIZED_CASH'
+    : 'ACCRUAL';
+}
+
 function normalizeRatSettings(raw: Partial<RatShuSettings>, fiscalYear: number): RatShuSettings {
   const defaults = createDefaultRatSettings(fiscalYear);
   const reserve_fund_pct =
@@ -280,6 +305,7 @@ function normalizeRatSettings(raw: Partial<RatShuSettings>, fiscalYear: number):
     target_deposit_type_code:
       String(raw.target_deposit_type_code || defaults.target_deposit_type_code).trim() ||
       defaults.target_deposit_type_code,
+    shu_distribution_basis: normalizeShuDistributionBasis(raw.shu_distribution_basis),
     updated_at: raw.updated_at,
   };
 }
@@ -473,12 +499,24 @@ export function recalculatePreviewWithSettings(
     return preview;
   }
 
-  const allocation = calculateShuAllocation(preview.netShuAmount, settings);
+  const deferredMargin = Math.max(0, Math.round(Number(preview.deferredStoreCreditMargin ?? 0)));
+  const realizedCashShu = Math.max(
+    0,
+    Math.round(Number(preview.netShuAmount || 0)) - deferredMargin
+  );
+  const basis: ShuDistributionBasis =
+    settings.shu_distribution_basis === 'REALIZED_CASH' ? 'REALIZED_CASH' : 'ACCRUAL';
+  const distributableShuBase =
+    basis === 'REALIZED_CASH' ? realizedCashShu : preview.netShuAmount;
+
+  const allocation = calculateShuAllocation(distributableShuBase, settings);
   const distributed = distributeMemberShuRows(
     preview.memberRows.map((r) => ({
       memberId: r.memberId,
       nrp: r.nrp,
       nama: r.nama,
+      nomor_referensi: r.nomor_referensi ?? null,
+      satker: r.satker ?? null,
       tanggal_lahir: r.tanggal_lahir,
       totalSavingsContribution: r.totalSavingsContribution,
       totalTransactionContribution: r.totalTransactionContribution,
@@ -515,7 +553,290 @@ export function recalculatePreviewWithSettings(
     totalAllMembersSavings: distributed.totalAllMembersSavings,
     totalAllMembersTransactions: distributed.totalAllMembersTransactions,
     memberRows: distributed.memberRows,
+    realizedCashShu,
+    shuDistributionBasis: basis,
+    distributableShuBase: allocation.distributableShu,
   };
+}
+
+function extractIsoYmd(raw?: string | null): string {
+  if (!raw) return '';
+  const m = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
+}
+
+function resolveRowEffectiveYmd(row: any, dateField?: string): string {
+  const tx = extractIsoYmd(row?.transaction_date);
+  if (tx) return tx;
+  const py = Number(row?.period_year);
+  const pm = Number(row?.period_month);
+  if (
+    Number.isInteger(py) &&
+    py >= 1900 &&
+    py <= 2100 &&
+    Number.isInteger(pm) &&
+    pm >= 1 &&
+    pm <= 12
+  ) {
+    const lastDay = new Date(py, pm, 0).getDate();
+    return `${py}-${String(pm).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  }
+  if (dateField) {
+    const df = extractIsoYmd(row?.[dateField]);
+    if (df) return df;
+  }
+  return extractIsoYmd(row?.created_at);
+}
+
+/**
+ * Menghitung porsi margin laba kotor yang masih tertahan pada piutang Bon Toko
+ * (sales.paid_credit > 0) yang belum lunas pada tahun buku tertentu.
+ */
+export function computeAnnualShuLiquidityFromRows(params: {
+  fiscalYear: number;
+  sales: any[];
+  saleItems: any[];
+  products: any[];
+  storeCreditPayments: any[];
+}): AnnualShuLiquidityBreakdown {
+  const { fiscalYear, sales, saleItems, products, storeCreditPayments } = params;
+  const yearStartDate = `${fiscalYear}-01-01`;
+  const yearEndDate = `${fiscalYear}-12-31`;
+
+  const creditSales = (sales || []).filter((s: any) => {
+    if (s?.sale_status && String(s.sale_status).toLowerCase() !== 'completed') {
+      return false;
+    }
+    const paidCredit = Number(s?.paid_credit ?? 0);
+    if (!Number.isFinite(paidCredit) || paidCredit <= 0) return false;
+    const effDate = resolveRowEffectiveYmd(s);
+    if (!effDate) return true;
+    return effDate >= yearStartDate && effDate <= yearEndDate;
+  });
+
+  if (creditSales.length === 0) {
+    return {
+      fiscalYear,
+      unpaidStoreCreditBalance: 0,
+      deferredStoreCreditMargin: 0,
+      activeStoreCreditCount: 0,
+      activeDebtorCount: 0,
+    };
+  }
+
+  const buyPriceMap = new Map<string, number>();
+  for (const p of products || []) {
+    if (p?.id) buyPriceMap.set(String(p.id), Math.max(0, Number(p.buy_price ?? 0)));
+  }
+
+  const costBySaleId = new Map<string, number>();
+  for (const si of saleItems || []) {
+    const sId = si?.sale_id ? String(si.sale_id) : '';
+    if (!sId) continue;
+    const qty = Math.max(0, Number(si?.quantity ?? si?.qty ?? 0));
+    const directBuyPrice = Number(si?.buy_price ?? 0);
+    const buyPrice =
+      directBuyPrice > 0
+        ? directBuyPrice
+        : si?.product_id
+        ? buyPriceMap.get(String(si.product_id)) ?? 0
+        : 0;
+    costBySaleId.set(sId, (costBySaleId.get(sId) || 0) + qty * Math.max(0, buyPrice));
+  }
+
+  const creditSaleIdSet = new Set(
+    creditSales.map((s: any) => String(s?.id || '')).filter(Boolean)
+  );
+  const paidBySaleId = new Map<string, number>();
+  const unlinkedPaidByMember = new Map<string, number>();
+
+  for (const p of storeCreditPayments || []) {
+    const pDate = resolveRowEffectiveYmd(p, 'payment_date');
+    if (pDate && pDate > yearEndDate) continue;
+    const amt = Math.max(0, Number(p?.amount ?? 0));
+    if (!Number.isFinite(amt) || amt <= 0) continue;
+
+    const sId = p?.sale_id ? String(p.sale_id) : '';
+    if (sId && creditSaleIdSet.has(sId)) {
+      paidBySaleId.set(sId, (paidBySaleId.get(sId) || 0) + amt);
+    } else if (!sId && p?.member_id) {
+      const mId = String(p.member_id);
+      unlinkedPaidByMember.set(mId, (unlinkedPaidByMember.get(mId) || 0) + amt);
+    }
+  }
+
+  // Sort sales FIFO for deterministic allocation of any unlinked member payments
+  const sortedSales = [...creditSales].sort((a, b) => {
+    const da = resolveRowEffectiveYmd(a) || String(a?.created_at || '');
+    const db = resolveRowEffectiveYmd(b) || String(b?.created_at || '');
+    return da.localeCompare(db);
+  });
+
+  let unpaidStoreCreditBalance = 0;
+  let deferredStoreCreditMargin = 0;
+  let activeStoreCreditCount = 0;
+  const activeDebtorIds = new Set<string>();
+
+  for (const s of sortedSales) {
+    const sId = s?.id ? String(s.id) : '';
+    const mId = s?.member_id ? String(s.member_id) : '';
+    const paidCredit = Math.max(0, Number(s?.paid_credit ?? 0));
+    const totalAmount = Math.max(paidCredit, Number(s?.total_amount ?? 0));
+
+    let appliedPaid = sId ? paidBySaleId.get(sId) || 0 : 0;
+    const remainingAfterDirect = Math.max(0, paidCredit - appliedPaid);
+    if (remainingAfterDirect > 0 && mId) {
+      const unlinkedPool = unlinkedPaidByMember.get(mId) || 0;
+      if (unlinkedPool > 0) {
+        const take = Math.min(remainingAfterDirect, unlinkedPool);
+        appliedPaid += take;
+        unlinkedPaidByMember.set(mId, unlinkedPool - take);
+      }
+    }
+
+    const unpaidBalance = Math.max(0, Math.min(paidCredit, paidCredit - appliedPaid));
+    if (unpaidBalance <= 0) continue;
+
+    unpaidStoreCreditBalance += unpaidBalance;
+    activeStoreCreditCount += 1;
+    if (mId) activeDebtorIds.add(mId);
+
+    const totalCost = sId ? costBySaleId.get(sId) || 0 : 0;
+    const grossMargin = Math.max(0, totalAmount - totalCost);
+    const unpaidRatio = totalAmount > 0 ? Math.min(1, unpaidBalance / totalAmount) : 0;
+    deferredStoreCreditMargin += Math.round(grossMargin * unpaidRatio);
+  }
+
+  return {
+    fiscalYear,
+    unpaidStoreCreditBalance: Math.round(unpaidStoreCreditBalance),
+    deferredStoreCreditMargin: Math.round(deferredStoreCreditMargin),
+    activeStoreCreditCount,
+    activeDebtorCount: activeDebtorIds.size,
+  };
+}
+
+/**
+ * Mengambil data transaksi Bon Toko dan pelunasannya untuk menghitung
+ * SHU Tertahan di Piutang Bon Toko pada tahun buku terpilih.
+ */
+export async function getAnnualShuLiquidityBreakdown(
+  fiscalYear: number
+): Promise<AnnualShuLiquidityBreakdown> {
+  const yearStartDate = `${fiscalYear}-01-01`;
+  const yearEndDate = `${fiscalYear}-12-31`;
+
+  let { data: rawSales, error: salesErr } = await safeFetchPaged<any>(() => {
+    const t: any = supabase?.from?.('sales');
+    if (!t || typeof t.select !== 'function') return null;
+    let q = t.select(
+      'id, member_id, total_amount, paid_credit, sale_status, transaction_date, period_year, period_month, created_at'
+    );
+    if (q && typeof q.gt === 'function') q = q.gt('paid_credit', 0);
+    return q;
+  });
+
+  if (salesErr && isMissingColumnErr(salesErr)) {
+    const fbSales = await safeFetchPaged<any>(() => {
+      const t: any = supabase?.from?.('sales');
+      if (!t || typeof t.select !== 'function') return null;
+      let q = t.select('id, member_id, total_amount, paid_credit, sale_status, created_at');
+      if (q && typeof q.gt === 'function') q = q.gt('paid_credit', 0);
+      return q;
+    });
+    rawSales = fbSales.data;
+  }
+
+  const creditSalesInYear = (rawSales || []).filter((s: any) => {
+    if (s?.sale_status && String(s.sale_status).toLowerCase() !== 'completed') {
+      return false;
+    }
+    const credit = Number(s?.paid_credit ?? 0);
+    if (!Number.isFinite(credit) || credit <= 0) return false;
+    const effDate = resolveRowEffectiveYmd(s);
+    if (!effDate) return true;
+    return effDate >= yearStartDate && effDate <= yearEndDate;
+  });
+
+  if (creditSalesInYear.length === 0) {
+    return {
+      fiscalYear,
+      unpaidStoreCreditBalance: 0,
+      deferredStoreCreditMargin: 0,
+      activeStoreCreditCount: 0,
+      activeDebtorCount: 0,
+    };
+  }
+
+  const saleIds = creditSalesInYear.map((s: any) => s?.id).filter(Boolean).map(String);
+  let saleItems: any[] = [];
+  if (saleIds.length > 0) {
+    let { data: siRows, error: siErr } = await safeFetchPaged<any>(() => {
+      const t: any = supabase?.from?.('sale_items');
+      if (!t || typeof t.select !== 'function') return null;
+      const q = t.select('sale_id, product_id, quantity, qty, buy_price');
+      return q && typeof q.in === 'function' ? q.in('sale_id', saleIds) : q;
+    });
+    if (siErr && isMissingColumnErr(siErr)) {
+      const fbSi = await safeFetchPaged<any>(() => {
+        const t: any = supabase?.from?.('sale_items');
+        if (!t || typeof t.select !== 'function') return null;
+        const q = t.select('sale_id, product_id, quantity, qty');
+        return q && typeof q.in === 'function' ? q.in('sale_id', saleIds) : q;
+      });
+      siRows = fbSi.data;
+      if (fbSi.error && isMissingColumnErr(fbSi.error)) {
+        const fbSi2 = await safeFetchPaged<any>(() => {
+          const t: any = supabase?.from?.('sale_items');
+          if (!t || typeof t.select !== 'function') return null;
+          const q = t.select('sale_id, product_id, quantity');
+          return q && typeof q.in === 'function' ? q.in('sale_id', saleIds) : q;
+        });
+        siRows = fbSi2.data;
+      }
+    }
+    saleItems = siRows || [];
+  }
+
+  const productIds = Array.from(
+    new Set(saleItems.map((si: any) => si?.product_id).filter(Boolean).map(String))
+  );
+  let products: any[] = [];
+  if (productIds.length > 0) {
+    const { data: prodRows } = await safeFetchPaged<any>(() => {
+      const t: any = supabase?.from?.('products');
+      if (!t || typeof t.select !== 'function') return null;
+      const q = t.select('id, buy_price');
+      return q && typeof q.in === 'function' ? q.in('id', productIds) : q;
+    });
+    products = prodRows || [];
+  }
+
+  let { data: scPayments, error: payErr } = await safeFetchPaged<any>(() => {
+    const t: any = supabase?.from?.('store_credit_payments');
+    if (!t || typeof t.select !== 'function') return null;
+    const q = t.select(
+      'id, sale_id, member_id, amount, payment_date, transaction_date, period_year, period_month, created_at'
+    );
+    return q;
+  });
+
+  if (payErr && isMissingColumnErr(payErr)) {
+    const fbPay = await safeFetchPaged<any>(() => {
+      const t: any = supabase?.from?.('store_credit_payments');
+      if (!t || typeof t.select !== 'function') return null;
+      return t.select('id, sale_id, amount, payment_date, created_at');
+    });
+    scPayments = fbPay.data;
+  }
+
+  return computeAnnualShuLiquidityFromRows({
+    fiscalYear,
+    sales: creditSalesInYear,
+    saleItems,
+    products,
+    storeCreditPayments: scPayments || [],
+  });
 }
 
 // ─── Safe Paged Query Helpers ────────────────────────────────────────────────
@@ -641,7 +962,12 @@ export async function saveYearEndSettings(settings: RatShuSettings): Promise<Rat
     throw new Error(`Gagal menyimpan pengaturan RAT: ${res.error.message}`);
   }
 
-  return res?.data ? normalizeRatSettings(res.data, normalized.fiscal_year) : { ...normalized };
+  return res?.data
+    ? {
+        ...normalizeRatSettings(res.data, normalized.fiscal_year),
+        shu_distribution_basis: normalized.shu_distribution_basis,
+      }
+    : { ...normalized };
 }
 
 function mapClosingRecord(row: any): FiscalYearClosingRecord {
@@ -804,21 +1130,41 @@ async function buildClosedPreviewFromRecord(
   const memberIds = Array.from(
     new Set(rawDist.map((d: any) => d?.member_id).filter(Boolean).map(String))
   );
-  const memberLookup = new Map<string, { nrp: string; nama: string; tanggal_lahir?: string | null }>();
+  const memberLookup = new Map<
+    string,
+    {
+      nrp: string;
+      nama: string;
+      tanggal_lahir?: string | null;
+      nomor_referensi?: string | null;
+      satker?: string | null;
+    }
+  >();
   if (memberIds.length > 0) {
     try {
-      const { data: anggotaRows } = await safeFetchPaged<any>(() => {
+      let { data: anggotaRows, error: anggotaLookupErr } = await safeFetchPaged<any>(() => {
         const t: any = supabase?.from?.('anggota');
         if (!t || typeof t.select !== 'function') return null;
-        const q = t.select('id, nrp, nama, tanggal_lahir');
+        const q = t.select('id, nrp, nama, tanggal_lahir, nomor_referensi, satker');
         return q && typeof q.in === 'function' ? q.in('id', memberIds) : q;
       });
-      for (const m of anggotaRows) {
+      if (anggotaLookupErr && isMissingColumnErr(anggotaLookupErr)) {
+        const fallbackLookup = await safeFetchPaged<any>(() => {
+          const t: any = supabase?.from?.('anggota');
+          if (!t || typeof t.select !== 'function') return null;
+          const q = t.select('id, nrp, nama, tanggal_lahir');
+          return q && typeof q.in === 'function' ? q.in('id', memberIds) : q;
+        });
+        anggotaRows = fallbackLookup.data;
+      }
+      for (const m of anggotaRows || []) {
         if (m?.id) {
           memberLookup.set(String(m.id), {
             nrp: String(m.nrp || ''),
             nama: String(m.nama || ''),
             tanggal_lahir: m.tanggal_lahir ?? null,
+            nomor_referensi: m.nomor_referensi ?? null,
+            satker: m.satker ?? null,
           });
         }
       }
@@ -835,6 +1181,8 @@ async function buildClosedPreviewFromRecord(
       memberId: mid,
       nrp: String(joined?.nrp ?? info?.nrp ?? ''),
       nama: String(joined?.nama ?? info?.nama ?? 'Anggota'),
+      nomor_referensi: joined?.nomor_referensi ?? info?.nomor_referensi ?? null,
+      satker: joined?.satker ?? info?.satker ?? null,
       tanggal_lahir: joined?.tanggal_lahir ?? info?.tanggal_lahir ?? null,
       totalSavingsContribution: Number(d.total_savings_contribution ?? 0),
       totalTransactionContribution: Number(d.total_transaction_contribution ?? 0),
@@ -1159,16 +1507,27 @@ export async function computeYearEndPreview(
   let { data: anggotaRows, error: anggotaErr } = await safeFetchPaged<any>(() => {
     const t: any = supabase?.from?.('anggota');
     if (!t || typeof t.select !== 'function') return null;
-    return t.select('id, nrp, nama, tanggal_lahir, status, membership_status');
+    return t.select(
+      'id, nrp, nama, tanggal_lahir, nomor_referensi, satker, status, membership_status'
+    );
   });
 
   if (anggotaErr && isMissingColumnErr(anggotaErr)) {
-    const fallbackAnggota = await safeFetchPaged<any>(() => {
+    const fallbackWithMembership = await safeFetchPaged<any>(() => {
       const t: any = supabase?.from?.('anggota');
       if (!t || typeof t.select !== 'function') return null;
-      return t.select('id, nrp, nama, tanggal_lahir, status');
+      return t.select('id, nrp, nama, tanggal_lahir, status, membership_status');
     });
-    anggotaRows = fallbackAnggota.data;
+    if (fallbackWithMembership.error && isMissingColumnErr(fallbackWithMembership.error)) {
+      const fallbackBasic = await safeFetchPaged<any>(() => {
+        const t: any = supabase?.from?.('anggota');
+        if (!t || typeof t.select !== 'function') return null;
+        return t.select('id, nrp, nama, tanggal_lahir, status');
+      });
+      anggotaRows = fallbackBasic.data;
+    } else {
+      anggotaRows = fallbackWithMembership.data;
+    }
   }
 
   const activeMembers = (anggotaRows || []).filter((m: any) => {
@@ -1260,6 +1619,8 @@ export async function computeYearEndPreview(
   }
 
   let cogs = 0;
+  let yearSaleItems: any[] = [];
+  let yearProducts: any[] = [];
   const yearSaleIds = salesInYear.map((s: any) => s?.id).filter(Boolean).map(String);
   if (yearSaleIds.length > 0) {
     const yearSaleIdSet = new Set(yearSaleIds);
@@ -1282,6 +1643,7 @@ export async function computeYearEndPreview(
     const filteredItems = (saleItems || []).filter(
       (si: any) => !si?.sale_id || yearSaleIdSet.has(String(si.sale_id))
     );
+    yearSaleItems = filteredItems;
     const productIds = Array.from(
       new Set(filteredItems.map((si: any) => si?.product_id).filter(Boolean).map(String))
     );
@@ -1293,7 +1655,8 @@ export async function computeYearEndPreview(
         const q = t.select('id, buy_price');
         return q && typeof q.in === 'function' ? q.in('id', productIds) : q;
       });
-      for (const p of prodRows || []) {
+      yearProducts = prodRows || [];
+      for (const p of yearProducts) {
         if (p?.id) buyPriceMap.set(String(p.id), Number(p.buy_price ?? 0));
       }
     }
@@ -1432,6 +1795,8 @@ export async function computeYearEndPreview(
             memberId: mId,
             nrp: String(r.member_nrp || meta?.nrp || ''),
             nama: String(r.member_name || meta?.nama || ''),
+            nomor_referensi: meta?.nomor_referensi ?? null,
+            satker: meta?.satker ?? null,
             tanggal_lahir: meta?.tanggal_lahir ?? null,
             totalSavingsContribution: Math.max(
               0,
@@ -1466,6 +1831,8 @@ export async function computeYearEndPreview(
         memberId: mId,
         nrp: String(m.nrp || ''),
         nama: String(m.nama || ''),
+        nomor_referensi: m.nomor_referensi ?? null,
+        satker: m.satker ?? null,
         tanggal_lahir: m.tanggal_lahir ?? null,
         totalSavingsContribution: memberSavingsMap.get(mId) || 0,
         totalTransactionContribution: borrowerContribution,
@@ -1475,6 +1842,18 @@ export async function computeYearEndPreview(
       source: 'live_recalculation',
     };
   }
+
+  const liquidity = computeAnnualShuLiquidityFromRows({
+    fiscalYear,
+    sales: salesInYear,
+    saleItems: yearSaleItems,
+    products: yearProducts,
+    storeCreditPayments: scPayments || [],
+  });
+  const realizedCashShu = Math.max(
+    0,
+    Math.round(netShuAmount) - liquidity.deferredStoreCreditMargin
+  );
 
   const basePreview: YearEndClosingPreview = {
     fiscalYear,
@@ -1514,6 +1893,11 @@ export async function computeYearEndPreview(
       jasaUsahaAmount: 0,
       totalShuReceived: 0,
     })),
+    unpaidStoreCreditBalance: liquidity.unpaidStoreCreditBalance,
+    deferredStoreCreditMargin: liquidity.deferredStoreCreditMargin,
+    activeStoreCreditCount: liquidity.activeStoreCreditCount,
+    activeDebtorCount: liquidity.activeDebtorCount,
+    realizedCashShu,
     memberSnapshotSource,
   };
 

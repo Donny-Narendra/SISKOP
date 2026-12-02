@@ -2424,6 +2424,8 @@ export interface BulkCheckLoansOptions {
   paymentDate?: string; // 'YYYY-MM-DD'
   loanIds?: string[];
   restrictToTargetYear?: boolean;
+  useEffectivePeriodDate?: boolean;
+  recordCashFlow?: boolean;
 }
 
 /**
@@ -2443,19 +2445,18 @@ export const bulkCheckAllLoansUpToMonth = async (
   const cutoffDateIso = cutoffDate.toISOString();
   const cutoffDateStr = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
+  const useEffectivePeriodDate = options.useEffectivePeriodDate === true;
+  const shouldRecordCashFlow = options.recordCashFlow !== false;
+  const customDateYmd = options.paymentDate?.trim().match(/^(\d{4}-\d{2}-\d{2})$/)?.[1] || null;
+
   // Tentukan base timestamp untuk pencatatan kas berurutan (+10ms per baris)
   let baseTime = Date.now();
-  if (options.paymentDate) {
-    const match = options.paymentDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (match) {
-      const y = parseInt(match[1], 10);
-      const m = parseInt(match[2], 10);
-      const d = parseInt(match[3], 10);
-      baseTime = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds(), 0).getTime();
-    }
+  if (customDateYmd) {
+    const [y, m, d] = customDateYmd.split('-').map((p) => parseInt(p, 10));
+    baseTime = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds(), 0).getTime();
   }
 
-  // 2. Ambil seluruh data pinjaman aktif yang masih berjalan (status IN ('active', 'approved'))
+  // 2. Ambil seluruh data pinjaman aktif yang masih berjalan (termasuk status pinjaman impor)
   const runActiveLoansQuery = async (withGoodsCols: boolean) => {
     const selectStr = withGoodsCols
       ? `
@@ -2464,6 +2465,7 @@ export const bulkCheckAllLoansUpToMonth = async (
       loan_number,
       principal_amount,
       amount,
+      sisa_pinjaman,
       item_description,
       cost_price,
       markup_amount,
@@ -2494,11 +2496,18 @@ export const bulkCheckAllLoansUpToMonth = async (
         membership_status
       )
     `;
-    let q: any = supabase.from('loans').select(selectStr);
-    if (typeof q.in === 'function') {
-      q = q.in('status', ['active', 'approved']);
-    }
-    return await q;
+    return await executeEnumSafeStatusQuery(async (statuses) => {
+      return await fetchAllPaginatedSafe(() => {
+        let q: any = supabase.from('loans').select(selectStr);
+        if (q && typeof q.in === 'function') {
+          q = q.in('status', statuses);
+          if (typeof q.range === 'function' && typeof q.order === 'function') {
+            q = q.order('id', { ascending: true });
+          }
+        }
+        return q;
+      });
+    });
   };
 
   let { data: activeLoans, error: loanErr } = await runActiveLoansQuery(true);
@@ -2524,13 +2533,13 @@ export const bulkCheckAllLoansUpToMonth = async (
     console.warn('Could not retrieve current user for bulk loan check:', authErr);
   }
 
-  // 4. Filter anggota aktif, terapkan filter loanIds jika ada, dan urutkan berdasar NRP ASC
+  // 4. Filter anggota aktif (termasuk status 'active' maupun 'aktif'), terapkan filter loanIds jika ada, dan urutkan berdasar NRP ASC
   let loanList = (activeLoans || []).filter((loan: any) => {
     const m = loan.member as any;
     if (!m) return true;
-    const st = m.status ? String(m.status).toLowerCase() : 'aktif';
-    const mst = m.membership_status ? String(m.membership_status).toUpperCase() : 'ACTIVE';
-    return st === 'aktif' && mst === 'ACTIVE';
+    const st = m.status ? String(m.status).trim().toLowerCase() : 'aktif';
+    const mst = m.membership_status ? String(m.membership_status).trim().toUpperCase() : 'ACTIVE';
+    return (st === 'aktif' || st === 'active') && mst === 'ACTIVE';
   });
 
   if (options.loanIds && options.loanIds.length > 0) {
@@ -2628,16 +2637,29 @@ export const bulkCheckAllLoansUpToMonth = async (
             schedMargin > 0 ||
             Number(loan.markup_amount || 0) > 0;
 
-          const entryIso = new Date(baseTime + seqIdx * 10).toISOString();
-          seqIdx++;
-
           const schedYm = extractYearMonthFromDate(sched?.due_date);
-          const schedTxDate = schedYm
+          const schedEffectiveDate = schedYm
             ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
             : getEffectivePeriodDateIso(targetYear, targetMonth);
 
+          let txDate: string;
+          let entryIso: string;
+          if (useEffectivePeriodDate) {
+            txDate = schedEffectiveDate;
+            const effMs = Date.parse(`${txDate}T08:00:00.000Z`);
+            entryIso = new Date((Number.isNaN(effMs) ? baseTime : effMs) + seqIdx * 10).toISOString();
+          } else {
+            entryIso = new Date(baseTime + seqIdx * 10).toISOString();
+            txDate = customDateYmd || schedEffectiveDate;
+          }
+          seqIdx++;
+
           const bulkReceiptNo = nextBulkReceipt;
           nextBulkReceipt = incrementCompactRegister(nextBulkReceipt, 1);
+
+          const repayNotes = shouldRecordCashFlow
+            ? `Centang Massal Angsuran s/d Bulan ${targetMonth}/${targetYear}`
+            : `Centang Massal Angsuran s/d Bulan ${targetMonth}/${targetYear} (Mode Histori / Audit)`;
 
           const repayRow: Record<string, any> = {
             loan_id: loan.id,
@@ -2649,15 +2671,15 @@ export const bulkCheckAllLoansUpToMonth = async (
               ? {
                   period_year: schedYm.year,
                   period_month: schedYm.month,
-                  transaction_date: schedTxDate,
+                  transaction_date: txDate,
                 }
               : {
                   period_year: targetYear,
                   period_month: targetMonth,
-                  transaction_date: schedTxDate,
+                  transaction_date: txDate,
                 }),
             receipt_number: bulkReceiptNo,
-            notes: `Centang Massal Angsuran s/d Bulan ${targetMonth}/${targetYear}`,
+            notes: repayNotes,
             created_by: currentUserId || null,
             created_at: entryIso,
           };
@@ -2667,21 +2689,23 @@ export const bulkCheckAllLoansUpToMonth = async (
           }
           repaymentsToInsert.push(repayRow);
 
-          const memberSeg = [(loan.member as any)?.nrp, (loan.member as any)?.nama]
-            .filter(Boolean)
-            .join(' - ');
-          cashFlowsToInsert.push({
-            direction: 'in',
-            amount: remainingAmount,
-            category: 'angsuran_pinjaman',
-            reference_id: sched.id,
-            description:
-              portions.marginPortion > 0
-                ? `Angsuran Pembiayaan Barang (${loan.item_description || loan.loan_number || 'Barang'}) Bln ke-${sched.period_number}${memberSeg ? ` — ${memberSeg}` : ''} | Pokok: Rp ${formatMatrixRp(portions.principalPortion)} | Margin: Rp ${formatMatrixRp(portions.marginPortion)}`
-                : `Angsuran Pinjaman (${loan.loan_number || loan.id}) Bln ke-${sched.period_number}${memberSeg ? ` — ${memberSeg}` : ''}`,
-            transaction_date: schedTxDate,
-            created_at: entryIso,
-          });
+          if (shouldRecordCashFlow) {
+            const memberSeg = [(loan.member as any)?.nrp, (loan.member as any)?.nama]
+              .filter(Boolean)
+              .join(' - ');
+            cashFlowsToInsert.push({
+              direction: 'in',
+              amount: remainingAmount,
+              category: 'angsuran_pinjaman',
+              reference_id: sched.id,
+              description:
+                portions.marginPortion > 0
+                  ? `Angsuran Pembiayaan Barang (${loan.item_description || loan.loan_number || 'Barang'}) Bln ke-${sched.period_number}${memberSeg ? ` — ${memberSeg}` : ''} | Pokok: Rp ${formatMatrixRp(portions.principalPortion)} | Margin: Rp ${formatMatrixRp(portions.marginPortion)}`
+                  : `Angsuran Pinjaman (${loan.loan_number || loan.id}) Bln ke-${sched.period_number}${memberSeg ? ` — ${memberSeg}` : ''}`,
+              transaction_date: txDate,
+              created_at: entryIso,
+            });
+          }
 
           totalInstallmentsPaid++;
           totalAmountCollected += remainingAmount;
@@ -2710,7 +2734,7 @@ export const bulkCheckAllLoansUpToMonth = async (
         }
       }
 
-      if (cashFlowsToInsert.length > 0) {
+      if (shouldRecordCashFlow && cashFlowsToInsert.length > 0) {
         try {
           const cfTable: any = supabase.from('cash_flow');
           if (cfTable && typeof cfTable.insert === 'function') {
@@ -2744,8 +2768,38 @@ export const bulkCheckAllLoansUpToMonth = async (
         (s: any) => s.status === 'paid' || Number(s.paid_amount) >= Number(s.target_amount)
       );
 
+      const hasSisaColumn = loan.sisa_pinjaman !== undefined && loan.sisa_pinjaman !== null;
+
       if (allPaid) {
-        await supabase.from('loans').update({ status: 'completed' }).eq('id', loan.id);
+        if (hasSisaColumn) {
+          const { error: loanUpdErr } = await supabase
+            .from('loans')
+            .update({ status: 'completed', sisa_pinjaman: 0 })
+            .eq('id', loan.id);
+          if (loanUpdErr && isMissingMatrixColumnError(loanUpdErr)) {
+            await supabase.from('loans').update({ status: 'completed' }).eq('id', loan.id);
+          }
+        } else {
+          await supabase.from('loans').update({ status: 'completed' }).eq('id', loan.id);
+        }
+      } else if (hasSisaColumn && targetSchedules.length > 0) {
+        const totalPaidAll = (allSchedules || []).reduce((sum: number, s: any) => {
+          const target = Math.round(Number(s.target_amount || 0));
+          const paid = Math.round(Number(s.paid_amount || 0));
+          return sum + (s.status === 'paid' ? Math.max(paid, target) : paid);
+        }, 0);
+        const totalTargetAll = (allSchedules || []).reduce(
+          (sum: number, s: any) => sum + Math.round(Number(s.target_amount || 0)),
+          0
+        );
+        const effectivePrincipal =
+          Math.round(Number(loan.principal_amount || loan.amount || 0)) || totalTargetAll;
+        const nextSisa = Math.max(0, effectivePrincipal - totalPaidAll);
+        try {
+          await supabase.from('loans').update({ sisa_pinjaman: nextSisa }).eq('id', loan.id);
+        } catch {
+          // Non-blocking sisa_pinjaman sync
+        }
       }
 
       successCount++;

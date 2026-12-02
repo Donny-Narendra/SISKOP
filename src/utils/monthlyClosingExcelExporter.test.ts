@@ -286,6 +286,22 @@ describe('monthlyClosingExcelExporter', () => {
     expect(shuRow!.getCell(3).value).toBe(snapshot.ytdNetShu);
     expect(shuRow!.getCell(3).numFmt).toBe('#,##0');
 
+    const totalAssetsRow = findRowByFirstCell(ws1, 'TOTAL AKTIVA (Harta Lancar)');
+    const modalAwalRow = findRowByFirstCell(ws1, 'Modal Awal & Cadangan Koperasi');
+    const totalPassivaRow = findRowByFirstCell(ws1, 'TOTAL PASSIVA (Kewajiban + Ekuitas)');
+    const balanceStatusRow = findRowByFirstCell(ws1, 'Status Neraca Akhir Bulan');
+    const expectedAssets =
+      snapshot.closingCashBalance +
+      snapshot.totalLoanReceivable +
+      snapshot.totalStoreCreditReceivable +
+      snapshot.inventoryValuation;
+    expect(totalAssetsRow?.getCell(3).value).toBe(expectedAssets);
+    expect(modalAwalRow?.getCell(3).value).toBe(
+      expectedAssets - snapshot.totalSavingsBalance - snapshot.ytdNetShu
+    );
+    expect(totalPassivaRow?.getCell(3).value).toBe(expectedAssets);
+    expect(balanceStatusRow?.getCell(3).value).toBe('BALANCE 100%');
+
     const notesRow = findRowByFirstCell(
       ws1,
       'Saldo kas brankas dan piutang sudah klop 100%.'

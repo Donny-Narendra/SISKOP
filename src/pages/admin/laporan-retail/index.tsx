@@ -18,10 +18,12 @@ import {
   Clock,
   CheckCircle2,
   Receipt,
+  Eye,
   X,
   Upload,
   Download
 } from 'lucide-react';
+import SaleReceiptModal from '../../../components/admin/SaleReceiptModal';
 import {
   getEndOfDayReport,
   getFastMovingProducts,
@@ -42,6 +44,7 @@ import {
 } from '../../../utils/retailImporter';
 import { getKoperasiProfile, KoperasiProfile, DEFAULT_KOPERASI_PROFILE } from '../../../services/settingsService';
 import { useFeedback } from '../../../context/FeedbackContext';
+import { ZReportSlip } from '../../../components/pos/ZReportSlip';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const getLocalDateString = (d = new Date()) => {
@@ -168,6 +171,7 @@ export default function LaporanRetail() {
   const [stockData, setStockData] = useState<StockValuation | null>(null);
   const [shiftHistory, setShiftHistory] = useState<CashierShift[]>([]);
   const [selectedShiftForZReport, setSelectedShiftForZReport] = useState<CashierShift | null>(null);
+  const [selectedSaleId, setSelectedSaleId] = useState<string | null>(null);
   const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
 
   // Loading / error
@@ -618,8 +622,13 @@ export default function LaporanRetail() {
                               <td className="px-4 py-3 text-right font-medium text-slate-700">
                                 {formatRp(s.initial_cash)}
                               </td>
-                              <td className="px-4 py-3 text-right font-medium text-[#0D9488]">
-                                {formatRp(s.cash_sales)}
+                              <td className="px-4 py-3 text-right font-semibold text-[#0D9488]">
+                                <div>{formatRp(s.cash_sales)}</div>
+                                {(s.status === 'open' || !s.closed_at) && (
+                                  <div className="text-[10px] font-medium text-emerald-600">
+                                    Real-time (Sesi Aktif)
+                                  </div>
+                                )}
                               </td>
                               <td className="px-4 py-3 text-right font-semibold text-slate-900">
                                 {s.status === 'closed' ? formatRp(s.actual_cash) : <span className="text-slate-400 italic">Belum Tutup</span>}
@@ -640,7 +649,10 @@ export default function LaporanRetail() {
                               <td className="px-4 py-3 text-center">
                                 <button
                                   type="button"
-                                  onClick={() => setSelectedShiftForZReport(s)}
+                                  onClick={() => {
+                                    setSelectedSaleId(null);
+                                    setSelectedShiftForZReport(s);
+                                  }}
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 hover:bg-[#0D9488]/10 text-slate-700 hover:text-[#0D9488] border border-slate-200 hover:border-[#0D9488]/30 rounded-lg text-xs font-medium transition shadow-2xs"
                                   title="Lihat Detail & Cetak Ulang Z-Report"
                                 >
@@ -703,6 +715,7 @@ export default function LaporanRetail() {
                             <th className="px-4 py-3 text-right text-[#0D9488]">Tunai</th>
                             <th className="px-4 py-3 text-right text-[#10B981]">Simpanan</th>
                             <th className="px-4 py-3 text-right text-[#F59E0B]">Bon Toko</th>
+                            <th className="px-4 py-3 text-center">Aksi</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#E2E8F0]">
@@ -744,7 +757,21 @@ export default function LaporanRetail() {
                                     {isBackdated ? `Diinput: ${formatDateTime(waktuSource)}` : `${waktu} WIB`}
                                   </div>
                                 </td>
-                                <td className="px-4 py-3 font-mono text-xs">{t.sale_number}</td>
+                                <td className="px-4 py-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedShiftForZReport(null);
+                                      setSelectedSaleId(t.id);
+                                    }}
+                                    className="text-indigo-600 hover:text-indigo-800 hover:underline font-mono text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer group"
+                                    title="Lihat rincian item & cetak ulang struk"
+                                  >
+                                    <Receipt className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                                    <span>{t.sale_number}</span>
+                                    <Eye className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                                  </button>
+                                </td>
                                 <td className="px-4 py-3">{t.pengelola?.nama ?? '-'}</td>
                                 <td className="px-4 py-3">{t.anggota?.nama ?? 'Non-Anggota'}</td>
                                 <td className="px-4 py-3 text-right font-medium">{formatRp(t.total_amount)}</td>
@@ -756,6 +783,20 @@ export default function LaporanRetail() {
                                 </td>
                                 <td className="px-4 py-3 text-right text-[#F59E0B]">
                                   {t.paid_credit > 0 ? formatRp(t.paid_credit) : <span className="text-slate-300">-</span>}
+                                </td>
+                                <td className="px-4 py-3 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedShiftForZReport(null);
+                                      setSelectedSaleId(t.id);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-200 rounded-lg text-xs font-medium transition shadow-2xs cursor-pointer"
+                                    title="Lihat Detail Item & Cetak Ulang Struk Thermal"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span>Detail / Struk</span>
+                                  </button>
                                 </td>
                               </tr>
                             );
@@ -769,6 +810,7 @@ export default function LaporanRetail() {
                               <td className="px-4 py-3 text-right text-[#0D9488]">{formatRp(eodData.paidCash)}</td>
                               <td className="px-4 py-3 text-right text-[#10B981]">{formatRp(eodData.paidDeposit)}</td>
                               <td className="px-4 py-3 text-right text-[#F59E0B]">{formatRp(eodData.paidCredit)}</td>
+                              <td />
                             </tr>
                           </tfoot>
                         )}
@@ -1065,110 +1107,43 @@ export default function LaporanRetail() {
 
               {/* Modal Body / Printable Receipt Preview */}
               <div className="p-6 overflow-y-auto bg-slate-100 flex justify-center print:bg-white print:p-0">
-                <div
-                  id="printable-zreport-modal"
-                  className="bg-white p-5 border border-slate-200 shadow-sm text-black font-mono text-xs w-full max-w-[320px] print:border-none print:shadow-none print:p-0 print:max-w-[80mm]"
-                >
-                  {/* Header Toko */}
-                  <div className="text-center pb-3 border-b border-dashed border-black">
-                    <h2 className="font-bold text-sm uppercase">
-                      {koperasiProfile.nama_koperasi || 'KOPERASI SIMKOP'}
-                    </h2>
-                    <p className="text-[10px] text-slate-700">
-                      {koperasiProfile.alamat || 'Unit Usaha Pertokoan Retail'}
-                    </p>
-                    {koperasiProfile.telepon && (
-                      <p className="text-[10px] text-slate-700">
-                        Telp: {koperasiProfile.telepon}
-                      </p>
-                    )}
-                    <div className="mt-2 py-0.5 px-2 bg-black text-white text-[10px] font-bold inline-block uppercase">
-                      STRUK TUTUP KASIR (Z-REPORT)
-                    </div>
-                  </div>
+                {(() => {
+                  const isShiftOpen =
+                    selectedShiftForZReport.status === 'open' || !selectedShiftForZReport.closed_at;
+                  const zCashSales = selectedShiftForZReport.cash_sales ?? 0;
+                  const zDepositSales = selectedShiftForZReport.deposit_sales ?? 0;
+                  const zCreditSales = selectedShiftForZReport.credit_sales ?? 0;
+                  const zTotalSales =
+                    selectedShiftForZReport.total_sales ?? (zCashSales + zDepositSales + zCreditSales);
+                  const zExpectedCash =
+                    selectedShiftForZReport.expected_cash ||
+                    selectedShiftForZReport.initial_cash + zCashSales;
 
-                  {/* Meta Info */}
-                  <div className="py-2.5 border-b border-dashed border-black space-y-1 text-[11px]">
-                    <div className="flex justify-between">
-                      <span>No. Shift:</span>
-                      <span className="font-semibold">{selectedShiftForZReport.shift_number}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Kasir:</span>
-                      <span>{selectedShiftForZReport.cashier_name || 'Kasir POS'}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Waktu Buka:</span>
-                      <span>{formatDateTime(selectedShiftForZReport.opened_at)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Waktu Tutup:</span>
-                      <span>{formatDateTime(selectedShiftForZReport.closed_at)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Status:</span>
-                      <span className="uppercase font-bold">{selectedShiftForZReport.status}</span>
-                    </div>
-                  </div>
-
-                  {/* Rincian Finansial Rekonsiliasi */}
-                  <div className="py-2.5 border-b border-dashed border-black space-y-1.5 text-[11px]">
-                    <div className="font-bold text-[10px] uppercase text-slate-800">
-                      Rincian Rekonsiliasi Kas (Cash Flow)
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Modal Awal Kas:</span>
-                      <span>{formatRp(selectedShiftForZReport.initial_cash)}</span>
-                    </div>
-                    <div className="flex justify-between text-[#0D9488]">
-                      <span>Penjualan Tunai (+):</span>
-                      <span>+{formatRp(selectedShiftForZReport.cash_sales)}</span>
-                    </div>
-                    <div className="flex justify-between font-bold pt-1 border-t border-dotted border-black">
-                      <span>Estimasi Kas Sistem:</span>
-                      <span>{formatRp(selectedShiftForZReport.expected_cash)}</span>
-                    </div>
-                    <div className="flex justify-between font-bold">
-                      <span>Uang Fisik Kasir:</span>
-                      <span>{formatRp(selectedShiftForZReport.actual_cash)}</span>
-                    </div>
-                    <div className="flex justify-between font-bold pt-1 border-t border-dotted border-black">
-                      <span>SELISIH KAS:</span>
-                      <span className={selectedShiftForZReport.difference < 0 ? 'text-red-700' : ''}>
-                        {selectedShiftForZReport.difference === 0
-                          ? 'Rp 0 (SEIMBANG)'
-                          : `${selectedShiftForZReport.difference > 0 ? '+' : ''}${formatRp(selectedShiftForZReport.difference)}`}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Catatan Shift */}
-                  {selectedShiftForZReport.notes && (
-                    <div className="py-2 border-b border-dashed border-black text-[10px]">
-                      <span className="font-bold">Catatan:</span> {selectedShiftForZReport.notes}
-                    </div>
-                  )}
-
-                  {/* Tanda Tangan */}
-                  <div className="pt-4 grid grid-cols-2 text-center text-[10px] gap-4">
-                    <div>
-                      <p>Kasir Bertugas,</p>
-                      <div className="h-10"></div>
-                      <p className="border-t border-black pt-1">
-                        ({selectedShiftForZReport.cashier_name || 'Kasir POS'})
-                      </p>
-                    </div>
-                    <div>
-                      <p>Supervisor / Pengurus,</p>
-                      <div className="h-10"></div>
-                      <p className="border-t border-black pt-1">( ........................... )</p>
-                    </div>
-                  </div>
-
-                  <div className="text-center pt-3 text-[9px] italic text-slate-500">
-                    Dicetak ulang dari Sistem SIMKOP
-                  </div>
-                </div>
+                  return (
+                    <ZReportSlip
+                      id="printable-zreport-modal"
+                      className="bg-white p-5 border border-slate-200 shadow-sm text-black font-mono text-xs w-full max-w-[320px] print:border-none print:shadow-none print:p-0 print:max-w-[80mm]"
+                      shiftNumber={selectedShiftForZReport.shift_number}
+                      cashierName={selectedShiftForZReport.cashier_name}
+                      openedAtText={formatDateTime(selectedShiftForZReport.opened_at)}
+                      closedAtText={isShiftOpen ? 'Masih Berjalan' : formatDateTime(selectedShiftForZReport.closed_at)}
+                      statusText={isShiftOpen ? 'SESI AKTIF (BERJALAN)' : 'DITUTUP'}
+                      isShiftOpen={isShiftOpen}
+                      transactionCount={selectedShiftForZReport.transaction_count}
+                      initialCash={selectedShiftForZReport.initial_cash}
+                      cashSales={zCashSales}
+                      depositSales={zDepositSales}
+                      creditSales={zCreditSales}
+                      totalSales={zTotalSales}
+                      expectedCash={zExpectedCash}
+                      actualCash={selectedShiftForZReport.actual_cash}
+                      difference={selectedShiftForZReport.difference}
+                      notes={selectedShiftForZReport.notes}
+                      koperasiProfile={koperasiProfile}
+                      footerNote="Dicetak ulang dari Sistem SIMKOP"
+                    />
+                  );
+                })()}
               </div>
 
               {/* Modal Actions */}
@@ -1415,6 +1390,14 @@ export default function LaporanRetail() {
             </div>
           </div>
         )}
+
+        {/* Modal Detail Nota & Cetak Ulang Struk Thermal */}
+        <SaleReceiptModal
+          isOpen={Boolean(selectedSaleId)}
+          saleId={selectedSaleId}
+          onClose={() => setSelectedSaleId(null)}
+          profile={koperasiProfile}
+        />
 
       </div>
     </AdminLayout>

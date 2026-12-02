@@ -106,6 +106,23 @@ export interface MonthlyMemberSummaryRecord {
   updated_at: string;
 }
 
+export interface MonthlyBalanceSheetSummary {
+  closingCashBalance: number;
+  totalLoanReceivable: number;
+  totalStoreCreditReceivable: number;
+  totalFailedDebitReceivable: number;
+  inventoryValuation: number;
+  totalAssets: number;
+  totalSavingsBalance: number;
+  unpaidSupplierDebt: number;
+  totalLiabilities: number;
+  initialCapitalAndReserves: number;
+  ytdNetShu: number;
+  totalEquity: number;
+  totalPassiva: number;
+  isBalanced: boolean;
+}
+
 export interface MonthlyClosingSnapshot {
   fiscalYear: number;
   periodMonth: number;
@@ -124,6 +141,12 @@ export interface MonthlyClosingSnapshot {
   totalStoreCreditReceivable: number;
   totalFailedDebitReceivable?: number;
   inventoryValuation: number;
+  unpaidSupplierDebt?: number;
+  totalAssets?: number;
+  totalLiabilities?: number;
+  initialCapitalAndReserves?: number;
+  totalEquity?: number;
+  totalPassiva?: number;
   monthlyRevenue: number;
   monthlyCogs: number;
   monthlyGrossProfit: number;
@@ -165,6 +188,12 @@ export interface MonthlyClosingRecord {
   total_store_credit_receivable: number;
   total_failed_debit_receivable?: number;
   inventory_valuation: number;
+  unpaid_supplier_debt?: number;
+  total_assets?: number;
+  total_liabilities?: number;
+  initial_capital_and_reserves?: number;
+  total_equity?: number;
+  total_passiva?: number;
   monthly_revenue: number;
   monthly_cogs: number;
   monthly_financing_margin: number;
@@ -184,6 +213,65 @@ export interface MonthlyClosingRecord {
   approved_by: string | null;
   approved_at: string;
   updated_at: string;
+}
+
+/**
+ * Menghitung ringkasan keseimbangan neraca akhir bulan dua sisi (Aktiva = Passiva),
+ * termasuk Modal Awal & Cadangan Koperasi serta SHU Tahun Berjalan (YTD) pada sisi Passiva.
+ */
+export function computeMonthlyBalanceSheet(
+  input: Pick<
+    MonthlyClosingSnapshot,
+    | 'closingCashBalance'
+    | 'totalLoanReceivable'
+    | 'totalStoreCreditReceivable'
+    | 'totalFailedDebitReceivable'
+    | 'inventoryValuation'
+    | 'totalSavingsBalance'
+    | 'unpaidSupplierDebt'
+    | 'ytdNetShu'
+  >
+): MonthlyBalanceSheetSummary {
+  const closingCashBalance = Math.round(Number(input.closingCashBalance) || 0);
+  const totalLoanReceivable = Math.round(Number(input.totalLoanReceivable) || 0);
+  const totalStoreCreditReceivable = Math.round(Number(input.totalStoreCreditReceivable) || 0);
+  const totalFailedDebitReceivable = Math.max(
+    0,
+    Math.round(Number(input.totalFailedDebitReceivable) || 0)
+  );
+  const inventoryValuation = Math.max(0, Math.round(Number(input.inventoryValuation) || 0));
+  const totalAssets =
+    closingCashBalance +
+    totalLoanReceivable +
+    totalStoreCreditReceivable +
+    totalFailedDebitReceivable +
+    inventoryValuation;
+
+  const totalSavingsBalance = Math.max(0, Math.round(Number(input.totalSavingsBalance) || 0));
+  const unpaidSupplierDebt = Math.max(0, Math.round(Number(input.unpaidSupplierDebt) || 0));
+  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt;
+
+  const ytdNetShu = Math.round(Number(input.ytdNetShu) || 0);
+  const initialCapitalAndReserves = totalAssets - totalLiabilities - ytdNetShu;
+  const totalEquity = initialCapitalAndReserves + ytdNetShu;
+  const totalPassiva = totalLiabilities + totalEquity;
+
+  return {
+    closingCashBalance,
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
+    inventoryValuation,
+    totalAssets,
+    totalSavingsBalance,
+    unpaidSupplierDebt,
+    totalLiabilities,
+    initialCapitalAndReserves,
+    ytdNetShu,
+    totalEquity,
+    totalPassiva,
+    isBalanced: totalAssets === totalPassiva,
+  };
 }
 
 export interface SaveMonthlyClosingPayload {
@@ -401,6 +489,37 @@ export function isOpeningCashFlowCategory(category?: string | null): boolean {
 }
 
 function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
+  const closingCashBalance = Number(row.closing_cash_balance ?? 0);
+  const totalSavingsBalance = Number(row.total_savings_balance ?? 0);
+  const totalLoanReceivable = Number(row.total_loan_receivable ?? 0);
+  const totalStoreCreditReceivable = Number(row.total_store_credit_receivable ?? 0);
+  const totalFailedDebitReceivable = Number(row.total_failed_debit_receivable ?? 0);
+  const inventoryValuation = Number(row.inventory_valuation ?? 0);
+  const unpaidSupplierDebt = Number(row.unpaid_supplier_debt ?? 0);
+  const ytdNetShu = Number(row.ytd_net_shu ?? 0);
+
+  const fallbackBalance = computeMonthlyBalanceSheet({
+    closingCashBalance,
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
+    inventoryValuation,
+    totalSavingsBalance,
+    unpaidSupplierDebt,
+    ytdNetShu,
+  });
+
+  const hasStoredBalance =
+    row.total_assets !== undefined &&
+    row.total_assets !== null &&
+    row.total_passiva !== undefined &&
+    row.total_passiva !== null &&
+    !(
+      Number(row.total_assets) === 0 &&
+      Number(row.total_passiva) === 0 &&
+      fallbackBalance.totalAssets !== 0
+    );
+
   return {
     id: String(row.id),
     fiscal_year: Number(row.fiscal_year),
@@ -409,17 +528,34 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     opening_cash_balance: Number(row.opening_cash_balance ?? 0),
     monthly_cash_in: Number(row.monthly_cash_in ?? 0),
     monthly_cash_out: Number(row.monthly_cash_out ?? 0),
-    closing_cash_balance: Number(row.closing_cash_balance ?? 0),
-    total_savings_balance: Number(row.total_savings_balance ?? 0),
+    closing_cash_balance: closingCashBalance,
+    total_savings_balance: totalSavingsBalance,
     savings_pokok: Number(row.savings_pokok ?? 0),
     savings_wajib: Number(row.savings_wajib ?? 0),
     savings_belanja: Number(row.savings_belanja ?? 0),
     savings_lebaran: Number(row.savings_lebaran ?? 0),
     active_loan_count: Number(row.active_loan_count ?? 0),
-    total_loan_receivable: Number(row.total_loan_receivable ?? 0),
-    total_store_credit_receivable: Number(row.total_store_credit_receivable ?? 0),
-    total_failed_debit_receivable: Number(row.total_failed_debit_receivable ?? 0),
-    inventory_valuation: Number(row.inventory_valuation ?? 0),
+    total_loan_receivable: totalLoanReceivable,
+    total_store_credit_receivable: totalStoreCreditReceivable,
+    total_failed_debit_receivable: totalFailedDebitReceivable,
+    inventory_valuation: inventoryValuation,
+    unpaid_supplier_debt: fallbackBalance.unpaidSupplierDebt,
+    total_assets: hasStoredBalance ? Number(row.total_assets) : fallbackBalance.totalAssets,
+    total_liabilities:
+      hasStoredBalance && row.total_liabilities !== undefined && row.total_liabilities !== null
+        ? Number(row.total_liabilities)
+        : fallbackBalance.totalLiabilities,
+    initial_capital_and_reserves:
+      hasStoredBalance &&
+      row.initial_capital_and_reserves !== undefined &&
+      row.initial_capital_and_reserves !== null
+        ? Number(row.initial_capital_and_reserves)
+        : fallbackBalance.initialCapitalAndReserves,
+    total_equity:
+      hasStoredBalance && row.total_equity !== undefined && row.total_equity !== null
+        ? Number(row.total_equity)
+        : fallbackBalance.totalEquity,
+    total_passiva: hasStoredBalance ? Number(row.total_passiva) : fallbackBalance.totalPassiva,
     monthly_revenue: Number(row.monthly_revenue ?? 0),
     monthly_cogs: Number(row.monthly_cogs ?? 0),
     monthly_financing_margin: Number(row.monthly_financing_margin ?? 0),
@@ -431,7 +567,7 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     ytd_financing_margin: Number(row.ytd_financing_margin ?? 0),
     ytd_opname_impact: Number(row.ytd_opname_impact ?? 0),
     ytd_opex: Number(row.ytd_opex ?? 0),
-    ytd_net_shu: Number(row.ytd_net_shu ?? 0),
+    ytd_net_shu: ytdNetShu,
     minutes_number: row.minutes_number ?? null,
     meeting_date: row.meeting_date ?? null,
     attendees: row.attendees ?? null,
@@ -565,6 +701,25 @@ export function buildSnapshotFromClosingRecord(
   const monthlyCogs = Number(rec.monthly_cogs ?? 0);
   const ytdRevenue = Number(rec.ytd_revenue ?? 0);
   const ytdCogs = Number(rec.ytd_cogs ?? 0);
+  const closingCashBalance = Number(rec.closing_cash_balance ?? 0);
+  const totalSavingsBalance = Number(rec.total_savings_balance ?? 0);
+  const totalLoanReceivable = Number(rec.total_loan_receivable ?? 0);
+  const totalStoreCreditReceivable = Number(rec.total_store_credit_receivable ?? 0);
+  const totalFailedDebitReceivable = Number(rec.total_failed_debit_receivable ?? 0);
+  const inventoryValuation = Number(rec.inventory_valuation ?? 0);
+  const unpaidSupplierDebt = Number(rec.unpaid_supplier_debt ?? 0);
+  const ytdNetShu = Number(rec.ytd_net_shu ?? 0);
+
+  const balance = computeMonthlyBalanceSheet({
+    closingCashBalance,
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
+    inventoryValuation,
+    totalSavingsBalance,
+    unpaidSupplierDebt,
+    ytdNetShu,
+  });
 
   return {
     fiscalYear: rec.fiscal_year,
@@ -573,17 +728,23 @@ export function buildSnapshotFromClosingRecord(
     openingCashBalance: Number(rec.opening_cash_balance ?? 0),
     monthlyCashIn: Number(rec.monthly_cash_in ?? 0),
     monthlyCashOut: Number(rec.monthly_cash_out ?? 0),
-    closingCashBalance: Number(rec.closing_cash_balance ?? 0),
-    totalSavingsBalance: Number(rec.total_savings_balance ?? 0),
+    closingCashBalance,
+    totalSavingsBalance,
     savingsPokok: Number(rec.savings_pokok ?? 0),
     savingsWajib: Number(rec.savings_wajib ?? 0),
     savingsBelanja: Number(rec.savings_belanja ?? 0),
     savingsLebaran: Number(rec.savings_lebaran ?? 0),
     activeLoanCount: Number(rec.active_loan_count ?? 0),
-    totalLoanReceivable: Number(rec.total_loan_receivable ?? 0),
-    totalStoreCreditReceivable: Number(rec.total_store_credit_receivable ?? 0),
-    totalFailedDebitReceivable: Number(rec.total_failed_debit_receivable ?? 0),
-    inventoryValuation: Number(rec.inventory_valuation ?? 0),
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
+    inventoryValuation,
+    unpaidSupplierDebt: balance.unpaidSupplierDebt,
+    totalAssets: balance.totalAssets,
+    totalLiabilities: balance.totalLiabilities,
+    initialCapitalAndReserves: balance.initialCapitalAndReserves,
+    totalEquity: balance.totalEquity,
+    totalPassiva: balance.totalPassiva,
     monthlyRevenue,
     monthlyCogs,
     monthlyGrossProfit: monthlyRevenue - monthlyCogs,
@@ -597,7 +758,7 @@ export function buildSnapshotFromClosingRecord(
     ytdFinancingMargin: Number(rec.ytd_financing_margin ?? 0),
     ytdOpnameImpact: Number(rec.ytd_opname_impact ?? 0),
     ytdOpex: Number(rec.ytd_opex ?? 0),
-    ytdNetShu: Number(rec.ytd_net_shu ?? 0),
+    ytdNetShu,
     ...(memberSummaries !== undefined ? { memberSummaries } : {}),
   };
 }
@@ -2337,6 +2498,17 @@ export async function calculateMonthlySnapshot(
   const ytdNetShu =
     ytdGrossProfit + ytdFinancingMargin + ytdOpnameImpact - ytdOpex;
 
+  const balance = computeMonthlyBalanceSheet({
+    closingCashBalance: Math.round(closingCashBalance),
+    totalLoanReceivable: Math.round(totalLoanReceivable),
+    totalStoreCreditReceivable: Math.round(totalStoreCreditReceivable),
+    totalFailedDebitReceivable: Math.round(totalFailedDebitReceivable),
+    inventoryValuation: Math.round(inventoryValuation),
+    totalSavingsBalance: Math.round(totalSavingsBalance),
+    unpaidSupplierDebt: 0,
+    ytdNetShu: Math.round(ytdNetShu),
+  });
+
   return {
     fiscalYear: year,
     periodMonth: month,
@@ -2355,6 +2527,12 @@ export async function calculateMonthlySnapshot(
     totalStoreCreditReceivable: Math.round(totalStoreCreditReceivable),
     totalFailedDebitReceivable: Math.round(totalFailedDebitReceivable),
     inventoryValuation: Math.round(inventoryValuation),
+    unpaidSupplierDebt: balance.unpaidSupplierDebt,
+    totalAssets: balance.totalAssets,
+    totalLiabilities: balance.totalLiabilities,
+    initialCapitalAndReserves: balance.initialCapitalAndReserves,
+    totalEquity: balance.totalEquity,
+    totalPassiva: balance.totalPassiva,
     monthlyRevenue: Math.round(monthlyRevenue),
     monthlyCogs: Math.round(monthlyCogs),
     monthlyGrossProfit: Math.round(monthlyGrossProfit),
@@ -2442,6 +2620,8 @@ export async function saveMonthlyClosing(
     updated_at: nowIso,
   };
 
+  const balance = computeMonthlyBalanceSheet(snapshot);
+
   const extendedUpsertRow = {
     ...baseUpsertRow,
     total_failed_debit_receivable: snapshot.totalFailedDebitReceivable ?? 0,
@@ -2451,6 +2631,16 @@ export async function saveMonthlyClosing(
     ytd_financing_margin: snapshot.ytdFinancingMargin,
     ytd_opname_impact: snapshot.ytdOpnameImpact,
     ytd_opex: snapshot.ytdOpex,
+  };
+
+  const balanceExtendedUpsertRow = {
+    ...extendedUpsertRow,
+    unpaid_supplier_debt: balance.unpaidSupplierDebt,
+    total_assets: balance.totalAssets,
+    total_liabilities: balance.totalLiabilities,
+    initial_capital_and_reserves: balance.initialCapitalAndReserves,
+    total_equity: balance.totalEquity,
+    total_passiva: balance.totalPassiva,
   };
 
   const tableRef: any = supabase?.from?.('monthly_closings');
@@ -2465,8 +2655,13 @@ export async function saveMonthlyClosing(
     return upQ && typeof upQ.select === 'function' ? await upQ.select('*').single() : await upQ;
   };
 
-  let effectiveUpsertRow: Record<string, any> = extendedUpsertRow;
-  let res = await executeClosingUpsert(extendedUpsertRow);
+  let effectiveUpsertRow: Record<string, any> = balanceExtendedUpsertRow;
+  let res = await executeClosingUpsert(balanceExtendedUpsertRow);
+
+  if (res?.error && isMissingColumnErr(res.error)) {
+    effectiveUpsertRow = extendedUpsertRow;
+    res = await executeClosingUpsert(extendedUpsertRow);
+  }
 
   if (res?.error && isMissingColumnErr(res.error)) {
     effectiveUpsertRow = baseUpsertRow;

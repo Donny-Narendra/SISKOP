@@ -1,10 +1,403 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { loanService } from '../../services/loanService';
-import { ArrowLeft, Loader2, DollarSign } from 'lucide-react';
+import {
+  ArrowLeft,
+  Loader2,
+  DollarSign,
+  CheckSquare,
+  CalendarClock,
+  X,
+  AlertCircle,
+  Wallet,
+  Archive,
+} from 'lucide-react';
 import StatusBadge from '../../components/ui/StatusBadge';
 import { useFeedback } from '../../context/FeedbackContext';
+import {
+  extractYearMonthFromDate,
+  getEffectivePeriodDateIso,
+  formatMatrixDepositPeriodLabel,
+} from '../../utils/depositCashFlowFormat';
+
+const DEFAULT_CASHFLOW_AUDIT_NOTE = 'Pelunasan Audit Termin Lampau';
+const DEFAULT_HISTORY_AUDIT_NOTE = 'Pelunasan Histori / Audit';
+
+export function getScheduleRemainingAmount(item: any): number {
+  return Math.max(
+    0,
+    Math.round(Number(item?.target_amount || 0) - Number(item?.paid_amount || 0))
+  );
+}
+
+export function isScheduleUnpaid(item: any): boolean {
+  const statusLower = String(item?.status || '').trim().toLowerCase();
+  return statusLower !== 'paid' && getScheduleRemainingAmount(item) > 0;
+}
+
+export function isSchedulePastDueBeforeCurrentMonth(
+  item: any,
+  referenceDate: Date = new Date()
+): boolean {
+  if (!isScheduleUnpaid(item)) return false;
+  const ym = extractYearMonthFromDate(item?.due_date);
+  if (!ym) return false;
+  const refYear = referenceDate.getFullYear();
+  const refMonth = referenceDate.getMonth() + 1;
+  return ym.year < refYear || (ym.year === refYear && ym.month < refMonth);
+}
+
+export function getScheduleEffectiveDate(item: any): string {
+  const ym = extractYearMonthFromDate(item?.due_date);
+  if (ym) {
+    return getEffectivePeriodDateIso(ym.year, ym.month, item?.due_date);
+  }
+  return String(item?.due_date || '-');
+}
+
+export function formatSchedulePeriodLabel(item: any): string {
+  const ym = extractYearMonthFromDate(item?.due_date);
+  if (ym) {
+    return formatMatrixDepositPeriodLabel(ym.month, ym.year);
+  }
+  return String(item?.due_date || '-');
+}
+
+export function formatInstallmentPeriodRange(items: any[]): string {
+  if (!Array.isArray(items) || items.length === 0) return '-';
+  const sorted = [...items].sort(
+    (a, b) => Number(a?.period_number || 0) - Number(b?.period_number || 0)
+  );
+  const firstLabel = formatSchedulePeriodLabel(sorted[0]);
+  if (sorted.length === 1) return firstLabel;
+  const lastLabel = formatSchedulePeriodLabel(sorted[sorted.length - 1]);
+  return firstLabel === lastLabel ? firstLabel : `${firstLabel} – ${lastLabel}`;
+}
+
+export function selectInstallmentIdsUpToPeriod(
+  schedules: any[],
+  maxPeriodNumber: number
+): string[] {
+  if (!Array.isArray(schedules) || !Number.isFinite(maxPeriodNumber) || maxPeriodNumber <= 0) {
+    return [];
+  }
+  return schedules
+    .filter(
+      (s) => isScheduleUnpaid(s) && Number(s?.period_number || 0) <= maxPeriodNumber
+    )
+    .sort((a, b) => Number(a?.period_number || 0) - Number(b?.period_number || 0))
+    .map((s) => String(s.id));
+}
+
+export interface BulkAuditSettlementModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  selectedInstallments: any[];
+  loanNumber?: string;
+  memberName?: string;
+  onConfirm: (payload: {
+    paymentMethod: string;
+    recordCashFlow: boolean;
+    notes: string;
+  }) => Promise<void>;
+}
+
+export function BulkAuditSettlementModal({
+  isOpen,
+  onClose,
+  selectedInstallments,
+  loanNumber,
+  memberName,
+  onConfirm,
+}: BulkAuditSettlementModalProps) {
+  const { showToast } = useFeedback();
+  const [recordCashFlow, setRecordCashFlow] = useState<boolean>(true);
+  const [paymentMethod, setPaymentMethod] = useState<string>('Potong Gaji');
+  const [notes, setNotes] = useState<string>(DEFAULT_CASHFLOW_AUDIT_NOTE);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setRecordCashFlow(true);
+      setPaymentMethod('Potong Gaji');
+      setNotes(DEFAULT_CASHFLOW_AUDIT_NOTE);
+      setSubmitting(false);
+    }
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const sortedInstallments = [...selectedInstallments].sort(
+    (a, b) => Number(a?.period_number || 0) - Number(b?.period_number || 0)
+  );
+  const totalAmount = sortedInstallments.reduce(
+    (sum, item) => sum + getScheduleRemainingAmount(item),
+    0
+  );
+  const periodRange = formatInstallmentPeriodRange(sortedInstallments);
+
+  const handleModeChange = (nextRecordCashFlow: boolean) => {
+    setRecordCashFlow(nextRecordCashFlow);
+    setNotes((prev) => {
+      const trimmed = prev.trim();
+      if (
+        trimmed === '' ||
+        trimmed === DEFAULT_CASHFLOW_AUDIT_NOTE ||
+        trimmed === DEFAULT_HISTORY_AUDIT_NOTE
+      ) {
+        return nextRecordCashFlow
+          ? DEFAULT_CASHFLOW_AUDIT_NOTE
+          : DEFAULT_HISTORY_AUDIT_NOTE;
+      }
+      return prev;
+    });
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (sortedInstallments.length === 0) {
+      showToast('Tidak ada termin yang dipilih.', 'warning');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onConfirm({
+        paymentMethod,
+        recordCashFlow,
+        notes:
+          notes.trim() ||
+          (recordCashFlow ? DEFAULT_CASHFLOW_AUDIT_NOTE : DEFAULT_HISTORY_AUDIT_NOTE),
+      });
+      onClose();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memproses pelunasan massal.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-xl shadow-xl w-full max-w-2xl overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between bg-gray-50">
+          <div>
+            <h2 className="text-lg font-semibold text-gray-900">
+              Pelunasan Massal / Audit Termin Terpilih
+            </h2>
+            {(loanNumber || memberName) && (
+              <p className="text-xs text-gray-500 mt-0.5">
+                {[memberName, loanNumber].filter(Boolean).join(' • ')}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors disabled:opacity-50"
+            aria-label="Tutup modal"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-6 space-y-5 overflow-y-auto">
+          {/* Ringkasan */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-blue-50/70 border border-blue-100 rounded-xl p-4">
+            <div>
+              <p className="text-xs font-medium text-blue-700">Jumlah Termin</p>
+              <p className="text-lg font-bold text-gray-900 mt-0.5">
+                {sortedInstallments.length} Termin
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-blue-700">Periode Bulan</p>
+              <p className="text-base font-semibold text-gray-900 mt-0.5">{periodRange}</p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-blue-700">Total Nominal Pelunasan</p>
+              <p className="text-lg font-bold text-blue-800 mt-0.5">
+                Rp {totalAmount.toLocaleString('id-ID')}
+              </p>
+              <p className="text-[11px] text-gray-500">Pokok angsuran (0% bunga)</p>
+            </div>
+          </div>
+
+          {/* Daftar Ringkas Termin */}
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+              Rincian Termin &amp; Tanggal Pembukuan Efektif
+            </p>
+            <div className="border border-gray-200 rounded-lg overflow-hidden max-h-48 overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-gray-50 text-gray-600 sticky top-0">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Termin</th>
+                    <th className="px-3 py-2 font-medium">Periode</th>
+                    <th className="px-3 py-2 font-medium">Tgl Pembukuan Efektif</th>
+                    <th className="px-3 py-2 font-medium text-right">Nominal</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {sortedInstallments.map((item) => (
+                    <tr key={item.id} className="bg-white">
+                      <td className="px-3 py-2 font-medium text-gray-900">
+                        Ke-{item.period_number}
+                      </td>
+                      <td className="px-3 py-2 text-gray-700">
+                        {formatSchedulePeriodLabel(item)}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-gray-600">
+                        {getScheduleEffectiveDate(item)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-semibold text-gray-900">
+                        Rp {getScheduleRemainingAmount(item).toLocaleString('id-ID')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Mode Pencatatan */}
+          <div className="space-y-2.5">
+            <label className="block text-sm font-medium text-gray-800">
+              Mode Pencatatan Pembukuan
+            </label>
+
+            <label
+              className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                recordCashFlow
+                  ? 'border-blue-500 bg-blue-50/50'
+                  : 'border-gray-200 hover:bg-gray-50'
+              }`}
+            >
+              <input
+                type="radio"
+                name="bulkAuditMode"
+                checked={recordCashFlow === true}
+                onChange={() => handleModeChange(true)}
+                className="mt-1 h-4 w-4 text-blue-600"
+              />
+              <div className="flex-1">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-gray-900">
+                  <Wallet className="w-4 h-4 text-blue-600" />
+                  Catat ke Arus Kas (cash_flow) per Bulan Periode
+                </div>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  Melunasi setiap termin dan mencatat mutasi kas masuk ke{' '}
+                  <code>cash_flow</code> menggunakan tanggal akhir bulan masing-masing periode.
+                </p>
+              </div>
+            </label>
+
+            <label
+              className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                !recordCashFlow
+                  ? 'border-amber-500 bg-amber-50/50'
+                  : 'border-gray-200 hover:bg-gray-50'
+              }`}
+            >
+              <input
+                type="radio"
+                name="bulkAuditMode"
+                checked={recordCashFlow === false}
+                onChange={() => handleModeChange(false)}
+                className="mt-1 h-4 w-4 text-amber-600"
+              />
+              <div className="flex-1">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-gray-900">
+                  <Archive className="w-4 h-4 text-amber-600" />
+                  Tandai Lunas Histori / Audit Saja (Tanpa Tambah Kas Brankas)
+                </div>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  Menandai termin terpilih sebagai Lunas dengan tanggal akhir bulan periode tanpa
+                  menambah entri baru ke <code>cash_flow</code> (bila kas periode lampau sudah masuk
+                  Saldo Awal Cut-Off).
+                </p>
+              </div>
+            </label>
+          </div>
+
+          {/* Metode Pembayaran & Catatan Audit */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor="bulk-payment-method"
+                className="block text-sm font-medium text-gray-700 mb-1"
+              >
+                Metode Pembayaran
+              </label>
+              <select
+                id="bulk-payment-method"
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)] bg-white"
+              >
+                <option value="Potong Gaji">Potong Gaji</option>
+                <option value="Tunai">Tunai</option>
+                <option value="Transfer Bank">Transfer Bank</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="bulk-audit-notes"
+                className="block text-sm font-medium text-gray-700 mb-1"
+              >
+                Catatan Audit
+              </label>
+              <input
+                id="bulk-audit-notes"
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Pelunasan Audit Termin Lampau"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+              />
+            </div>
+          </div>
+
+          {!recordCashFlow && (
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Mode Histori / Audit tidak akan menambahkan kas masuk ke brankas. Sisa piutang
+                pinjaman tetap berkurang sesuai total nominal termin terpilih.
+              </span>
+            </div>
+          )}
+
+          <div className="pt-2 flex justify-end gap-3 border-t border-gray-100">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="px-4 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50 font-medium disabled:opacity-50"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || sortedInstallments.length === 0}
+              className="px-4 py-2 bg-[var(--color-primary)] text-white rounded-lg text-sm hover:bg-opacity-90 font-medium flex items-center disabled:opacity-50"
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+              ) : (
+                <CheckSquare className="w-4 h-4 mr-2" />
+              )}
+              {recordCashFlow
+                ? `Konfirmasi & Lunasi (${sortedInstallments.length} Termin)`
+                : `Tandai Lunas Histori (${sortedInstallments.length} Termin)`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
 
 // Helper modal for partial payments
 function PaymentModal({ 
@@ -111,13 +504,17 @@ function PaymentModal({
 export default function DetailPinjaman() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  
+  const { showToast } = useFeedback();
+
   const [pinjaman, setPinjaman] = useState<any>(null);
   const [schedules, setSchedules] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  
+
   const [activePayment, setActivePayment] = useState<any | null>(null);
+  const [selectedInstallmentIds, setSelectedInstallmentIds] = useState<string[]>([]);
+  const [isBulkSettleModalOpen, setIsBulkSettleModalOpen] = useState<boolean>(false);
+  const [rangeSelectValue, setRangeSelectValue] = useState<string>('');
 
   useEffect(() => {
     if (id) {
@@ -129,12 +526,14 @@ export default function DetailPinjaman() {
     try {
       setLoading(true);
       setError(null);
-      
+      setSelectedInstallmentIds([]);
+      setRangeSelectValue('');
+
       const pinjamanData = await loanService.getLoanById(loanId);
       setPinjaman(pinjamanData);
-      
+
       const schedulesData = await loanService.getLoanSchedules(loanId);
-      setSchedules(schedulesData);
+      setSchedules(schedulesData || []);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -142,17 +541,121 @@ export default function DetailPinjaman() {
     }
   };
 
+  const unpaidInstallments = useMemo(
+    () => schedules.filter((s) => isScheduleUnpaid(s)),
+    [schedules]
+  );
+
+  const pastDueInstallments = useMemo(
+    () => schedules.filter((s) => isSchedulePastDueBeforeCurrentMonth(s)),
+    [schedules]
+  );
+
+  const selectedIdSet = useMemo(
+    () => new Set(selectedInstallmentIds),
+    [selectedInstallmentIds]
+  );
+
+  const selectedInstallments = useMemo(
+    () => unpaidInstallments.filter((s) => selectedIdSet.has(String(s.id))),
+    [unpaidInstallments, selectedIdSet]
+  );
+
+  const allUnpaidSelected =
+    unpaidInstallments.length > 0 &&
+    unpaidInstallments.every((s) => selectedIdSet.has(String(s.id)));
+
+  const totalSelectedAmount = useMemo(
+    () =>
+      selectedInstallments.reduce(
+        (sum, s) => sum + getScheduleRemainingAmount(s),
+        0
+      ),
+    [selectedInstallments]
+  );
+
+  const toggleInstallment = (scheduleId: string) => {
+    setRangeSelectValue('');
+    setSelectedInstallmentIds((prev) =>
+      prev.includes(scheduleId)
+        ? prev.filter((item) => item !== scheduleId)
+        : [...prev, scheduleId]
+    );
+  };
+
+  const toggleSelectAllUnpaid = () => {
+    setRangeSelectValue('');
+    if (allUnpaidSelected) {
+      setSelectedInstallmentIds([]);
+    } else {
+      setSelectedInstallmentIds(unpaidInstallments.map((s) => String(s.id)));
+    }
+  };
+
+  const handleSelectPastDue = () => {
+    setRangeSelectValue('');
+    setSelectedInstallmentIds(pastDueInstallments.map((s) => String(s.id)));
+  };
+
+  const handleSelectRangeUpTo = (periodNumberStr: string) => {
+    setRangeSelectValue(periodNumberStr);
+    const maxPeriod = parseInt(periodNumberStr, 10);
+    if (isNaN(maxPeriod) || maxPeriod <= 0) {
+      setSelectedInstallmentIds([]);
+      return;
+    }
+    setSelectedInstallmentIds(selectInstallmentIdsUpToPeriod(schedules, maxPeriod));
+  };
+
   const handleProcessPayment = async (amount: number, scheduleId?: string) => {
     if (!id) return;
-    
+
     const targetScheduleId = scheduleId || activePayment?.schedule_id;
     if (targetScheduleId) {
-      await loanService.paySchedule(id, targetScheduleId, amount, 'CASH', 'Pelunasan parsial jadwal periode terkait');
+      await loanService.paySchedule(
+        id,
+        targetScheduleId,
+        amount,
+        'CASH',
+        'Pelunasan parsial jadwal periode terkait'
+      );
     } else {
-      await loanService.makePayment(id, amount, 'CASH', 'Pembayaran cicilan pinjaman (Admin)');
+      await loanService.makePayment(
+        id,
+        amount,
+        'CASH',
+        'Pembayaran cicilan pinjaman (Admin)'
+      );
     }
 
     // Reload latest state from Supabase
+    await loadData(id);
+  };
+
+  const handleBulkSettleConfirm = async (payload: {
+    paymentMethod: string;
+    recordCashFlow: boolean;
+    notes: string;
+  }) => {
+    if (!id || selectedInstallments.length === 0) return;
+
+    const res = await loanService.bulkSettleLoanInstallments({
+      loanId: id,
+      installmentIds: selectedInstallments.map((s) => String(s.id)),
+      paymentMethod: payload.paymentMethod,
+      recordCashFlow: payload.recordCashFlow,
+      notes: payload.notes,
+    });
+
+    showToast(
+      `${res.settledCount} termin (Rp ${res.totalAmount.toLocaleString('id-ID')}) berhasil dilunasi${
+        res.isLoanFullyPaid ? ' — Pinjaman kini LUNAS' : ''
+      }.`,
+      'success'
+    );
+    setSelectedInstallmentIds([]);
+    setRangeSelectValue('');
+    setIsBulkSettleModalOpen(false);
     await loadData(id);
   };
 
@@ -240,13 +743,98 @@ export default function DetailPinjaman() {
 
         {/* Jadwal Angsuran Table */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-          <div className="px-6 py-4 border-b border-gray-100">
-            <h2 className="text-lg font-semibold text-gray-900">Jadwal Angsuran</h2>
+          <div className="px-6 py-4 border-b border-gray-100 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-gray-900">Jadwal Angsuran</h2>
+                {unpaidInstallments.length > 0 && (
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Centang beberapa termin untuk pelunasan sekaligus atau audit periode lampau.
+                  </p>
+                )}
+              </div>
+
+              {unpaidInstallments.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSelectPastDue}
+                    disabled={pastDueInstallments.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold hover:bg-amber-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    Pilih Tunggakan Lampau ({pastDueInstallments.length})
+                  </button>
+
+                  <select
+                    aria-label="Pilih Termin 1 s/d N"
+                    value={rangeSelectValue}
+                    onChange={(e) => handleSelectRangeUpTo(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                  >
+                    <option value="">Pilih Termin 1 s/d N...</option>
+                    {unpaidInstallments.map((item) => (
+                      <option key={item.id} value={String(item.period_number)}>
+                        Termin 1 s/d {item.period_number} ({formatSchedulePeriodLabel(item)})
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedInstallments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedInstallmentIds([]);
+                        setRangeSelectValue('');
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg border border-gray-200 text-xs font-medium text-gray-600 hover:bg-gray-50 transition-colors"
+                    >
+                      Bersihkan
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setIsBulkSettleModalOpen(true)}
+                    disabled={selectedInstallments.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--color-primary)] text-white text-xs font-semibold hover:bg-opacity-90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    Lunasi ({selectedInstallments.length}) Termin Terpilih
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {selectedInstallments.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-lg bg-blue-50 border border-blue-100 text-xs text-blue-900">
+                <span>
+                  Terpilih <strong>{selectedInstallments.length} termin</strong> (
+                  {formatInstallmentPeriodRange(selectedInstallments)})
+                </span>
+                <span className="font-bold">
+                  Total Tagihan Terpilih: Rp {totalSelectedAmount.toLocaleString('id-ID')}
+                </span>
+              </div>
+            )}
           </div>
+
           <div className="overflow-x-auto">
             <table className="w-full text-left">
               <thead className="bg-gray-50 text-gray-600 text-sm">
                 <tr>
+                  {unpaidInstallments.length > 0 && (
+                    <th className="pl-6 pr-2 py-4 w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih Semua Belum Lunas"
+                        title="Pilih Semua Belum Lunas"
+                        checked={allUnpaidSelected}
+                        onChange={toggleSelectAllUnpaid}
+                        className="h-4 w-4 rounded border-gray-300 text-[var(--color-primary)] focus:ring-[var(--color-primary)] cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="px-6 py-4 font-medium">Bulan Ke</th>
                   <th className="px-6 py-4 font-medium">Periode</th>
                   <th className="px-6 py-4 font-medium">Tagihan</th>
@@ -257,56 +845,97 @@ export default function DetailPinjaman() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {schedule.map((item) => (
-                  <tr key={item.id} className="hover:bg-gray-50/50">
-                    <td className="px-6 py-4 text-gray-900 font-medium text-center">
-                      {item.period_number}
-                    </td>
-                    <td className="px-6 py-4 text-gray-900">
-                      {item.due_date}
-                    </td>
-                    <td className="px-6 py-4 text-gray-600">
-                      Rp {Number(item.target_amount).toLocaleString('id-ID')}
-                    </td>
-                    <td className="px-6 py-4 text-green-600 font-medium">
-                      Rp {Number(item.paid_amount).toLocaleString('id-ID')}
-                    </td>
-                    <td className="px-6 py-4 text-red-500 font-medium">
-                      Rp {Math.max(0, Math.round(Number(item.target_amount) - Number(item.paid_amount))).toLocaleString('id-ID')}
-                    </td>
-                    <td className="px-6 py-4">
-                      {item.status === 'paid' ? (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
-                          Lunas
-                        </span>
-                      ) : item.status === 'partial' ? (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
-                          Parsial
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800">
-                          Belum Lunas
-                        </span>
+                {schedule.map((item) => {
+                  const rowUnpaid = isScheduleUnpaid(item);
+                  const isChecked = rowUnpaid && selectedIdSet.has(String(item.id));
+                  const isPastDue = isSchedulePastDueBeforeCurrentMonth(item);
+
+                  return (
+                    <tr
+                      key={item.id}
+                      className={
+                        isChecked
+                          ? 'bg-blue-50/40 hover:bg-blue-50/60 transition-colors'
+                          : 'hover:bg-gray-50/50'
+                      }
+                    >
+                      {unpaidInstallments.length > 0 && (
+                        <td className="pl-6 pr-2 py-4">
+                          {rowUnpaid ? (
+                            <input
+                              type="checkbox"
+                              aria-label={`Pilih Termin Ke-${item.period_number}`}
+                              checked={isChecked}
+                              onChange={() => toggleInstallment(String(item.id))}
+                              className="h-4 w-4 rounded border-gray-300 text-[var(--color-primary)] focus:ring-[var(--color-primary)] cursor-pointer"
+                            />
+                          ) : (
+                            <span className="text-gray-300 select-none">—</span>
+                          )}
+                        </td>
                       )}
-                    </td>
-                    <td className="px-6 py-4 text-right">
-                      {item.status !== 'paid' && (
-                        <button
-                          onClick={() => setActivePayment({ 
-                            schedule_id: item.id, 
-                            remaining: Math.max(0, Math.round(Number(item.target_amount) - Number(item.paid_amount))) 
-                          })}
-                          className="inline-flex items-center px-3 py-1.5 bg-blue-50 text-blue-700 text-sm font-medium rounded-lg hover:bg-blue-100 transition-colors"
-                        >
-                          Bayar Parsial
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="px-6 py-4 text-gray-900 font-medium text-center">
+                        {item.period_number}
+                      </td>
+                      <td className="px-6 py-4 text-gray-900">
+                        <div className="flex items-center gap-2">
+                          <span>{item.due_date}</span>
+                          {isPastDue && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
+                              Lampau
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-6 py-4 text-gray-600">
+                        Rp {Number(item.target_amount).toLocaleString('id-ID')}
+                      </td>
+                      <td className="px-6 py-4 text-green-600 font-medium">
+                        Rp {Number(item.paid_amount).toLocaleString('id-ID')}
+                      </td>
+                      <td className="px-6 py-4 text-red-500 font-medium">
+                        Rp{' '}
+                        {getScheduleRemainingAmount(item).toLocaleString('id-ID')}
+                      </td>
+                      <td className="px-6 py-4">
+                        {item.status === 'paid' ? (
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
+                            Lunas
+                          </span>
+                        ) : item.status === 'partial' ? (
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
+                            Parsial
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800">
+                            Belum Lunas
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-6 py-4 text-right">
+                        {item.status !== 'paid' && (
+                          <button
+                            onClick={() =>
+                              setActivePayment({
+                                schedule_id: item.id,
+                                remaining: getScheduleRemainingAmount(item),
+                              })
+                            }
+                            className="inline-flex items-center px-3 py-1.5 bg-blue-50 text-blue-700 text-sm font-medium rounded-lg hover:bg-blue-100 transition-colors"
+                          >
+                            Bayar Parsial
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {schedule.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="px-6 py-8 text-center text-gray-500">
+                    <td
+                      colSpan={unpaidInstallments.length > 0 ? 8 : 7}
+                      className="px-6 py-8 text-center text-gray-500"
+                    >
                       Jadwal angsuran tidak tersedia.
                     </td>
                   </tr>
@@ -317,14 +946,27 @@ export default function DetailPinjaman() {
         </div>
       </div>
 
-      <PaymentModal 
+      <PaymentModal
         isOpen={activePayment !== null}
         onClose={() => setActivePayment(null)}
         onSubmit={handleProcessPayment}
         defaultAmount={activePayment ? activePayment.remaining : 0}
         scheduleId={activePayment?.schedule_id}
         title="Pembayaran Cicilan Pinjaman"
-        description={activePayment ? `Pembayaran cicilan untuk tagihan Rp ${activePayment.remaining.toLocaleString('id-ID')}` : ''}
+        description={
+          activePayment
+            ? `Pembayaran cicilan untuk tagihan Rp ${activePayment.remaining.toLocaleString('id-ID')}`
+            : ''
+        }
+      />
+
+      <BulkAuditSettlementModal
+        isOpen={isBulkSettleModalOpen}
+        onClose={() => setIsBulkSettleModalOpen(false)}
+        selectedInstallments={selectedInstallments}
+        loanNumber={pinjaman.loan_number}
+        memberName={pinjaman.anggota?.nama}
+        onConfirm={handleBulkSettleConfirm}
       />
     </AdminLayout>
   );

@@ -880,6 +880,76 @@ describe('cashierShiftService', () => {
         })
       ]);
     });
+
+    it('should attach deposit_sales, credit_sales, non_cash_sales, total_sales, and transaction_count on closed shift without sending extra columns to Supabase update', async () => {
+      const activeShift = {
+        id: 'shift-breakdown-close',
+        cashier_id: 'cashier-1',
+        shift_number: 'SHF-BRK-01',
+        opened_at: '2026-12-02T01:00:00Z',
+        initial_cash: 100000,
+        status: 'open'
+      };
+      mockStorage[ACTIVE_SHIFT_STORAGE_KEY] = JSON.stringify(activeShift);
+
+      const mockUpdate = vi.fn().mockReturnValue({
+        eq: vi.fn().mockResolvedValue({ error: null })
+      });
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'cashier_shifts') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                single: vi.fn().mockResolvedValue({ data: activeShift, error: null })
+              })
+            }),
+            update: mockUpdate
+          };
+        }
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockResolvedValue({
+                data: [
+                  { id: 's1', paid_cash: 40000, paid_deposit: 0, paid_credit: 0, total_amount: 40000, sale_status: 'completed' },
+                  { id: 's2', paid_cash: 0, paid_deposit: 60000, paid_credit: 0, total_amount: 60000, sale_status: 'completed' },
+                  { id: 's3', paid_cash: 10000, paid_deposit: 20000, paid_credit: 70000, total_amount: 100000, sale_status: 'completed' }
+                ],
+                error: null
+              })
+            })
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: vi.fn().mockResolvedValue({ error: null })
+          };
+        }
+        return {};
+      });
+
+      const closed = await closeShift({
+        shiftId: 'shift-breakdown-close',
+        actualCash: 150000
+      });
+
+      expect(closed.cash_sales).toBe(50000);
+      expect(closed.deposit_sales).toBe(80000);
+      expect(closed.credit_sales).toBe(70000);
+      expect(closed.non_cash_sales).toBe(150000);
+      expect(closed.total_sales).toBe(200000);
+      expect(closed.transaction_count).toBe(3);
+
+      // Ensure Supabase cashier_shifts.update payload does NOT contain non-DB columns
+      expect(mockUpdate).toHaveBeenCalledTimes(1);
+      const updatePayload = mockUpdate.mock.calls[0][0];
+      expect(updatePayload).not.toHaveProperty('deposit_sales');
+      expect(updatePayload).not.toHaveProperty('credit_sales');
+      expect(updatePayload).not.toHaveProperty('non_cash_sales');
+      expect(updatePayload).not.toHaveProperty('total_sales');
+      expect(updatePayload).not.toHaveProperty('transaction_count');
+    });
   });
 
   describe('getShiftHistory', () => {

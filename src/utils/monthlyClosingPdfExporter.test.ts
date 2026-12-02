@@ -299,8 +299,23 @@ describe('monthlyClosingPdfExporter', () => {
       expect(doc.internal.pageSize.getHeight()).toBeCloseTo(210, 0);
     }
 
-    // 2. Verifikasi konfigurasi tabel Lampiran 11 kolom, showHead/showFoot, dan rekonsiliasi TOTAL
+    // 2. Verifikasi Tabel I Neraca Aktiva = Passiva + Lampiran 11 kolom
     expect(autoTableCalls).toHaveLength(3);
+    const neracaBodyText = JSON.stringify(autoTableCalls[0].options.body);
+    expect(neracaBodyText).toContain('A. SISI AKTIVA (Harta Lancar)');
+    expect(neracaBodyText).toContain('B. SISI PASSIVA (Kewajiban & Ekuitas Modal)');
+    expect(neracaBodyText).toContain('Modal Awal & Cadangan Koperasi');
+    expect(neracaBodyText).toContain('SHU Tahun Berjalan (YTD)');
+    expect(neracaBodyText).toContain('TOTAL AKTIVA');
+    expect(neracaBodyText).toContain('TOTAL PASSIVA');
+    expect(neracaBodyText).toContain('BALANCE 100%');
+    const expectedTotalAssets =
+      snapshot.closingCashBalance +
+      snapshot.totalLoanReceivable +
+      snapshot.totalStoreCreditReceivable +
+      snapshot.inventoryValuation;
+    expect(neracaBodyText).toContain(formatRp(expectedTotalAssets));
+
     const appendixOptions = autoTableCalls[2].options;
     expect(appendixOptions.head).toEqual([
       [

@@ -1,10 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   loanService,
+  bulkSettleLoanInstallments,
   calculateTHPEligibility,
   MIN_REMAINING_THP,
   getActiveLoanTypes,
   computeRealRemainingPrincipal,
+  computeEarliestUnpaidScheduleInfo,
+  getActiveSameTypeLoanSummary,
   calculateGoodsMarkupScheduleSplit,
   calculateRepaymentPortions,
   rebalanceGoodsMarkupSchedulePortions
@@ -3147,6 +3150,597 @@ describe('loanService', () => {
         amount: 500000,
         transaction_date: '2026-02-28',
       });
+    });
+  });
+
+  describe('Backdated transaction_date persistence & approval anchoring', () => {
+    it('applyLoan persists provided backdate transaction_date on public.loans', async () => {
+      const insertedPayloads: any[] = [];
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'anggota') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({
+                  data: { take_home_pay: 8000000, master_thp: 8000000, angsuran_lain_lain: 0 },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'loans') {
+          return {
+            select: (cols?: string) => {
+              if (String(cols || '').includes('loan_number')) {
+                return {
+                  ilike: () => Promise.resolve({ data: [], error: null }),
+                };
+              }
+              return {
+                eq: () => ({
+                  in: () => Promise.resolve({ data: [], error: null }),
+                }),
+              };
+            },
+            insert: (rows: any[]) => {
+              insertedPayloads.push(...rows);
+              return {
+                select: () => ({
+                  single: vi.fn().mockResolvedValue({
+                    data: { id: 'loan-bd-1', ...rows[0] },
+                    error: null,
+                  }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'deposits' || table === 'savings_rate_tiers' || table === 'deposit_types' || table === 'member_lebaran_rates') {
+          return {
+            select: () => ({
+              eq: () => Promise.resolve({ data: [], error: null }),
+              order: () => Promise.resolve({ data: [], error: null }),
+              then: (resolve: any) => resolve({ data: [], error: null }),
+            }),
+          };
+        }
+        return {
+          select: () => ({
+            eq: () => Promise.resolve({ data: [], error: null }),
+          }),
+        };
+      });
+
+      const created = await loanService.applyLoan(
+        'm-1',
+        'Pendataan Audit Barang',
+        5500000,
+        10,
+        'lt-1',
+        MIN_REMAINING_THP,
+        undefined,
+        {
+          financingScheme: 'GOODS_MARKUP',
+          itemDescription: 'Mesin Cuci',
+          costPrice: 5000000,
+          markupAmount: 500000,
+        },
+        '2026-01-20'
+      );
+
+      expect(insertedPayloads).toHaveLength(1);
+      expect(insertedPayloads[0].transaction_date).toBe('2026-01-20');
+      expect(created.transaction_date).toBe('2026-01-20');
+    });
+
+    it('approveLoan anchors disbursed_at, loan_schedules (+1 month), and cash_flow to stored loans.transaction_date when disbursedDate is omitted', async () => {
+      const existingLoan = {
+        id: 'loan-bd-approve',
+        loan_number: 'LN2601-0007',
+        member_id: 'mem-1',
+        loan_type_id: 'lt-1',
+        principal_amount: 5500000,
+        amount: 5500000,
+        cost_price: 5000000,
+        markup_amount: 500000,
+        item_description: 'Mesin Cuci',
+        tenor: 10,
+        agreed_tenor_months: 10,
+        monthly_target: 550000,
+        planned_installment_amount: 550000,
+        transaction_date: '2026-01-20',
+        status: 'draft',
+        loan_types: { id: 'lt-1', code: 'PEMBIAYAAN_BARANG', name: 'Pembiayaan Barang', financing_scheme: 'GOODS_MARKUP' },
+        anggota: { nrp: '12345', nama: 'Budi Audit' },
+      };
+
+      const mockUpdate = vi.fn().mockImplementation((payload: any) => ({
+        eq: () => ({
+          select: () => ({
+            single: vi.fn().mockResolvedValue({ data: { ...existingLoan, ...payload }, error: null }),
+          }),
+        }),
+      }));
+      const mockSchedInsert = vi.fn().mockResolvedValue({ error: null });
+      const mockCfInsert = vi.fn().mockResolvedValue({ error: null });
+      const mockAuditInsert = vi.fn().mockResolvedValue({ error: null });
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: (col: string) => {
+                if (col === 'id') {
+                  return {
+                    maybeSingle: vi.fn().mockResolvedValue({ data: existingLoan, error: null }),
+                    single: vi.fn().mockResolvedValue({ data: existingLoan, error: null }),
+                  };
+                }
+                return {
+                  eq: () => ({
+                    in: () => ({
+                      neq: vi.fn().mockResolvedValue({ data: [], error: null }),
+                    }),
+                  }),
+                };
+              },
+            }),
+            update: mockUpdate,
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: () => ({
+              eq: () => ({
+                limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+              }),
+            }),
+            insert: mockSchedInsert,
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+                }),
+              }),
+            }),
+            insert: mockCfInsert,
+          };
+        }
+        if (table === 'audit_logs') {
+          return { insert: mockAuditInsert };
+        }
+        return {};
+      });
+
+      const res = await loanService.approveLoan('loan-bd-approve');
+
+      const updatePayload = mockUpdate.mock.calls[0][0];
+      expect(updatePayload.disbursed_at).toBe('2026-01-20');
+      expect(updatePayload.transaction_date).toBe('2026-01-20');
+      expect(res.disbursed_at).toBe('2026-01-20');
+
+      const schedules = mockSchedInsert.mock.calls[0][0];
+      expect(schedules).toHaveLength(10);
+      expect(schedules[0].due_date).toBe('2026-02-20');
+      expect(schedules[9].due_date).toBe('2026-11-20');
+
+      const cfRows = mockCfInsert.mock.calls[0][0];
+      expect(cfRows[0].transaction_date).toBe('2026-01-20');
+      expect(cfRows[0].amount).toBe(5000000);
+    });
+  });
+
+  describe('bulkSettleLoanInstallments', () => {
+    const buildSchedulesFebToDec2026 = () => {
+      const months = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+      return months.map((m, idx) => ({
+        id: `sched-${idx + 1}`,
+        loan_id: 'loan-audit-1',
+        period_number: idx + 1,
+        due_date: `2026-${String(m).padStart(2, '0')}-15`,
+        target_amount: 500000,
+        paid_amount: 0,
+        status: 'unpaid',
+      }));
+    };
+
+    const setupBulkMocks = (schedules: any[], loanOverrides: Record<string, any> = {}) => {
+      const updatedSchedules: Array<{ id: string; payload: any }> = [];
+      const insertedRepayments: any[] = [];
+      const insertedCashFlows: any[] = [];
+      const updatedLoans: Array<{ id: string; payload: any }> = [];
+      const insertedAuditLogs: any[] = [];
+
+      const loanRow = {
+        id: 'loan-audit-1',
+        loan_number: 'LN2601-0001',
+        amount: 5500000,
+        principal_amount: 5500000,
+        cost_price: 5500000,
+        markup_amount: 0,
+        status: 'active',
+        member_id: 'member-1',
+        anggota: { nrp: '12345', nama: 'Budi Santoso' },
+        ...loanOverrides,
+      };
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: (col: string) => {
+                if (col === 'id') {
+                  return {
+                    single: vi.fn().mockResolvedValue({ data: loanRow, error: null }),
+                  };
+                }
+                return {
+                  in: vi.fn().mockResolvedValue({ data: [], error: null }),
+                };
+              },
+            }),
+            update: (payload: any) => ({
+              eq: (col: string, val: string) => {
+                updatedLoans.push({ id: val, payload });
+                return Promise.resolve({ error: null });
+              },
+            }),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: vi.fn().mockResolvedValue({ data: schedules, error: null }),
+              }),
+            }),
+            update: (payload: any) => ({
+              eq: (col: string, val: string) => {
+                updatedSchedules.push({ id: val, payload });
+                return Promise.resolve({ error: null });
+              },
+            }),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: (rows: any[]) => {
+              const row = rows[0];
+              const repId = `rep-${insertedRepayments.length + 1}`;
+              insertedRepayments.push(row);
+              return {
+                select: () => ({
+                  single: vi.fn().mockResolvedValue({ data: { id: repId }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: (rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        if (table === 'anggota') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: vi.fn().mockResolvedValue({ data: { membership_status: 'ACTIVE' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'audit_logs') {
+          return {
+            insert: (row: any) => {
+              insertedAuditLogs.push(row);
+              return Promise.resolve({ error: null });
+            },
+          };
+        }
+        return {};
+      });
+
+      return {
+        updatedSchedules,
+        insertedRepayments,
+        insertedCashFlows,
+        updatedLoans,
+        insertedAuditLogs,
+      };
+    };
+
+    it('Mode 1 (recordCashFlow=true): settles 7 past-due installments (Feb–Aug 2026) with month-end dates and cash_flow entries', async () => {
+      const schedules = buildSchedulesFebToDec2026();
+      const mocks = setupBulkMocks(schedules);
+
+      // Berikan ID dalam urutan acak untuk memastikan pemrosesan tetap terurut period_number ASC
+      const selectedIds = ['sched-7', 'sched-1', 'sched-3', 'sched-2', 'sched-5', 'sched-4', 'sched-6'];
+      const result = await bulkSettleLoanInstallments({
+        loanId: 'loan-audit-1',
+        installmentIds: selectedIds,
+        paymentMethod: 'Potong Gaji',
+        recordCashFlow: true,
+        notes: 'Pelunasan Audit Termin Lampau',
+      });
+
+      expect(result.settledCount).toBe(7);
+      expect(result.totalAmount).toBe(3500000);
+      expect(result.isLoanFullyPaid).toBe(false);
+      expect(result.sisaPinjaman).toBe(2000000);
+
+      expect(mocks.updatedSchedules).toHaveLength(7);
+      expect(mocks.updatedSchedules.map((u) => u.id)).toEqual([
+        'sched-1',
+        'sched-2',
+        'sched-3',
+        'sched-4',
+        'sched-5',
+        'sched-6',
+        'sched-7',
+      ]);
+      for (const u of mocks.updatedSchedules) {
+        expect(u.payload).toEqual({ paid_amount: 500000, status: 'paid' });
+      }
+
+      const expectedDates = [
+        '2026-02-28',
+        '2026-03-31',
+        '2026-04-30',
+        '2026-05-31',
+        '2026-06-30',
+        '2026-07-31',
+        '2026-08-31',
+      ];
+      expect(mocks.insertedRepayments).toHaveLength(7);
+      expect(mocks.insertedRepayments.map((r) => r.transaction_date)).toEqual(expectedDates);
+      expect(mocks.insertedRepayments.map((r) => r.period_month)).toEqual([2, 3, 4, 5, 6, 7, 8]);
+      expect(mocks.insertedRepayments[0].period_year).toBe(2026);
+      expect(mocks.insertedRepayments[0].payment_method).toBe('Potong Gaji');
+      expect(mocks.insertedRepayments[0].notes).toBe('Pelunasan Audit Termin Lampau');
+
+      expect(mocks.insertedCashFlows).toHaveLength(7);
+      expect(mocks.insertedCashFlows.map((c) => c.transaction_date)).toEqual(expectedDates);
+      for (const cf of mocks.insertedCashFlows) {
+        expect(cf.direction).toBe('in');
+        expect(cf.category).toBe('angsuran_pinjaman');
+        expect(cf.amount).toBe(500000);
+        expect(cf.description).toContain('[Potong Gaji]');
+      }
+
+      expect(mocks.updatedLoans).toHaveLength(1);
+      expect(mocks.updatedLoans[0].payload.status).toBe('active');
+      expect(mocks.updatedLoans[0].payload.sisa_pinjaman).toBe(2000000);
+    });
+
+    it('Mode 2 (recordCashFlow=false): marks installments paid with effective period dates without inserting cash_flow entries', async () => {
+      const schedules = buildSchedulesFebToDec2026();
+      const mocks = setupBulkMocks(schedules);
+
+      const result = await loanService.bulkSettleLoanInstallments({
+        loanId: 'loan-audit-1',
+        installmentIds: ['sched-1', 'sched-2', 'sched-3'],
+        paymentMethod: 'Potong Gaji',
+        recordCashFlow: false,
+      });
+
+      expect(result.settledCount).toBe(3);
+      expect(result.totalAmount).toBe(1500000);
+      expect(result.isLoanFullyPaid).toBe(false);
+      expect(result.sisaPinjaman).toBe(4000000);
+
+      expect(mocks.insertedRepayments).toHaveLength(3);
+      expect(mocks.insertedRepayments.map((r) => r.transaction_date)).toEqual([
+        '2026-02-28',
+        '2026-03-31',
+        '2026-04-30',
+      ]);
+      expect(mocks.insertedRepayments[0].notes).toBe('Pelunasan Histori / Audit');
+      expect(mocks.insertedCashFlows).toHaveLength(0);
+    });
+
+    it('updates parent loan status to paid_off when all remaining installments are settled', async () => {
+      const schedules = [
+        {
+          id: 'sched-1',
+          loan_id: 'loan-audit-1',
+          period_number: 1,
+          due_date: '2026-02-15',
+          target_amount: 500000,
+          paid_amount: 500000,
+          status: 'paid',
+        },
+        {
+          id: 'sched-2',
+          loan_id: 'loan-audit-1',
+          period_number: 2,
+          due_date: '2026-03-15',
+          target_amount: 500000,
+          paid_amount: 200000,
+          status: 'partial',
+        },
+        {
+          id: 'sched-3',
+          loan_id: 'loan-audit-1',
+          period_number: 3,
+          due_date: '2026-04-15',
+          target_amount: 500000,
+          paid_amount: 0,
+          status: 'unpaid',
+        },
+      ];
+      const mocks = setupBulkMocks(schedules, { amount: 1500000, principal_amount: 1500000 });
+
+      const result = await bulkSettleLoanInstallments({
+        loanId: 'loan-audit-1',
+        installmentIds: ['sched-1', 'sched-2', 'sched-3'],
+        paymentMethod: 'Tunai',
+        recordCashFlow: true,
+      });
+
+      // sched-1 sudah paid sehingga hanya sched-2 (sisa 300rb) dan sched-3 (500rb) yang diproses
+      expect(result.settledCount).toBe(2);
+      expect(result.totalAmount).toBe(800000);
+      expect(result.isLoanFullyPaid).toBe(true);
+      expect(result.sisaPinjaman).toBe(0);
+
+      expect(mocks.insertedRepayments.map((r) => r.amount_paid)).toEqual([300000, 500000]);
+      expect(mocks.updatedLoans[0].payload.status).toBe('paid_off');
+      expect(mocks.updatedLoans[0].payload.sisa_pinjaman).toBe(0);
+    });
+
+    it('rejects when installmentIds is empty', async () => {
+      await expect(
+        bulkSettleLoanInstallments({
+          loanId: 'loan-audit-1',
+          installmentIds: [],
+          paymentMethod: 'Potong Gaji',
+          recordCashFlow: true,
+        })
+      ).rejects.toThrow('Pilih minimal satu termin angsuran yang akan dilunasi.');
+    });
+  });
+
+  describe('Top-Up Date Floor (computeEarliestUnpaidScheduleInfo & getActiveSameTypeLoanSummary)', () => {
+    it('computeEarliestUnpaidScheduleInfo returns minAllowedDateIso 2026-10-01 when installments are paid through Sep 2026 and unpaid Oct-Dec 2026', () => {
+      const info = computeEarliestUnpaidScheduleInfo({
+        loan_schedules: [
+          { id: 's-8', period_number: 8, due_date: '2026-08-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+          { id: 's-9', period_number: 9, due_date: '2026-09-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+          { id: 's-10', period_number: 10, due_date: '2026-10-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+          { id: 's-11', period_number: 11, due_date: '2026-11-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+          { id: 's-12', period_number: 12, due_date: '2026-12-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+        ],
+      });
+
+      expect(info).toEqual({
+        unpaidCount: 3,
+        minAllowedDateIso: '2026-10-01',
+        earliestUnpaidPeriodLabel: 'Oktober 2026',
+        minAllowedDateLabel: '01 Oktober 2026',
+      });
+    });
+
+    it('getActiveSameTypeLoanSummary returns active same-type loan details and minAllowedDateIso', async () => {
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  in: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          id: 'loan-reg-1',
+                          loan_number: 'LN2601-0010',
+                          loan_type_id: 'lt-reg',
+                          principal_amount: 6000000,
+                          amount: 6000000,
+                          agreed_tenor_months: 12,
+                          tenor: 12,
+                          planned_installment_amount: 500000,
+                          monthly_target: 500000,
+                          status: 'active',
+                          loan_schedules: [
+                            { id: 's-9', period_number: 9, due_date: '2026-09-15', target_amount: 500000, paid_amount: 500000, status: 'paid' },
+                            { id: 's-10', period_number: 10, due_date: '2026-10-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+                            { id: 's-11', period_number: 11, due_date: '2026-11-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+                            { id: 's-12', period_number: 12, due_date: '2026-12-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+                          ],
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) };
+      });
+
+      const summary = await getActiveSameTypeLoanSummary('member-1', 'lt-reg');
+      expect(summary.hasActiveLoan).toBe(true);
+      expect(summary.loanId).toBe('loan-reg-1');
+      expect(summary.loanCode).toBe('LN2601-0010');
+      expect(summary.unpaidCount).toBe(3);
+      expect(summary.oldMonthlyInstallment).toBe(500000);
+      expect(summary.minAllowedDateIso).toBe('2026-10-01');
+      expect(summary.earliestUnpaidPeriodLabel).toBe('Oktober 2026');
+      expect(summary.minAllowedDateLabel).toBe('01 Oktober 2026');
+      expect(summary.remainingBalance).toBe(5500000);
+    });
+
+    it('getActiveSameTypeLoanSummary returns hasActiveLoan false when no active same-type loan exists', async () => {
+      (supabase.from as any).mockImplementation(() => ({
+        select: () => ({
+          eq: () => ({
+            eq: () => ({
+              in: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        }),
+      }));
+
+      const summary = await getActiveSameTypeLoanSummary('member-1', 'lt-reg');
+      expect(summary.hasActiveLoan).toBe(false);
+      expect(summary.minAllowedDateIso).toBeNull();
+      expect(summary.remainingBalance).toBe(0);
+    });
+
+    it('applyLoan rejects when transactionDate is earlier than topUpOptions.minAllowedDateIso', async () => {
+      const spyThp = vi.spyOn(loanService, 'getMemberTHP').mockResolvedValueOnce({
+        master_thp: 8000000,
+        active_installments: 500000,
+        angsuran_lain_lain: 0,
+        savings_deduction: 200000,
+        remaining_thp: 7300000,
+      });
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: () => ({
+              ilike: () => ({
+                order: () => ({
+                  limit: () => Promise.resolve({ data: [], error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) };
+      });
+
+      await expect(
+        loanService.applyLoan(
+          'member-1',
+          'Top-Up Reguler',
+          5000000,
+          10,
+          'lt-reg',
+          MIN_REMAINING_THP,
+          {
+            refinancedLoanId: 'loan-reg-1',
+            topupSettlementAmount: 1500000,
+            replacedMonthlyInstallment: 500000,
+            minAllowedDateIso: '2026-10-01',
+          },
+          undefined,
+          '2026-09-15'
+        )
+      ).rejects.toThrow(/tidak boleh lebih awal dari batas periode tunggakan pertama pinjaman sejenis \(2026-10-01\)/);
+
+      spyThp.mockRestore();
     });
   });
 });

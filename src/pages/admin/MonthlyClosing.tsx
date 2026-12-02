@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   Archive,
   CalendarCheck2,
   CheckCircle2,
@@ -15,17 +16,20 @@ import {
   Printer,
   RefreshCw,
   Save,
+  Scale,
   Search,
   TrendingUp,
   Users,
   Wallet,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getKoperasiProfile } from '../../services/settingsService';
 import {
   buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
+  computeMonthlyBalanceSheet,
   getMonthNameId,
   getMonthlyClosingsByYear,
   getMonthlyMemberSummaries,
@@ -218,6 +222,14 @@ export async function downloadMonthlyRowPdf({
 
 const formatRp = (n: number): string =>
   'Rp ' + Math.round(Number(n) || 0).toLocaleString('id-ID');
+
+const formatRpSigned = (n: number): string => {
+  const rounded = Math.round(Number(n) || 0);
+  if (rounded < 0) {
+    return `- Rp ${Math.abs(rounded).toLocaleString('id-ID')}`;
+  }
+  return `Rp ${rounded.toLocaleString('id-ID')}`;
+};
 
 const formatDateTimeId = (raw?: string | null): string => {
   if (!raw) return '-';
@@ -559,6 +571,10 @@ function MonthlyClosingContent({
   };
 
   const selectedMonthName = getMonthNameId(periodMonth);
+  const balanceSheet = useMemo(
+    () => (snapshot ? computeMonthlyBalanceSheet(snapshot) : null),
+    [snapshot]
+  );
 
   return (
     <AdminLayout>
@@ -801,6 +817,255 @@ function MonthlyClosingContent({
                   </div>
                 </div>
               </div>
+
+              {/* Keseimbangan Neraca Akhir Bulan (Aktiva = Passiva) */}
+              {balanceSheet && (
+                <div
+                  data-testid="monthly-balance-sheet-panel"
+                  className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden"
+                >
+                  <div className="bg-slate-50/80 border-b border-slate-100 px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Scale className="w-4 h-4 text-emerald-700" />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                        Keseimbangan Neraca Akhir Bulan (Aktiva = Passiva)
+                      </h3>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white border border-slate-200 text-slate-600">
+                        per {snapshot.cutoffDate}
+                      </span>
+                    </div>
+                    <span
+                      data-testid="monthly-balance-status-badge"
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                        balanceSheet.isBalanced
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-rose-50 text-rose-700 border-rose-200'
+                      }`}
+                    >
+                      {balanceSheet.isBalanced ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5" />
+                      )}
+                      {balanceSheet.isBalanced
+                        ? 'BALANCE 100% • Aktiva = Passiva'
+                        : 'TIDAK SEIMBANG'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200/80">
+                    {/* Kolom Kiri: SISI AKTIVA (Harta Lancar) */}
+                    <div
+                      data-testid="monthly-balance-aktiva-column"
+                      className="flex flex-col justify-between"
+                    >
+                      <div className="p-4 sm:p-5 space-y-3">
+                        <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                            SISI AKTIVA (Harta Lancar)
+                          </p>
+                          <span className="text-[10.5px] font-semibold text-slate-400">
+                            Harta &amp; Tagihan
+                          </span>
+                        </div>
+
+                        <div className="space-y-2.5 text-xs sm:text-[13px] text-slate-700 tabular-nums">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-slate-600">Kas Bersih Brankas</span>
+                            <span className="font-semibold text-slate-900">
+                              {formatRpSigned(balanceSheet.closingCashBalance)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-slate-600">
+                              Piutang Pinjaman Anggota ({snapshot.activeLoanCount} berkas)
+                            </span>
+                            <span className="font-semibold text-slate-900">
+                              {formatRp(balanceSheet.totalLoanReceivable)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-slate-600">Piutang Bon Toko</span>
+                            <span className="font-semibold text-slate-900">
+                              {formatRp(balanceSheet.totalStoreCreditReceivable)}
+                            </span>
+                          </div>
+
+                          {balanceSheet.totalFailedDebitReceivable > 0 && (
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-slate-600">
+                                Piutang Gagal Debet (Talangan)
+                              </span>
+                              <span className="font-semibold text-slate-900">
+                                {formatRp(balanceSheet.totalFailedDebitReceivable)}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex flex-col">
+                              <span className="text-slate-600">Persediaan Stok Barang</span>
+                              <span className="text-[11px] text-slate-400">
+                                Stok × Harga Beli
+                              </span>
+                            </div>
+                            <span className="font-semibold text-slate-900 whitespace-nowrap">
+                              {formatRp(balanceSheet.inventoryValuation)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-50/90 border-t border-slate-200/80 px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                          TOTAL AKTIVA
+                        </span>
+                        <span
+                          data-testid="monthly-balance-total-assets"
+                          className="text-lg sm:text-xl font-extrabold text-slate-900 tabular-nums"
+                        >
+                          {formatRpSigned(balanceSheet.totalAssets)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Kolom Kanan: SISI PASSIVA (Kewajiban & Ekuitas Modal) */}
+                    <div
+                      data-testid="monthly-balance-passiva-column"
+                      className="flex flex-col justify-between"
+                    >
+                      <div className="p-4 sm:p-5 space-y-3.5">
+                        <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                            SISI PASSIVA (Kewajiban &amp; Ekuitas Modal)
+                          </p>
+                          <InfoTooltip
+                            title="Keseimbangan Neraca (Aktiva = Passiva)"
+                            content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota & Hutang Supplier (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan (YTD) yang terakumulasi hingga bulan terpilih."
+                            align="right"
+                            iconClassName="text-emerald-600/80 hover:text-emerald-800"
+                            testId="info-tooltip-monthly-neraca"
+                          />
+                        </div>
+
+                        {/* A. Kewajiban / Hutang */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11.5px] font-bold text-indigo-800 bg-indigo-50/60 px-2.5 py-1 rounded-md">
+                            <span>A. Kewajiban / Hutang</span>
+                            <span className="tabular-nums">
+                              {formatRp(balanceSheet.totalLiabilities)}
+                            </span>
+                          </div>
+                          <div className="space-y-2 pl-2 text-xs sm:text-[13px] tabular-nums">
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <p className="text-slate-700 font-medium">
+                                  Kewajiban Simpanan Anggota
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  Pokok, Wajib, Belanja &amp; Lebaran
+                                </p>
+                              </div>
+                              <span
+                                data-testid="monthly-balance-total-savings"
+                                className="font-semibold text-indigo-800 whitespace-nowrap"
+                              >
+                                {formatRp(balanceSheet.totalSavingsBalance)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <p className="text-slate-700 font-medium">
+                                  Hutang Dagang Supplier
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  Pembelian stok tempo / belum lunas
+                                </p>
+                              </div>
+                              <span
+                                data-testid="monthly-balance-unpaid-supplier-debt"
+                                className="font-semibold text-slate-800 whitespace-nowrap"
+                              >
+                                {formatRp(balanceSheet.unpaidSupplierDebt)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* B. Modal & Ekuitas Koperasi */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11.5px] font-bold text-emerald-800 bg-emerald-50/70 px-2.5 py-1 rounded-md">
+                            <span>B. Modal &amp; Ekuitas Koperasi</span>
+                            <span className="tabular-nums">
+                              {formatRpSigned(balanceSheet.totalEquity)}
+                            </span>
+                          </div>
+                          <div className="space-y-2 pl-2 text-xs sm:text-[13px] tabular-nums">
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <p className="text-slate-700 font-medium">
+                                  Modal Awal &amp; Cadangan Koperasi
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  Cut-off kas &amp; stok awal + cadangan
+                                </p>
+                              </div>
+                              <span
+                                data-testid="monthly-balance-initial-capital-reserves"
+                                className={`font-semibold whitespace-nowrap ${
+                                  balanceSheet.initialCapitalAndReserves < 0
+                                    ? 'text-rose-700'
+                                    : 'text-slate-800'
+                                }`}
+                              >
+                                {formatRpSigned(balanceSheet.initialCapitalAndReserves)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <p className="text-slate-700 font-medium">
+                                  SHU Tahun Berjalan (YTD)
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  Akumulasi Jan s/d {selectedMonthName} {fiscalYear} • belum dibagi
+                                </p>
+                              </div>
+                              <span
+                                data-testid="monthly-balance-ytd-shu"
+                                className={`font-semibold whitespace-nowrap ${
+                                  balanceSheet.ytdNetShu > 0
+                                    ? 'text-emerald-700'
+                                    : balanceSheet.ytdNetShu < 0
+                                      ? 'text-rose-700'
+                                      : 'text-slate-700'
+                                }`}
+                              >
+                                {formatRpSigned(balanceSheet.ytdNetShu)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="bg-emerald-50/70 border-t border-emerald-200/80 px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                        <span className="text-xs font-bold uppercase tracking-wider text-emerald-900">
+                          TOTAL PASSIVA
+                        </span>
+                        <span
+                          data-testid="monthly-balance-total-passiva"
+                          className="text-lg sm:text-xl font-extrabold text-emerald-800 tabular-nums"
+                        >
+                          {formatRpSigned(balanceSheet.totalPassiva)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Bagian 2: Kinerja Usaha & Akumulasi SHU Sementara */}

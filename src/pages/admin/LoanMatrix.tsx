@@ -16,7 +16,10 @@ import {
   AlertTriangle,
   RotateCcw,
   BookOpen,
+  Wallet,
+  Archive,
 } from 'lucide-react';
+import { getEffectivePeriodDateIso } from '../../utils/depositCashFlowFormat';
 import LoanLedgerModal from '../../components/members/LoanLedgerModal';
 import CashFlowReferenceModal, {
   type CashFlowReferenceModalItem,
@@ -73,14 +76,90 @@ export interface BulkPreviewUnpaidItem {
   remainingAmount: number;
 }
 
+export interface BulkPreviewMonthlyBreakdownItem {
+  month: number;
+  label: string;
+  effectiveDate: string;
+  count: number;
+  amount: number;
+}
+
 export interface BulkPreviewSummary {
   unpaidItems: BulkPreviewUnpaidItem[];
   affectedMemberCount: number;
   affectedLoanIds: string[];
   totalCollectibleAmount: number;
+  monthlyBreakdown: BulkPreviewMonthlyBreakdownItem[];
 }
 
+export interface BulkMonthUnpaidStat {
+  month: number;
+  unpaidCount: number;
+  unpaidAmount: number;
+  paidCount: number;
+  hasAnyInstallment: boolean;
+}
+
+export interface BulkUnpaidStatsByYear {
+  byMonth: Record<number, BulkMonthUnpaidStat>;
+  firstUnpaidMonth: number | null;
+}
+
+const isEligibleBulkRow = (row: LoanMatrixMember, year: number): boolean => {
+  const { isLoanCompleted } = getRowComplianceInfo(row, year);
+  const isSuspended =
+    (row.anggota?.membership_status || row.membershipStatus || '').toUpperCase() === 'SUSPENDED';
+  return !isLoanCompleted && !isSuspended;
+};
+
 const ELIGIBLE_BULK_CELL_STATUSES = new Set(['UNPAID', 'PARTIAL', 'PROJECTED', 'PROJECTION']);
+
+export const computeBulkUnpaidStatsByMonth = (
+  rows: LoanMatrixMember[],
+  year: number
+): BulkUnpaidStatsByYear => {
+  const byMonth: Record<number, BulkMonthUnpaidStat> = {};
+  for (let m = 1; m <= 12; m++) {
+    byMonth[m] = {
+      month: m,
+      unpaidCount: 0,
+      unpaidAmount: 0,
+      paidCount: 0,
+      hasAnyInstallment: false,
+    };
+  }
+
+  for (const row of rows) {
+    if (!isEligibleBulkRow(row, year)) continue;
+
+    for (let m = 1; m <= 12; m++) {
+      const cell = row.months[m];
+      if (!cell) continue;
+      const st = evaluateInstallmentStatus(cell).effectiveStatus;
+      if (ELIGIBLE_BULK_CELL_STATUSES.has(st)) {
+        const remaining = Math.max(0, Number(cell.targetAmount || 0) - Number(cell.paidAmount || 0));
+        if (remaining > 0) {
+          byMonth[m].unpaidCount += 1;
+          byMonth[m].unpaidAmount += remaining;
+          byMonth[m].hasAnyInstallment = true;
+        }
+      } else if (st === 'PAID' || st === 'FINISHED') {
+        byMonth[m].paidCount += 1;
+        byMonth[m].hasAnyInstallment = true;
+      }
+    }
+  }
+
+  let firstUnpaidMonth: number | null = null;
+  for (let m = 1; m <= 12; m++) {
+    if (byMonth[m].unpaidCount > 0) {
+      firstUnpaidMonth = m;
+      break;
+    }
+  }
+
+  return { byMonth, firstUnpaidMonth };
+};
 
 export const computeBulkPreviewSummary = (
   rows: LoanMatrixMember[],
@@ -88,13 +167,11 @@ export const computeBulkPreviewSummary = (
   year: number
 ): BulkPreviewSummary => {
   const unpaidItems: BulkPreviewUnpaidItem[] = [];
+  const monthStatsMap = new Map<number, { count: number; amount: number }>();
   const clampedTargetMonth = Math.min(12, Math.max(1, targetEndMonth));
 
   for (const row of rows) {
-    const { isLoanCompleted } = getRowComplianceInfo(row, year);
-    const isSuspended =
-      (row.anggota?.membership_status || row.membershipStatus || '').toUpperCase() === 'SUSPENDED';
-    if (isLoanCompleted || isSuspended) continue;
+    if (!isEligibleBulkRow(row, year)) continue;
 
     const loanId = row.loanId || row.id || Object.values(row.months).find(c => c?.loanId)?.loanId;
     const memberId = row.memberId || row.nrp;
@@ -118,6 +195,11 @@ export const computeBulkPreviewSummary = (
           periodNumber: cell.periodNumber ?? m,
           remainingAmount: remaining,
         });
+        const prevStats = monthStatsMap.get(m) || { count: 0, amount: 0 };
+        monthStatsMap.set(m, {
+          count: prevStats.count + 1,
+          amount: prevStats.amount + remaining,
+        });
       }
     }
   }
@@ -134,12 +216,22 @@ export const computeBulkPreviewSummary = (
     new Set(unpaidItems.map(item => item.loanId).filter((id): id is string => Boolean(id)))
   );
   const totalCollectibleAmount = unpaidItems.reduce((sum, item) => sum + item.remainingAmount, 0);
+  const monthlyBreakdown: BulkPreviewMonthlyBreakdownItem[] = Array.from(monthStatsMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([monthNum, stats]) => ({
+      month: monthNum,
+      label: `${MONTHS[monthNum - 1]} ${year}`,
+      effectiveDate: getEffectivePeriodDateIso(year, monthNum),
+      count: stats.count,
+      amount: stats.amount,
+    }));
 
   return {
     unpaidItems,
     affectedMemberCount,
     affectedLoanIds,
     totalCollectibleAmount,
+    monthlyBreakdown,
   };
 };
 
@@ -149,50 +241,32 @@ export const getSmartDefaultBulkTargetMonth = (
 ): number => {
   const currentYearNow = new Date().getFullYear();
   const currentMonthNow = new Date().getMonth() + 1;
-  let defaultMonth = activeYear === currentYearNow ? currentMonthNow : 12;
+  const preferred = activeYear === currentYearNow ? currentMonthNow : 12;
 
-  if (activeYear === currentYearNow) {
-    const eligibleRows = rows.filter(row => {
-      const { isLoanCompleted } = getRowComplianceInfo(row, activeYear);
-      const isSuspended =
-        (row.anggota?.membership_status || row.membershipStatus || '').toUpperCase() === 'SUSPENDED';
-      return !isLoanCompleted && !isSuspended;
-    });
-
-    const hasEligibleUpToCurrent = eligibleRows.some(row => {
-      for (let m = 1; m <= defaultMonth; m++) {
-        const cell = row.months[m];
-        if (!cell) continue;
-        const st = evaluateInstallmentStatus(cell).effectiveStatus;
-        if (ELIGIBLE_BULK_CELL_STATUSES.has(st)) {
-          const remaining = Math.max(0, Number(cell.targetAmount || 0) - Number(cell.paidAmount || 0));
-          if (remaining > 0) return true;
-        }
-      }
-      return false;
-    });
-
-    if (!hasEligibleUpToCurrent) {
-      for (let m = 1; m <= 12; m++) {
-        const hasInMonth = eligibleRows.some(row => {
-          const cell = row.months[m];
-          if (!cell) return false;
-          const st = evaluateInstallmentStatus(cell).effectiveStatus;
-          if (ELIGIBLE_BULK_CELL_STATUSES.has(st)) {
-            const remaining = Math.max(0, Number(cell.targetAmount || 0) - Number(cell.paidAmount || 0));
-            return remaining > 0;
-          }
-          return false;
-        });
-        if (hasInMonth) {
-          defaultMonth = m;
-          break;
-        }
-      }
-    }
+  const { byMonth, firstUnpaidMonth } = computeBulkUnpaidStatsByMonth(rows, activeYear);
+  if (firstUnpaidMonth === null) {
+    return preferred;
   }
 
-  return defaultMonth;
+  if ((byMonth[preferred]?.unpaidCount ?? 0) > 0) {
+    return preferred;
+  }
+
+  if (activeYear === currentYearNow) {
+    for (let m = preferred - 1; m >= 1; m--) {
+      if ((byMonth[m]?.unpaidCount ?? 0) > 0) {
+        return m;
+      }
+    }
+    return firstUnpaidMonth;
+  }
+
+  for (let m = 12; m >= 1; m--) {
+    if ((byMonth[m]?.unpaidCount ?? 0) > 0) {
+      return m;
+    }
+  }
+  return firstUnpaidMonth;
 };
 
 export const formatAmount = (num?: number | null): string => {
@@ -597,6 +671,8 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   const [showCheckAllConfirmModal, setShowCheckAllConfirmModal] = useState(false);
   const [targetEndMonth, setTargetEndMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [bulkPaymentDate, setBulkPaymentDate] = useState<string>(() => getTodayLocalYmd());
+  const [bulkDateMode, setBulkDateMode] = useState<'effective_period' | 'custom'>('effective_period');
+  const [bulkRecordCashFlow, setBulkRecordCashFlow] = useState<boolean>(true);
   const [isBulkChecking, setIsBulkChecking] = useState(false);
   const [isProcessingBulk, setIsProcessingBulk] = useState(false);
   const [bulkCheckProgress, setBulkCheckProgress] = useState<{ current: number; total: number; currentMemberName?: string }>({
@@ -711,10 +787,20 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     });
   }, [data, search, statusFilter]);
 
+  const bulkUnpaidStats = useMemo(
+    () => computeBulkUnpaidStatsByMonth(filteredMembers, year),
+    [filteredMembers, year]
+  );
+
   const bulkPreviewSummary = useMemo(
     () => computeBulkPreviewSummary(filteredMembers, targetEndMonth, year),
     [filteredMembers, targetEndMonth, year]
   );
+
+  const effectiveStartMonth =
+    bulkPreviewSummary.monthlyBreakdown[0]?.month ??
+    bulkUnpaidStats.firstUnpaidMonth ??
+    1;
 
   const handleBulkCheckAll = async () => {
     if (bulkPreviewSummary.unpaidItems.length === 0) return;
@@ -727,9 +813,11 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
         {
           targetYear: year,
           targetMonth: targetEndMonth,
-          paymentDate: bulkPaymentDate,
+          paymentDate: bulkDateMode === 'custom' ? bulkPaymentDate : undefined,
           loanIds: bulkPreviewSummary.affectedLoanIds,
           restrictToTargetYear: true,
+          useEffectivePeriodDate: bulkDateMode === 'effective_period',
+          recordCashFlow: bulkRecordCashFlow,
         },
         (progress) => {
           setBulkCheckProgress({
@@ -1092,6 +1180,8 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             onClick={() => {
               setTargetEndMonth(getSmartDefaultBulkTargetMonth(filteredMembers, year));
               setBulkPaymentDate(getTodayLocalYmd());
+              setBulkDateMode('effective_period');
+              setBulkRecordCashFlow(true);
               setBulkCheckSummary(null);
               setShowCheckAllConfirmModal(true);
             }}
@@ -1768,7 +1858,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
           data-testid="bulk-check-all-modal"
         >
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden flex flex-col">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[90vh] overflow-hidden flex flex-col">
             {/* Modal Header */}
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
               <div className="flex items-center gap-2.5">
@@ -1808,7 +1898,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             </div>
 
             {/* Modal Body */}
-            <div className="p-6 space-y-5">
+            <div className="p-6 space-y-5 overflow-y-auto">
               {/* State 1: In Progress */}
               {(isBulkChecking || isProcessingBulk) && (
                 <div className="space-y-4 py-2" data-testid="bulk-check-all-in-progress">
@@ -1916,23 +2006,57 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                     <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
                       {MONTHS.map((mLabel, idx) => {
                         const monthNum = idx + 1;
-                        const isSelected = monthNum === targetEndMonth;
-                        const isInRange = monthNum < targetEndMonth;
+                        const monthStat = bulkUnpaidStats.byMonth[monthNum];
+                        const unpaidCount = monthStat?.unpaidCount ?? 0;
+                        const paidCount = monthStat?.paidCount ?? 0;
+                        const isMonthFullyPaid = unpaidCount === 0;
+                        const isSelected = !isMonthFullyPaid && monthNum === targetEndMonth;
+                        const isInRange =
+                          !isMonthFullyPaid &&
+                          monthNum < targetEndMonth &&
+                          bulkUnpaidStats.firstUnpaidMonth !== null &&
+                          monthNum >= bulkUnpaidStats.firstUnpaidMonth;
+
                         return (
                           <button
                             key={mLabel}
                             type="button"
-                            onClick={() => setTargetEndMonth(monthNum)}
+                            disabled={isMonthFullyPaid}
+                            onClick={() => {
+                              if (!isMonthFullyPaid) setTargetEndMonth(monthNum);
+                            }}
+                            title={
+                              isMonthFullyPaid
+                                ? `Seluruh angsuran bulan ${FULL_MONTH_NAMES[monthNum - 1]} sudah lunas / tidak ada tagihan`
+                                : `${FULL_MONTH_NAMES[monthNum - 1]} ${year}: ${unpaidCount} pos tagihan belum lunas`
+                            }
                             data-testid={`bulk-month-btn-${monthNum}`}
-                            className={`py-2 px-2 rounded-lg text-xs border transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs'
-                                : isInRange
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold'
-                                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                            className={`flex flex-col items-center justify-center py-1.5 px-1.5 rounded-lg text-xs border transition-colors ${
+                              isMonthFullyPaid
+                                ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-75'
+                                : isSelected
+                                  ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-xs cursor-pointer'
+                                  : isInRange
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 font-semibold hover:bg-emerald-100/70 cursor-pointer'
+                                    : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50 font-medium cursor-pointer'
                             }`}
                           >
-                            {mLabel}
+                            <span>{mLabel}</span>
+                            <span
+                              className={`text-[10px] leading-tight mt-0.5 font-normal ${
+                                isMonthFullyPaid
+                                  ? 'text-slate-400'
+                                  : isSelected
+                                    ? 'text-emerald-100'
+                                    : 'text-emerald-600/80'
+                              }`}
+                            >
+                              {isMonthFullyPaid
+                                ? paidCount > 0
+                                  ? '✓ Lunas'
+                                  : '0 pos'
+                                : `${unpaidCount} pos`}
+                            </span>
                           </button>
                         );
                       })}
@@ -1947,7 +2071,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-slate-500">Rentang Periode</span>
                       <span className="font-semibold text-slate-800 text-right">
-                        Januari {year} s/d {FULL_MONTH_NAMES[targetEndMonth - 1]} {year}
+                        {FULL_MONTH_NAMES[effectiveStartMonth - 1]} {year} s/d {FULL_MONTH_NAMES[targetEndMonth - 1]} {year}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2">
@@ -1957,40 +2081,194 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-                      <span className="font-semibold text-slate-700">Total Kas Masuk Akan Dicatat</span>
+                      <span className="font-semibold text-slate-700">
+                        {bulkRecordCashFlow
+                          ? 'Total Kas Masuk Akan Dicatat'
+                          : 'Total Piutang Dilunasi (Histori / Audit)'}
+                      </span>
                       <span className="text-sm font-bold text-emerald-700 tabular-nums">
                         Rp {bulkPreviewSummary.totalCollectibleAmount.toLocaleString('id-ID')}
                       </span>
                     </div>
+                    {bulkDateMode === 'effective_period' && bulkPreviewSummary.monthlyBreakdown.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200 space-y-1.5" data-testid="bulk-monthly-breakdown">
+                        <div className="text-[11px] font-semibold text-slate-600">
+                          Rincian Tanggal Efektif Pembukuan per Periode:
+                        </div>
+                        <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                          {bulkPreviewSummary.monthlyBreakdown.map(item => (
+                            <div
+                              key={item.month}
+                              className="flex items-center justify-between gap-2 text-[11px] bg-white border border-slate-200/80 rounded-lg px-2.5 py-1"
+                            >
+                              <span className="text-slate-700 font-medium">
+                                {item.label}{' '}
+                                <span className="font-mono text-slate-500">({item.effectiveDate})</span>
+                                {' • '}
+                                {item.count} pos
+                              </span>
+                              <span className="font-semibold text-slate-800 tabular-nums">
+                                Rp {item.amount.toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {bulkPreviewSummary.unpaidItems.length === 0 && (
                       <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-1">
-                        Tidak ada pos angsuran belum lunas pada rentang Januari {year} s/d {FULL_MONTH_NAMES[targetEndMonth - 1]} {year}.
+                        Tidak ada pos angsuran belum lunas pada rentang {FULL_MONTH_NAMES[effectiveStartMonth - 1]} {year} s/d {FULL_MONTH_NAMES[targetEndMonth - 1]} {year}.
                       </p>
                     )}
                   </div>
 
-                  {/* Tanggal Pencatatan Mutasi Kas */}
-                  <div>
-                    <label
-                      htmlFor="bulk-payment-date-input"
-                      className="block text-xs font-semibold text-slate-700 mb-1.5"
-                    >
-                      Tanggal Pencatatan Mutasi Kas
+                  {/* Tanggal Efektif Pembukuan */}
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Tanggal Efektif Pembukuan
                     </label>
-                    <input
-                      id="bulk-payment-date-input"
-                      type="date"
-                      value={bulkPaymentDate}
-                      onChange={e => setBulkPaymentDate(e.target.value)}
-                      data-testid="bulk-payment-date-input"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
-                    />
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        bulkDateMode === 'effective_period'
+                          ? 'border-emerald-500 bg-emerald-50/50'
+                          : 'border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="bulkDateMode"
+                        checked={bulkDateMode === 'effective_period'}
+                        onChange={() => setBulkDateMode('effective_period')}
+                        data-testid="bulk-date-mode-effective"
+                        className="mt-0.5 h-4 w-4 text-emerald-600"
+                      />
+                      <div className="flex-1 text-xs">
+                        <div className="font-semibold text-slate-900">
+                          Sesuai Akhir Bulan Masing-Masing Periode (Disarankan)
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Setiap angsuran dicatat menggunakan tanggal efektif akhir bulannya masing-masing (mis. {MONTHS[effectiveStartMonth - 1]}–{MONTHS[targetEndMonth - 1]} {year}:{' '}
+                          <span className="font-mono">{getEffectivePeriodDateIso(year, effectiveStartMonth)}</span> s/d{' '}
+                          <span className="font-mono">{getEffectivePeriodDateIso(year, targetEndMonth)}</span>).
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        bulkDateMode === 'custom'
+                          ? 'border-emerald-500 bg-emerald-50/50'
+                          : 'border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="bulkDateMode"
+                        checked={bulkDateMode === 'custom'}
+                        onChange={() => setBulkDateMode('custom')}
+                        data-testid="bulk-date-mode-custom"
+                        className="mt-0.5 h-4 w-4 text-emerald-600"
+                      />
+                      <div className="flex-1 text-xs">
+                        <div className="font-semibold text-slate-900">
+                          Tanggal Tunggal Kustom
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Seluruh angsuran terpilih dicatat pada satu tanggal pembukuan yang sama.
+                        </p>
+                      </div>
+                    </label>
+
+                    {bulkDateMode === 'custom' && (
+                      <div className="pt-1">
+                        <label
+                          htmlFor="bulk-payment-date-input"
+                          className="block text-xs font-semibold text-slate-700 mb-1.5"
+                        >
+                          Tanggal Pencatatan Mutasi Kas
+                        </label>
+                        <input
+                          id="bulk-payment-date-input"
+                          type="date"
+                          value={bulkPaymentDate}
+                          onChange={e => setBulkPaymentDate(e.target.value)}
+                          data-testid="bulk-payment-date-input"
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Mode Pencatatan Arus Kas */}
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Mode Pencatatan Arus Kas
+                    </label>
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        bulkRecordCashFlow
+                          ? 'border-emerald-500 bg-emerald-50/50'
+                          : 'border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="bulkCashFlowMode"
+                        checked={bulkRecordCashFlow === true}
+                        onChange={() => setBulkRecordCashFlow(true)}
+                        data-testid="bulk-cashflow-mode-record"
+                        className="mt-0.5 h-4 w-4 text-emerald-600"
+                      />
+                      <div className="flex-1 text-xs">
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                          <Wallet className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Catat ke Arus Kas (cash_flow) per Bulan Periode</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Melunasi angsuran dan menambahkan mutasi kas masuk ke laporan keuangan sesuai tanggal efektif masing-masing periode.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                        !bulkRecordCashFlow
+                          ? 'border-amber-500 bg-amber-50/50'
+                          : 'border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="bulkCashFlowMode"
+                        checked={bulkRecordCashFlow === false}
+                        onChange={() => setBulkRecordCashFlow(false)}
+                        data-testid="bulk-cashflow-mode-audit"
+                        className="mt-0.5 h-4 w-4 text-amber-600"
+                      />
+                      <div className="flex-1 text-xs">
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                          <Archive className="w-3.5 h-3.5 text-amber-600" />
+                          <span>Tandai Lunas Histori / Audit Saja (Tanpa Tambah Kas Brankas)</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Menandai angsuran lunas dengan tanggal efektif periodenya tanpa menambah entri kas baru (bila kas periode lampau sudah masuk Saldo Awal Cut-Off).
+                        </p>
+                      </div>
+                    </label>
                   </div>
 
                   <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                     <p className="leading-relaxed">
-                      Aksi ini akan melunasi pos angsuran terpilih, mencatat mutasi <strong>Kas Masuk</strong> secara otomatis ke laporan keuangan, dan menandai kontrak sebagai selesai apabila seluruh angsurannya telah lunas.
+                      {bulkRecordCashFlow ? (
+                        <>
+                          Aksi ini akan melunasi pos angsuran terpilih, mencatat mutasi <strong>Kas Masuk</strong> secara otomatis ke laporan keuangan, dan menandai kontrak sebagai selesai apabila seluruh angsurannya telah lunas.
+                        </>
+                      ) : (
+                        <>
+                          Mode Histori / Audit hanya melunasi jadwal &amp; mutasi angsuran pinjaman tanpa menambahkan kas masuk baru ke brankas, dan menandai kontrak sebagai selesai apabila seluruh angsurannya telah lunas.
+                        </>
+                      )}
                     </p>
                   </div>
 
@@ -2017,7 +2295,11 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                       ) : (
                         <>
                           <CheckSquare className="w-4 h-4" />
-                          <span>Eksekusi Pelunasan s/d {FULL_MONTH_NAMES[targetEndMonth - 1]}</span>
+                          <span>
+                            {bulkRecordCashFlow
+                              ? `Eksekusi Pelunasan s/d ${FULL_MONTH_NAMES[targetEndMonth - 1]}`
+                              : `Tandai Lunas Histori s/d ${FULL_MONTH_NAMES[targetEndMonth - 1]}`}
+                          </span>
                         </>
                       )}
                     </button>

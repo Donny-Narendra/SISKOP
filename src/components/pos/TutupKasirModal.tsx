@@ -7,6 +7,7 @@ import {
 } from '../../services/cashierShiftService';
 import { getKoperasiProfile, KoperasiProfile, DEFAULT_KOPERASI_PROFILE } from '../../services/settingsService';
 import { useFeedback } from '../../context/FeedbackContext';
+import { ZReportSlip } from './ZReportSlip';
 
 interface TutupKasirModalProps {
   isOpen: boolean;
@@ -105,7 +106,8 @@ export default function TutupKasirModal({
   const cashSales = summary?.cashSales ?? 0;
   const depositSales = summary?.depositSales ?? 0;
   const creditSales = summary?.creditSales ?? 0;
-  const totalSales = summary?.totalSales ?? 0;
+  const nonCashSales = depositSales + creditSales;
+  const totalSales = summary?.totalSales ?? (cashSales + nonCashSales);
   const transactionCount = summary?.transactionCount ?? 0;
   const expectedCash = initialCash + cashSales;
   const difference = actualCash - expectedCash;
@@ -272,21 +274,33 @@ export default function TutupKasirModal({
                 </div>
               </div>
 
-              {/* Non-cash breakdown info */}
-              {(depositSales > 0 || creditSales > 0) && (
-                <div className="bg-slate-50/80 border border-slate-200/80 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2 text-slate-600">
-                  <span className="font-medium">Pembukuan Non-Tunai Sesi Ini:</span>
-                  <div className="flex items-center gap-4 font-mono text-[11px]">
-                    {depositSales > 0 && (
-                      <span>Simpanan: <strong>Rp {depositSales.toLocaleString('id-ID')}</strong></span>
-                    )}
-                    {creditSales > 0 && (
-                      <span>Bon Toko/Tempo: <strong>Rp {creditSales.toLocaleString('id-ID')}</strong></span>
-                    )}
-                    <span>Total Omset: <strong>Rp {totalSales.toLocaleString('id-ID')}</strong></span>
+              {/* Rekap Metode Pembayaran & Total Omzet Shift */}
+              <div className="bg-slate-50/90 border border-slate-200 rounded-xl p-3.5 text-xs space-y-2 text-slate-700">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800">Rekap Metode Bayar &amp; Omzet Shift</span>
+                  <span className="font-mono font-bold text-primary text-xs">
+                    Total Omzet: Rp {totalSales.toLocaleString('id-ID')}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 border-t border-slate-200/80 font-mono text-[11px]">
+                  <div className="bg-white rounded-lg border border-slate-200/70 px-2.5 py-1.5">
+                    <span className="text-[10px] text-slate-500 block font-sans">Tunai</span>
+                    <strong className="text-emerald-700">Rp {cashSales.toLocaleString('id-ID')}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg border border-slate-200/70 px-2.5 py-1.5">
+                    <span className="text-[10px] text-slate-500 block font-sans">Potong Simpanan</span>
+                    <strong className="text-slate-800">Rp {depositSales.toLocaleString('id-ID')}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg border border-slate-200/70 px-2.5 py-1.5">
+                    <span className="text-[10px] text-slate-500 block font-sans">Bon Toko</span>
+                    <strong className="text-slate-800">Rp {creditSales.toLocaleString('id-ID')}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg border border-slate-200/70 px-2.5 py-1.5">
+                    <span className="text-[10px] text-slate-500 block font-sans">Subtotal Non-Tunai</span>
+                    <strong className="text-slate-800">Rp {nonCashSales.toLocaleString('id-ID')}</strong>
                   </div>
                 </div>
-              )}
+              </div>
 
               {/* Input Actual Cash Fisik Kasir */}
               <div className="bg-slate-50 border border-slate-300 rounded-xl p-4">
@@ -414,106 +428,26 @@ export default function TutupKasirModal({
           )}
 
           {/* Hidden Printable Z-Report Slip (Visible in Print Mode) */}
-          <div id="printable-zreport" className="hidden print:block font-mono text-[11px] text-black p-4 leading-tight">
-            <div className="text-center pb-2 border-b border-dashed border-black space-y-1">
-              <div className="font-bold text-[14px]">{profile.nama_koperasi}</div>
-              <div className="text-[10px]">{profile.alamat}</div>
-              {profile.telepon && <div className="text-[10px]">Telp: {profile.telepon}</div>}
-              <div className="font-bold text-[12px] pt-1">*** LAPORAN Z-REPORT TUTUP KASIR ***</div>
-            </div>
-
-            <div className="py-2 border-b border-dashed border-black space-y-0.5 text-[10px]">
-              <div className="flex justify-between">
-                <span>No. Shift:</span>
-                <span className="font-bold">{shift.shift_number}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Kasir:</span>
-                <span>{shift.cashier_name || 'Kasir POS'}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Waktu Buka:</span>
-                <span>{openedDateStr}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Waktu Tutup:</span>
-                <span>{currentDateStr}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Jml Transaksi:</span>
-                <span>{transactionCount} Transaksi</span>
-              </div>
-            </div>
-
-            <div className="py-2 border-b border-dashed border-black space-y-1">
-              <div className="font-bold text-[10px] uppercase">Rincian Kasir (Cash Flow)</div>
-              <div className="flex justify-between">
-                <span>Modal Awal Kas:</span>
-                <span>Rp {initialCash.toLocaleString('id-ID')}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Penjualan Tunai:</span>
-                <span>+ Rp {cashSales.toLocaleString('id-ID')}</span>
-              </div>
-              <div className="flex justify-between font-bold pt-1 border-t border-dotted border-black">
-                <span>Estimasi Kas (Expected):</span>
-                <span>Rp {expectedCash.toLocaleString('id-ID')}</span>
-              </div>
-              <div className="flex justify-between font-bold">
-                <span>Uang Fisik (Actual):</span>
-                <span>Rp {actualCash.toLocaleString('id-ID')}</span>
-              </div>
-              <div className="flex justify-between font-bold pt-1 border-t border-dotted border-black">
-                <span>SELISIH KAS:</span>
-                <span>{difference === 0 ? 'Rp 0 (SEIMBANG)' : `${difference > 0 ? '+' : ''}Rp ${difference.toLocaleString('id-ID')}`}</span>
-              </div>
-            </div>
-
-            {(depositSales > 0 || creditSales > 0) && (
-              <div className="py-2 border-b border-dashed border-black space-y-0.5 text-[10px]">
-                <div className="font-bold uppercase">Non-Tunai (Informasi)</div>
-                {depositSales > 0 && (
-                  <div className="flex justify-between">
-                    <span>Simpanan Belanja:</span>
-                    <span>Rp {depositSales.toLocaleString('id-ID')}</span>
-                  </div>
-                )}
-                {creditSales > 0 && (
-                  <div className="flex justify-between">
-                    <span>Bon Toko/Tempo:</span>
-                    <span>Rp {creditSales.toLocaleString('id-ID')}</span>
-                  </div>
-                )}
-                <div className="flex justify-between font-bold pt-0.5">
-                  <span>Total Omset Shift:</span>
-                  <span>Rp {totalSales.toLocaleString('id-ID')}</span>
-                </div>
-              </div>
-            )}
-
-            {notes && (
-              <div className="py-2 border-b border-dashed border-black text-[10px]">
-                <span className="font-bold">Catatan:</span> {notes}
-              </div>
-            )}
-
-            <div className="pt-4 grid grid-cols-2 text-center text-[10px] gap-4">
-              <div>
-                <p>Kasir Bertugas,</p>
-                <div className="h-12"></div>
-                <p className="border-t border-black pt-1">({shift.cashier_name || 'Kasir POS'})</p>
-              </div>
-              <div>
-                <p>Supervisor / Pengurus,</p>
-                <div className="h-12"></div>
-                <p className="border-t border-black pt-1">( ........................... )</p>
-              </div>
-            </div>
-
-            <div className="text-center pt-3 text-[9px] italic">
-              Dicetak pada {currentDateStr} WIB
-            </div>
-          </div>
+          <ZReportSlip
+            id="printable-zreport"
+            className="hidden print:block font-mono text-[11px] text-black p-4 leading-tight"
+            shiftNumber={shift.shift_number}
+            cashierName={shift.cashier_name}
+            openedAtText={openedDateStr}
+            closedAtText={currentDateStr}
+            transactionCount={transactionCount}
+            initialCash={initialCash}
+            cashSales={cashSales}
+            depositSales={depositSales}
+            creditSales={creditSales}
+            totalSales={totalSales}
+            expectedCash={expectedCash}
+            actualCash={actualCash}
+            difference={difference}
+            notes={notes}
+            koperasiProfile={profile}
+            footerNote={`Dicetak pada ${currentDateStr} WIB`}
+          />
 
         </div>
 

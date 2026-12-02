@@ -347,6 +347,56 @@ describe('TutupBuku Page Component (SSR)', () => {
     expect(liveHtml).toContain('Basis SHU: Kalkulasi Live (Belum ada arsip bulanan)');
     expect(liveHtml).toContain('bg-slate-100');
   });
+
+  it('renders nomor_referensi, satker badge, Satker filter dropdown, multi-field search, and pagination for >25 member rows', () => {
+    const manyMemberRows = Array.from({ length: 30 }, (_, idx) => {
+      const num = idx + 1;
+      const satker = num <= 18 ? 'PITU' : num <= 28 ? 'NGAWI' : null;
+      return {
+        memberId: `member-${num}`,
+        nrp: `NRP-${String(num).padStart(4, '0')}`,
+        nama: `Anggota Ke-${String(num).padStart(2, '0')}`,
+        nomor_referensi: String(250 + num),
+        satker,
+        totalSavingsContribution: 1_000_000,
+        totalTransactionContribution: 500_000,
+        jasaModalAmount: 100_000,
+        jasaUsahaAmount: 50_000,
+        totalShuReceived: 150_000,
+      };
+    });
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={{
+          ...samplePreview,
+          memberRows: manyMemberRows,
+        }}
+      />
+    );
+
+    expect(html).toContain('[251]');
+    expect(html).toContain('PITU');
+    expect(html).toContain('data-testid="shu-satker-filter"');
+    expect(html).toContain('Semua Satker (30 Anggota)');
+    expect(html).toContain('PITU (18 Anggota)');
+    expect(html).toContain('NGAWI (10 Anggota)');
+    expect(html).toContain('Belum Diisi Satker (2)');
+    expect(html).toContain('placeholder="Cari No. Ref, NRP, Nama, atau Satker..."');
+
+    // Default page size is 25: rows 1..25 rendered, row 26..30 not rendered on page 1
+    expect(html).toContain('Anggota Ke-01');
+    expect(html).toContain('Anggota Ke-25');
+    expect(html).not.toContain('Anggota Ke-26');
+    expect(html).not.toContain('Anggota Ke-30');
+
+    // Pagination bar & full-filter total across all 30 members
+    expect(html).toContain('data-testid="shu-pagination-bar"');
+    expect(html).toContain('Menampilkan 1–25 dari 30 anggota aktif');
+    expect(html).toContain('TOTAL (30 Anggota)');
+  });
 });
 
 describe('exportMonthlyArchiveRowPdf helper', () => {
@@ -589,5 +639,87 @@ describe('exportMonthlyArchiveRowPdf helper', () => {
         autoSave: true,
       })
     );
+  });
+
+  it('renders 3-card SHU liquidity breakdown (Accrual vs Deferred Store Credit Margin vs Realized Cash) and distribution basis selector', () => {
+    const liquidityPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      closingCashBalance: 50_000,
+      netShuAmount: 9_734,
+      deferredStoreCreditMargin: 1_950,
+      unpaidStoreCreditBalance: 18_000,
+      activeStoreCreditCount: 1,
+      activeDebtorCount: 1,
+      realizedCashShu: 7_784,
+    };
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={{
+          ...createDefaultRatSettings(2026),
+          shu_distribution_basis: 'REALIZED_CASH',
+        }}
+        initialPreview={liquidityPreview}
+      />
+    );
+
+    expect(html).toContain('Total SHU Buku (Akrual)');
+    expect(html).toContain('SHU Tertahan di Piutang Bon Toko');
+    expect(html).toContain('SHU Terealisasi Kas (Siap Cair)');
+    expect(html).toContain('9.734');
+    expect(html).toContain('- Rp 1.950');
+    expect(html).toContain('7.784');
+    expect(html).toContain('18.000');
+    expect(html).toContain('/admin/buku-besar-bon-toko');
+    expect(html).toContain('3. BASIS NILAI SHU YANG DIBAGIKAN');
+    expect(html).toContain('Basis SHU Terealisasi Kas (Likuid)');
+    expect(html).toContain('Basis SHU Buku / Akrual Penuh');
+    expect(html).toContain('Kas Brankas Mencukupi');
+  });
+
+  it('shows cash insufficiency warning and accrual deferred warning when distributing full accrual SHU exceeding cash balance', () => {
+    const lowCashPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      closingCashBalance: 1_000,
+      netShuAmount: 9_734,
+      deferredStoreCreditMargin: 1_950,
+      unpaidStoreCreditBalance: 18_000,
+      activeStoreCreditCount: 1,
+      activeDebtorCount: 1,
+      realizedCashShu: 7_784,
+    };
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={{
+          ...createDefaultRatSettings(2026),
+          payout_method: 'CASH_PAYOUT',
+          shu_distribution_basis: 'ACCRUAL',
+        }}
+        initialPreview={lowCashPreview}
+      />
+    );
+
+    expect(html).toContain('data-testid="accrual-deferred-warning"');
+    expect(html).toContain('data-testid="cash-insufficiency-warning"');
+    expect(html).toContain('Kas Brankas Kurang');
+  });
+
+  it('renders Ekspor Excel and PDF Penerima SHU buttons next to Satker filter', () => {
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={samplePreview}
+      />
+    );
+
+    expect(html).toContain('data-testid="shu-satker-filter"');
+    expect(html).toContain('data-testid="export-shu-excel-btn"');
+    expect(html).toContain('Ekspor Excel');
+    expect(html).toContain('data-testid="export-shu-pdf-btn"');
+    expect(html).toContain('PDF Penerima SHU');
   });
 });

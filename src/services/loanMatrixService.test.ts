@@ -2472,6 +2472,296 @@ describe('loanMatrixService - getImportedRepaidBalance & Bulk Actions Engine', (
       expect(schedEqSpy).toHaveBeenCalledWith('loan_id', 'loan-b');
       expect(schedEqSpy).not.toHaveBeenCalledWith('loan_id', 'loan-a');
     });
+
+    it('settles Jan-Sep 2026 arrears for imported members (status active, loan berjalan) with each period effective date and updates sisa_pinjaman', async () => {
+      const mockLoans = [
+        {
+          id: 'loan-mig-1',
+          loan_number: 'PINJ-MIGRASI-31001',
+          status: 'berjalan',
+          principal_amount: 12000000,
+          sisa_pinjaman: 12000000,
+          member: { id: 'm-mig-1', nrp: '31001', nama: 'Anggota Impor 1', status: 'active', membership_status: 'ACTIVE' },
+        },
+      ];
+
+      const allYearSchedules = Array.from({ length: 12 }, (_, idx) => {
+        const m = idx + 1;
+        return {
+          id: `sc-mig-${m}`,
+          loan_id: 'loan-mig-1',
+          period_number: m,
+          due_date: `2026-${String(m).padStart(2, '0')}-15`,
+          target_amount: 1000000,
+          paid_amount: 0,
+          status: 'unpaid',
+        };
+      });
+
+      const scheduleUpdates: Array<{ id: string; payload: any }> = [];
+      const loanUpdates: Array<{ id: string; payload: any }> = [];
+      const insertedRepayments: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: mockLoans, error: null }),
+            }),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation((_col: string, id: string) => {
+                loanUpdates.push({ id, payload });
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => ({
+              eq: vi.fn().mockImplementation(() => {
+                const effectiveRows =
+                  cols === '*'
+                    ? allYearSchedules
+                    : allYearSchedules.map(r => ({
+                        ...r,
+                        status: scheduleUpdates.some(u => u.id === r.id) ? 'paid' : r.status,
+                        paid_amount: scheduleUpdates.some(u => u.id === r.id) ? r.target_amount : r.paid_amount,
+                      }));
+                return {
+                  order: vi.fn().mockResolvedValue({ data: effectiveRows, error: null }),
+                };
+              }),
+            })),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation((_col: string, id: string) => {
+                scheduleUpdates.push({ id, payload });
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedRepayments.push(...rows);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await bulkCheckAllLoansUpToMonth({
+        targetYear: 2026,
+        targetMonth: 9,
+        restrictToTargetYear: true,
+        useEffectivePeriodDate: true,
+      });
+
+      expect(res.totalLoans).toBe(1);
+      expect(res.totalSuccess).toBe(1);
+      expect(res.totalInstallmentsPaid).toBe(9);
+      expect(res.totalAmountCollected).toBe(9000000);
+
+      // Only Jan..Sep 2026 touched; Oct..Dec untouched
+      expect(scheduleUpdates.map(u => u.id)).toEqual([
+        'sc-mig-1', 'sc-mig-2', 'sc-mig-3', 'sc-mig-4', 'sc-mig-5',
+        'sc-mig-6', 'sc-mig-7', 'sc-mig-8', 'sc-mig-9',
+      ]);
+
+      const expectedEffectiveDates = [
+        '2026-01-31',
+        '2026-02-28',
+        '2026-03-31',
+        '2026-04-30',
+        '2026-05-31',
+        '2026-06-30',
+        '2026-07-31',
+        '2026-08-31',
+        '2026-09-30',
+      ];
+      expect(insertedRepayments.map(r => r.transaction_date)).toEqual(expectedEffectiveDates);
+      expect(insertedCashFlows.map(cf => cf.transaction_date)).toEqual(expectedEffectiveDates);
+      expectedEffectiveDates.forEach((effDate, i) => {
+        expect(String(insertedRepayments[i].payment_date).startsWith(effDate)).toBe(true);
+        expect(String(insertedCashFlows[i].created_at).startsWith(effDate)).toBe(true);
+      });
+
+      // Remaining 3 months (3.000.000) synced to loans.sisa_pinjaman
+      expect(loanUpdates).toEqual([{ id: 'loan-mig-1', payload: { sisa_pinjaman: 3000000 } }]);
+    });
+
+    it('skips cash_flow inserts in audit-only mode (recordCashFlow=false) while recording effective-dated repayments', async () => {
+      const mockLoans = [
+        {
+          id: 'loan-mig-audit',
+          loan_number: 'PINJ-MIGRASI-31002',
+          status: 'active',
+          principal_amount: 2000000,
+          sisa_pinjaman: 2000000,
+          member: { id: 'm-mig-2', nrp: '31002', nama: 'Anggota Impor Audit', status: 'active', membership_status: 'ACTIVE' },
+        },
+      ];
+      const schedules = [
+        { id: 'sc-a-1', loan_id: 'loan-mig-audit', period_number: 1, due_date: '2026-01-10', target_amount: 1000000, paid_amount: 0, status: 'unpaid' },
+        { id: 'sc-a-2', loan_id: 'loan-mig-audit', period_number: 2, due_date: '2026-02-10', target_amount: 1000000, paid_amount: 0, status: 'unpaid' },
+      ];
+
+      const scheduleUpdates: Array<{ id: string; payload: any }> = [];
+      const loanUpdates: Array<{ id: string; payload: any }> = [];
+      const insertedRepayments: any[] = [];
+      const cashFlowInsertSpy = vi.fn();
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: mockLoans, error: null }),
+            }),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation((_col: string, id: string) => {
+                loanUpdates.push({ id, payload });
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => ({
+              eq: vi.fn().mockImplementation(() => ({
+                order: vi.fn().mockResolvedValue({
+                  data:
+                    cols === '*'
+                      ? schedules
+                      : schedules.map(r => ({
+                          ...r,
+                          status: scheduleUpdates.some(u => u.id === r.id) ? 'paid' : r.status,
+                          paid_amount: scheduleUpdates.some(u => u.id === r.id) ? r.target_amount : r.paid_amount,
+                        })),
+                  error: null,
+                }),
+              })),
+            })),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation((_col: string, id: string) => {
+                scheduleUpdates.push({ id, payload });
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedRepayments.push(...rows);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: cashFlowInsertSpy,
+          };
+        }
+        return {};
+      });
+
+      const res = await bulkCheckAllLoansUpToMonth({
+        targetYear: 2026,
+        targetMonth: 2,
+        restrictToTargetYear: true,
+        useEffectivePeriodDate: true,
+        recordCashFlow: false,
+      });
+
+      expect(res.totalSuccess).toBe(1);
+      expect(res.totalInstallmentsPaid).toBe(2);
+      expect(cashFlowInsertSpy).not.toHaveBeenCalled();
+      expect(insertedRepayments.map(r => r.transaction_date)).toEqual(['2026-01-31', '2026-02-28']);
+      expect(insertedRepayments[0].notes).toContain('Mode Histori / Audit');
+      expect(loanUpdates).toEqual([{ id: 'loan-mig-audit', payload: { status: 'completed', sisa_pinjaman: 0 } }]);
+    });
+
+    it('uses custom paymentDate for transaction_date when useEffectivePeriodDate=false', async () => {
+      const mockLoans = [
+        {
+          id: 'loan-custom',
+          loan_number: 'LP-CUST',
+          status: 'active',
+          principal_amount: 500000,
+          member: { id: 'm-c', nrp: '41001', nama: 'Anggota Kustom', status: 'aktif', membership_status: 'ACTIVE' },
+        },
+      ];
+      const schedules = [
+        { id: 'sc-c-1', loan_id: 'loan-custom', period_number: 1, due_date: '2026-03-15', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
+      ];
+      const insertedRepayments: any[] = [];
+      const insertedCashFlows: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'loans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: mockLoans, error: null }),
+            }),
+            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'loan_schedules') {
+          return {
+            select: vi.fn().mockImplementation((cols: string) => ({
+              eq: vi.fn().mockImplementation(() => ({
+                order: vi.fn().mockResolvedValue({
+                  data: cols === '*' ? schedules : schedules.map(r => ({ ...r, status: 'paid', paid_amount: r.target_amount })),
+                  error: null,
+                }),
+              })),
+            })),
+            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
+          };
+        }
+        if (table === 'loan_repayments') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedRepayments.push(...rows);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: vi.fn().mockImplementation((rows: any[]) => {
+              insertedCashFlows.push(...rows);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await bulkCheckAllLoansUpToMonth({
+        targetYear: 2026,
+        targetMonth: 9,
+        paymentDate: '2026-10-05',
+        restrictToTargetYear: true,
+        useEffectivePeriodDate: false,
+      });
+
+      expect(res.totalSuccess).toBe(1);
+      expect(insertedRepayments[0].transaction_date).toBe('2026-10-05');
+      expect(insertedCashFlows[0].transaction_date).toBe('2026-10-05');
+    });
   });
 
   describe('bulkAutoReconcileAllLoans', () => {

@@ -122,6 +122,255 @@ function isMissingColumnError(err: any): boolean {
   );
 }
 
+function computeSaleCashPortion(sale: any): number {
+  const depositVal = Math.max(0, sanitizeNumber(sale?.paid_deposit));
+  const creditVal = Math.max(0, sanitizeNumber(sale?.paid_credit));
+  const totalAmount = Math.max(
+    0,
+    sanitizeNumber(sale?.total_amount, sanitizeNumber(sale?.paid_cash) + depositVal + creditVal)
+  );
+  const maxCashPortion = Math.max(0, totalAmount - (depositVal + creditVal));
+  const cashVal = Math.max(0, sanitizeNumber(sale?.paid_cash));
+
+  if (cashVal > 0) {
+    return Math.min(cashVal, maxCashPortion);
+  }
+  if (depositVal === 0 && creditVal === 0 && sale?.payment_scheme === 'cash') {
+    return totalAmount;
+  }
+  return 0;
+}
+
+const SHIFT_TIME_TOLERANCE_MS = 2 * 60 * 1000;
+
+function isValidCompletedSaleForShift(sale: any): boolean {
+  const status = String(sale?.sale_status || '').toLowerCase();
+  return status !== 'cancelled' && status !== 'parked';
+}
+
+/**
+ * Memperkaya daftar sesi shift kasir dengan agregasi penjualan tunai real-time dari tabel `sales`.
+ * - Menggunakan pencocokan langsung `sales.shift_id = shift.id` sebagai sumber utama.
+ * - Menyertakan fallback pencocokan rentang waktu `[opened_at - 2m, COALESCE(closed_at, NOW()) + 2m]`
+ *   untuk transaksi dengan `shift_id IS NULL` agar transaksi tunai selalu tercermin secara akurat.
+ */
+export async function enrichShiftsWithLiveCashSales(shifts: CashierShift[]): Promise<CashierShift[]> {
+  if (!shifts || shifts.length === 0) return shifts;
+
+  try {
+    const salesProbe: any = supabase?.from?.('sales');
+    if (!salesProbe || typeof salesProbe.select !== 'function') {
+      return shifts;
+    }
+
+    const shiftIds = [...new Set(shifts.map((s) => s.id).filter(Boolean))];
+    const seenSaleIdsByShift = new Map<string, Set<string>>();
+    const globalSeenSaleIds = new Set<string>();
+    const liveAggMap: Record<
+      string,
+      { cash: number; deposit: number; credit: number; total: number; count: number }
+    > = {};
+
+    const addSaleToShift = (shiftId: string, sale: any) => {
+      if (!isValidCompletedSaleForShift(sale)) return;
+      const saleId = sale?.id ? String(sale.id) : '';
+      let seen = seenSaleIdsByShift.get(shiftId);
+      if (!seen) {
+        seen = new Set<string>();
+        seenSaleIdsByShift.set(shiftId, seen);
+      }
+      if (saleId) {
+        if (seen.has(saleId)) return;
+        seen.add(saleId);
+        globalSeenSaleIds.add(saleId);
+      }
+
+      const depositVal = Math.max(0, sanitizeNumber(sale?.paid_deposit));
+      const creditVal = Math.max(0, sanitizeNumber(sale?.paid_credit));
+      const totalAmount = Math.max(
+        0,
+        sanitizeNumber(sale?.total_amount, sanitizeNumber(sale?.paid_cash) + depositVal + creditVal)
+      );
+      const cashVal = computeSaleCashPortion(sale);
+
+      if (!liveAggMap[shiftId]) {
+        liveAggMap[shiftId] = { cash: 0, deposit: 0, credit: 0, total: 0, count: 0 };
+      }
+      liveAggMap[shiftId].cash += cashVal;
+      liveAggMap[shiftId].deposit += depositVal;
+      liveAggMap[shiftId].credit += creditVal;
+      liveAggMap[shiftId].total += totalAmount;
+      if (cashVal > 0 || totalAmount > 0) {
+        liveAggMap[shiftId].count += 1;
+      }
+    };
+
+    // 1. Primary lookup: transaksi yang tertaut langsung via shift_id
+    if (shiftIds.length > 0) {
+      try {
+        const directSales = await fetchInChunks<any>(shiftIds, (chunk) =>
+          supabase
+            .from('sales')
+            .select(
+              'id, shift_id, cashier_id, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, sale_status, created_at'
+            )
+            .in('shift_id', chunk)
+        );
+        for (const sale of directSales) {
+          if (sale?.shift_id) {
+            addSaleToShift(sale.shift_id, sale);
+          }
+        }
+      } catch {
+        // Ignore partial mock or network failure on primary lookup
+      }
+    }
+
+    // 2. Fallback lookup: transaksi tanpa shift_id (orphan) dalam rentang waktu shift
+    try {
+      const openedTimes = shifts
+        .map((s) => (s.opened_at ? new Date(s.opened_at).getTime() : NaN))
+        .filter((t) => Number.isFinite(t));
+
+      if (openedTimes.length > 0) {
+        const nowMs = Date.now();
+        const closedTimes = shifts.map((s) =>
+          s.closed_at ? new Date(s.closed_at).getTime() : nowMs
+        );
+        const minOpenedIso = new Date(Math.min(...openedTimes) - SHIFT_TIME_TOLERANCE_MS).toISOString();
+        const maxClosedIso = new Date(Math.max(...closedTimes, nowMs) + SHIFT_TIME_TOLERANCE_MS).toISOString();
+
+        const probeOrphan: any = supabase
+          .from('sales')
+          .select(
+            'id, shift_id, cashier_id, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, sale_status, created_at'
+          );
+
+        if (
+          probeOrphan &&
+          typeof probeOrphan.is === 'function' &&
+          typeof probeOrphan.gte === 'function' &&
+          typeof probeOrphan.lte === 'function'
+        ) {
+          const orphanSales = await fetchAllPaged<any>(() =>
+            supabase
+              .from('sales')
+              .select(
+                'id, shift_id, cashier_id, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, sale_status, created_at'
+              )
+              .is('shift_id', null)
+              .gte('created_at', minOpenedIso)
+              .lte('created_at', maxClosedIso)
+          );
+
+          // Urutkan shift dari yang paling baru dibuka agar orphan sale terikat ke shift paling spesifik
+          const shiftsSortedNewest = [...shifts].sort(
+            (a, b) => new Date(b.opened_at).getTime() - new Date(a.opened_at).getTime()
+          );
+
+          for (const sale of orphanSales) {
+            if (!isValidCompletedSaleForShift(sale)) continue;
+            if (sale?.shift_id != null) continue;
+            const saleId = sale?.id ? String(sale.id) : '';
+            if (saleId && globalSeenSaleIds.has(saleId)) continue;
+
+            const saleTime = sale?.created_at ? new Date(sale.created_at).getTime() : NaN;
+            if (!Number.isFinite(saleTime)) continue;
+
+            const matchedShift = shiftsSortedNewest.find((s) => {
+              if (sale.cashier_id && s.cashier_id && sale.cashier_id !== s.cashier_id) {
+                return false;
+              }
+              const sOpen = s.opened_at ? new Date(s.opened_at).getTime() : NaN;
+              if (!Number.isFinite(sOpen)) return false;
+              const sClose = s.closed_at ? new Date(s.closed_at).getTime() : nowMs;
+              return (
+                saleTime >= sOpen - SHIFT_TIME_TOLERANCE_MS &&
+                saleTime <= sClose + SHIFT_TIME_TOLERANCE_MS
+              );
+            });
+
+            if (matchedShift) {
+              addSaleToShift(matchedShift.id, sale);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore partial mock or network failure on orphan lookup
+    }
+
+    return shifts.map((shift) => {
+      const agg = liveAggMap[shift.id];
+      const liveCash = agg?.cash ?? 0;
+      const initialCash = sanitizeNumber(shift.initial_cash);
+      const snapshotCash = sanitizeNumber(shift.cash_sales);
+      const isOpen = String(shift.status || '').toLowerCase() === 'open' || !shift.closed_at;
+
+      const depositSales = agg ? agg.deposit : sanitizeNumber(shift.deposit_sales);
+      const creditSales = agg ? agg.credit : sanitizeNumber(shift.credit_sales);
+      const nonCashSales = depositSales + creditSales;
+      const transactionCount = agg ? agg.count : (shift.transaction_count ?? 0);
+
+      if (isOpen) {
+        const cashSales = Math.max(snapshotCash, liveCash);
+        const expectedCash = initialCash + cashSales;
+        const totalSales =
+          agg && agg.total > 0
+            ? Math.max(agg.total, cashSales + nonCashSales)
+            : sanitizeNumber(shift.total_sales) || cashSales + nonCashSales;
+        return {
+          ...shift,
+          cash_sales: cashSales,
+          deposit_sales: depositSales,
+          credit_sales: creditSales,
+          non_cash_sales: nonCashSales,
+          total_sales: totalSales,
+          transaction_count: transactionCount,
+          expected_cash: expectedCash,
+        };
+      }
+
+      if (snapshotCash === 0 && liveCash > 0) {
+        const expectedCash = initialCash + liveCash;
+        const actualCash = sanitizeNumber(shift.actual_cash);
+        const totalSales =
+          agg && agg.total > 0
+            ? Math.max(agg.total, liveCash + nonCashSales)
+            : sanitizeNumber(shift.total_sales) || liveCash + nonCashSales;
+        return {
+          ...shift,
+          cash_sales: liveCash,
+          deposit_sales: depositSales,
+          credit_sales: creditSales,
+          non_cash_sales: nonCashSales,
+          total_sales: totalSales,
+          transaction_count: transactionCount,
+          expected_cash: expectedCash,
+          difference: actualCash - expectedCash,
+        };
+      }
+
+      const totalSales =
+        agg && agg.total > 0
+          ? Math.max(agg.total, snapshotCash + nonCashSales)
+          : sanitizeNumber(shift.total_sales) || snapshotCash + nonCashSales;
+
+      return {
+        ...shift,
+        deposit_sales: depositSales,
+        credit_sales: creditSales,
+        non_cash_sales: nonCashSales,
+        total_sales: totalSales,
+        transaction_count: transactionCount,
+        expected_cash: shift.expected_cash || initialCash + snapshotCash,
+      };
+    });
+  } catch {
+    return shifts;
+  }
+}
+
 // ─── Cashier Shift Reconciliation Report ──────────────────────────────────────
 export const getShiftReconciliationReport = async (
   startDate?: string,
@@ -190,25 +439,29 @@ export const getShiftReconciliationReport = async (
         created_at: row.created_at
       }));
 
-      if (cashierId && cashierId !== 'all') {
-        return list.filter(s => s.cashier_id === cashierId);
-      }
-      return list;
+      const filtered =
+        cashierId && cashierId !== 'all'
+          ? list.filter(s => s.cashier_id === cashierId)
+          : list;
+
+      return await enrichShiftsWithLiveCashSales(filtered);
     }
 
     const fallbackList = await getShiftHistory(startDate, endDate);
-    if (cashierId && cashierId !== 'all') {
-      return fallbackList.filter(s => s.cashier_id === cashierId);
-    }
-    return fallbackList;
+    const filteredFallback =
+      cashierId && cashierId !== 'all'
+        ? fallbackList.filter(s => s.cashier_id === cashierId)
+        : fallbackList;
+    return await enrichShiftsWithLiveCashSales(filteredFallback);
   } catch (err: any) {
     console.warn('Gagal memuat riwayat rekonsiliasi shift:', err?.message || err);
     try {
       const fallbackList = await getShiftHistory(startDate, endDate);
-      if (cashierId && cashierId !== 'all') {
-        return fallbackList.filter(s => s.cashier_id === cashierId);
-      }
-      return fallbackList;
+      const filteredFallback =
+        cashierId && cashierId !== 'all'
+          ? fallbackList.filter(s => s.cashier_id === cashierId)
+          : fallbackList;
+      return await enrichShiftsWithLiveCashSales(filteredFallback);
     } catch {
       return [];
     }
@@ -925,3 +1178,229 @@ export async function importHistoricalSalesBatch(
     syncedCashFlowCount,
   };
 }
+
+// ─── Sale Receipt Detail (Modal Detail Item Nota & Cetak Ulang Struk) ─────────
+export interface SaleReceiptMember {
+  id: string;
+  nomor_referensi: string | null;
+  nrp: string | null;
+  nama: string;
+  satker: string | null;
+}
+
+export interface SaleReceiptItem {
+  id: string;
+  product_id: string | null;
+  product_name: string;
+  barcode: string | null;
+  unit: string | null;
+  qty: number;
+  unit_price: number;
+  subtotal: number;
+}
+
+export interface SaleReceiptDetail {
+  id: string;
+  sale_number: string;
+  invoice_number: string;
+  transaction_date: string | null;
+  created_at: string | null;
+  completed_at: string | null;
+  cashier_name: string;
+  member: SaleReceiptMember | null;
+  subtotal: number;
+  discount: number;
+  total_amount: number;
+  paid_cash: number;
+  paid_deposit: number;
+  paid_credit: number;
+  cash_received: number;
+  change_amount: number;
+  payment_scheme: string;
+  sale_status: string;
+  items: SaleReceiptItem[];
+}
+
+export const getSaleReceiptDetail = async (saleId: string): Promise<SaleReceiptDetail> => {
+  const trimmedId = String(saleId || '').trim();
+  if (!trimmedId) {
+    throw new Error('ID transaksi tidak valid.');
+  }
+
+  // 1. Fetch sale header
+  const { data: sale, error: saleError } = await supabase
+    .from('sales')
+    .select('*')
+    .eq('id', trimmedId)
+    .single();
+
+  if (saleError || !sale) {
+    throw new Error(saleError?.message || 'Data transaksi penjualan tidak ditemukan.');
+  }
+
+  // 2. Fetch sale_items (fallback without .order if created_at column is unavailable)
+  let rawItems: any[] = [];
+  const orderedRes = await supabase
+    .from('sale_items')
+    .select('*')
+    .eq('sale_id', trimmedId)
+    .order('created_at', { ascending: true });
+
+  if (orderedRes.error) {
+    if (isMissingColumnError(orderedRes.error)) {
+      const unorderedRes = await supabase
+        .from('sale_items')
+        .select('*')
+        .eq('sale_id', trimmedId);
+      if (unorderedRes.error) {
+        throw new Error(unorderedRes.error.message || 'Gagal memuat rincian barang nota.');
+      }
+      rawItems = unorderedRes.data ?? [];
+    } else {
+      throw new Error(orderedRes.error.message || 'Gagal memuat rincian barang nota.');
+    }
+  } else {
+    rawItems = orderedRes.data ?? [];
+  }
+
+  // 3. Lookup cashier from public.pengelola
+  let cashierName = 'Kasir POS';
+  if (sale.cashier_id) {
+    try {
+      const { data: cashier } = await supabase
+        .from('pengelola')
+        .select('id, nama')
+        .eq('id', sale.cashier_id)
+        .maybeSingle();
+      if (cashier?.nama) {
+        cashierName = cashier.nama;
+      }
+    } catch {
+      // keep default cashierName
+    }
+  }
+
+  // 4. Lookup member from public.anggota
+  let member: SaleReceiptMember | null = null;
+  if (sale.member_id) {
+    try {
+      const memberRes = await supabase
+        .from('anggota')
+        .select('id, nomor_referensi, nrp, nama, satker')
+        .eq('id', sale.member_id)
+        .maybeSingle();
+
+      if (memberRes.error && isMissingColumnError(memberRes.error)) {
+        const fallbackMemberRes = await supabase
+          .from('anggota')
+          .select('id, nrp, nama')
+          .eq('id', sale.member_id)
+          .maybeSingle();
+        if (fallbackMemberRes.data) {
+          member = {
+            id: fallbackMemberRes.data.id,
+            nomor_referensi: null,
+            nrp: fallbackMemberRes.data.nrp ?? null,
+            nama: fallbackMemberRes.data.nama || 'Anggota',
+            satker: null,
+          };
+        }
+      } else if (memberRes.data) {
+        member = {
+          id: memberRes.data.id,
+          nomor_referensi: memberRes.data.nomor_referensi ?? null,
+          nrp: memberRes.data.nrp ?? null,
+          nama: memberRes.data.nama || 'Anggota',
+          satker: memberRes.data.satker ?? null,
+        };
+      }
+    } catch {
+      // ignore non-fatal member lookup errors
+    }
+  }
+
+  // 5. Lookup product metadata (sku & unit) from public.products
+  const productIds = [...new Set(rawItems.map((it) => it.product_id).filter(Boolean))];
+  const productMap: Record<string, { id: string; sku: string | null; name: string | null; unit: string | null }> = {};
+  if (productIds.length > 0) {
+    try {
+      const products = await fetchInChunks<any>(productIds, (chunk) =>
+        supabase.from('products').select('id, sku, name, unit').in('id', chunk)
+      );
+      for (const p of products) {
+        if (p?.id) {
+          productMap[p.id] = {
+            id: p.id,
+            sku: p.sku ?? null,
+            name: p.name ?? null,
+            unit: p.unit ?? null,
+          };
+        }
+      }
+    } catch {
+      // ignore non-fatal product lookup errors
+    }
+  }
+
+  // 6. Normalize items
+  const items: SaleReceiptItem[] = rawItems.map((item, idx) => {
+    const prod = item.product_id ? productMap[item.product_id] : undefined;
+    const qty = Math.max(0, sanitizeNumber(item.qty ?? item.quantity, 0));
+    const unit_price = Math.max(0, sanitizeNumber(item.price ?? item.unit_price, 0));
+    const subtotal = Math.max(0, sanitizeNumber(item.subtotal, qty * unit_price));
+    return {
+      id: item.id || `${trimmedId}-item-${idx}`,
+      product_id: item.product_id ?? null,
+      product_name: item.product_name || prod?.name || '-',
+      barcode: prod?.sku || null,
+      unit: prod?.unit || null,
+      qty,
+      unit_price,
+      subtotal,
+    };
+  });
+
+  // 7. Normalize payment totals
+  const total_amount = Math.max(0, sanitizeNumber(sale.total_amount));
+  const discount = Math.max(0, sanitizeNumber(sale.discount));
+  const paid_deposit = Math.max(0, sanitizeNumber(sale.paid_deposit));
+  const paid_credit = Math.max(0, sanitizeNumber(sale.paid_credit));
+  let paid_cash = Math.max(0, sanitizeNumber(sale.paid_cash));
+  if (paid_cash === 0 && sale.payment_scheme === 'cash' && paid_deposit === 0 && paid_credit === 0) {
+    paid_cash = total_amount;
+  }
+
+  const itemsSubtotal = items.reduce((acc, it) => acc + it.subtotal, 0);
+  const rawSubtotal = sanitizeNumber(sale.subtotal);
+  const subtotal =
+    rawSubtotal > 0 ? rawSubtotal : itemsSubtotal > 0 ? itemsSubtotal : total_amount + discount;
+
+  const rawPaidAmount = Math.max(0, sanitizeNumber(sale.paid_amount));
+  const cash_received =
+    rawPaidAmount > 0 && paid_deposit === 0 && paid_credit === 0 ? rawPaidAmount : paid_cash;
+  const change_amount = Math.max(0, cash_received + paid_deposit + paid_credit - total_amount);
+
+  const sale_number = sale.sale_number || sale.id;
+
+  return {
+    id: sale.id,
+    sale_number,
+    invoice_number: sale_number,
+    transaction_date: sale.transaction_date ?? null,
+    created_at: sale.created_at ?? null,
+    completed_at: sale.completed_at ?? sale.created_at ?? null,
+    cashier_name: cashierName,
+    member,
+    subtotal,
+    discount,
+    total_amount,
+    paid_cash,
+    paid_deposit,
+    paid_credit,
+    cash_received,
+    change_amount,
+    payment_scheme: sale.payment_scheme || 'cash',
+    sale_status: sale.sale_status || 'completed',
+    items,
+  };
+};
