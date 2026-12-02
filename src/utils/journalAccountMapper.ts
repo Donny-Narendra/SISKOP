@@ -24,6 +24,9 @@ export interface CashFlowJournalCounterpartInfo {
   kasSide: JournalSide;
   kasPositionLabel: string;
   counterpartAccount: string;
+  counterpartAccountKey: string;
+  counterpartAccountLabel: string;
+  counterpartNote?: string;
   counterpartSide: JournalSide;
   amount: number;
 }
@@ -322,10 +325,22 @@ export function resolveCounterpartAccount(params: {
   category?: string | null;
   categoryLabel?: string | null;
   description?: string | null;
-}): { counterpartAccount: string; counterpartSide: JournalSide } {
+}): {
+  counterpartAccount: string;
+  counterpartAccountKey: string;
+  counterpartAccountLabel: string;
+  counterpartNote?: string;
+  counterpartSide: JournalSide;
+} {
   const cat = String(params.category || '').trim().toLowerCase();
   const catLabel = String(params.categoryLabel || params.category || 'Lainnya').trim() || 'Lainnya';
   const desc = String(params.description || '').trim().toLowerCase();
+  const fallbackKey = `LAINNYA_${
+    catLabel
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_|_$/g, '') || 'UMUM'
+  }`;
 
   if (params.type === 'in') {
     if (
@@ -334,6 +349,9 @@ export function resolveCounterpartAccount(params: {
     ) {
       return {
         counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Bertambah)',
+        counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+        counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+        counterpartNote: 'Hutang Bertambah',
         counterpartSide: 'KREDIT',
       };
     }
@@ -345,6 +363,9 @@ export function resolveCounterpartAccount(params: {
     ) {
       return {
         counterpartAccount: 'Piutang Talangan Gagal Debet (Berkurang)',
+        counterpartAccountKey: 'PIUTANG_TALANGAN',
+        counterpartAccountLabel: 'Piutang Talangan Gagal Debet',
+        counterpartNote: 'Berkurang',
         counterpartSide: 'KREDIT',
       };
     }
@@ -355,6 +376,9 @@ export function resolveCounterpartAccount(params: {
     ) {
       return {
         counterpartAccount: 'Piutang Pinjaman Anggota (Berkurang)',
+        counterpartAccountKey: 'PIUTANG_PINJAMAN',
+        counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+        counterpartNote: 'Berkurang',
         counterpartSide: 'KREDIT',
       };
     }
@@ -367,6 +391,9 @@ export function resolveCounterpartAccount(params: {
     ) {
       return {
         counterpartAccount: 'Piutang Bon Toko Anggota (Berkurang)',
+        counterpartAccountKey: 'PIUTANG_BON',
+        counterpartAccountLabel: 'Piutang Bon Toko Anggota',
+        counterpartNote: 'Berkurang',
         counterpartSide: 'KREDIT',
       };
     }
@@ -379,6 +406,9 @@ export function resolveCounterpartAccount(params: {
     ) {
       return {
         counterpartAccount: 'Pendapatan Penjualan Retail (Bertambah)',
+        counterpartAccountKey: 'PENDAPATAN_RETAIL',
+        counterpartAccountLabel: 'Pendapatan Penjualan Retail',
+        counterpartNote: 'Bertambah',
         counterpartSide: 'KREDIT',
       };
     }
@@ -386,6 +416,9 @@ export function resolveCounterpartAccount(params: {
     if (cat === 'pengembalian_modal_kasir' || desc.includes('pengembalian modal kasir')) {
       return {
         counterpartAccount: 'Kas Kecil / Laci Kasir (Berkurang)',
+        counterpartAccountKey: 'KAS_KECIL',
+        counterpartAccountLabel: 'Kas Kecil / Laci Kasir',
+        counterpartNote: 'Berkurang',
         counterpartSide: 'KREDIT',
       };
     }
@@ -393,12 +426,18 @@ export function resolveCounterpartAccount(params: {
     if (cat === 'selisih_lebih_kasir' || desc.includes('selisih lebih kasir')) {
       return {
         counterpartAccount: 'Pendapatan Selisih Kasir (Bertambah)',
+        counterpartAccountKey: 'PENDAPATAN_SELISIH_KASIR',
+        counterpartAccountLabel: 'Pendapatan Selisih Kasir',
+        counterpartNote: 'Bertambah',
         counterpartSide: 'KREDIT',
       };
     }
 
     return {
       counterpartAccount: `Akun Lawan ${catLabel} (Kredit)`,
+      counterpartAccountKey: fallbackKey,
+      counterpartAccountLabel: `Akun Lawan ${catLabel}`,
+      counterpartNote: 'Kredit',
       counterpartSide: 'KREDIT',
     };
   }
@@ -411,6 +450,9 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Piutang Talangan Gagal Debet (Bertambah)',
+      counterpartAccountKey: 'PIUTANG_TALANGAN',
+      counterpartAccountLabel: 'Piutang Talangan Gagal Debet',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     };
   }
@@ -422,6 +464,9 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Piutang Pembiayaan / Pinjaman Anggota (Bertambah)',
+      counterpartAccountKey: 'PIUTANG_PINJAMAN',
+      counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     };
   }
@@ -433,6 +478,9 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Berkurang)',
+      counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+      counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      counterpartNote: 'Hutang Berkurang',
       counterpartSide: 'DEBET',
     };
   }
@@ -444,6 +492,9 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Kas Kecil / Laci Kasir (Bertambah)',
+      counterpartAccountKey: 'KAS_KECIL',
+      counterpartAccountLabel: 'Kas Kecil / Laci Kasir',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     };
   }
@@ -454,6 +505,9 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Persediaan Barang / Beban Operasional (Bertambah)',
+      counterpartAccountKey: 'PERSEDIAAN_BEBAN',
+      counterpartAccountLabel: 'Persediaan Barang / Beban Operasional',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     };
   }
@@ -465,12 +519,18 @@ export function resolveCounterpartAccount(params: {
   ) {
     return {
       counterpartAccount: 'Kewajiban Pembagian SHU / Ekuitas (Berkurang)',
+      counterpartAccountKey: 'KEWAJIBAN_SHU',
+      counterpartAccountLabel: 'Kewajiban Pembagian SHU / Ekuitas',
+      counterpartNote: 'Berkurang',
       counterpartSide: 'DEBET',
     };
   }
 
   return {
     counterpartAccount: `Akun Lawan ${catLabel} (Debet)`,
+    counterpartAccountKey: fallbackKey,
+    counterpartAccountLabel: `Akun Lawan ${catLabel}`,
+    counterpartNote: 'Debet',
     counterpartSide: 'DEBET',
   };
 }
@@ -496,7 +556,13 @@ export function getJournalCounterpartInfo(
     kasMasuk > 0 ? 'in' : kasKeluar > 0 ? 'out' : (row.type ?? row.direction ?? 'in');
   const amount = type === 'in' ? kasMasuk : kasKeluar;
 
-  const { counterpartAccount, counterpartSide } = resolveCounterpartAccount({
+  const {
+    counterpartAccount,
+    counterpartAccountKey,
+    counterpartAccountLabel,
+    counterpartNote,
+    counterpartSide,
+  } = resolveCounterpartAccount({
     type,
     category: row.category ?? row.kategori,
     categoryLabel: row.categoryLabel,
@@ -508,6 +574,9 @@ export function getJournalCounterpartInfo(
     kasSide: type === 'in' ? 'DEBET' : 'KREDIT',
     kasPositionLabel: type === 'in' ? 'Debet: Kas Brankas' : 'Kredit: Kas Brankas',
     counterpartAccount,
+    counterpartAccountKey,
+    counterpartAccountLabel,
+    counterpartNote,
     counterpartSide,
     amount,
   };

@@ -420,14 +420,69 @@ export function buildCashFlowCategoryOptions(
   return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'id'));
 }
 
+export interface CashFlowCounterpartOption {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export function buildCashFlowCounterpartOptions(
+  transactions: CashFlowTransaction[]
+): CashFlowCounterpartOption[] {
+  const map = new Map<string, CashFlowCounterpartOption>();
+  for (const tx of transactions) {
+    const info = getJournalCounterpartInfo({
+      ...tx,
+      categoryLabel: getNormalizedCategoryLabel(tx.kategori),
+    });
+    if (!info) continue;
+
+    const existing = map.get(info.counterpartAccountKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      map.set(info.counterpartAccountKey, {
+        key: info.counterpartAccountKey,
+        label: info.counterpartAccountLabel,
+        count: 1,
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'id'));
+}
+
+export function computeCounterpartAccountTotals(
+  transactions: CashFlowTransaction[]
+): { count: number; totalDebit: number; totalCredit: number } {
+  let count = 0;
+  let totalDebit = 0;
+  let totalCredit = 0;
+  for (const tx of transactions) {
+    const info = getJournalCounterpartInfo({
+      ...tx,
+      categoryLabel: getNormalizedCategoryLabel(tx.kategori),
+    });
+    if (!info) continue;
+    count += 1;
+    if (info.counterpartSide === 'DEBET') {
+      totalDebit += info.amount;
+    } else {
+      totalCredit += info.amount;
+    }
+  }
+  return { count, totalDebit, totalCredit };
+}
+
 export function filterCashFlowTransactions(
   transactions: CashFlowTransaction[],
   searchQuery: string,
-  selectedCategories: string[]
+  selectedCategories: string[],
+  selectedCounterpartAccountKey?: string | null
 ): CashFlowTransaction[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const selectedSet = selectedCategories.length > 0 ? new Set(selectedCategories) : null;
-  if (!normalizedQuery && !selectedSet) {
+  const normalizedCounterpartKey = selectedCounterpartAccountKey?.trim() || null;
+  if (!normalizedQuery && !selectedSet && !normalizedCounterpartKey) {
     return transactions;
   }
 
@@ -435,6 +490,15 @@ export function filterCashFlowTransactions(
     const normalizedCategoryLabel = getNormalizedCategoryLabel(t.kategori);
     if (selectedSet && !selectedSet.has(normalizedCategoryLabel)) {
       return false;
+    }
+    if (normalizedCounterpartKey) {
+      const info = getJournalCounterpartInfo({
+        ...t,
+        categoryLabel: normalizedCategoryLabel,
+      });
+      if (!info || info.counterpartAccountKey !== normalizedCounterpartKey) {
+        return false;
+      }
     }
     if (!normalizedQuery) {
       return true;
@@ -619,6 +683,7 @@ export function buildCashFlowExportSheetRows(params: {
   openingBalance?: number;
   prePeriodOpeningBalance?: number;
   selectedCategories?: string[];
+  selectedCounterpartAccountLabel?: string | null;
   searchQuery?: string;
   balanceSummary?: CompactBalanceSheetSummary;
   showJournalPairs?: boolean;
@@ -650,6 +715,10 @@ export function buildCashFlowExportSheetRows(params: {
 
   if (params.selectedCategories && params.selectedCategories.length > 0) {
     rows.push([`Filter Kategori: ${params.selectedCategories.join(', ')}`]);
+  }
+  const trimmedCounterpartLabel = params.selectedCounterpartAccountLabel?.trim();
+  if (trimmedCounterpartLabel) {
+    rows.push([`Filter Akun Lawan: ${trimmedCounterpartLabel}`]);
   }
   const trimmedSearch = params.searchQuery?.trim();
   if (trimmedSearch) {
@@ -2991,6 +3060,7 @@ export interface LaporanKeuanganProps {
   initialDateSortOrder?: 'asc' | 'desc';
   initialOrphanCount?: number;
   initialShowJournalPairs?: boolean;
+  initialSelectedCounterpartAccount?: { key: string; label: string } | null;
 }
 
 interface LaporanKeuanganContentProps extends LaporanKeuanganProps {
@@ -3025,6 +3095,7 @@ function LaporanKeuanganContent({
   initialDateSortOrder = 'asc',
   initialOrphanCount,
   initialShowJournalPairs = true,
+  initialSelectedCounterpartAccount = null,
   urlTab = null,
   urlRef = '',
   urlReceipt = '',
@@ -3120,6 +3191,12 @@ function LaporanKeuanganContent({
     initialCategoryDropdownOpen
   );
   const categoryDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [selectedCounterpartAccount, setSelectedCounterpartAccount] = useState<{
+    key: string;
+    label: string;
+  } | null>(initialSelectedCounterpartAccount);
+  const [isCounterpartDropdownOpen, setIsCounterpartDropdownOpen] = useState<boolean>(false);
+  const counterpartDropdownRef = useRef<HTMLDivElement | null>(null);
 
   // State Pencarian, Filter Sumber, Pagination & Drill-Down Tabel Estimasi SHU
   const [shuSearchQuery, setShuSearchQuery] = useState<string>(
@@ -3180,20 +3257,29 @@ function LaporanKeuanganContent({
   }, [urlDeepLinkKey, urlTab, urlRef, urlReceipt, urlDate]);
 
   useEffect(() => {
-    if (!isCategoryDropdownOpen) return;
+    if (!isCategoryDropdownOpen && !isCounterpartDropdownOpen) return;
 
     const handleClickOutside = (event: MouseEvent) => {
       if (
+        isCategoryDropdownOpen &&
         categoryDropdownRef.current &&
         !categoryDropdownRef.current.contains(event.target as Node)
       ) {
         setIsCategoryDropdownOpen(false);
+      }
+      if (
+        isCounterpartDropdownOpen &&
+        counterpartDropdownRef.current &&
+        !counterpartDropdownRef.current.contains(event.target as Node)
+      ) {
+        setIsCounterpartDropdownOpen(false);
       }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setIsCategoryDropdownOpen(false);
+        setIsCounterpartDropdownOpen(false);
       }
     };
 
@@ -3203,7 +3289,7 @@ function LaporanKeuanganContent({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isCategoryDropdownOpen]);
+  }, [isCategoryDropdownOpen, isCounterpartDropdownOpen]);
 
   // Fetch data
   const fetchData = useCallback(async () => {
@@ -3343,6 +3429,10 @@ function LaporanKeuanganContent({
     () => buildCashFlowCategoryOptions(cashFlowTransactions),
     [cashFlowTransactions]
   );
+  const availableCounterpartOptions = useMemo(
+    () => buildCashFlowCounterpartOptions(cashFlowTransactions),
+    [cashFlowTransactions]
+  );
 
   const toggleCategoryFilter = (categoryLabel: string) => {
     setSelectedCategories((prev) =>
@@ -3358,13 +3448,35 @@ function LaporanKeuanganContent({
     setCashFlowPage(1);
   };
 
+  const handleToggleCounterpartAccount = (account: { key: string; label: string }) => {
+    setSelectedCounterpartAccount((prev) => (prev?.key === account.key ? null : account));
+    setCashFlowPage(1);
+    setIsCounterpartDropdownOpen(false);
+  };
+
+  const handleClearCounterpartAccount = () => {
+    setSelectedCounterpartAccount(null);
+    setCashFlowPage(1);
+    setIsCounterpartDropdownOpen(false);
+  };
+
   const normalizedCashFlowQuery = cashFlowSearchQuery.trim().toLowerCase();
   const hasActiveCashFlowFilter =
-    Boolean(normalizedCashFlowQuery) || selectedCategories.length > 0;
+    Boolean(normalizedCashFlowQuery) ||
+    selectedCategories.length > 0 ||
+    Boolean(selectedCounterpartAccount);
   const filteredCashFlowTransactions = filterCashFlowTransactions(
     cashFlowTransactions,
     cashFlowSearchQuery,
-    selectedCategories
+    selectedCategories,
+    selectedCounterpartAccount?.key ?? null
+  );
+  const activeCounterpartSummary = useMemo(
+    () =>
+      selectedCounterpartAccount
+        ? computeCounterpartAccountTotals(filteredCashFlowTransactions)
+        : null,
+    [selectedCounterpartAccount, filteredCashFlowTransactions]
   );
   const sortedCashFlowTransactions = useMemo(
     () => sortCashFlowTransactionsByDate(filteredCashFlowTransactions, dateSortOrder),
@@ -3604,6 +3716,7 @@ function LaporanKeuanganContent({
             openingBalance: hasActiveCashFlowFilter ? 0 : openingCashBalance,
             prePeriodOpeningBalance: hasActiveCashFlowFilter ? 0 : prePeriodOpeningCashBalance,
             selectedCategories,
+            selectedCounterpartAccountLabel: selectedCounterpartAccount?.label ?? null,
             searchQuery: cashFlowSearchQuery.trim(),
             balanceSummary: compactBalanceSummary,
             showJournalPairs,
@@ -4474,6 +4587,92 @@ function LaporanKeuanganContent({
                   )}
                 </div>
 
+                <div className="relative" ref={counterpartDropdownRef}>
+                  <button
+                    type="button"
+                    onClick={() => setIsCounterpartDropdownOpen((prev) => !prev)}
+                    aria-expanded={isCounterpartDropdownOpen}
+                    aria-haspopup="listbox"
+                    data-testid="cashflow-counterpart-filter-trigger"
+                    title="Saring mutasi berdasarkan akun lawan pada jurnal umum"
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap max-w-[230px] ${selectedCounterpartAccount
+                        ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                  >
+                    <Filter className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {selectedCounterpartAccount
+                        ? selectedCounterpartAccount.label
+                        : 'Semua Akun Lawan'}
+                    </span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 opacity-70 shrink-0 transition-transform ${isCounterpartDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                    />
+                  </button>
+
+                  {isCounterpartDropdownOpen && (
+                    <div
+                      data-testid="cashflow-counterpart-filter-menu"
+                      role="listbox"
+                      className="absolute left-0 md:left-auto md:right-0 mt-2 w-80 bg-white rounded-2xl border border-slate-200 shadow-xl z-30 p-3"
+                    >
+                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Filter Akun Lawan Jurnal
+                        </span>
+                        {selectedCounterpartAccount && (
+                          <button
+                            type="button"
+                            onClick={handleClearCounterpartAccount}
+                            className="text-xs text-rose-600 hover:underline font-medium cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {availableCounterpartOptions.length === 0 ? (
+                        <p className="py-4 text-center text-xs text-slate-500">
+                          Tidak ada akun lawan pada periode ini
+                        </p>
+                      ) : (
+                        <div className="max-h-60 overflow-y-auto space-y-1 pr-1">
+                          {availableCounterpartOptions.map((opt) => {
+                            const active = selectedCounterpartAccount?.key === opt.key;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                role="option"
+                                aria-selected={active}
+                                onClick={() =>
+                                  handleToggleCounterpartAccount({
+                                    key: opt.key,
+                                    label: opt.label,
+                                  })
+                                }
+                                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-xs text-left transition-colors ${active
+                                    ? 'bg-indigo-50 text-indigo-900 font-semibold ring-1 ring-indigo-200'
+                                    : 'hover:bg-slate-50 text-slate-700'
+                                  }`}
+                              >
+                                <span className="truncate" title={opt.label}>
+                                  {opt.label}
+                                </span>
+                                <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 font-mono shrink-0">
+                                  {opt.count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="relative flex-1 md:w-80">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -4546,6 +4745,43 @@ function LaporanKeuanganContent({
                 )}
               </div>
             </div>
+
+            {selectedCounterpartAccount && activeCounterpartSummary && (
+              <div
+                data-testid="cashflow-active-counterpart-banner"
+                className="px-5 py-2.5 bg-indigo-50/70 border-b border-indigo-200/70 flex flex-wrap items-center justify-between gap-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-900">
+                    <Filter className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Filter Akun Lawan:</span>
+                  </span>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-600 text-white shadow-xs">
+                    {selectedCounterpartAccount.label}
+                  </span>
+                  <span className="text-xs font-medium text-indigo-800">
+                    ({activeCounterpartSummary.count} transaksi)
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200/80 font-semibold tabular-nums">
+                    Total Sisi Debet: {formatRp(activeCounterpartSummary.totalDebit)}
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 font-semibold tabular-nums">
+                    Total Sisi Kredit: {formatRp(activeCounterpartSummary.totalCredit)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleClearCounterpartAccount}
+                    data-testid="cashflow-reset-counterpart-filter"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-xs font-semibold transition-colors cursor-pointer no-print"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Reset Filter Akun</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {selectedCategories.length > 0 && (
               <div
@@ -4639,13 +4875,18 @@ function LaporanKeuanganContent({
                         <span className="material-symbols-outlined text-[36px] block mb-2 text-outline">
                           {hasActiveCashFlowFilter ? 'search_off' : 'inbox'}
                         </span>
-                        {selectedCategories.length > 0 && normalizedCashFlowQuery
-                          ? 'Tidak ada mutasi arus kas yang cocok dengan filter kategori dan pencarian'
-                          : selectedCategories.length > 0
-                            ? 'Tidak ada mutasi arus kas untuk kategori yang dipilih'
-                            : normalizedCashFlowQuery
-                              ? 'Tidak ada mutasi arus kas yang cocok dengan pencarian'
-                              : openingCashBalance !== 0
+                        {selectedCounterpartAccount &&
+                        (selectedCategories.length > 0 || normalizedCashFlowQuery)
+                          ? `Tidak ada mutasi arus kas untuk akun lawan "${selectedCounterpartAccount.label}" yang cocok dengan filter aktif`
+                          : selectedCounterpartAccount
+                            ? `Tidak ada mutasi arus kas untuk akun lawan "${selectedCounterpartAccount.label}"`
+                            : selectedCategories.length > 0 && normalizedCashFlowQuery
+                              ? 'Tidak ada mutasi arus kas yang cocok dengan filter kategori dan pencarian'
+                              : selectedCategories.length > 0
+                                ? 'Tidak ada mutasi arus kas untuk kategori yang dipilih'
+                                : normalizedCashFlowQuery
+                                  ? 'Tidak ada mutasi arus kas yang cocok dengan pencarian'
+                                  : openingCashBalance !== 0
                                 ? (
                                   <span data-testid="cashflow-empty-vault-note">
                                     Tidak ada transaksi pada periode ini — Saldo Kas Brankas tetap{' '}
@@ -4864,7 +5105,36 @@ function LaporanKeuanganContent({
                                     <span className="text-slate-400 font-mono select-none" aria-hidden="true">
                                       ↳
                                     </span>
-                                    <span className="font-medium">{journalInfo.counterpartAccount}</span>
+                                    <button
+                                      type="button"
+                                      data-testid={`cashflow-counterpart-filter-btn-${t.id}`}
+                                      data-counterpart-key={journalInfo.counterpartAccountKey}
+                                      aria-pressed={
+                                        selectedCounterpartAccount?.key ===
+                                        journalInfo.counterpartAccountKey
+                                      }
+                                      title={
+                                        selectedCounterpartAccount?.key ===
+                                        journalInfo.counterpartAccountKey
+                                          ? `Klik untuk menghapus filter akun ${journalInfo.counterpartAccountLabel}`
+                                          : `Klik untuk menyaring seluruh mutasi akun ${journalInfo.counterpartAccountLabel}`
+                                      }
+                                      onClick={() =>
+                                        handleToggleCounterpartAccount({
+                                          key: journalInfo.counterpartAccountKey,
+                                          label: journalInfo.counterpartAccountLabel,
+                                        })
+                                      }
+                                      className={`inline-flex items-center gap-1.5 font-medium text-left transition-colors cursor-pointer hover:underline ${
+                                        selectedCounterpartAccount?.key ===
+                                        journalInfo.counterpartAccountKey
+                                          ? 'text-indigo-900 bg-indigo-100/80 px-1.5 py-0.5 rounded-md ring-1 ring-indigo-300'
+                                          : 'text-indigo-700 hover:text-indigo-900'
+                                      }`}
+                                    >
+                                      <Filter className="w-3 h-3 shrink-0 opacity-65" />
+                                      <span>{journalInfo.counterpartAccount}</span>
+                                    </button>
                                     <span
                                       className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide ${journalInfo.counterpartSide === 'KREDIT'
                                           ? 'bg-amber-50 text-amber-800 border border-amber-200/80'

@@ -10,6 +10,8 @@ import LaporanKeuangan, {
   getHighlightedShuRowIds,
   getHighlightedCashFlowRowIds,
   buildCashFlowCategoryOptions,
+  buildCashFlowCounterpartOptions,
+  computeCounterpartAccountTotals,
   filterCashFlowTransactions,
   sortCashFlowTransactionsByDate,
   extractPeriodSortKey,
@@ -7010,6 +7012,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Bertambah)',
+      counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+      counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      counterpartNote: 'Hutang Bertambah',
       counterpartSide: 'KREDIT',
     });
 
@@ -7021,6 +7026,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Pinjaman Anggota (Berkurang)',
+      counterpartAccountKey: 'PIUTANG_PINJAMAN',
+      counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+      counterpartNote: 'Berkurang',
       counterpartSide: 'KREDIT',
     });
 
@@ -7032,6 +7040,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Pinjaman Anggota (Berkurang)',
+      counterpartAccountKey: 'PIUTANG_PINJAMAN',
+      counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+      counterpartNote: 'Berkurang',
       counterpartSide: 'KREDIT',
     });
 
@@ -7043,6 +7054,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Bon Toko Anggota (Berkurang)',
+      counterpartAccountKey: 'PIUTANG_BON',
+      counterpartAccountLabel: 'Piutang Bon Toko Anggota',
+      counterpartNote: 'Berkurang',
       counterpartSide: 'KREDIT',
     });
 
@@ -7054,6 +7068,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Pendapatan Penjualan Retail (Bertambah)',
+      counterpartAccountKey: 'PENDAPATAN_RETAIL',
+      counterpartAccountLabel: 'Pendapatan Penjualan Retail',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'KREDIT',
     });
 
@@ -7065,6 +7082,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Talangan Gagal Debet (Berkurang)',
+      counterpartAccountKey: 'PIUTANG_TALANGAN',
+      counterpartAccountLabel: 'Piutang Talangan Gagal Debet',
+      counterpartNote: 'Berkurang',
       counterpartSide: 'KREDIT',
     });
 
@@ -7077,6 +7097,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Akun Lawan Hibah Lainnya (Kredit)',
+      counterpartAccountKey: 'LAINNYA_HIBAH_LAINNYA',
+      counterpartAccountLabel: 'Akun Lawan Hibah Lainnya',
+      counterpartNote: 'Kredit',
       counterpartSide: 'KREDIT',
     });
 
@@ -7089,6 +7112,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Pembiayaan / Pinjaman Anggota (Bertambah)',
+      counterpartAccountKey: 'PIUTANG_PINJAMAN',
+      counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7100,6 +7126,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Pembiayaan / Pinjaman Anggota (Bertambah)',
+      counterpartAccountKey: 'PIUTANG_PINJAMAN',
+      counterpartAccountLabel: 'Piutang Pinjaman Anggota',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7111,6 +7140,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Piutang Talangan Gagal Debet (Bertambah)',
+      counterpartAccountKey: 'PIUTANG_TALANGAN',
+      counterpartAccountLabel: 'Piutang Talangan Gagal Debet',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7122,6 +7154,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Berkurang)',
+      counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+      counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      counterpartNote: 'Hutang Berkurang',
       counterpartSide: 'DEBET',
     });
 
@@ -7133,6 +7168,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Berkurang)',
+      counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+      counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      counterpartNote: 'Hutang Berkurang',
       counterpartSide: 'DEBET',
     });
 
@@ -7144,6 +7182,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Kas Kecil / Laci Kasir (Bertambah)',
+      counterpartAccountKey: 'KAS_KECIL',
+      counterpartAccountLabel: 'Kas Kecil / Laci Kasir',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7155,6 +7196,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Persediaan Barang / Beban Operasional (Bertambah)',
+      counterpartAccountKey: 'PERSEDIAAN_BEBAN',
+      counterpartAccountLabel: 'Persediaan Barang / Beban Operasional',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7166,6 +7210,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Persediaan Barang / Beban Operasional (Bertambah)',
+      counterpartAccountKey: 'PERSEDIAAN_BEBAN',
+      counterpartAccountLabel: 'Persediaan Barang / Beban Operasional',
+      counterpartNote: 'Bertambah',
       counterpartSide: 'DEBET',
     });
 
@@ -7178,6 +7225,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       })
     ).toEqual({
       counterpartAccount: 'Akun Lawan Lainnya Out (Debet)',
+      counterpartAccountKey: 'LAINNYA_LAINNYA_OUT',
+      counterpartAccountLabel: 'Akun Lawan Lainnya Out',
+      counterpartNote: 'Debet',
       counterpartSide: 'DEBET',
     });
   });
@@ -7212,6 +7262,9 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       kasSide: 'DEBET',
       kasPositionLabel: 'Debet: Kas Brankas',
       counterpartAccount: 'Kewajiban Simpanan Anggota (Hutang Bertambah)',
+      counterpartAccountKey: 'KEWAJIBAN_SIMPANAN',
+      counterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      counterpartNote: 'Hutang Bertambah',
       counterpartSide: 'KREDIT',
       amount: 200000,
     });
@@ -7428,5 +7481,248 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       13500000,
       -13300000,
     ]);
+  });
+
+  it('buildCashFlowCounterpartOptions groups inflow and outflow mutations by canonical account key and ignores opening rows', () => {
+    const sampleTxs: CashFlowTransaction[] = [
+      {
+        id: 'open-1',
+        tanggal: '01/12/2026',
+        referensi: 'CF-OPEN',
+        deskripsi: 'Saldo Awal Simpanan Anggota',
+        kategori: 'SALDO_AWAL_SIMPANAN',
+        unit_usaha: 'Umum',
+        kas_masuk: 0,
+        kas_keluar: 0,
+        saldo_berjalan: 5000000,
+        isOpeningRow: true,
+      },
+      {
+        id: 'sav-in',
+        tanggal: '02/12/2026',
+        referensi: 'CF-SAV-IN',
+        deskripsi: 'Setoran Simpanan Wajib',
+        kategori: 'SETORAN_SIMPANAN',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 250000,
+        kas_keluar: 0,
+        saldo_berjalan: 5250000,
+      },
+      {
+        id: 'sav-out',
+        tanggal: '03/12/2026',
+        referensi: 'CF-SAV-OUT',
+        deskripsi: 'Penarikan Simpanan Sukarela',
+        kategori: 'penarikan_simpanan',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 0,
+        kas_keluar: 100000,
+        saldo_berjalan: 5150000,
+      },
+      {
+        id: 'loan-out',
+        tanggal: '04/12/2026',
+        referensi: 'CF-LOAN-OUT',
+        deskripsi: 'Pencairan Pinjaman Anggota',
+        kategori: 'pencairan_pinjaman',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 0,
+        kas_keluar: 3000000,
+        saldo_berjalan: 2150000,
+      },
+      {
+        id: 'loan-in',
+        tanggal: '05/12/2026',
+        referensi: 'CF-LOAN-IN',
+        deskripsi: 'Angsuran Pinjaman Pokok',
+        kategori: 'angsuran_pinjaman',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 750000,
+        kas_keluar: 0,
+        saldo_berjalan: 2900000,
+      },
+    ];
+
+    expect(buildCashFlowCounterpartOptions(sampleTxs)).toEqual([
+      {
+        key: 'KEWAJIBAN_SIMPANAN',
+        label: 'Kewajiban Simpanan Anggota',
+        count: 2,
+      },
+      {
+        key: 'PIUTANG_PINJAMAN',
+        label: 'Piutang Pinjaman Anggota',
+        count: 2,
+      },
+    ]);
+  });
+
+  it('filterCashFlowTransactions and computeCounterpartAccountTotals filter accurately by counterpartAccountKey and combine with search/category', () => {
+    const sampleTxs: CashFlowTransaction[] = [
+      {
+        id: 'sav-in',
+        tanggal: '02/12/2026',
+        referensi: 'CF-SAV-IN',
+        deskripsi: 'Setoran Simpanan Wajib Budi',
+        kategori: 'SETORAN_SIMPANAN',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 250000,
+        kas_keluar: 0,
+        saldo_berjalan: 250000,
+      },
+      {
+        id: 'sav-out',
+        tanggal: '03/12/2026',
+        referensi: 'CF-SAV-OUT',
+        deskripsi: 'Penarikan Simpanan Sukarela Ani',
+        kategori: 'penarikan_simpanan',
+        unit_usaha: 'Simpan Pinjam',
+        kas_masuk: 0,
+        kas_keluar: 100000,
+        saldo_berjalan: 150000,
+      },
+      {
+        id: 'pos-in',
+        tanggal: '04/12/2026',
+        referensi: 'CF-POS-IN',
+        deskripsi: 'Penjualan Tunai INV-101',
+        kategori: 'penjualan_tunai',
+        unit_usaha: 'Retail Toko',
+        kas_masuk: 50000,
+        kas_keluar: 0,
+        saldo_berjalan: 200000,
+      },
+    ];
+
+    const savingsOnly = filterCashFlowTransactions(sampleTxs, '', [], 'KEWAJIBAN_SIMPANAN');
+    expect(savingsOnly.map((t) => t.id)).toEqual(['sav-in', 'sav-out']);
+
+    expect(computeCounterpartAccountTotals(savingsOnly)).toEqual({
+      count: 2,
+      totalDebit: 100000,
+      totalCredit: 250000,
+    });
+
+    const combinedSearch = filterCashFlowTransactions(
+      sampleTxs,
+      'budi',
+      [],
+      'KEWAJIBAN_SIMPANAN'
+    );
+    expect(combinedSearch.map((t) => t.id)).toEqual(['sav-in']);
+  });
+
+  it('buildCashFlowExportSheetRows includes Filter Akun Lawan metadata row when selectedCounterpartAccountLabel is provided', () => {
+    const rows = buildCashFlowExportSheetRows({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      inflowTotal: 250000,
+      outflowTotal: 100000,
+      netCashflow: 150000,
+      selectedCounterpartAccountLabel: 'Kewajiban Simpanan Anggota',
+      showJournalPairs: true,
+      transactions: [
+        {
+          id: 'sav-in',
+          tanggal: '02/12/2026',
+          referensi: 'CF-SAV-IN',
+          deskripsi: 'Setoran Simpanan Wajib',
+          kategori: 'SETORAN_SIMPANAN',
+          unit_usaha: 'Simpan Pinjam',
+          kas_masuk: 250000,
+          kas_keluar: 0,
+          saldo_berjalan: 250000,
+        },
+      ],
+    });
+
+    expect(rows).toContainEqual(['Filter Akun Lawan: Kewajiban Simpanan Anggota']);
+  });
+
+  it('UI SSR renders active counterpart filter banner, filtered rows, updated TOTAL, and clickable counterpart buttons', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-12-01"
+          initialEndDate="2026-12-31"
+          initialSelectedCounterpartAccount={{
+            key: 'KEWAJIBAN_SIMPANAN',
+            label: 'Kewajiban Simpanan Anggota',
+          }}
+          initialCashFlowData={{
+            openingBalance: 0,
+            inflowTotal: 250000,
+            outflowTotal: 13600000,
+            netCashflow: -13350000,
+            closingBalance: -13350000,
+            transactions: [
+              {
+                id: 'tx-sav-in',
+                tanggal: '02/12/2026',
+                referensi: 'CF-SAV-01',
+                deskripsi: 'Setoran Simpanan Wajib',
+                kategori: 'SETORAN_SIMPANAN',
+                unit_usaha: 'Simpan Pinjam',
+                kas_masuk: 250000,
+                kas_keluar: 0,
+                saldo_berjalan: 250000,
+                direction: 'in',
+              },
+              {
+                id: 'tx-sav-out',
+                tanggal: '03/12/2026',
+                referensi: 'CF-SAV-02',
+                deskripsi: 'Penarikan Simpanan Sukarela',
+                kategori: 'penarikan_simpanan',
+                unit_usaha: 'Simpan Pinjam',
+                kas_masuk: 0,
+                kas_keluar: 100000,
+                saldo_berjalan: 150000,
+                direction: 'out',
+              },
+              {
+                id: 'tx-loan-out',
+                tanggal: '04/12/2026',
+                referensi: 'CF-LOAN-01',
+                deskripsi: 'Pencairan Pinjaman Anggota',
+                kategori: 'pencairan_pinjaman',
+                unit_usaha: 'Simpan Pinjam',
+                kas_masuk: 0,
+                kas_keluar: 13500000,
+                saldo_berjalan: -13350000,
+                direction: 'out',
+              },
+            ],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="cashflow-counterpart-filter-trigger"');
+    expect(html).toContain('data-testid="cashflow-active-counterpart-banner"');
+    expect(html).toContain('Filter Akun Lawan:');
+    expect(html).toContain('Kewajiban Simpanan Anggota');
+    expect(html).toContain('(2 transaksi)');
+    expect(html).toContain('Total Sisi Debet: Rp 100.000');
+    expect(html).toContain('Total Sisi Kredit: Rp 250.000');
+    expect(html).toContain('data-testid="cashflow-reset-counterpart-filter"');
+
+    // Filtered rows included & active clickable button marked aria-pressed="true"
+    expect(html).toContain('CF-SAV-01');
+    expect(html).toContain('CF-SAV-02');
+    expect(html).toContain('data-testid="cashflow-counterpart-filter-btn-tx-sav-in"');
+    expect(html).toContain('aria-pressed="true"');
+
+    // Non-matching loan row excluded
+    expect(html).not.toContain('CF-LOAN-01');
+
+    // Footer TOTAL reflects filtered rows only (250k in, 100k out, 150k net)
+    const tfootStart = html.indexOf('<tfoot');
+    const tfootSlice = html.slice(tfootStart);
+    expect(tfootSlice).toContain('(Terfilter — 2 transaksi)');
+    expect(tfootSlice).toContain('Rp 250.000');
+    expect(tfootSlice).toContain('Rp 100.000');
+    expect(tfootSlice).toContain('Rp 150.000');
   });
 });
