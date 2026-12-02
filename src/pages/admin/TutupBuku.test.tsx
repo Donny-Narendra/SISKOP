@@ -722,4 +722,26 @@ describe('exportMonthlyArchiveRowPdf helper', () => {
     expect(html).toContain('data-testid="export-shu-pdf-btn"');
     expect(html).toContain('PDF Penerima SHU');
   });
+
+  it('renders store credit SHU offset toggle, impact summary, and SHU Kotor / Potong Bon Toko / SHU Bersih Diterima columns when members have unpaid store credit', () => {
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={samplePreview}
+        initialActiveStoreCreditByMember={{ 'm-1': 18_000 }}
+      />
+    );
+
+    expect(html).toContain('data-testid="offset-bon-from-shu-toggle"');
+    expect(html).toContain('Potong Otomatis Sisa Bon Toko dari Jatah SHU Anggota');
+    expect(html).toContain('data-testid="bon-offset-impact-summary"');
+    expect(html).toContain('SHU Kotor (Rp)');
+    expect(html).toContain('Potong Bon Toko (Rp)');
+    expect(html).toContain('SHU Bersih Diterima (Rp)');
+    expect(html).toContain('3.916.667');
+    expect(html).toContain('3.898.667');
+    expect(html).toContain('- Rp 18.000');
+    expect(html).toContain('5.482.000');
+  });
 });

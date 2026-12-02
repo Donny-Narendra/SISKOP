@@ -247,9 +247,32 @@ export interface OutstandingStoreCreditSummary {
   totalRepaid: number;
 }
 
+export function isShuOffsetStoreCreditPayment(p: {
+  payment_method?: string | null;
+  notes?: string | null;
+}): boolean {
+  const method = String(p?.payment_method || '').trim().toLowerCase();
+  if (
+    method === 'kompensasi_potong_shu' ||
+    method === 'potong_shu' ||
+    /kompensasi[\s_-]*potong[\s_-]*shu/i.test(method)
+  ) {
+    return true;
+  }
+  const notes = String(p?.notes || '').trim();
+  if (
+    /kompensasi[\s_-]*potong[\s_-]*shu/i.test(notes) ||
+    /\[(?:kompensasi\s+)?potong\s+shu\]/i.test(notes)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function formatStoreCreditPaymentMethodLabel(method?: string | null): string {
   const raw = String(method || '').trim();
   const norm = raw.toUpperCase().replace(/[\s-]+/g, '_');
+  if (norm === 'KOMPENSASI_POTONG_SHU' || norm === 'POTONG_SHU') return 'Kompensasi Potong SHU';
   if (norm === 'PAYROLL_DEDUCTION' || norm === 'POTONG_GAJI') return 'Potong Gaji';
   if (norm === 'TRANSFER' || norm === 'TRANSFER_BANK') return 'Transfer Bank';
   if (norm === 'TUNAI' || norm === 'CASH' || norm === 'TUNAI_KASIR') return 'Tunai Kasir';
@@ -527,10 +550,15 @@ export async function getStoreCreditLedger(
           const match = p.notes.match(/^\[(.*?)\]/);
           if (match) {
             const m = match[1].toLowerCase();
-            if (m.includes('tunai')) method = 'tunai';
+            if (m.includes('kompensasi') && m.includes('shu')) method = 'kompensasi_potong_shu';
+            else if (m.includes('potong shu')) method = 'kompensasi_potong_shu';
+            else if (m.includes('tunai')) method = 'tunai';
             else if (m.includes('transfer')) method = 'transfer';
             else if (m.includes('potong')) method = 'potong_gaji';
           }
+        }
+        if (!method && isShuOffsetStoreCreditPayment(p)) {
+          method = 'kompensasi_potong_shu';
         }
         if (!method) method = 'potong_gaji';
 
@@ -1062,7 +1090,11 @@ export async function syncUnrecordedStoreCreditPaymentsToCashFlow(): Promise<{ s
     );
 
     const unrecorded = payments.filter(
-      (p: any) => p.id && !existingRefIds.has(p.id) && Math.round(Number(p.amount || 0)) > 0
+      (p: any) =>
+        p.id &&
+        !existingRefIds.has(p.id) &&
+        Math.round(Number(p.amount || 0)) > 0 &&
+        !isShuOffsetStoreCreditPayment(p)
     );
     if (unrecorded.length === 0) return { syncedCount: 0 };
 
@@ -2560,5 +2592,427 @@ export async function payStoreCreditSchedule(
       error: err.message || 'Gagal memproses pembayaran jadwal angsuran bon toko.'
     };
   }
+}
+
+/**
+ * 11. Mengambil peta sisa tagihan Bon Toko belum lunas per member_id (Record<member_id, number>).
+ * Konsisten dengan buku besar bon toko (sales.paid_credit dikurangi store_credit_payments).
+ */
+export async function getActiveStoreCreditByMember(
+  asOfDate?: string
+): Promise<Record<string, number>> {
+  try {
+    const cleanAsOf = extractYmd(asOfDate);
+
+    let { data: rawSales, error: salesErr } = await fetchPagedWithBuilder<any>(() => {
+      const salesTable: any = supabase?.from?.('sales');
+      if (!salesTable || typeof salesTable.select !== 'function') return null;
+      let q = salesTable.select(
+        'id, member_id, paid_credit, sale_status, transaction_date, period_year, period_month, created_at'
+      );
+      if (q && typeof q.gt === 'function') q = q.gt('paid_credit', 0);
+      return q;
+    });
+
+    if (salesErr && isStoreCreditPostgrestColumnError(salesErr)) {
+      const fbSales = await fetchPagedWithBuilder<any>(() => {
+        const salesTable: any = supabase?.from?.('sales');
+        if (!salesTable || typeof salesTable.select !== 'function') return null;
+        let q = salesTable.select('id, member_id, paid_credit, sale_status, created_at');
+        if (q && typeof q.gt === 'function') q = q.gt('paid_credit', 0);
+        return q;
+      });
+      rawSales = fbSales.data;
+    }
+
+    const validSales = (rawSales || []).filter((s: any) => {
+      if (!s?.member_id) return false;
+      const credit = sanitizeNumber(s.paid_credit);
+      if (credit <= 0) return false;
+      if (s.sale_status && s.sale_status !== 'completed' && s.sale_status !== 'success') {
+        return false;
+      }
+      if (cleanAsOf) {
+        const effDate = resolveSaleEffectiveDateYmd(s);
+        if (effDate && effDate > cleanAsOf) return false;
+      }
+      return true;
+    });
+
+    if (validSales.length === 0) return {};
+
+    const memberCreditMap = new Map<string, number>();
+    const saleMemberMap = new Map<string, string>();
+    for (const s of validSales) {
+      const mId = String(s.member_id);
+      const amt = sanitizeNumber(s.paid_credit);
+      memberCreditMap.set(mId, (memberCreditMap.get(mId) || 0) + amt);
+      if (s.id) saleMemberMap.set(String(s.id), mId);
+    }
+
+    let { data: rawPayments, error: payErr } = await fetchPagedWithBuilder<any>(() => {
+      const payTable: any = supabase?.from?.('store_credit_payments');
+      if (!payTable || typeof payTable.select !== 'function') return null;
+      return payTable.select(
+        'id, sale_id, member_id, amount, payment_date, transaction_date, period_year, period_month, created_at'
+      );
+    });
+
+    if (payErr && isStoreCreditPostgrestColumnError(payErr)) {
+      const fbPay = await fetchPagedWithBuilder<any>(() => {
+        const payTable: any = supabase?.from?.('store_credit_payments');
+        if (!payTable || typeof payTable.select !== 'function') return null;
+        return payTable.select('id, sale_id, amount, payment_date, created_at');
+      });
+      rawPayments = fbPay.data;
+    }
+
+    for (const p of rawPayments || []) {
+      if (cleanAsOf) {
+        const pDate = resolveStoreCreditPaymentEffectiveDateYmd(p);
+        if (pDate && pDate > cleanAsOf) continue;
+      }
+      const amt = sanitizeNumber(p?.amount);
+      if (amt <= 0) continue;
+      const mId = (p?.sale_id && saleMemberMap.get(String(p.sale_id))) || p?.member_id;
+      if (mId && memberCreditMap.has(String(mId))) {
+        const key = String(mId);
+        memberCreditMap.set(key, Math.max(0, (memberCreditMap.get(key) || 0) - amt));
+      }
+    }
+
+    const result: Record<string, number> = {};
+    for (const [mId, remaining] of memberCreditMap.entries()) {
+      const rounded = Math.round(remaining);
+      if (rounded > 0) {
+        result[mId] = rounded;
+      }
+    }
+    return result;
+  } catch (err) {
+    console.warn('Error getActiveStoreCreditByMember:', err);
+    return {};
+  }
+}
+
+/**
+ * 12. Mengeksekusi pelunasan otomatis piutang Bon Toko dari pemotongan jatah SHU anggota.
+ * - Mencatat pelunasan FIFO ke `store_credit_payments` dengan metode `[Kompensasi Potong SHU]`
+ *   TANPA menyisipkan entri kas masuk fisik ke `cash_flow` (karena langsung mengurangi kas keluar pencairan SHU).
+ * - Melunasi jadwal angsuran aktif pada `store_credit_schedules` & `store_credit_installment_plans` secara FIFO.
+ */
+export async function applyStoreCreditShuOffset(
+  offsets: Array<{ memberId: string; amount: number }>,
+  effectiveDate: string,
+  fiscalYear: number
+): Promise<{
+  settledMembersCount: number;
+  totalOffsetAmount: number;
+  settledSchedulesCount: number;
+  errors: string[];
+}> {
+  const validOffsets = (offsets || [])
+    .map((item) => ({
+      memberId: String(item?.memberId || '').trim(),
+      amount: Math.round(Number(item?.amount) || 0),
+    }))
+    .filter((item) => Boolean(item.memberId) && item.amount > 0);
+
+  if (validOffsets.length === 0) {
+    return {
+      settledMembersCount: 0,
+      totalOffsetAmount: 0,
+      settledSchedulesCount: 0,
+      errors: [],
+    };
+  }
+
+  const effectiveTxDate = extractYmd(effectiveDate) || `${fiscalYear}-12-31`;
+  const derivedYm = extractYearMonthFromDate(effectiveTxDate);
+  const effectivePeriodYear = derivedYm?.year ?? fiscalYear;
+  const effectivePeriodMonth = derivedYm?.month ?? 12;
+  const nowIso = new Date().toISOString();
+
+  let currentUserId: string | null = null;
+  try {
+    if (supabase.auth && typeof supabase.auth.getUser === 'function') {
+      const { data: authData } = await supabase.auth.getUser();
+      currentUserId = authData?.user?.id || null;
+    }
+  } catch {
+    currentUserId = null;
+  }
+
+  let settledMembersCount = 0;
+  let totalOffsetAmount = 0;
+  let settledSchedulesCount = 0;
+  const errors: string[] = [];
+
+  for (const offset of validOffsets) {
+    try {
+      const { memberId, amount } = offset;
+      let primaryReceiptNumber = '';
+
+      // A. Alokasikan pelunasan FIFO ke nota penjualan bon anggota di store_credit_payments (tanpa cash_flow)
+      let salesQuery: any = supabase
+        .from('sales')
+        .select('id, sale_number, paid_credit, created_at, sale_status')
+        .eq('member_id', memberId);
+
+      if (salesQuery && typeof salesQuery.gt === 'function') {
+        salesQuery = salesQuery.gt('paid_credit', 0);
+      }
+      if (salesQuery && typeof salesQuery.order === 'function') {
+        salesQuery = salesQuery.order('created_at', { ascending: true });
+      }
+
+      const { data: memberSales } = await salesQuery;
+      const validSales = (memberSales || []).filter(
+        (s: any) =>
+          Number(s.paid_credit) > 0 &&
+          (!s.sale_status || s.sale_status === 'completed' || s.sale_status === 'success')
+      );
+
+      if (validSales.length > 0) {
+        const saleNumberMap = new Map<string, string>();
+        validSales.forEach((s: any) => {
+          if (s.id && s.sale_number) saleNumberMap.set(String(s.id), String(s.sale_number));
+        });
+
+        const saleIds = validSales.map((s: any) => s.id).filter(Boolean);
+        let existingPayments: any[] = [];
+        try {
+          let pQuery: any = supabase.from('store_credit_payments').select('sale_id, amount');
+          if (saleIds.length > 0 && pQuery && typeof pQuery.in === 'function') {
+            pQuery = pQuery.in('sale_id', saleIds);
+          }
+          const { data: pData } = await pQuery;
+          existingPayments = pData || [];
+        } catch {
+          existingPayments = [];
+        }
+
+        const salePaidMap = new Map<string, number>();
+        for (const p of existingPayments) {
+          if (p?.sale_id) {
+            const sid = String(p.sale_id);
+            salePaidMap.set(sid, (salePaidMap.get(sid) || 0) + sanitizeNumber(p.amount));
+          }
+        }
+
+        const openSales: { id: string; remainingDebt: number }[] = [];
+        for (const s of validSales) {
+          const bon = sanitizeNumber(s.paid_credit);
+          const paid = salePaidMap.get(String(s.id)) || 0;
+          const remaining = Math.max(0, bon - paid);
+          if (remaining > 0) {
+            openSales.push({ id: String(s.id), remainingDebt: remaining });
+          }
+        }
+        if (openSales.length === 0) {
+          openSales.push({ id: String(validSales[validSales.length - 1].id), remainingDebt: amount });
+        }
+
+        const allocations: { saleId: string; amount: number }[] = [];
+        let unallocated = amount;
+        for (let i = 0; i < openSales.length; i += 1) {
+          if (unallocated <= 0) break;
+          const s = openSales[i];
+          const isLast = i === openSales.length - 1;
+          const payThis = isLast ? unallocated : Math.min(unallocated, s.remainingDebt);
+          if (payThis > 0) {
+            allocations.push({ saleId: s.id, amount: payThis });
+            unallocated -= payThis;
+          }
+        }
+
+        const baseRefNo = await generateNextCompactRegister(supabase, {
+          table: 'store_credit_payments',
+          column: 'receipt_number',
+          prefix: 'KB',
+        });
+        primaryReceiptNumber = baseRefNo;
+
+        for (let i = 0; i < allocations.length; i += 1) {
+          const alloc = allocations[i];
+          const isCompactRef = COMPACT_REGISTER_REGEX.test(baseRefNo);
+          let itemRefNo =
+            allocations.length > 1
+              ? isCompactRef
+                ? i === 0
+                  ? baseRefNo
+                  : incrementCompactRegister(baseRefNo, i)
+                : `${baseRefNo}-${i + 1}`
+              : baseRefNo;
+
+          const parentInvoiceNo = saleNumberMap.get(alloc.saleId);
+          const baseNote = `Kompensasi Potong SHU Tahun Buku ${fiscalYear}`;
+          const formattedNotes = parentInvoiceNo
+            ? `[Kompensasi Potong SHU] ${baseNote} | Ref: ${parentInvoiceNo}`
+            : `[Kompensasi Potong SHU] ${baseNote}`;
+
+          let includeEffectiveCols = true;
+          let insertError: any = null;
+          for (let attempt = 1; attempt <= 5; attempt += 1) {
+            const insertPayload: Record<string, any> = {
+              sale_id: alloc.saleId,
+              amount: Number(alloc.amount),
+              payment_date: effectiveTxDate,
+              receipt_number: itemRefNo || null,
+              notes: formattedNotes,
+              created_by: currentUserId || null,
+              created_at: nowIso,
+              ...(includeEffectiveCols
+                ? {
+                    transaction_date: effectiveTxDate,
+                    period_year: effectivePeriodYear,
+                    period_month: effectivePeriodMonth,
+                  }
+                : {}),
+            };
+
+            const payTable: any = supabase.from('store_credit_payments');
+            const insQ = payTable.insert(insertPayload);
+            const res =
+              insQ && typeof insQ.select === 'function'
+                ? await insQ.select().single()
+                : await insQ;
+            insertError = res?.error ?? null;
+            if (!insertError) break;
+            if (includeEffectiveCols && isStoreCreditPostgrestColumnError(insertError)) {
+              includeEffectiveCols = false;
+              attempt -= 1;
+              continue;
+            }
+            if (isCompactRef && isUniqueConstraintError(insertError) && attempt < 5) {
+              itemRefNo = incrementCompactRegister(itemRefNo, 1);
+              continue;
+            }
+            break;
+          }
+
+          if (insertError) {
+            throw insertError;
+          }
+        }
+      }
+
+      // B. Lunasi jadwal angsuran aktif (store_credit_schedules) secara FIFO
+      const plansTable: any = supabase.from('store_credit_installment_plans');
+      if (plansTable && typeof plansTable.select === 'function') {
+        let planQuery: any = plansTable
+          .select('id, status, created_at')
+          .eq('member_id', memberId)
+          .eq('status', 'active');
+        if (planQuery && typeof planQuery.order === 'function') {
+          planQuery = planQuery.order('created_at', { ascending: true });
+        }
+        const { data: activePlans } = await planQuery;
+
+        let remainingForSchedules = amount;
+        const scheduleNote = `Kompensasi Potong SHU Tahun Buku ${fiscalYear}`;
+        const receiptTag = primaryReceiptNumber || `SHU-${fiscalYear}`;
+
+        for (const plan of activePlans || []) {
+          if (remainingForSchedules <= 0) break;
+
+          const schedTable: any = supabase.from('store_credit_schedules');
+          if (!schedTable || typeof schedTable.select !== 'function') break;
+
+          let schedQuery: any = schedTable.select('*').eq('plan_id', plan.id);
+          if (schedQuery && typeof schedQuery.order === 'function') {
+            schedQuery = schedQuery.order('period_number', { ascending: true });
+          }
+          const { data: schedules } = await schedQuery;
+          const scheduleRows: StoreCreditSchedule[] = Array.isArray(schedules) ? schedules : [];
+
+          const updatedStatusById = new Map<string, string>();
+          for (const sched of scheduleRows) {
+            updatedStatusById.set(String(sched.id), String(sched.status || 'unpaid'));
+          }
+
+          for (const sched of scheduleRows) {
+            if (remainingForSchedules <= 0) break;
+            const currentPaid = sanitizeNumber(sched.paid_amount);
+            const targetAmount = sanitizeNumber(sched.target_amount);
+            const unpaid = Math.max(0, targetAmount - currentPaid);
+            if (unpaid <= 0 && sched.status === 'paid') continue;
+
+            const applyAmt = Math.min(remainingForSchedules, Math.max(0, unpaid));
+            if (applyAmt <= 0) continue;
+
+            const newPaid = currentPaid + applyAmt;
+            const newStatus: 'paid' | 'partial' = newPaid >= targetAmount ? 'paid' : 'partial';
+
+            const updateSchedPayload = {
+              paid_amount: newPaid,
+              status: newStatus,
+              paid_at: nowIso,
+              receipt_number: receiptTag,
+              notes: scheduleNote,
+              transaction_date: effectiveTxDate,
+              period_year: effectivePeriodYear,
+              period_month: effectivePeriodMonth,
+            };
+
+            let { error: updateErr } = await supabase
+              .from('store_credit_schedules')
+              .update(updateSchedPayload)
+              .eq('id', sched.id);
+
+            if (updateErr && isStoreCreditPostgrestColumnError(updateErr)) {
+              const legacyPayload = {
+                paid_amount: newPaid,
+                status: newStatus,
+                paid_at: nowIso,
+                receipt_number: receiptTag,
+                notes: scheduleNote,
+              };
+              const retryRes = await supabase
+                .from('store_credit_schedules')
+                .update(legacyPayload)
+                .eq('id', sched.id);
+              updateErr = retryRes.error;
+            }
+
+            if (updateErr) {
+              throw updateErr;
+            }
+
+            updatedStatusById.set(String(sched.id), newStatus);
+            remainingForSchedules -= applyAmt;
+            settledSchedulesCount += 1;
+          }
+
+          const allPaid =
+            scheduleRows.length > 0 &&
+            scheduleRows.every((s) => updatedStatusById.get(String(s.id)) === 'paid');
+
+          if (allPaid && typeof plansTable.update === 'function') {
+            await plansTable
+              .update({
+                status: 'paid_off',
+                updated_at: nowIso,
+              })
+              .eq('id', plan.id);
+          }
+        }
+      }
+
+      settledMembersCount += 1;
+      totalOffsetAmount += amount;
+    } catch (err: any) {
+      errors.push(
+        `Gagal memproses kompensasi bon anggota ${offset.memberId}: ${err?.message || String(err)}`
+      );
+    }
+  }
+
+  return {
+    settledMembersCount,
+    totalOffsetAmount,
+    settledSchedulesCount,
+    errors,
+  };
 }
 

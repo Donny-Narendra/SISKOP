@@ -13,7 +13,10 @@ import {
   syncUnrecordedStoreCreditPaymentsToCashFlow,
   syncStoreCreditPaymentsToCashFlow,
   getOutstandingStoreCreditSummary,
-  formatStoreCreditCashFlowDescription
+  formatStoreCreditCashFlowDescription,
+  getActiveStoreCreditByMember,
+  applyStoreCreditShuOffset,
+  isShuOffsetStoreCreditPayment
 } from './storeCreditLedgerService';
 import { supabase } from '../lib/supabaseClient';
 
@@ -1820,6 +1823,214 @@ describe('storeCreditLedgerService', () => {
         amount: 100000,
         transaction_date: '2026-01-31',
       });
+    });
+  });
+
+  describe('getActiveStoreCreditByMember & applyStoreCreditShuOffset', () => {
+    it('mengembalikan sisa piutang bon toko aktif per member_id', async () => {
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              gt: vi.fn().mockResolvedValue({
+                data: [
+                  { id: 's-1', member_id: 'm-1', paid_credit: 18000, sale_status: 'completed', created_at: '2026-11-10T08:00:00Z' },
+                  { id: 's-2', member_id: 'm-2', paid_credit: 50000, sale_status: 'completed', created_at: '2026-11-12T08:00:00Z' },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockResolvedValue({
+              data: [
+                { id: 'p-1', sale_id: 's-2', amount: 50000, payment_date: '2026-11-20' },
+              ],
+              error: null,
+            }),
+          };
+        }
+        return {};
+      });
+
+      const activeMap = await getActiveStoreCreditByMember('2026-12-31');
+      expect(activeMap).toEqual({ 'm-1': 18000 });
+    });
+
+    it('melunasi tagihan dan jadwal bon toko secara FIFO tanpa menulis kas masuk ke cash_flow', async () => {
+      const insertedPayments: any[] = [];
+      const insertedCashFlow: any[] = [];
+      const updatedSchedules: any[] = [];
+      const updatedPlans: any[] = [];
+
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'sales') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                gt: vi.fn().mockReturnValue({
+                  order: vi.fn().mockResolvedValue({
+                    data: [
+                      {
+                        id: 'sale-bon-1',
+                        sale_number: 'INV-20261110-01',
+                        paid_credit: 18000,
+                        sale_status: 'completed',
+                        created_at: '2026-11-10T08:00:00Z',
+                      },
+                    ],
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: [], error: null }),
+              ilike: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+            insert: vi.fn().mockImplementation((payload: any) => {
+              insertedPayments.push(payload);
+              return {
+                select: vi.fn().mockReturnValue({
+                  single: vi.fn().mockResolvedValue({ data: { id: 'pay-shu-1' }, error: null }),
+                }),
+              };
+            }),
+          };
+        }
+        if (table === 'store_credit_installment_plans') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockReturnValue({
+                  order: vi.fn().mockResolvedValue({
+                    data: [{ id: 'plan-1', status: 'active' }],
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation(() => {
+                updatedPlans.push(payload);
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'store_credit_schedules') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                order: vi.fn().mockResolvedValue({
+                  data: [
+                    {
+                      id: 'sch-1',
+                      plan_id: 'plan-1',
+                      member_id: 'm-1',
+                      period_number: 1,
+                      target_amount: 18000,
+                      paid_amount: 0,
+                      status: 'unpaid',
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+            update: vi.fn().mockImplementation((payload: any) => ({
+              eq: vi.fn().mockImplementation(() => {
+                updatedSchedules.push(payload);
+                return Promise.resolve({ error: null });
+              }),
+            })),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            insert: vi.fn().mockImplementation((payload: any) => {
+              insertedCashFlow.push(payload);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return {};
+      });
+
+      const res = await applyStoreCreditShuOffset(
+        [{ memberId: 'm-1', amount: 18000 }],
+        '2026-12-31',
+        2026
+      );
+
+      expect(res.errors).toEqual([]);
+      expect(res.settledMembersCount).toBe(1);
+      expect(res.totalOffsetAmount).toBe(18000);
+      expect(res.settledSchedulesCount).toBe(1);
+      expect(insertedPayments).toHaveLength(1);
+      expect(insertedPayments[0]).toMatchObject({
+        sale_id: 'sale-bon-1',
+        amount: 18000,
+        payment_date: '2026-12-31',
+        transaction_date: '2026-12-31',
+        period_year: 2026,
+        period_month: 12,
+      });
+      expect(insertedPayments[0].notes).toContain('[Kompensasi Potong SHU]');
+      expect(isShuOffsetStoreCreditPayment(insertedPayments[0])).toBe(true);
+      expect(updatedSchedules[0]).toMatchObject({
+        paid_amount: 18000,
+        status: 'paid',
+      });
+      expect(updatedPlans[0]).toMatchObject({ status: 'paid_off' });
+      expect(insertedCashFlow).toHaveLength(0);
+    });
+
+    it('syncUnrecordedStoreCreditPaymentsToCashFlow melewati pembayaran Kompensasi Potong SHU agar tidak terjadi duplikasi kas masuk', async () => {
+      const insertedCashFlow: any[] = [];
+      (supabase.from as any).mockImplementation((table: string) => {
+        if (table === 'store_credit_payments') {
+          return {
+            select: vi.fn().mockReturnValue({
+              order: vi.fn().mockResolvedValue({
+                data: [
+                  {
+                    id: 'pay-shu-offset',
+                    sale_id: 's-1',
+                    amount: 18000,
+                    payment_date: '2026-12-31',
+                    notes: '[Kompensasi Potong SHU] Kompensasi Potong SHU Tahun Buku 2026',
+                    created_at: '2026-12-31T23:59:00.000Z',
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          };
+        }
+        if (table === 'cash_flow') {
+          return {
+            select: vi.fn().mockReturnValue({
+              in: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+            insert: vi.fn().mockImplementation((payload: any) => {
+              insertedCashFlow.push(payload);
+              return Promise.resolve({ error: null });
+            }),
+          };
+        }
+        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      });
+
+      const syncRes = await syncUnrecordedStoreCreditPaymentsToCashFlow();
+      expect(syncRes.syncedCount).toBe(0);
+      expect(insertedCashFlow).toHaveLength(0);
     });
   });
 });

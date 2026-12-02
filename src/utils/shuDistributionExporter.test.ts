@@ -174,4 +174,76 @@ describe('shuDistributionExporter', () => {
     });
     expect(docEmpty.getNumberOfPages()).toBe(1);
   });
+
+  it('exports Excel (13 columns) and PDF with SHU Kotor, Potong Bon Toko, and SHU Bersih Diterima when includeBonOffset is enabled', async () => {
+    const offsetRows: MemberShuPreviewRow[] = [
+      {
+        ...sampleRows[0],
+        remainingStoreCredit: 18_000,
+        bonDeduction: 18_000,
+        netShuPayable: 717_000,
+        remainingBonAfterShu: 0,
+      },
+      {
+        ...sampleRows[1],
+        remainingStoreCredit: 0,
+        bonDeduction: 0,
+        netShuPayable: 1_260_000,
+        remainingBonAfterShu: 0,
+      },
+    ];
+
+    const wb = await exportMemberShuExcel({
+      rows: offsetRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      includeBonOffset: true,
+      autoSave: false,
+    });
+
+    const ws1 = wb.getWorksheet(SHU_SHEET_RECIPIENTS)!;
+    const headerRow = ws1.getRow(6);
+    const headers = Array.from({ length: 13 }, (_, idx) =>
+      String(headerRow.getCell(idx + 1).value)
+    );
+    expect(headers.slice(9)).toEqual([
+      'SHU Kotor (Rp)',
+      'Potong Bon Toko (Rp)',
+      'SHU Bersih Diterima (Rp)',
+      'Tanda Tangan Penerima',
+    ]);
+
+    expect(ws1.getRow(7).getCell(10).value).toBe(735_000);
+    expect(ws1.getRow(7).getCell(11).value).toBe(18_000);
+    expect(ws1.getRow(7).getCell(12).value).toBe(717_000);
+
+    const totalRow1 = ws1.getRow(9);
+    expect(totalRow1.getCell(11).value).toEqual({
+      formula: 'SUM(K7:K8)',
+      result: 18_000,
+    });
+    expect(totalRow1.getCell(12).value).toEqual({
+      formula: 'SUM(L7:L8)',
+      result: 1_977_000,
+    });
+
+    const ws2 = wb.getWorksheet(SHU_SHEET_SATKER_RECAP)!;
+    expect(String(ws2.getRow(6).getCell(9).value)).toBe('Total Potong Bon Toko (Rp)');
+    expect(String(ws2.getRow(6).getCell(10).value)).toBe('Total SHU Bersih Diterima (Rp)');
+
+    const doc = exportMemberShuPdf({
+      rows: offsetRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      includeBonOffset: true,
+      autoSave: false,
+    });
+    expect(doc.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+  });
 });

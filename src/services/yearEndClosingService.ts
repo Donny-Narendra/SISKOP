@@ -8,6 +8,10 @@ import {
   getMonthlyMemberSummaries,
 } from './monthlyClosingService';
 import { isTopupCompensationPaymentMethod } from './orphanAuditService';
+import {
+  applyStoreCreditShuOffset,
+  getActiveStoreCreditByMember,
+} from './storeCreditLedgerService';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
@@ -78,6 +82,10 @@ export interface MemberShuPreviewRow extends MemberContributionInput {
   jasaUsahaAmount: number;
   totalShuReceived: number;
   payoutStatus?: string;
+  remainingStoreCredit?: number;
+  bonDeduction?: number;
+  netShuPayable?: number;
+  remainingBonAfterShu?: number;
 }
 
 export interface FiscalYearClosingRecord {
@@ -172,12 +180,20 @@ export interface YearEndClosingPreview {
   };
 }
 
+export interface ExecuteYearEndClosingOptions {
+  offsetUnpaidStoreCredit?: boolean;
+  activeStoreCreditByMember?: Record<string, number>;
+}
+
 export interface ExecuteYearEndClosingResult {
   closingRecord: FiscalYearClosingRecord;
   distributionsCount: number;
   cashFlowInserted: boolean;
   creditedSavingsCount: number;
   openingMarkerLogged: boolean;
+  totalBonOffset?: number;
+  netCashShuOut?: number;
+  settledBonMembersCount?: number;
   preview: YearEndClosingPreview;
 }
 
@@ -2077,7 +2093,8 @@ async function creditShuToMemberSavings(
 export async function executeYearEndClosing(
   fiscalYear: number,
   settingsInput: RatShuSettings,
-  notes?: string
+  notes?: string,
+  options?: ExecuteYearEndClosingOptions
 ): Promise<ExecuteYearEndClosingResult> {
   const settings = normalizeRatSettings(settingsInput, fiscalYear);
   const validation = validateRatSettings(settings);
@@ -2098,6 +2115,55 @@ export async function executeYearEndClosing(
     throw new Error(
       `Tahun buku ${fiscalYear} sudah berstatus CLOSED (terkunci) dan tidak dapat dieksekusi ulang.`
     );
+  }
+
+  const isOffsetEnabled = Boolean(options?.offsetUnpaidStoreCredit);
+  let effectiveMemberRows = preview.memberRows;
+  let totalBonOffset = 0;
+  let netCashShuOut = preview.memberShuTotal;
+  let totalNetMemberPayable = preview.totalDistributedToMembers;
+  let effectivePostShuCashBalance = preview.postShuCashBalance;
+  let effectivePostShuMemberSavings = preview.postShuMemberSavings;
+  let effectivePostStoreReceivable = preview.closingStoreReceivable;
+
+  if (isOffsetEnabled) {
+    const bonMap =
+      options?.activeStoreCreditByMember ??
+      (await getActiveStoreCreditByMember(preview.closingDate).catch(() => ({})));
+
+    effectiveMemberRows = preview.memberRows.map((row) => {
+      const remainingStoreCredit = Math.max(0, Math.round(Number(bonMap?.[row.memberId] ?? 0)));
+      const grossShu = Math.max(0, Math.round(Number(row.totalShuReceived) || 0));
+      const bonDeduction = Math.min(grossShu, remainingStoreCredit);
+      const netShuPayable = Math.max(0, grossShu - bonDeduction);
+      const remainingBonAfterShu = Math.max(0, remainingStoreCredit - bonDeduction);
+      return {
+        ...row,
+        remainingStoreCredit,
+        bonDeduction,
+        netShuPayable,
+        remainingBonAfterShu,
+      };
+    });
+
+    totalBonOffset = effectiveMemberRows.reduce(
+      (sum, r) => sum + Math.max(0, Math.round(Number(r.bonDeduction) || 0)),
+      0
+    );
+    totalNetMemberPayable = effectiveMemberRows.reduce(
+      (sum, r) => sum + Math.max(0, Math.round(Number(r.netShuPayable ?? r.totalShuReceived) || 0)),
+      0
+    );
+    netCashShuOut = Math.max(0, preview.memberShuTotal - totalBonOffset);
+    effectivePostShuCashBalance =
+      savedSettings.payout_method === 'CASH_PAYOUT'
+        ? preview.closingCashBalance - netCashShuOut
+        : preview.closingCashBalance;
+    effectivePostShuMemberSavings =
+      savedSettings.payout_method === 'CREDIT_SAVINGS'
+        ? preview.closingMemberSavings + totalNetMemberPayable
+        : preview.closingMemberSavings;
+    effectivePostStoreReceivable = Math.max(0, preview.closingStoreReceivable - totalBonOffset);
   }
 
   const cleanNotes = notes?.trim() || null;
@@ -2121,8 +2187,8 @@ export async function executeYearEndClosing(
     gross_profit_amount: preview.grossProfit,
     goods_financing_margin: preview.goodsFinancingMargin,
     opex_amount: preview.opex,
-    post_shu_cash_balance: preview.postShuCashBalance,
-    post_shu_member_savings: preview.postShuMemberSavings,
+    post_shu_cash_balance: effectivePostShuCashBalance,
+    post_shu_member_savings: effectivePostShuMemberSavings,
     reserve_fund_pct: savedSettings.reserve_fund_pct,
     member_borrower_pct: savedSettings.member_borrower_pct,
     member_depositor_pct: savedSettings.member_depositor_pct,
@@ -2186,7 +2252,7 @@ export async function executeYearEndClosing(
   });
 
   // Simpan distribusi per anggota
-  const distPayloads = preview.memberRows.map((row) => ({
+  const distPayloads = effectiveMemberRows.map((row) => ({
     closing_id: closingRecord.id,
     fiscal_year: fiscalYear,
     member_id: row.memberId,
@@ -2209,34 +2275,76 @@ export async function executeYearEndClosing(
     }
   }
 
+  // Eksekusi pelunasan kompensasi Bon Toko bila opsi aktif dan ada potongan bon > 0
+  let settledBonMembersCount = 0;
+  if (isOffsetEnabled && totalBonOffset > 0) {
+    const bonOffsets = effectiveMemberRows
+      .filter((r) => Math.round(Number(r.bonDeduction) || 0) > 0)
+      .map((r) => ({
+        memberId: r.memberId,
+        amount: Math.round(Number(r.bonDeduction) || 0),
+      }));
+    if (bonOffsets.length > 0) {
+      const offsetResult = await applyStoreCreditShuOffset(
+        bonOffsets,
+        preview.closingDate,
+        fiscalYear
+      );
+      settledBonMembersCount = offsetResult.settledMembersCount;
+      if (offsetResult.errors.length > 0) {
+        console.warn(
+          'Sebagian kompensasi bon toko saat tutup buku mengalami kendala:',
+          offsetResult.errors
+        );
+      }
+    }
+  }
+
   let cashFlowInserted = false;
   let creditedSavingsCount = 0;
 
   if (preview.memberShuTotal > 0) {
     if (savedSettings.payout_method === 'CASH_PAYOUT') {
-      const cfTable: any = supabase.from('cash_flow');
-      const cfPayload = {
-        direction: 'out',
-        category: 'PEMBAGIAN_SHU_RAT',
-        amount: preview.memberShuTotal,
-        reference_id: closingRecord.id,
-        description: `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear}`,
-        created_at: `${fiscalYear}-12-31T23:59:00.000Z`,
-      };
-      let cfRes = await cfTable.insert(cfPayload);
-      if (cfRes?.error && isMissingColumnErr(cfRes.error)) {
-        const { description: _desc, ...cfFallback } = cfPayload;
-        cfRes = await cfTable.insert(cfFallback);
+      const cashOutAmount = isOffsetEnabled ? netCashShuOut : preview.memberShuTotal;
+      if (cashOutAmount > 0) {
+        const cfTable: any = supabase.from('cash_flow');
+        const fmtRpId = (n: number) => 'Rp ' + Math.round(n).toLocaleString('id-ID');
+        const cfDescription =
+          isOffsetEnabled && totalBonOffset > 0
+            ? `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear} (Alokasi ${fmtRpId(preview.memberShuTotal)} − Kompensasi Bon Toko ${fmtRpId(totalBonOffset)})`
+            : `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear}`;
+        const cfPayload = {
+          direction: 'out',
+          category: 'PEMBAGIAN_SHU_RAT',
+          amount: cashOutAmount,
+          reference_id: closingRecord.id,
+          description: cfDescription,
+          created_at: `${fiscalYear}-12-31T23:59:00.000Z`,
+        };
+        let cfRes = await cfTable.insert(cfPayload);
+        if (cfRes?.error && isMissingColumnErr(cfRes.error)) {
+          const { description: _desc, ...cfFallback } = cfPayload;
+          cfRes = await cfTable.insert(cfFallback);
+        }
+        if (cfRes?.error) {
+          throw new Error(`Gagal mencatat kas keluar Pembagian SHU RAT: ${cfRes.error.message}`);
+        }
+        cashFlowInserted = true;
       }
-      if (cfRes?.error) {
-        throw new Error(`Gagal mencatat kas keluar Pembagian SHU RAT: ${cfRes.error.message}`);
-      }
-      cashFlowInserted = true;
     } else {
+      const rowsToCredit = isOffsetEnabled
+        ? effectiveMemberRows.map((r) => ({
+            ...r,
+            totalShuReceived: Math.max(
+              0,
+              Math.round(Number(r.netShuPayable ?? r.totalShuReceived) || 0)
+            ),
+          }))
+        : effectiveMemberRows;
       creditedSavingsCount = await creditShuToMemberSavings(
         fiscalYear,
         savedSettings.target_deposit_type_code,
-        preview.memberRows
+        rowsToCredit
       );
     }
   }
@@ -2256,12 +2364,13 @@ export async function executeYearEndClosing(
           opening_date: preview.openingNextYearDate,
           from_fiscal_year: fiscalYear,
           to_fiscal_year: fiscalYear + 1,
-          opening_cash_balance: preview.postShuCashBalance,
+          opening_cash_balance: effectivePostShuCashBalance,
           opening_loan_receivable: preview.closingLoanReceivable,
-          opening_store_receivable: preview.closingStoreReceivable,
-          opening_member_savings: preview.postShuMemberSavings,
+          opening_store_receivable: effectivePostStoreReceivable,
+          opening_member_savings: effectivePostShuMemberSavings,
           opening_shu_amount: 0,
           payout_method: savedSettings.payout_method,
+          ...(isOffsetEnabled ? { shu_store_credit_offset: totalBonOffset } : {}),
         },
         notes: `Pembukaan Saldo Awal Tahun Buku ${fiscalYear + 1} per 1 Januari ${fiscalYear + 1} hasil Tutup Buku ${fiscalYear}`,
         created_at: `${fiscalYear + 1}-01-01T00:00:00.000Z`,
@@ -2280,11 +2389,20 @@ export async function executeYearEndClosing(
     cashFlowInserted,
     creditedSavingsCount,
     openingMarkerLogged,
+    ...(isOffsetEnabled
+      ? {
+          totalBonOffset,
+          netCashShuOut,
+          settledBonMembersCount,
+        }
+      : {}),
     preview: {
       ...preview,
+      postShuCashBalance: effectivePostShuCashBalance,
+      postShuMemberSavings: effectivePostShuMemberSavings,
       isClosed: true,
       closingRecord,
-      memberRows: preview.memberRows.map((r) => ({ ...r, payoutStatus: 'PAID' })),
+      memberRows: effectiveMemberRows.map((r) => ({ ...r, payoutStatus: 'PAID' })),
     },
   };
 }

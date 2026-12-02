@@ -23,6 +23,7 @@ export interface ExportMemberShuParams {
   basisLabel: string;
   depositorPct?: number;
   borrowerPct?: number;
+  includeBonOffset?: boolean;
   profile?: Partial<KoperasiProfile>;
   autoSave?: boolean;
 }
@@ -35,6 +36,8 @@ interface SatkerRecapItem {
   totalJasaModal: number;
   totalJasaUsaha: number;
   totalShu: number;
+  totalBonDeduction: number;
+  totalNetShuPayable: number;
 }
 
 const HEADER_FILL: ExcelJSType.Fill = {
@@ -107,13 +110,20 @@ function buildSatkerRecap(rows: MemberShuPreviewRow[]): SatkerRecapItem[] {
       totalJasaModal: 0,
       totalJasaUsaha: 0,
       totalShu: 0,
+      totalBonDeduction: 0,
+      totalNetShuPayable: 0,
     };
+    const grossShu = toMoney(row.totalShuReceived);
+    const bonDed = Math.min(grossShu, Math.max(0, toMoney(row.bonDeduction)));
+    const netShu = row.netShuPayable !== undefined ? toMoney(row.netShuPayable) : Math.max(0, grossShu - bonDed);
     existing.memberCount += 1;
     existing.totalSavings += toMoney(row.totalSavingsContribution);
     existing.totalTransactions += toMoney(row.totalTransactionContribution);
     existing.totalJasaModal += toMoney(row.jasaModalAmount);
     existing.totalJasaUsaha += toMoney(row.jasaUsahaAmount);
-    existing.totalShu += toMoney(row.totalShuReceived);
+    existing.totalShu += grossShu;
+    existing.totalBonDeduction += bonDed;
+    existing.totalNetShuPayable += netShu;
     map.set(satker, existing);
   }
   return Array.from(map.values()).sort((a, b) => {
@@ -250,9 +260,15 @@ export async function exportMemberShuExcel(
     basisLabel,
     depositorPct,
     borrowerPct,
+    includeBonOffset,
     profile,
     autoSave = true,
   } = params;
+
+  const hasBonOffset =
+    Boolean(includeBonOffset) || rows.some((r) => toMoney(r.bonDeduction) > 0);
+  const sheet1ColCount = hasBonOffset ? 13 : 11;
+  const sheet2ColCount = hasBonOffset ? 10 : 8;
 
   const ExcelJS = (await import('exceljs')).default;
   const wb: ExcelJSType.Workbook = new ExcelJS.Workbook();
@@ -277,23 +293,39 @@ export async function exportMemberShuExcel(
     },
   });
 
-  ws1.columns = [
-    { width: 6 },  // A: No
-    { width: 12 }, // B: No. Ref
-    { width: 16 }, // C: NRP
-    { width: 28 }, // D: Nama Anggota
-    { width: 18 }, // E: Satker
-    { width: 20 }, // F: Kontribusi Simpanan
-    { width: 20 }, // G: Kontribusi Transaksi
-    { width: 20 }, // H: Jasa Simpanan
-    { width: 22 }, // I: Jasa Usaha / Peminjam
-    { width: 22 }, // J: Total SHU Diterima
-    { width: 28 }, // K: Tanda Tangan Penerima
-  ];
+  ws1.columns = hasBonOffset
+    ? [
+        { width: 6 },  // A: No
+        { width: 12 }, // B: No. Ref
+        { width: 16 }, // C: NRP
+        { width: 28 }, // D: Nama Anggota
+        { width: 18 }, // E: Satker
+        { width: 20 }, // F: Kontribusi Simpanan
+        { width: 20 }, // G: Kontribusi Transaksi
+        { width: 20 }, // H: Jasa Simpanan
+        { width: 22 }, // I: Jasa Usaha / Peminjam
+        { width: 20 }, // J: SHU Kotor
+        { width: 20 }, // K: Potong Bon Toko
+        { width: 22 }, // L: SHU Bersih Diterima
+        { width: 28 }, // M: Tanda Tangan Penerima
+      ]
+    : [
+        { width: 6 },  // A: No
+        { width: 12 }, // B: No. Ref
+        { width: 16 }, // C: NRP
+        { width: 28 }, // D: Nama Anggota
+        { width: 18 }, // E: Satker
+        { width: 20 }, // F: Kontribusi Simpanan
+        { width: 20 }, // G: Kontribusi Transaksi
+        { width: 20 }, // H: Jasa Simpanan
+        { width: 22 }, // I: Jasa Usaha / Peminjam
+        { width: 22 }, // J: Total SHU Diterima
+        { width: 28 }, // K: Tanda Tangan Penerima
+      ];
 
   addSheetHeaderBanner(
     ws1,
-    11,
+    sheet1ColCount,
     namaKoperasi,
     alamat,
     telepon,
@@ -310,20 +342,38 @@ export async function exportMemberShuExcel(
       ? `Jasa Usaha / Peminjam (${borrowerPct}%) (Rp)`
       : 'Jasa Usaha / Peminjam (Rp)';
 
-  const headerRow1 = ws1.addRow([
-    'No',
-    'No. Ref',
-    'NRP',
-    'Nama Anggota',
-    'Satker',
-    'Kontribusi Simpanan (Rp)',
-    'Kontribusi Transaksi (Rp)',
-    jasaSimpananHeader,
-    jasaUsahaHeader,
-    'Total SHU Diterima (Rp)',
-    'Tanda Tangan Penerima',
-  ]);
-  styleTableHeaderRow(headerRow1, 11);
+  const headerRow1 = ws1.addRow(
+    hasBonOffset
+      ? [
+          'No',
+          'No. Ref',
+          'NRP',
+          'Nama Anggota',
+          'Satker',
+          'Kontribusi Simpanan (Rp)',
+          'Kontribusi Transaksi (Rp)',
+          jasaSimpananHeader,
+          jasaUsahaHeader,
+          'SHU Kotor (Rp)',
+          'Potong Bon Toko (Rp)',
+          'SHU Bersih Diterima (Rp)',
+          'Tanda Tangan Penerima',
+        ]
+      : [
+          'No',
+          'No. Ref',
+          'NRP',
+          'Nama Anggota',
+          'Satker',
+          'Kontribusi Simpanan (Rp)',
+          'Kontribusi Transaksi (Rp)',
+          jasaSimpananHeader,
+          jasaUsahaHeader,
+          'Total SHU Diterima (Rp)',
+          'Tanda Tangan Penerima',
+        ]
+  );
+  styleTableHeaderRow(headerRow1, sheet1ColCount);
 
   const firstDataRow1 = headerRow1.number + 1;
   let sumSavings = 0;
@@ -331,6 +381,8 @@ export async function exportMemberShuExcel(
   let sumJasaModal = 0;
   let sumJasaUsaha = 0;
   let sumTotalShu = 0;
+  let sumBonDeduction = 0;
+  let sumNetShuPayable = 0;
 
   rows.forEach((row, idx) => {
     const savings = toMoney(row.totalSavingsContribution);
@@ -338,32 +390,57 @@ export async function exportMemberShuExcel(
     const jasaModal = toMoney(row.jasaModalAmount);
     const jasaUsaha = toMoney(row.jasaUsahaAmount);
     const totalShu = toMoney(row.totalShuReceived);
+    const bonDeduction = Math.min(totalShu, Math.max(0, toMoney(row.bonDeduction)));
+    const netShuPayable =
+      row.netShuPayable !== undefined
+        ? toMoney(row.netShuPayable)
+        : Math.max(0, totalShu - bonDeduction);
 
     sumSavings += savings;
     sumTransactions += transactions;
     sumJasaModal += jasaModal;
     sumJasaUsaha += jasaUsaha;
     sumTotalShu += totalShu;
+    sumBonDeduction += bonDeduction;
+    sumNetShuPayable += netShuPayable;
 
-    const r = ws1.addRow([
-      idx + 1,
-      row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
-      row.nrp || '-',
-      row.nama || '-',
-      row.satker ? String(row.satker).trim() : '-',
-      savings,
-      transactions,
-      jasaModal,
-      jasaUsaha,
-      totalShu,
-      `${idx + 1}. ......................`,
-    ]);
+    const r = ws1.addRow(
+      hasBonOffset
+        ? [
+            idx + 1,
+            row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
+            row.nrp || '-',
+            row.nama || '-',
+            row.satker ? String(row.satker).trim() : '-',
+            savings,
+            transactions,
+            jasaModal,
+            jasaUsaha,
+            totalShu,
+            bonDeduction,
+            netShuPayable,
+            `${idx + 1}. ......................`,
+          ]
+        : [
+            idx + 1,
+            row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
+            row.nrp || '-',
+            row.nama || '-',
+            row.satker ? String(row.satker).trim() : '-',
+            savings,
+            transactions,
+            jasaModal,
+            jasaUsaha,
+            totalShu,
+            `${idx + 1}. ......................`,
+          ]
+    );
     r.height = 24;
     r.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
-    applyRowBorders(r, 11, DATA_BORDER);
+    applyRowBorders(r, sheet1ColCount, DATA_BORDER);
 
     if (idx % 2 === 1) {
-      for (let col = 1; col <= 11; col += 1) {
+      for (let col = 1; col <= sheet1ColCount; col += 1) {
         r.getCell(col).fill = ZEBRA_ROW_FILL;
       }
     }
@@ -374,19 +451,37 @@ export async function exportMemberShuExcel(
     r.getCell(4).alignment = { horizontal: 'left', vertical: 'middle' };
     r.getCell(5).alignment = { horizontal: 'left', vertical: 'middle' };
 
-    for (let col = 6; col <= 10; col += 1) {
+    const lastNumericCol1 = hasBonOffset ? 12 : 10;
+    for (let col = 6; col <= lastNumericCol1; col += 1) {
       const cell = r.getCell(col);
       cell.numFmt = '#,##0';
       cell.alignment = { horizontal: 'right', vertical: 'middle' };
     }
-    r.getCell(10).font = {
-      name: 'Calibri',
-      size: 10,
-      bold: true,
-      color: { argb: 'FF065F46' },
-    };
+    if (hasBonOffset) {
+      if (bonDeduction > 0) {
+        r.getCell(11).font = {
+          name: 'Calibri',
+          size: 10,
+          bold: true,
+          color: { argb: 'FFB45309' },
+        };
+      }
+      r.getCell(12).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FF065F46' },
+      };
+    } else {
+      r.getCell(10).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FF065F46' },
+      };
+    }
 
-    const sigCell = r.getCell(11);
+    const sigCell = r.getCell(sheet1ColCount);
     sigCell.alignment = {
       horizontal: idx % 2 === 0 ? 'left' : 'right',
       vertical: 'middle',
@@ -400,29 +495,61 @@ export async function exportMemberShuExcel(
 
   const lastDataRow1 =
     rows.length > 0 ? firstDataRow1 + rows.length - 1 : firstDataRow1 - 1;
-  const totalRow1 = ws1.addRow([
-    '',
-    '',
-    '',
-    `TOTAL (${rows.length} Anggota)`,
-    satkerLabel,
-    rows.length > 0
-      ? { formula: `SUM(F${firstDataRow1}:F${lastDataRow1})`, result: sumSavings }
-      : 0,
-    rows.length > 0
-      ? { formula: `SUM(G${firstDataRow1}:G${lastDataRow1})`, result: sumTransactions }
-      : 0,
-    rows.length > 0
-      ? { formula: `SUM(H${firstDataRow1}:H${lastDataRow1})`, result: sumJasaModal }
-      : 0,
-    rows.length > 0
-      ? { formula: `SUM(I${firstDataRow1}:I${lastDataRow1})`, result: sumJasaUsaha }
-      : 0,
-    rows.length > 0
-      ? { formula: `SUM(J${firstDataRow1}:J${lastDataRow1})`, result: sumTotalShu }
-      : 0,
-    '',
-  ]);
+  const totalRow1 = ws1.addRow(
+    hasBonOffset
+      ? [
+          '',
+          '',
+          '',
+          `TOTAL (${rows.length} Anggota)`,
+          satkerLabel,
+          rows.length > 0
+            ? { formula: `SUM(F${firstDataRow1}:F${lastDataRow1})`, result: sumSavings }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(G${firstDataRow1}:G${lastDataRow1})`, result: sumTransactions }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(H${firstDataRow1}:H${lastDataRow1})`, result: sumJasaModal }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(I${firstDataRow1}:I${lastDataRow1})`, result: sumJasaUsaha }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(J${firstDataRow1}:J${lastDataRow1})`, result: sumTotalShu }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(K${firstDataRow1}:K${lastDataRow1})`, result: sumBonDeduction }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(L${firstDataRow1}:L${lastDataRow1})`, result: sumNetShuPayable }
+            : 0,
+          '',
+        ]
+      : [
+          '',
+          '',
+          '',
+          `TOTAL (${rows.length} Anggota)`,
+          satkerLabel,
+          rows.length > 0
+            ? { formula: `SUM(F${firstDataRow1}:F${lastDataRow1})`, result: sumSavings }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(G${firstDataRow1}:G${lastDataRow1})`, result: sumTransactions }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(H${firstDataRow1}:H${lastDataRow1})`, result: sumJasaModal }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(I${firstDataRow1}:I${lastDataRow1})`, result: sumJasaUsaha }
+            : 0,
+          rows.length > 0
+            ? { formula: `SUM(J${firstDataRow1}:J${lastDataRow1})`, result: sumTotalShu }
+            : 0,
+          '',
+        ]
+  );
   totalRow1.height = 24;
   totalRow1.font = {
     name: 'Calibri',
@@ -430,13 +557,14 @@ export async function exportMemberShuExcel(
     bold: true,
     color: { argb: 'FF0F172A' },
   };
-  applyRowBorders(totalRow1, 11, TOTAL_BORDER);
-  for (let col = 1; col <= 11; col += 1) {
+  applyRowBorders(totalRow1, sheet1ColCount, TOTAL_BORDER);
+  for (let col = 1; col <= sheet1ColCount; col += 1) {
     totalRow1.getCell(col).fill = TOTAL_ROW_FILL;
   }
   totalRow1.getCell(4).alignment = { horizontal: 'left', vertical: 'middle' };
   totalRow1.getCell(5).alignment = { horizontal: 'left', vertical: 'middle' };
-  for (let col = 6; col <= 10; col += 1) {
+  const lastTotalNumericCol1 = hasBonOffset ? 12 : 10;
+  for (let col = 6; col <= lastTotalNumericCol1; col += 1) {
     const cell = totalRow1.getCell(col);
     cell.numFmt = '#,##0';
     cell.alignment = { horizontal: 'right', vertical: 'middle' };
@@ -454,20 +582,33 @@ export async function exportMemberShuExcel(
     },
   });
 
-  ws2.columns = [
-    { width: 6 },  // A: No
-    { width: 26 }, // B: Satker / Unit Kerja
-    { width: 16 }, // C: Jumlah Anggota
-    { width: 22 }, // D: Total Simpanan
-    { width: 22 }, // E: Total Transaksi
-    { width: 22 }, // F: Total Jasa Simpanan
-    { width: 22 }, // G: Total Jasa Usaha
-    { width: 24 }, // H: Total SHU
-  ];
+  ws2.columns = hasBonOffset
+    ? [
+        { width: 6 },  // A: No
+        { width: 26 }, // B: Satker / Unit Kerja
+        { width: 16 }, // C: Jumlah Anggota
+        { width: 22 }, // D: Total Simpanan
+        { width: 22 }, // E: Total Transaksi
+        { width: 22 }, // F: Total Jasa Simpanan
+        { width: 22 }, // G: Total Jasa Usaha
+        { width: 22 }, // H: Total SHU Kotor
+        { width: 22 }, // I: Total Potong Bon Toko
+        { width: 24 }, // J: Total SHU Bersih Diterima
+      ]
+    : [
+        { width: 6 },  // A: No
+        { width: 26 }, // B: Satker / Unit Kerja
+        { width: 16 }, // C: Jumlah Anggota
+        { width: 22 }, // D: Total Simpanan
+        { width: 22 }, // E: Total Transaksi
+        { width: 22 }, // F: Total Jasa Simpanan
+        { width: 22 }, // G: Total Jasa Usaha
+        { width: 24 }, // H: Total SHU
+      ];
 
   addSheetHeaderBanner(
     ws2,
-    8,
+    sheet2ColCount,
     namaKoperasi,
     alamat,
     telepon,
@@ -475,37 +616,67 @@ export async function exportMemberShuExcel(
     `Filter Aktif: ${satkerLabel} | Basis Perhitungan: ${basisLabel}`
   );
 
-  const headerRow2 = ws2.addRow([
-    'No',
-    'Satker / Unit Kerja',
-    'Jumlah Anggota',
-    'Total Simpanan (Rp)',
-    'Total Transaksi (Rp)',
-    'Total Jasa Simpanan (Rp)',
-    'Total Jasa Usaha (Rp)',
-    'Total SHU (Rp)',
-  ]);
-  styleTableHeaderRow(headerRow2, 8);
+  const headerRow2 = ws2.addRow(
+    hasBonOffset
+      ? [
+          'No',
+          'Satker / Unit Kerja',
+          'Jumlah Anggota',
+          'Total Simpanan (Rp)',
+          'Total Transaksi (Rp)',
+          'Total Jasa Simpanan (Rp)',
+          'Total Jasa Usaha (Rp)',
+          'Total SHU Kotor (Rp)',
+          'Total Potong Bon Toko (Rp)',
+          'Total SHU Bersih Diterima (Rp)',
+        ]
+      : [
+          'No',
+          'Satker / Unit Kerja',
+          'Jumlah Anggota',
+          'Total Simpanan (Rp)',
+          'Total Transaksi (Rp)',
+          'Total Jasa Simpanan (Rp)',
+          'Total Jasa Usaha (Rp)',
+          'Total SHU (Rp)',
+        ]
+  );
+  styleTableHeaderRow(headerRow2, sheet2ColCount);
 
   const satkerRecap = buildSatkerRecap(rows);
   const firstDataRow2 = headerRow2.number + 1;
 
   satkerRecap.forEach((item, idx) => {
-    const r = ws2.addRow([
-      idx + 1,
-      item.satker,
-      item.memberCount,
-      item.totalSavings,
-      item.totalTransactions,
-      item.totalJasaModal,
-      item.totalJasaUsaha,
-      item.totalShu,
-    ]);
+    const r = ws2.addRow(
+      hasBonOffset
+        ? [
+            idx + 1,
+            item.satker,
+            item.memberCount,
+            item.totalSavings,
+            item.totalTransactions,
+            item.totalJasaModal,
+            item.totalJasaUsaha,
+            item.totalShu,
+            item.totalBonDeduction,
+            item.totalNetShuPayable,
+          ]
+        : [
+            idx + 1,
+            item.satker,
+            item.memberCount,
+            item.totalSavings,
+            item.totalTransactions,
+            item.totalJasaModal,
+            item.totalJasaUsaha,
+            item.totalShu,
+          ]
+    );
     r.height = 22;
     r.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
-    applyRowBorders(r, 8, DATA_BORDER);
+    applyRowBorders(r, sheet2ColCount, DATA_BORDER);
     if (idx % 2 === 1) {
-      for (let col = 1; col <= 8; col += 1) {
+      for (let col = 1; col <= sheet2ColCount; col += 1) {
         r.getCell(col).fill = ZEBRA_ROW_FILL;
       }
     }
@@ -513,45 +684,93 @@ export async function exportMemberShuExcel(
     r.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
     r.getCell(3).alignment = { horizontal: 'center', vertical: 'middle' };
     r.getCell(3).numFmt = '#,##0';
-    for (let col = 4; col <= 8; col += 1) {
+    for (let col = 4; col <= sheet2ColCount; col += 1) {
       const cell = r.getCell(col);
       cell.numFmt = '#,##0';
       cell.alignment = { horizontal: 'right', vertical: 'middle' };
     }
-    r.getCell(8).font = {
-      name: 'Calibri',
-      size: 10,
-      bold: true,
-      color: { argb: 'FF065F46' },
-    };
+    if (hasBonOffset) {
+      if (item.totalBonDeduction > 0) {
+        r.getCell(9).font = {
+          name: 'Calibri',
+          size: 10,
+          bold: true,
+          color: { argb: 'FFB45309' },
+        };
+      }
+      r.getCell(10).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FF065F46' },
+      };
+    } else {
+      r.getCell(8).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FF065F46' },
+      };
+    }
   });
 
   const lastDataRow2 =
     satkerRecap.length > 0
       ? firstDataRow2 + satkerRecap.length - 1
       : firstDataRow2 - 1;
-  const totalRow2 = ws2.addRow([
-    '',
-    'TOTAL KESELURUHAN',
-    satkerRecap.length > 0
-      ? { formula: `SUM(C${firstDataRow2}:C${lastDataRow2})`, result: rows.length }
-      : 0,
-    satkerRecap.length > 0
-      ? { formula: `SUM(D${firstDataRow2}:D${lastDataRow2})`, result: sumSavings }
-      : 0,
-    satkerRecap.length > 0
-      ? { formula: `SUM(E${firstDataRow2}:E${lastDataRow2})`, result: sumTransactions }
-      : 0,
-    satkerRecap.length > 0
-      ? { formula: `SUM(F${firstDataRow2}:F${lastDataRow2})`, result: sumJasaModal }
-      : 0,
-    satkerRecap.length > 0
-      ? { formula: `SUM(G${firstDataRow2}:G${lastDataRow2})`, result: sumJasaUsaha }
-      : 0,
-    satkerRecap.length > 0
-      ? { formula: `SUM(H${firstDataRow2}:H${lastDataRow2})`, result: sumTotalShu }
-      : 0,
-  ]);
+  const totalRow2 = ws2.addRow(
+    hasBonOffset
+      ? [
+          '',
+          'TOTAL KESELURUHAN',
+          satkerRecap.length > 0
+            ? { formula: `SUM(C${firstDataRow2}:C${lastDataRow2})`, result: rows.length }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(D${firstDataRow2}:D${lastDataRow2})`, result: sumSavings }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(E${firstDataRow2}:E${lastDataRow2})`, result: sumTransactions }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(F${firstDataRow2}:F${lastDataRow2})`, result: sumJasaModal }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(G${firstDataRow2}:G${lastDataRow2})`, result: sumJasaUsaha }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(H${firstDataRow2}:H${lastDataRow2})`, result: sumTotalShu }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(I${firstDataRow2}:I${lastDataRow2})`, result: sumBonDeduction }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(J${firstDataRow2}:J${lastDataRow2})`, result: sumNetShuPayable }
+            : 0,
+        ]
+      : [
+          '',
+          'TOTAL KESELURUHAN',
+          satkerRecap.length > 0
+            ? { formula: `SUM(C${firstDataRow2}:C${lastDataRow2})`, result: rows.length }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(D${firstDataRow2}:D${lastDataRow2})`, result: sumSavings }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(E${firstDataRow2}:E${lastDataRow2})`, result: sumTransactions }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(F${firstDataRow2}:F${lastDataRow2})`, result: sumJasaModal }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(G${firstDataRow2}:G${lastDataRow2})`, result: sumJasaUsaha }
+            : 0,
+          satkerRecap.length > 0
+            ? { formula: `SUM(H${firstDataRow2}:H${lastDataRow2})`, result: sumTotalShu }
+            : 0,
+        ]
+  );
   totalRow2.height = 24;
   totalRow2.font = {
     name: 'Calibri',
@@ -559,14 +778,14 @@ export async function exportMemberShuExcel(
     bold: true,
     color: { argb: 'FF0F172A' },
   };
-  applyRowBorders(totalRow2, 8, TOTAL_BORDER);
-  for (let col = 1; col <= 8; col += 1) {
+  applyRowBorders(totalRow2, sheet2ColCount, TOTAL_BORDER);
+  for (let col = 1; col <= sheet2ColCount; col += 1) {
     totalRow2.getCell(col).fill = TOTAL_ROW_FILL;
   }
   totalRow2.getCell(2).alignment = { horizontal: 'left', vertical: 'middle' };
   totalRow2.getCell(3).alignment = { horizontal: 'center', vertical: 'middle' };
   totalRow2.getCell(3).numFmt = '#,##0';
-  for (let col = 4; col <= 8; col += 1) {
+  for (let col = 4; col <= sheet2ColCount; col += 1) {
     const cell = totalRow2.getCell(col);
     cell.numFmt = '#,##0';
     cell.alignment = { horizontal: 'right', vertical: 'middle' };
@@ -596,9 +815,13 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
     basisLabel,
     depositorPct,
     borrowerPct,
+    includeBonOffset,
     profile,
     autoSave = true,
   } = params;
+
+  const hasBonOffset =
+    Boolean(includeBonOffset) || rows.some((r) => toMoney(r.bonDeduction) > 0);
 
   const doc = new jsPDF({
     orientation: 'landscape',
@@ -677,6 +900,15 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
     (sum, r) => sum + toMoney(r.totalShuReceived),
     0
   );
+  const totalBonDeduction = rows.reduce(
+    (sum, r) => sum + Math.min(toMoney(r.totalShuReceived), Math.max(0, toMoney(r.bonDeduction))),
+    0
+  );
+  const totalNetShuPayable = rows.reduce((sum, r) => {
+    const gross = toMoney(r.totalShuReceived);
+    const bon = Math.min(gross, Math.max(0, toMoney(r.bonDeduction)));
+    return sum + (r.netShuPayable !== undefined ? toMoney(r.netShuPayable) : Math.max(0, gross - bon));
+  }, 0);
 
   const jasaSimpananHead =
     depositorPct != null ? `Jasa Simpanan (${depositorPct}%)` : 'Jasa Simpanan';
@@ -685,30 +917,56 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
 
   const tableBody =
     rows.length > 0
-      ? rows.map((row, idx) => [
-          String(idx + 1),
-          row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
-          row.nrp || '-',
-          row.nama || '-',
-          row.satker ? String(row.satker).trim() : '-',
-          formatRp(row.totalSavingsContribution),
-          formatRp(row.totalTransactionContribution),
-          formatRp(row.jasaModalAmount),
-          formatRp(row.jasaUsahaAmount),
-          formatRp(row.totalShuReceived),
-          {
+      ? rows.map((row, idx) => {
+          const gross = toMoney(row.totalShuReceived);
+          const bon = Math.min(gross, Math.max(0, toMoney(row.bonDeduction)));
+          const net =
+            row.netShuPayable !== undefined
+              ? toMoney(row.netShuPayable)
+              : Math.max(0, gross - bon);
+          const sigCell = {
             content: `${idx + 1}. ..................`,
             styles: {
               halign: (idx % 2 === 0 ? 'left' : 'right') as 'left' | 'right',
               textColor: [100, 116, 139] as [number, number, number],
             },
-          },
-        ])
+          };
+          if (hasBonOffset) {
+            return [
+              String(idx + 1),
+              row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
+              row.nrp || '-',
+              row.nama || '-',
+              row.satker ? String(row.satker).trim() : '-',
+              formatRp(row.totalSavingsContribution),
+              formatRp(row.totalTransactionContribution),
+              formatRp(row.jasaModalAmount),
+              formatRp(row.jasaUsahaAmount),
+              formatRp(gross),
+              bon > 0 ? `- ${formatRp(bon)}` : '-',
+              formatRp(net),
+              sigCell,
+            ];
+          }
+          return [
+            String(idx + 1),
+            row.nomor_referensi ? String(row.nomor_referensi).trim() : '-',
+            row.nrp || '-',
+            row.nama || '-',
+            row.satker ? String(row.satker).trim() : '-',
+            formatRp(row.totalSavingsContribution),
+            formatRp(row.totalTransactionContribution),
+            formatRp(row.jasaModalAmount),
+            formatRp(row.jasaUsahaAmount),
+            formatRp(gross),
+            sigCell,
+          ];
+        })
       : [
           [
             {
               content: 'Tidak ada data penerima SHU pada filter yang dipilih.',
-              colSpan: 11,
+              colSpan: hasBonOffset ? 13 : 11,
               styles: {
                 halign: 'center' as const,
                 fontStyle: 'italic' as const,
@@ -721,35 +979,67 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
     startY: y,
     margin: { left: margin, right: margin, bottom: 16 },
     head: [
-      [
-        'No',
-        'No. Ref',
-        'NRP',
-        'Nama Anggota',
-        'Satker',
-        'Kontribusi Simpanan',
-        'Kontribusi Transaksi',
-        jasaSimpananHead,
-        jasaUsahaHead,
-        'Total SHU Diterima',
-        'Tanda Tangan Penerima',
-      ],
+      hasBonOffset
+        ? [
+            'No',
+            'No. Ref',
+            'NRP',
+            'Nama Anggota',
+            'Satker',
+            'Kontribusi Simpanan',
+            'Kontribusi Transaksi',
+            jasaSimpananHead,
+            jasaUsahaHead,
+            'SHU Kotor',
+            'Potong Bon Toko',
+            'SHU Bersih Diterima',
+            'Tanda Tangan Penerima',
+          ]
+        : [
+            'No',
+            'No. Ref',
+            'NRP',
+            'Nama Anggota',
+            'Satker',
+            'Kontribusi Simpanan',
+            'Kontribusi Transaksi',
+            jasaSimpananHead,
+            jasaUsahaHead,
+            'Total SHU Diterima',
+            'Tanda Tangan Penerima',
+          ],
     ],
     body: tableBody as any,
     foot: [
-      [
-        '',
-        '',
-        '',
-        `TOTAL (${rows.length} Anggota)`,
-        satkerLabel,
-        formatRp(totalSavings),
-        formatRp(totalTransactions),
-        formatRp(totalJasaModal),
-        formatRp(totalJasaUsaha),
-        formatRp(totalShu),
-        '',
-      ],
+      hasBonOffset
+        ? [
+            '',
+            '',
+            '',
+            `TOTAL (${rows.length} Anggota)`,
+            satkerLabel,
+            formatRp(totalSavings),
+            formatRp(totalTransactions),
+            formatRp(totalJasaModal),
+            formatRp(totalJasaUsaha),
+            formatRp(totalShu),
+            totalBonDeduction > 0 ? `- ${formatRp(totalBonDeduction)}` : formatRp(0),
+            formatRp(totalNetShuPayable),
+            '',
+          ]
+        : [
+            '',
+            '',
+            '',
+            `TOTAL (${rows.length} Anggota)`,
+            satkerLabel,
+            formatRp(totalSavings),
+            formatRp(totalTransactions),
+            formatRp(totalJasaModal),
+            formatRp(totalJasaUsaha),
+            formatRp(totalShu),
+            '',
+          ],
     ],
     showHead: 'everyPage',
     showFoot: 'lastPage',
@@ -757,15 +1047,15 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
     headStyles: {
       fillColor: [15, 30, 54],
       textColor: 255,
-      fontSize: 7.5,
+      fontSize: hasBonOffset ? 6.8 : 7.5,
       fontStyle: 'bold',
       halign: 'center',
       valign: 'middle',
-      cellPadding: 1.8,
+      cellPadding: hasBonOffset ? 1.4 : 1.8,
     },
     bodyStyles: {
-      fontSize: 7.5,
-      cellPadding: 1.6,
+      fontSize: hasBonOffset ? 6.8 : 7.5,
+      cellPadding: hasBonOffset ? 1.3 : 1.6,
       minCellHeight: 9,
       valign: 'middle',
     },
@@ -773,23 +1063,39 @@ export function exportMemberShuPdf(params: ExportMemberShuParams): jsPDF {
       fillColor: [241, 245, 249],
       textColor: [15, 23, 42],
       fontStyle: 'bold',
-      fontSize: 7.5,
-      cellPadding: 1.8,
+      fontSize: hasBonOffset ? 6.8 : 7.5,
+      cellPadding: hasBonOffset ? 1.4 : 1.8,
     },
     // Total column width = 277mm (Landscape A4 297mm - 2*10mm margin)
-    columnStyles: {
-      0: { halign: 'center', cellWidth: 9 },
-      1: { halign: 'center', cellWidth: 16 },
-      2: { halign: 'left', cellWidth: 22 },
-      3: { halign: 'left', cellWidth: 40 },
-      4: { halign: 'left', cellWidth: 22 },
-      5: { halign: 'right', cellWidth: 26 },
-      6: { halign: 'right', cellWidth: 26 },
-      7: { halign: 'right', cellWidth: 26 },
-      8: { halign: 'right', cellWidth: 26 },
-      9: { halign: 'right', cellWidth: 28, fontStyle: 'bold' },
-      10: { halign: 'left', cellWidth: 36 },
-    },
+    columnStyles: hasBonOffset
+      ? {
+          0: { halign: 'center', cellWidth: 8 },
+          1: { halign: 'center', cellWidth: 14 },
+          2: { halign: 'left', cellWidth: 20 },
+          3: { halign: 'left', cellWidth: 34 },
+          4: { halign: 'left', cellWidth: 18 },
+          5: { halign: 'right', cellWidth: 22 },
+          6: { halign: 'right', cellWidth: 22 },
+          7: { halign: 'right', cellWidth: 21 },
+          8: { halign: 'right', cellWidth: 21 },
+          9: { halign: 'right', cellWidth: 22 },
+          10: { halign: 'right', cellWidth: 21, textColor: [180, 83, 9] },
+          11: { halign: 'right', cellWidth: 22, fontStyle: 'bold', textColor: [6, 95, 70] },
+          12: { halign: 'left', cellWidth: 32 },
+        }
+      : {
+          0: { halign: 'center', cellWidth: 9 },
+          1: { halign: 'center', cellWidth: 16 },
+          2: { halign: 'left', cellWidth: 22 },
+          3: { halign: 'left', cellWidth: 40 },
+          4: { halign: 'left', cellWidth: 22 },
+          5: { halign: 'right', cellWidth: 26 },
+          6: { halign: 'right', cellWidth: 26 },
+          7: { halign: 'right', cellWidth: 26 },
+          8: { halign: 'right', cellWidth: 26 },
+          9: { halign: 'right', cellWidth: 28, fontStyle: 'bold' },
+          10: { halign: 'left', cellWidth: 36 },
+        },
   });
 
   // Blok Tanda Tangan Pengesahan pada halaman terakhir
