@@ -178,11 +178,11 @@ export function extractTopupCompensationLoanNumbers(
   newLoanNumber: string | null;
 } {
   const desc = String(description || '').trim();
-  const hasPotongHutangTerbaru = /Potong\s+Hutang\s+Terbaru\s+([A-Z0-9-]+)/i.test(desc);
+  const hasPotongHutangTerbaru = /Potong\s+Hutang\s+Terbaru/i.test(desc);
   const hasKompensasiTopup = /Kompensasi\s+Top[-\s]?Up/i.test(desc);
   const hasLunasKompensasi = /LUNAS\s+KOMPENSASI/i.test(desc);
   const hasPelunasanTopupLabel = /^Pelunasan\s+Top-Up\s+Pinjaman/i.test(desc);
-  const kwTopupMatch = desc.match(/\[KW-TOPUP\/([^/\]]+)\/B(\d+)\]/i);
+  const kwTopupMatch = desc.match(/\[?KW-TOPUP\/([^/\]]+)\/B(\d+)\]?/i);
 
   const isCompensation =
     hasPotongHutangTerbaru ||

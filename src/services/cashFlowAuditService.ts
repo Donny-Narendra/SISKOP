@@ -44,6 +44,10 @@ import {
   partitionDuplicateClearanceRows,
   stripResignedNrpPrefix,
 } from '../utils/clearanceCashFlowFormat';
+import {
+  extractTopupCompensationLoanNumbers,
+  extractTopupDisbursementDetails,
+} from '../utils/journalAccountMapper';
 
 export interface CashFlowAuditInput {
   id: string;
@@ -201,6 +205,11 @@ export interface LoanDisbursementBreakdown {
   markupAmount?: number;
   description?: string | null;
   member?: { nrp: string; nama: string; tanggal_lahir?: string | null } | null;
+  refinancedLoanId?: string | null;
+  refinancedLoanNumber?: string | null;
+  topupSettlementAmount?: number;
+  netDisbursementAmount?: number;
+  principalAmount?: number;
 }
 
 export interface LoanInstallmentBreakdown {
@@ -223,6 +232,8 @@ export interface LoanInstallmentBreakdown {
   description: string;
   status?: string | null;
   member?: { nrp: string; nama: string; tanggal_lahir?: string | null } | null;
+  isTopupCompensation?: boolean;
+  newLoanNumber?: string | null;
 }
 
 export interface IndividualDepositBreakdown {
@@ -1740,7 +1751,9 @@ export function isLoanInstallmentCategory(category?: string | null): boolean {
     normalized === 'angsuran_pembiayaan' ||
     normalized === 'angsuran_pembiayaan_barang' ||
     normalized === 'pembayaran_pinjaman' ||
-    normalized === 'pelunasan_pinjaman'
+    normalized === 'pelunasan_pinjaman' ||
+    normalized === 'pelunasan_topup' ||
+    normalized === 'pelunasan_top_up'
   ) {
     return true;
   }
@@ -1895,64 +1908,53 @@ export function parseLoanCashFlowDescription(
   };
 }
 
+const LOAN_DETAIL_TOPUP_COLS =
+  'id, loan_number, member_id, loan_type_id, amount, principal_amount, item_description, cost_price, markup_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, refinanced_loan_id, topup_settlement_amount, notes';
 const LOAN_DETAIL_FULL_COLS =
   'id, loan_number, member_id, loan_type_id, amount, principal_amount, item_description, cost_price, markup_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at';
 const LOAN_DETAIL_BASIC_COLS =
   'id, loan_number, member_id, loan_type_id, amount, principal_amount, tenor, agreed_tenor_months, status, disbursed_at, created_at';
+const LOAN_DETAIL_COLUMN_SETS = [
+  LOAN_DETAIL_TOPUP_COLS,
+  LOAN_DETAIL_FULL_COLS,
+  LOAN_DETAIL_BASIC_COLS,
+  '*',
+] as const;
+
+async function fetchLoanWithColumnFallback<T>(
+  fetcher: (cols: string) => Promise<{ data: T; error: any }>
+): Promise<{ data: T; error: any }> {
+  let res = await fetcher(LOAN_DETAIL_COLUMN_SETS[0]);
+  for (let i = 1; i < LOAN_DETAIL_COLUMN_SETS.length; i += 1) {
+    if (!res.error || !isPostgrestColumnError(res.error)) {
+      break;
+    }
+    res = await fetcher(LOAN_DETAIL_COLUMN_SETS[i]);
+  }
+  return res;
+}
 
 async function safeFetchLoanById(loanId: string): Promise<any | null> {
   if (!loanId) return null;
-  let res = await safeFetchSingleById<any>('loans', LOAN_DETAIL_FULL_COLS, loanId);
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>('loans', LOAN_DETAIL_BASIC_COLS, loanId);
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>('loans', '*', loanId);
-  }
+  const res = await fetchLoanWithColumnFallback((cols) =>
+    safeFetchSingleById<any>('loans', cols, loanId)
+  );
   return res.data ?? null;
 }
 
 async function safeFetchLoanByNumber(loanNumber: string): Promise<any | null> {
   if (!loanNumber) return null;
-  let res = await safeFetchSingleByEq<any>(
-    'loans',
-    LOAN_DETAIL_FULL_COLS,
-    'loan_number',
-    loanNumber
+  const res = await fetchLoanWithColumnFallback((cols) =>
+    safeFetchSingleByEq<any>('loans', cols, 'loan_number', loanNumber)
   );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleByEq<any>(
-      'loans',
-      LOAN_DETAIL_BASIC_COLS,
-      'loan_number',
-      loanNumber
-    );
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleByEq<any>('loans', '*', 'loan_number', loanNumber);
-  }
   return res.data ?? null;
 }
 
 async function safeFetchLoansByMemberId(memberId: string): Promise<any[]> {
   if (!memberId) return [];
-  let res = await safeFetchListByEq<any>(
-    'loans',
-    LOAN_DETAIL_FULL_COLS,
-    'member_id',
-    memberId
+  const res = await fetchLoanWithColumnFallback((cols) =>
+    safeFetchListByEq<any>('loans', cols, 'member_id', memberId)
   );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchListByEq<any>(
-      'loans',
-      LOAN_DETAIL_BASIC_COLS,
-      'member_id',
-      memberId
-    );
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchListByEq<any>('loans', '*', 'member_id', memberId);
-  }
   return res.data ?? [];
 }
 
@@ -4218,6 +4220,39 @@ export async function getCashFlowReferenceBreakdown(
         repayment ||
         installmentRow
       ) {
+        const catNorm = String(cashFlowRow.category || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[\s-]+/g, '_');
+        const rowCompensationText = [
+          journal.description,
+          cashFlowRow.description,
+          repayment?.notes,
+          repayment?.payment_method,
+          repayment?.receipt_number,
+          installmentRow?.notes,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const parsedCompensation = extractTopupCompensationLoanNumbers(
+          rowCompensationText,
+          loanNumber ?? null,
+          null
+        );
+        const isTopupCompensation =
+          catNorm === 'PELUNASAN_TOPUP' ||
+          catNorm === 'PELUNASAN_TOP_UP' ||
+          parsedCompensation.isCompensation;
+        let newLoanNumber = parsedCompensation.newLoanNumber ?? null;
+        if (isTopupCompensation && !newLoanNumber && loan?.notes) {
+          const loanNotesComp = extractTopupCompensationLoanNumbers(
+            String(loan.notes),
+            loanNumber ?? null,
+            null
+          );
+          newLoanNumber = loanNotesComp.newLoanNumber ?? null;
+        }
+
         return {
           kind: 'loan_installment',
           journal,
@@ -4264,6 +4299,8 @@ export async function getCashFlowReferenceBreakdown(
             ),
             status: loan?.status ? String(loan.status) : null,
             member,
+            isTopupCompensation,
+            newLoanNumber,
           },
         };
       }
@@ -4273,6 +4310,56 @@ export async function getCashFlowReferenceBreakdown(
         : Math.round(
             Number(loan?.principal_amount ?? loan?.amount ?? journal.amount)
           );
+
+      const descTopup = extractTopupDisbursementDetails(
+        journal.description,
+        loanNumber ?? null,
+        null
+      );
+      const notesTopup = extractTopupDisbursementDetails(
+        loan?.notes ? String(loan.notes) : null,
+        loanNumber ?? null,
+        null
+      );
+      const dbSettlementAmount = Math.max(
+        0,
+        Math.round(Number(loan?.topup_settlement_amount ?? 0))
+      );
+      const topupSettlementAmount =
+        dbSettlementAmount > 0
+          ? dbSettlementAmount
+          : descTopup.settledOldLoanAmount > 0
+            ? descTopup.settledOldLoanAmount
+            : notesTopup.settledOldLoanAmount;
+
+      const refinancedLoanId = loan?.refinanced_loan_id
+        ? String(loan.refinanced_loan_id)
+        : null;
+      let refinancedLoanNumber: string | null = null;
+      if (refinancedLoanId) {
+        const refinancedLoan = await safeFetchLoanById(refinancedLoanId);
+        if (
+          refinancedLoan?.loan_number &&
+          String(refinancedLoan.id || '') !== String(loan?.id || '')
+        ) {
+          refinancedLoanNumber = String(refinancedLoan.loan_number).trim();
+        }
+      }
+      if (!refinancedLoanNumber) {
+        refinancedLoanNumber =
+          descTopup.oldLoanNumber || notesTopup.oldLoanNumber || null;
+      }
+
+      const rawPrincipal = Number(
+        loan?.principal_amount ?? loan?.amount ?? disbursedAmount
+      );
+      const principalAmount = Number.isFinite(rawPrincipal)
+        ? Math.round(rawPrincipal)
+        : disbursedAmount;
+      const netDisbursementAmount =
+        topupSettlementAmount > 0
+          ? Math.max(0, principalAmount - topupSettlementAmount)
+          : disbursedAmount;
 
       return {
         kind: 'loan_disbursement',
@@ -4297,6 +4384,11 @@ export async function getCashFlowReferenceBreakdown(
               : undefined,
           description: journal.description,
           member,
+          refinancedLoanId,
+          refinancedLoanNumber,
+          topupSettlementAmount,
+          netDisbursementAmount,
+          principalAmount,
         },
       };
     }
