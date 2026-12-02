@@ -806,7 +806,7 @@ describe('LaporanKeuangan Page Component', () => {
     }
   });
 
-  it('renders 4-column KPI grid with SISA PIUTANG BON TOKO (POTONG GAJI) card and link to /admin/buku-besar-bon-toko', () => {
+  it('renders 5-column KPI grid with SISA PIUTANG PINJAMAN and SISA PIUTANG BON TOKO (POTONG GAJI) cards', () => {
     const html = renderToStaticMarkup(
       <LaporanKeuangan
         initialStoreCreditSummary={{
@@ -818,8 +818,9 @@ describe('LaporanKeuangan Page Component', () => {
       />
     );
 
-    expect(html).toContain('xl:grid-cols-4');
+    expect(html).toContain('xl:grid-cols-5');
     expect(html).toContain('Saldo Kas Bersih Brankas');
+    expect(html).toContain('SISA PIUTANG PINJAMAN');
     expect(html).toContain('SISA PIUTANG BON TOKO (POTONG GAJI)');
     expect(html).toContain('100.000');
     expect(html).toContain('1 anggota berutang aktif');
