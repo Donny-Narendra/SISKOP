@@ -2012,10 +2012,28 @@ describe('loanService', () => {
       const cfOutRows = insertedCashFlows.filter((cf) => cf.direction === 'out');
       expect(cfInRows).toHaveLength(10);
       expect(cfInRows.every((cf) => cf.category === 'angsuran_pinjaman' && cf.transaction_date === '2026-11-23')).toBe(true);
+      expect(
+        cfInRows.every(
+          (cf) =>
+            String(cf.description || '').includes(
+              'Pelunasan Pinjaman (LOAN-1795333396946) Potong Hutang Terbaru LOAN-1795422216507'
+            )
+        )
+      ).toBe(true);
+      expect(
+        insertedRepayments.every((r) =>
+          String(r.notes || '').includes(
+            'Pelunasan Pinjaman (LOAN-1795333396946) Potong Hutang Terbaru LOAN-1795422216507'
+          )
+        )
+      ).toBe(true);
       expect(cfInRows.reduce((s, r) => s + r.amount, 0)).toBe(2000000);
       expect(cfOutRows).toHaveLength(1);
       expect(cfOutRows[0].amount).toBe(5000000);
       expect(cfOutRows[0].transaction_date).toBe('2026-11-23');
+      expect(String(cfOutRows[0].description || '')).toContain(
+        'Potong Pelunasan LOAN-1795333396946 Rp 2.000.000'
+      );
       expect(cfInRows.reduce((s, r) => s + r.amount, 0) - cfOutRows[0].amount).toBe(-3000000);
     });
 
@@ -2153,7 +2171,7 @@ describe('loanService', () => {
       expect(cfOutRows).toHaveLength(1);
       // 5,000,000 full cost_price out - 2,000,000 settlement in = -3,000,000 net cash outflow
       expect(cfOutRows[0].amount).toBe(5000000);
-      expect(cfOutRows[0].description).toContain('Potong Top-Up: Rp 2.000.000');
+      expect(cfOutRows[0].description).toContain('Potong Pelunasan LOAN-OLD-BRG Rp 2.000.000');
       expect(cfInRows.reduce((s, r) => s + r.amount, 0) - cfOutRows[0].amount).toBe(-3000000);
     });
 

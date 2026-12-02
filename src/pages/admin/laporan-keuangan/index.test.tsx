@@ -6852,4 +6852,146 @@ describe('Phase 98: Monthly Closings Carry-Forward & Archive Sync Badge', () => 
     expect(rows).toContainEqual(['  - SHU Tahun Berjalan', 359000]);
     expect(rows).toContainEqual(['TOTAL PASSIVA', 11859000]);
   });
+
+  it('consolidates 13 top-up installments into 1 collapsible row, supports searching by LN2612-0001 or child CF ref, and keeps export totals exact', () => {
+    const rawInstallments: CashFlowTransaction[] = Array.from({ length: 13 }, (_, idx) => {
+      const period = idx + 2;
+      return {
+        id: `cf-topup-${period}`,
+        tanggal: '02/12/2026',
+        transaction_date: '2026-12-02',
+        referensi: `CF-TOPUP${String(period).padStart(2, '0')}`,
+        deskripsi: `Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001 (Bln ke-${period}) — 79060276 - ANWARUL MUSTOFA [KW2612-00${String(period).padStart(2, '0')}]`,
+        kategori: 'angsuran_pinjaman',
+        unit_usaha: 'Umum',
+        kas_masuk: 500000,
+        kas_keluar: 0,
+        saldo_berjalan: (idx + 1) * 500000,
+        reference_id: `rep-${period}`,
+        direction: 'in',
+        created_at: `2026-12-02T08:00:${String(period).padStart(2, '0')}.000Z`,
+      };
+    });
+
+    const disbursementRow: CashFlowTransaction = {
+      id: 'cf-disb-ln2612',
+      tanggal: '02/12/2026',
+      transaction_date: '2026-12-02',
+      referensi: 'CF-DISBLN01',
+      deskripsi:
+        'Pencairan Pinjaman [LN2612-0001] — 79060276 - ANWARUL MUSTOFA (Tenor 20 Bln, Potong Pelunasan SALDO-AWAL-79060276-PINJAMANREGULER Rp 6.500.000)',
+      kategori: 'pencairan_pinjaman',
+      unit_usaha: 'Umum',
+      kas_masuk: 0,
+      kas_keluar: 10000000,
+      saldo_berjalan: -3500000,
+      reference_id: 'loan-ln2612-0001',
+      direction: 'out',
+      created_at: '2026-12-02T08:01:00.000Z',
+    };
+
+    const html = renderToStaticMarkup(
+      <LaporanKeuangan
+        initialActiveTab="cashflow"
+        initialStartDate="2026-12-01"
+        initialEndDate="2026-12-31"
+        initialCashFlowData={{
+          openingBalance: 0,
+          inflowTotal: 6500000,
+          outflowTotal: 10000000,
+          netCashflow: -3500000,
+          closingBalance: -3500000,
+          transactions: [...rawInstallments, disbursementRow],
+        }}
+      />
+    );
+
+    expect(html).toContain(
+      'Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001 • 79060276 - ANWARUL MUSTOFA (13 Termin: Bln ke-2 s/d ke-14)'
+    );
+    expect(html).toContain('Rincian (13)');
+    expect(html).toContain('Pelunasan Top-Up');
+    expect(html).toContain('+12');
+    expect(html).toContain('data-topup-group="true"');
+    expect(html).toContain('2 transaksi');
+
+    // Searching by LN2612-0001 or child CF ref matches consolidated row
+    const htmlWithSearchNewLoan = renderToStaticMarkup(
+      <LaporanKeuangan
+        initialActiveTab="cashflow"
+        initialStartDate="2026-12-01"
+        initialEndDate="2026-12-31"
+        initialCashFlowSearchQuery="LN2612-0001"
+        initialCashFlowData={{
+          openingBalance: 0,
+          inflowTotal: 6500000,
+          outflowTotal: 10000000,
+          netCashflow: -3500000,
+          closingBalance: -3500000,
+          transactions: [...rawInstallments, disbursementRow],
+        }}
+      />
+    );
+    expect(htmlWithSearchNewLoan).toContain('2 / 2 transaksi');
+
+    const htmlWithChildRefSearch = renderToStaticMarkup(
+      <LaporanKeuangan
+        initialActiveTab="cashflow"
+        initialStartDate="2026-12-01"
+        initialEndDate="2026-12-31"
+        initialCashFlowSearchQuery="CF-TOPUP14"
+        initialCashFlowData={{
+          openingBalance: 0,
+          inflowTotal: 6500000,
+          outflowTotal: 10000000,
+          netCashflow: -3500000,
+          closingBalance: -3500000,
+          transactions: [...rawInstallments, disbursementRow],
+        }}
+      />
+    );
+    expect(htmlWithChildRefSearch).toContain('1 / 2 transaksi');
+    expect(htmlWithChildRefSearch).toContain('Rp 6.500.000');
+
+    // Export sheet rows match consolidated view
+    const groupedForExport = sortCashFlowTransactionsByDate(
+      filterCashFlowTransactions(
+        [
+          {
+            ...rawInstallments[0],
+            id: 'topup-group-cf-topup-2',
+            deskripsi:
+              'Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001 • 79060276 - ANWARUL MUSTOFA (13 Termin: Bln ke-2 s/d ke-14)',
+            kategori: 'pelunasan_topup',
+            kas_masuk: 6500000,
+            saldo_berjalan: 6500000,
+            isTopupGroup: true,
+            subRows: rawInstallments,
+          },
+          disbursementRow,
+        ],
+        'LN2612-0001',
+        []
+      ),
+      'asc'
+    );
+    const sheetRows = buildCashFlowExportSheetRows({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      transactions: groupedForExport,
+      inflowTotal: 6500000,
+      outflowTotal: 10000000,
+      netCashflow: -3500000,
+    });
+    expect(sheetRows).toContainEqual([
+      '02/12/2026',
+      'CF-TOPUP02',
+      'Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001 • 79060276 - ANWARUL MUSTOFA (13 Termin: Bln ke-2 s/d ke-14)',
+      'Pelunasan Top-Up',
+      'Umum',
+      6500000,
+      0,
+      6500000,
+    ]);
+  });
 });

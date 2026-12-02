@@ -7190,8 +7190,14 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
 
     let loanRes = await safeFetchAllPaged<any>(
       'loans',
-      'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
+      'id, loan_number, member_id, loan_type_id, refinanced_loan_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
     );
+    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
+      loanRes = await safeFetchAllPaged<any>(
+        'loans',
+        'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
+      );
+    }
     if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
       loanRes = await safeFetchAllPaged<any>(
         'loans',
@@ -7350,6 +7356,12 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
     }
 
     const fmtRp = (val: number) => Math.round(Number(val) || 0).toLocaleString('id-ID');
+    const loanNumberById = new Map<string, string>();
+    for (const l of loanRes.data || []) {
+      if (l?.id && l?.loan_number) {
+        loanNumberById.set(String(l.id), String(l.loan_number).trim());
+      }
+    }
 
     const cashFlowPayloads = pendingToInsert.map(({ loan, isGoodsMarkup, finalPrincipal, outflowAmount }) => {
       const member = loan?.member_id ? memberMap.get(String(loan.member_id)) : undefined;
@@ -7362,9 +7374,25 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
       const itemDesc = String(loan?.item_description || loan?.notes || 'Barang').trim();
       const settlementAmt = Math.max(0, Math.round(Number(loan?.topup_settlement_amount ?? 0)));
 
+      let oldLoanNumber = loan?.refinanced_loan_id
+        ? loanNumberById.get(String(loan.refinanced_loan_id)) || ''
+        : '';
+      if (!oldLoanNumber && settlementAmt > 0 && typeof loan?.notes === 'string') {
+        const noteMatch = loan.notes.match(/dipotong\s+pelunasan\s+([A-Z0-9-]+(?:\s*,\s*[A-Z0-9-]+)*)\s+sebesar/i);
+        if (noteMatch?.[1]) {
+          oldLoanNumber = noteMatch[1].trim();
+        }
+      }
+      const topupCutSegment =
+        settlementAmt > 0
+          ? oldLoanNumber
+            ? `Potong Pelunasan ${oldLoanNumber} Rp ${fmtRp(settlementAmt)}`
+            : `Potong Top-Up: Rp ${fmtRp(settlementAmt)}`
+          : '';
+
       const description = isGoodsMarkup
-        ? `Pencairan Pembiayaan Barang (${itemDesc})${loanNumberSeg} — ${memberSegment} (Modal: Rp ${fmtRp(outflowAmount)}, Akad: Rp ${fmtRp(finalPrincipal)})`
-        : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${settlementAmt > 0 ? `, Potong Top-Up: Rp ${fmtRp(settlementAmt)}` : ''})`;
+        ? `Pencairan Pembiayaan Barang (${itemDesc})${loanNumberSeg} — ${memberSegment} (Modal: Rp ${fmtRp(outflowAmount)}, Akad: Rp ${fmtRp(finalPrincipal)})${topupCutSegment ? ` • ${topupCutSegment}` : ''}`
+        : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
 
       const createdAt = resolveApprovedLoanCashFlowTimestamp(loan);
       const txYmdMatch = String(loan?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);

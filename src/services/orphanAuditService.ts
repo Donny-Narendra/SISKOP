@@ -1863,9 +1863,9 @@ export async function syncUnreceiptedInstallments(
           transaction_date: dueDateYmd,
           payment_method: 'Kompensasi Top-Up',
           receipt_number: receiptNo,
-          notes: `Pelunasan otomatis (Kompensasi Top-Up) (${loanNumber}) Bln ke-${periodNumber}${
-            topupNewLoanNumber ? ` melalui pinjaman baru ${topupNewLoanNumber}` : ''
-          }`,
+          notes: `Pelunasan Pinjaman (${loanNumber})${
+            topupNewLoanNumber ? ` Potong Hutang Terbaru ${topupNewLoanNumber}` : ''
+          } (Bln ke-${periodNumber}) — Kompensasi Top-Up`,
         };
         if (ym) {
           topupRepayPayload.period_year = ym.year;
@@ -1969,9 +1969,9 @@ export async function syncUnreceiptedInstallments(
           amount,
           category: 'angsuran_pinjaman',
           reference_id: insertedRepaymentId || schId,
-          description: `Angsuran Pinjaman (${loanNumber}) Bln ke-${periodNumber}${
-            memberSeg ? ` — ${memberSeg}` : ''
-          } [Kompensasi Top-Up${topupNewLoanNumber ? ` ${topupNewLoanNumber}` : ''}] [${receiptNo}]`,
+          description: `Pelunasan Pinjaman (${loanNumber})${
+            topupNewLoanNumber ? ` Potong Hutang Terbaru ${topupNewLoanNumber}` : ''
+          } (Bln ke-${periodNumber})${memberSeg ? ` — ${memberSeg}` : ''} [${receiptNo}]`,
           transaction_date: dueDateYmd,
           created_at: isoTimestamp,
         };

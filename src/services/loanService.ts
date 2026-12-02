@@ -2820,7 +2820,7 @@ export const loanService = {
               payment_method: 'Kompensasi Top-Up',
               payment_date: topupPaymentDateIso,
               transaction_date: effectiveDate,
-              notes: `Pelunasan otomatis (Kompensasi Top-Up) Bln ke-${periodNum} melalui pinjaman baru ${newLoanNumber}`,
+              notes: `Pelunasan Pinjaman (${oldLoanNumber}) Potong Hutang Terbaru ${newLoanNumber} (Bln ke-${periodNum}) — Kompensasi Top-Up`,
             };
             if (effectiveYm) {
               repayBasePayload.period_year = effectiveYm.year;
@@ -2840,7 +2840,7 @@ export const loanService = {
             const cfInRecorded = await insertTopupCashFlowIn({
               amount: scheduleSettledAmt,
               reference_id: repayRes.insertedId || String(sch.id),
-              description: `Angsuran Pinjaman (${oldLoanNumber}) Bln ke-${periodNum} — ${memberSegment} [Kompensasi Top-Up ${newLoanNumber}] [${finalReceiptNo}]`,
+              description: `Pelunasan Pinjaman (${oldLoanNumber}) Potong Hutang Terbaru ${newLoanNumber} (Bln ke-${periodNum}) — ${memberSegment} [${finalReceiptNo}]`,
               transaction_date: effectiveDate,
             });
             if (cfInRecorded) {
@@ -2890,7 +2890,7 @@ export const loanService = {
               payment_method: 'Kompensasi Top-Up',
               payment_date: topupPaymentDateIso,
               transaction_date: effectiveDate,
-              notes: `Pelunasan otomatis s/d angsuran terakhir (Kompensasi Top-Up) melalui pinjaman baru ${newLoanNumber}`,
+              notes: `Pelunasan Pinjaman (${oldLoanNumber}) Potong Hutang Terbaru ${newLoanNumber} — Sisa Kompensasi Top-Up`,
             };
             if (effectiveYm) {
               residualRepayPayload.period_year = effectiveYm.year;
@@ -2906,7 +2906,7 @@ export const loanService = {
             const residualCfInRecorded = await insertTopupCashFlowIn({
               amount: residualAmt,
               reference_id: residualRepayRes.insertedId || String(oldLoan.id),
-              description: `Pelunasan Top-Up Pinjaman (${oldLoanNumber}) — ${memberSegment} [Kompensasi Top-Up ${newLoanNumber}] [${finalResidualReceiptNo}]`,
+              description: `Pelunasan Pinjaman (${oldLoanNumber}) Potong Hutang Terbaru ${newLoanNumber} — ${memberSegment} [${finalResidualReceiptNo}]`,
               transaction_date: effectiveDate,
             });
             if (residualCfInRecorded) {
@@ -3047,9 +3047,17 @@ export const loanService = {
                 'Barang'
             ).trim();
 
+            const settledOldNumbersLabel = settledOldLoanNumbers.filter(Boolean).join(', ');
+            const topupCutSegment =
+              effectiveSettlement > 0
+                ? settledOldNumbersLabel
+                  ? `Potong Pelunasan ${settledOldNumbersLabel} Rp ${formatRupiahPlain(effectiveSettlement)}`
+                  : `Potong Top-Up: Rp ${formatRupiahPlain(effectiveSettlement)}`
+                : '';
+
             const cfDescription = isGoodsMarkup
-              ? `Pembiayaan Barang (${itemDesc}) — ${memberSegment} | Modal Supplier: Rp ${formatRupiahPlain(costPrice)} (Harga Jual Akad: Rp ${formatRupiahPlain(finalPrincipal)})${effectiveSettlement > 0 ? ` • Potong Top-Up: Rp ${formatRupiahPlain(effectiveSettlement)}` : ''}`
-              : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${effectiveSettlement > 0 ? `, Potong Top-Up: Rp ${formatRupiahPlain(effectiveSettlement)}` : ''})`;
+              ? `Pembiayaan Barang (${itemDesc}) — ${memberSegment} | Modal Supplier: Rp ${formatRupiahPlain(costPrice)} (Harga Jual Akad: Rp ${formatRupiahPlain(finalPrincipal)})${topupCutSegment ? ` • ${topupCutSegment}` : ''}`
+              : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
 
             const cfCategory = isGoodsMarkup ? 'pembiayaan_barang' : 'pencairan_pinjaman';
             const roundedAmount = Math.round(disbursementOutflowAmount);

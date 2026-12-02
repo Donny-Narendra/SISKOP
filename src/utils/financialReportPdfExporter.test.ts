@@ -234,4 +234,55 @@ describe('financialReportPdfExporter', () => {
     expect(allTexts).toContain('RINGKASAN ARUS KAS PERIODE');
     expect(allTexts).toContain('RINGKASAN ESTIMASI SHU BERJALAN');
   });
+
+  it('renders Mutasi Arus Kas Terperinci table with consolidated top-up rows when cashFlowTransactions is passed', () => {
+    const neraca = makeBalancedNeraca();
+    exportFinancialReportPdf({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      unitLabel: 'Semua Unit',
+      balancedNeraca: neraca,
+      cashFlowSummary: {
+        openingBalance: 0,
+        inflowTotal: 6_500_000,
+        outflowTotal: 10_000_000,
+        closingBalance: -3_500_000,
+      },
+      cashFlowTransactions: [
+        {
+          tanggal: '02/12/2026',
+          referensi: 'CF-TOPUP1',
+          deskripsi:
+            'Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001 • 79060276 - ANWARUL MUSTOFA (13 Termin: Bln ke-2 s/d ke-14)',
+          kategori: 'Pelunasan Top-Up',
+          kas_masuk: 6_500_000,
+          kas_keluar: 0,
+          saldo_berjalan: 6_500_000,
+        },
+        {
+          tanggal: '02/12/2026',
+          referensi: 'CF-DISB1',
+          deskripsi:
+            'Pencairan Pinjaman [LN2612-0001] — 79060276 - ANWARUL MUSTOFA (Tenor 20 Bln, Potong Pelunasan SALDO-AWAL-79060276-PINJAMANREGULER Rp 6.500.000)',
+          kategori: 'Pencairan Pinjaman',
+          kas_masuk: 0,
+          kas_keluar: 10_000_000,
+          saldo_berjalan: -3_500_000,
+        },
+      ],
+      autoSave: false,
+    });
+
+    const allTexts = recordedTexts.map((t) => t.text).join('\n');
+    expect(allTexts).toContain('MUTASI ARUS KAS TERPERINCI');
+    const detailTable = autoTableCalls.find(
+      (c) => Array.isArray(c.options.head) && c.options.head[0]?.[2] === 'Deskripsi'
+    );
+    expect(detailTable).toBeDefined();
+    expect(detailTable!.options.body).toHaveLength(2);
+    expect(detailTable!.options.body[0][2]).toContain(
+      'Pelunasan Pinjaman (SALDO-AWAL-79060276-PINJAMANREGULER) Potong Hutang Terbaru LN2612-0001'
+    );
+    expect(detailTable!.options.body[0][3]).toBe('Pelunasan Top-Up');
+  });
 });

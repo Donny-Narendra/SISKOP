@@ -17,12 +17,23 @@ export interface FinancialReportCashFlowPdfSummary {
   closingBalance: number;
 }
 
+export interface FinancialReportCashFlowPdfRow {
+  tanggal: string;
+  referensi: string;
+  deskripsi: string;
+  kategori: string;
+  kas_masuk: number;
+  kas_keluar: number;
+  saldo_berjalan: number;
+}
+
 export interface ExportFinancialReportPdfParams {
   startDate: string;
   endDate: string;
   unitLabel?: string;
   balancedNeraca: BalancedNeracaSummary;
   cashFlowSummary?: FinancialReportCashFlowPdfSummary | null;
+  cashFlowTransactions?: FinancialReportCashFlowPdfRow[];
   shuData?: FinancialReportShuExportData | null;
   profile?: Partial<KoperasiProfile>;
   autoSave?: boolean;
@@ -54,6 +65,7 @@ export function exportFinancialReportPdf({
   unitLabel,
   balancedNeraca,
   cashFlowSummary,
+  cashFlowTransactions,
   shuData,
   profile,
   autoSave = true,
@@ -308,6 +320,59 @@ export function exportFinancialReportPdf({
     });
 
     y = getLastAutoTableY(doc, y + 32) + 8;
+  }
+
+  // 4b. Section II-B: Mutasi Arus Kas Terperinci (optional)
+  if (cashFlowTransactions && cashFlowTransactions.length > 0) {
+    if (y > pageHeight - 50) {
+      doc.addPage();
+      y = 16;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text('MUTASI ARUS KAS TERPERINCI', margin, y);
+    y += 2.5;
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin, bottom: 16 },
+      head: [['Tanggal', 'Referensi', 'Deskripsi', 'Kategori', 'Masuk', 'Keluar', 'Saldo']],
+      body: cashFlowTransactions.map((t) => [
+        t.tanggal,
+        t.referensi,
+        t.deskripsi,
+        t.kategori,
+        t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-',
+        t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-',
+        formatRpSigned(t.saldo_berjalan),
+      ]),
+      theme: 'grid',
+      headStyles: {
+        fillColor: [15, 23, 42],
+        textColor: 255,
+        fontSize: 7.2,
+        fontStyle: 'bold',
+        cellPadding: { top: 1.5, right: 1.5, bottom: 1.5, left: 1.5 },
+      },
+      bodyStyles: {
+        fontSize: 7,
+        textColor: [15, 23, 42],
+        cellPadding: { top: 1.4, right: 1.5, bottom: 1.4, left: 1.5 },
+        overflow: 'linebreak',
+      },
+      columnStyles: {
+        0: { cellWidth: 18, halign: 'left' },
+        1: { cellWidth: 22, halign: 'left' },
+        2: { cellWidth: 54, halign: 'left' },
+        3: { cellWidth: 22, halign: 'left' },
+        4: { cellWidth: 22, halign: 'right' },
+        5: { cellWidth: 22, halign: 'right' },
+        6: { cellWidth: 22, halign: 'right' },
+      },
+    });
+
+    y = getLastAutoTableY(doc, y + 36) + 8;
   }
 
   // 5. Section III: Ringkasan Estimasi SHU Berjalan (optional)

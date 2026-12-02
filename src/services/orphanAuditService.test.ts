@@ -1341,6 +1341,13 @@ describe('orphanAuditService', () => {
     expect(insertedCashFlows).toHaveLength(0);
     expect(loanRepayments.some((r) => r.id === 'rep-legacy-lump')).toBe(false);
     expect(loanRepayments.every((r) => r.payment_method === 'Kompensasi Top-Up' && r.transaction_date === '2026-12-02')).toBe(true);
+    expect(
+      loanRepayments.every((r) =>
+        String(r.notes || '').includes(
+          'Pelunasan Pinjaman (LN2610-0002) Potong Hutang Terbaru LN2612-0002'
+        )
+      )
+    ).toBe(true);
 
     const rescanItems = analyzeOrphanRecords(
       makeEmptyDataset({ members, loans, loanSchedules, loanRepayments, cashFlows })

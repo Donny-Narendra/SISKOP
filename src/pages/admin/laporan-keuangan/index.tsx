@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import AdminLayout from '../../../components/layout/AdminLayout';
@@ -61,6 +61,11 @@ import {
   type BalancedNeracaSummary,
 } from '../../../utils/financialReportExcelExporter';
 import { exportFinancialReportPdf } from '../../../utils/financialReportPdfExporter';
+import {
+  consolidateTopupCashFlowTransactions,
+  extractTopupRelationsFromLoans,
+  type TopupLoanRelationMeta,
+} from '../../../utils/topupCashFlowGrouping';
 
 export type { BalancedNeracaSummary };
 
@@ -82,6 +87,10 @@ export interface CashFlowTransaction {
   created_at?: string;
   isOpeningRow?: boolean;
   opening_amount?: number;
+  isTopupGroup?: boolean;
+  topupOldLoanNumber?: string;
+  topupNewLoanNumber?: string;
+  subRows?: CashFlowTransaction[];
 }
 
 export interface CashFlowData {
@@ -301,6 +310,9 @@ const KATEGORI_BADGE: Record<string, { bg: string; text: string; label: string }
   setoran_simpanan: { bg: 'bg-emerald-50 border border-emerald-200', text: 'text-emerald-700', label: 'Setoran Simpanan' },
   simpanan: { bg: 'bg-blue-50', text: 'text-blue-800', label: 'Simpanan' },
   angsuran_pinjaman: { bg: 'bg-amber-50', text: 'text-amber-800', label: 'Angsuran Pinjaman' },
+  pelunasan_topup: { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Pelunasan Top-Up' },
+  PELUNASAN_TOPUP: { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Pelunasan Top-Up' },
+  'Pelunasan Top-Up': { bg: 'bg-amber-50 border border-amber-200', text: 'text-amber-800', label: 'Pelunasan Top-Up' },
   restock_supplier: { bg: 'bg-orange-50', text: 'text-orange-800', label: 'Restock Supplier' },
   pembelian_barang: { bg: 'bg-orange-50', text: 'text-orange-800', label: 'Pembelian Barang' },
   pencairan_pinjaman: { bg: 'bg-purple-50', text: 'text-purple-800', label: 'Pencairan Pinjaman' },
@@ -419,7 +431,13 @@ export function filterCashFlowTransactions(
     const rawCatMatch = String(t.kategori || '').toLowerCase().includes(normalizedQuery);
     const normCatMatch = normalizedCategoryLabel.toLowerCase().includes(normalizedQuery);
     const refIdMatch = String(t.reference_id || '').toLowerCase().includes(normalizedQuery);
-    return refMatch || descMatch || rawCatMatch || normCatMatch || refIdMatch;
+    const subRowMatch = (t.subRows ?? []).some((sub) => {
+      const subRef = String(sub.referensi || '').toLowerCase().includes(normalizedQuery);
+      const subDesc = String(sub.deskripsi || '').toLowerCase().includes(normalizedQuery);
+      const subRefId = String(sub.reference_id || '').toLowerCase().includes(normalizedQuery);
+      return subRef || subDesc || subRefId;
+    });
+    return refMatch || descMatch || rawCatMatch || normCatMatch || refIdMatch || subRowMatch;
   });
 }
 
@@ -1821,7 +1839,39 @@ export async function getCashFlowReport(
     () => enrichedPos
   );
   const dedupedEnrichedRows = deduplicateClearanceRowsInMemory(enrichedRows);
-  const sortedEnrichedRows = [...dedupedEnrichedRows].sort(compareCashFlowChronological);
+
+  let topupRelations: TopupLoanRelationMeta[] = [];
+  try {
+    const loansTable: any = supabase?.from?.('loans');
+    if (loansTable && typeof loansTable.select === 'function') {
+      const colsVariants = [
+        'id, loan_number, refinanced_loan_id, topup_settlement_amount, transaction_date, disbursed_at, created_at, notes',
+        'id, loan_number, refinanced_loan_id, transaction_date, disbursed_at, created_at, notes',
+        'id, loan_number, disbursed_at, created_at, notes',
+      ];
+      for (const cols of colsVariants) {
+        const res = await fetchAllPaginatedSafe<any>(
+          () => supabase.from('loans').select(cols),
+          1000
+        );
+        if (!res.error) {
+          topupRelations = extractTopupRelationsFromLoans(res.data || []);
+          break;
+        }
+        if (!isMissingColumnErr(res.error)) {
+          break;
+        }
+      }
+    }
+  } catch {
+    topupRelations = [];
+  }
+
+  const consolidatedEnrichedRows = consolidateTopupCashFlowTransactions(
+    dedupedEnrichedRows,
+    topupRelations
+  );
+  const sortedEnrichedRows = [...consolidatedEnrichedRows].sort(compareCashFlowChronological);
   let running = openingBalance;
   const finalTransactions = sortedEnrichedRows.map((tx) => {
     running += tx.kas_masuk - tx.kas_keluar;
@@ -2800,7 +2850,12 @@ export function getHighlightedCashFlowRowIds(
     const receiptMatches = rows.filter((r) => {
       const rRef = String(r.referensi || '').toLowerCase();
       const rDesc = String(r.deskripsi || '').toLowerCase();
-      return rRef.includes(normReceipt) || rDesc.includes(normReceipt);
+      const subMatch = (r.subRows ?? []).some(
+        (sub) =>
+          String(sub.referensi || '').toLowerCase().includes(normReceipt) ||
+          String(sub.deskripsi || '').toLowerCase().includes(normReceipt)
+      );
+      return rRef.includes(normReceipt) || rDesc.includes(normReceipt) || subMatch;
     });
     if (receiptMatches.length > 0) {
       return new Set(receiptMatches.map((r) => r.id));
@@ -2813,7 +2868,13 @@ export function getHighlightedCashFlowRowIds(
     const rRef = String(r.referensi || '').toLowerCase();
     const rDesc = String(r.deskripsi || '').toLowerCase();
     const rId = String(r.reference_id || '').toLowerCase();
-    return rRef.includes(normRef) || rDesc.includes(normRef) || rId.includes(normRef);
+    const subMatch = (r.subRows ?? []).some(
+      (sub) =>
+        String(sub.referensi || '').toLowerCase().includes(normRef) ||
+        String(sub.deskripsi || '').toLowerCase().includes(normRef) ||
+        String(sub.reference_id || '').toLowerCase().includes(normRef)
+    );
+    return rRef.includes(normRef) || rDesc.includes(normRef) || rId.includes(normRef) || subMatch;
   });
 
   if (candidates.length > 1) {
@@ -2987,6 +3048,18 @@ function LaporanKeuanganContent({
   const [selectedCashFlowRef, setSelectedCashFlowRef] = useState<CashFlowTransaction | null>(
     initialSelectedCashFlowRef ?? null
   );
+  const [expandedTopupGroupIds, setExpandedTopupGroupIds] = useState<Set<string>>(() => new Set());
+  const toggleTopupGroupExpand = useCallback((groupId: string) => {
+    setExpandedTopupGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) {
+        next.delete(groupId);
+      } else {
+        next.add(groupId);
+      }
+      return next;
+    });
+  }, []);
   const [selectedCategories, setSelectedCategories] = useState<string[]>(
     initialSelectedCategories
   );
@@ -3164,19 +3237,23 @@ function LaporanKeuanganContent({
     cashFlowData?.prePeriodOpeningBalance ?? openingCashBalance
   );
   const dedupedRawTransactions = deduplicateClearanceRowsInMemory(rawCashFlowTransactions);
-  const hadInMemoryClearanceDupes =
-    dedupedRawTransactions.length < rawCashFlowTransactions.length;
-  const cashFlowTransactions = hadInMemoryClearanceDupes
-    ? (() => {
-      let running = openingCashBalance;
-      return [...dedupedRawTransactions]
-        .sort(compareCashFlowChronological)
-        .map((tx) => {
-          running += Number(tx.kas_masuk || 0) - Number(tx.kas_keluar || 0);
-          return { ...tx, saldo_berjalan: running };
-        });
-    })()
-    : rawCashFlowTransactions;
+  const groupedRawTransactions = useMemo(
+    () => consolidateTopupCashFlowTransactions(dedupedRawTransactions),
+    [dedupedRawTransactions]
+  );
+  const hadInMemoryTransform =
+    groupedRawTransactions.length < rawCashFlowTransactions.length ||
+    groupedRawTransactions.some((tx, idx) => tx !== rawCashFlowTransactions[idx]);
+  const cashFlowTransactions = useMemo(() => {
+    if (!hadInMemoryTransform) return rawCashFlowTransactions;
+    let running = openingCashBalance;
+    return [...groupedRawTransactions]
+      .sort(compareCashFlowChronological)
+      .map((tx) => {
+        running += Number(tx.kas_masuk || 0) - Number(tx.kas_keluar || 0);
+        return { ...tx, saldo_berjalan: running };
+      });
+  }, [hadInMemoryTransform, groupedRawTransactions, rawCashFlowTransactions, openingCashBalance]);
 
   // Auto-open CashFlowReferenceModal when ?openRef=CF-... is present in URL
   useEffect(() => {
@@ -3189,9 +3266,20 @@ function LaporanKeuanganContent({
     const normalized = urlOpenRef.trim().toLowerCase();
     if (lastAutoOpenedRefRef.current === normalized) return;
 
-    const matchedTx = cashFlowTransactions.find(
-      (tx) => String(tx.referensi || '').trim().toLowerCase() === normalized
-    );
+    let matchedTx: CashFlowTransaction | undefined;
+    for (const tx of cashFlowTransactions) {
+      if (String(tx.referensi || '').trim().toLowerCase() === normalized) {
+        matchedTx = tx;
+        break;
+      }
+      const matchedSub = (tx.subRows ?? []).find(
+        (sub) => String(sub.referensi || '').trim().toLowerCase() === normalized
+      );
+      if (matchedSub) {
+        matchedTx = matchedSub;
+        break;
+      }
+    }
     if (matchedTx) {
       lastAutoOpenedRefRef.current = normalized;
       setActiveTab('cashflow');
@@ -3255,16 +3343,16 @@ function LaporanKeuanganContent({
     0
   );
   const filteredCashFlowNet = filteredCashFlowInflow - filteredCashFlowOutflow;
-  const effectiveInflowTotal = hadInMemoryClearanceDupes
+  const effectiveInflowTotal = hadInMemoryTransform
     ? cashFlowTransactions.reduce((sum, r) => sum + Number(r.kas_masuk || 0), 0)
     : (cashFlowData?.inflowTotal ?? 0);
-  const effectiveOutflowTotal = hadInMemoryClearanceDupes
+  const effectiveOutflowTotal = hadInMemoryTransform
     ? cashFlowTransactions.reduce((sum, r) => sum + Number(r.kas_keluar || 0), 0)
     : (cashFlowData?.outflowTotal ?? 0);
-  const effectiveNetCashflow = hadInMemoryClearanceDupes
+  const effectiveNetCashflow = hadInMemoryTransform
     ? effectiveInflowTotal - effectiveOutflowTotal
     : (cashFlowData?.netCashflow ?? 0);
-  const endingVaultBalance = hadInMemoryClearanceDupes
+  const endingVaultBalance = hadInMemoryTransform
     ? openingCashBalance + effectiveInflowTotal - effectiveOutflowTotal
     : (cashFlowData?.closingBalance ?? (openingCashBalance + effectiveNetCashflow));
   // public.purchases currently records cash/paid-in-full transactions only (no tempo/debt columns)
@@ -3507,6 +3595,15 @@ function LaporanKeuanganContent({
         unitLabel,
         balancedNeraca,
         cashFlowSummary,
+        cashFlowTransactions: sortedCashFlowTransactions.map((t) => ({
+          tanggal: t.tanggal,
+          referensi: t.referensi,
+          deskripsi: t.deskripsi,
+          kategori: getNormalizedCategoryLabel(t.kategori),
+          kas_masuk: t.kas_masuk,
+          kas_keluar: t.kas_keluar,
+          saldo_berjalan: t.saldo_berjalan,
+        })),
         shuData,
       });
       showToast('Laporan keuangan berhasil diunduh ke PDF', 'success');
@@ -4499,95 +4596,170 @@ function LaporanKeuanganContent({
                         )}
                       {paginatedCashFlow.map((t, i) => {
                         const isHighlighted = highlightedCashFlowIds.has(t.id);
+                        const hasSubRows = Boolean(t.isTopupGroup && t.subRows && t.subRows.length > 1);
+                        const isExpanded = hasSubRows && expandedTopupGroupIds.has(t.id);
                         return (
-                          <tr
-                            key={t.id}
-                            data-highlighted-ref={isHighlighted ? 'true' : undefined}
-                            data-opening-row={t.isOpeningRow ? 'true' : undefined}
-                            className={`border-b transition-colors ${isHighlighted
-                              ? 'border-outline-variant/10 bg-amber-50/90 ring-2 ring-amber-400/70 hover:bg-amber-100/70'
-                              : t.isOpeningRow
-                                ? 'bg-indigo-50/40 border-indigo-100 hover:bg-indigo-50/70'
-                                : `border-outline-variant/10 hover:bg-surface-container-low/50 ${i % 2 === 1 ? 'bg-[#f8fafc]' : ''}`
-                              }`}
-                          >
-                            <td className="px-4 py-3 text-on-surface-variant text-[13px] whitespace-nowrap align-top">
-                              <div>{t.tanggal}</div>
-                              {formatTimeHhMmSs(t.created_at) && (
-                                <div
-                                  data-testid="cashflow-row-time"
-                                  className="text-[11px] font-mono text-slate-400 leading-tight mt-0.5"
-                                >
-                                  {formatTimeHhMmSs(t.created_at)}
-                                </div>
-                              )}
-                              {t.transaction_date &&
-                                t.created_at &&
-                                extractValidYmd(t.created_at) &&
-                                extractValidYmd(t.created_at) !== t.transaction_date && (
-                                  <div className="text-[10px] text-slate-400 leading-tight mt-0.5">
-                                    Input: {formatDateDdMmYyyy(t.created_at)}
+                          <Fragment key={t.id}>
+                            <tr
+                              data-highlighted-ref={isHighlighted ? 'true' : undefined}
+                              data-opening-row={t.isOpeningRow ? 'true' : undefined}
+                              data-topup-group={t.isTopupGroup ? 'true' : undefined}
+                              className={`border-b transition-colors ${isHighlighted
+                                ? 'border-outline-variant/10 bg-amber-50/90 ring-2 ring-amber-400/70 hover:bg-amber-100/70'
+                                : t.isOpeningRow
+                                  ? 'bg-indigo-50/40 border-indigo-100 hover:bg-indigo-50/70'
+                                  : `border-outline-variant/10 hover:bg-surface-container-low/50 ${i % 2 === 1 ? 'bg-[#f8fafc]' : ''}`
+                                }`}
+                            >
+                              <td className="px-4 py-3 text-on-surface-variant text-[13px] whitespace-nowrap align-top">
+                                <div>{t.tanggal}</div>
+                                {formatTimeHhMmSs(t.created_at) && (
+                                  <div
+                                    data-testid="cashflow-row-time"
+                                    className="text-[11px] font-mono text-slate-400 leading-tight mt-0.5"
+                                  >
+                                    {formatTimeHhMmSs(t.created_at)}
                                   </div>
                                 )}
-                            </td>
-                            <td className="px-4 py-3 whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedCashFlowRef(t)}
-                                title="Klik untuk melihat rincian sumber buku pembantu"
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50/80 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 font-mono text-xs font-semibold hover:underline transition-colors cursor-pointer group"
-                              >
-                                <span>{t.referensi}</span>
-                                <ExternalLink className="w-3 h-3 opacity-70 group-hover:opacity-100 transition-opacity" />
-                              </button>
-                            </td>
-                            <td
-                              className="px-4 py-3 text-on-surface min-w-[260px] max-w-[440px] whitespace-normal align-top"
-                              title={t.deskripsi}
-                            >
-                              {(() => {
-                                const depositComponents = parseMemberDepositDescriptionComponents(
-                                  t.deskripsi
-                                );
-                                return (
-                                  <div className="space-y-1">
-                                    <div className="line-clamp-2 break-words text-[13px] leading-snug">
-                                      {t.deskripsi}
+                                {t.transaction_date &&
+                                  t.created_at &&
+                                  extractValidYmd(t.created_at) &&
+                                  extractValidYmd(t.created_at) !== t.transaction_date && (
+                                    <div className="text-[10px] text-slate-400 leading-tight mt-0.5">
+                                      Input: {formatDateDdMmYyyy(t.created_at)}
                                     </div>
-                                    {depositComponents.length > 0 && (
-                                      <div
-                                        data-testid="cashflow-deposit-components"
-                                        className="flex flex-wrap items-center gap-1"
-                                      >
-                                        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                          Jenis Simpanan:
-                                        </span>
-                                        {depositComponents.map((comp) => (
-                                          <span
-                                            key={comp}
-                                            className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-[10px] font-semibold leading-none"
-                                          >
-                                            {comp}
-                                          </span>
-                                        ))}
+                                  )}
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap align-top">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedCashFlowRef(
+                                        t.isTopupGroup && t.subRows?.length ? t.subRows[0] : t
+                                      )
+                                    }
+                                    title="Klik untuk melihat rincian sumber buku pembantu"
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50/80 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 font-mono text-xs font-semibold hover:underline transition-colors cursor-pointer group"
+                                  >
+                                    <span>{t.referensi}</span>
+                                    <ExternalLink className="w-3 h-3 opacity-70 group-hover:opacity-100 transition-opacity" />
+                                  </button>
+                                  {hasSubRows && t.subRows && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-semibold">
+                                      +{t.subRows.length - 1}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td
+                                className="px-4 py-3 text-on-surface min-w-[260px] max-w-[440px] whitespace-normal align-top"
+                                title={t.deskripsi}
+                              >
+                                {(() => {
+                                  const depositComponents = parseMemberDepositDescriptionComponents(
+                                    t.deskripsi
+                                  );
+                                  return (
+                                    <div className="space-y-1.5">
+                                      <div className="line-clamp-2 break-words text-[13px] leading-snug">
+                                        {t.deskripsi}
                                       </div>
-                                    )}
+                                      {hasSubRows && t.subRows && (
+                                        <div>
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleTopupGroupExpand(t.id)}
+                                            data-testid={`toggle-topup-subrows-${t.id}`}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200/80 text-[11px] font-semibold transition-colors cursor-pointer"
+                                          >
+                                            <ChevronDown
+                                              className={`w-3 h-3 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                                            />
+                                            <span>Rincian ({t.subRows.length})</span>
+                                          </button>
+                                        </div>
+                                      )}
+                                      {depositComponents.length > 0 && (
+                                        <div
+                                          data-testid="cashflow-deposit-components"
+                                          className="flex flex-wrap items-center gap-1"
+                                        >
+                                          <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                            Jenis Simpanan:
+                                          </span>
+                                          {depositComponents.map((comp) => (
+                                            <span
+                                              key={comp}
+                                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70 text-[10px] font-semibold leading-none"
+                                            >
+                                              {comp}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                              </td>
+                              <td className="px-4 py-3 align-top"><KategoriBadge kategori={t.kategori} /></td>
+                              <td className="px-4 py-3 text-[12px] text-on-surface-variant align-top">{t.unit_usaha}</td>
+                              <td className="px-4 py-3 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap align-top">
+                                {t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-'}
+                              </td>
+                              <td className="px-4 py-3 text-right font-semibold text-rose-700 tabular-nums whitespace-nowrap align-top">
+                                {t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-'}
+                              </td>
+                              <td className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap align-top ${t.saldo_berjalan >= 0 ? 'text-indigo-700' : 'text-rose-700'}`}>
+                                {formatRp(t.saldo_berjalan)}
+                              </td>
+                            </tr>
+                            {isExpanded && t.subRows && (
+                              <tr
+                                data-testid={`topup-subrows-panel-${t.id}`}
+                                className="bg-amber-50/35 border-b border-amber-200/60"
+                              >
+                                <td colSpan={8} className="px-6 py-3">
+                                  <div className="rounded-xl border border-amber-200/80 bg-white overflow-hidden">
+                                    <div className="px-3 py-1.5 bg-amber-50/70 border-b border-amber-200/70 text-[11px] font-semibold text-amber-900">
+                                      Rincian {t.subRows.length} Termin Pelunasan Top-Up ({t.topupOldLoanNumber || '-'}
+                                      {t.topupNewLoanNumber ? ` → ${t.topupNewLoanNumber}` : ''})
+                                    </div>
+                                    <table className="w-full text-xs">
+                                      <tbody>
+                                        {t.subRows.map((sub) => (
+                                          <tr
+                                            key={sub.id}
+                                            className="border-b last:border-b-0 border-slate-100 hover:bg-slate-50/70"
+                                          >
+                                            <td className="px-3 py-1.5 text-slate-500 whitespace-nowrap w-28">
+                                              {sub.tanggal}
+                                            </td>
+                                            <td className="px-3 py-1.5 whitespace-nowrap w-36">
+                                              <button
+                                                type="button"
+                                                onClick={() => setSelectedCashFlowRef(sub)}
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 font-mono text-[11px] font-semibold cursor-pointer"
+                                              >
+                                                <span>{sub.referensi}</span>
+                                                <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                                              </button>
+                                            </td>
+                                            <td className="px-3 py-1.5 text-slate-700">
+                                              {sub.deskripsi}
+                                            </td>
+                                            <td className="px-3 py-1.5 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap w-32">
+                                              {formatRp(sub.kas_masuk)}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
                                   </div>
-                                );
-                              })()}
-                            </td>
-                            <td className="px-4 py-3"><KategoriBadge kategori={t.kategori} /></td>
-                            <td className="px-4 py-3 text-[12px] text-on-surface-variant">{t.unit_usaha}</td>
-                            <td className="px-4 py-3 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
-                              {t.kas_masuk > 0 ? formatRp(t.kas_masuk) : '-'}
-                            </td>
-                            <td className="px-4 py-3 text-right font-semibold text-rose-700 tabular-nums whitespace-nowrap">
-                              {t.kas_keluar > 0 ? formatRp(t.kas_keluar) : '-'}
-                            </td>
-                            <td className={`px-4 py-3 text-right font-bold tabular-nums whitespace-nowrap ${t.saldo_berjalan >= 0 ? 'text-indigo-700' : 'text-rose-700'}`}>
-                              {formatRp(t.saldo_berjalan)}
-                            </td>
-                          </tr>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
                         );
                       })}
                     </>
