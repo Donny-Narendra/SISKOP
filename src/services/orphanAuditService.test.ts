@@ -1407,4 +1407,89 @@ describe('orphanAuditService', () => {
     expect(byId.get('sch-m-4')?.rawRecord.isTopupRollover).toBe(true);
     expect(byId.get('sch-m-4')?.rawRecord.hasCashFlow).toBe(true);
   });
+
+  it('does NOT flag cash_flow orphans on legacy netted top-up SALDO-AWAL loan backfilled with SALDO_AWAL_MIGRASI receipts (SALDO-AWAL-79060276-PINJAMANREGULER / LN2612-0001)', () => {
+    const loanNumber = 'SALDO-AWAL-79060276-PINJAMANREGULER';
+    const schedules = Array.from({ length: 14 }, (_, idx) => {
+      const period = idx + 1;
+      const month = ((11 + period) % 12) + 1;
+      const year = 2025 + Math.floor((11 + period) / 12);
+      return {
+        id: `sch-anwar-${period}`,
+        loan_id: 'loan-anwar-old',
+        period_number: period,
+        due_date: `${year}-${String(month).padStart(2, '0')}-02`,
+        target_amount: 500000,
+        paid_amount: 500000,
+        status: 'paid',
+      };
+    });
+    const repayments = schedules.map((sch) => ({
+      id: `rep-anwar-${sch.period_number}`,
+      loan_id: 'loan-anwar-old',
+      schedule_id: sch.id,
+      amount_paid: 500000,
+      payment_method: 'SALDO_AWAL_MIGRASI',
+      receipt_number: `KW-MIGRASI/${loanNumber}/B${sch.period_number}`,
+      payment_date: `${sch.due_date}T08:00:00.000Z`,
+    }));
+
+    const items = analyzeOrphanRecords(
+      makeEmptyDataset({
+        members: [{ id: 'mem-anwar', nrp: '79060276', nama: 'ANWARUL MUSTOFA', status: 'aktif' }],
+        loans: [
+          {
+            id: 'loan-anwar-old',
+            loan_number: loanNumber,
+            member_id: 'mem-anwar',
+            principal_amount: 7000000,
+            amount: 7000000,
+            status: 'paid_off',
+            disbursed_at: '2025-12-02',
+            transaction_date: '2025-12-02',
+            notes:
+              'Saldo Awal Pinjaman | [LUNAS KOMPENSASI] Dilunasi penuh s/d angsuran terakhir sebesar Rp 6.500.000 dari pencairan pinjaman baru LN2612-0001',
+          },
+          {
+            id: 'loan-anwar-new',
+            loan_number: 'LN2612-0001',
+            member_id: 'mem-anwar',
+            refinanced_loan_id: 'loan-anwar-old',
+            topup_settlement_amount: 6500000,
+            principal_amount: 10000000,
+            amount: 10000000,
+            status: 'active',
+            disbursed_at: '2026-12-02',
+            transaction_date: '2026-12-02',
+          },
+        ],
+        loanSchedules: schedules,
+        loanRepayments: repayments,
+        cashFlows: [
+          {
+            id: 'cf-anwar-b1',
+            direction: 'in',
+            amount: 500000,
+            category: 'angsuran_pinjaman',
+            reference_id: 'sch-anwar-1',
+            description: `Angsuran Pinjaman (${loanNumber}) Bln ke-1 [KW-MIGRASI/${loanNumber}/B1]`,
+            transaction_date: '2026-01-02',
+            created_at: '2026-01-02T08:00:00.000Z',
+          },
+          {
+            id: 'cf-anwar-new-out',
+            direction: 'out',
+            amount: 3500000, // 10,000,000 - 6,500,000 netted outflow
+            category: 'pencairan_pinjaman',
+            reference_id: 'loan-anwar-new',
+            description: 'Pencairan Pinjaman [LN2612-0001] — 79060276 - ANWARUL MUSTOFA (Potong Top-Up: Rp 6.500.000)',
+            transaction_date: '2026-12-02',
+            created_at: '2026-12-02T08:00:00.000Z',
+          },
+        ],
+      })
+    );
+
+    expect(items).toEqual([]);
+  });
 });

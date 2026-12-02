@@ -249,6 +249,15 @@ function extractPeriodNumberFromText(text?: string | null): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+function extractCompensationAmountFromNotes(notes?: string | null): number {
+  if (!notes) return 0;
+  const match = String(notes).match(/\[LUNAS KOMPENSASI\][^|]*?\bRp\s*([\d.,]+)/i);
+  if (!match) return 0;
+  const digits = match[1].replace(/[^\d]/g, '');
+  const parsed = Number.parseInt(digits, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 function isLoanInstallmentCashFlowRow(cf: any): boolean {
   if (!cf) return false;
   if (String(cf.direction || '').trim().toLowerCase() === 'out') return false;
@@ -1046,6 +1055,37 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
     }
   }
 
+  const cfRefIds = new Set<string>();
+  const cfLoanPeriodKeys = new Set<string>();
+  const cfReceiptCodes = new Set<string>();
+  const unperiodizedLoanCfPool = new Map<string, number>();
+
+  for (const cf of dataset.cashFlows || []) {
+    if (!isLoanInstallmentCashFlowRow(cf)) continue;
+    const refId = cf.reference_id ? String(cf.reference_id).trim() : '';
+    if (refId) cfRefIds.add(refId);
+
+    const desc = String(cf.description || '');
+    for (const rCode of extractReceiptCodes(desc)) {
+      cfReceiptCodes.add(rCode);
+    }
+
+    const periodInDesc = extractPeriodNumberFromText(desc);
+    if (periodInDesc !== null) {
+      for (const rawContractCode of extractContractCodes(desc)) {
+        const cleanContract = rawContractCode.split('/')[0];
+        if (cleanContract) {
+          cfLoanPeriodKeys.add(`${cleanContract}::${periodInDesc}`);
+        }
+      }
+    } else if (refId && loanById.has(refId)) {
+      unperiodizedLoanCfPool.set(
+        refId,
+        (unperiodizedLoanCfPool.get(refId) ?? 0) + Math.round(Number(cf.amount || 0))
+      );
+    }
+  }
+
   const topupScheduleMetaByScheduleId = new Map<
     string,
     { newLoanNumber: string; topupDate: string; hasNettedOutflow: boolean }
@@ -1104,19 +1144,23 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
       (sum, r) => sum + Math.round(Number(r?.amount_paid || 0)),
       0
     );
+    const notesCompAmount = extractCompensationAmountFromNotes(oldLoan.notes);
     const expectedSettlement =
       Math.round(Number(refinancingLoan?.topup_settlement_amount || 0)) > 0
         ? Math.round(Number(refinancingLoan?.topup_settlement_amount || 0))
-        : lumpSumAmount;
+        : lumpSumAmount > 0
+          ? lumpSumAmount
+          : notesCompAmount;
 
     const hasNettedOutflow = Boolean(
       refinancingLoan &&
         grossBase > 0 &&
-        totalOutRecorded > 0 &&
-        totalOutRecorded < grossBase - 5 &&
-        (expectedSettlement <= 0 ||
-          grossBase - totalOutRecorded >= Math.min(expectedSettlement, grossBase) - 5 ||
-          outCfs.some((cf) => String(cf?.description || '').toLowerCase().includes('potong top-up')))
+        ((totalOutRecorded > 0 &&
+          totalOutRecorded < grossBase - 5 &&
+          (expectedSettlement <= 0 ||
+            grossBase - totalOutRecorded >= Math.min(expectedSettlement, grossBase) - 5 ||
+            outCfs.some((cf) => String(cf?.description || '').toLowerCase().includes('potong top-up')))) ||
+          (totalOutRecorded === 0 && expectedSettlement >= grossBase - 5))
     );
 
     const topupPoolAmount =
@@ -1129,6 +1173,10 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
     const oldSchedules = [...(schedulesByLoanId.get(oldLoanId) ?? [])].sort(
       (a, b) => Number(b?.period_number || 0) - Number(a?.period_number || 0)
     );
+    const oldLoanNumber = String(
+      oldLoan.loan_number || `LOAN-${oldLoanId.slice(0, 8).toUpperCase()}`
+    ).trim();
+    const oldLoanNumberUpper = oldLoanNumber.toUpperCase();
 
     const topupCandidateSchedules = oldSchedules.filter((sch) => {
       if (!sch?.id) return false;
@@ -1148,10 +1196,23 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
         );
       });
       const matchedReps = directReps.length > 0 ? directReps : fallbackReps;
-      const hasNonTopupReceipt = matchedReps.some(
-        (r) => !isTopupCompensationPaymentMethod(r?.payment_method ?? r?.paymentMethod)
+
+      const hasDirectCashFlow =
+        cfRefIds.has(schId) ||
+        matchedReps.some(
+          (r) =>
+            (r?.id && cfRefIds.has(String(r.id))) ||
+            (r?.receipt_number && cfReceiptCodes.has(String(r.receipt_number).trim().toUpperCase()))
+        ) ||
+        (periodNumber > 0 && cfLoanPeriodKeys.has(`${oldLoanNumberUpper}::${periodNumber}`));
+      if (hasDirectCashFlow) return false;
+
+      const hasNonTopupNonMigrationReceipt = matchedReps.some(
+        (r) =>
+          !isTopupCompensationPaymentMethod(r?.payment_method ?? r?.paymentMethod) &&
+          !isPerPeriodMigrationRepayment(r)
       );
-      return !hasNonTopupReceipt;
+      return !hasNonTopupNonMigrationReceipt;
     });
 
     if (topupPoolAmount > 0) {
@@ -1179,37 +1240,6 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
           hasNettedOutflow,
         });
       }
-    }
-  }
-
-  const cfRefIds = new Set<string>();
-  const cfLoanPeriodKeys = new Set<string>();
-  const cfReceiptCodes = new Set<string>();
-  const unperiodizedLoanCfPool = new Map<string, number>();
-
-  for (const cf of dataset.cashFlows || []) {
-    if (!isLoanInstallmentCashFlowRow(cf)) continue;
-    const refId = cf.reference_id ? String(cf.reference_id).trim() : '';
-    if (refId) cfRefIds.add(refId);
-
-    const desc = String(cf.description || '');
-    for (const rCode of extractReceiptCodes(desc)) {
-      cfReceiptCodes.add(rCode);
-    }
-
-    const periodInDesc = extractPeriodNumberFromText(desc);
-    if (periodInDesc !== null) {
-      for (const rawContractCode of extractContractCodes(desc)) {
-        const cleanContract = rawContractCode.split('/')[0];
-        if (cleanContract) {
-          cfLoanPeriodKeys.add(`${cleanContract}::${periodInDesc}`);
-        }
-      }
-    } else if (refId && loanById.has(refId)) {
-      unperiodizedLoanCfPool.set(
-        refId,
-        (unperiodizedLoanCfPool.get(refId) ?? 0) + Math.round(Number(cf.amount || 0))
-      );
     }
   }
 
