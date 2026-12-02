@@ -1760,7 +1760,7 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 99: Pembatasan Pembayaran Simpanan Baru via "Centang Semua s/d Bulan Ini", Penghapusan Aksi Cepat Modal, dan Penguncian Checkbox Kosong pada `/admin/compliance-matrix`
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Objective:** Menyeragamkan dan mengamankan alur pencatatan pembayaran simpanan rutin pada halaman **Matriks Tracking Pembayaran Simpanan Tahunan** (`/admin/compliance-matrix`) dan modal **Buku Besar Matriks Simpanan (Checkbox Grid)** (`src/components/compliance/SavingsLedgerMatrixModal.tsx`) agar:
 1. Seluruh penambahan setoran simpanan baru/massal dilakukan terpusat melalui tombol **"Centang Semua s/d Bulan Ini"** pada toolbar utama `/admin/compliance-matrix`.
 2. Bilah aksi cepat massal (**"Centang Semua s/d Bulan Ini"** & **"Batal Centang Semua"**) di sisi kanan tab modal **Buku Besar Matriks Simpanan** dihapus, sementara ketiga tab jenis simpanan (`Simpanan Wajib`, `Simpanan Belanja`, `Simpanan Lebaran`) tetap berfungsi normal.
@@ -1769,7 +1769,7 @@ updated: 2026-10-30T20:50:00+07:00
 **Depends on:** Phase 98
 
 **Plans:**
-- [ ] Plan 99.1: Wave 1 - Hapus bilah aksi cepat modal, kunci checkbox kosong (`disabled={!isChecked}`), perbarui teks panduan pada `SavingsLedgerMatrixModal.tsx`, perbarui unit test `SavingsLedgerMatrixModal.test.tsx`, serta verifikasi `tsc --noEmit` & `npm run build`
+- [x] Plan 99.1: Wave 1 - Hapus bilah aksi cepat modal, kunci checkbox kosong (`disabled={!isChecked}`), perbarui teks panduan pada `SavingsLedgerMatrixModal.tsx`, perbarui unit test `SavingsLedgerMatrixModal.test.tsx`, serta verifikasi `tsc --noEmit` & `npm run build`
 
 **Deliverables:**
 - Pembaruan `src/components/compliance/SavingsLedgerMatrixModal.tsx` (hapus aksi cepat modal, aturan checkbox satu arah uncheck-only, pembaruan sub-label & catatan kaki)
