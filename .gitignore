@@ -22,5 +22,7 @@ node_modules/
 .vite/
 .vitest/
 
+.wrangler/
+
 # Local IDE / Gemini configuration
 .gemini/
