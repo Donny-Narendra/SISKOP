@@ -10,22 +10,15 @@ vi.mock('../../../components/layout/AdminLayout', () => ({
   ),
 }));
 
-// Mock Supabase
-vi.mock('../../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(() => ({
-      select: vi.fn(() => ({
-        eq: vi.fn(() => ({
-          or: vi.fn(() => ({
-            limit: vi.fn().mockResolvedValue({ data: [], error: null })
-          }))
-        }))
-      }))
-    })),
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'admin-001' } }, error: null })
-    }
-  }
+vi.mock('../../../contexts/AuthContext', () => ({
+  useAuth: () => ({
+    user: { id: 'admin-001', role: 'admin', full_name: 'Admin' },
+    loading: false,
+  }),
+}));
+
+vi.mock('../../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
 }));
 
 describe('PenarikanSimpanan Page with Navigation Tabs', () => {
@@ -38,7 +31,7 @@ describe('PenarikanSimpanan Page with Navigation Tabs', () => {
 
     // Header & Breadcrumb
     expect(html).toContain('Pencairan Simpanan');
-    
+
     // Tab 1: Pencairan Perorangan 3 jenis Simpanan
     expect(html).toContain('Pencairan Perorangan 3 jenis Simpanan');
 

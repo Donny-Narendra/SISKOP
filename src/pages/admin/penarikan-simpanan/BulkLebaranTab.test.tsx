@@ -3,13 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import BulkLebaranTab from './BulkLebaranTab';
 
-// Mock Supabase
-vi.mock('../../../lib/supabaseClient', () => ({
-  supabase: {
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'admin-001' } }, error: null })
-    }
-  }
+vi.mock('../../../contexts/AuthContext', () => ({
+  useAuth: () => ({
+    user: { id: 'admin-001', role: 'admin', full_name: 'Admin' },
+    loading: false,
+  }),
+}));
+
+vi.mock('../../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
 }));
 
 describe('BulkLebaranTab Component', () => {
