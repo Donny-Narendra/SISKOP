@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { apiFetch } from '../lib/apiClient';
 import {
   clearTierCache,
   buildSavingsRateResolver,
@@ -24,95 +25,131 @@ interface MockTables {
   deposit_transactions: any[];
   savings_rate_tiers: SavingsRateTier[];
   member_lebaran_rates: MemberLebaranRate[];
-  monthly_deposit_commitments: any[];
   system_settings: any[];
   loans: any[];
   loan_schedules: any[];
-  monthly_loan_commitments: any[];
-  view_member_net_savings: any[];
   koperasi_profile: any[];
 }
 
 let mockTables: MockTables;
 
-function createChainBuilder(rows: any[], singleMode = false) {
-  const filters: Array<(r: any) => boolean> = [];
-  let sortCol: string | null = null;
-  let sortAsc = true;
-  let wantSingle = singleMode;
-  let wantMaybeSingle = false;
-
-  const exec = () => {
-    let result = rows.filter((r) => filters.every((fn) => fn(r)));
-    if (sortCol) {
-      const col = sortCol;
-      result = [...result].sort((a, b) => {
-        const av = a?.[col];
-        const bv = b?.[col];
-        if (av === bv) return 0;
-        if (av == null) return sortAsc ? -1 : 1;
-        if (bv == null) return sortAsc ? 1 : -1;
-        return av < bv ? (sortAsc ? -1 : 1) : (sortAsc ? 1 : -1);
-      });
-    }
-    if (wantSingle || wantMaybeSingle) {
-      return Promise.resolve({ data: result[0] ?? null, error: null });
-    }
-    return Promise.resolve({ data: result, error: null });
-  };
-
-  const builder: any = {
-    select: vi.fn().mockReturnThis(),
-    eq: vi.fn((col: string, val: any) => {
-      filters.push((r) => r?.[col] === val);
-      return builder;
-    }),
-    neq: vi.fn((col: string, val: any) => {
-      filters.push((r) => r?.[col] !== val);
-      return builder;
-    }),
-    in: vi.fn((col: string, vals: any[]) => {
-      const set = new Set(vals || []);
-      filters.push((r) => set.has(r?.[col]));
-      return builder;
-    }),
-    gte: vi.fn((col: string, val: any) => {
-      filters.push((r) => r?.[col] >= val);
-      return builder;
-    }),
-    lte: vi.fn((col: string, val: any) => {
-      filters.push((r) => r?.[col] <= val);
-      return builder;
-    }),
-    order: vi.fn((col: string, opts?: { ascending?: boolean }) => {
-      sortCol = col;
-      sortAsc = opts?.ascending !== false;
-      return builder;
-    }),
-    range: vi.fn(() => builder),
-    limit: vi.fn(() => builder),
-    maybeSingle: vi.fn(() => {
-      wantMaybeSingle = true;
-      return exec();
-    }),
-    single: vi.fn(() => {
-      wantSingle = true;
-      return exec();
-    }),
-    then: (resolve: any, reject: any) => exec().then(resolve, reject),
-  };
-  return builder;
-}
-
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn((table: string) => {
-      const rows = (mockTables as any)?.[table] ?? [];
-      return createChainBuilder(rows);
-    }),
-    rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
+
+function installApiFetchRouter() {
+  vi.mocked(apiFetch).mockImplementation(async (rawUrl: string, options?: RequestInit) => {
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const pathname = parsedUrl.pathname;
+    const method = (options?.method || 'GET').toUpperCase();
+
+    if (pathname.startsWith('/api/members/') && method === 'GET') {
+      const memberId = decodeURIComponent(pathname.slice('/api/members/'.length));
+      const member = mockTables.anggota.find((m) => m.id === memberId) || null;
+      const deposits = mockTables.member_deposits
+        .filter((d) => d.member_id === memberId)
+        .map((d) => {
+          const dt =
+            (Array.isArray(d.deposit_types) ? d.deposit_types[0] : d.deposit_types) ||
+            mockTables.deposit_types.find((t) => t.id === d.deposit_type_id);
+          return {
+            ...d,
+            deposit_type_code: dt?.code ?? d.deposit_type_code,
+            deposit_type_name: dt?.name ?? d.deposit_type_name,
+            default_amount: dt?.default_amount ?? d.default_amount ?? 0,
+            deposit_types: dt ?? d.deposit_types,
+          };
+        });
+      return { member, deposits };
+    }
+
+    if (pathname === '/api/members' && method === 'GET') {
+      return { members: mockTables.anggota };
+    }
+
+    if (pathname === '/api/deposits/types' && method === 'GET') {
+      return { types: mockTables.deposit_types };
+    }
+
+    if (pathname === '/api/deposits' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const accounts = (
+        memberId
+          ? mockTables.member_deposits.filter((d) => d.member_id === memberId)
+          : mockTables.member_deposits
+      ).map((d) => {
+        const dt =
+          (Array.isArray(d.deposit_types) ? d.deposit_types[0] : d.deposit_types) ||
+          mockTables.deposit_types.find((t) => t.id === d.deposit_type_id);
+        return {
+          ...d,
+          deposit_type_code: dt?.code ?? d.deposit_type_code,
+          deposit_type_name: dt?.name ?? d.deposit_type_name,
+          deposit_types: dt ?? d.deposit_types,
+        };
+      });
+      const accountIds = new Set(accounts.map((a) => a.id));
+      const transactions = (
+        memberId
+          ? mockTables.deposit_transactions.filter((tx) => accountIds.has(tx.member_deposit_id))
+          : mockTables.deposit_transactions
+      ).map((tx) => {
+        const acc = mockTables.member_deposits.find((d) => d.id === tx.member_deposit_id);
+        return {
+          ...tx,
+          member_id: tx.member_id ?? acc?.member_id,
+          deposit_type_id: tx.deposit_type_id ?? acc?.deposit_type_id,
+        };
+      });
+      return {
+        accounts,
+        transactions,
+        types: mockTables.deposit_types,
+      };
+    }
+
+    if (pathname === '/api/deposits/rates' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const memberRates = memberId
+        ? mockTables.member_lebaran_rates.filter((r) => r.member_id === memberId)
+        : mockTables.member_lebaran_rates;
+      return {
+        tiers: mockTables.savings_rate_tiers,
+        memberRates,
+      };
+    }
+
+    if (pathname === '/api/deposits/lebaran-cycles' && method === 'GET') {
+      return { cycles: [] };
+    }
+
+    if (pathname === '/api/system-settings' && method === 'GET') {
+      const key = parsedUrl.searchParams.get('key') || '';
+      if (key) {
+        const found = mockTables.system_settings.find((s) => s.key === key);
+        return { key, value: found?.value ?? null, setting: found ?? null };
+      }
+      return { settings: mockTables.system_settings };
+    }
+
+    if (pathname === '/api/loans' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const loans = memberId
+        ? mockTables.loans.filter((l) => l.member_id === memberId)
+        : mockTables.loans;
+      return { loans };
+    }
+
+    if (pathname.startsWith('/api/loans/') && method === 'GET') {
+      const loanId = decodeURIComponent(pathname.slice('/api/loans/'.length));
+      const loan = mockTables.loans.find((l) => l.id === loanId) || null;
+      const schedules = mockTables.loan_schedules.filter((s) => s.loan_id === loanId);
+      return { loan, schedules, repayments: [] };
+    }
+
+    throw new Error(`Unhandled mocked apiFetch in savingsRateParity.test.ts: ${method} ${rawUrl}`);
+  });
+}
 
 function resetScenario(tiers: SavingsRateTier[], lebaranMasterDefault: number, paidLebaranNov2026: number) {
   mockTables = {
@@ -167,29 +204,11 @@ function resetScenario(tiers: SavingsRateTier[], lebaranMasterDefault: number, p
     ],
     savings_rate_tiers: tiers,
     member_lebaran_rates: [],
-    monthly_deposit_commitments: [
-      {
-        id: 'mdc-lebaran-nov',
-        member_deposit_id: 'md-lebaran',
-        member_id: 'mem-1',
-        deposit_type_id: 'dt-lebaran',
-        deposit_name: 'Simpanan Lebaran',
-        for_month: 11,
-        for_year: 2026,
-        commitment_amount: 50000, // stale DB view amount intentionally wrong
-        total_paid: paidLebaranNov2026,
-        remaining_balance: 50000 - paidLebaranNov2026,
-        status: 'belum_lunas',
-        anggota: { nama: 'Briptu Uji Lebaran', nrp: 'NRP-2026', created_at: '2026-11-01T00:00:00Z' },
-      },
-    ],
     system_settings: [
-      { key: 'initial_savings_cut_off_date', value: '2026-10-01' },
+      { key: 'initial_savings_effective_date', value: '2026-10-01' },
     ],
     loans: [],
     loan_schedules: [],
-    monthly_loan_commitments: [],
-    view_member_net_savings: [],
     koperasi_profile: [],
   };
 }
@@ -198,6 +217,7 @@ describe('Cross-Module Simpanan Lebaran Rate Parity', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearTierCache();
+    installApiFetchRouter();
   });
 
   it('Case A: prioritizes active savings_rate_tiers (300k) over master deposit_types.default_amount (200k) identically across all modules', async () => {
@@ -228,9 +248,10 @@ describe('Cross-Module Simpanan Lebaran Rate Parity', () => {
     expect(lebaranMaster?.rate_source).toBe('tier');
 
     const commitments = await getMonthlyDepositCommitments(11, 2026);
-    expect(commitments[0].commitment_amount).toBe(300000);
-    expect(commitments[0].remaining_balance).toBe(100000); // 300k - 200k paid
-    expect(commitments[0].status).toBe('belum_lunas');
+    const lebaranComm = commitments.find((c) => c.deposit_type_id === 'dt-lebaran');
+    expect(lebaranComm?.commitment_amount).toBe(300000);
+    expect(lebaranComm?.remaining_balance).toBe(100000); // 300k - 200k paid
+    expect(lebaranComm?.status).toBe('belum_lunas');
 
     // 3. /admin/compliance-matrix (getComplianceMatrixData)
     const matrix = await getComplianceMatrixData(2026);
@@ -292,9 +313,10 @@ describe('Cross-Module Simpanan Lebaran Rate Parity', () => {
     expect(lebaranMaster?.rate_source).toBe('master');
 
     const commitments = await getMonthlyDepositCommitments(11, 2026);
-    expect(commitments[0].commitment_amount).toBe(250000);
-    expect(commitments[0].remaining_balance).toBe(150000); // 250k - 100k paid
-    expect(commitments[0].status).toBe('belum_lunas');
+    const lebaranComm = commitments.find((c) => c.deposit_type_id === 'dt-lebaran');
+    expect(lebaranComm?.commitment_amount).toBe(250000);
+    expect(lebaranComm?.remaining_balance).toBe(150000); // 250k - 100k paid
+    expect(lebaranComm?.status).toBe('belum_lunas');
 
     // 3. /admin/compliance-matrix
     const matrix = await getComplianceMatrixData(2026);
@@ -453,43 +475,11 @@ describe('Cross-Module Simpanan Lebaran Rate Parity', () => {
       ],
       savings_rate_tiers: globalTiers,
       member_lebaran_rates: personalRates,
-      monthly_deposit_commitments: [
-        {
-          id: 'mdc-agus-leb',
-          member_deposit_id: 'md-agus-lebaran',
-          member_id: 'mem-agus',
-          deposit_type_id: 'dt-lebaran',
-          deposit_name: 'Simpanan Lebaran',
-          for_month: 11,
-          for_year: 2026,
-          commitment_amount: 200000,
-          total_paid: 200000,
-          remaining_balance: 0,
-          status: 'lunas',
-          anggota: { nama: 'Agus Susanto', nrp: 'NRP-AGUS', created_at: '2026-11-01T00:00:00Z' },
-        },
-        {
-          id: 'mdc-budi-leb',
-          member_deposit_id: 'md-budi-lebaran',
-          member_id: 'mem-budi',
-          deposit_type_id: 'dt-lebaran',
-          deposit_name: 'Simpanan Lebaran',
-          for_month: 11,
-          for_year: 2026,
-          commitment_amount: 200000,
-          total_paid: 200000,
-          remaining_balance: 0,
-          status: 'lunas',
-          anggota: { nama: 'Budi Saputra', nrp: 'NRP-BUDI', created_at: '2026-11-01T00:00:00Z' },
-        },
-      ],
       system_settings: [
         { key: 'initial_savings_effective_date', value: '2026-10-01' },
       ],
       loans: [],
       loan_schedules: [],
-      monthly_loan_commitments: [],
-      view_member_net_savings: [],
       koperasi_profile: [],
     };
 
@@ -511,8 +501,12 @@ describe('Cross-Module Simpanan Lebaran Rate Parity', () => {
 
     // 2. /admin/simpanan (getMonthlyDepositCommitments)
     const commitments = await getMonthlyDepositCommitments(11, 2026);
-    const agusComm = commitments.find((c) => c.member_id === 'mem-agus');
-    const budiComm = commitments.find((c) => c.member_id === 'mem-budi');
+    const agusComm = commitments.find(
+      (c) => c.member_id === 'mem-agus' && c.deposit_type_id === 'dt-lebaran'
+    );
+    const budiComm = commitments.find(
+      (c) => c.member_id === 'mem-budi' && c.deposit_type_id === 'dt-lebaran'
+    );
     expect(agusComm?.commitment_amount).toBe(400000);
     expect(agusComm?.remaining_balance).toBe(200000);
     expect(agusComm?.status).toBe('belum_lunas');
