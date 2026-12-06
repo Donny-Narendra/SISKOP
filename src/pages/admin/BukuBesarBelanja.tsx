@@ -29,7 +29,7 @@ import {
   ShoppingLedgerItem,
   SaleDetail
 } from '../../services/shoppingSavingsLedgerService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 
 interface MemberOption {
   id: string;
@@ -108,18 +108,12 @@ export default function BukuBesarBelanja() {
 
   const fetchMembers = async () => {
     try {
-      const { data, error } = await supabase
-        .from('anggota')
-        .select('id, nama, nrp')
-        .order('nama', { ascending: true });
-
-      if (error) {
-        console.warn('Gagal memuat daftar anggota:', error.message);
-        return;
-      }
+      const response = await apiFetch<{
+        members?: Array<{ id: string; nama?: string | null; nrp?: string | null }>;
+      }>('/api/members');
 
       setMembers(
-        (data || []).map(m => ({
+        (response?.members || []).map(m => ({
           id: m.id,
           nama: m.nama || 'Tanpa Nama',
           nrp: m.nrp || '-'

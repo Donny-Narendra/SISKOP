@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { formatTanggalLahir, formatTanggalLahirWithAge } from '../utils/dateUtils';
 
 export interface DepositTypeOption {
@@ -10,16 +10,15 @@ export interface DepositTypeOption {
 }
 
 export async function getWithdrawableDepositTypes(): Promise<DepositTypeOption[]> {
-  const { data, error } = await supabase
-    .from('deposit_types')
-    .select('id, code, name, can_be_withdrawn')
-    .order('name', { ascending: true });
-
-  if (error) {
+  try {
+    const response = await apiFetch<{ depositTypes?: DepositTypeOption[] }>(
+      '/api/reports/withdrawals?view=types'
+    );
+    return Array.isArray(response?.depositTypes) ? response.depositTypes : [];
+  } catch (error) {
     console.error('Error fetching deposit types for filter:', error);
     return [];
   }
-  return data || [];
 }
 
 export interface WithdrawalLedgerItem {
@@ -190,368 +189,99 @@ export function categorizeDepositType(
   return 'sukarela_lainnya';
 }
 
+interface WithdrawalApiTransactionRow {
+  id: string;
+  member_deposit_id?: string;
+  amount?: number | string | null;
+  transaction_type?: string | null;
+  transaction_date?: string | null;
+  created_at?: string | null;
+  reference_no?: string | null;
+  payment_method?: string | null;
+  description?: string | null;
+  notes?: string | null;
+  created_by?: string | null;
+  member_id?: string | null;
+  deposit_type_id?: string | null;
+  deposit_type_code?: string | null;
+  deposit_type_name?: string | null;
+  member_name?: string | null;
+  member_nama?: string | null;
+  member_nrp?: string | null;
+  tanggal_lahir?: string | null;
+  bank_name?: string | null;
+  bank_account_number?: string | null;
+  member_deposits?: any;
+}
+
+interface WithdrawalReportApiResponse {
+  depositTypes?: DepositTypeOption[];
+  transactions?: WithdrawalApiTransactionRow[];
+  activeLoansByMember?: Record<string, { count: number; totalBalance: number }>;
+}
+
 /**
  * Mengambil buku besar detail pencairan simpanan lengkap dengan deteksi pinjaman aktif (Cross-Obligation Risk Indicator).
  */
-const toLocalBoundaryIso = (dateStr: string, endOfDay: boolean): string => {
-  if (dateStr.includes('T')) return dateStr;
-  const [y, m, d] = dateStr.split('-').map(Number);
-  if (!y || !m || !d) {
-    return endOfDay ? `${dateStr}T23:59:59.999Z` : `${dateStr}T00:00:00.000Z`;
-  }
-  const dt = endOfDay
-    ? new Date(y, m - 1, d, 23, 59, 59, 999)
-    : new Date(y, m - 1, d, 0, 0, 0, 0);
-  return dt.toISOString();
-};
-
 export async function getWithdrawalDetailedLedger(filters?: WithdrawalReportFilters): Promise<WithdrawalLedgerItem[]> {
   try {
-    let query: any = supabase
-      .from('deposit_transactions')
-      .select(`
-        id,
-        amount,
-        created_at,
-        reference_no,
-        payment_method,
-        notes,
-        description,
-        created_by,
-        transaction_type,
-        member_deposit_id,
-        member_deposits (
-          id,
-          member_id,
-          deposit_type_id,
-          deposit_types (
-            id,
-            name,
-            code
-          ),
-          anggota (
-            id,
-            nama,
-            nrp,
-            tanggal_lahir,
-            bank_name,
-            bank_account_number,
-            status
-          )
-        )
-      `)
-      .order('created_at', { ascending: false });
+    const params = new URLSearchParams();
+    if (filters?.startDate && filters.startDate.trim() !== '') {
+      params.set('start_date', filters.startDate.trim());
+    }
+    if (filters?.endDate && filters.endDate.trim() !== '') {
+      params.set('end_date', filters.endDate.trim());
+    }
 
     const filterDepositCode = (filters?.depositTypeCode || '').trim().toUpperCase();
     if (filterDepositCode === 'TERMINATION') {
-      query = query.eq('transaction_type', 'termination');
-    } else if (filterDepositCode && filterDepositCode !== 'ALL') {
-      query = query.eq('transaction_type', 'withdrawal');
-    } else {
-      query = query.in('transaction_type', ['withdrawal', 'termination']);
+      params.set('transaction_type', 'termination');
     }
 
-    // Abaikan filter rentang tanggal jika filter periode 'Semua Waktu' (startDate/endDate kosong)
-    if (filters?.startDate && filters.startDate.trim() !== '') {
-      const startIso = toLocalBoundaryIso(filters.startDate.trim(), false);
-      query = query.gte('created_at', startIso);
-    }
-    if (filters?.endDate && filters.endDate.trim() !== '') {
-      const endIso = toLocalBoundaryIso(filters.endDate.trim(), true);
-      query = query.lte('created_at', endIso);
-    }
+    const qs = params.toString();
+    const url = qs ? `/api/reports/withdrawals?${qs}` : '/api/reports/withdrawals';
+    const response = await apiFetch<WithdrawalReportApiResponse>(url);
 
-    let rawTxList: any[] = [];
-    const { data: nestedData, error: txError } = await query;
-
-    if (txError) {
-      console.warn('Gagal memuat deposit_transactions withdrawal:', txError.message);
-      // Fallback: direct select on deposit_transactions
-      let fbQuery: any = supabase
-        .from('deposit_transactions')
-        .select('*');
-
-      if (filterDepositCode === 'TERMINATION') {
-        fbQuery = fbQuery.eq('transaction_type', 'termination');
-      } else if (filterDepositCode && filterDepositCode !== 'ALL') {
-        fbQuery = fbQuery.eq('transaction_type', 'withdrawal');
-      } else {
-        fbQuery = fbQuery.in('transaction_type', ['withdrawal', 'termination']);
-      }
-
-      if (filters?.startDate && filters.startDate.trim() !== '') {
-        const startIso = toLocalBoundaryIso(filters.startDate.trim(), false);
-        fbQuery = fbQuery.gte('created_at', startIso);
-      }
-      if (filters?.endDate && filters.endDate.trim() !== '') {
-        const endIso = toLocalBoundaryIso(filters.endDate.trim(), true);
-        fbQuery = fbQuery.lte('created_at', endIso);
-      }
-      if (fbQuery.order) {
-        fbQuery = fbQuery.order('created_at', { ascending: false });
-      }
-
-      const { data: fbData, error: fbErr } = await fbQuery;
-      if (fbErr) {
-        console.warn('Fallback kueri deposit_transactions juga gagal:', fbErr.message);
-        return [];
-      }
-      rawTxList = fbData || [];
-    } else {
-      rawTxList = nestedData || [];
-    }
-
-    if (!rawTxList || rawTxList.length === 0) {
+    const rawTxList = Array.isArray(response?.transactions) ? response.transactions : [];
+    if (rawTxList.length === 0) {
       return [];
     }
 
-    // Resolusi member_deposits yang belum ter-join secara lengkap
-    const unjoinedMdIds = rawTxList
-      .filter(tx => {
-        const md = Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits;
-        const mem = Array.isArray(md?.anggota) ? md.anggota[0] : md?.anggota;
-        return (!mem || !(mem.nama || mem.name)) && tx.member_deposit_id;
-      })
-      .map(tx => tx.member_deposit_id);
+    const activeLoansByMember = response?.activeLoansByMember || {};
 
-    const mdLookup = new Map<string, any>();
-    if (unjoinedMdIds.length > 0) {
-      try {
-        const { data: mdRecords } = await supabase
-          .from('member_deposits')
-          .select(`
-            id,
-            member_id,
-            deposit_type_id,
-            deposit_types (id, name, code)
-          `)
-          .in('id', Array.from(new Set(unjoinedMdIds)));
-
-        if (mdRecords) {
-          mdRecords.forEach(md => mdLookup.set(md.id, md));
-        }
-      } catch (e) {
-        console.warn('Gagal memuat unjoined member_deposits:', e);
-      }
-    }
-
-    // Ambil daftar seluruh anggota untuk lookup profil yang andal
-    let allAnggotaList: any[] = [];
-    try {
-      const { data: aList, error: aErr } = await supabase
-        .from('anggota')
-        .select('*');
-      if (aErr) {
-        console.warn('Gagal memuat allAnggotaList:', aErr.message);
-      }
-      allAnggotaList = aList || [];
-    } catch (_) {}
-
-    // Identifikasi transaksi POS untuk cross-lookup ke tabel sales (berdasarkan sale_number atau reference_no)
-    const posTxRefNos = Array.from(new Set(
-      rawTxList
-        .map(tx => (tx.reference_no || '').trim())
-        .filter(ref => ref && ref !== '-')
-    ));
-
-    const salesMemberMap = new Map<string, string>(); // sale_number / ID -> member_id
-    if (posTxRefNos.length > 0) {
-      try {
-        let salesData: any[] = [];
-        const { data: sRows, error: sErr } = await supabase
-          .from('sales')
-          .select('id, sale_number, member_id')
-          .in('sale_number', posTxRefNos);
-
-        if (!sErr && sRows && sRows.length > 0) {
-          salesData = sRows;
-        } else {
-          // Fallback tanpa filter kolom ketat
-          const { data: fbSales } = await supabase
-            .from('sales')
-            .select('*')
-            .in('sale_number', posTxRefNos);
-          if (fbSales) salesData = fbSales;
-        }
-
-        salesData.forEach((s: any) => {
-          const mId = s.member_id || (Array.isArray(s.anggota) ? s.anggota[0]?.id : s.anggota?.id);
-          const num = s.sale_number || s.invoice_number;
-          if (mId) {
-            if (num) {
-              const strNum = String(num).trim();
-              salesMemberMap.set(strNum, mId);
-              salesMemberMap.set(strNum.toUpperCase(), mId);
-              salesMemberMap.set(strNum.replace(/^INV-/, ''), mId);
-            }
-            if (s.id) {
-              salesMemberMap.set(s.id, mId);
-              salesMemberMap.set(`sale-${s.id}`, mId);
-            }
-          }
-        });
-      } catch (e) {
-        console.warn('Gagal memuat cross-lookup sales:', e);
-      }
-    }
-
-    // Ekstrak kemungkinan UUID penjualan dari keterangan atau catatan transaksi (misal: "Transaksi penjualan POS ID: <uuid>")
-    const notesSaleIds = new Set<string>();
-    rawTxList.forEach(tx => {
-      const fullNotes = `${tx.notes || ''} ${tx.description || ''}`;
-      const uuidMatch = fullNotes.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      if (uuidMatch && !salesMemberMap.has(uuidMatch[0])) {
-        notesSaleIds.add(uuidMatch[0]);
-      }
-    });
-
-    if (notesSaleIds.size > 0) {
-      try {
-        const { data: salesByIds } = await supabase
-          .from('sales')
-          .select('id, sale_number, member_id')
-          .in('id', Array.from(notesSaleIds));
-
-        (salesByIds || []).forEach((s: any) => {
-          const mId = s.member_id || (Array.isArray(s.anggota) ? s.anggota[0]?.id : s.anggota?.id);
-          if (mId) {
-            if (s.id) salesMemberMap.set(s.id, mId);
-            const num = s.sale_number || s.invoice_number;
-            if (num) {
-              salesMemberMap.set(String(num).trim(), mId);
-              salesMemberMap.set(String(num).trim().toUpperCase(), mId);
-            }
-          }
-        });
-      } catch (_) {}
-    }
-
-    // Helper pembanding ID yang tangguh (case & whitespace insensitive)
-    const matchId = (id1?: any, id2?: any): boolean => {
-      if (!id1 || !id2) return false;
-      return String(id1).trim().toLowerCase() === String(id2).trim().toLowerCase();
-    };
-
-    // Pastikan semua member_id yang ditemukan sudah ada di allAnggotaList
-    const targetMemberIds = new Set<string>();
-    rawTxList.forEach(tx => {
-      const md = (Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits) || mdLookup.get(tx.member_deposit_id);
-      if (md?.member_id) targetMemberIds.add(md.member_id);
-    });
-    salesMemberMap.forEach(mId => targetMemberIds.add(mId));
-
-    const missingMemberIds = Array.from(targetMemberIds).filter(
-      id => id && !allAnggotaList.some(a => matchId(a.id, id))
-    );
-
-    if (missingMemberIds.length > 0) {
-      try {
-        const { data: extraMembers } = await supabase
-          .from('anggota')
-          .select('*')
-          .in('id', missingMemberIds);
-        if (extraMembers) {
-          allAnggotaList.push(...extraMembers);
-        }
-      } catch (_) {}
-    }
-
-    // 1. Ekstrak data mentah transaksi dan kumpulkan member_id untuk cross-check pinjaman
-    const memberIds = new Set<string>();
     const preliminaryItems: Array<Omit<WithdrawalLedgerItem, 'has_active_loan' | 'active_loan_balance' | 'active_loan_count'>> = [];
 
     for (const tx of rawTxList) {
-      const md = (Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits) || mdLookup.get(tx.member_deposit_id);
+      const md = Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits;
       const dt = Array.isArray(md?.deposit_types) ? md.deposit_types[0] : md?.deposit_types;
-      let member = Array.isArray(md?.anggota) ? md.anggota[0] : md?.anggota;
+      const nestedMember = Array.isArray(md?.anggota) ? md.anggota[0] : md?.anggota;
 
-      // Prioritas 1: Coba cari member dari md.member_id yang terhubung di rekening simpanan
-      const effectiveMdMemberId = md?.member_id;
-      if ((!member || !(member.nama || member.name)) && effectiveMdMemberId) {
-        const matched = allAnggotaList.find(a => matchId(a.id, effectiveMdMemberId));
-        if (matched) member = matched;
-      }
-
-      // Prioritas 2: Coba cari member dari salesMemberMap berdasarkan reference_no (struk kasir POS)
-      if ((!member || !(member.nama || member.name)) && tx.reference_no) {
-        const trimmedRef = tx.reference_no.trim();
-        const mId =
-          salesMemberMap.get(trimmedRef) ||
-          salesMemberMap.get(trimmedRef.toUpperCase()) ||
-          salesMemberMap.get(trimmedRef.replace(/^INV-/, ''));
-        if (mId) {
-          const matched = allAnggotaList.find(a => matchId(a.id, mId));
-          if (matched) member = matched;
-        }
-      }
-
-      // Prioritas 3: Coba cari dari sale_id UUID di catatan (notes / description)
-      if ((!member || !(member.nama || member.name))) {
-        const fullNotes = `${tx.notes || ''} ${tx.description || ''}`;
-        const uuidMatch = fullNotes.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-        if (uuidMatch) {
-          const mId = salesMemberMap.get(uuidMatch[0]);
-          if (mId) {
-            const matched = allAnggotaList.find(a => matchId(a.id, mId));
-            if (matched) member = matched;
-          }
-        }
-      }
-
-      // Prioritas 4: Direct single query ke sales jika reference_no ada
-      if ((!member || !(member.nama || member.name)) && tx.reference_no && tx.reference_no !== '-') {
-        try {
-          const { data: sDirect } = await supabase
-            .from('sales')
-            .select('id, sale_number, member_id')
-            .eq('sale_number', tx.reference_no.trim())
-            .maybeSingle();
-
-          if (sDirect?.member_id) {
-            let matched = allAnggotaList.find(a => matchId(a.id, sDirect.member_id));
-            if (!matched) {
-              const { data: dMem } = await supabase
-                .from('anggota')
-                .select('*')
-                .eq('id', sDirect.member_id)
-                .maybeSingle();
-              if (dMem) {
-                matched = dMem;
-                allAnggotaList.push(dMem);
-              }
-            }
-            if (matched) member = matched;
-          }
-        } catch (_) {}
-      }
-
-      // Prioritas 5: Cek kecocokan nama atau nrp dari deskripsi / catatan transaksi
-      if ((!member || !(member.nama || member.name)) && allAnggotaList.length > 0) {
-        const descText = `${tx.description || ''} ${tx.notes || ''}`.toLowerCase();
-        member = allAnggotaList.find(a =>
-          (a.nama && descText.includes(a.nama.toLowerCase())) ||
-          (a.name && descText.includes(a.name.toLowerCase())) ||
-          (a.nrp && descText.includes(a.nrp.toLowerCase()))
-        );
-      }
-
-      const memberId = member?.id || md?.member_id || '';
-      if (memberId) {
-        memberIds.add(memberId);
-      }
+      const memberId = tx.member_id || nestedMember?.id || md?.member_id || '';
+      const rawDtCode = tx.deposit_type_code || dt?.code || undefined;
+      const rawDtName = tx.deposit_type_name || dt?.name || undefined;
+      const rawDtId = tx.deposit_type_id || dt?.id || md?.deposit_type_id || '';
 
       // Deteksi terminasi, simpanan lebaran & belanja secara fleksibel dan akurat
       const txType = (tx.transaction_type || '').toLowerCase();
+      const notesStr = tx.notes || '';
+      const descStr = tx.description || '';
       const isTerminationTx = txType === 'termination' ||
-        (tx.notes || '').toLowerCase().includes('terminasi') ||
-        (tx.notes || '').toLowerCase().includes('kliring') ||
-        (tx.description || '').toLowerCase().includes('terminasi') ||
-        (tx.description || '').toLowerCase().includes('kliring');
+        notesStr.toLowerCase().includes('terminasi') ||
+        notesStr.toLowerCase().includes('kliring') ||
+        descStr.toLowerCase().includes('terminasi') ||
+        descStr.toLowerCase().includes('kliring');
 
-      const lebaranCheck = isLebaran(dt?.code, dt?.name, tx.description, tx.notes);
-      const belanjaCheck = isBelanja(dt?.code, dt?.name, tx.description, tx.notes, tx.payment_method, tx.reference_no);
+      const lebaranCheck = isLebaran(rawDtCode, rawDtName, descStr, notesStr);
+      const belanjaCheck = isBelanja(
+        rawDtCode,
+        rawDtName,
+        descStr,
+        notesStr,
+        tx.payment_method ?? undefined,
+        tx.reference_no ?? undefined
+      );
 
-      let resolvedCode = dt?.code;
+      let resolvedCode = rawDtCode;
       if (!resolvedCode) {
         if (isTerminationTx) resolvedCode = 'TERMINATION';
         else if (lebaranCheck) resolvedCode = 'LEBARAN';
@@ -559,23 +289,33 @@ export async function getWithdrawalDetailedLedger(filters?: WithdrawalReportFilt
         else resolvedCode = 'LAINNYA';
       }
 
-      let resolvedName = dt?.name;
+      let resolvedName = rawDtName;
       if (!resolvedName) {
         if (isTerminationTx) resolvedName = 'Kliring Penutupan Keanggotaan';
         else if (lebaranCheck) resolvedName = 'Simpanan Lebaran';
         else if (belanjaCheck) resolvedName = 'Simpanan Belanja Bulanan';
         else resolvedName = 'Simpanan Lainnya';
-      } else {
-        if (belanjaCheck && (resolvedName.toLowerCase() === 'simpanan belanja' || resolvedCode === 'BELANJA')) {
-          resolvedName = 'Simpanan Belanja Bulanan';
-        }
+      } else if (belanjaCheck && (resolvedName.toLowerCase() === 'simpanan belanja' || resolvedCode === 'BELANJA')) {
+        resolvedName = 'Simpanan Belanja Bulanan';
       }
 
-      const memberName = member?.nama || member?.name || 'Anggota Tidak Dikenal';
-      const memberNrp = member?.nrp || '-';
-      const memberTanggalLahir = member?.tanggal_lahir ?? null;
-      const bankName = member?.bank_name || '-';
-      const bankAccountNumber = member?.bank_account_number || '-';
+      const memberName =
+        tx.member_name ||
+        tx.member_nama ||
+        nestedMember?.nama ||
+        nestedMember?.name ||
+        'Anggota Tidak Dikenal';
+      const memberNrp = tx.member_nrp || nestedMember?.nrp || '-';
+      const memberTanggalLahir = tx.tanggal_lahir ?? nestedMember?.tanggal_lahir ?? null;
+      const bankName = tx.bank_name || nestedMember?.bank_name || '-';
+      const bankAccountNumber = tx.bank_account_number || nestedMember?.bank_account_number || '-';
+
+      const rawTxDate = (tx.transaction_date || '').trim();
+      const rawCreatedAt = (tx.created_at || '').trim();
+      const effectiveTransactionDate =
+        rawTxDate && rawCreatedAt && rawCreatedAt.slice(0, 10) === rawTxDate.slice(0, 10)
+          ? rawCreatedAt
+          : rawTxDate || rawCreatedAt || new Date().toISOString();
 
       preliminaryItems.push({
         id: tx.id,
@@ -585,11 +325,11 @@ export async function getWithdrawalDetailedLedger(filters?: WithdrawalReportFilt
         tanggal_lahir: memberTanggalLahir,
         bank_name: bankName,
         bank_account_number: bankAccountNumber,
-        deposit_type_id: dt?.id || md?.deposit_type_id || '',
+        deposit_type_id: rawDtId,
         deposit_type_code: resolvedCode,
         deposit_type_name: resolvedName,
         amount: sanitizeNumber(tx.amount, 0),
-        transaction_date: tx.created_at || new Date().toISOString(),
+        transaction_date: effectiveTransactionDate,
         reference_no: tx.reference_no || '-',
         payment_method: tx.payment_method || 'tunai',
         notes: tx.notes || tx.description || '-',
@@ -598,64 +338,21 @@ export async function getWithdrawalDetailedLedger(filters?: WithdrawalReportFilt
       });
     }
 
-    // 2. Cross-referencing pinjaman aktif dari tabel loans
-    interface MemberLoanObligation {
-      count: number;
-      totalBalance: number;
-    }
-    const memberLoanMap = new Map<string, MemberLoanObligation>();
-
-    if (memberIds.size > 0) {
-      try {
-        const { data: loansData, error: loansError } = await supabase
-          .from('loans')
-          .select(`
-            id,
-            member_id,
-            amount,
-            status,
-            loan_repayments (
-              amount_paid
-            )
-          `)
-          .in('member_id', Array.from(memberIds))
-          .in('status', ['approved', 'active']);
-
-        if (!loansError && loansData) {
-          for (const loan of loansData) {
-            const repayments = Array.isArray(loan.loan_repayments) ? loan.loan_repayments : [];
-            const totalPaid = repayments.reduce((sum: number, r: any) => sum + sanitizeNumber(r?.amount_paid, 0), 0);
-            const remaining = Math.max(0, sanitizeNumber(loan.amount, 0) - totalPaid);
-
-            if (remaining > 0) {
-              const current = memberLoanMap.get(loan.member_id) || { count: 0, totalBalance: 0 };
-              memberLoanMap.set(loan.member_id, {
-                count: current.count + 1,
-                totalBalance: current.totalBalance + remaining
-              });
-            }
-          }
-        } else if (loansError) {
-          console.warn('Gagal memuat pinjaman aktif untuk verifikasi kewajiban:', loansError.message);
-        }
-      } catch (err: any) {
-        console.warn('Exception saat kueri loans:', err?.message || err);
-      }
-    }
-
-    // 3. Gabungkan data pencairan dengan status pinjaman aktif
+    // Gabungkan data pencairan dengan status pinjaman aktif
     let items: WithdrawalLedgerItem[] = preliminaryItems.map(item => {
-      const loanInfo = memberLoanMap.get(item.member_id);
-      const hasActiveLoan = !!loanInfo && loanInfo.count > 0 && loanInfo.totalBalance > 0;
+      const loanInfo = item.member_id ? activeLoansByMember[item.member_id] : undefined;
+      const loanCount = sanitizeNumber(loanInfo?.count, 0);
+      const loanBalance = sanitizeNumber(loanInfo?.totalBalance, 0);
+      const hasActiveLoan = loanCount > 0 && loanBalance > 0;
       return {
         ...item,
         has_active_loan: hasActiveLoan,
-        active_loan_balance: loanInfo?.totalBalance || 0,
-        active_loan_count: loanInfo?.count || 0
+        active_loan_balance: loanBalance,
+        active_loan_count: loanCount
       };
     });
 
-    // 4. Terapkan filter lanjutan di memori (depositTypeCode, paymentMethod, hasActiveLoanOnly, searchQuery)
+    // Terapkan filter lanjutan di memori (depositTypeCode, paymentMethod, hasActiveLoanOnly, searchQuery)
     if (filters?.depositTypeCode && filters.depositTypeCode !== 'all') {
       const target = filters.depositTypeCode.toLowerCase().trim();
       items = items.filter(i => {
