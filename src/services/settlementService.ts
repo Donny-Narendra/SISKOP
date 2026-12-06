@@ -176,7 +176,7 @@ export const settlementService = {
     return res?.logs ?? [];
   },
 
-  // --- Backward-compatibility helper wrappers (no direct Supabase queries) ---
+  // --- Backward-compatibility helper wrappers (delegated to D1 /api/settlements) ---
 
   async _getManualDepositSettlement(memberId: string): Promise<DepositSettlementDetail[]> {
     const summary = await this.getSettlementByMember(memberId);

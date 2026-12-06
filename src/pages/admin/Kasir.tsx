@@ -16,7 +16,7 @@ export default function Kasir() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [lastTransaction, setLastTransaction] = useState<TransactionData | null>(null);
 
-  // Supabase Products state
+  // Products state (Cloudflare D1)
   const [products, setProducts] = useState<Produk[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAutocomplete, setShowAutocomplete] = useState(false);

@@ -1,5 +1,5 @@
 // File: src/types/loan.ts
-// Kontrak tipe data untuk RPC Transaksi Atomic Pinjaman Supabase
+// Kontrak tipe data untuk Transaksi Atomic Pinjaman Cloudflare D1
 
 export interface ApproveLoanRpcPayload {
   p_loan_id: string;
