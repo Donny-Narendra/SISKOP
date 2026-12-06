@@ -15,13 +15,16 @@ import {
   MemberNetSavings,
   parseCutoffDateInfo,
 } from './complianceService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
+import { clearTierCache } from './savingsRateService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
-}));
+vi.mock('../lib/apiClient', async () => {
+  const actual = await vi.importActual<typeof import('../lib/apiClient')>('../lib/apiClient');
+  return {
+    ...actual,
+    apiFetch: vi.fn(),
+  };
+});
 
 describe('complianceService - getSavingsComplianceAvailableYears', () => {
   const fixedRefDate = new Date(2026, 5, 15); // June 15, 2026 (currentYear: 2026, currentMonth: 5)
@@ -34,15 +37,17 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
   });
 
-  const setupSupabaseMock = ({
+  const setupApiMock = ({
     depositTypes = mockDepositTypes,
     depositTypesError = null,
     members = [],
     membersError = null,
     transactions = [],
     transactionsError = null,
+    cutoffDate = null,
   }: {
     depositTypes?: any[] | null;
     depositTypesError?: any;
@@ -50,37 +55,26 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
     membersError?: any;
     transactions?: any[] | null;
     transactionsError?: any;
+    cutoffDate?: string | null;
   }) => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        if (depositTypesError) throw new Error(depositTypesError.message || 'Deposit types error');
+        if (transactionsError) throw new Error(transactionsError.message || 'Transactions error');
         return {
-          select: vi.fn().mockResolvedValue({
-            data: depositTypes,
-            error: depositTypesError,
-          }),
+          types: depositTypes || [],
+          accounts: [],
+          transactions: transactions || [],
         };
       }
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: members,
-              error: membersError,
-            }),
-          }),
-        };
+      if (url.startsWith('/api/members')) {
+        if (membersError) throw new Error(membersError.message || 'Members error');
+        return { members: members || [] };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: transactions,
-            error: transactionsError,
-          }),
-        };
+      if (url.startsWith('/api/system-settings')) {
+        return cutoffDate ? { key: 'initial_savings_effective_date', value: cutoffDate } : {};
       }
-      return {
-        select: vi.fn().mockResolvedValue({ data: [], error: null }),
-      };
+      return {};
     });
   };
 
@@ -147,7 +141,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       });
     }
 
-    setupSupabaseMock({ members, transactions: txs });
+    setupApiMock({ members, transactions: txs });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     expect(years).toEqual([2026]);
@@ -168,7 +162,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       },
     ];
 
-    setupSupabaseMock({ members, transactions: txs });
+    setupApiMock({ members, transactions: txs });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     expect(years).toEqual([2026, 2025, 2024, 2023]);
@@ -231,7 +225,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       });
     }
 
-    setupSupabaseMock({ members, transactions: txs });
+    setupApiMock({ members, transactions: txs });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     expect(years).toEqual([2026, 2025, 2024]);
@@ -276,7 +270,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       });
     }
 
-    setupSupabaseMock({ members, transactions: txs });
+    setupApiMock({ members, transactions: txs });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     expect(years).toEqual([2026, 2025]);
@@ -332,7 +326,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       });
     }
 
-    setupSupabaseMock({ members, transactions: txs });
+    setupApiMock({ members, transactions: txs });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     // Oldest year shifts forward directly to currentYear [2026]
@@ -341,7 +335,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
 
   describe('Kasus 6: Graceful fallback mengembalikan [currentYear] saat terjadi error jaringan/kueri database', () => {
     it('mengembalikan [currentYear] saat kueri deposit_types error', async () => {
-      setupSupabaseMock({
+      setupApiMock({
         depositTypesError: { message: 'Database query timeout' },
       });
 
@@ -350,7 +344,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
     });
 
     it('mengembalikan [currentYear] saat kueri anggota error', async () => {
-      setupSupabaseMock({
+      setupApiMock({
         membersError: { message: 'Connection refused' },
       });
 
@@ -359,7 +353,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
     });
 
     it('mengembalikan [currentYear] saat kueri deposit_transactions error', async () => {
-      setupSupabaseMock({
+      setupApiMock({
         members: [{ id: 'm-1', nama: 'Test', status: 'aktif' }],
         transactionsError: { message: 'Table locked' },
       });
@@ -369,7 +363,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
     });
 
     it('mengembalikan [currentYear] saat tidak ada anggota aktif', async () => {
-      setupSupabaseMock({
+      setupApiMock({
         members: [],
       });
 
@@ -378,7 +372,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
     });
 
     it('mengembalikan [currentYear] saat terjadi exception runtime', async () => {
-      (supabase.from as any).mockImplementation(() => {
+      vi.mocked(apiFetch).mockImplementation(() => {
         throw new Error('Fatal network crash');
       });
 
@@ -400,33 +394,10 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDepositTypes, error: null }) };
-      }
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({ data: members, error: null }),
-          }),
-        };
-      }
-      if (table === 'deposit_transactions') {
-        return { select: vi.fn().mockResolvedValue({ data: txs, error: null }) };
-      }
-      if (table === 'system_settings') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              maybeSingle: vi.fn().mockResolvedValue({
-                data: { key: 'initial_savings_effective_date', value: '2026-10-10' },
-                error: null,
-              }),
-            }),
-          }),
-        };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    setupApiMock({
+      members,
+      transactions: txs,
+      cutoffDate: '2026-10-10',
     });
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
@@ -472,7 +443,7 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
       { id: 'dt-lebaran', name: 'Simpanan Hari Raya', code: 'SL', default_amount: 50000 },
     ];
 
-    it('mengambil master anggota dari tabel public.anggota (BUKAN members) dan menyertakan ke-4 anggota aktif di 2026', async () => {
+    it('mengambil master anggota dari endpoint /api/members dan menyertakan ke-4 anggota aktif di 2026', async () => {
       const mockMembers = [
         { id: 'm-1', nrp: 'NRP001', nama: 'Yanto Santoso', membership_status: 'ACTIVE', tgl_awal_anggota: '2023-01-01', created_at: '2023-01-01T00:00:00Z' },
         { id: 'm-2', nrp: 'NRP002', nama: 'Agus Susanto', membership_status: 'ACTIVE', tgl_awal_anggota: '2024-05-10', created_at: '2024-05-10T00:00:00Z' },
@@ -481,41 +452,29 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         { id: 'm-5', nrp: 'NRP005', nama: 'Budi Resigned', membership_status: 'RESIGNED', tgl_awal_anggota: '2023-01-01', created_at: '2023-01-01T00:00:00Z' },
       ];
 
-      const fromCalls: string[] = [];
+      const apiUrls: string[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        fromCalls.push(table);
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        apiUrls.push(url);
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-              eq: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          // Transaksi kosong di 2026 untuk menguji LEFT JOIN non-eliminasi
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null }),
-        };
+        if (url.startsWith('/api/system-settings')) {
+          return {};
+        }
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
 
-      // Pastikan tabel anggota dipanggil dan members TIDAK dipanggil
-      expect(fromCalls).toContain('anggota');
-      expect(fromCalls).not.toContain('members');
+      // Pastikan endpoint /api/members dipanggil
+      expect(apiUrls.some((u) => u.startsWith('/api/members'))).toBe(true);
 
       // Pastikan ada tepat 4 anggota aktif (Budi Resigned tereksklusi)
       expect(result.rows).toHaveLength(4);
@@ -537,25 +496,17 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         { id: 'm-1', nrp: 'NRP001', nama: 'Yanto Santoso', membership_status: 'ACTIVE', created_at: '2023-01-01T00:00:00Z' },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -607,37 +558,28 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         }
       });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: paidTxs };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return {
-            select: vi.fn().mockReturnValue(chainObj),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: paidTxs, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
 
-      // Seluruh 4 anggota tetap tampil meskipun tidak ada yang menunggak
+      // Seluruh 4 anggota tetap tampil terurut abjad meskipun tidak ada yang menunggak
       expect(result.rows).toHaveLength(4);
       expect(result.rows.map((r) => r.nama)).toEqual([
-        'Yanto Santoso',
         'Agus Susanto',
-        'Mulyono Santoso',
         'Joko Arifin',
+        'Mulyono Santoso',
+        'Yanto Santoso',
       ]);
       // Semua anggota memiliki kepatuhan 100%
       result.rows.forEach((row) => {
@@ -701,24 +643,17 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         });
       }
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: yantoTxs };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: yantoTxs, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2025);
@@ -812,24 +747,17 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: transactions, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2025);
@@ -908,24 +836,17 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         });
       }
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes2024, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes2024, accounts: [], transactions: hendraTxs };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: hendraMember, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: hendraMember };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: hendraTxs, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2024);
@@ -1006,48 +927,30 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         member_deposits: { member_id: 'm-agus-1', deposit_type_id: 'dt-wajib' },
       });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
-        }
-        if (table === 'savings_rate_tiers') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({ data: agusTiers, error: null }),
-              }),
-            }),
+            types: mockDTypes,
+            accounts: [
+              {
+                id: 'md-agus-wajib',
+                member_id: 'm-agus-1',
+                deposit_type_id: 'dt-wajib',
+                deposit_type_code: 'WAJIB',
+                deposit_type_name: 'Simpanan Wajib',
+                balance: 10200000,
+              },
+            ],
+            transactions,
           };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: agusMember, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: agusMember };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: transactions, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: agusTiers, memberRates: [] };
         }
-        if (table === 'view_member_net_savings') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  member_id: 'm-agus-1',
-                  deposit_type_code: 'WAJIB',
-                  deposit_type_name: 'Simpanan Wajib',
-                  net_cash_balance: 10200000,
-                },
-              ],
-              error: null,
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -1127,48 +1030,30 @@ describe('complianceService - getSavingsComplianceAvailableYears', () => {
         member_deposits: { member_id: 'm-agus-1', deposit_type_id: 'dt-wajib' },
       });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
-        }
-        if (table === 'savings_rate_tiers') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({ data: agusTiers, error: null }),
-              }),
-            }),
+            types: mockDTypes,
+            accounts: [
+              {
+                id: 'md-agus-wajib',
+                member_id: 'm-agus-1',
+                deposit_type_id: 'dt-wajib',
+                deposit_type_code: 'WAJIB',
+                deposit_type_name: 'Simpanan Wajib',
+                balance: 10410000,
+              },
+            ],
+            transactions,
           };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: agusMember, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: agusMember };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: transactions, error: null })),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: agusTiers, memberRates: [] };
         }
-        if (table === 'view_member_net_savings') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  member_id: 'm-agus-1',
-                  deposit_type_code: 'WAJIB',
-                  deposit_type_name: 'Simpanan Wajib',
-                  net_cash_balance: 10410000,
-                },
-              ],
-              error: null,
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -1202,40 +1087,10 @@ describe('complianceService - importSavingsMatrixLedger', () => {
     { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Hari Raya' },
   ];
 
-  const createDeleteChain = (onDelete?: (record: any) => void) => {
-    const callRecord: any = {};
-    const chain: any = {
-      eq: vi.fn().mockImplementation((col: string, val: any) => {
-        callRecord.eqCol = col;
-        callRecord.eqVal = val;
-        return chain;
-      }),
-      or: vi.fn().mockImplementation((val: string) => {
-        callRecord.orVal = val;
-        return chain;
-      }),
-      ilike: vi.fn().mockImplementation((col: string, val: any) => {
-        callRecord.ilikeCol = col;
-        callRecord.ilikeVal = val;
-        return chain;
-      }),
-      is: vi.fn().mockImplementation((col: string, val: any) => {
-        callRecord.isCol = col;
-        callRecord.isVal = val;
-        return chain;
-      }),
-      in: vi.fn().mockImplementation((col: string, ids: string[]) => {
-        callRecord.inCol = col;
-        callRecord.inVal = ids;
-        return chain;
-      }),
-      then: (resolve: any) => {
-        if (onDelete) onDelete({ ...callRecord });
-        return Promise.resolve({ error: null }).then(resolve);
-      },
-    };
-    return chain;
-  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearTierCache();
+  });
 
   it('harus mengembalikan sukses langsung jika daftar mutasi kosong', async () => {
     const res = await importSavingsMatrixLedger('WAJIB', []);
@@ -1261,44 +1116,23 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       { id: 'tx-keep', member_deposit_id: 'md-1', description: 'Setoran Kasir POS', for_month: 2 },
     ];
 
-    const deleteCalls: Array<{ eqVal?: any; ilikeVal?: any; isVal?: any }> = [];
+    const importPayloads: any[] = [];
     const insertedTxs: any[][] = [];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }),
-        };
+    vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockTypes, accounts: mockDeposits, transactions: [] };
       }
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          }),
-        };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'member_deposits') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockDeposits, error: null }),
-            }),
-          }),
-        };
+      if (url === '/api/deposits/import' && options?.method === 'POST') {
+        const body = JSON.parse(options.body);
+        importPayloads.push(body);
+        if (Array.isArray(body.rows)) insertedTxs.push(body.rows);
+        return { success: true };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockResolvedValue({ data: mockExistingTxs, error: null }),
-          }),
-          delete: vi.fn().mockImplementation(() => createDeleteChain((rec) => deleteCalls.push(rec))),
-          insert: vi.fn().mockImplementation((batch: any[]) => {
-            insertedTxs.push(batch);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
       const mutations = [
@@ -1316,15 +1150,15 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(result.totalSuccess).toBe(2);
       expect(result.totalFailed).toBe(0);
 
-      // Verifikasi pembersihan transaksi lama secara ketat berbasis ID rekening (Strict Clean Overwrite)
-      expect(deleteCalls.length).toBe(2);
-      expect(deleteCalls.some(c => c.eqVal === 'md-1')).toBe(true);
-      expect(deleteCalls.some(c => c.eqVal === 'md-2')).toBe(true);
+      // Verifikasi mode matrix_overwrite per akun anggota ke endpoint D1 import
+      expect(importPayloads).toHaveLength(2);
+      expect(importPayloads.every((p) => p.mode === 'matrix_overwrite')).toBe(true);
+      expect(importPayloads.some((p) => p.overwrite_account_ids?.includes('md-1'))).toBe(true);
+      expect(importPayloads.some((p) => p.overwrite_account_ids?.includes('md-2'))).toBe(true);
 
       // Verifikasi mutasi baru tersimpan dengan deskripsi benar
       expect(insertedTxs.flat()).toHaveLength(4);
       expect(insertedTxs[0][0]).toMatchObject({
-        member_deposit_id: 'md-1',
         amount: 150000,
         for_month: 1,
         for_year: 2024,
@@ -1339,52 +1173,24 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       const deletedDepositIds: string[] = [];
       const insertedTxs: any[][] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: candraDeposit, transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: candraMember, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: candraMember };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: candraDeposit, error: null }),
-              }),
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (Array.isArray(body.overwrite_account_ids)) {
+            deletedDepositIds.push(...body.overwrite_account_ids);
+          }
+          if (Array.isArray(body.rows)) {
+            insertedTxs.push(body.rows);
+          }
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  // Mutasi lama centang manual ('Setoran Rutin Bulanan') & deskripsi NULL
-                  { id: 'tx-old-1', member_deposit_id: 'md-candra-sw', description: 'Setoran Rutin Bulanan', amount: 200000 },
-                  { id: 'tx-old-2', member_deposit_id: 'md-candra-sw', description: null, amount: 200000 },
-                ],
-                error: null,
-              }),
-            }),
-            delete: vi.fn().mockImplementation(() =>
-              createDeleteChain((rec) => {
-                if (rec.eqVal) deletedDepositIds.push(rec.eqVal);
-              })
-            ),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              insertedTxs.push(batch);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       // Impor mutasi baru matriks dari Excel (misal 3 bulan @ 200.000)
@@ -1410,53 +1216,22 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(totalNewAmount).toBe(600000); // 3 x 200.000 = 600.000, tidak berlipat ganda
     });
 
-    it('harus secara otomatis membuat akun member_deposits jika belum ada untuk anggota', async () => {
+    it('mengirim payload overwrite berbasis member_id ketika akun member_deposits belum tersedia', async () => {
       const mockMembers = [{ id: 'm-new', nrp: '9999', nama: 'Anggota Baru' }];
-      const createdDeposits: any[] = [];
-      const insertedTxs: any[][] = [];
+      let postedBody: any = null;
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: [], transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: [], error: null }), // belum ada
-              }),
-            }),
-            insert: vi.fn().mockImplementation((rows: any[]) => {
-              const inserted = rows.map((r, i) => ({ id: `md-new-${i + 1}`, ...r }));
-              createdDeposits.push(...inserted);
-              return {
-                select: vi.fn().mockResolvedValue({ data: inserted, error: null }),
-              };
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          postedBody = JSON.parse(options.body);
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            delete: vi.fn().mockImplementation(() => createDeleteChain()),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              insertedTxs.push(batch);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const mutations = [
@@ -1468,55 +1243,33 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(result.success).toBe(true);
       expect(result.totalMembers).toBe(1);
       expect(result.totalTransactions).toBe(1);
-      expect(createdDeposits).toHaveLength(1);
-      expect(createdDeposits[0]).toMatchObject({
-        member_id: 'm-new',
+      expect(postedBody).toMatchObject({
+        mode: 'matrix_overwrite',
         deposit_type_id: 'dt-wajib',
-        is_terminated: false,
+        deposit_type_code: 'WAJIB',
+        overwrite_member_ids: ['m-new'],
       });
-      expect(insertedTxs[0][0].member_deposit_id).toBe('md-new-1');
+      expect(postedBody.rows).toHaveLength(1);
     });
 
-    it('harus membagi chunking batch insert per 100 baris untuk volume transaksi besar', async () => {
+    it('mengirim seluruh 150 mutasi anggota ke endpoint backend D1 import untuk chunking atomik', async () => {
       const mockMembers = [{ id: 'm-1', nrp: '1001', nama: 'Budi' }];
       const mockDeposits = [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-wajib' }];
-      const batchCalls: any[][] = [];
+      const postedRows: any[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: mockDeposits, transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: mockDeposits, error: null }),
-              }),
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (Array.isArray(body.rows)) postedRows.push(...body.rows);
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            delete: vi.fn().mockImplementation(() => createDeleteChain()),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              batchCalls.push(batch);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       // Buat 150 transaksi
@@ -1534,9 +1287,7 @@ describe('complianceService - importSavingsMatrixLedger', () => {
 
       expect(result.success).toBe(true);
       expect(result.totalTransactions).toBe(150);
-      expect(batchCalls).toHaveLength(2); // 100 + 50
-      expect(batchCalls[0]).toHaveLength(100);
-      expect(batchCalls[1]).toHaveLength(50);
+      expect(postedRows).toHaveLength(150);
     });
 
     it('harus mengisolasi kegagalan per anggota dengan try-catch tanpa menghentikan anggota lain', async () => {
@@ -1549,38 +1300,21 @@ describe('complianceService - importSavingsMatrixLedger', () => {
         { id: 'md-ok', member_id: 'm-ok', deposit_type_id: 'dt-belanja' },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: mockDeposits, transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: mockDeposits, error: null }),
-              }),
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (body.overwrite_member_ids?.includes('m-fail')) {
+            throw new Error('D1 batch payload constraint error');
+          }
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            delete: vi.fn().mockImplementation(() => createDeleteChain()),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              if (batch[0]?.member_deposit_id === 'md-fail') {
-                return Promise.resolve({ error: new Error('PostgREST payload constraint error') });
-              }
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const mutations = [
@@ -1637,48 +1371,27 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       }
       expect(mutations.length).toBe(1112);
 
-      const batchInsertSizes: number[] = [];
+      const batchRowCounts: number[] = [];
       const deletedMemberDepositIds: string[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: mock29Deposits, transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mock29Members, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mock29Members };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: mock29Deposits, error: null }),
-              }),
-            }),
-            upsert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'md-upserted' }, error: null }),
-              }),
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (Array.isArray(body.overwrite_account_ids)) {
+            deletedMemberDepositIds.push(...body.overwrite_account_ids);
+          }
+          if (Array.isArray(body.rows)) {
+            batchRowCounts.push(body.rows.length);
+          }
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            delete: vi.fn().mockImplementation(() =>
-              createDeleteChain((rec) => {
-                if (rec.eqVal) deletedMemberDepositIds.push(rec.eqVal);
-              })
-            ),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              batchInsertSizes.push(batch.length);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await importSavingsMatrixLedger('WAJIB', mutations);
@@ -1689,12 +1402,8 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(result.totalSuccess).toBe(29);
       expect(result.totalFailed).toBe(0);
 
-      // Verifikasi seluruh batch insert berukuran <= 100 baris
-      expect(batchInsertSizes.length).toBeGreaterThan(0);
-      batchInsertSizes.forEach((size) => {
-        expect(size).toBeLessThanOrEqual(100);
-      });
-      const totalInsertedRows = batchInsertSizes.reduce((a, b) => a + b, 0);
+      // Verifikasi seluruh 1.112 baris mutasi terkirim lengkap tanpa limitasi 1000
+      const totalInsertedRows = batchRowCounts.reduce((a, b) => a + b, 0);
       expect(totalInsertedRows).toBe(1112);
 
       // Verifikasi pembersihan ketat seluruh akun simpanan anggota (Strict Clean Overwrite)
@@ -1703,44 +1412,29 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(deletedMemberDepositIds).toContain('md-29');
     });
 
-    it('fetchAllPaged harus mengambil seluruh data multi-halaman melewati batas 1.000 PostgREST', async () => {
+    it('fetchAllPaged mengambil seluruh 1.112 baris lewat D1 compatibility wrapper tanpa terpotong 1.000', async () => {
       // Simulasikan tabel deposit_transactions dengan 1.112 baris
       const fake1112Rows = Array.from({ length: 1112 }, (_, i) => ({ id: `row-${i + 1}` }));
-      const requestedRanges: Array<{ from: number; to: number }> = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              range: vi.fn().mockImplementation((from: number, to: number) => {
-                requestedRanges.push({ from, to });
-                const slice = fake1112Rows.slice(from, to + 1);
-                return Promise.resolve({ data: slice, error: null });
-              }),
-            }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits?view=transactions') {
+          return { transactions: fake1112Rows };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const { data, error } = await fetchAllPaged('deposit_transactions', 'id');
 
       expect(error).toBeNull();
       expect(data).toHaveLength(1112);
-      expect(requestedRanges).toEqual([
-        { from: 0, to: 999 },
-        { from: 1000, to: 1999 },
-      ]);
     });
 
     it('harus menangani kasus error jika tipe simpanan tidak ditemukan', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: [], error: null }),
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: [], accounts: [], transactions: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const mutations = [{ nrp: '1001', year: 2024, month: 1, amount: 150000 }];
@@ -1755,36 +1449,19 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       const mockDeposits = [{ id: 'md-iwan', member_id: 'm-iwan', deposit_type_id: 'dt-wajib' }];
       const insertedTxs: any[][] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockTypes, accounts: mockDeposits, transactions: [] };
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-            }),
-          };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                in: vi.fn().mockResolvedValue({ data: mockDeposits, error: null }),
-              }),
-            }),
-          };
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (Array.isArray(body.rows)) insertedTxs.push(body.rows);
+          return { success: true };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            delete: vi.fn().mockImplementation(() => createDeleteChain()),
-            insert: vi.fn().mockImplementation((batch: any[]) => {
-              insertedTxs.push(batch);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const mutations = [
@@ -1798,7 +1475,6 @@ describe('complianceService - importSavingsMatrixLedger', () => {
 
       const allInserted = insertedTxs.flat();
       expect(allInserted[0]).toMatchObject({
-        member_deposit_id: 'md-iwan',
         transaction_type: 'deposit',
         amount: 13400000,
         for_year: 2026,
@@ -1807,7 +1483,6 @@ describe('complianceService - importSavingsMatrixLedger', () => {
         created_at: '2026-03-01T00:00:00.000Z',
       });
       expect(allInserted[1]).toMatchObject({
-        member_deposit_id: 'md-iwan',
         transaction_type: 'deposit',
         amount: 200000,
         for_year: 2026,
@@ -1843,29 +1518,26 @@ describe('complianceService - importSavingsMatrixLedger', () => {
         { member_id: 'm-net-1', deposit_type_code: 'LEBARAN', deposit_type_name: 'Simpanan Hari Raya', net_cash_balance: 100000 },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      const mockAccounts = mockViewRows.map((r, idx) => ({
+        id: `acc-${idx + 1}`,
+        member_id: r.member_id,
+        deposit_type_id: r.deposit_type_code === 'WAJIB' ? 'dt-wajib' : r.deposit_type_code === 'BELANJA' ? 'dt-belanja' : 'dt-lebaran',
+        deposit_type_code: r.deposit_type_code,
+        deposit_type_name: r.deposit_type_name,
+        balance: r.net_cash_balance,
+      }));
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: mockAccounts, transactions: [] };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'view_member_net_savings') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: mockViewRows, error: null }),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: [], error: null })),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -1943,30 +1615,17 @@ describe('complianceService - importSavingsMatrixLedger', () => {
         },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'view_member_net_savings') {
-          // Simulasi view tidak tersedia / kosong sehingga memaksa fallback transaksi
-          return {
-            select: vi.fn().mockResolvedValue({ data: [], error: null }),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: transactions, error: null })),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -1992,29 +1651,17 @@ describe('complianceService - importSavingsMatrixLedger', () => {
         },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: [] };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'view_member_net_savings') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: [], error: null }),
-          };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue(Promise.resolve({ data: [], error: null })),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -2209,27 +1856,17 @@ describe('Phase 73: getComplianceMatrixData - Rolling Window & Opening Balance L
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'view_member_net_savings') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue(Promise.resolve({ data: transactions, error: null })),
-        };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData('rolling', undefined, 11);
@@ -2358,27 +1995,17 @@ describe('Phase 73: getComplianceMatrixData - Rolling Window & Opening Balance L
       }
     });
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'view_member_net_savings') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })),
-        };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData('rolling', undefined, 11);
@@ -2552,27 +2179,17 @@ describe('Phase 74: Cross-Year Rolling Window & Prior Balance Summary Engine', (
       member_deposits: { member_id: 'm-p74-1', deposit_type_id: 'dt-lebaran' },
     });
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'view_member_net_savings') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })),
-        };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData('rolling', undefined, 10);
@@ -2658,24 +2275,17 @@ describe('Phase 74: Cross-Year Rolling Window & Prior Balance Summary Engine', (
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })),
-        };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     // Panggil mode 'rolling' tanpa refMonth
@@ -2741,36 +2351,20 @@ describe('Phase 74: Cross-Year Rolling Window & Prior Balance Summary Engine', (
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'system_settings') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              maybeSingle: vi.fn().mockResolvedValue({
-                data: { key: 'initial_savings_effective_date', value: '2026-11-13' },
-                error: null,
-              }),
-            }),
-          }),
-        };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/system-settings')) {
+        return { key: 'initial_savings_effective_date', value: '2026-11-13' };
       }
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })),
-        };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData(2026);
@@ -2814,6 +2408,7 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-15T12:00:00.000Z'));
   });
@@ -2845,23 +2440,17 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
       );
     }
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: [], transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          or: vi.fn().mockReturnThis(),
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'deposit_transactions') {
-        return { select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })) };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData(2026);
@@ -2917,23 +2506,17 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
         },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits?view=all')) {
+          return { types: mockDTypes, accounts: [], transactions: txList };
         }
-        if (table === 'anggota') {
-          const chainObj: any = {
-            or: vi.fn().mockReturnThis(),
-            eq: vi.fn().mockReturnThis(),
-            lte: vi.fn().mockReturnThis(),
-            order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-          };
-          return { select: vi.fn().mockReturnValue(chainObj) };
+        if (url.startsWith('/api/members')) {
+          return { members: mockMembers };
         }
-        if (table === 'deposit_transactions') {
-          return { select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })) };
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return {};
       });
 
       const result = await getComplianceMatrixData(2026);
@@ -3021,26 +2604,26 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: mockDTypes, error: null }) };
+    const mockAccounts = partialViewRows.map((r, idx) => ({
+      id: `acc-aan-${idx + 1}`,
+      member_id: r.member_id,
+      deposit_type_id: 'dt-wajib',
+      deposit_type_code: r.deposit_type_code,
+      deposit_type_name: r.deposit_type_name,
+      balance: r.net_cash_balance,
+    }));
+
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return { types: mockDTypes, accounts: mockAccounts, transactions: txList };
       }
-      if (table === 'anggota') {
-        const chainObj: any = {
-          or: vi.fn().mockReturnThis(),
-          eq: vi.fn().mockReturnThis(),
-          lte: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({ data: mockMembers, error: null }),
-        };
-        return { select: vi.fn().mockReturnValue(chainObj) };
+      if (url.startsWith('/api/members')) {
+        return { members: mockMembers };
       }
-      if (table === 'view_member_net_savings') {
-        return { select: vi.fn().mockResolvedValue({ data: partialViewRows, error: null }) };
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
       }
-      if (table === 'deposit_transactions') {
-        return { select: vi.fn().mockReturnValue(Promise.resolve({ data: txList, error: null })) };
-      }
-      return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      return {};
     });
 
     const result = await getComplianceMatrixData(2026);

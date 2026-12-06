@@ -1,32 +1,35 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { getActivePokokTariff, payMemberPrincipalSavings } from './complianceService';
 import * as savingsRateService from './savingsRateService';
+
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
 
 describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.clearAllMocks();
+    savingsRateService.clearTierCache();
   });
 
   describe('getActivePokokTariff', () => {
     it('mengembalikan tarif dari savings_rate_tiers jika tier aktif ditemukan', async () => {
-      vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
-        if (table === 'savings_rate_tiers') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits/rates')) {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  id: 'tier-pokok-1',
-                  deposit_type_code: 'POKOK',
-                  start_year: 2024,
-                  start_month: 1,
-                  end_year: null,
-                  end_month: null,
-                  monthly_rate: 15000,
-                },
-              ],
-              error: null,
-            }),
+            tiers: [
+              {
+                id: 'tier-pokok-1',
+                deposit_type_code: 'POKOK',
+                start_year: 2024,
+                start_month: 1,
+                end_year: null,
+                end_month: null,
+                monthly_rate: 15000,
+              },
+            ],
           } as any;
         }
         return {} as any;
@@ -38,15 +41,12 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
 
     it('fallback ke default_amount di deposit_types jika tidak ada tier aktif', async () => {
       vi.spyOn(savingsRateService, 'getRateTiers').mockResolvedValue([]);
-      vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits/types') {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-1', code: 'POKOK', name: 'Simpanan Pokok', default_amount: 20000 },
-              ],
-              error: null,
-            }),
+            types: [
+              { id: 'dt-1', code: 'POKOK', name: 'Simpanan Pokok', default_amount: 20000 },
+            ],
           } as any;
         }
         return {} as any;
@@ -58,14 +58,7 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
 
     it('fallback ke default Rp 10.000 jika database kosong atau error', async () => {
       vi.spyOn(savingsRateService, 'getRateTiers').mockRejectedValue(new Error('Network error'));
-      vi.spyOn(supabase, 'from').mockImplementation(() => {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [],
-            error: new Error('Query error'),
-          }),
-        } as any;
-      });
+      vi.mocked(apiFetch).mockRejectedValue(new Error('Query error'));
 
       const tariff = await getActivePokokTariff();
       expect(tariff).toBe(10000);
@@ -84,55 +77,31 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
     });
 
     it('berhasil membuat rekening baru jika belum ada dan menyisipkan transaksi pelunasan simpanan pokok', async () => {
-      const insertedRows: any[] = [];
-      const insertedAccounts: any[] = [];
+      const postedPayloads: any[] = [];
 
-      vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/deposits?view=all')) {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' },
-              ],
-              error: null,
-            }),
+            types: [{ id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' }],
+            accounts: [],
+            transactions: [],
           } as any;
         }
-
-        if (table === 'member_deposits') {
+        if (url.startsWith('/api/registers/next')) {
+          return { code: 'KS2612-0001' } as any;
+        }
+        if (url === '/api/deposits/transactions' && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body || '{}'));
+          postedPayloads.push(payload);
           return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-                }),
-              }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              const account = { id: 'md-new-123', ...payload };
-              insertedAccounts.push(account);
-              return {
-                select: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: account, error: null }),
-                }),
-              };
-            }),
+            success: true,
+            transaction: {
+              id: 'tx-1',
+              member_deposit_id: 'md-new-123',
+              ...payload,
+            },
           } as any;
         }
-
-        if (table === 'deposit_transactions') {
-          return {
-            insert: vi.fn().mockImplementation((row: any) => {
-              insertedRows.push(row);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'tx-1', ...row }, error: null }),
-                }),
-              };
-            }),
-          } as any;
-        }
-
         return {} as any;
       });
 
@@ -144,62 +113,47 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
       });
 
       expect(res.success).toBe(true);
-      expect(insertedAccounts).toHaveLength(1);
-      expect(insertedAccounts[0].member_id).toBe('m-101');
-      expect(insertedAccounts[0].deposit_type_id).toBe('dt-pokok');
-
-      expect(insertedRows).toHaveLength(1);
-      expect(insertedRows[0].member_deposit_id).toBe('md-new-123');
-      expect(insertedRows[0].amount).toBe(10000);
-      expect(insertedRows[0].transaction_type).toBe('deposit');
-      expect(insertedRows[0].payment_method).toBe('cash');
-      expect(insertedRows[0].reference_no).toMatch(/^KS\d{4}-\d{4}$/);
-      expect(insertedRows[0].description).toBe('Pelunasan Simpanan Pokok Baru');
+      expect(postedPayloads).toHaveLength(1);
+      expect(postedPayloads[0].member_id).toBe('m-101');
+      expect(postedPayloads[0].deposit_type_id).toBe('dt-pokok');
+      expect(postedPayloads[0].amount).toBe(10000);
+      expect(postedPayloads[0].transaction_type).toBe('deposit');
+      expect(postedPayloads[0].payment_method).toBe('cash');
+      expect(postedPayloads[0].reference_no).toMatch(/^KS\d{4}-\d{4}$/);
+      expect(postedPayloads[0].description).toBe('Pelunasan Simpanan Pokok Baru');
     });
 
     it('menggunakan rekening yang sudah ada jika member_deposits telah tersedia', async () => {
-      const insertedRows: any[] = [];
+      const postedPayloads: any[] = [];
 
-      vi.spyOn(supabase, 'from').mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/deposits?view=all')) {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' },
-              ],
-              error: null,
-            }),
+            types: [{ id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' }],
+            accounts: [
+              {
+                id: 'md-existing-999',
+                member_id: 'm-102',
+                deposit_type_id: 'dt-pokok',
+              },
+            ],
+            transactions: [],
           } as any;
         }
-
-        if (table === 'member_deposits') {
+        if (url.startsWith('/api/registers/next')) {
+          return { code: 'KS2612-0002' } as any;
+        }
+        if (url === '/api/deposits/transactions' && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body || '{}'));
+          postedPayloads.push(payload);
           return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({
-                    data: { id: 'md-existing-999', member_id: 'm-102', deposit_type_id: 'dt-pokok' },
-                    error: null,
-                  }),
-                }),
-              }),
-            }),
+            success: true,
+            transaction: {
+              id: 'tx-2',
+              ...payload,
+            },
           } as any;
         }
-
-        if (table === 'deposit_transactions') {
-          return {
-            insert: vi.fn().mockImplementation((row: any) => {
-              insertedRows.push(row);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'tx-2', ...row }, error: null }),
-                }),
-              };
-            }),
-          } as any;
-        }
-
         return {} as any;
       });
 
@@ -210,11 +164,11 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
       });
 
       expect(res.success).toBe(true);
-      expect(insertedRows).toHaveLength(1);
-      expect(insertedRows[0].member_deposit_id).toBe('md-existing-999');
-      expect(insertedRows[0].amount).toBe(25000);
-      expect(insertedRows[0].payment_method).toBe('transfer');
-      expect(insertedRows[0].description).toBe('Pelunasan Simpanan Pokok Anggota');
+      expect(postedPayloads).toHaveLength(1);
+      expect(postedPayloads[0].member_deposit_id).toBe('md-existing-999');
+      expect(postedPayloads[0].amount).toBe(25000);
+      expect(postedPayloads[0].payment_method).toBe('transfer');
+      expect(postedPayloads[0].description).toBe('Pelunasan Simpanan Pokok Anggota');
     });
   });
 });

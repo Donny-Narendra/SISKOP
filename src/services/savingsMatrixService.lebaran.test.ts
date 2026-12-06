@@ -1,22 +1,37 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   isMonthSettledByCutOff,
-  getLastCompletedLebaranCutOff,
   calculateFifoAllocation,
   matchAutomaticFifo,
   reconcileSingleMemberDeposit,
   generateMonthGrid
 } from './savingsMatrixService';
-import { supabase } from '../lib/supabaseClient';
-import { SavingsRateTier } from './savingsRateService';
+import { apiFetch } from '../lib/apiClient';
+import { SavingsRateTier, clearTierCache } from './savingsRateService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: null } })
+vi.mock('../lib/apiClient', () => {
+  class ApiError extends Error {
+    status: number;
+    data?: unknown;
+    constructor(status: number, message: string, data?: unknown) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status;
+      this.data = data;
     }
   }
+  return {
+    apiFetch: vi.fn(),
+    ApiError,
+  };
+});
+
+vi.mock('./cashFlowAuditService', () => ({
+  syncMatrixDepositsToCashFlow: vi.fn().mockResolvedValue({ syncedCount: 0, skippedCount: 0 }),
+}));
+
+vi.mock('./shoppingSavingsLedgerService', () => ({
+  syncOrphanSalesToDepositLedger: vi.fn().mockResolvedValue(undefined),
 }));
 
 describe('savingsMatrixService - Lebaran Cycle Protection & Cut-Off Reconciliation', () => {
@@ -43,6 +58,7 @@ describe('savingsMatrixService - Lebaran Cycle Protection & Cut-Off Reconciliati
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
   });
 
   describe('isMonthSettledByCutOff helper', () => {
@@ -192,61 +208,36 @@ describe('savingsMatrixService - Lebaran Cycle Protection & Cut-Off Reconciliati
 
       const deletedIds: string[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'lebaran_disbursement_cycles') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/deposits/lebaran-cycles')) {
           return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({
-                      data: {
-                        id: 'cycle-2025',
-                        cycle_name: 'Idul Fitri 1446 H',
-                        cut_off_date: cutOff,
-                        status: 'COMPLETED'
-                      },
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          };
+            cycles: [
+              {
+                id: 'cycle-2025',
+                cycle_name: 'Idul Fitri 1446 H',
+                cut_off_date: cutOff,
+                status: 'COMPLETED',
+              },
+            ],
+          } as any;
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: mockMemberDeposits, error: null }),
-              in: vi.fn().mockResolvedValue({ data: mockMemberDeposits, error: null })
-            })
-          };
+        if (url.startsWith('/api/system-settings')) {
+          return { value: null } as any;
         }
-        if (table === 'deposit_transactions') {
-          return {
-            delete: vi.fn().mockReturnValue({
-              in: vi.fn().mockImplementation((col: string, ids: string[]) => {
-                deletedIds.push(...ids);
-                return Promise.resolve({ data: null, error: null });
-              }),
-              eq: vi.fn().mockReturnValue({
-                gte: vi.fn().mockReturnValue({
-                  lte: vi.fn().mockReturnValue({
-                    eq: vi.fn().mockReturnValue({
-                      neq: vi.fn().mockResolvedValue({ data: null, error: null })
-                    })
-                  })
-                }),
-                is: vi.fn().mockReturnValue({
-                  ilike: vi.fn().mockResolvedValue({ data: null, error: null })
-                }),
-                or: vi.fn().mockResolvedValue({ data: null, error: null })
-              })
-            }),
-            insert: vi.fn().mockResolvedValue({ data: [], error: null })
-          };
+        if (url === '/api/members') {
+          return { members: [{ id: memberId, created_at: '2024-01-01T00:00:00Z' }] } as any;
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        if (url === '/api/deposits/transactions' && init?.method === 'DELETE') {
+          const payload = JSON.parse(String(init.body || '{}'));
+          if (Array.isArray(payload.ids)) deletedIds.push(...payload.ids);
+          return { success: true } as any;
+        }
+        if (url === '/api/deposits/import' && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body || '{}'));
+          if (Array.isArray(payload.delete_tx_ids)) deletedIds.push(...payload.delete_tx_ids);
+          return { success: true } as any;
+        }
+        return {} as any;
       });
 
       const res = await reconcileSingleMemberDeposit(memberId, 'LEBARAN', {
@@ -323,71 +314,44 @@ describe('savingsMatrixService - Lebaran Cycle Protection & Cut-Off Reconciliati
       let insertedRows: any[] = [];
       const deletedIds: string[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'lebaran_disbursement_cycles') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/deposits/lebaran-cycles')) {
           return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({
-                      data: {
-                        id: 'cycle-2025',
-                        cycle_name: 'Idul Fitri 1446 H',
-                        cut_off_date: cutOff,
-                        status: 'COMPLETED'
-                      },
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          };
+            cycles: [
+              {
+                id: 'cycle-2025',
+                cycle_name: 'Idul Fitri 1446 H',
+                cut_off_date: cutOff,
+                status: 'COMPLETED',
+              },
+            ],
+          } as any;
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: mockMemberDeposits, error: null }),
-              in: vi.fn().mockResolvedValue({ data: mockMemberDeposits, error: null })
-            })
-          };
+        if (url.startsWith('/api/system-settings')) {
+          return { value: '2025-04-01' } as any;
         }
-        if (table === 'deposit_transactions') {
-          return {
-            delete: vi.fn().mockReturnValue({
-              in: vi.fn().mockImplementation((col: string, ids: string[]) => {
-                deletedIds.push(...ids);
-                return Promise.resolve({ data: null, error: null });
-              }),
-              eq: vi.fn().mockReturnValue({
-                gte: vi.fn().mockReturnValue({
-                  lte: vi.fn().mockReturnValue({
-                    eq: vi.fn().mockReturnValue({
-                      neq: vi.fn().mockResolvedValue({ data: null, error: null })
-                    })
-                  })
-                }),
-                is: vi.fn().mockReturnValue({
-                  ilike: vi.fn().mockResolvedValue({ data: null, error: null })
-                }),
-                or: vi.fn().mockResolvedValue({ data: null, error: null })
-              })
-            }),
-            insert: vi.fn().mockImplementation((rows: any[]) => {
-              insertedRows = rows;
-              return Promise.resolve({ data: rows, error: null });
-            })
-          };
+        if (url === '/api/members') {
+          return { members: [{ id: memberId, created_at: '2024-01-01T00:00:00Z' }] } as any;
         }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        if (url === '/api/deposits/import' && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body || '{}'));
+          if (Array.isArray(payload.delete_tx_ids)) {
+            deletedIds.push(...payload.delete_tx_ids);
+          }
+          if (Array.isArray(payload.rows)) {
+            insertedRows = payload.rows;
+          }
+          return { success: true } as any;
+        }
+        return {} as any;
       });
 
       const res = await reconcileSingleMemberDeposit(memberId, 'LEBARAN', {
         rateTiers: mockTiers,
         depTypes: [{ id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN' }],
         memberDeposits: mockMemberDeposits,
-        lastLebaranCutOffDate: cutOff
+        lastLebaranCutOffDate: cutOff,
+        initialSavingsCutOffDate: '2025-04-01',
       });
 
       expect(res.success).toBe(true);

@@ -1380,7 +1380,7 @@ export async function bulkCheckAllUpToCurrentMonth(
           } else if (typeCode !== 'LEBARAN' || !lastLebaranCutOffDate) {
             for (const t of existingTxs) {
               if (!t?.id) continue;
-              if (String(t.transaction_type || '').toLowerCase() === 'withdrawal') continue;
+              if (['withdrawal', 'pos_spend'].includes(String(t.transaction_type || '').toLowerCase())) continue;
               if (isOpeningOrMigrationDepositDescription(t.description)) continue;
               deleteTxIds.push(String(t.id));
             }
@@ -1415,6 +1415,7 @@ export async function bulkCheckAllUpToCurrentMonth(
                 ...(memberDepositId ? { member_deposit_id: memberDepositId } : {}),
                 deposit_type_id: dType.id,
                 deposit_type_code: typeCode,
+                transaction_type: 'deposit',
                 amount: rateAmount,
                 for_month: mon,
                 for_year: y,
@@ -2204,8 +2205,8 @@ export async function getSavingsDiscrepancyBreakdown(
           new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
       );
 
-    const withdrawals = accountTxs.filter(
-      (tx: any) => String(tx?.transaction_type || '').toLowerCase() === 'withdrawal'
+    const withdrawals = accountTxs.filter((tx: any) =>
+      ['withdrawal', 'pos_spend'].includes(String(tx?.transaction_type || '').toLowerCase())
     );
 
     if (withdrawals.length > 0) {
