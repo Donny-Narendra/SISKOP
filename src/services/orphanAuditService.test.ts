@@ -2,18 +2,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   analyzeOrphanRecords,
   buildOrphanScanSummary,
+  cleanupRedundantLegacySaldoAwalRepayments,
+  cleanupRedundantLegacyTopupRepayments,
   deleteOrphanRecords,
   scanAllOrphanRecords,
   syncUnreceiptedInstallments,
   type OrphanRecordItem,
   type OrphanScanDataset,
 } from './orphanAuditService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 function makeEmptyDataset(overrides: Partial<OrphanScanDataset> = {}): OrphanScanDataset {
@@ -288,55 +288,38 @@ describe('orphanAuditService', () => {
     expect(items).toHaveLength(6);
   });
 
-  it('scanAllOrphanRecords queries reference_no on deposit_transactions and returns scan summary', async () => {
-    const selectedColumnsByTable: Record<string, string[]> = {};
-
-    (supabase.from as any).mockImplementation((table: string) => ({
-      select: vi.fn((cols: string) => {
-        selectedColumnsByTable[table] = selectedColumnsByTable[table] || [];
-        selectedColumnsByTable[table].push(cols);
-        return {
-          range: vi.fn().mockResolvedValue({
-            data:
-              table === 'cash_flow'
-                ? [
-                    {
-                      id: 'afc2ce88-0000-0000-0000-000000000001',
-                      direction: 'in',
-                      amount: 500000,
-                      category: 'angsuran_pinjaman',
-                      reference_id: 'missing-loan',
-                      description: 'Angsuran 99999998',
-                      created_at: '2026-11-10T08:00:00Z',
-                    },
-                  ]
-                : [],
-            error: null,
-          }),
-        };
+  it('scanAllOrphanRecords fetches /api/audit-orphan/scan dataset and returns analyzed scan summary', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      scannedAt: '2026-11-10T09:00:00.000Z',
+      dataset: makeEmptyDataset({
+        cashFlows: [
+          {
+            id: 'afc2ce88-0000-0000-0000-000000000001',
+            direction: 'in',
+            amount: 500000,
+            category: 'angsuran_pinjaman',
+            reference_id: 'missing-loan',
+            description: 'Angsuran 99999998',
+            created_at: '2026-11-10T08:00:00Z',
+          },
+        ],
       }),
-    }));
+    });
 
     const result = await scanAllOrphanRecords();
-    expect(selectedColumnsByTable.deposit_transactions?.[0]).toContain('reference_no');
-    expect(selectedColumnsByTable.deposit_transactions?.[0]).not.toContain('reference_number');
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-orphan/scan', { method: 'GET' });
+    expect(result.scannedAt).toBe('2026-11-10T09:00:00.000Z');
     expect(result.items).toHaveLength(1);
     expect(result.items[0].referenceCode).toBe('CF-AFC2CE88');
     expect(result.summary.totalCount).toBe(1);
     expect(result.summary.cashInImpact).toBe(500000);
   });
 
-  it('deleteOrphanRecords groups deletions by sourceTable and reports deletedCount', async () => {
-    const deleteInCalls: Array<{ table: string; ids: string[] }> = [];
-
-    (supabase.from as any).mockImplementation((table: string) => ({
-      delete: vi.fn(() => ({
-        in: vi.fn(async (_col: string, ids: string[]) => {
-          deleteInCalls.push({ table, ids });
-          return { error: null };
-        }),
-      })),
-    }));
+  it('deleteOrphanRecords posts delete_orphans action to /api/audit-orphan/sync and reports deletedCount', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      deletedCount: 3,
+      errors: [],
+    });
 
     const items: OrphanRecordItem[] = [
       {
@@ -383,32 +366,39 @@ describe('orphanAuditService', () => {
     const res = await deleteOrphanRecords(items);
     expect(res.errors).toEqual([]);
     expect(res.deletedCount).toBe(3);
-    expect(deleteInCalls).toEqual([
-      { table: 'cash_flow', ids: ['cf-1', 'cf-2'] },
-      { table: 'loans', ids: ['loan-9'] },
-    ]);
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-orphan/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'delete_orphans',
+        items: [
+          { id: 'cf-1', sourceTable: 'cash_flow', anomalyType: undefined },
+          { id: 'cf-2', sourceTable: 'cash_flow', anomalyType: undefined },
+          { id: 'loan-9', sourceTable: 'loans', anomalyType: undefined },
+        ],
+      }),
+    });
   });
 
-  it('fetches >1000 rows across multiple pages via fetchAllPaginated and does not falsely flag page-2 loan_schedules (e.g. fde606c3-4205-4314-aaaf-97e907c936d6)', async () => {
+  it('handles >1000 rows from /api/audit-orphan/scan dataset without falsely flagging loan_schedules (e.g. fde606c3-4205-4314-aaaf-97e907c936d6)', async () => {
     const targetLoanId = 'fde606c3-4205-4314-aaaf-97e907c936d6';
-    const membersPage1 = Array.from({ length: 1000 }, (_, i) => ({
-      id: `mem-${i}`,
-      nrp: `8611${String(i).padStart(4, '0')}`,
-      nama: `Anggota ${i}`,
-      status: 'aktif',
-    }));
-    const membersPage2 = [
+    const members = [
+      ...Array.from({ length: 1000 }, (_, i) => ({
+        id: `mem-${i}`,
+        nrp: `8611${String(i).padStart(4, '0')}`,
+        nama: `Anggota ${i}`,
+        status: 'aktif',
+      })),
       { id: 'mem-target', nrp: '86111093', nama: 'Anggota Target', status: 'aktif' },
     ];
 
-    const loansPage1 = Array.from({ length: 1000 }, (_, i) => ({
-      id: `loan-${i}`,
-      loan_number: `LOAN-${i}`,
-      member_id: `mem-${i}`,
-      amount: 1000000,
-      status: 'active',
-    }));
-    const loansPage2 = [
+    const loans = [
+      ...Array.from({ length: 1000 }, (_, i) => ({
+        id: `loan-${i}`,
+        loan_number: `LOAN-${i}`,
+        member_id: `mem-${i}`,
+        amount: 1000000,
+        status: 'active',
+      })),
       {
         id: targetLoanId,
         loan_number: 'SALDO-AWAL-86111093-GAJISIPA',
@@ -418,15 +408,15 @@ describe('orphanAuditService', () => {
       },
     ];
 
-    const schedulesPage1 = Array.from({ length: 1000 }, (_, i) => ({
-      id: `sch-${i}`,
-      loan_id: `loan-${i}`,
-      period_number: 1,
-      due_date: '2026-11-01',
-      target_amount: 100000,
-      status: 'unpaid',
-    }));
-    const schedulesPage2 = [
+    const loanSchedules = [
+      ...Array.from({ length: 1000 }, (_, i) => ({
+        id: `sch-${i}`,
+        loan_id: `loan-${i}`,
+        period_number: 1,
+        due_date: '2026-11-01',
+        target_amount: 100000,
+        status: 'unpaid',
+      })),
       {
         id: 'sch-target-1',
         loan_id: targetLoanId,
@@ -437,130 +427,70 @@ describe('orphanAuditService', () => {
       },
     ];
 
-    (supabase.from as any).mockImplementation((table: string) => ({
-      select: vi.fn((cols: string) => {
-        const makeRange = () => ({
-          range: vi.fn(async (from: number, _to: number) => {
-            // Simulasikan PostgREST error jika ada kolom tidak dikenal pada loans
-            if (table === 'loans' && cols.includes('purpose')) {
-              return { data: null, error: { code: '42703', message: 'column loans.purpose does not exist' } };
-            }
-            if (table === 'anggota') {
-              return { data: from === 0 ? membersPage1 : from === 1000 ? membersPage2 : [], error: null };
-            }
-            if (table === 'loans') {
-              return { data: from === 0 ? loansPage1 : from === 1000 ? loansPage2 : [], error: null };
-            }
-            if (table === 'loan_schedules') {
-              return { data: from === 0 ? schedulesPage1 : from === 1000 ? schedulesPage2 : [], error: null };
-            }
-            return { data: [], error: null };
-          }),
-        });
-        return {
-          order: vi.fn(() => makeRange()),
-        };
-      }),
-    }));
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      dataset: makeEmptyDataset({ members, loans, loanSchedules }),
+    });
 
     const result = await scanAllOrphanRecords();
     expect(result.items).toEqual([]);
     expect(result.summary.totalCount).toBe(0);
   });
 
-  it('recovers from missing-column errors on loans and validates schema FK rules (refinanced_loan_id, loan_repayments, deposit_transactions, loan_installments, SALDO-AWAL)', async () => {
-    (supabase.from as any).mockImplementation((table: string) => ({
-      select: vi.fn((cols: string) => ({
-        order: vi.fn(() => ({
-          range: vi.fn(async (from: number) => {
-            if (from > 0) return { data: [], error: null };
-            if (table === 'loans' && (cols.includes('item_description') || cols.includes('purpose'))) {
-              return { data: null, error: { code: '42703', message: 'column does not exist' } };
-            }
-            if (table === 'anggota') {
-              return { data: [{ id: 'mem-1', nrp: '86111093', nama: 'Budi', status: 'aktif' }], error: null };
-            }
-            if (table === 'loans') {
-              return {
-                data: [
-                  {
-                    id: 'loan-valid',
-                    loan_number: 'SALDO-AWAL-86111093-GAJISIPA',
-                    member_id: 'mem-1',
-                    refinanced_loan_id: null,
-                    amount: 1000000,
-                    status: 'active',
-                  },
-                  {
-                    id: 'loan-bad-refinance',
-                    loan_number: 'LOAN-TOPUP-1',
-                    member_id: 'mem-1',
-                    refinanced_loan_id: 'missing-old-loan',
-                    amount: 2000000,
-                    status: 'active',
-                  },
-                ],
-                error: null,
-              };
-            }
-            if (table === 'loan_schedules') {
-              return {
-                data: [{ id: 'sch-valid', loan_id: 'loan-valid', period_number: 1, target_amount: 100000 }],
-                error: null,
-              };
-            }
-            if (table === 'loan_installments') {
-              return { data: [{ id: 'inst-valid', loan_id: 'loan-valid' }], error: null };
-            }
-            if (table === 'loan_repayments') {
-              return {
-                data: [
-                  { id: 'rep-bad-sched', loan_id: 'loan-valid', schedule_id: 'missing-schedule', amount_paid: 100000 },
-                ],
-                error: null,
-              };
-            }
-            if (table === 'member_deposits') {
-              return { data: [{ id: 'md-valid', member_id: 'mem-1', balance: 500000 }], error: null };
-            }
-            if (table === 'deposit_transactions') {
-              return {
-                data: [
-                  { id: 'dtx-orphan', member_deposit_id: 'missing-md', reference_no: 'KW-999', amount: 50000 },
-                ],
-                error: null,
-              };
-            }
-            if (table === 'cash_flow') {
-              return {
-                data: [
-                  {
-                    id: 'cf-inst-valid',
-                    direction: 'in',
-                    amount: 100000,
-                    category: 'angsuran_pinjaman',
-                    reference_id: 'inst-valid',
-                    description: 'Angsuran SALDO-AWAL-86111093-GAJISIPA',
-                    created_at: '2026-11-15T08:00:00Z',
-                  },
-                  {
-                    id: 'cf-saldo-awal-exempt',
-                    direction: 'in',
-                    amount: 5000000,
-                    category: 'SALDO-AWAL',
-                    reference_id: null,
-                    description: 'Saldo Awal Kas',
-                    created_at: '2026-01-01T00:00:00Z',
-                  },
-                ],
-                error: null,
-              };
-            }
-            return { data: [], error: null };
-          }),
-        })),
-      })),
-    }));
+  it('validates schema FK rules (refinanced_loan_id, loan_repayments, deposit_transactions, loan_installments, SALDO-AWAL) from scan dataset', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      dataset: makeEmptyDataset({
+        members: [{ id: 'mem-1', nrp: '86111093', nama: 'Budi', status: 'aktif' }],
+        loans: [
+          {
+            id: 'loan-valid',
+            loan_number: 'SALDO-AWAL-86111093-GAJISIPA',
+            member_id: 'mem-1',
+            refinanced_loan_id: null,
+            amount: 1000000,
+            status: 'active',
+          },
+          {
+            id: 'loan-bad-refinance',
+            loan_number: 'LOAN-TOPUP-1',
+            member_id: 'mem-1',
+            refinanced_loan_id: 'missing-old-loan',
+            amount: 2000000,
+            status: 'active',
+          },
+        ],
+        loanSchedules: [
+          { id: 'sch-valid', loan_id: 'loan-valid', period_number: 1, target_amount: 100000 },
+        ],
+        loanInstallments: [{ id: 'inst-valid', loan_id: 'loan-valid' }],
+        loanRepayments: [
+          { id: 'rep-bad-sched', loan_id: 'loan-valid', schedule_id: 'missing-schedule', amount_paid: 100000 },
+        ],
+        memberDeposits: [{ id: 'md-valid', member_id: 'mem-1', balance: 500000 }],
+        depositTransactions: [
+          { id: 'dtx-orphan', member_deposit_id: 'missing-md', reference_no: 'KW-999', amount: 50000 },
+        ],
+        cashFlows: [
+          {
+            id: 'cf-inst-valid',
+            direction: 'in',
+            amount: 100000,
+            category: 'angsuran_pinjaman',
+            reference_id: 'inst-valid',
+            description: 'Angsuran SALDO-AWAL-86111093-GAJISIPA',
+            created_at: '2026-11-15T08:00:00Z',
+          },
+          {
+            id: 'cf-saldo-awal-exempt',
+            direction: 'in',
+            amount: 5000000,
+            category: 'SALDO-AWAL',
+            reference_id: null,
+            description: 'Saldo Awal Kas',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      }),
+    });
 
     const result = await scanAllOrphanRecords();
     expect(result.items.map((i) => i.sourceTable)).toEqual(
@@ -830,50 +760,7 @@ describe('orphanAuditService', () => {
     expect(summary.cashOutImpact).toBe(0);
   });
 
-  it('deleteOrphanRecords ignores missing_receipt_and_cashflow items and syncUnreceiptedInstallments inserts receipts & cash_flow idempotently without transaction_date', async () => {
-    const insertedRepayments: any[] = [];
-    const insertedCashFlows: any[] = [];
-    let existingRepayments: any[] = [];
-    let existingCashFlows: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async () => ({ data: existingRepayments, error: null })),
-          })),
-          insert: vi.fn(async (payload: any) => {
-            insertedRepayments.push(payload);
-            existingRepayments.push(payload);
-            return { error: null };
-          }),
-          delete: vi.fn(() => ({
-            in: vi.fn(async () => ({ error: null })),
-          })),
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async () => ({ data: existingCashFlows, error: null })),
-          })),
-          insert: vi.fn(async (payload: any) => {
-            insertedCashFlows.push(payload);
-            existingCashFlows.push(payload);
-            return { error: null };
-          }),
-          delete: vi.fn(() => ({
-            in: vi.fn(async () => ({ error: null })),
-          })),
-        };
-      }
-      return {
-        delete: vi.fn(() => ({
-          in: vi.fn(async () => ({ error: null })),
-        })),
-      };
-    });
-
+  it('deleteOrphanRecords ignores missing_receipt_and_cashflow items and syncUnreceiptedInstallments posts sync_installments to /api/audit-orphan/sync', async () => {
     const syncItem: OrphanRecordItem = {
       id: 'sch-mig-1',
       sourceTable: 'loan_schedules',
@@ -913,38 +800,49 @@ describe('orphanAuditService', () => {
     };
 
     const delRes = await deleteOrphanRecords([syncItem]);
-    expect(delRes.deletedCount).toBe(0);
+    expect(delRes).toEqual({ deletedCount: 0, errors: [] });
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({
+        syncedCount: 1,
+        createdReceiptsCount: 1,
+        createdCashFlowsCount: 1,
+        skippedCount: 0,
+        errors: [],
+      })
+      .mockResolvedValueOnce({
+        syncedCount: 0,
+        createdReceiptsCount: 0,
+        createdCashFlowsCount: 0,
+        skippedCount: 1,
+        errors: [],
+      });
 
     const firstSync = await syncUnreceiptedInstallments([syncItem]);
-    expect(firstSync.errors).toEqual([]);
-    expect(firstSync.syncedCount).toBe(1);
-    expect(firstSync.createdReceiptsCount).toBe(1);
-    expect(firstSync.createdCashFlowsCount).toBe(1);
-
-    expect(insertedRepayments[0]).toMatchObject({
-      loan_id: 'loan-mig',
-      schedule_id: 'sch-mig-1',
-      amount_paid: 1000000,
-      payment_method: 'SALDO_AWAL_MIGRASI',
-      receipt_number: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B1',
-      payment_date: '2026-02-15T08:00:00.000Z',
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-orphan/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_installments',
+        items: [syncItem],
+      }),
+    });
+    expect(firstSync).toEqual({
+      syncedCount: 1,
+      createdReceiptsCount: 1,
+      createdCashFlowsCount: 1,
+      skippedCount: 0,
+      errors: [],
     });
 
-    expect(insertedCashFlows[0]).toMatchObject({
-      direction: 'in',
-      amount: 1000000,
-      category: 'angsuran_pinjaman',
-      reference_id: 'sch-mig-1',
-      created_at: '2026-02-15T08:00:00.000Z',
-    });
-    expect(insertedCashFlows[0]).not.toHaveProperty('transaction_date');
-
-    // Second invocation must be idempotent (skips existing rows)
     const secondSync = await syncUnreceiptedInstallments([syncItem]);
-    expect(secondSync.errors).toEqual([]);
-    expect(secondSync.createdReceiptsCount).toBe(0);
-    expect(secondSync.createdCashFlowsCount).toBe(0);
-    expect(secondSync.skippedCount).toBe(1);
+    expect(secondSync).toEqual({
+      syncedCount: 0,
+      createdReceiptsCount: 0,
+      createdCashFlowsCount: 0,
+      skippedCount: 1,
+      errors: [],
+    });
   });
 
   it('flags redundant legacy lump-sum SALDO_AWAL row (KW2611-0079) as orphan_delete once per-period SALDO_AWAL_MIGRASI receipts exist', () => {
@@ -1041,92 +939,40 @@ describe('orphanAuditService', () => {
     });
   });
 
-  it('syncUnreceiptedInstallments automatically deletes superseded legacy lump-sum SALDO_AWAL row for synced loan', async () => {
-    const deleteInMock = vi.fn(async () => ({ error: null }));
-    const deleteMock = vi.fn(() => ({ in: deleteInMock }));
-    const existingRepayments: any[] = [
-      {
-        id: 'rep-legacy-agg',
-        loan_id: 'loan-mig',
-        schedule_id: null,
-        amount_paid: 2000000,
-        payment_method: 'SALDO_AWAL',
-        receipt_number: 'KW2611-0079',
-        notes: 'Total Terangsur Saldo Awal (2026-11-22)',
-      },
-    ];
-    const existingCashFlows: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async () => ({ data: existingRepayments, error: null })),
-          })),
-          insert: vi.fn(async (payload: any) => {
-            existingRepayments.push({ id: 'rep-new-b1', ...payload });
-            return { error: null };
-          }),
-          delete: deleteMock,
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async () => ({ data: existingCashFlows, error: null })),
-          })),
-          insert: vi.fn(async (payload: any) => {
-            existingCashFlows.push(payload);
-            return { error: null };
-          }),
-        };
-      }
-      return {};
+  it('cleanupRedundantLegacySaldoAwalRepayments and cleanupRedundantLegacyTopupRepayments deduplicate loanIds and post to /api/audit-orphan/sync', async () => {
+    expect(await cleanupRedundantLegacySaldoAwalRepayments(['', '  '])).toEqual({
+      deletedCount: 0,
+      errors: [],
     });
+    expect(await cleanupRedundantLegacyTopupRepayments([])).toEqual({
+      deletedCount: 0,
+      errors: [],
+    });
+    expect(apiFetch).not.toHaveBeenCalled();
 
-    const syncItem: OrphanRecordItem = {
-      id: 'sch-mig-1',
-      sourceTable: 'loan_schedules',
-      anomalyType: 'missing_receipt_and_cashflow',
-      recommendedActionLabel: 'Sinkronkan Kwitansi & Kas',
-      referenceCode: 'SALDO-AWAL-197006162009101001-GAJISIPA • Bln Ke-1',
-      transactionDate: '2026-02-15',
-      moduleCategory: 'Angsuran Tanpa Kwitansi/Kas',
-      description: 'Angsuran Ke-1 (SALDO-AWAL-197006162009101001-GAJISIPA)',
-      amount: 1000000,
-      direction: 'neutral',
-      missingTarget: 'loan_repayments & cash_flow',
-      reason: 'Belum ada kwitansi & arus kas',
-      rawRecord: {
-        schedule: {
-          id: 'sch-mig-1',
-          loan_id: 'loan-mig',
-          period_number: 1,
-          due_date: '2026-02-15',
-          paid_amount: 1000000,
-          status: 'paid',
-        },
-        loan: {
-          id: 'loan-mig',
-          loan_number: 'SALDO-AWAL-197006162009101001-GAJISIPA',
-        },
-        member: {
-          id: 'mem-mig',
-          nrp: '197006162009101001',
-          nama: 'HARJOSO',
-        },
-        hasReceipt: false,
-        hasCashFlow: false,
-        previewReceiptNumber: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B1',
-        previewCashFlowDate: '2026-02-15',
-      },
-    };
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({ deletedCount: 1, errors: [] })
+      .mockResolvedValueOnce({ deletedCount: 2, errors: [] });
 
-    const res = await syncUnreceiptedInstallments([syncItem]);
-    expect(res.errors).toEqual([]);
-    expect(res.syncedCount).toBe(1);
-    expect(deleteMock).toHaveBeenCalled();
-    expect(deleteInMock).toHaveBeenCalledWith('id', ['rep-legacy-agg']);
+    const saldoRes = await cleanupRedundantLegacySaldoAwalRepayments(['loan-mig', 'loan-mig', ' loan-mig ']);
+    expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/audit-orphan/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'cleanup_saldo_awal',
+        loanIds: ['loan-mig'],
+      }),
+    });
+    expect(saldoRes).toEqual({ deletedCount: 1, errors: [] });
+
+    const topupRes = await cleanupRedundantLegacyTopupRepayments(['loan-old-1', 'loan-old-2']);
+    expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/audit-orphan/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'cleanup_topup',
+        loanIds: ['loan-old-1', 'loan-old-2'],
+      }),
+    });
+    expect(topupRes).toEqual({ deletedCount: 2, errors: [] });
   });
 
   it('produces 0 orphans for balanced top-up rollover with per-schedule Kompensasi Top-Up and balanced cash_flow', () => {
@@ -1281,78 +1127,27 @@ describe('orphanAuditService', () => {
       expect(item.rawRecord.previewCashFlowDate).toBe('2026-12-02');
     }
 
-    const insertedCashFlows: any[] = [];
-    let seq = 0;
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async (_c: string, val: string) => ({
-              data: loanRepayments.filter((r) => r.loan_id === val),
-              error: null,
-            })),
-          })),
-          insert: vi.fn((payload: any) => {
-            const created = { id: `rep-sync-${++seq}`, ...payload };
-            loanRepayments.push(created);
-            return {
-              select: () => ({
-                single: vi.fn().mockResolvedValue({ data: created, error: null }),
-              }),
-            };
-          }),
-          delete: vi.fn(() => ({
-            in: vi.fn(async (_c: string, ids: string[]) => {
-              for (const id of ids) {
-                const idx = loanRepayments.findIndex((r) => r.id === id);
-                if (idx >= 0) loanRepayments.splice(idx, 1);
-              }
-              return { error: null };
-            }),
-          })),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(async (_c: string, val: string) => ({
-              data: loanSchedules.filter((s) => s.loan_id === val),
-              error: null,
-            })),
-          })),
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          insert: vi.fn(async (payload: any) => {
-            insertedCashFlows.push(payload);
-            return { error: null };
-          }),
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      syncedCount: 2,
+      createdReceiptsCount: 2,
+      createdCashFlowsCount: 0,
+      skippedCount: 0,
+      cleanedLegacyCount: 1,
+      errors: [],
     });
 
     const res = await syncUnreceiptedInstallments(items);
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-orphan/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_installments',
+        items,
+      }),
+    });
     expect(res.errors).toEqual([]);
     expect(res.syncedCount).toBe(2);
     expect(res.createdReceiptsCount).toBe(2);
     expect(res.createdCashFlowsCount).toBe(0);
-    expect(insertedCashFlows).toHaveLength(0);
-    expect(loanRepayments.some((r) => r.id === 'rep-legacy-lump')).toBe(false);
-    expect(loanRepayments.every((r) => r.payment_method === 'Kompensasi Top-Up' && r.transaction_date === '2026-12-02')).toBe(true);
-    expect(
-      loanRepayments.every((r) =>
-        String(r.notes || '').includes(
-          'Pelunasan Pinjaman (LN2610-0002) Potong Hutang Terbaru LN2612-0002'
-        )
-      )
-    ).toBe(true);
-
-    const rescanItems = analyzeOrphanRecords(
-      makeEmptyDataset({ members, loans, loanSchedules, loanRepayments, cashFlows })
-    );
-    expect(rescanItems).toEqual([]);
   });
 
   it('distinguishes earlier migration periods (needing receipt + cash_flow) from later netted top-up periods on the same old loan', () => {

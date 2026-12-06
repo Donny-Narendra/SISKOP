@@ -1,33 +1,24 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   createSystemUser,
+  createUser,
   deactivateSystemUser,
   deleteSystemUser,
+  deleteUser,
   getPengelolaWithEmails,
   getUserActivitySummaryMap,
+  listUsers,
   reactivateSystemUser,
   resetSystemUserPassword,
+  updateSystemUser,
   updateSystemUserRole,
+  updateUser,
 } from './userService';
-import { supabase } from '../lib/supabaseClient';
-import { getPengelolaList } from './koperasiService';
+import { apiFetch } from '../lib/apiClient';
 import { reassignTasksFromInactiveOperators } from './stockOpnameService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    rpc: vi.fn(),
-    from: vi.fn(),
-    functions: {
-      invoke: vi.fn(),
-    },
-    auth: {
-      getSession: vi.fn(),
-    },
-  },
-}));
-
-vi.mock('./koperasiService', () => ({
-  getPengelolaList: vi.fn(),
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 vi.mock('./stockOpnameService', () => ({
@@ -37,108 +28,134 @@ vi.mock('./stockOpnameService', () => ({
 describe('userService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Default mock global fetch
-    globalThis.fetch = vi.fn();
+  });
+
+  describe('listUsers & getPengelolaWithEmails', () => {
+    it('listUsers mengambil daftar user dari GET /api/manage-users', async () => {
+      const mockUsers = [
+        {
+          id: 'u-1',
+          email: 'kasir@simkop.pages.dev',
+          full_name: 'Kasir Satu',
+          nama: 'Kasir Satu',
+          role: 'operator' as const,
+          is_active: true,
+          can_access_pos: true,
+          can_access_opname: false,
+          opname_only_login: false,
+          opname_only: false,
+          deactivated_at: null,
+          deactivation_reason: null,
+          last_login_at: null,
+          created_at: '2026-11-01T00:00:00Z',
+          updated_at: '2026-11-01T00:00:00Z',
+          restrictions: [],
+        },
+      ];
+      vi.mocked(apiFetch).mockResolvedValueOnce({ users: mockUsers });
+
+      const users = await listUsers();
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', { method: 'GET' });
+      expect(users).toEqual(mockUsers);
+    });
+
+    it('getPengelolaWithEmails memetakan daftar pengguna sistem ke format Pengelola dengan email lengkap', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        users: [
+          {
+            id: 'u-1',
+            email: 'kasir@simkop.pages.dev',
+            full_name: 'Kasir Utama',
+            nama: 'Kasir',
+            role: 'operator',
+            is_active: true,
+            can_access_pos: true,
+            can_access_opname: false,
+            opname_only: false,
+            deactivated_at: null,
+            deactivation_reason: null,
+            created_at: '2026-11-01T00:00:00Z',
+          },
+          {
+            id: 'u-2',
+            email: 'opname@gmail.com',
+            full_name: '',
+            nama: '',
+            role: 'operator',
+            is_active: true,
+            can_access_pos: false,
+            can_access_opname: true,
+            opname_only: true,
+            deactivated_at: null,
+            deactivation_reason: null,
+            created_at: '2026-11-02T00:00:00Z',
+          },
+        ],
+      });
+
+      const list = await getPengelolaWithEmails();
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', { method: 'GET' });
+      expect(list).toHaveLength(2);
+      expect(list[0]).toMatchObject({
+        id: 'u-1',
+        nama: 'Kasir Utama',
+        email: 'kasir@simkop.pages.dev',
+        role: 'operator',
+        is_active: true,
+        can_access_pos: true,
+        opname_only_login: false,
+      });
+      expect(list[1]).toMatchObject({
+        id: 'u-2',
+        nama: 'opname@gmail.com',
+        email: 'opname@gmail.com',
+        can_access_opname: true,
+        opname_only_login: true,
+      });
+    });
   });
 
   describe('createSystemUser', () => {
-    it('berhasil membuat user melalui Database RPC admin_create_user', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: { id: 'u-1', email: 'staff@koperasi.com', nama: 'Staff Baru', role: 'operator' },
-        error: null,
-      } as any);
+    it('berhasil membuat user melalui POST /api/manage-users', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        user: { id: 'u-1', email: 'staff@koperasi.com', nama: 'Staff Baru', role: 'operator' },
+      });
 
       const result = await createSystemUser({
         email: 'staff@koperasi.com',
         password: 'password123',
         nama: 'Staff Baru',
         role: 'operator',
+        can_access_pos: true,
+        can_access_opname: false,
+        opname_only: false,
+        restrictions: ['no_delete'],
       });
 
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_create_user', {
-        p_email: 'staff@koperasi.com',
-        p_password: 'password123',
-        p_nama: 'Staff Baru',
-        p_role: 'operator',
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'createUser',
+          email: 'staff@koperasi.com',
+          password: 'password123',
+          full_name: 'Staff Baru',
+          nama: 'Staff Baru',
+          role: 'operator',
+          can_access_pos: true,
+          can_access_opname: false,
+          opname_only: false,
+          restrictions: ['no_delete'],
+        }),
       });
       expect(result.success).toBe(true);
       expect(result.user?.id).toBe('u-1');
+      expect(createUser).toBe(createSystemUser);
     });
 
-    it('fallback ke Supabase Edge Function jika RPC tidak ditemukan (code 42883)', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { code: '42883', message: 'function admin_create_user does not exist' },
-      } as any);
-
-      vi.mocked(supabase.functions.invoke).mockResolvedValueOnce({
-        data: { success: true, user: { id: 'u-2', email: 'edge@koperasi.com' } },
-        error: null,
-      } as any);
-
-      const result = await createSystemUser({
-        email: 'edge@koperasi.com',
-        password: 'password123',
-        nama: 'Edge User',
-        role: 'admin',
-      });
-
-      expect(supabase.functions.invoke).toHaveBeenCalledWith('manage-users', {
-        body: {
-          action: 'createUser',
-          email: 'edge@koperasi.com',
-          password: 'password123',
-          nama: 'Edge User',
-          role: 'admin',
-        },
-      });
-      expect(result.success).toBe(true);
-      expect(result.user?.id).toBe('u-2');
-    });
-
-    it('fallback ke Cloudflare Pages Function jika RPC dan Edge Function tidak tersedia', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { code: '42883', message: 'function does not exist' },
-      } as any);
-
-      vi.mocked(supabase.functions.invoke).mockResolvedValueOnce({
-        data: null,
-        error: { message: '404 Not Found' },
-      } as any);
-
-      vi.mocked(supabase.auth.getSession).mockResolvedValueOnce({
-        data: { session: { access_token: 'fake-jwt-token' } as any },
-        error: null,
-      });
-
-      (globalThis.fetch as any).mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ success: true, user: { id: 'u-3', email: 'cf@koperasi.com' } }),
-      });
-
-      const result = await createSystemUser({
-        email: 'cf@koperasi.com',
-        password: 'password123',
-        nama: 'CF User',
-        role: 'operator',
-      });
-
-      expect(globalThis.fetch).toHaveBeenCalledWith('/api/manage-users', expect.objectContaining({
-        method: 'POST',
-        headers: expect.objectContaining({
-          Authorization: 'Bearer fake-jwt-token',
-        }),
-      }));
-      expect(result.success).toBe(true);
-      expect(result.user?.id).toBe('u-3');
-    });
-
-    it('mengembalikan error jika validasi RPC gagal (misal email duplikat)', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { code: 'P0001', message: 'Email sudah terdaftar di sistem.' },
-      } as any);
+    it('mengembalikan error jika endpoint mengembalikan error (misal email duplikat)', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Email sudah terdaftar di sistem.'));
 
       const result = await createSystemUser({
         email: 'existing@koperasi.com',
@@ -147,31 +164,70 @@ describe('userService', () => {
         role: 'operator',
       });
 
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Email sudah terdaftar di sistem.');
+      expect(result).toEqual({
+        success: false,
+        error: 'Email sudah terdaftar di sistem.',
+      });
+    });
+  });
+
+  describe('updateSystemUser & updateSystemUserRole', () => {
+    it('memperbarui data user melalui PUT /api/manage-users', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        user: { id: 'user-1', role: 'admin', full_name: 'Admin Baru' },
+      });
+
+      const res = await updateSystemUser('user-1', {
+        full_name: 'Admin Baru',
+        role: 'admin',
+        restrictions: [],
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'PUT',
+        body: JSON.stringify({
+          userId: 'user-1',
+          full_name: 'Admin Baru',
+          role: 'admin',
+          restrictions: [],
+        }),
+      });
+      expect(res.success).toBe(true);
+      expect(res.user?.role).toBe('admin');
+      expect(updateUser).toBe(updateSystemUser);
+    });
+
+    it('berhasil memperbarui role melalui PUT /api/manage-users', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
+
+      const result = await updateSystemUserRole('user-1', 'admin');
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'PUT',
+        body: JSON.stringify({ userId: 'user-1', role: 'admin' }),
+      });
+      expect(result).toEqual({ success: true });
     });
   });
 
   describe('deleteSystemUser', () => {
-    it('berhasil menghapus user melalui Database RPC admin_delete_user', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: true,
-        error: null,
-      } as any);
+    it('berhasil menghapus user melalui DELETE /api/manage-users?id=...', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
 
-      const result = await deleteSystemUser('target-user-id');
+      const result = await deleteSystemUser('target/user id');
 
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_delete_user', {
-        p_user_id: 'target-user-id',
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users?id=target%2Fuser%20id', {
+        method: 'DELETE',
       });
-      expect(result.success).toBe(true);
+      expect(result).toEqual({ success: true });
+      expect(deleteUser).toBe(deleteSystemUser);
     });
 
     it('mengembalikan error jika admin mencoba menghapus dirinya sendiri', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { code: 'P0001', message: 'Tidak dapat menghapus akun admin yang sedang Anda gunakan.' },
-      } as any);
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new Error('Tidak dapat menghapus akun admin yang sedang Anda gunakan.')
+      );
 
       const result = await deleteSystemUser('self-id');
 
@@ -180,159 +236,101 @@ describe('userService', () => {
     });
   });
 
-  describe('updateSystemUserRole', () => {
-    it('berhasil memperbarui role melalui Database RPC admin_update_user_role', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: true,
-        error: null,
-      } as any);
-
-      const result = await updateSystemUserRole('user-1', 'admin');
-
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_update_user_role', {
-        p_user_id: 'user-1',
-        p_role: 'admin',
-      });
-      expect(result.success).toBe(true);
-    });
-  });
-
-  describe('deactivateSystemUser', () => {
-    it('menonaktifkan user via admin_deactivate_user RPC dan memicu handover tugas opname', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: { id: 'op-1', is_active: false },
-        error: null,
-      } as any);
+  describe('deactivateSystemUser & reactivateSystemUser', () => {
+    it('menonaktifkan user via POST /api/manage-users dan memicu handover tugas opname', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
       vi.mocked(reassignTasksFromInactiveOperators).mockResolvedValueOnce({
         reassignedCount: 3,
-        returnedToQueueCount: 0,
+        returnedToQueueCount: 1,
       });
 
-      const result = await deactivateSystemUser('op-1', 'Resign');
+      const result = await deactivateSystemUser('op-1', '  Resign  ');
 
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_deactivate_user', {
-        p_user_id: 'op-1',
-        p_reason: 'Resign',
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'deactivateUser',
+          userId: 'op-1',
+          reason: 'Resign',
+        }),
       });
       expect(reassignTasksFromInactiveOperators).toHaveBeenCalledTimes(1);
       expect(result).toEqual({
         success: true,
         reassignedCount: 3,
+        returnedToQueueCount: 1,
+      });
+    });
+
+    it('tetap sukses meski auto-handover stock opname gagal', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
+      vi.mocked(reassignTasksFromInactiveOperators).mockRejectedValueOnce(new Error('Opname offline'));
+
+      const result = await deactivateSystemUser('op-1', '');
+
+      expect(result).toEqual({
+        success: true,
+        reassignedCount: 0,
         returnedToQueueCount: 0,
       });
     });
-  });
 
-  describe('reactivateSystemUser', () => {
-    it('mengaktifkan kembali user via admin_reactivate_user RPC', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: { id: 'op-1', is_active: true },
-        error: null,
-      } as any);
+    it('mengaktifkan kembali user via POST /api/manage-users', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
 
       const result = await reactivateSystemUser('op-1');
 
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_reactivate_user', {
-        p_user_id: 'op-1',
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'reactivateUser',
+          userId: 'op-1',
+        }),
       });
       expect(result).toEqual({ success: true });
     });
   });
 
   describe('getUserActivitySummaryMap', () => {
-    it('memetakan hasil admin_get_user_activity_counts RPC beserta flag hasHistory', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: [
-          { user_id: 'u-hist', sales_count: 2, shifts_count: 1, opname_tasks_count: 0 },
-          { user_id: 'u-clean', sales_count: 0, shifts_count: 0, opname_tasks_count: 0 },
-        ],
-        error: null,
-      } as any);
-
+    it('mengembalikan peta kosong secara aman pada fase migrasi D1', async () => {
       const map = await getUserActivitySummaryMap();
-
-      expect(map['u-hist']).toEqual({
-        salesCount: 2,
-        shiftsCount: 1,
-        opnameTasksCount: 0,
-        hasHistory: true,
-      });
-      expect(map['u-clean']).toEqual({
-        salesCount: 0,
-        shiftsCount: 0,
-        opnameTasksCount: 0,
-        hasHistory: false,
-      });
-    });
-  });
-
-  describe('getPengelolaWithEmails', () => {
-    it('mengambil daftar pengelola beserta alamat email lengkap melalui RPC get_pengelola_with_emails', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: [
-          { id: 'u-1', nama: 'Kasir', email: 'kasir@simkop.pages.dev', role: 'operator', is_active: true },
-          { id: 'u-2', nama: 'kasir 2', email: 'kasir2@gmail.com', role: 'operator', is_active: true },
-        ],
-        error: null,
-      } as any);
-
-      const list = await getPengelolaWithEmails();
-
-      expect(supabase.rpc).toHaveBeenCalledWith('get_pengelola_with_emails');
-      expect(list).toHaveLength(2);
-      expect(list[0].email).toBe('kasir@simkop.pages.dev');
-      expect(list[1].email).toBe('kasir2@gmail.com');
-    });
-
-    it('fallback ke getPengelolaList jika RPC get_pengelola_with_emails belum tersedia', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { code: '42883', message: 'function get_pengelola_with_emails does not exist' },
-      } as any);
-      vi.mocked(getPengelolaList).mockResolvedValueOnce({
-        data: [{ id: 'u-1', nama: 'Kasir', role: 'operator' }],
-        count: 1,
-      });
-
-      const list = await getPengelolaWithEmails();
-
-      expect(getPengelolaList).toHaveBeenCalledWith(500, 0);
-      expect(list).toEqual([{ id: 'u-1', nama: 'Kasir', role: 'operator' }]);
+      expect(map).toEqual({});
+      expect(apiFetch).not.toHaveBeenCalled();
     });
   });
 
   describe('resetSystemUserPassword', () => {
-    it('berhasil mereset password melalui RPC admin_reset_user_password', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: { success: true, message: 'Kata sandi untuk Kasir berhasil diperbarui.' },
-        error: null,
-      } as any);
+    it('berhasil mereset password melalui POST /api/manage-users', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
 
       const res = await resetSystemUserPassword('u-kasir', '  Kasir#1234  ');
 
-      expect(supabase.rpc).toHaveBeenCalledWith('admin_reset_user_password', {
-        p_target_user_id: 'u-kasir',
-        p_new_password: 'Kasir#1234',
+      expect(apiFetch).toHaveBeenCalledWith('/api/manage-users', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'resetPassword',
+          userId: 'u-kasir',
+          newPassword: 'Kasir#1234',
+        }),
       });
       expect(res).toEqual({
         success: true,
-        message: 'Kata sandi untuk Kasir berhasil diperbarui.',
+        message: 'Kata sandi berhasil diperbarui.',
       });
     });
 
-    it('menolak password kurang dari 6 karakter sebelum memanggil RPC', async () => {
-      const res = await resetSystemUserPassword('u-kasir', '12345');
+    it('menolak password kurang dari 6 karakter sebelum memanggil apiFetch', async () => {
+      const res = await resetSystemUserPassword('u-kasir', ' 12345 ');
 
-      expect(supabase.rpc).not.toHaveBeenCalled();
+      expect(apiFetch).not.toHaveBeenCalled();
       expect(res.success).toBe(false);
       expect(res.error).toContain('minimal harus terdiri dari 6 karakter');
     });
 
-    it('mengembalikan pesan error jika RPC mengembalikan error', async () => {
-      vi.mocked(supabase.rpc).mockResolvedValueOnce({
-        data: null,
-        error: { message: 'Akses ditolak: Hanya Admin yang dapat mengganti kata sandi pengguna.' },
-      } as any);
+    it('mengembalikan pesan error jika API mengembalikan error', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new Error('Akses ditolak: Hanya Admin yang dapat mengganti kata sandi pengguna.')
+      );
 
       const res = await resetSystemUserPassword('u-kasir', 'Kasir#1234');
 

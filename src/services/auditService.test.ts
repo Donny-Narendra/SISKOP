@@ -9,13 +9,10 @@ import {
   getAuditLogsOverview,
   CLEAR_AUDIT_CONFIRMATION_PHRASE,
 } from './auditService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    rpc: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('auditService', () => {
@@ -24,27 +21,8 @@ describe('auditService', () => {
     clearAuditLoggingCache();
   });
 
-  it('should insert audit log with mandatory table_name, action, and record_id non-null', async () => {
-    const mockInsert = vi.fn().mockResolvedValue({ data: [{ id: 'audit-1' }], error: null });
-    (supabase.from as any).mockReturnValue({ insert: mockInsert });
-
-    const payload = {
-      table_name: 'purchases',
-      action: 'UPDATE',
-      record_id: 'purchase-123',
-      old_data: { noFaktur: 'INV-001' },
-      new_data: { noFaktur: 'INV-001-REV' },
-      performed_by: 'user-uuid-1',
-      performer_name: 'Budi Santoso',
-      notes: 'Koreksi faktur pembelian',
-      entity_name: 'purchases',
-      entity_id: 'purchase-123',
-    };
-
-    const res = await insertAuditLog(payload);
-
-    expect(supabase.from).toHaveBeenCalledWith('audit_logs');
-    expect(mockInsert).toHaveBeenCalledWith({
+  it('insertAuditLog acts as backward-compatible server-side stub returning null error', async () => {
+    const res = await insertAuditLog({
       table_name: 'purchases',
       action: 'UPDATE',
       record_id: 'purchase-123',
@@ -56,209 +34,119 @@ describe('auditService', () => {
       entity_name: 'purchases',
       entity_id: 'purchase-123',
     });
-    expect(res).toEqual({ data: [{ id: 'audit-1' }], error: null });
+
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(res).toEqual({ data: null, error: null });
   });
 
-  it('should fallback table_name and action to purchases and UPDATE when empty', async () => {
-    const mockInsert = vi.fn().mockResolvedValue({ data: null, error: null });
-    (supabase.from as any).mockReturnValue({ insert: mockInsert });
-
-    await insertAuditLog({
-      table_name: '',
-      action: '',
-      record_id: 'purchase-999',
-    });
-
-    expect(mockInsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        table_name: 'purchases',
-        action: 'UPDATE',
-        record_id: 'purchase-999',
-        entity_name: 'purchases',
-        entity_id: 'purchase-999',
-      })
-    );
-  });
-
-  it('isAuditLoggingEnabled returns false when koperasi_profile.audit_logging_enabled is false and caches result', async () => {
-    const mockMaybeSingle = vi.fn().mockResolvedValue({
-      data: { audit_logging_enabled: false },
-      error: null,
-    });
-    const mockEq = vi.fn().mockReturnValue({ maybeSingle: mockMaybeSingle });
-    const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-    (supabase.from as any).mockReturnValue({ select: mockSelect });
+  it('isAuditLoggingEnabled reads /api/settings, caches result, and respects forceRefresh', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({ settings: { audit_logging_enabled: 0 } })
+      .mockResolvedValueOnce({ settings: { audit_logging_enabled: 1 } });
 
     const first = await isAuditLoggingEnabled();
     const second = await isAuditLoggingEnabled();
 
     expect(first).toBe(false);
     expect(second).toBe(false);
-    expect(supabase.from).toHaveBeenCalledTimes(1);
-    expect(supabase.from).toHaveBeenCalledWith('koperasi_profile');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith('/api/settings', { method: 'GET' });
+
+    const refreshed = await isAuditLoggingEnabled(true);
+    expect(refreshed).toBe(true);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
   });
 
-  it('insertAuditLog skips normal audit writes when suspended, but allows audit_logs CLEAR', async () => {
-    const mockAuditInsert = vi.fn().mockResolvedValue({ data: [{ id: 'meta-1' }], error: null });
-    const mockMaybeSingle = vi.fn().mockResolvedValue({
-      data: { audit_logging_enabled: false },
-      error: null,
-    });
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'koperasi_profile') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({ maybeSingle: mockMaybeSingle }),
-          }),
-        };
-      }
-      return { insert: mockAuditInsert };
-    });
+  it('isAuditLoggingEnabled defaults to true when field is missing or request fails', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({ settings: {} });
+    expect(await isAuditLoggingEnabled()).toBe(true);
 
-    const skippedRes = await insertAuditLog({
-      table_name: 'loans',
-      action: 'INSERT',
-      record_id: 'loan-1',
-    });
-
-    expect(skippedRes).toEqual({ data: null, error: null });
-    expect(mockAuditInsert).not.toHaveBeenCalled();
-
-    const metaRes = await insertAuditLog({
-      table_name: 'audit_logs',
-      action: 'CLEAR',
-      record_id: 'ALL',
-    });
-
-    expect(metaRes).toEqual({ data: [{ id: 'meta-1' }], error: null });
-    expect(mockAuditInsert).toHaveBeenCalledTimes(1);
+    clearAuditLoggingCache();
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Network error'));
+    expect(await isAuditLoggingEnabled()).toBe(true);
   });
 
-  it('fetchAllAuditLogsForExport paginates in 1000-row batches beyond 1000 rows', async () => {
-    const page1 = Array.from({ length: 1000 }, (_, i) => ({
+  it('fetchAllAuditLogsForExport calls /api/audit-logs?export=true, parses JSON payloads, and reports progress', async () => {
+    const rows = Array.from({ length: 1250 }, (_, i) => ({
       id: `log-${i + 1}`,
-      table_name: 'deposit_transactions',
-      action: 'INSERT',
+      table_name: i < 1000 ? 'deposit_transactions' : 'loans',
+      action: i < 1000 ? 'INSERT' : 'UPDATE',
       record_id: `rec-${i + 1}`,
-      entity_name: 'deposit_transactions',
+      entity_name: null,
       entity_id: null,
-      old_data: null,
-      new_data: { idx: i + 1 },
-      performed_by: 'admin-1',
-      performer_name: 'Admin',
-      notes: 'Batch 1',
+      old_data: i === 0 ? '{"amount":1000}' : null,
+      new_data: JSON.stringify({ idx: i + 1 }),
+      user_id: 'admin-1',
+      user_email: 'admin@koperasi.local',
+      performer_name: null,
+      notes: i < 1000 ? 'Batch 1' : 'Batch 2',
       created_at: '2026-11-30T10:00:00.000Z',
     }));
-    const page2 = Array.from({ length: 250 }, (_, i) => ({
-      id: `log-${1001 + i}`,
-      table_name: 'loans',
-      action: 'UPDATE',
-      record_id: `rec-${1001 + i}`,
-      entity_name: 'loans',
-      entity_id: null,
-      old_data: null,
-      new_data: { idx: 1001 + i },
-      performed_by: 'admin-1',
-      performer_name: 'Admin',
-      notes: 'Batch 2',
-      created_at: '2026-11-30T09:00:00.000Z',
-    }));
 
-    const mockRange = vi
-      .fn()
-      .mockResolvedValueOnce({ data: page1, error: null })
-      .mockResolvedValueOnce({ data: page2, error: null });
-
-    const chain = {
-      select: vi.fn().mockReturnThis(),
-      order: vi.fn().mockReturnThis(),
-      range: mockRange,
-    };
-    (supabase.from as any).mockReturnValue(chain);
+    vi.mocked(apiFetch).mockResolvedValueOnce({ logs: rows, total: rows.length });
 
     const progressUpdates: number[] = [];
-    const rows = await fetchAllAuditLogsForExport((loaded) => progressUpdates.push(loaded));
+    const result = await fetchAllAuditLogsForExport((loaded) => progressUpdates.push(loaded));
 
-    expect(rows).toHaveLength(1250);
-    expect(mockRange).toHaveBeenNthCalledWith(1, 0, 999);
-    expect(mockRange).toHaveBeenNthCalledWith(2, 1000, 1999);
-    expect(progressUpdates).toEqual([1000, 1250]);
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-logs?export=true', { method: 'GET' });
+    expect(result).toHaveLength(1250);
+    expect(result[0]).toMatchObject({
+      id: 'log-1',
+      entity_name: 'deposit_transactions',
+      entity_id: 'rec-1',
+      old_data: { amount: 1000 },
+      new_data: { idx: 1 },
+      performed_by: 'admin-1',
+      performer_name: 'admin@koperasi.local',
+    });
+    expect(progressUpdates).toEqual([1250]);
   });
 
-  it('toggleAuditLogging updates koperasi_profile and updates cache', async () => {
-    const mockSingle = vi.fn().mockResolvedValue({
-      data: { audit_logging_enabled: false },
-      error: null,
+  it('toggleAuditLogging sends PUT /api/settings and updates in-memory cache', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      settings: { audit_logging_enabled: 0 },
     });
-    const chain = {
-      update: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      single: mockSingle,
-    };
-    (supabase.from as any).mockReturnValue(chain);
 
     const res = await toggleAuditLogging(false);
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ audit_logging_enabled: 0 }),
+    });
     expect(res).toEqual({ enabled: false });
     expect(await isAuditLoggingEnabled()).toBe(false);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('clearAllAuditLogs validates confirmation phrase and invokes RPC', async () => {
+  it('clearAllAuditLogs validates confirmation phrase and invokes DELETE /api/audit-logs', async () => {
     await expect(clearAllAuditLogs('SALAH', 'user-1')).rejects.toThrow(
       `Ketik tepat: ${CLEAR_AUDIT_CONFIRMATION_PHRASE}`
     );
+    expect(apiFetch).not.toHaveBeenCalled();
 
-    (supabase.rpc as any).mockResolvedValue({
-      data: { success: true, deleted_count: 500, remaining_count: 1 },
-      error: null,
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      deletedCount: 500,
+      remainingCount: 1,
     });
 
-    const res = await clearAllAuditLogs('HAPUS AUDIT', 'user-1', 'Admin Koperasi');
-    expect(supabase.rpc).toHaveBeenCalledWith('clear_all_audit_logs', {
-      p_performed_by: 'user-1',
-      p_performer_name: 'Admin Koperasi',
-    });
+    const res = await clearAllAuditLogs('  HAPUS AUDIT  ', 'user-1', 'Admin Koperasi');
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-logs', { method: 'DELETE' });
     expect(res).toEqual({ success: true, deletedCount: 500, remainingCount: 1 });
   });
 
-  it('getAuditLogsOverview returns status, row count, and date bounds', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'koperasi_profile') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              maybeSingle: vi.fn().mockResolvedValue({
-                data: { audit_logging_enabled: false },
-                error: null,
-              }),
-            }),
-          }),
-        };
-      }
-      return {
-        select: vi.fn((_cols: string, opts?: any) => {
-          if (opts?.head) {
-            return Promise.resolve({ count: 1450, error: null });
-          }
-          return {
-            order: vi.fn((_col: string, orderOpts: { ascending: boolean }) => ({
-              limit: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: {
-                    created_at: orderOpts.ascending
-                      ? '2026-01-01T00:00:00.000Z'
-                      : '2026-11-30T12:00:00.000Z',
-                  },
-                  error: null,
-                }),
-              }),
-            })),
-          };
-        }),
-      };
+  it('getAuditLogsOverview calls /api/audit-logs?mode=overview and caches enabled state', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      audit_logging_enabled: 0,
+      totalRows: 1450,
+      oldestDate: '2026-01-01T00:00:00.000Z',
+      newestDate: '2026-11-30T12:00:00.000Z',
     });
 
     const overview = await getAuditLogsOverview();
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/audit-logs?mode=overview', { method: 'GET' });
     expect(overview).toEqual({
       enabled: false,
       totalRows: 1450,
@@ -266,5 +154,7 @@ describe('auditService', () => {
       newestDate: '2026-11-30T12:00:00.000Z',
       schemaMigrated: true,
     });
+    expect(await isAuditLoggingEnabled()).toBe(false);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
   });
 });

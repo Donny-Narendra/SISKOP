@@ -1,43 +1,145 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+  listCashFlowEntries,
+  createManualCashFlowEntry,
+  updateManualCashFlowEntry,
+  deleteManualCashFlowEntry,
   resetFinancialTransactions,
   syncOpeningSavingsBalanceToCashFlow,
+  syncInitialSavingsOpeningCashFlow,
   isOpeningDepositTransaction,
 } from './cashFlowService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    rpc: vi.fn(),
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
+
+describe('cashFlowService - CRUD & list endpoints', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('listCashFlowEntries calls GET /api/cash-flow with serialized query params', async () => {
+    const mockResult = {
+      openingBalance: 1000000,
+      saldoAwalTotal: 1000000,
+      priorOperationalNet: 0,
+      inflowTotal: 500000,
+      outflowTotal: 200000,
+      netCashflow: 300000,
+      closingBalance: 1300000,
+      transactions: [],
+      summary: {
+        openingBalance: 1000000,
+        saldoAwalTotal: 1000000,
+        priorOperationalNet: 0,
+        inflowTotal: 500000,
+        outflowTotal: 200000,
+        netCashflow: 300000,
+        closingBalance: 1300000,
+      },
+    };
+    vi.mocked(apiFetch).mockResolvedValueOnce(mockResult);
+
+    const res = await listCashFlowEntries({
+      period_year: 2026,
+      period_month: 11,
+      direction: 'in',
+      category: 'SETORAN_ANGGOTA',
+      search: 'Budi',
+      sort: 'desc',
+    });
+
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/cash-flow?period_year=2026&period_month=11&direction=in&category=SETORAN_ANGGOTA&search=Budi&sort=desc',
+      { method: 'GET' }
+    );
+    expect(res).toEqual(mockResult);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce(mockResult);
+    await listCashFlowEntries();
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/cash-flow', { method: 'GET' });
+  });
+
+  it('createManualCashFlowEntry, updateManualCashFlowEntry, and deleteManualCashFlowEntry call D1 /api/cash-flow routes', async () => {
+    const sampleEntry = {
+      id: 'cf/manual 1',
+      direction: 'out' as const,
+      amount: 150000,
+      category: 'BEBAN_OPERASIONAL',
+      reference_id: null,
+      description: 'ATK Kantor',
+      transaction_date: '2026-11-20',
+      created_by: 'admin-1',
+      created_at: '2026-11-20T08:00:00.000Z',
+    };
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, entry: sampleEntry });
+    const created = await createManualCashFlowEntry({
+      direction: 'out',
+      amount: 150000,
+      category: 'BEBAN_OPERASIONAL',
+      description: 'ATK Kantor',
+      transaction_date: '2026-11-20',
+    });
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'create',
+        direction: 'out',
+        amount: 150000,
+        category: 'BEBAN_OPERASIONAL',
+        description: 'ATK Kantor',
+        transaction_date: '2026-11-20',
+      }),
+    });
+    expect(created.entry).toEqual(sampleEntry);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      entry: { ...sampleEntry, amount: 175000 },
+    });
+    const updated = await updateManualCashFlowEntry('cf/manual 1', { amount: 175000 });
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow/cf%2Fmanual%201', {
+      method: 'PUT',
+      body: JSON.stringify({ amount: 175000 }),
+    });
+    expect(updated.entry.amount).toBe(175000);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, deletedId: 'cf/manual 1' });
+    const deleted = await deleteManualCashFlowEntry('cf/manual 1');
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow/cf%2Fmanual%201', {
+      method: 'DELETE',
+    });
+    expect(deleted).toEqual({ success: true, deletedId: 'cf/manual 1' });
+  });
+});
 
 describe('cashFlowService - resetFinancialTransactions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('calls RPC reset_financial_transactions with adminId when provided', async () => {
-    const mockRpcResponse = {
+  it('calls POST /api/cash-flow with reset_financial_transactions and adminId when provided', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
       success: true,
       message: 'Seluruh transaksi kas keuangan, penjualan kasir, dan penarikan simpanan berhasil direset.',
       sales_deleted: 15,
       withdrawals_deleted: 4,
       cash_flow_deleted: 28,
       shifts_deleted: 2,
-    };
-
-    (supabase.rpc as any).mockResolvedValueOnce({
-      data: mockRpcResponse,
-      error: null,
     });
 
     const result = await resetFinancialTransactions('admin-uuid-123');
 
-    expect(supabase.rpc).toHaveBeenCalledTimes(1);
-    expect(supabase.rpc).toHaveBeenCalledWith('reset_financial_transactions', {
-      p_admin_id: 'admin-uuid-123',
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reset_financial_transactions',
+        adminId: 'admin-uuid-123',
+      }),
     });
     expect(result.success).toBe(true);
     expect(result.sales_deleted).toBe(15);
@@ -46,63 +148,42 @@ describe('cashFlowService - resetFinancialTransactions', () => {
     expect(result.shifts_deleted).toBe(2);
   });
 
-  it('calls RPC reset_financial_transactions with null when adminId is undefined or omitted', async () => {
-    const mockRpcResponse = {
+  it('sends adminId: null when omitted and normalizes deleted_* field aliases', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
       success: true,
       message: 'Reset berhasil',
-      sales_deleted: 0,
-      withdrawals_deleted: 0,
-      cash_flow_deleted: 0,
-    };
-
-    (supabase.rpc as any).mockResolvedValueOnce({
-      data: mockRpcResponse,
-      error: null,
+      deleted_sales: 3,
+      deleted_withdrawals: 1,
+      deleted_cash_flows: 9,
     });
 
     const result = await resetFinancialTransactions();
 
-    expect(supabase.rpc).toHaveBeenCalledTimes(1);
-    expect(supabase.rpc).toHaveBeenCalledWith('reset_financial_transactions', {
-      p_admin_id: null,
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reset_financial_transactions',
+        adminId: null,
+      }),
     });
-    expect(result.success).toBe(true);
+    expect(result).toMatchObject({
+      success: true,
+      sales_deleted: 3,
+      withdrawals_deleted: 1,
+      cash_flow_deleted: 9,
+      deleted_sales: 3,
+      deleted_withdrawals: 1,
+      deleted_cash_flows: 9,
+    });
   });
 
-  it('handles error response from Supabase RPC gracefully', async () => {
-    (supabase.rpc as any).mockResolvedValueOnce({
-      data: null,
-      error: { message: 'Permission denied for function reset_financial_transactions' },
-    });
+  it('handles API rejection gracefully and returns error message', async () => {
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Permission denied for reset'));
 
     const result = await resetFinancialTransactions('admin-uuid-456');
 
     expect(result.success).toBe(false);
-    expect(result.message).toContain('Permission denied');
-  });
-
-  it('provides helpful message when RPC is missing from schema cache', async () => {
-    (supabase.rpc as any).mockResolvedValueOnce({
-      data: null,
-      error: {
-        code: 'PGRST202',
-        message: 'Could not find the function public.reset_financial_transactions(p_admin_id) in the schema cache',
-      },
-    });
-
-    const result = await resetFinancialTransactions('admin-uuid-456');
-
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('Fungsi database reset_financial_transactions belum dipasang pada database Supabase');
-  });
-
-  it('handles caught exceptions when RPC call throws', async () => {
-    (supabase.rpc as any).mockRejectedValueOnce(new Error('Network error connecting to database'));
-
-    const result = await resetFinancialTransactions();
-
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('Network error connecting to database');
+    expect(result.message).toContain('Permission denied for reset');
   });
 });
 
@@ -111,261 +192,94 @@ describe('cashFlowService - syncOpeningSavingsBalanceToCashFlow', () => {
     vi.clearAllMocks();
   });
 
-  function setupMockStore(initialState: {
-    depositTransactions?: any[];
-    memberDeposits?: any[];
-    cashFlow?: any[];
-    systemSettings?: any[];
-    failDescriptionColumn?: boolean;
-  }) {
-    const dtStore = [...(initialState.depositTransactions || [])];
-    const mdStore = [...(initialState.memberDeposits || [])];
-    const cfStore = [...(initialState.cashFlow || [])];
-    const ssStore = [...(initialState.systemSettings || [])];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue({
-            range: vi.fn().mockImplementation(async (from: number, to: number) => ({
-              data: dtStore.slice(from, to + 1),
-              error: null,
-            })),
-          }),
-          insert: vi.fn().mockImplementation(async (payload: any) => {
-            const rows = Array.isArray(payload) ? payload : [payload];
-            dtStore.push(...rows);
-            return { error: null };
-          }),
-        };
-      }
-      if (table === 'member_deposits') {
-        return {
-          select: vi.fn().mockReturnValue({
-            range: vi.fn().mockImplementation(async (from: number, to: number) => ({
-              data: mdStore.slice(from, to + 1),
-              error: null,
-            })),
-          }),
-        };
-      }
-      if (table === 'system_settings') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((_col: string, val: string) => ({
-              maybeSingle: vi.fn().mockResolvedValue({
-                data: ssStore.find((r) => r.key === val) || null,
-                error: null,
-              }),
-            })),
-          }),
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (initialState.failDescriptionColumn && cols === '*') {
-              return {
-                eq: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: null,
-                    error: { code: 'PGRST204', message: 'Could not find the description column' },
-                  }),
-                }),
-              };
-            }
-            return {
-              eq: vi.fn().mockImplementation((_col: string, val: string) => ({
-                order: vi.fn().mockResolvedValue({
-                  data: cfStore.filter((r) => r.category === val),
-                  error: null,
-                }),
-              })),
-            };
-          }),
-          insert: vi.fn().mockImplementation(async (payload: any) => {
-            if (initialState.failDescriptionColumn && 'description' in payload) {
-              return {
-                error: { code: 'PGRST204', message: 'Could not find the description column' },
-              };
-            }
-            cfStore.push({ id: `cf-${cfStore.length + 1}`, ...payload });
-            return { error: null };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => ({
-            eq: vi.fn().mockImplementation(async (_col: string, id: string) => {
-              if (initialState.failDescriptionColumn && 'description' in payload) {
-                return {
-                  error: { code: '42703', message: 'column "description" does not exist' },
-                };
-              }
-              const row = cfStore.find((r) => r.id === id);
-              if (row) Object.assign(row, payload);
-              return { error: null };
-            }),
-          })),
-          delete: vi.fn().mockImplementation(() => ({
-            eq: vi.fn().mockImplementation(async (col: string, val: string) => {
-              for (let i = cfStore.length - 1; i >= 0; i--) {
-                if (cfStore[i][col] === val) cfStore.splice(i, 1);
-              }
-              return { error: null };
-            }),
-            in: vi.fn().mockImplementation(async (col: string, vals: string[]) => {
-              for (let i = cfStore.length - 1; i >= 0; i--) {
-                if (vals.includes(cfStore[i][col])) cfStore.splice(i, 1);
-              }
-              return { error: null };
-            }),
-          })),
-        };
-      }
-      return {};
+  it('posts sync_opening_savings to /api/cash-flow and rounds numeric totals', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      synced: true,
+      totalOpening: 1000000.4,
+      diff: 349999.8,
     });
 
-    return { dtStore, cfStore };
-  }
+    const res = await syncOpeningSavingsBalanceToCashFlow('2026-03-01', 1000000);
 
-  it('inserts exactly 1 consolidated SALDO_AWAL_SIMPANAN cash_flow row on first import', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [
-        { member_deposit_id: 'md-p', transaction_type: 'deposit', amount: 100000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-        { member_deposit_id: 'md-w', transaction_type: 'deposit', amount: 500000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-        { member_deposit_id: 'md-b', transaction_type: 'deposit', amount: 250000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-        { member_deposit_id: 'md-l', transaction_type: 'deposit', amount: 150000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-      ],
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_opening_savings',
+        cutOffDateStr: '2026-03-01',
+        overrideTotalOpening: 1000000,
+      }),
     });
-
-    const res = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-
-    expect(res).toEqual({ synced: true, totalOpening: 1000000, diff: 1000000 });
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0]).toMatchObject({
-      direction: 'in',
-      category: 'SALDO_AWAL_SIMPANAN',
-      amount: 1000000,
-      description: 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)',
-      created_at: '2026-03-01T00:00:00.000Z',
-    });
+    expect(res).toEqual({ synced: true, totalOpening: 1000000, diff: 350000 });
   });
 
-  it('updates existing SALDO_AWAL_SIMPANAN row idempotently on both upward and downward revisions without duplicates', async () => {
-    const dt = [
-      { member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 850000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-    ];
-    const { cfStore } = setupMockStore({ depositTransactions: dt });
-
-    await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].amount).toBe(850000);
-
-    // Revisi naik -> 1.200.000
-    dt[0].amount = 1200000;
-    const upRes = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(upRes).toEqual({ synced: true, totalOpening: 1200000, diff: 350000 });
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].amount).toBe(1200000);
-
-    // Revisi turun -> 600.000
-    dt[0].amount = 600000;
-    const downRes = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(downRes).toEqual({ synced: true, totalOpening: 600000, diff: -600000 });
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].amount).toBe(600000);
-  });
-
-  it('updates created_at when cutOffDateStr changes even if nominal amount is unchanged', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [
-        { member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 500000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-      ],
-      cashFlow: [
-        {
-          id: 'cf-1',
-          direction: 'in',
-          category: 'SALDO_AWAL_SIMPANAN',
-          amount: 500000,
-          description: 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)',
-          created_at: '2026-03-01T00:00:00.000Z',
-        },
-      ],
+  it('syncInitialSavingsOpeningCashFlow forwards arguments in (effectiveDateStr, overrideTotalOpening) order', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      synced: true,
+      totalOpening: 500000,
+      diff: 0,
     });
 
-    const res = await syncOpeningSavingsBalanceToCashFlow('2026-04-01');
+    const res = await syncInitialSavingsOpeningCashFlow(500000, '2026-04-01');
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_opening_savings',
+        cutOffDateStr: '2026-04-01',
+        overrideTotalOpening: 500000,
+      }),
+    });
     expect(res).toEqual({ synced: true, totalOpening: 500000, diff: 0 });
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].created_at).toBe('2026-04-01T00:00:00.000Z');
   });
 
-  it('deletes existing SALDO_AWAL_SIMPANAN row when totalOpening becomes 0 (e.g. after Reset Data)', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [],
-      cashFlow: [
-        {
-          id: 'cf-old',
-          direction: 'in',
-          category: 'SALDO_AWAL_SIMPANAN',
-          amount: 1500000,
-          created_at: '2026-03-01T00:00:00.000Z',
-        },
-      ],
-    });
-
-    const res = await syncOpeningSavingsBalanceToCashFlow();
-    expect(res).toEqual({ synced: true, totalOpening: 0, diff: -1500000 });
-    expect(cfStore).toHaveLength(0);
-  });
-
-  it('deduplicates multiple existing SALDO_AWAL_SIMPANAN rows into a single row', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [
-        { member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 900000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-      ],
-      cashFlow: [
-        {
-          id: 'cf-1',
-          direction: 'in',
-          category: 'SALDO_AWAL_SIMPANAN',
-          amount: 900000,
-          description: 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)',
-          created_at: '2026-03-01T00:00:00.000Z',
-        },
-        {
-          id: 'cf-dup-2',
-          direction: 'in',
-          category: 'SALDO_AWAL_SIMPANAN',
-          amount: 900000,
-          description: 'Duplicate row',
-          created_at: '2026-03-01T00:00:00.000Z',
-        },
-      ],
-    });
+  it('returns defensive non-blocking fallback when sync_opening_savings fails', async () => {
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('D1 temporarily unavailable'));
 
     const res = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(res.synced).toBe(true);
-    expect(res.totalOpening).toBe(900000);
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].id).toBe('cf-1');
+    expect(res).toEqual({ synced: false, totalOpening: 0, diff: 0 });
   });
 
-  it('excludes post-cutoff Setoran Simpanan Pokok and post-cutoff monthly deposits while summing opening/pre-cutoff txs', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [
-        // Included: cut-off
-        { transaction_type: 'deposit', amount: 400000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-        // Included: for_year < 2026
-        { transaction_type: 'deposit', amount: 100000, for_year: 2025, for_month: 12, description: 'Import Matriks Buku Besar' },
-        // Included: for_year === 2026 && for_month <= 2
-        { transaction_type: 'deposit', amount: 50000, for_year: 2026, for_month: 1, description: 'Import Matriks Buku Besar' },
-        // Excluded: post-cutoff Setoran Simpanan Pokok (for_month: null)
-        { transaction_type: 'deposit', amount: 100000, for_year: null, for_month: null, description: 'Setoran Simpanan Pokok' },
-        // Excluded: post-cutoff Pelunasan Simpanan Pokok
-        { transaction_type: 'deposit', amount: 100000, for_year: null, for_month: null, description: 'Pelunasan Simpanan Pokok Anggota' },
-        // Excluded: post-cutoff monthly deposit (March 2026)
-        { transaction_type: 'deposit', amount: 75000, for_year: 2026, for_month: 3, description: 'Setoran Rutin Bulanan' },
-      ],
-    });
+  it('isOpeningDepositTransaction excludes post-cutoff Setoran Simpanan Pokok and post-cutoff monthly deposits while including opening/pre-cutoff txs', () => {
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'withdrawal', amount: 100000, description: 'Saldo Awal' },
+        '2026-03-01'
+      )
+    ).toBe(false);
 
+    // Included: cut-off keyword
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 400000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
+        '2026-03-01'
+      )
+    ).toBe(true);
+
+    // Included: for_year < 2026
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 100000, for_year: 2025, for_month: 12, description: 'Import Matriks Buku Besar' },
+        '2026-03-01'
+      )
+    ).toBe(true);
+
+    // Included: for_year === 2026 && for_month < 3
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 50000, for_year: 2026, for_month: 1, description: 'Import Matriks Buku Besar' },
+        '2026-03-01'
+      )
+    ).toBe(true);
+
+    // Included: null for_year & for_month without operational keywords
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 100000, for_year: null, for_month: null, description: 'Migrasi Data' },
+        '2026-03-01'
+      )
+    ).toBe(true);
+
+    // Excluded: post-cutoff Setoran Simpanan Pokok
     expect(
       isOpeningDepositTransaction(
         { transaction_type: 'deposit', amount: 100000, for_year: null, for_month: null, description: 'Setoran Simpanan Pokok' },
@@ -373,29 +287,20 @@ describe('cashFlowService - syncOpeningSavingsBalanceToCashFlow', () => {
       )
     ).toBe(false);
 
-    const res = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(res.totalOpening).toBe(550000);
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0].amount).toBe(550000);
-  });
+    // Excluded: post-cutoff Pelunasan Simpanan Pokok
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 100000, for_year: null, for_month: null, description: 'Pelunasan Simpanan Pokok Anggota' },
+        '2026-03-01'
+      )
+    ).toBe(false);
 
-  it('falls back cleanly without description column on PGRST204 / 42703 schema errors', async () => {
-    const { cfStore } = setupMockStore({
-      depositTransactions: [
-        { transaction_type: 'deposit', amount: 300000, for_year: 2026, for_month: 2, description: 'Saldo Awal Cut-Off (s/d Feb 2026)' },
-      ],
-      failDescriptionColumn: true,
-    });
-
-    const insRes = await syncOpeningSavingsBalanceToCashFlow('2026-03-01');
-    expect(insRes).toEqual({ synced: true, totalOpening: 300000, diff: 300000 });
-    expect(cfStore).toHaveLength(1);
-    expect(cfStore[0]).toEqual({
-      id: 'cf-1',
-      direction: 'in',
-      category: 'SALDO_AWAL_SIMPANAN',
-      amount: 300000,
-      created_at: '2026-03-01T00:00:00.000Z',
-    });
+    // Excluded: post-cutoff monthly deposit (March 2026)
+    expect(
+      isOpeningDepositTransaction(
+        { transaction_type: 'deposit', amount: 75000, for_year: 2026, for_month: 3, description: 'Setoran Rutin Bulanan' },
+        '2026-03-01'
+      )
+    ).toBe(false);
   });
 });
