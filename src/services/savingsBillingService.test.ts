@@ -6,6 +6,11 @@ import {
   paySavingsBillArrears,
 } from './savingsBillingService';
 import { clearTierCache } from './savingsRateService';
+import { apiFetch } from '../lib/apiClient';
+
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
 
 interface MockTables {
   anggota: any[];
@@ -123,129 +128,150 @@ function resetTables(overrides: Partial<MockTables> = {}) {
   };
 }
 
-function createQueryBuilder(tableName: keyof MockTables) {
-  let op: 'select' | 'insert' = 'select';
-  let writePayload: any = null;
-  const eqFilters: Record<string, any> = {};
-  let orderByCol: string | null = null;
-  let orderAsc = true;
-  let rangeStart: number | null = null;
-  let rangeEnd: number | null = null;
-  let singleMode: 'none' | 'single' | 'maybeSingle' = 'none';
+function setupApiMock() {
+  vi.mocked(apiFetch).mockImplementation(async (url: string, options?: RequestInit) => {
+    const method = (options?.method || 'GET').toUpperCase();
+    const parsedUrl = new URL(url, 'http://localhost');
+    const pathname = parsedUrl.pathname;
 
-  const applyFilters = (rows: any[]) => {
-    let filtered = (rows || []).filter((row) => {
-      for (const [k, v] of Object.entries(eqFilters)) {
-        if (row[k] !== v) return false;
+    if (pathname === '/api/members' && method === 'GET') {
+      const statusParam = (parsedUrl.searchParams.get('status') || '').trim().toUpperCase();
+      const members =
+        statusParam === 'ACTIVE'
+          ? tables.anggota.filter(
+              (m) => String(m.membership_status || 'ACTIVE').toUpperCase() === 'ACTIVE'
+            )
+          : tables.anggota;
+      return { members, total: members.length };
+    }
+
+    if (pathname === '/api/deposits' && method === 'GET') {
+      return {
+        accounts: tables.member_deposits,
+        transactions: tables.deposit_transactions,
+        types: tables.deposit_types,
+      };
+    }
+
+    if (pathname === '/api/deposits/types' && method === 'GET') {
+      return { types: tables.deposit_types };
+    }
+
+    if (pathname === '/api/deposits/rates' && method === 'GET') {
+      const scope = (parsedUrl.searchParams.get('scope') || 'all').toLowerCase();
+      const depositTypeCode = (parsedUrl.searchParams.get('deposit_type_code') || '').toUpperCase();
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+
+      const tiers =
+        scope === 'all' || scope === 'tiers'
+          ? tables.savings_rate_tiers.filter(
+              (t) =>
+                !depositTypeCode ||
+                String(t.deposit_type_code || '').toUpperCase() === depositTypeCode
+            )
+          : [];
+      const memberRates =
+        scope === 'all' || scope === 'member_lebaran'
+          ? tables.member_lebaran_rates.filter(
+              (r) => !memberId || r.member_id === memberId
+            )
+          : [];
+
+      return { tiers, memberRates };
+    }
+
+    if (pathname === '/api/system-settings' && method === 'GET') {
+      const key = parsedUrl.searchParams.get('key') || '';
+      const found = tables.system_settings.find((s) => s.key === key) || null;
+      return {
+        key,
+        value: found ? found.value ?? null : null,
+        setting: found,
+      };
+    }
+
+    if (pathname === '/api/registers/next' && method === 'GET') {
+      const prefix = (parsedUrl.searchParams.get('prefix') || 'KS').toUpperCase();
+      const dateStr = parsedUrl.searchParams.get('date') || '2026-11-19';
+      const yymm = dateStr.slice(2, 4) + dateStr.slice(5, 7);
+      const seq = String(tables.deposit_transactions.length + 1).padStart(4, '0');
+      return { code: `${prefix}${yymm}-${seq}` };
+    }
+
+    if (pathname === '/api/deposits/transactions' && method === 'POST') {
+      const body = JSON.parse(String(options?.body || '{}'));
+      const entries = Array.isArray(body.items) ? body.items : [body];
+      const createdTxs: any[] = [];
+
+      for (const entry of entries) {
+        let memberDepositId = entry.member_deposit_id;
+        if (!memberDepositId && entry.member_id && entry.deposit_type_id) {
+          let existingAcc = tables.member_deposits.find(
+            (md) => md.member_id === entry.member_id && md.deposit_type_id === entry.deposit_type_id
+          );
+          if (!existingAcc) {
+            existingAcc = {
+              id: `md-${tables.member_deposits.length + 1}`,
+              member_id: entry.member_id,
+              deposit_type_id: entry.deposit_type_id,
+              balance: 0,
+            };
+            tables.member_deposits.push(existingAcc);
+          }
+          memberDepositId = existingAcc.id;
+        }
+
+        const txId = `deposit_transactions-${tables.deposit_transactions.length + 1}`;
+        const tx = {
+          id: txId,
+          member_deposit_id: memberDepositId,
+          amount: entry.amount,
+          transaction_type: entry.transaction_type || 'deposit',
+          for_month: entry.for_month ?? null,
+          for_year: entry.for_year ?? null,
+          period_month: entry.period_month ?? entry.for_month ?? null,
+          period_year: entry.period_year ?? entry.for_year ?? null,
+          transaction_date: entry.transaction_date || '2026-11-19',
+          payment_method: entry.payment_method || 'tunai',
+          reference_no: entry.reference_no || null,
+          description: entry.description || '',
+          notes: entry.notes || null,
+          created_at: '2026-11-19T04:15:00.000Z',
+        };
+        tables.deposit_transactions.push(tx);
+        insertedLog.push({ table: 'deposit_transactions', payload: tx });
+        createdTxs.push(tx);
+
+        const cf = {
+          id: `cash_flow-${tables.cash_flow.length + 1}`,
+          direction: 'in',
+          category: entry.category || 'Setoran Simpanan',
+          amount: entry.amount,
+          reference_id: txId,
+          description: entry.description || '',
+          created_at: tx.created_at,
+        };
+        tables.cash_flow.push(cf);
+        insertedLog.push({ table: 'cash_flow', payload: cf });
       }
-      return true;
-    });
 
-    if (orderByCol) {
-      const col = orderByCol;
-      filtered = [...filtered].sort((a, b) => {
-        if (a[col] < b[col]) return orderAsc ? -1 : 1;
-        if (a[col] > b[col]) return orderAsc ? 1 : -1;
-        return 0;
-      });
+      return {
+        success: true,
+        transaction: createdTxs[0] || null,
+        transactions: createdTxs,
+      };
     }
 
-    if (rangeStart !== null && rangeEnd !== null) {
-      filtered = filtered.slice(rangeStart, rangeEnd + 1);
-    }
-
-    return filtered;
-  };
-
-  const execute = async () => {
-    const tableRows = (tables[tableName] || []) as any[];
-
-    if (op === 'insert') {
-      const rowsToInsert = Array.isArray(writePayload) ? writePayload : [writePayload];
-      const inserted = rowsToInsert.map((r, i) => ({
-        id: r.id || `${tableName}-${tableRows.length + i + 1}`,
-        created_at: r.created_at || '2026-11-19T04:15:00.000Z',
-        ...r,
-      }));
-      tableRows.push(...inserted);
-      for (const item of inserted) {
-        insertedLog.push({ table: tableName, payload: item });
-      }
-      if (singleMode === 'single' || singleMode === 'maybeSingle') {
-        return { data: inserted[0] || null, error: null };
-      }
-      return { data: inserted, error: null };
-    }
-
-    const result = applyFilters(tableRows);
-    if (singleMode === 'single') {
-      if (result.length === 0) return { data: null, error: { message: 'Row not found' } };
-      return { data: result[0], error: null };
-    }
-    if (singleMode === 'maybeSingle') {
-      return { data: result[0] || null, error: null };
-    }
-    return { data: result, error: null };
-  };
-
-  const builder: any = {
-    select: () => builder,
-    insert: (payload: any) => {
-      op = 'insert';
-      writePayload = payload;
-      return builder;
-    },
-    eq: (col: string, val: any) => {
-      eqFilters[col] = val;
-      return builder;
-    },
-    order: (col: string, opts?: { ascending?: boolean }) => {
-      orderByCol = col;
-      orderAsc = opts?.ascending !== false;
-      return builder;
-    },
-    range: (start: number, end: number) => {
-      rangeStart = start;
-      rangeEnd = end;
-      return builder;
-    },
-    single: () => {
-      singleMode = 'single';
-      return builder;
-    },
-    maybeSingle: () => {
-      singleMode = 'maybeSingle';
-      return builder;
-    },
-    then: (resolve: any, reject: any) => execute().then(resolve, reject),
-  };
-
-  return builder;
+    throw new Error(`Unexpected apiFetch call in test: ${method} ${url}`);
+  });
 }
-
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: (tableName: keyof MockTables) => createQueryBuilder(tableName),
-    auth: {
-      getUser: vi.fn(async () => ({
-        data: { user: { id: 'admin-1', email: 'admin@simkop.id' } },
-      })),
-    },
-  },
-}));
-
-vi.mock('./depositManagementService', async (importOriginal) => {
-  const actual = await importOriginal<any>();
-  return {
-    ...actual,
-    ensureMandatoryDepositsAndEnroll: vi.fn(async () => undefined),
-  };
-});
 
 describe('savingsBillingService — Aggregate Arrears & Billing', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     clearTierCache();
     resetTables();
+    setupApiMock();
   });
 
   it('calculates full 9-month arrears (Mar-26 s/d Nov-26 = Rp 1.800.000) for unpaid Simpanan Wajib', async () => {

@@ -8,50 +8,53 @@ import {
   ensureMandatoryDepositsAndEnroll,
   getMemberDepositBills,
   addDepositTransaction,
-  getMonthlyDepositCommitments
+  getMonthlyDepositCommitments,
 } from './depositManagementService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
+import { clearTierCache } from './savingsRateService';
 
-vi.mock('../lib/supabaseClient', () => {
-  return {
-    supabase: {
-      from: vi.fn(),
-      rpc: vi.fn()
-    }
-  };
-});
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
 
 describe('depositManagementService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
   });
 
   describe('getDepositTypes', () => {
     it('harus memuat deposit_types dan menyinkronkan dengan tarif simpanan bertingkat', async () => {
       const mockTypes = [
-        { id: 'dt-1', code: 'SW', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 50000, can_be_withdrawn: false, is_active: true }
+        {
+          id: 'dt-1',
+          code: 'SW',
+          name: 'Simpanan Wajib',
+          frequency_type: 'monthly',
+          default_amount: 50000,
+          can_be_withdrawn: false,
+          is_active: true,
+        },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockTypes, error: null })
-            })
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits/types') {
+          return { types: mockTypes };
         }
-        if (table === 'savings_rate_tiers') {
+        if (url.startsWith('/api/deposits/rates?scope=tiers')) {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    { id: 't-wajib', deposit_type_code: 'WAJIB', start_year: 2025, start_month: 1, end_year: null, end_month: null, monthly_rate: 250000 }
-                  ],
-                  error: null
-                })
-              })
-            })
+            tiers: [
+              {
+                id: 't-wajib',
+                deposit_type_code: 'WAJIB',
+                start_year: 2025,
+                start_month: 1,
+                end_year: null,
+                end_month: null,
+                monthly_rate: 250000,
+              },
+            ],
+            memberRates: [],
           };
         }
         return {};
@@ -60,18 +63,15 @@ describe('depositManagementService', () => {
       const types = await getDepositTypes();
       expect(types).toHaveLength(1);
       expect(types[0].effective_amount).toBe(250000);
+      expect(types[0].rate_source).toBe('tier');
     });
 
-    it('harus mengembalikan array kosong jika tabel belum ada (42P01)', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: null, error: { code: '42P01', message: 'relation does not exist' } })
-            })
-          };
+    it('harus mengembalikan array kosong jika daftar jenis simpanan kosong', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits/types') {
+          return { types: [] };
         }
-        return {};
+        return { tiers: [], memberRates: [] };
       });
 
       const types = await getDepositTypes();
@@ -81,77 +81,98 @@ describe('depositManagementService', () => {
 
   describe('CRUD deposit_types', () => {
     it('harus menambahkan jenis simpanan baru', async () => {
-      const newType = { code: 'ST', name: 'Simpanan Khusus', frequency_type: 'monthly', default_amount: 75000, can_be_withdrawn: true, is_active: true };
-      const mockSingle = vi.fn().mockResolvedValue({ data: { id: 'dt-new', ...newType }, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ single: mockSingle });
-      const mockInsert = vi.fn().mockReturnValue({ select: mockSelect });
-      (supabase.from as any).mockReturnValue({ insert: mockInsert });
+      const newType = {
+        code: 'ST',
+        name: 'Simpanan Khusus',
+        frequency_type: 'monthly',
+        default_amount: 75000,
+        can_be_withdrawn: true,
+        is_active: true,
+      };
+      vi.mocked(apiFetch).mockResolvedValue({
+        success: true,
+        type: { id: 'dt-new', ...newType },
+      });
 
       const res = await addDepositType(newType);
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', {
+        method: 'POST',
+        body: JSON.stringify(newType),
+      });
       expect(res.id).toBe('dt-new');
       expect(res.code).toBe('ST');
     });
 
     it('harus mengupdate jenis simpanan', async () => {
-      const mockSingle = vi.fn().mockResolvedValue({ data: { id: 'dt-1', name: 'Simpanan Wajib Update' }, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ single: mockSingle });
-      const mockEq = vi.fn().mockReturnValue({ select: mockSelect });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ update: mockUpdate });
+      vi.mocked(apiFetch).mockResolvedValue({
+        success: true,
+        type: { id: 'dt-1', name: 'Simpanan Wajib Update' },
+      });
 
       const res = await updateDepositType('dt-1', { name: 'Simpanan Wajib Update' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', {
+        method: 'PUT',
+        body: JSON.stringify({ id: 'dt-1', name: 'Simpanan Wajib Update' }),
+      });
       expect(res.name).toBe('Simpanan Wajib Update');
     });
 
     it('harus menghapus jenis simpanan', async () => {
-      const mockEq = vi.fn().mockResolvedValue({ error: null });
-      const mockDelete = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ delete: mockDelete });
+      vi.mocked(apiFetch).mockResolvedValue({ success: true });
 
       await expect(deleteDepositType('dt-1')).resolves.not.toThrow();
-      expect(mockDelete).toHaveBeenCalled();
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types?id=dt-1', {
+        method: 'DELETE',
+      });
     });
   });
 
   describe('getMemberDeposits & getMemberDepositBills', () => {
+    it('harus memuat rekening simpanan anggota dari /api/deposits?view=accounts', async () => {
+      const mockAccounts = [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-sw' }];
+      vi.mocked(apiFetch).mockResolvedValue({ accounts: mockAccounts });
+
+      const accounts = await getMemberDeposits('m-1');
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=accounts&member_id=m-1', {
+        method: 'GET',
+      });
+      expect(accounts).toEqual(mockAccounts);
+    });
+
     it('harus memuat tagihan simpanan anggota dengan benar', async () => {
       const mockTypes = [
-        { id: 'dt-sw', code: 'SW', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 50000, is_active: true }
+        {
+          id: 'dt-sw',
+          code: 'SW',
+          name: 'Simpanan Wajib',
+          frequency_type: 'monthly',
+          default_amount: 50000,
+          can_be_withdrawn: false,
+          is_active: true,
+        },
       ];
-      const mockMemberDeposits = [
-        { id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-sw' }
-      ];
+      const mockMemberDeposits = [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-sw' }];
       const mockTx = [
-        { id: 'tx-1', member_deposit_id: 'md-1', amount: 20000, for_month: 11, for_year: 2026 }
+        { id: 'tx-1', member_deposit_id: 'md-1', amount: 20000, for_month: 11, for_year: 2026 },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          const queryObj: any = {
-            order: vi.fn().mockResolvedValue({ data: mockTypes, error: null }),
-            then: (resolve: any) => Promise.resolve({ data: mockTypes, error: null }).then(resolve)
-          };
-          return {
-            select: vi.fn().mockReturnValue(queryObj)
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits/types') {
+          return { types: mockTypes };
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: mockMemberDeposits, error: null })
-            })
-          };
+        if (url.startsWith('/api/deposits/rates?scope=tiers')) {
+          return { tiers: [], memberRates: [] };
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: mockTx, error: null })
-            })
-          };
+        if (url.startsWith('/api/deposits/rates?scope=member_lebaran')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits?view=all&member_id=m-1') {
+          return { accounts: mockMemberDeposits, transactions: mockTx };
         }
         return {};
       });
 
+      await expect(ensureMandatoryDepositsAndEnroll('m-1')).resolves.toBeUndefined();
       const bills = await getMemberDepositBills('m-1', 11, 2026);
       expect(bills).toHaveLength(1);
       expect(bills[0].deposit_name).toBe('Simpanan Wajib');
@@ -160,49 +181,98 @@ describe('depositManagementService', () => {
   });
 
   describe('addDepositTransaction', () => {
-    it('harus mencatat transaksi setoran simpanan', async () => {
+    it('harus mencatat transaksi setoran simpanan melalui /api/deposits/transactions', async () => {
       const mockTx = {
         id: 'tx-new',
         member_deposit_id: 'md-1',
         amount: 50000,
         for_month: 11,
         for_year: 2026,
-        transaction_type: 'deposit'
+        transaction_type: 'deposit',
       };
-      const mockSingle = vi.fn().mockResolvedValue({ data: mockTx, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ single: mockSingle });
-      const mockInsert = vi.fn().mockReturnValue({ select: mockSelect });
-      (supabase.from as any).mockReturnValue({ insert: mockInsert });
+      vi.mocked(apiFetch).mockResolvedValue({ success: true, transaction: mockTx });
 
       const res = await addDepositTransaction('md-1', 50000, 11, 2026);
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/transactions',
+        expect.objectContaining({ method: 'POST' })
+      );
       expect(res.id).toBe('tx-new');
       expect(res.amount).toBe(50000);
     });
   });
 
   describe('getMonthlyDepositCommitments', () => {
-    it('harus memuat komitmen simpanan bulanan', async () => {
-      const mockCommitments = [
+    it('harus menghitung komitmen simpanan bulanan dari /api/members, /api/deposits, dan resolver tarif', async () => {
+      const mockMembers = [
         {
-          id: 'comm-1',
+          id: 'm-1',
+          nama: 'Budi',
+          nrp: 'NRP-01',
+          status: 'aktif',
+          membership_status: 'ACTIVE',
+          created_at: '2026-01-01T00:00:00Z',
+        },
+        {
+          id: 'm-future',
+          nama: 'Calon Anggota Des',
+          nrp: 'NRP-02',
+          status: 'aktif',
+          membership_status: 'ACTIVE',
+          created_at: '2026-12-01T00:00:00Z',
+        },
+      ];
+      const mockTypes = [
+        {
+          id: 'dt-sw',
+          code: 'SW',
+          name: 'Simpanan Wajib',
+          frequency_type: 'monthly',
+          default_amount: 100000,
+          can_be_withdrawn: false,
+          is_active: true,
+        },
+      ];
+      const mockAccounts = [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-sw' }];
+      const mockTransactions = [
+        {
+          id: 'tx-1',
+          member_deposit_id: 'md-1',
           member_id: 'm-1',
+          deposit_type_id: 'dt-sw',
+          amount: 100000,
           for_month: 11,
           for_year: 2026,
-          expected_amount: 100000,
-          paid_amount: 100000,
-          status: 'Lunas',
-          anggota: { nama: 'Budi', nrp: 'NRP-01' }
-        }
+          transaction_type: 'deposit',
+          description: 'Setoran Rutin Wajib',
+        },
       ];
 
-      const mockQuery: any = Promise.resolve({ data: mockCommitments, error: null });
-      mockQuery.eq = vi.fn().mockReturnValue(mockQuery);
-      const mockSelect = vi.fn().mockReturnValue(mockQuery);
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/members?status=ACTIVE') {
+          return { members: mockMembers, total: mockMembers.length };
+        }
+        if (url === '/api/deposits?view=all') {
+          return { accounts: mockAccounts, transactions: mockTransactions, types: mockTypes };
+        }
+        if (url.startsWith('/api/deposits/rates?scope=tiers')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url.startsWith('/api/deposits/rates?scope=member_lebaran')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits/types') {
+          return { types: mockTypes };
+        }
+        return {};
+      });
 
       const commitments = await getMonthlyDepositCommitments(11, 2026);
       expect(commitments).toHaveLength(1);
-      expect(commitments[0].status).toBe('Lunas');
+      expect(commitments[0].member_id).toBe('m-1');
+      expect(commitments[0].status).toBe('lunas');
+      expect(commitments[0].commitment_amount).toBe(100000);
+      expect(commitments[0].remaining_balance).toBe(0);
       expect(commitments[0].anggota?.nama).toBe('Budi');
     });
   });

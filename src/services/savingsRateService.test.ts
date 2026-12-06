@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getRateTiers,
   addRateTier,
+  updateRateTier,
   deleteRateTier,
   getApplicableRate,
   getActiveSavingsRateTiers,
@@ -26,12 +27,15 @@ import {
   DepositTypeRateRef,
   MemberLebaranRate
 } from './savingsRateService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
+import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
+
+vi.mock('./bulkWithdrawalService', () => ({
+  getLastCompletedLebaranCycle: vi.fn().mockResolvedValue(null),
 }));
 
 // Mock localStorage for test environment
@@ -225,7 +229,7 @@ describe('savingsRateService', () => {
   });
 
   describe('getRateTiers', () => {
-    it('should fetch rate tiers from Supabase when available and cache them', async () => {
+    it('should fetch rate tiers from /api/deposits/rates when available and cache them', async () => {
       const dbTiers: SavingsRateTier[] = [
         {
           id: 'db-1',
@@ -247,17 +251,10 @@ describe('savingsRateService', () => {
         }
       ];
 
-      const selectMock = vi.fn().mockReturnValue({
-        order: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: dbTiers, error: null })
-        })
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: selectMock
-      });
+      vi.mocked(apiFetch).mockResolvedValue({ tiers: dbTiers, memberRates: [] });
 
       const tiers = await getRateTiers(undefined, true);
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/rates?scope=tiers', { method: 'GET' });
       expect(tiers).toHaveLength(2);
       expect(tiers[0].monthly_rate).toBe(150000);
       expect(tiers[1].monthly_rate).toBe(200000);
@@ -267,31 +264,15 @@ describe('savingsRateService', () => {
       );
     });
 
-    it('should return stored local tiers when Supabase fails if localStorage has data, or empty array if empty', async () => {
-      const selectMock = vi.fn().mockReturnValue({
-        order: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: null, error: { message: 'Network error' } })
-        })
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: selectMock
-      });
+    it('should return stored local tiers when API fails if localStorage has data, or empty array if empty', async () => {
+      vi.mocked(apiFetch).mockRejectedValue(new Error('Network error'));
 
       const tiers = await getRateTiers(undefined, true);
       expect(tiers).toEqual([]);
     });
 
     it('should return empty array when table is empty and not resurrect default tiers', async () => {
-      const selectMock = vi.fn().mockReturnValue({
-        order: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: [], error: null })
-        })
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: selectMock
-      });
+      vi.mocked(apiFetch).mockResolvedValue({ tiers: [], memberRates: [] });
 
       const tiers = await getRateTiers(undefined, true);
       expect(tiers).toEqual([]);
@@ -314,34 +295,20 @@ describe('savingsRateService', () => {
         }
       ];
 
-      const eqMock = vi.fn().mockResolvedValue({
-        data: sampleTiers,
-        error: null
-      });
-
-      const order2Mock = vi.fn().mockReturnValue({
-        eq: eqMock
-      });
-
-      const order1Mock = vi.fn().mockReturnValue({
-        order: order2Mock
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          order: order1Mock
-        })
-      });
+      vi.mocked(apiFetch).mockResolvedValue({ tiers: sampleTiers, memberRates: [] });
 
       const wajibTiers = await getRateTiers('WAJIB', true);
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/rates?scope=tiers&deposit_type_code=WAJIB',
+        { method: 'GET' }
+      );
       expect(wajibTiers).toHaveLength(1);
       expect(wajibTiers.every(t => t.deposit_type_code === 'WAJIB')).toBe(true);
     });
   });
 
-  describe('addRateTier and Anti-Overlap Resolver', () => {
+  describe('addRateTier, updateRateTier, and Anti-Overlap Resolver', () => {
     it('should automatically cut prior open-ended tier to 1 month before new tier start', async () => {
-      // Setup initial state with an open-ended tier
       const initialTiers: SavingsRateTier[] = [
         {
           id: 'initial-wajib-open',
@@ -356,13 +323,25 @@ describe('savingsRateService', () => {
 
       mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
-      const updateMock = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ data: null, error: null })
-      });
-      const insertMock = vi.fn().mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({
-            data: {
+      const putCalls: any[] = [];
+      const postCalls: any[] = [];
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        const method = opts?.method || 'GET';
+        if (url.startsWith('/api/deposits/rates') && method === 'GET') {
+          return { tiers: initialTiers, memberRates: [] };
+        }
+        if (url === '/api/deposits/rates' && method === 'PUT') {
+          const payload = JSON.parse(String(opts?.body || '{}'));
+          putCalls.push(payload);
+          return { success: true, tier: { ...initialTiers[0], ...payload } };
+        }
+        if (url === '/api/deposits/rates' && method === 'POST') {
+          const payload = JSON.parse(String(opts?.body || '{}'));
+          postCalls.push(payload);
+          return {
+            success: true,
+            tier: {
               id: 'new-wajib-tier',
               deposit_type_code: 'WAJIB',
               start_year: 2025,
@@ -370,25 +349,12 @@ describe('savingsRateService', () => {
               end_year: null,
               end_month: null,
               monthly_rate: 200000
-            },
-            error: null
-          })
-        })
+            }
+          };
+        }
+        return {};
       });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        return {
-          select: vi.fn().mockReturnValue({
-            order: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: initialTiers, error: null })
-            })
-          }),
-          update: updateMock,
-          insert: insertMock
-        };
-      });
-
-      // Add new tier starting Nov 2025
       const newTier = await addRateTier({
         deposit_type_code: 'WAJIB',
         start_year: 2025,
@@ -401,15 +367,20 @@ describe('savingsRateService', () => {
       expect(newTier.start_year).toBe(2025);
       expect(newTier.start_month).toBe(11);
 
-      // Verify prior tier was cut to end at 2025-10
-      expect(updateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          end_year: 2025,
-          end_month: 10
-        })
-      );
+      expect(putCalls).toHaveLength(1);
+      expect(putCalls[0]).toMatchObject({
+        target: 'tier',
+        id: 'initial-wajib-open',
+        end_year: 2025,
+        end_month: 10
+      });
+      expect(postCalls).toHaveLength(1);
+      expect(postCalls[0]).toMatchObject({
+        target: 'tier',
+        deposit_type_code: 'WAJIB',
+        monthly_rate: 200000
+      });
 
-      // Check storage has both tiers with proper dates
       const stored = JSON.parse(mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY]) as SavingsRateTier[];
       const cutPrior = stored.find(t => t.id === 'initial-wajib-open');
       expect(cutPrior).toBeDefined();
@@ -432,13 +403,21 @@ describe('savingsRateService', () => {
 
       mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
-      const updateMock = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ data: null, error: null })
-      });
-      const insertMock = vi.fn().mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({
-            data: {
+      const putCalls: any[] = [];
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        const method = opts?.method || 'GET';
+        if (url.startsWith('/api/deposits/rates') && method === 'GET') {
+          return { tiers: initialTiers, memberRates: [] };
+        }
+        if (url === '/api/deposits/rates' && method === 'PUT') {
+          const payload = JSON.parse(String(opts?.body || '{}'));
+          putCalls.push(payload);
+          return { success: true, tier: { ...initialTiers[0], ...payload } };
+        }
+        if (url === '/api/deposits/rates' && method === 'POST') {
+          return {
+            success: true,
+            tier: {
               id: 'tier-2027',
               deposit_type_code: 'WAJIB',
               start_year: 2027,
@@ -446,21 +425,11 @@ describe('savingsRateService', () => {
               end_year: null,
               end_month: null,
               monthly_rate: 250000
-            },
-            error: null
-          })
-        })
+            }
+          };
+        }
+        return {};
       });
-
-      (supabase.from as any).mockImplementation(() => ({
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockReturnValue({
-            order: vi.fn().mockResolvedValue({ data: initialTiers, error: null })
-          })
-        }),
-        update: updateMock,
-        insert: insertMock
-      }));
 
       await addRateTier({
         deposit_type_code: 'WAJIB',
@@ -469,12 +438,32 @@ describe('savingsRateService', () => {
         monthly_rate: 250000
       });
 
-      expect(updateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          end_year: 2026,
-          end_month: 12
-        })
-      );
+      expect(putCalls[0]).toMatchObject({
+        target: 'tier',
+        id: 'initial-wajib-open',
+        end_year: 2026,
+        end_month: 12
+      });
+    });
+
+    it('should update an existing tier via PUT /api/deposits/rates', async () => {
+      const updated: SavingsRateTier = {
+        id: 'tier-1',
+        deposit_type_code: 'WAJIB',
+        start_year: 2025,
+        start_month: 1,
+        end_year: null,
+        end_month: null,
+        monthly_rate: 275000,
+      };
+      vi.mocked(apiFetch).mockResolvedValue({ success: true, tier: updated });
+
+      const res = await updateRateTier('tier-1', { monthly_rate: 275000 });
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/rates', {
+        method: 'PUT',
+        body: JSON.stringify({ target: 'tier', id: 'tier-1', monthly_rate: 275000 }),
+      });
+      expect(res.monthly_rate).toBe(275000);
     });
   });
 
@@ -503,17 +492,14 @@ describe('savingsRateService', () => {
 
       mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
-      const deleteMock = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ data: null, error: null })
-      });
-
-      (supabase.from as any).mockReturnValue({
-        delete: deleteMock
-      });
+      vi.mocked(apiFetch).mockResolvedValue({ success: true });
 
       const success = await deleteRateTier('tier-to-delete');
       expect(success).toBe(true);
-      expect(deleteMock).toHaveBeenCalled();
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/rates?id=tier-to-delete&target=tier',
+        { method: 'DELETE' }
+      );
 
       const stored = JSON.parse(mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY]) as SavingsRateTier[];
       expect(stored).toHaveLength(1);
@@ -535,17 +521,11 @@ describe('savingsRateService', () => {
 
       mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
-      const deleteMock = vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ data: null, error: null })
-      });
-
-      (supabase.from as any).mockReturnValue({
-        delete: deleteMock,
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockReturnValue({
-            order: vi.fn().mockResolvedValue({ data: [], error: null })
-          })
-        })
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        if (opts?.method === 'DELETE') {
+          return { success: true };
+        }
+        return { tiers: [], memberRates: [] };
       });
 
       await deleteRateTier('last-tier');
@@ -557,13 +537,9 @@ describe('savingsRateService', () => {
     });
 
     it('should throw error when database delete operation fails', async () => {
-      (supabase.from as any).mockReturnValue({
-        delete: vi.fn().mockReturnValue({
-          eq: vi.fn().mockResolvedValue({ data: null, error: new Error('RLS violation: delete not allowed') })
-        })
-      });
+      vi.mocked(apiFetch).mockRejectedValue(new Error('Forbidden: delete not allowed'));
 
-      await expect(deleteRateTier('tier-id')).rejects.toThrow('RLS violation: delete not allowed');
+      await expect(deleteRateTier('tier-id')).rejects.toThrow('Forbidden: delete not allowed');
     });
   });
 
@@ -599,24 +575,18 @@ describe('savingsRateService', () => {
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'savings_rate_tiers') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({ data: mockTiers, error: null })
-              })
-            })
-          };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits/rates?scope=tiers')) {
+          return { tiers: mockTiers, memberRates: [] };
         }
-        if (table === 'deposit_types') {
+        if (url.startsWith('/api/deposits/rates?scope=member_lebaran')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits/types') {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-pokok', code: 'SP', name: 'Simpanan Pokok', default_amount: 100000, is_active: true }
-              ],
-              error: null
-            })
+            types: [
+              { id: 'dt-pokok', code: 'SP', name: 'Simpanan Pokok', default_amount: 100000, is_active: true }
+            ]
           };
         }
         return {};
@@ -634,13 +604,7 @@ describe('savingsRateService', () => {
     });
 
     it('should return empty dictionary without hardcoded fallbacks if database queries fail and no cache exists', async () => {
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockReturnValue({
-            order: vi.fn().mockResolvedValue({ data: null, error: new Error('Network error') })
-          })
-        })
-      });
+      vi.mocked(apiFetch).mockRejectedValue(new Error('Network error'));
 
       const rates = await getActiveSavingsRateTiers(2026, 1);
       expect(rates).toEqual({});
@@ -693,39 +657,33 @@ describe('savingsRateService', () => {
       expect(getRateForPeriod('LEBARAN', 2026, 11)).toBe(300000);
     });
 
-    it('loadSavingsRateConfig combines Supabase savings_rate_tiers and deposit_types faithfully', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'savings_rate_tiers') {
+    it('loadSavingsRateConfig combines D1 savings_rate_tiers and deposit_types faithfully', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/deposits/rates?scope=tiers')) {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 't-1',
-                      deposit_type_code: 'WAJIB',
-                      start_year: 2026,
-                      start_month: 1,
-                      end_year: null,
-                      end_month: null,
-                      monthly_rate: 250000
-                    }
-                  ],
-                  error: null
-                })
-              })
-            })
+            tiers: [
+              {
+                id: 't-1',
+                deposit_type_code: 'WAJIB',
+                start_year: 2026,
+                start_month: 1,
+                end_year: null,
+                end_month: null,
+                monthly_rate: 250000
+              }
+            ],
+            memberRates: []
           };
         }
-        if (table === 'deposit_types') {
+        if (url.startsWith('/api/deposits/rates?scope=member_lebaran')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits/types') {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-1', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 150000, is_active: true },
-                { id: 'dt-2', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 300000, is_active: true }
-              ],
-              error: null
-            })
+            types: [
+              { id: 'dt-1', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 150000, is_active: true },
+              { id: 'dt-2', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 300000, is_active: true }
+            ]
           };
         }
         return {};
@@ -862,7 +820,7 @@ describe('savingsRateService', () => {
       ).toBe(200000);
     });
 
-    it('upserts, lists, and deletes member_lebaran_rates with audit log recording', async () => {
+    it('upserts, lists, and deletes member_lebaran_rates via /api/deposits/rates', async () => {
       const savedRow: MemberLebaranRate = {
         id: 'mlr-new-1',
         member_id: 'mem-agus',
@@ -872,31 +830,23 @@ describe('savingsRateService', () => {
         cycle_label: 'Awal Siklus Lebaran 2026',
         notes: 'Untuk mudik'
       };
-      const auditInsertMock = vi.fn().mockResolvedValue({ data: null, error: null });
-      const deleteEqMock = vi.fn().mockResolvedValue({ error: null });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'member_lebaran_rates') {
-          return {
-            upsert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: savedRow, error: null })
-              })
-            }),
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  eq: vi.fn().mockResolvedValue({ data: [savedRow], error: null })
-                })
-              })
-            }),
-            delete: vi.fn().mockReturnValue({
-              eq: deleteEqMock
-            })
-          };
+      const postCalls: any[] = [];
+      const deleteCalls: string[] = [];
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        const method = opts?.method || 'GET';
+        if (url === '/api/deposits/rates' && method === 'POST') {
+          const payload = JSON.parse(String(opts?.body || '{}'));
+          postCalls.push(payload);
+          return { success: true, memberRate: savedRow };
         }
-        if (table === 'audit_logs') {
-          return { insert: auditInsertMock };
+        if (url === '/api/deposits/rates?scope=member_lebaran&member_id=mem-agus' && method === 'GET') {
+          return { tiers: [], memberRates: [savedRow] };
+        }
+        if (url === '/api/deposits/rates?id=mlr-new-1&target=member_lebaran' && method === 'DELETE') {
+          deleteCalls.push(url);
+          return { success: true };
         }
         return {};
       });
@@ -912,13 +862,13 @@ describe('savingsRateService', () => {
       });
 
       expect(created.monthly_rate).toBe(400000);
-      expect(auditInsertMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          table_name: 'member_lebaran_rates',
-          action: 'SET_MEMBER_LEBARAN_RATE',
-          record_id: 'mem-agus'
-        })
-      );
+      expect(postCalls[0]).toMatchObject({
+        target: 'member_lebaran',
+        member_id: 'mem-agus',
+        effective_year: 2026,
+        effective_month: 4,
+        monthly_rate: 400000
+      });
 
       const list = await getMemberLebaranRates('mem-agus', true);
       expect(list).toHaveLength(1);
@@ -926,12 +876,12 @@ describe('savingsRateService', () => {
 
       const deleted = await deleteMemberLebaranRate('mlr-new-1');
       expect(deleted).toBe(true);
-      expect(deleteEqMock).toHaveBeenCalledWith('id', 'mlr-new-1');
+      expect(deleteCalls).toContain('/api/deposits/rates?id=mlr-new-1&target=member_lebaran');
     });
   });
 
   describe('bulk Lebaran rate export/import (1,000+ members anti-truncation & chunking)', () => {
-    it('fetchAllActiveMembersPaged and fetchAllMemberLebaranRatesPaged should paginate > 1,000 rows without truncation', async () => {
+    it('fetchAllActiveMembersPaged and fetchAllMemberLebaranRatesPaged should fetch > 1,000 rows without truncation', async () => {
       const totalMembers = 1250;
       const allMembers = Array.from({ length: totalMembers }, (_, i) => ({
         id: `mem-${i + 1}`,
@@ -950,31 +900,14 @@ describe('savingsRateService', () => {
         monthly_rate: 250000,
       }));
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          const q: any = {
-            select: () => q,
-            eq: () => q,
-            order: () => q,
-            range: async (from: number, to: number) => ({
-              data: allMembers.slice(from, to + 1),
-              error: null,
-            }),
-          };
-          return q;
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/members?status=ACTIVE') {
+          return { members: allMembers, total: allMembers.length };
         }
-        if (table === 'member_lebaran_rates') {
-          const q: any = {
-            select: () => q,
-            order: () => q,
-            range: async (from: number, to: number) => ({
-              data: allRates.slice(from, to + 1),
-              error: null,
-            }),
-          };
-          return q;
+        if (url === '/api/deposits/rates?scope=member_lebaran') {
+          return { tiers: [], memberRates: allRates };
         }
-        return { select: async () => ({ data: [], error: null }) };
+        return {};
       });
 
       const fetchedMembers = await fetchAllActiveMembersPaged();
@@ -988,62 +921,43 @@ describe('savingsRateService', () => {
 
     it('buildMemberLebaranRateTemplateWorkbook & parseMemberLebaranRateExcel should round-trip and skip empty/zero rows', async () => {
       const mockMembers = [
-        { id: 'm-1', nomor_referensi: '00001001', nrp: '001122', nama: 'Budi', tanggal_lahir: '1988-11-10', status: 'aktif' },
-        { id: 'm-2', nomor_referensi: '00001002', nrp: '001133', nama: 'Siti', tanggal_lahir: '1986-07-15', status: 'aktif' },
-        { id: 'm-3', nomor_referensi: '00001003', nrp: '001144', nama: 'Andi', tanggal_lahir: '1980-05-14', status: 'aktif' },
+        { id: 'm-1', nomor_referensi: '00001001', nrp: '001122', nama: 'Budi', tanggal_lahir: '1988-11-10', status: 'aktif', membership_status: 'ACTIVE' },
+        { id: 'm-2', nomor_referensi: '00001002', nrp: '001133', nama: 'Siti', tanggal_lahir: '1986-07-15', status: 'aktif', membership_status: 'ACTIVE' },
+        { id: 'm-3', nomor_referensi: '00001003', nrp: '001144', nama: 'Andi', tanggal_lahir: '1980-05-14', status: 'aktif', membership_status: 'ACTIVE' },
       ];
       const mockRates: MemberLebaranRate[] = [
         { id: 'r-1', member_id: 'm-1', effective_year: 2025, effective_month: 5, monthly_rate: 300000 },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          const q: any = {
-            select: () => q,
-            eq: () => q,
-            order: () => q,
-            range: async (from: number, to: number) => ({
-              data: mockMembers.slice(from, to + 1),
-              error: null,
-            }),
-          };
-          return q;
+      vi.mocked(getLastCompletedLebaranCycle).mockResolvedValueOnce({
+        id: 'cyc-1',
+        cycle_name: 'Lebaran 2026',
+        cut_off_date: '2026-03-10',
+        disbursement_date: '2026-03-15',
+        total_members: 3,
+        total_amount: 0,
+        status: 'COMPLETED',
+        created_at: '2026-03-15T00:00:00Z',
+        updated_at: '2026-03-15T00:00:00Z',
+      });
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/members?status=ACTIVE') {
+          return { members: mockMembers, total: mockMembers.length };
         }
-        if (table === 'member_lebaran_rates') {
-          const q: any = {
-            select: () => q,
-            order: () => q,
-            range: async (from: number, to: number) => ({
-              data: mockRates.slice(from, to + 1),
-              error: null,
-            }),
-          };
-          return q;
+        if (url === '/api/deposits/rates?scope=member_lebaran') {
+          return { tiers: [], memberRates: mockRates };
         }
-        if (table === 'lebaran_disbursement_cycles') {
-          const q: any = {
-            select: () => q,
-            eq: () => q,
-            order: () => q,
-            limit: () => q,
-            maybeSingle: async () => ({
-              data: { id: 'cyc-1', status: 'COMPLETED', disbursement_date: '2026-03-15' },
-              error: null,
-            }),
+        if (url === '/api/deposits/rates?scope=tiers') {
+          return {
+            tiers: [{ id: 't1', deposit_type_code: 'LEBARAN', start_year: 2025, start_month: 1, end_year: null, end_month: null, monthly_rate: 150000 }],
+            memberRates: []
           };
-          return q;
         }
-        if (table === 'savings_rate_tiers') {
-          const q: any = {
-            select: () => q,
-            order: () => Promise.resolve({
-              data: [{ id: 't1', deposit_type_code: 'LEBARAN', start_year: 2025, start_month: 1, end_year: null, end_month: null, monthly_rate: 150000 }],
-              error: null,
-            }),
-          };
-          return q;
+        if (url === '/api/deposits/types') {
+          return { types: [] };
         }
-        return { select: async () => ({ data: [], error: null }) };
+        return {};
       });
 
       const { workbook, meta } = await buildMemberLebaranRateTemplateWorkbook();
@@ -1094,43 +1008,30 @@ describe('savingsRateService', () => {
       });
     });
 
-    it('bulkUpsertMemberLebaranRatesChunked should split 250 rows into 100-row chunks and log 1 audit entry', async () => {
+    it('bulkUpsertMemberLebaranRatesChunked should split 250 rows into 100-row chunks via /api/members/batch', async () => {
       const mockMembers = Array.from({ length: 250 }, (_, i) => ({
         id: `mem-${i + 1}`,
         nrp: `NRP-${i + 1}`,
         nama: `Member ${i + 1}`,
         status: 'aktif',
+        membership_status: 'ACTIVE',
       }));
 
-      const upsertMock = vi.fn().mockResolvedValue({ error: null });
-      const auditInsertMock = vi.fn().mockResolvedValue({ error: null });
+      const batchBodies: any[] = [];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          const q: any = {
-            select: () => q,
-            eq: () => q,
-            order: () => q,
-            range: async (from: number, to: number) => ({
-              data: mockMembers.slice(from, to + 1),
-              error: null,
-            }),
-          };
-          return q;
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        if (url === '/api/members?status=ACTIVE') {
+          return { members: mockMembers, total: mockMembers.length };
         }
-        if (table === 'member_lebaran_rates') {
-          const q: any = {
-            upsert: upsertMock,
-            select: () => q,
-            order: () => q,
-            range: async () => ({ data: [], error: null }),
-          };
-          return q;
+        if (url === '/api/members/batch' && opts?.method === 'POST') {
+          const parsed = JSON.parse(String(opts.body || '{}'));
+          batchBodies.push(parsed);
+          return { success: true, updatedCount: parsed.items?.length ?? 0, errors: [] };
         }
-        if (table === 'audit_logs') {
-          return { insert: auditInsertMock };
+        if (url === '/api/deposits/rates?scope=member_lebaran') {
+          return { tiers: [], memberRates: [] };
         }
-        return { select: async () => ({ data: [], error: null }) };
+        return {};
       });
 
       const rowsToImport = mockMembers.map((m, i) => ({
@@ -1153,26 +1054,16 @@ describe('savingsRateService', () => {
 
       expect(result.updatedCount).toBe(250);
       expect(result.notFoundNrps).toHaveLength(0);
-      expect(upsertMock).toHaveBeenCalledTimes(3);
-      expect(upsertMock.mock.calls[0][0]).toHaveLength(100);
-      expect(upsertMock.mock.calls[1][0]).toHaveLength(100);
-      expect(upsertMock.mock.calls[2][0]).toHaveLength(50);
-      expect(upsertMock.mock.calls[0][1]).toEqual({
-        onConflict: 'member_id,effective_year,effective_month',
-      });
+      expect(batchBodies).toHaveLength(3);
+      expect(batchBodies[0].action).toBe('update_lebaran_rate');
+      expect(batchBodies[0].items).toHaveLength(100);
+      expect(batchBodies[1].items).toHaveLength(100);
+      expect(batchBodies[2].items).toHaveLength(50);
       expect(progressCalls).toEqual([
         [100, 250],
         [200, 250],
         [250, 250],
       ]);
-      expect(auditInsertMock).toHaveBeenCalledTimes(1);
-      expect(auditInsertMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          table_name: 'member_lebaran_rates',
-          action: 'BULK_IMPORT_LEBARAN_RATES',
-          record_id: 'BATCH',
-        })
-      );
     });
   });
 });

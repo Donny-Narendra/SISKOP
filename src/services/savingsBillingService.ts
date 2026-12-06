@@ -10,6 +10,7 @@ import {
   SavingsRateTier,
 } from './savingsRateService';
 import {
+  formatMatrixDepositCashFlowDescription,
   isOpeningOrMigrationDepositDescription,
   SHORT_MONTH_NAMES_ID,
 } from '../utils/depositCashFlowFormat';
@@ -731,7 +732,14 @@ export async function paySavingsBillArrears(
         month: null,
         year: null,
         label: 'Kewajiban Awal Keanggotaan',
-        description: `Setoran ${bill.deposit_name}`,
+        description: formatMatrixDepositCashFlowDescription({
+          depositTypeName: bill.deposit_name,
+          month: null,
+          year: null,
+          memberNrp: bill.anggota.nrp,
+          memberName: bill.anggota.nama,
+          referenceNo: effectiveRefNo,
+        }),
       });
       totalAllocated = alloc;
     }
@@ -757,7 +765,14 @@ export async function paySavingsBillArrears(
         month: m.month,
         year: m.year,
         label: m.label,
-        description: `Setoran ${bill.deposit_name} (${m.label})`,
+        description: formatMatrixDepositCashFlowDescription({
+          depositTypeName: bill.deposit_name,
+          month: m.month,
+          year: m.year,
+          memberNrp: bill.anggota.nrp,
+          memberName: bill.anggota.nama,
+          referenceNo: effectiveRefNo,
+        }),
       });
       remainingPay -= alloc;
       totalAllocated += alloc;
@@ -780,7 +795,14 @@ export async function paySavingsBillArrears(
           month: m.month,
           year: m.year,
           label: m.label,
-          description: `Setoran ${bill.deposit_name} (${m.label})`,
+          description: formatMatrixDepositCashFlowDescription({
+            depositTypeName: bill.deposit_name,
+            month: m.month,
+            year: m.year,
+            memberNrp: bill.anggota.nrp,
+            memberName: bill.anggota.nama,
+            referenceNo: effectiveRefNo,
+          }),
         });
         remainingPay -= alloc;
         totalAllocated += alloc;
