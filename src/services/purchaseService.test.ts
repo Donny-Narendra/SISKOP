@@ -13,13 +13,10 @@ import {
   getMockAuditLogs,
   UpdatePurchasePayload
 } from './purchaseService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    rpc: vi.fn(),
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('purchaseService', () => {
@@ -115,7 +112,7 @@ describe('purchaseService', () => {
     });
   });
 
-  describe('updatePurchaseInvoice - Supabase RPC Execution', () => {
+  describe('updatePurchaseInvoice - Execution & Audit Snapshot', () => {
     const validUser = { id: 'c56a4180-65aa-42ec-a945-5fd21dec0538', name: 'Budi Santoso' };
     const validPayload: UpdatePurchasePayload = {
       noFaktur: 'INV-2026-001-REV',
@@ -125,21 +122,7 @@ describe('purchaseService', () => {
       ]
     };
 
-    it('should successfully update purchase invoice via atomic RPC when database is connected', async () => {
-      const mockRpcResponse = {
-        success: true,
-        purchase_id: 'faktur-1',
-        invoice_number: 'INV-2026-001-REV',
-        total_amount: 1125000,
-        audit_log_id: 'audit-log-uuid-1',
-        updated_at: '2026-10-26T10:00:00Z'
-      };
-
-      (supabase.rpc as any).mockResolvedValue({
-        data: mockRpcResponse,
-        error: null
-      });
-
+    it('should successfully update purchase invoice and record audit snapshot', async () => {
       const result = await updatePurchaseInvoice(
         'faktur-1',
         validPayload,
@@ -147,69 +130,49 @@ describe('purchaseService', () => {
         validUser
       );
 
-      expect(supabase.rpc).toHaveBeenCalledWith('update_purchase_invoice_atomic', {
-        p_purchase_id: 'faktur-1',
-        p_invoice_number: 'INV-2026-001-REV',
-        p_purchase_date: '2026-10-26',
-        p_items: [
-          { product_id: 'prod-1', qty: 15, buy_price: 75000 }
-        ],
-        p_change_reason: 'Penyesuaian kuantitas fisik dan harga per unit',
-        p_user_id: 'c56a4180-65aa-42ec-a945-5fd21dec0538',
-        p_user_name: 'Budi Santoso'
-      });
-
-      expect(result).toEqual(mockRpcResponse);
       expect(result.success).toBe(true);
+      expect(result.purchase_id).toBe('faktur-1');
+      expect(result.invoice_number).toBe('INV-2026-001-REV');
       expect(result.total_amount).toBe(1125000);
+      expect(result.audit_log_id).toBeTruthy();
+
+      const logs = getMockAuditLogs();
+      expect(logs).toHaveLength(1);
+      expect(logs[0].performed_by).toBe('c56a4180-65aa-42ec-a945-5fd21dec0538');
+      expect(logs[0].performer_name).toBe('Budi Santoso');
     });
 
-    it('should sanitize non-UUID user id (such as numeric "4779") to null when calling RPC', async () => {
+    it('should preserve user metadata when updating with numeric user id "4779"', async () => {
       const numericUser = { id: '4779', name: 'Pengelola 4779' };
-      (supabase.rpc as any).mockResolvedValue({
-        data: {
-          success: true,
-          purchase_id: 'faktur-1',
-          invoice_number: 'INV-2026-001-REV',
-          total_amount: 1125000,
-          updated_at: '2026-10-26T10:00:00Z'
-        },
-        error: null
-      });
 
-      await updatePurchaseInvoice(
+      const result = await updatePurchaseInvoice(
         'faktur-1',
         validPayload,
         'Penyesuaian kuantitas fisik dan harga per unit',
         numericUser
       );
 
-      expect(supabase.rpc).toHaveBeenCalledWith(
-        'update_purchase_invoice_atomic',
-        expect.objectContaining({
-          p_user_id: null,
-          p_user_name: 'Pengelola 4779'
-        })
-      );
+      expect(result.success).toBe(true);
+      const logs = getMockAuditLogs();
+      expect(logs[0].performed_by).toBe('4779');
+      expect(logs[0].performer_name).toBe('Pengelola 4779');
     });
 
-    it('should throw immediately without fallback if RPC returns business exception (code P0001)', async () => {
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: {
-          code: 'P0001',
-          message: 'Stok produk "Beras Premium 5kg" tidak mencukupi untuk dikurangi. Sebagian barang sudah terjual.'
-        }
-      });
+    it('should throw immediately if product ID in items does not exist', async () => {
+      const missingProductPayload: UpdatePurchasePayload = {
+        noFaktur: 'INV-2026-001-REV',
+        tanggal: '2026-10-26',
+        items: [{ produkId: 'prod-missing', qty: 2, hargaBeli: 10000 }]
+      };
 
       await expect(
         updatePurchaseInvoice(
           'faktur-1',
-          validPayload,
-          'Penyesuaian kuantitas faktur yang sudah terjual',
+          missingProductPayload,
+          'Penyesuaian item faktur yang tidak terdaftar',
           validUser
         )
-      ).rejects.toThrow('Stok produk "Beras Premium 5kg" tidak mencukupi untuk dikurangi');
+      ).rejects.toThrow('Produk dengan ID prod-missing tidak ditemukan di master produk.');
     });
   });
 
@@ -217,15 +180,6 @@ describe('purchaseService', () => {
     const validUser = { id: 'admin-uuid-1', name: 'Budi Santoso' };
 
     beforeEach(() => {
-      // Setup RPC to simulate offline/schema cache error
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: {
-          code: 'PGRST202',
-          message: 'Could not find the function public.update_purchase_invoice_atomic in the schema cache'
-        }
-      });
-
       // Set initial mock state:
       // prod-1: stock 20, buy_price 70000
       // prod-2: stock 15, buy_price 30000
@@ -410,7 +364,7 @@ describe('purchaseService', () => {
           'Mencoba mengubah faktur yang tidak ada di database',
           validUser
         )
-      ).rejects.toThrow('Faktur pembelian dengan ID non-existent-faktur tidak ditemukan.');
+      ).rejects.toThrow('Faktur pembelian dengan ID non-existent-faktur belum mendukung penyuntingan atomik di backend D1 saat ini.');
     });
   });
 
@@ -420,38 +374,59 @@ describe('purchaseService', () => {
       expect(logs).toEqual([]);
     });
 
-    it('should return audit logs from Supabase when database query succeeds', async () => {
+    it('should return audit logs from D1 /api/audit-logs when request succeeds', async () => {
       const mockDbLogs = [
         {
           id: 'audit-log-1',
+          table_name: 'purchases',
+          record_id: 'faktur-1',
           entity_id: 'faktur-1',
+          entity_name: 'purchases',
           action: 'UPDATE_PURCHASE',
-          old_data: {},
-          new_data: {},
-          performed_by: 'user-1',
+          old_data: JSON.stringify({ total: 100000 }),
+          new_data: JSON.stringify({ total: 120000 }),
+          user_id: 'user-1',
           performer_name: 'Budi Santoso',
           notes: 'Koreksi nomor faktur dan kuantitas barang',
           created_at: '2026-10-27T10:00:00Z'
+        },
+        {
+          id: 'audit-log-other',
+          table_name: 'purchases',
+          record_id: 'faktur-other',
+          entity_id: 'faktur-other',
+          action: 'UPDATE_PURCHASE',
+          old_data: {},
+          new_data: {},
+          user_id: 'user-2',
+          performer_name: 'Ani',
+          notes: 'Faktur lain',
+          created_at: '2026-10-27T11:00:00Z'
         }
       ];
 
-      const mockOrder = vi.fn().mockResolvedValue({
-        data: mockDbLogs,
-        error: null
-      });
-      const mockEq = vi.fn().mockReturnValue({ order: mockOrder });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ logs: mockDbLogs });
 
       const logs = await getPurchaseAuditLogs('faktur-1');
-      expect(supabase.from).toHaveBeenCalledWith('audit_logs');
-      expect(mockSelect).toHaveBeenCalledWith('*');
-      expect(mockEq).toHaveBeenCalledWith('entity_id', 'faktur-1');
-      expect(logs).toEqual(mockDbLogs);
+      expect(apiFetch).toHaveBeenCalledWith('/api/audit-logs?table_name=purchases&limit=1000', { method: 'GET' });
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toEqual({
+        id: 'audit-log-1',
+        table_name: 'purchases',
+        record_id: 'faktur-1',
+        entity_id: 'faktur-1',
+        entity_name: 'purchases',
+        action: 'UPDATE_PURCHASE',
+        old_data: { total: 100000 },
+        new_data: { total: 120000 },
+        performed_by: 'user-1',
+        performer_name: 'Budi Santoso',
+        notes: 'Koreksi nomor faktur dan kuantitas barang',
+        created_at: '2026-10-27T10:00:00Z'
+      });
     });
 
-    it('should fallback to mock audit logs when Supabase table does not exist or fails', async () => {
+    it('should fallback to mock audit logs when /api/audit-logs fails', async () => {
       const mockLocalLog = {
         id: 'local-audit-1',
         entity_id: 'faktur-1',
@@ -479,17 +454,7 @@ describe('purchaseService', () => {
         }
       ]);
 
-      const mockOrder = vi.fn().mockResolvedValue({
-        data: null,
-        error: {
-          code: '42P01',
-          message: 'relation "public.audit_logs" does not exist'
-        }
-      });
-      const mockEq = vi.fn().mockReturnValue({ order: mockOrder });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('D1 connection error'));
 
       const logs = await getPurchaseAuditLogs('faktur-1');
       expect(logs).toHaveLength(1);
@@ -519,10 +484,7 @@ describe('purchaseService', () => {
     const validPurchaseUuid = 'c56a4180-65aa-42ec-a945-5fd21dec0538';
     const validUserUuid = 'a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d';
 
-    it('should insert audit log with mandatory table_name = "purchases" and valid UUIDs', async () => {
-      const mockInsert = vi.fn().mockResolvedValue({ data: [{ id: 'audit-log-new' }], error: null });
-      (supabase.from as any).mockReturnValue({ insert: mockInsert });
-
+    it('should record audit log locally with table_name = "purchases" and valid UUIDs', async () => {
       const res = await recordPurchaseAuditLog(
         validPurchaseUuid,
         { noFaktur: 'INV-001' },
@@ -531,8 +493,9 @@ describe('purchaseService', () => {
         { id: validUserUuid, name: 'Budi' }
       );
 
-      expect(supabase.from).toHaveBeenCalledWith('audit_logs');
-      expect(mockInsert).toHaveBeenCalledWith({
+      expect(res.error).toBeNull();
+      expect(res.data).toHaveLength(1);
+      expect(res.data[0]).toMatchObject({
         table_name: 'purchases',
         action: 'UPDATE',
         record_id: validPurchaseUuid,
@@ -544,14 +507,11 @@ describe('purchaseService', () => {
         entity_name: 'purchases',
         entity_id: validPurchaseUuid
       });
-      expect(res).toEqual({ data: [{ id: 'audit-log-new' }], error: null });
+      expect(getMockAuditLogs()).toHaveLength(1);
     });
 
-    it('should sanitize non-UUID or numeric "4779" fields to null for entity_id and performed_by', async () => {
-      const mockInsert = vi.fn().mockResolvedValue({ data: [{ id: 'audit-log-new' }], error: null });
-      (supabase.from as any).mockReturnValue({ insert: mockInsert });
-
-      await recordPurchaseAuditLog(
+    it('should sanitize non-UUID or numeric "4779" performed_by to null', async () => {
+      const res = await recordPurchaseAuditLog(
         '4779',
         { noFaktur: 'INV-001' },
         { noFaktur: 'INV-001-REV' },
@@ -559,7 +519,8 @@ describe('purchaseService', () => {
         { id: '4779', name: 'User 4779' }
       );
 
-      expect(mockInsert).toHaveBeenCalledWith({
+      expect(res.error).toBeNull();
+      expect(res.data[0]).toMatchObject({
         table_name: 'purchases',
         action: 'UPDATE',
         record_id: '4779',
@@ -569,7 +530,7 @@ describe('purchaseService', () => {
         performer_name: 'User 4779',
         notes: 'Koreksi nomor faktur numeric id',
         entity_name: 'purchases',
-        entity_id: null
+        entity_id: '4779'
       });
     });
   });

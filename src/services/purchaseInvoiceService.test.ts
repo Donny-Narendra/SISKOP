@@ -7,16 +7,11 @@ import {
   isPurchaseInvoiceNumberExists,
   setMockFakturList
 } from './purchaseInvoiceService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => {
-  return {
-    supabase: {
-      from: vi.fn(),
-      rpc: vi.fn()
-    }
-  };
-});
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
 
 describe('purchaseInvoiceService', () => {
   beforeEach(() => {
@@ -25,33 +20,31 @@ describe('purchaseInvoiceService', () => {
   });
 
   describe('getFakturPembelian', () => {
-    it('harus memuat daftar faktur dari Supabase purchases & purchase_items', async () => {
+    it('harus memuat daftar faktur dari D1 /api/products/stock-movements?mode=purchases', async () => {
       const mockData = [
         {
           id: 'p-1',
           invoice_number: 'INV-001',
           purchase_date: '2026-11-10',
           total_amount: 100000,
-          purchase_items: [
+          items: [
             { id: 'pi-1', product_id: 'prod-1', qty: 10, buy_price: 10000 }
           ]
         }
       ];
 
-      const mockOrder = vi.fn().mockResolvedValue({ data: mockData, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ order: mockOrder });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ purchases: mockData });
 
       const result = await getFakturPembelian();
 
-      expect(supabase.from).toHaveBeenCalledWith('purchases');
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/stock-movements?mode=purchases', { method: 'GET' });
       expect(result).toHaveLength(1);
       expect(result[0].noFaktur).toBe('INV-001');
       expect(result[0].totalNilai).toBe(100000);
       expect(result[0].items[0].produkId).toBe('prod-1');
     });
 
-    it('harus menggunakan fallback in-memory jika terjadi error schema cache / offline', async () => {
+    it('harus menggunakan fallback in-memory jika terjadi error jaringan / API', async () => {
       setMockFakturList([
         {
           id: 'mock-1',
@@ -62,12 +55,7 @@ describe('purchaseInvoiceService', () => {
         }
       ]);
 
-      const mockOrder = vi.fn().mockResolvedValue({
-        data: null,
-        error: { code: '42P01', message: 'relation "purchases" does not exist' }
-      });
-      const mockSelect = vi.fn().mockReturnValue({ order: mockOrder });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Network error'));
 
       const result = await getFakturPembelian();
       expect(result).toHaveLength(1);
@@ -90,89 +78,65 @@ describe('purchaseInvoiceService', () => {
       })).rejects.toThrow('Faktur pembelian harus memiliki minimal satu item produk.');
     });
 
-    it('harus memanggil create_purchase_invoice_atomic RPC saat tersedia', async () => {
-      const mockRpcResponse = {
+    it('harus mengirim payload restock faktur ke POST /api/products/stock-movements', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
-        id: 'purch-rpc-1',
-        noFaktur: 'INV-RPC-1',
-        totalNilai: 200000
-      };
-
-      (supabase.rpc as any).mockResolvedValueOnce({
-        data: mockRpcResponse,
-        error: null
+        purchase_id: 'purch-d1-1',
+        invoice_number: 'INV-D1-1',
+        total_cost: 200000
       });
 
       const res = await catatRestockFaktur({
-        noFaktur: 'INV-RPC-1',
+        noFaktur: 'INV-D1-1',
         tanggal: '2026-11-11',
         items: [{ produkId: 'prod-1', qty: 10, hargaBeli: 20000 }]
       });
 
-      expect(supabase.rpc).toHaveBeenCalledWith('create_purchase_invoice_atomic', {
-        p_invoice_number: 'INV-RPC-1',
-        p_purchase_date: '2026-11-11',
-        p_items: [{ product_id: 'prod-1', qty: 10, buy_price: 20000 }]
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/stock-movements', {
+        method: 'POST',
+        body: JSON.stringify({
+          movement_type: 'purchase',
+          create_purchase: true,
+          invoice_number: 'INV-D1-1',
+          supplier_invoice_number: 'INV-D1-1',
+          purchase_date: '2026-11-11',
+          transaction_date: '2026-11-11',
+          items: [{ product_id: 'prod-1', qty: 10, buy_price: 20000, unit_cost: 20000 }]
+        })
       });
-      expect(res.id).toBe('purch-rpc-1');
+      expect(res.id).toBe('purch-d1-1');
       expect(res.totalNilai).toBe(200000);
     });
 
-    it('harus fallback ke pemanggilan tabel jika RPC tidak ditemukan (PGRST202)', async () => {
-      (supabase.rpc as any).mockResolvedValueOnce({
-        data: null,
-        error: { code: 'PGRST202', message: 'Could not find the function create_purchase_invoice_atomic' }
-      });
+    it('harus meneruskan error jika endpoint stock-movements gagal', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Gagal menyimpan faktur restock'));
 
-      const mockPurchSingle = vi.fn().mockResolvedValue({
-        data: { id: 'purch-fb-1', invoice_number: 'INV-FB-1', total_amount: 15000 },
-        error: null
-      });
-      const mockPurchInsert = vi.fn().mockReturnValue({ select: vi.fn().mockReturnValue({ single: mockPurchSingle }) });
-      const mockItemsInsert = vi.fn().mockResolvedValue({ error: null });
-      const mockProdSingle = vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null });
-      const mockProdSelect = vi.fn().mockReturnValue({ eq: vi.fn().mockReturnValue({ single: mockProdSingle }) });
-      const mockProdUpdate = vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'purchases') return { insert: mockPurchInsert };
-        if (table === 'purchase_items') return { insert: mockItemsInsert };
-        if (table === 'products') return { select: mockProdSelect, update: mockProdUpdate };
-        return {};
-      });
-
-      const res = await catatRestockFaktur({
-        noFaktur: 'INV-FB-1',
+      await expect(catatRestockFaktur({
+        noFaktur: 'INV-ERR-1',
         tanggal: '2026-11-11',
         items: [{ produkId: 'prod-1', qty: 1, hargaBeli: 15000 }]
-      });
-
-      expect(res.id).toBe('purch-fb-1');
-      expect(mockPurchInsert).toHaveBeenCalled();
-      expect(mockItemsInsert).toHaveBeenCalled();
+      })).rejects.toThrow('Gagal menyimpan faktur restock');
     });
   });
 
   describe('getRiwayatStok', () => {
-    it('harus mengambil riwayat mutasi restock barang dari purchase_items', async () => {
-      const mockItems = [
+    it('harus mengambil riwayat mutasi stok barang dari /api/products/stock-movements', async () => {
+      const mockMovements = [
         {
-          qty: 25,
-          purchases: {
-            id: 'p-1',
-            invoice_number: 'FAK-123',
-            purchase_date: '2026-11-10'
-          }
+          id: 'mov-1',
+          transaction_date: '2026-11-10',
+          qty_in: 25,
+          qty_out: 0,
+          supplier_invoice_number: 'FAK-123',
+          movement_type: 'purchase'
         }
       ];
 
-      const mockEq = vi.fn().mockResolvedValue({ data: mockItems, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ movements: mockMovements });
 
       const history = await getRiwayatStok('prod-1');
 
-      expect(supabase.from).toHaveBeenCalledWith('purchase_items');
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/stock-movements?product_id=prod-1', { method: 'GET' });
       expect(history).toHaveLength(1);
       expect(history[0].qty).toBe(25);
       expect(history[0].tipe).toBe('in');
@@ -182,27 +146,22 @@ describe('purchaseInvoiceService', () => {
 
   describe('generateNextPurchaseInvoiceNumber', () => {
     it('harus menghasilkan PBYYMM-0001 jika belum ada faktur pada bulan tersebut', async () => {
-      const mockIlike = vi.fn().mockResolvedValue({ data: [], error: null });
-      const mockSelect = vi.fn().mockReturnValue({ ilike: mockIlike });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ purchases: [] });
 
       const result = await generateNextPurchaseInvoiceNumber('2026-11-22');
 
-      expect(supabase.from).toHaveBeenCalledWith('purchases');
-      expect(mockSelect).toHaveBeenCalledWith('invoice_number');
-      expect(mockIlike).toHaveBeenCalledWith('invoice_number', 'PB2611-%');
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/stock-movements?mode=purchases', { method: 'GET' });
       expect(result).toBe('PB2611-0001');
     });
 
     it('harus mengambil nomor urut maksimum + 1 dan mengabaikan suffix non-numerik', async () => {
-      const mockData = [
-        { invoice_number: 'PB2611-0001' },
-        { invoice_number: 'PB2611-0003' },
-        { invoice_number: 'PB2611-ABC' }
-      ];
-      const mockIlike = vi.fn().mockResolvedValue({ data: mockData, error: null });
-      const mockSelect = vi.fn().mockReturnValue({ ilike: mockIlike });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        purchases: [
+          { id: '1', invoice_number: 'PB2611-0001', purchase_date: '2026-11-22', total_amount: 0, items: [] },
+          { id: '2', invoice_number: 'PB2611-0003', purchase_date: '2026-11-22', total_amount: 0, items: [] },
+          { id: '3', invoice_number: 'PB2611-ABC', purchase_date: '2026-11-22', total_amount: 0, items: [] }
+        ]
+      });
 
       const result = await generateNextPurchaseInvoiceNumber('2026-11-22');
 
@@ -210,17 +169,18 @@ describe('purchaseInvoiceService', () => {
     });
 
     it('harus mereset nomor urut ke 0001 untuk bulan yang berbeda', async () => {
-      const mockIlike = vi.fn().mockResolvedValue({ data: [], error: null });
-      const mockSelect = vi.fn().mockReturnValue({ ilike: mockIlike });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        purchases: [
+          { id: '1', invoice_number: 'PB2611-0009', purchase_date: '2026-11-22', total_amount: 0, items: [] }
+        ]
+      });
 
       const result = await generateNextPurchaseInvoiceNumber('2026-12-01');
 
-      expect(mockIlike).toHaveBeenCalledWith('invoice_number', 'PB2612-%');
       expect(result).toBe('PB2612-0001');
     });
 
-    it('harus fallback ke mockFakturList saat terjadi error schema cache / offline', async () => {
+    it('harus fallback ke mockFakturList saat terjadi error jaringan / API', async () => {
       setMockFakturList([
         {
           id: 'mock-1',
@@ -245,12 +205,7 @@ describe('purchaseInvoiceService', () => {
         }
       ]);
 
-      const mockIlike = vi.fn().mockResolvedValue({
-        data: null,
-        error: { code: '42P01', message: 'relation "purchases" does not exist' }
-      });
-      const mockSelect = vi.fn().mockReturnValue({ ilike: mockIlike });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('D1 unavailable'));
 
       const result = await generateNextPurchaseInvoiceNumber('2026-11-22');
 
@@ -260,32 +215,27 @@ describe('purchaseInvoiceService', () => {
 
   describe('isPurchaseInvoiceNumberExists', () => {
     it('harus mengembalikan true jika nomor faktur sudah ada di database', async () => {
-      const mockLimit = vi.fn().mockResolvedValue({ data: [{ id: 'p-1' }], error: null });
-      const mockEq = vi.fn().mockReturnValue({ limit: mockLimit });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        purchases: [
+          { id: 'p-1', invoice_number: 'PB/20261122/001', purchase_date: '2026-11-22', total_amount: 0, items: [] }
+        ]
+      });
 
       const exists = await isPurchaseInvoiceNumberExists(' PB/20261122/001 ');
 
-      expect(supabase.from).toHaveBeenCalledWith('purchases');
-      expect(mockSelect).toHaveBeenCalledWith('id');
-      expect(mockEq).toHaveBeenCalledWith('invoice_number', 'PB/20261122/001');
-      expect(mockLimit).toHaveBeenCalledWith(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/stock-movements?mode=purchases', { method: 'GET' });
       expect(exists).toBe(true);
     });
 
     it('harus mengembalikan false jika nomor faktur belum terdaftar', async () => {
-      const mockLimit = vi.fn().mockResolvedValue({ data: [], error: null });
-      const mockEq = vi.fn().mockReturnValue({ limit: mockLimit });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ purchases: [] });
 
       const exists = await isPurchaseInvoiceNumberExists('PB/20261122/099');
 
       expect(exists).toBe(false);
     });
 
-    it('harus fallback ke mockFakturList saat terjadi error schema cache / offline', async () => {
+    it('harus fallback ke mockFakturList saat terjadi error jaringan / API', async () => {
       setMockFakturList([
         {
           id: 'mock-1',
@@ -296,13 +246,7 @@ describe('purchaseInvoiceService', () => {
         }
       ]);
 
-      const mockLimit = vi.fn().mockResolvedValue({
-        data: null,
-        error: { code: '42P01', message: 'relation "purchases" does not exist' }
-      });
-      const mockEq = vi.fn().mockReturnValue({ limit: mockLimit });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockReturnValue({ select: mockSelect });
+      vi.mocked(apiFetch).mockRejectedValue(new Error('D1 unavailable'));
 
       await expect(isPurchaseInvoiceNumberExists('pb/20261122/001')).resolves.toBe(true);
       await expect(isPurchaseInvoiceNumberExists('PB/20261122/002')).resolves.toBe(false);
