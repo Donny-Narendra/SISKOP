@@ -1,6 +1,21 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
+import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
+
+const VALID_LOAN_STATUSES = new Set([
+  'draft',
+  'pending',
+  'approved',
+  'active',
+  'berjalan',
+  'disbursed',
+  'paid',
+  'paid_off',
+  'completed',
+  'rejected',
+  'defaulted',
+]);
 
 interface LoanDetailRow {
   id: string;
@@ -270,4 +285,127 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   });
 
   return jsonResponse({ success: true }, 200);
+};
+
+async function handleUpdateLoan(
+  context: Parameters<AppPagesFunction>[0]
+): Promise<Response> {
+  if (!context.data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const id = String(context.params.id || '').trim();
+  if (!id) {
+    return jsonResponse({ error: 'ID pinjaman tidak valid.' }, 400);
+  }
+
+  const body = await parseJsonBody(context.request);
+  if (!body) {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const existing = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<Record<string, unknown>>();
+
+  if (!existing) {
+    return jsonResponse({ error: 'Pinjaman tidak ditemukan.' }, 404);
+  }
+
+  const setClauses: string[] = [];
+  const bindParams: unknown[] = [];
+
+  if (body.status !== undefined) {
+    const rawStatus =
+      typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+    if (!rawStatus || !VALID_LOAN_STATUSES.has(rawStatus)) {
+      return jsonResponse(
+        { error: `Status pinjaman '${String(body.status)}' tidak valid.` },
+        400
+      );
+    }
+    setClauses.push('status = ?');
+    bindParams.push(rawStatus);
+  }
+
+  if (body.sisa_pinjaman !== undefined) {
+    const parsedSisa = Number(body.sisa_pinjaman);
+    if (
+      body.sisa_pinjaman === null ||
+      body.sisa_pinjaman === '' ||
+      typeof body.sisa_pinjaman === 'boolean' ||
+      !Number.isFinite(parsedSisa) ||
+      parsedSisa < 0
+    ) {
+      return jsonResponse(
+        { error: 'Nilai sisa_pinjaman harus berupa angka >= 0.' },
+        400
+      );
+    }
+    setClauses.push('sisa_pinjaman = ?');
+    bindParams.push(toIntRupiah(parsedSisa, 0));
+  }
+
+  if (body.notes !== undefined) {
+    if (body.notes !== null && typeof body.notes !== 'string') {
+      return jsonResponse({ error: 'Format notes harus berupa string atau null.' }, 400);
+    }
+    const nextNotes = body.notes === null ? null : body.notes.trim() || null;
+    setClauses.push('notes = ?');
+    bindParams.push(nextNotes);
+  }
+
+  if (setClauses.length === 0) {
+    return jsonResponse(
+      {
+        error:
+          'Tidak ada field yang diperbarui. Field yang diizinkan: status, sisa_pinjaman, notes.',
+      },
+      400
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  setClauses.push('updated_at = ?');
+  bindParams.push(nowIso, id);
+
+  await context.env.DB.prepare(
+    `UPDATE loans SET ${setClauses.join(', ')} WHERE id = ?`
+  )
+    .bind(...bindParams)
+    .run();
+
+  const updated = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<Record<string, unknown>>();
+
+  await writeAuditLog(context.env.DB, {
+    userId: context.data.user.id,
+    userEmail: context.data.user.email,
+    performerName: context.data.user.full_name,
+    tableName: 'loans',
+    recordId: id,
+    action: 'UPDATE',
+    oldData: existing,
+    newData: updated,
+    notes: `Pembaruan pinjaman ${String(existing.loan_number || id)}`,
+  });
+
+  return jsonResponse({ success: true, loan: updated }, 200);
+}
+
+/**
+ * PATCH /api/loans/:id
+ * Memperbarui field yang diizinkan (status, sisa_pinjaman, notes) secara aman.
+ */
+export const onRequestPatch: AppPagesFunction = async (context) => {
+  return handleUpdateLoan(context);
+};
+
+/**
+ * PUT /api/loans/:id
+ * Alias untuk memperbarui field pinjaman yang diizinkan (status, sisa_pinjaman, notes).
+ */
+export const onRequestPut: AppPagesFunction = async (context) => {
+  return handleUpdateLoan(context);
 };
