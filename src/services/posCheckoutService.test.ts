@@ -1,36 +1,39 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { processCheckout } from './posCheckoutService';
-import { supabase } from '../lib/supabaseClient';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { processCheckout, resolvePosTransactionDate } from './posCheckoutService';
+import { apiFetch, ApiError } from '../lib/apiClient';
 import * as cashierShiftService from './cashierShiftService';
 import * as posCreditService from './posCreditService';
-import * as storeCreditLedgerService from './storeCreditLedgerService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    rpc: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+  ApiError: class ApiError extends Error {
+    status: number;
+    data?: unknown;
+    constructor(status: number, message: string, data?: unknown) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status;
+      this.data = data;
+    }
+  },
 }));
 
-describe('posCheckoutService', () => {
+describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('should call atomic RPC process_pos_checkout successfully with full payload on cash checkout', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: true,
-            sale_id: 'sale-uuid-atomic-1',
-            sale_number: params.p_sale_number,
-            message: 'Checkout berhasil diproses secara atomik.'
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('should call POST /api/pos/checkout with full payload on cash checkout and update local active shift cash sales', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      sale_id: 'sale-uuid-atomic-1',
+      sale_number: 'POS2612-0001',
+      paid_cash: 40000,
+      shift_id: 'active-shift-123',
     });
 
     vi.spyOn(cashierShiftService, 'getLocalActiveShift').mockReturnValue({
@@ -43,8 +46,9 @@ describe('posCheckoutService', () => {
       expected_cash: 100000,
       actual_cash: 0,
       difference: 0,
-      status: 'open'
+      status: 'open',
     });
+    const saveShiftSpy = vi.spyOn(cashierShiftService, 'saveLocalActiveShift').mockImplementation(() => {});
 
     const payload = {
       memberId: null,
@@ -56,52 +60,62 @@ describe('posCheckoutService', () => {
       paidCash: 50000, // kembalian Rp 10.000, porsi kas riil = 40.000
       paidDeposit: 0,
       paidCredit: 0,
-      paymentScheme: 'cash'
+      paymentScheme: 'cash',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(true);
     expect(res.saleId).toBe('sale-uuid-atomic-1');
-    expect(res.saleNumber).toMatch(/^POS\d{4}-\d{4}$/);
+    expect(res.saleNumber).toBe('POS2612-0001');
 
-    expect(supabase.rpc).toHaveBeenCalledWith(
-      'process_pos_checkout',
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const [url, options] = vi.mocked(apiFetch).mock.calls[0];
+    expect(url).toBe('/api/pos/checkout');
+    expect(options?.method).toBe('POST');
+    const parsedBody = JSON.parse(String(options?.body));
+    expect(parsedBody).toMatchObject({
+      cashier_id: 'cashier-1',
+      shift_id: 'active-shift-123',
+      member_id: null,
+      subtotal: 40000,
+      discount: 0,
+      total_amount: 40000,
+      paid_cash: 50000,
+      paid_deposit: 0,
+      paid_credit: 0,
+      payment_scheme: 'cash',
+      items: [
+        {
+          product_id: 'prod-1',
+          product_name: 'Minyak Goreng',
+          qty: 2,
+          price: 20000,
+        },
+      ],
+    });
+    expect(parsedBody.transaction_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    expect(saveShiftSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        p_cashier_id: 'cashier-1',
-        p_shift_id: 'active-shift-123',
-        p_member_id: null,
-        p_total_amount: 40000,
-        p_paid_cash: 40000,
-        p_paid_deposit: 0,
-        p_paid_credit: 0,
-        p_payment_scheme: 'cash',
-        p_items: [
-          expect.objectContaining({
-            product_id: 'prod-1',
-            product_name: 'Minyak Goreng',
-            quantity: 2,
-            unit_price: 20000,
-            subtotal: 40000
-          })
-        ]
+        id: 'active-shift-123',
+        cash_sales: 40000,
+        expected_cash: 140000,
       })
     );
   });
 
-  it('should call atomic RPC process_pos_checkout for split payment (cash + deposit)', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: true,
-            sale_id: 'sale-uuid-split-1',
-            sale_number: params.p_sale_number
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+  it('should call POST /api/pos/checkout for split payment (cash + deposit)', async () => {
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+      belanjaBalance: 100000,
+      remainingCreditLimit: 500000,
+      thpSafetyThreshold: 1500000,
+    });
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      sale_id: 'sale-uuid-split-1',
+      sale_number: 'POS2612-0002',
     });
 
     const payload = {
@@ -115,25 +129,26 @@ describe('posCheckoutService', () => {
       paidCash: 15000,
       paidDeposit: 50000,
       paidCredit: 0,
-      paymentScheme: 'split'
+      paymentScheme: 'split',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(true);
     expect(res.saleId).toBe('sale-uuid-split-1');
-    expect(supabase.rpc).toHaveBeenCalledWith(
-      'process_pos_checkout',
-      expect.objectContaining({
-        p_member_id: 'member-uuid-1',
-        p_shift_id: 'shift-99',
-        p_total_amount: 65000,
-        p_paid_cash: 15000,
-        p_paid_deposit: 50000,
-        p_paid_credit: 0,
-        p_payment_scheme: 'split'
-      })
-    );
+    expect(res.saleNumber).toBe('POS2612-0002');
+    const [url, options] = vi.mocked(apiFetch).mock.calls[0];
+    expect(url).toBe('/api/pos/checkout');
+    expect(options?.method).toBe('POST');
+    expect(JSON.parse(String(options?.body))).toMatchObject({
+      member_id: 'member-uuid-1',
+      shift_id: 'shift-99',
+      total_amount: 65000,
+      paid_cash: 15000,
+      paid_deposit: 50000,
+      paid_credit: 0,
+      payment_scheme: 'split',
+    });
   });
 
   it('should reject checkout if non-member attempts to pay with deposit', async () => {
@@ -147,15 +162,14 @@ describe('posCheckoutService', () => {
       paidCash: 5000,
       paidDeposit: 5000,
       paidCredit: 0,
-      paymentScheme: 'split'
+      paymentScheme: 'split',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(false);
     expect(res.error).toBe('Non-anggota hanya diperbolehkan menggunakan metode pembayaran tunai.');
-    expect(supabase.rpc).not.toHaveBeenCalled();
-    expect(supabase.from).not.toHaveBeenCalled();
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
   it('should reject checkout if non-member attempts to pay with credit/bon', async () => {
@@ -169,21 +183,21 @@ describe('posCheckoutService', () => {
       paidCash: 0,
       paidDeposit: 0,
       paidCredit: 10000,
-      paymentScheme: 'store_credit'
+      paymentScheme: 'store_credit',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(false);
     expect(res.error).toBe('Non-anggota hanya diperbolehkan menggunakan metode pembayaran tunai.');
-    expect(supabase.rpc).not.toHaveBeenCalled();
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
   it('should fail checkout if member credit exceeds remaining safe THP limit', async () => {
-    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValue({
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
       belanjaBalance: 100000,
       remainingCreditLimit: 20000, // limit hanya 20.000
-      thpSafetyThreshold: 1500000
+      thpSafetyThreshold: 1500000,
     });
 
     const payload = {
@@ -196,61 +210,21 @@ describe('posCheckoutService', () => {
       paidCash: 0,
       paidDeposit: 0,
       paidCredit: 50000, // butuh kredit 50.000 > 20.000
-      paymentScheme: 'store_credit'
+      paymentScheme: 'store_credit',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(false);
     expect(res.error).toBe('Credit amount exceeds remaining safe THP limit.');
-    expect(supabase.rpc).not.toHaveBeenCalled();
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
-  it('should fail checkout and propagate error if atomic RPC returns database error (e.g. insufficient stock)', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: null,
-          error: {
-            code: 'P0001',
-            message: 'Stok produk "Beras 5kg" tidak mencukupi (Tersedia: 2, Dibutuhkan: 5).'
-          }
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
-    });
-
-    const payload = {
-      memberId: null,
-      cashierId: 'cashier-1',
-      cart: [{ id: 'prod-1', name: 'Beras 5kg', qty: 5, price: 65000 }],
-      subtotal: 325000,
-      discount: 0,
-      totalAmount: 325000,
-      paidCash: 325000,
-      paidDeposit: 0,
-      paidCredit: 0,
-      paymentScheme: 'cash'
-    };
-
-    const res = await processCheckout(payload);
-
-    expect(res.success).toBe(false);
-    expect(res.error).toBe('Stok produk "Beras 5kg" tidak mencukupi (Tersedia: 2, Dibutuhkan: 5).');
-  });
-
-  it('should fail checkout if atomic RPC returns success: false with message', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: false,
-            message: 'Saldo Simpanan Belanja tidak mencukupi (Saldo: Rp 10.000, Dibutuhkan: Rp 50.000).'
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+  it('should fail checkout if member deposit exceeds available Belanja balance', async () => {
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+      belanjaBalance: 10000,
+      remainingCreditLimit: 500000,
+      thpSafetyThreshold: 1500000,
     });
 
     const payload = {
@@ -263,7 +237,62 @@ describe('posCheckoutService', () => {
       paidCash: 0,
       paidDeposit: 50000,
       paidCredit: 0,
-      paymentScheme: 'split'
+      paymentScheme: 'split',
+    };
+
+    const res = await processCheckout(payload);
+
+    expect(res.success).toBe(false);
+    expect(res.error).toBe('Deposit amount exceeds available Belanja balance.');
+    expect(apiFetch).not.toHaveBeenCalled();
+  });
+
+  it('should fail checkout and propagate error if /api/pos/checkout returns HTTP error (e.g. insufficient stock)', async () => {
+    vi.mocked(apiFetch).mockRejectedValueOnce(
+      new ApiError(400, 'Stok produk "Beras 5kg" tidak mencukupi (Tersedia: 2, Dibutuhkan: 5).')
+    );
+
+    const payload = {
+      memberId: null,
+      cashierId: 'cashier-1',
+      cart: [{ id: 'prod-1', name: 'Beras 5kg', qty: 5, price: 65000 }],
+      subtotal: 325000,
+      discount: 0,
+      totalAmount: 325000,
+      paidCash: 325000,
+      paidDeposit: 0,
+      paidCredit: 0,
+      paymentScheme: 'cash',
+    };
+
+    const res = await processCheckout(payload);
+
+    expect(res.success).toBe(false);
+    expect(res.error).toBe('Stok produk "Beras 5kg" tidak mencukupi (Tersedia: 2, Dibutuhkan: 5).');
+  });
+
+  it('should propagate insufficient Belanja balance error returned by /api/pos/checkout', async () => {
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+      belanjaBalance: 60000,
+      remainingCreditLimit: 500000,
+      thpSafetyThreshold: 1500000,
+    });
+
+    vi.mocked(apiFetch).mockRejectedValueOnce(
+      new ApiError(400, 'Saldo Simpanan Belanja tidak mencukupi (Saldo: Rp 10.000, Dibutuhkan: Rp 50.000).')
+    );
+
+    const payload = {
+      memberId: 'member-1',
+      cashierId: 'cashier-1',
+      cart: [{ id: 'prod-1', name: 'Barang 1', qty: 1, price: 50000 }],
+      subtotal: 50000,
+      discount: 0,
+      totalAmount: 50000,
+      paidCash: 0,
+      paidDeposit: 50000,
+      paidCredit: 0,
+      paymentScheme: 'split',
     };
 
     const res = await processCheckout(payload);
@@ -272,222 +301,11 @@ describe('posCheckoutService', () => {
     expect(res.error).toBe('Saldo Simpanan Belanja tidak mencukupi (Saldo: Rp 10.000, Dibutuhkan: Rp 50.000).');
   });
 
-  it('should gracefully fallback to sequential client mutations if process_pos_checkout RPC is missing (PGRST202)', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: null,
-          error: {
-            code: 'PGRST202',
-            message: 'Could not find the function public.process_pos_checkout in the schema cache'
-          }
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
-    });
-
-    const mockInsertSale = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({
-          data: { id: 'sale-uuid-fallback-pgrst' },
-          error: null
-        })
-      })
-    });
-    const mockInsertItems = vi.fn().mockResolvedValue({ error: null });
-    const mockProductSelect = vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null })
-      })
-    });
-    const mockProductUpdate = vi.fn().mockReturnValue({
-      eq: vi.fn().mockResolvedValue({ error: null })
-    });
-    const mockCashFlowInsert = vi.fn().mockResolvedValue({ error: null });
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'sales') return { insert: mockInsertSale };
-      if (table === 'sale_items') return { insert: mockInsertItems };
-      if (table === 'products') return { select: mockProductSelect, update: mockProductUpdate };
-      if (table === 'cash_flow') return { insert: mockCashFlowInsert };
-      return {};
-    });
-
-    const payload = {
-      memberId: null,
-      cashierId: 'cashier-1',
-      shiftId: 'shift-fallback',
-      cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 15000 }],
-      subtotal: 15000,
-      discount: 0,
-      totalAmount: 15000,
-      paidCash: 15000,
-      paidDeposit: 0,
-      paidCredit: 0,
-      paymentScheme: 'cash'
-    };
-
-    const res = await processCheckout(payload);
-
-    expect(res.success).toBe(true);
-    expect(res.saleId).toBe('sale-uuid-fallback-pgrst');
-    expect(mockInsertSale).toHaveBeenCalled();
-    expect(mockInsertItems).toHaveBeenCalled();
-    expect(mockProductUpdate).toHaveBeenCalled();
-  });
-
-  it('should gracefully fallback to sequential client mutations if process_pos_checkout RPC fails with 42703 column "status" of relation "sales" does not exist', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: null,
-          error: {
-            code: '42703',
-            message: 'column "status" of relation "sales" does not exist'
-          }
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
-    });
-
-    const mockInsertSale = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({
-          data: { id: 'sale-uuid-fallback-42703' },
-          error: null
-        })
-      })
-    });
-    const mockInsertItems = vi.fn().mockResolvedValue({ error: null });
-    const mockProductSelect = vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null })
-      })
-    });
-    const mockProductUpdate = vi.fn().mockReturnValue({
-      eq: vi.fn().mockResolvedValue({ error: null })
-    });
-    const mockCashFlowInsert = vi.fn().mockResolvedValue({ error: null });
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'sales') return { insert: mockInsertSale };
-      if (table === 'sale_items') return { insert: mockInsertItems };
-      if (table === 'products') return { select: mockProductSelect, update: mockProductUpdate };
-      if (table === 'cash_flow') return { insert: mockCashFlowInsert };
-      return {};
-    });
-
-    const payload = {
-      memberId: null,
-      cashierId: 'cashier-1',
-      shiftId: 'shift-fallback',
-      cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 15000 }],
-      subtotal: 15000,
-      discount: 0,
-      totalAmount: 15000,
-      paidCash: 15000,
-      paidDeposit: 0,
-      paidCredit: 0,
-      paymentScheme: 'cash'
-    };
-
-    const res = await processCheckout(payload);
-
-    expect(res.success).toBe(true);
-    expect(res.saleId).toBe('sale-uuid-fallback-42703');
-    expect(mockInsertSale).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sale_status: 'completed'
-      })
-    );
-    const insertedPayload = mockInsertSale.mock.calls[0][0];
-    expect(insertedPayload).not.toHaveProperty('status');
-    expect(mockInsertItems).toHaveBeenCalled();
-    expect(mockProductUpdate).toHaveBeenCalled();
-  });
-
-  it('should gracefully fallback to sequential client mutations if process_pos_checkout RPC fails with 42804 enum type mismatch on payment_scheme', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: null,
-          error: {
-            code: '42804',
-            message: 'column "payment_scheme" is of type payment_scheme but expression is of type text'
-          }
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
-    });
-
-    const mockInsertSale = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({
-          data: { id: 'sale-uuid-fallback-42804' },
-          error: null
-        })
-      })
-    });
-    const mockInsertItems = vi.fn().mockResolvedValue({ error: null });
-    const mockProductSelect = vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null })
-      })
-    });
-    const mockProductUpdate = vi.fn().mockReturnValue({
-      eq: vi.fn().mockResolvedValue({ error: null })
-    });
-    const mockCashFlowInsert = vi.fn().mockResolvedValue({ error: null });
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'sales') return { insert: mockInsertSale };
-      if (table === 'sale_items') return { insert: mockInsertItems };
-      if (table === 'products') return { select: mockProductSelect, update: mockProductUpdate };
-      if (table === 'cash_flow') return { insert: mockCashFlowInsert };
-      return {};
-    });
-
-    const payload = {
-      memberId: 'member-1',
-      cashierId: 'cashier-1',
-      shiftId: 'shift-fallback',
-      cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 15000 }],
-      subtotal: 15000,
-      discount: 0,
-      totalAmount: 15000,
-      paidCash: 15000,
-      paidDeposit: 0,
-      paidCredit: 0,
-      paymentScheme: 'cash'
-    };
-
-    const res = await processCheckout(payload);
-
-    expect(res.success).toBe(true);
-    expect(res.saleId).toBe('sale-uuid-fallback-42804');
-    expect(mockInsertSale).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payment_scheme: 'cash',
-        sale_status: 'completed'
-      })
-    );
-    expect(mockInsertItems).toHaveBeenCalled();
-    expect(mockProductUpdate).toHaveBeenCalled();
-  });
-
   it('should fallback to getActiveShiftId() when shiftId is not passed in payload', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: true,
-            sale_id: 'sale-uuid-shift-storage',
-            sale_number: params.p_sale_number
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      saleId: 'sale-uuid-shift-storage',
+      saleNumber: 'POS2612-0003',
     });
 
     vi.spyOn(cashierShiftService, 'getLocalActiveShift').mockReturnValue(null);
@@ -503,40 +321,31 @@ describe('posCheckoutService', () => {
       paidCash: 19000,
       paidDeposit: 0,
       paidCredit: 0,
-      paymentScheme: 'cash'
+      paymentScheme: 'cash',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(true);
     expect(res.saleId).toBe('sale-uuid-shift-storage');
-    expect(supabase.rpc).toHaveBeenCalledWith(
-      'process_pos_checkout',
-      expect.objectContaining({
-        p_shift_id: 'shift-from-storage-id'
-      })
-    );
+    expect(res.saleNumber).toBe('POS2612-0003');
+    const [, options] = vi.mocked(apiFetch).mock.calls[0];
+    expect(JSON.parse(String(options?.body))).toMatchObject({
+      shift_id: 'shift-from-storage-id',
+    });
   });
 
   it('should persist exact 3-way split payment (deposit 2000 + credit 2000 + cash 2000) with payment_scheme split', async () => {
-    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValue({
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
       belanjaBalance: 10000,
       remainingCreditLimit: 50000,
-      thpSafetyThreshold: 1500000
+      thpSafetyThreshold: 1500000,
     });
 
-    (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: true,
-            sale_id: 'sale-uuid-3way-split',
-            sale_number: params.p_sale_number
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      sale_id: 'sale-uuid-3way-split',
+      sale_number: 'POS2612-0004',
     });
 
     const payload = {
@@ -550,37 +359,47 @@ describe('posCheckoutService', () => {
       paidCash: 2000,
       paidDeposit: 2000,
       paidCredit: 2000,
-      paymentScheme: 'split'
+      paymentScheme: 'split',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(true);
-    expect(supabase.rpc).toHaveBeenCalledWith(
-      'process_pos_checkout',
-      expect.objectContaining({
-        p_total_amount: 6000,
-        p_paid_deposit: 2000,
-        p_paid_credit: 2000,
-        p_paid_cash: 2000,
-        p_payment_scheme: 'split'
-      })
-    );
+    const [, options] = vi.mocked(apiFetch).mock.calls[0];
+    expect(JSON.parse(String(options?.body))).toMatchObject({
+      total_amount: 6000,
+      paid_deposit: 2000,
+      paid_credit: 2000,
+      paid_cash: 2000,
+      payment_scheme: 'split',
+    });
   });
 
-  it('should deduct cash change before storing paid_cash in split payment (deposit 2000 + cash 50000 on 6000 bill)', async () => {
-    (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-      if (funcName === 'process_pos_checkout') {
-        return Promise.resolve({
-          data: {
-            success: true,
-            sale_id: 'sale-uuid-split-change',
-            sale_number: params.p_sale_number
-          },
-          error: null
-        });
-      }
-      return Promise.resolve({ data: null, error: null });
+  it('should deduct cash change before updating local shift cash_sales in split payment (deposit 2000 + cash 50000 on 6000 bill)', async () => {
+    vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+      belanjaBalance: 10000,
+      remainingCreditLimit: 50000,
+      thpSafetyThreshold: 1500000,
+    });
+
+    vi.spyOn(cashierShiftService, 'getLocalActiveShift').mockReturnValue({
+      id: 'shift-99',
+      cashier_id: 'cashier-1',
+      shift_number: 'SHF-99',
+      opened_at: new Date().toISOString(),
+      initial_cash: 100000,
+      cash_sales: 10000,
+      expected_cash: 110000,
+      actual_cash: 0,
+      difference: 0,
+      status: 'open',
+    });
+    const saveShiftSpy = vi.spyOn(cashierShiftService, 'saveLocalActiveShift').mockImplementation(() => {});
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      sale_id: 'sale-uuid-split-change',
+      sale_number: 'POS2612-0005',
     });
 
     const payload = {
@@ -594,56 +413,34 @@ describe('posCheckoutService', () => {
       paidCash: 50000,
       paidDeposit: 2000,
       paidCredit: 0,
-      paymentScheme: 'split'
+      paymentScheme: 'split',
     };
 
     const res = await processCheckout(payload);
 
     expect(res.success).toBe(true);
-    expect(supabase.rpc).toHaveBeenCalledWith(
-      'process_pos_checkout',
+    // Kembalian = (50000 + 2000) - 6000 = 46000 -> effectivePaidCash = 4000
+    expect(saveShiftSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        p_total_amount: 6000,
-        p_paid_deposit: 2000,
-        p_paid_credit: 0,
-        p_paid_cash: 4000,
-        p_payment_scheme: 'split'
+        id: 'shift-99',
+        cash_sales: 14000,
+        expected_cash: 114000,
       })
     );
   });
 
-  describe('Store Credit Installment Plan Integration', () => {
-    it('should create store credit plan on RPC path with pre-checkout unpaidBalance and specified storeCreditTenor', async () => {
-      const preSummarySpy = vi.spyOn(storeCreditLedgerService, 'getMemberUnpaidStoreCreditSummary').mockResolvedValue({
-        unpaidBalance: 120000,
-        activePlan: null,
-        existingTenor: 1,
-        existingMonthlyInstallment: 120000
-      });
-
-      const planSpy = vi.spyOn(storeCreditLedgerService, 'createOrTakeoverStoreCreditPlan').mockResolvedValue({
-        success: true,
-        planId: 'plan-atomic-1'
-      });
-
-      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValue({
+  describe('Store Credit & Transaction Date Integration', () => {
+    it('should forward store_credit_tenor to /api/pos/checkout for store_credit scheme', async () => {
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
         belanjaBalance: 0,
         remainingCreditLimit: 1000000,
-        thpSafetyThreshold: 1500000
+        thpSafetyThreshold: 1500000,
       });
 
-      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-        if (funcName === 'process_pos_checkout') {
-          return Promise.resolve({
-            data: {
-              success: true,
-              sale_id: 'sale-uuid-atomic-credit',
-              sale_number: params.p_sale_number
-            },
-            error: null
-          });
-        }
-        return Promise.resolve({ data: null, error: null });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-uuid-atomic-credit',
+        sale_number: 'POS2612-0006',
       });
 
       const payload = {
@@ -657,322 +454,30 @@ describe('posCheckoutService', () => {
         paidDeposit: 0,
         paidCredit: 80000,
         paymentScheme: 'store_credit',
-        storeCreditTenor: 3
+        storeCreditTenor: 3,
       };
 
       const res = await processCheckout(payload);
 
       expect(res.success).toBe(true);
       expect(res.saleId).toBe('sale-uuid-atomic-credit');
-
-      // Memastikan getMemberUnpaidStoreCreditSummary dipanggil untuk member
-      expect(preSummarySpy).toHaveBeenCalledWith('member-atomic-credit');
-
-      // Memastikan createOrTakeoverStoreCreditPlan dipanggil dengan parameter yang tepat
-      expect(planSpy).toHaveBeenCalledWith({
-        memberId: 'member-atomic-credit',
-        saleId: 'sale-uuid-atomic-credit',
-        previousUnpaidBalance: 120000,
-        newCreditAmount: 80000,
-        tenorMonths: 3,
-        userId: 'cashier-10'
+      const [url, options] = vi.mocked(apiFetch).mock.calls[0];
+      expect(url).toBe('/api/pos/checkout');
+      expect(JSON.parse(String(options?.body))).toMatchObject({
+        member_id: 'member-atomic-credit',
+        cashier_id: 'cashier-10',
+        total_amount: 80000,
+        paid_credit: 80000,
+        payment_scheme: 'store_credit',
+        store_credit_tenor: 3,
       });
     });
 
-    it('should create store credit plan on fallback path with preCheckoutSummary fallback tenor when storeCreditTenor is omitted', async () => {
-      const preSummarySpy = vi.spyOn(storeCreditLedgerService, 'getMemberUnpaidStoreCreditSummary').mockResolvedValue({
-        unpaidBalance: 50000,
-        activePlan: null,
-        existingTenor: 2,
-        existingMonthlyInstallment: 25000
-      });
-
-      const planSpy = vi.spyOn(storeCreditLedgerService, 'createOrTakeoverStoreCreditPlan').mockResolvedValue({
+    it('propagates backdated transactionDate (2026-01-31) to POST /api/pos/checkout', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
-        planId: 'plan-fallback-1'
-      });
-
-      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValue({
-        belanjaBalance: 0,
-        remainingCreditLimit: 500000,
-        thpSafetyThreshold: 1500000
-      });
-
-      // Simulate missing RPC -> fallback to sequential client mutations
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: { code: 'PGRST202', message: 'Could not find the function' }
-      });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'sale-fallback-credit-id' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'sale_items') {
-          return { insert: vi.fn().mockResolvedValue({ error: null }) };
-        }
-        if (table === 'products') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null })
-              })
-            }),
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ error: null })
-            })
-          };
-        }
-        return {};
-      });
-
-      const payload = {
-        memberId: 'member-fallback-credit',
-        cashierId: 'cashier-fallback',
-        cart: [{ id: 'prod-1', name: 'Barang Fallback', qty: 1, price: 60000 }],
-        subtotal: 60000,
-        discount: 0,
-        totalAmount: 60000,
-        paidCash: 0,
-        paidDeposit: 0,
-        paidCredit: 60000,
-        paymentScheme: 'store_credit'
-        // storeCreditTenor dihilangkan -> fallback ke preCheckoutSummary.existingTenor = 2
-      };
-
-      const res = await processCheckout(payload);
-
-      expect(res.success).toBe(true);
-      expect(res.saleId).toBe('sale-fallback-credit-id');
-
-      expect(preSummarySpy).toHaveBeenCalledWith('member-fallback-credit');
-      expect(planSpy).toHaveBeenCalledWith({
-        memberId: 'member-fallback-credit',
-        saleId: 'sale-fallback-credit-id',
-        previousUnpaidBalance: 50000,
-        newCreditAmount: 60000,
-        tenorMonths: 2, // fallback dari existingTenor
-        userId: 'cashier-fallback'
-      });
-    });
-
-    it('should NOT call createOrTakeoverStoreCreditPlan on cash checkout (paidCredit === 0)', async () => {
-      const preSummarySpy = vi.spyOn(storeCreditLedgerService, 'getMemberUnpaidStoreCreditSummary');
-      const planSpy = vi.spyOn(storeCreditLedgerService, 'createOrTakeoverStoreCreditPlan');
-
-      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-        if (funcName === 'process_pos_checkout') {
-          return Promise.resolve({
-            data: {
-              success: true,
-              sale_id: 'sale-cash-only',
-              sale_number: params.p_sale_number
-            },
-            error: null
-          });
-        }
-        return Promise.resolve({ data: null, error: null });
-      });
-
-      const payload = {
-        memberId: 'member-cash-only',
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Barang Tunai', qty: 1, price: 20000 }],
-        subtotal: 20000,
-        discount: 0,
-        totalAmount: 20000,
-        paidCash: 20000,
-        paidDeposit: 0,
-        paidCredit: 0,
-        paymentScheme: 'cash'
-      };
-
-      const res = await processCheckout(payload);
-
-      expect(res.success).toBe(true);
-      expect(preSummarySpy).not.toHaveBeenCalled();
-      expect(planSpy).not.toHaveBeenCalled();
-    });
-
-    it('should write formatted "Penjualan Tunai (INV-...)" description on fallback client cash_flow insert for member and non-member', async () => {
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: { code: 'PGRST202', message: 'Could not find the function' },
-      });
-
-      const mockCashFlowInsert = vi.fn().mockResolvedValue({ error: null });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { id: 'sale-fb-desc-1' }, error: null }),
-              }),
-            }),
-          };
-        }
-        if (table === 'sale_items') return { insert: vi.fn().mockResolvedValue({ error: null }) };
-        if (table === 'products') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { stock: 10 }, error: null }),
-              }),
-            }),
-            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
-          };
-        }
-        if (table === 'cash_flow') return { insert: mockCashFlowInsert };
-        return {};
-      });
-
-      const memberRes = await processCheckout({
-        memberId: 'mem-alif',
-        memberNrp: '00010062',
-        memberName: 'MOCH. ALIF NURSYARIFUDDIN',
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Barang A', qty: 1, price: 100000 }],
-        subtotal: 100000,
-        discount: 0,
-        totalAmount: 100000,
-        paidCash: 100000,
-        paidDeposit: 0,
-        paidCredit: 0,
-        paymentScheme: 'cash',
-      });
-
-      expect(memberRes.success).toBe(true);
-      expect(mockCashFlowInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          direction: 'in',
-          amount: 100000,
-          category: 'penjualan_tunai',
-          reference_id: 'sale-fb-desc-1',
-          description: expect.stringMatching(
-            /^Penjualan Tunai \(POS\d{4}-\d{4}\) — 00010062 - MOCH\. ALIF NURSYARIFUDDIN \(Rp 100\.000\)$/
-          ),
-        })
-      );
-
-      mockCashFlowInsert.mockClear();
-      const guestRes = await processCheckout({
-        memberId: null,
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Barang B', qty: 1, price: 35000 }],
-        subtotal: 35000,
-        discount: 0,
-        totalAmount: 35000,
-        paidCash: 35000,
-        paidDeposit: 0,
-        paidCredit: 0,
-        paymentScheme: 'cash',
-      });
-
-      expect(guestRes.success).toBe(true);
-      expect(mockCashFlowInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          direction: 'in',
-          amount: 35000,
-          category: 'penjualan_tunai',
-          description: expect.stringMatching(
-            /^Penjualan Tunai \(POS\d{4}-\d{4}\) — Pelanggan Umum \(Rp 35\.000\)$/
-          ),
-        })
-      );
-    });
-
-    it('should defensively update cash_flow description after RPC success when member lookup is resolved', async () => {
-      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-        if (funcName === 'process_pos_checkout') {
-          return Promise.resolve({
-            data: {
-              success: true,
-              sale_id: 'sale-rpc-desc-1',
-              sale_number: params.p_sale_number,
-            },
-            error: null,
-          });
-        }
-        return Promise.resolve({ data: null, error: null });
-      });
-
-      const eqCategoryMock = vi.fn().mockResolvedValue({ error: null });
-      const eqRefMock = vi.fn().mockReturnValue({ eq: eqCategoryMock });
-      const cfUpdateMock = vi.fn().mockReturnValue({ eq: eqRefMock });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: { nrp: '00010062', nama: 'MOCH. ALIF NURSYARIFUDDIN' },
-                  error: null,
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return { update: cfUpdateMock };
-        }
-        return {};
-      });
-
-      const res = await processCheckout({
-        memberId: 'mem-alif',
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Barang A', qty: 1, price: 100000 }],
-        subtotal: 100000,
-        discount: 0,
-        totalAmount: 100000,
-        paidCash: 100000,
-        paidDeposit: 0,
-        paidCredit: 0,
-        paymentScheme: 'cash',
-      });
-
-      expect(res.success).toBe(true);
-      expect(cfUpdateMock).toHaveBeenCalledWith({
-        description: `Penjualan Tunai (${res.saleNumber}) — 00010062 - MOCH. ALIF NURSYARIFUDDIN (Rp 100.000)`,
-        transaction_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
-      });
-      expect(eqRefMock).toHaveBeenCalledWith('reference_id', 'sale-rpc-desc-1');
-      expect(eqCategoryMock).toHaveBeenCalledWith('category', 'penjualan_tunai');
-    });
-
-    it('propagates backdated transactionDate (2026-01-31) to RPC and cash_flow update', async () => {
-      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-        if (funcName === 'process_pos_checkout') {
-          return Promise.resolve({
-            data: {
-              success: true,
-              sale_id: 'sale-backdate-rpc',
-              sale_number: params.p_sale_number,
-              transaction_date: params.p_transaction_date,
-            },
-            error: null,
-          });
-        }
-        return Promise.resolve({ data: null, error: null });
-      });
-
-      const eqCatMock = vi.fn().mockResolvedValue({ error: null });
-      const eqRefMock = vi.fn().mockReturnValue({ eq: eqCatMock });
-      const cfUpdateMock = vi.fn().mockReturnValue({ eq: eqRefMock });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'cash_flow') return { update: cfUpdateMock };
-        return {};
+        sale_id: 'sale-backdate-d1',
+        sale_number: 'POS2601-0001',
       });
 
       const res = await processCheckout({
@@ -990,188 +495,25 @@ describe('posCheckoutService', () => {
       });
 
       expect(res.success).toBe(true);
-      expect(supabase.rpc).toHaveBeenCalledWith(
-        'process_pos_checkout',
-        expect.objectContaining({
-          p_transaction_date: '2026-01-31',
-        })
-      );
-      expect(cfUpdateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          transaction_date: '2026-01-31',
-        })
-      );
-    });
-
-    it('propagates backdated transactionDate (2026-01-31) to sales, deposit_transactions, and cash_flow in fallback path', async () => {
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: { code: 'PGRST202', message: 'Could not find the function' },
-      });
-
-      const insertedSales: any[] = [];
-      const insertedDepositTxs: any[] = [];
-      const insertedCashFlows: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            insert: vi.fn().mockImplementation((p: any) => {
-              insertedSales.push(p);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'sale-fb-jan' }, error: null }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'sale_items') {
-          return { insert: vi.fn().mockResolvedValue({ error: null }) };
-        }
-        if (table === 'products') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { stock: 20 }, error: null }),
-              }),
-            }),
-            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
-          };
-        }
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              ilike: vi.fn().mockResolvedValue({ data: [{ id: 'dt-belanja' }], error: null }),
-            }),
-          };
-        }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'md-belanja-1' }, error: null }),
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            insert: vi.fn().mockImplementation((p: any) => {
-              insertedDepositTxs.push(p);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            insert: vi.fn().mockImplementation((p: any) => {
-              insertedCashFlows.push(p);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return {};
-      });
-
-      const res = await processCheckout({
-        memberId: 'mem-1',
-        memberNrp: '12345',
-        memberName: 'Budi',
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Beras', qty: 1, price: 70000 }],
-        subtotal: 70000,
-        discount: 0,
-        totalAmount: 70000,
-        paidCash: 20000,
-        paidDeposit: 50000,
-        paidCredit: 0,
-        paymentScheme: 'split',
-        transactionDate: '2026-01-31',
-      });
-
-      expect(res.success).toBe(true);
-      expect(insertedSales[0]).toMatchObject({
+      expect(res.saleNumber).toBe('POS2601-0001');
+      const [, options] = vi.mocked(apiFetch).mock.calls[0];
+      expect(JSON.parse(String(options?.body))).toMatchObject({
         transaction_date: '2026-01-31',
-        period_year: 2026,
-        period_month: 1,
-      });
-      expect(insertedDepositTxs[0]).toMatchObject({
-        transaction_date: '2026-01-31',
-        for_year: 2026,
-        for_month: 1,
-        transaction_type: 'withdrawal',
-        amount: 50000,
-      });
-      expect(insertedCashFlows[0]).toMatchObject({
-        transaction_date: '2026-01-31',
-        category: 'penjualan_tunai',
-        amount: 20000,
       });
     });
 
-    it('generates sequential compact POSYYMM-XXXX sale number and retries on unique constraint collision', async () => {
-      const now = new Date();
-      const yy = String(now.getFullYear()).slice(-2);
-      const mm = String(now.getMonth() + 1).padStart(2, '0');
-      const existingSale = `POS${yy}${mm}-0001`;
-      const expectedNext = `POS${yy}${mm}-0002`;
-      const expectedRetry = `POS${yy}${mm}-0003`;
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              ilike: vi.fn().mockResolvedValue({
-                data: [{ sale_number: existingSale }],
-                error: null,
-              }),
-            }),
-          };
-        }
-        return {};
+    it('resolvePosTransactionDate extracts YYYY-MM-DD and period year/month cleanly', () => {
+      expect(resolvePosTransactionDate('2026-01-31T10:15:00.000Z')).toEqual({
+        txDate: '2026-01-31',
+        periodYear: 2026,
+        periodMonth: 1,
       });
 
-      const attemptedNumbers: string[] = [];
-      (supabase.rpc as any).mockImplementation((funcName: string, params: any) => {
-        if (funcName === 'process_pos_checkout') {
-          attemptedNumbers.push(params.p_sale_number);
-          if (attemptedNumbers.length === 1) {
-            return Promise.resolve({
-              data: null,
-              error: { code: '23505', message: 'duplicate key value violates unique constraint' },
-            });
-          }
-          return Promise.resolve({
-            data: {
-              success: true,
-              sale_id: 'sale-uuid-retry-1',
-              sale_number: params.p_sale_number,
-            },
-            error: null,
-          });
-        }
-        return Promise.resolve({ data: null, error: null });
-      });
-
-      const res = await processCheckout({
-        memberId: null,
-        cashierId: 'cashier-1',
-        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 15000 }],
-        subtotal: 15000,
-        discount: 0,
-        totalAmount: 15000,
-        paidCash: 15000,
-        paidDeposit: 0,
-        paidCredit: 0,
-        paymentScheme: 'cash',
-      });
-
-      expect(res.success).toBe(true);
-      expect(attemptedNumbers).toEqual([expectedNext, expectedRetry]);
-      expect(res.saleNumber).toBe(expectedRetry);
+      const fallback = resolvePosTransactionDate(null);
+      expect(fallback.txDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(fallback.periodYear).toBeGreaterThanOrEqual(2024);
+      expect(fallback.periodMonth).toBeGreaterThanOrEqual(1);
+      expect(fallback.periodMonth).toBeLessThanOrEqual(12);
     });
   });
 });
