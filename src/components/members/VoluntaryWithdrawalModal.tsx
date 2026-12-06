@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useAuth } from '../../contexts/AuthContext';
 import {
   formatCompactRegister,
   generateNextCompactRegister,
@@ -40,6 +40,7 @@ export default function VoluntaryWithdrawalModal({
   availableBalance,
 }: VoluntaryWithdrawalModalProps) {
   const { showToast } = useFeedback();
+  const { user } = useAuth();
 
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'tunai' | 'transfer'>('tunai');
@@ -64,7 +65,7 @@ export default function VoluntaryWithdrawalModal({
     setSubmitting(false);
 
     let active = true;
-    generateNextCompactRegister(supabase, {
+    generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
@@ -123,7 +124,6 @@ export default function VoluntaryWithdrawalModal({
 
     setSubmitting(true);
     try {
-      const { data: userData } = await supabase.auth.getUser();
       await recordVoluntaryWithdrawal({
         memberId: member.memberId,
         memberName: member.nama,
@@ -135,7 +135,7 @@ export default function VoluntaryWithdrawalModal({
         bankAccountNumber: member.bank_account_number || undefined,
         referenceNo: referenceNo.trim() || undefined,
         notes: notes.trim(),
-        userId: userData?.user?.id,
+        userId: user?.id,
       });
 
       showToast(

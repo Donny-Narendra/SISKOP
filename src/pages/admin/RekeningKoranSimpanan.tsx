@@ -29,7 +29,7 @@ import {
   StatementEntry,
 } from '../../services/voluntarySavingsService';
 import { getTraceBackDepositRows } from '../../services/cashFlowAuditService';
-import { supabase } from '../../lib/supabaseClient';
+import { useAuth } from '../../contexts/AuthContext';
 
 function formatDateTime(dateStr: string): string {
   if (!dateStr) return '-';
@@ -44,6 +44,7 @@ function formatDateTime(dateStr: string): string {
 
 export default function RekeningKoranSimpanan() {
   const { showToast } = useFeedback();
+  const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [loading, setLoading] = useState(true);
@@ -253,7 +254,6 @@ export default function RekeningKoranSimpanan() {
 
     setSubmitting(true);
     try {
-      const { data: userData } = await supabase.auth.getUser();
       await recordVoluntaryDeposit({
         memberId: selectedMember.memberId,
         depositTypeId: selectedProduct.id,
@@ -261,7 +261,7 @@ export default function RekeningKoranSimpanan() {
         paymentMethod,
         referenceNo: referenceNo.trim() || undefined,
         notes: notes.trim() || undefined,
-        userId: userData?.user?.id,
+        userId: user?.id,
       });
 
       showToast(
