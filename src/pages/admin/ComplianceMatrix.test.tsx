@@ -21,11 +21,12 @@ import { DEFAULT_RATE_TIERS } from '../../services/savingsRateService';
 import {
   getSavingsComplianceAvailableYears,
   getComplianceMatrixData,
+  getRolling12MonthRange,
   ComplianceMatrixResult,
   ComplianceMatrixRow,
 } from '../../services/complianceService';
 import { bulkCheckAllUpToCurrentMonth } from '../../services/savingsMatrixService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { exportSavingsMatrixExcel } from '../../utils/savingsMatrixExporter';
 
 // Mock savingsMatrixExporter
@@ -132,26 +133,41 @@ vi.mock('../../services/matrixService', () => ({
   getComplianceMatrixData: vi.fn().mockImplementation(() => Promise.resolve(mockMatrixResult)),
 }));
 
-// Mock supabaseClient
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({
-          data: [
-            { amount: 100000, transaction_type: 'deposit' },
-            { amount: 20000, transaction_type: 'withdrawal' },
-          ],
-          error: null,
-        }),
-      }),
-    }),
-  },
+// Mock apiClient
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
+
+function setupDefaultApiFetchMock() {
+  vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+    if (url.startsWith('/api/deposits?view=transactions')) {
+      return {
+        transactions: [
+          { amount: 100000, transaction_type: 'deposit' },
+          { amount: 20000, transaction_type: 'withdrawal' },
+        ],
+      };
+    }
+    if (url.startsWith('/api/deposits?view=all')) {
+      return { types: [], accounts: [], transactions: [] };
+    }
+    if (url === '/api/deposits/types') {
+      return { types: [] };
+    }
+    if (url.startsWith('/api/deposits/rates')) {
+      return { tiers: [], memberRates: [] };
+    }
+    if (url.startsWith('/api/members')) {
+      return { members: [] };
+    }
+    return {};
+  });
+}
 
 describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    setupDefaultApiFetchMock();
   });
 
   describe('Static UI Structure & Dynamic Year Options Rendering', () => {
@@ -280,8 +296,11 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
       expect(setData).toHaveBeenCalledWith(mockMatrixResult.rows);
       expect(setTargets).toHaveBeenCalledWith(mockMatrixResult.targets);
 
-      // Verify supabase transactions query with for_year 2026
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
+      // Verify D1 deposit transactions query with period_year 2026
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits?view=transactions&period_year=2026',
+        { method: 'GET' }
+      );
       // Total setoran calculation: 100000 deposit - 20000 withdrawal = 80000
       expect(setTotalSetoran).toHaveBeenCalledWith(80000);
       expect(result).toEqual({
@@ -734,116 +753,64 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
       expect(wajibPlan.items.every((i) => i.depositTypeCode === 'WAJIB')).toBe(true);
     });
 
-    it('handleGlobalCheckAllUntilCurrentMonth performs idempotent batch inserts into deposit_transactions and cash_flow without touching Saldo Awal or calling delete', async () => {
-      const insertedDepositPayloads: any[] = [];
-      const insertedCashFlowPayloads: any[] = [];
+    it('handleGlobalCheckAllUntilCurrentMonth performs idempotent batch inserts into /api/deposits/transactions without touching Saldo Awal or calling delete', async () => {
+      const postedDepositItems: any[] = [];
       const deleteCalls: string[] = [];
 
-      const fromMock = vi.mocked(supabase.from);
-      fromMock.mockImplementation((table: string): any => {
-        if (table === 'deposit_types') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit): Promise<any> => {
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (method === 'DELETE') {
+          deleteCalls.push(url);
+          return { success: true };
+        }
+        if (url === '/api/deposits?view=all' && method === 'GET') {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000 },
-                { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
-                { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 200000 },
-              ],
-              error: null,
-            }),
+            types: [
+              { id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000 },
+              { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
+              { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 200000 },
+            ],
+            accounts: [
+              { id: 'md-1-w', member_id: 'm-1', deposit_type_id: 'dt-w' },
+              { id: 'md-1-b', member_id: 'm-1', deposit_type_id: 'dt-b' },
+            ],
+            transactions: [
+              {
+                id: 'tx-existing-jan-w',
+                member_deposit_id: 'md-1-w',
+                for_year: 2026,
+                for_month: 1,
+                amount: 200000,
+                transaction_type: 'deposit',
+                description: 'Centang Setoran Rutin Matriks (WAJIB)',
+              },
+              {
+                id: 'tx-saldo-awal',
+                member_deposit_id: 'md-1-w',
+                for_year: 2026,
+                for_month: 1,
+                amount: 3200000,
+                transaction_type: 'deposit',
+                description: 'Saldo Awal Simpanan Per 1 Jan 2026 (Cut-Off)',
+              },
+            ],
           };
         }
-        if (table === 'member_deposits') {
+        if (url === '/api/deposits/transactions' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const items = Array.isArray(body?.items) ? body.items : [];
+          postedDepositItems.push(...items);
           return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'md-1-w', member_id: 'm-1', deposit_type_id: 'dt-w' },
-                  { id: 'md-1-b', member_id: 'm-1', deposit_type_id: 'dt-b' },
-                ],
-                error: null,
-              }),
-            }),
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockResolvedValue({
-                data: [{ id: 'md-1-l', member_id: 'm-1', deposit_type_id: 'dt-l' }],
-                error: null,
-              }),
-            }),
-            delete: vi.fn(() => {
-              deleteCalls.push('member_deposits');
-              return {};
-            }),
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  in: vi.fn().mockReturnValue({
-                    eq: vi.fn().mockResolvedValue({
-                      // Jan WAJIB already exists in DB (should be skipped idempotently),
-                      // plus a Saldo Awal Cut-Off row that must NOT be ignored or touched.
-                      data: [
-                        {
-                          id: 'tx-existing-jan-w',
-                          member_deposit_id: 'md-1-w',
-                          for_year: 2026,
-                          for_month: 1,
-                          amount: 200000,
-                          transaction_type: 'deposit',
-                          description: 'Centang Setoran Rutin Matriks (WAJIB)',
-                        },
-                        {
-                          id: 'tx-saldo-awal',
-                          member_deposit_id: 'md-1-w',
-                          for_year: 2026,
-                          for_month: 1,
-                          amount: 3200000,
-                          transaction_type: 'deposit',
-                          description: 'Saldo Awal Simpanan Per 1 Jan 2026 (Cut-Off)',
-                        },
-                      ],
-                      error: null,
-                    }),
-                  }),
-                }),
-              }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedDepositPayloads.push(...payload);
-              return {
-                select: vi.fn().mockResolvedValue({
-                  data: payload.map((row, idx) => ({
-                    id: `tx-new-${idx + 1}`,
-                    member_deposit_id: row.member_deposit_id,
-                    amount: row.amount,
-                    for_month: row.for_month,
-                    for_year: row.for_year,
-                    reference_no: null,
-                    created_at: '2026-11-22T01:00:00.000Z',
-                  })),
-                  error: null,
-                }),
-              };
-            }),
-            delete: vi.fn(() => {
-              deleteCalls.push('deposit_transactions');
-              return {};
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedCashFlowPayloads.push(...payload);
-              return Promise.resolve({ data: payload, error: null });
-            }),
-            delete: vi.fn(() => {
-              deleteCalls.push('cash_flow');
-              return {};
-            }),
+            success: true,
+            transactions: items.map((row: any, idx: number) => ({
+              id: `tx-new-${idx + 1}`,
+              member_deposit_id: row.member_deposit_id || `md-1-l`,
+              amount: row.amount,
+              for_month: row.for_month,
+              for_year: row.for_year,
+              reference_no: null,
+              created_at: row.created_at || '2026-11-22T01:00:00.000Z',
+            })),
           };
         }
         return {};
@@ -907,49 +874,40 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
           feedback: { showToast },
         });
       } finally {
-        fromMock.mockReset();
-        fromMock.mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: [
-                { amount: 100000, transaction_type: 'deposit' },
-                { amount: 20000, transaction_type: 'withdrawal' },
-              ],
-              error: null,
-            }),
-          }),
-        } as any);
+        setupDefaultApiFetchMock();
       }
 
       expect(deleteCalls).toEqual([]);
-      // Only BELANJA (Jan) and LEBARAN (Feb) should be inserted; Jan WAJIB skipped by server guard
-      expect(insertedDepositPayloads).toHaveLength(2);
-      expect(insertedDepositPayloads[0]).toMatchObject({
+      // Only BELANJA (Jan) and LEBARAN (Feb) should be posted; Jan WAJIB skipped by idempotency guard
+      expect(postedDepositItems).toHaveLength(2);
+      expect(postedDepositItems[0]).toMatchObject({
         member_deposit_id: 'md-1-b',
+        member_id: 'm-1',
+        deposit_type_id: 'dt-b',
+        deposit_type_code: 'BELANJA',
         transaction_type: 'deposit',
         amount: 50000,
         for_month: 1,
         for_year: 2026,
+        category: 'Setoran Simpanan',
+        record_cash_flow: true,
       });
-      expect(insertedDepositPayloads[1]).toMatchObject({
-        member_deposit_id: 'md-1-l',
+      expect(postedDepositItems[0].cash_flow_description).toContain('Setoran Simpanan Belanja [Jan 2026]');
+      expect(postedDepositItems[0].cash_flow_description).toContain('00010001 - Budi Santoso');
+      expect(postedDepositItems[0].created_at).toBeTruthy();
+
+      expect(postedDepositItems[1]).toMatchObject({
+        member_id: 'm-1',
+        deposit_type_id: 'dt-l',
+        deposit_type_code: 'LEBARAN',
         transaction_type: 'deposit',
         amount: 200000,
         for_month: 2,
         for_year: 2026,
-      });
-
-      // Verify paired cash_flow rows use `direction: 'in'`, `category: 'Setoran Simpanan'`, `reference_id`
-      expect(insertedCashFlowPayloads).toHaveLength(2);
-      expect(insertedCashFlowPayloads[0]).toMatchObject({
-        direction: 'in',
         category: 'Setoran Simpanan',
-        amount: 50000,
-        reference_id: 'tx-new-1',
+        record_cash_flow: true,
       });
-      expect(insertedCashFlowPayloads[0].description).toContain('Setoran Simpanan Belanja [Jan 2026]');
-      expect(insertedCashFlowPayloads[0].description).toContain('00010001 - Budi Santoso');
-      expect(insertedCashFlowPayloads[0].created_at).toBeTruthy();
+      expect(postedDepositItems[1].member_deposit_id).toBeUndefined();
 
       expect(res).toEqual({
         totalSuccess: 1,
@@ -965,74 +923,41 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
     });
 
     it('handleGlobalCheckAllUntilCurrentMonth sorts batch items (memberNrp ASC -> depositTypeOrder -> month ASC) with sequential +10ms created_at timestamps', async () => {
-      const insertedDepositPayloads: any[] = [];
-      const insertedCashFlowPayloads: any[] = [];
+      const postedDepositItems: any[] = [];
 
-      const fromMock = vi.mocked(supabase.from);
-      fromMock.mockImplementation((table: string): any => {
-        if (table === 'deposit_types') {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit): Promise<any> => {
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (url === '/api/deposits?view=all' && method === 'GET') {
           return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000 },
-                { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
-                { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 200000 },
-              ],
-              error: null,
-            }),
+            types: [
+              { id: 'dt-w', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000 },
+              { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
+              { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 200000 },
+            ],
+            accounts: [
+              { id: 'md-1-w', member_id: 'm-1', deposit_type_id: 'dt-w' },
+              { id: 'md-1-b', member_id: 'm-1', deposit_type_id: 'dt-b' },
+              { id: 'md-1-l', member_id: 'm-1', deposit_type_id: 'dt-l' },
+              { id: 'md-2-w', member_id: 'm-2', deposit_type_id: 'dt-w' },
+            ],
+            transactions: [],
           };
         }
-        if (table === 'member_deposits') {
+        if (url === '/api/deposits/transactions' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const items = Array.isArray(body?.items) ? body.items : [];
+          postedDepositItems.push(...items);
           return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'md-1-w', member_id: 'm-1', deposit_type_id: 'dt-w' },
-                  { id: 'md-1-b', member_id: 'm-1', deposit_type_id: 'dt-b' },
-                  { id: 'md-1-l', member_id: 'm-1', deposit_type_id: 'dt-l' },
-                  { id: 'md-2-w', member_id: 'm-2', deposit_type_id: 'dt-w' },
-                ],
-                error: null,
-              }),
-            }),
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  in: vi.fn().mockReturnValue({
-                    eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-                  }),
-                }),
-              }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedDepositPayloads.push(...payload);
-              return {
-                select: vi.fn().mockResolvedValue({
-                  data: payload.map((row, idx) => ({
-                    id: `tx-seq-${idx + 1}`,
-                    member_deposit_id: row.member_deposit_id,
-                    amount: row.amount,
-                    for_month: row.for_month,
-                    for_year: row.for_year,
-                    reference_no: null,
-                    created_at: row.created_at,
-                  })),
-                  error: null,
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedCashFlowPayloads.push(...payload);
-              return Promise.resolve({ data: payload, error: null });
-            }),
+            success: true,
+            transactions: items.map((row: any, idx: number) => ({
+              id: `tx-seq-${idx + 1}`,
+              member_deposit_id: row.member_deposit_id,
+              amount: row.amount,
+              for_month: row.for_month,
+              for_year: row.for_year,
+              reference_no: null,
+              created_at: row.created_at,
+            })),
           };
         }
         return {};
@@ -1108,18 +1033,7 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
           setBulkCheckSummary: vi.fn(),
         });
       } finally {
-        fromMock.mockReset();
-        fromMock.mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: [
-                { amount: 100000, transaction_type: 'deposit' },
-                { amount: 20000, transaction_type: 'withdrawal' },
-              ],
-              error: null,
-            }),
-          }),
-        } as any);
+        setupDefaultApiFetchMock();
       }
 
       // Expected order:
@@ -1128,7 +1042,7 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
       // 3. m-1 (00010001) BELANJA Jan
       // 4. m-1 (00010001) LEBARAN Feb
       // 5. m-2 (00020002) WAJIB Jan
-      expect(insertedDepositPayloads.map((p) => `${p.member_deposit_id}:m${p.for_month}`)).toEqual([
+      expect(postedDepositItems.map((p) => `${p.member_deposit_id}:m${p.for_month}`)).toEqual([
         'md-1-w:m1',
         'md-1-w:m3',
         'md-1-b:m1',
@@ -1136,15 +1050,104 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
         'md-2-w:m1',
       ]);
 
-      expect(insertedCashFlowPayloads).toHaveLength(5);
+      expect(postedDepositItems).toHaveLength(5);
       for (let i = 0; i < 5; i += 1) {
-        expect(insertedCashFlowPayloads[i].created_at).toBe(insertedDepositPayloads[i].created_at);
+        expect(postedDepositItems[i].created_at).toBeTruthy();
+        expect(postedDepositItems[i].record_cash_flow).toBe(true);
+        expect(postedDepositItems[i].cash_flow_description).toBeTruthy();
         if (i > 0) {
-          const prevMs = new Date(insertedCashFlowPayloads[i - 1].created_at).getTime();
-          const currMs = new Date(insertedCashFlowPayloads[i].created_at).getTime();
+          const prevMs = new Date(postedDepositItems[i - 1].created_at).getTime();
+          const currMs = new Date(postedDepositItems[i].created_at).getTime();
           expect(currMs - prevMs).toBe(10);
         }
       }
+    });
+
+    it('handleGlobalCheckAllUntilCurrentMonth splits unprovisioned accounts across batches and reuses created member_deposit_id', async () => {
+      const requestBatches: any[][] = [];
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit): Promise<any> => {
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (url === '/api/deposits?view=all' && method === 'GET') {
+          return {
+            types: [
+              { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 200000 },
+            ],
+            accounts: [],
+            transactions: [],
+          };
+        }
+        if (url === '/api/deposits/transactions' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const items = Array.isArray(body?.items) ? body.items : [];
+          requestBatches.push(items);
+          return {
+            success: true,
+            transactions: items.map((row: any, idx: number) => ({
+              id: `tx-split-${requestBatches.length}-${idx + 1}`,
+              member_deposit_id: row.member_deposit_id || 'md-provisioned-lebaran',
+              amount: row.amount,
+              for_month: row.for_month,
+              for_year: row.for_year,
+              created_at: row.created_at,
+            })),
+          };
+        }
+        return {};
+      });
+
+      const plan = {
+        items: [
+          {
+            memberId: 'm-1',
+            memberNrp: '00010001',
+            memberName: 'Budi Santoso',
+            depositTypeCode: 'LEBARAN' as const,
+            month: 1,
+            year: 2026,
+            amount: 200000,
+            targetAmount: 200000,
+          },
+          {
+            memberId: 'm-1',
+            memberNrp: '00010001',
+            memberName: 'Budi Santoso',
+            depositTypeCode: 'LEBARAN' as const,
+            month: 2,
+            year: 2026,
+            amount: 200000,
+            targetAmount: 200000,
+          },
+        ],
+        affectedMemberCount: 1,
+        totalItems: 2,
+        totalAmount: 400000,
+      };
+
+      let res: any;
+      try {
+        res = await handleGlobalCheckAllUntilCurrentMonth({
+          plan,
+          selectedYear: 2026,
+          targetMonths: [1, 2],
+          rangeLabel: 'Jan-26 s/d Feb-26',
+          setIsBulkChecking: vi.fn(),
+          setBulkCheckProgress: vi.fn(),
+          setBulkCheckSummary: vi.fn(),
+        });
+      } finally {
+        setupDefaultApiFetchMock();
+      }
+
+      expect(requestBatches).toHaveLength(2);
+      expect(requestBatches[0][0].member_deposit_id).toBeUndefined();
+      expect(requestBatches[1][0].member_deposit_id).toBe('md-provisioned-lebaran');
+      expect(res).toEqual({
+        totalSuccess: 1,
+        totalFailed: 0,
+        insertedCount: 2,
+        totalAmount: 400000,
+      });
     });
 
     it('exports fetchComplianceData as alias to fetchComplianceMatrixData', () => {
@@ -1278,14 +1281,16 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
     });
 
     it('renders dynamic rolling 12-month headers with Bln-YY labels and current month highlight', () => {
-      const html = renderToStaticMarkup(<ComplianceMatrix initialYear="2026" />);
+      const now = new Date();
+      const expectedRolling = getRolling12MonthRange(now.getFullYear(), now.getMonth() + 1);
+      const html = renderToStaticMarkup(<ComplianceMatrix initialYear={String(now.getFullYear())} />);
 
       // Verify rolling months format Bln-YY in headers
-      expect(html).toContain('Des-25');
-      expect(html).toContain('Jan-26');
-      expect(html).toContain('Nov-26');
+      expect(html).toContain(expectedRolling[0].label);
+      expect(html).toContain(expectedRolling[1].label);
+      expect(html).toContain(expectedRolling[11].label);
 
-      // Verify current month highlight on column 11 (Nov-26)
+      // Verify current month highlight on current rolling column
       expect(html).toContain('bg-emerald-50/50 border-x-2 border-x-emerald-200/50 text-emerald-900 font-bold');
     });
 

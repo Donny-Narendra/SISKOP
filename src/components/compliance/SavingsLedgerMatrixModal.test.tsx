@@ -10,11 +10,16 @@ import SavingsLedgerMatrixModal, {
   calculateTotalChecked,
   matchAutomaticFifo
 } from './SavingsLedgerMatrixModal';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import {
+  clearTierCache,
   DEFAULT_RATE_TIERS,
   SavingsRateTier
 } from '../../services/savingsRateService';
+import {
+  saveMonthDepositWithEvidence,
+  cancelMonthDepositWithReason
+} from '../../services/savingsMatrixService';
 
 const TEST_RATE_TIERS: SavingsRateTier[] = [
   {
@@ -64,114 +69,89 @@ const TEST_RATE_TIERS: SavingsRateTier[] = [
   },
 ];
 
-// Mock supabaseClient
-vi.mock('../../lib/supabaseClient', () => {
-  const mockInsert = vi.fn().mockResolvedValue({ data: null, error: null });
-  const mockDelete = vi.fn().mockReturnValue({
-    eq: vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ data: null, error: null }),
-        gte: vi.fn().mockReturnValue({
-          lte: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              neq: vi.fn().mockResolvedValue({ data: null, error: null })
-            })
-          })
-        })
-      }),
-      gte: vi.fn().mockReturnValue({
-        lte: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            neq: vi.fn().mockResolvedValue({ data: null, error: null })
-          })
-        })
-      })
-    })
-  });
+// Mock apiClient
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn()
+}));
 
-  const mockSelect = vi.fn().mockReturnValue({
-    eq: vi.fn().mockResolvedValue({
-      data: [
-        {
-          id: 'md-wajib-1',
-          deposit_type_id: 'dt-wajib',
-          deposit_types: { id: 'dt-wajib', name: 'Simpanan Wajib', code: 'WAJIB' },
-          deposit_transactions: [
-            {
-              id: 'tx-migrasi-wajib',
-              amount: 3000000,
-              description: 'Migrasi Saldo Awal (As-Is)',
-              transaction_type: 'deposit',
-              created_at: '2024-01-01T00:00:00.000Z'
-            }
-          ]
-        },
-        {
-          id: 'md-belanja-1',
-          deposit_type_id: 'dt-belanja',
-          deposit_types: { id: 'dt-belanja', name: 'Simpanan Belanja', code: 'BELANJA' },
-          deposit_transactions: []
-        },
-        {
-          id: 'md-lebaran-1',
-          deposit_type_id: 'dt-lebaran',
-          deposit_types: { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN' },
-          deposit_transactions: []
-        }
-      ],
-      error: null
-    })
-  });
-
-  return {
-    supabase: {
-      from: vi.fn((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'dt-wajib', name: 'Simpanan Wajib', code: 'WAJIB' },
-                { id: 'dt-belanja', name: 'Simpanan Belanja', code: 'BELANJA' },
-                { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN' }
-              ],
-              error: null
-            })
-          };
-        }
-        if (table === 'member_deposits') {
-          return {
-            select: mockSelect
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            insert: mockInsert,
-            delete: mockDelete
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { created_at: '2024-03-01T00:00:00.000Z', tgl_awal_anggota: '2024-03-01' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null })
-        };
-      })
+function setupDefaultModalApiFetchMock() {
+  vi.mocked(apiFetch).mockImplementation(async (url: string, options?: RequestInit) => {
+    const method = String(options?.method || 'GET').toUpperCase();
+    if (url.startsWith('/api/deposits/types')) {
+      return {
+        types: [
+          { id: 'dt-wajib', name: 'Simpanan Wajib', code: 'WAJIB', default_amount: 200000, is_active: true },
+          { id: 'dt-belanja', name: 'Simpanan Belanja', code: 'BELANJA', default_amount: 50000, is_active: true },
+          { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN', default_amount: 50000, is_active: true }
+        ]
+      };
     }
-  };
-});
+    if (url.startsWith('/api/deposits/rates')) {
+      return { tiers: TEST_RATE_TIERS, memberRates: [] };
+    }
+    if (url.startsWith('/api/deposits/transactions') && method === 'POST') {
+      return { success: true, transaction: { id: 'tx-saved-1' } };
+    }
+    if (url.startsWith('/api/deposits/transactions') && method === 'DELETE') {
+      return { success: true, cancelledCount: 1, reversedAmount: 150000 };
+    }
+    if (url.startsWith('/api/deposits/import') && method === 'POST') {
+      return { success: true, importedCount: 0, totalAmount: 0 };
+    }
+    if (url.startsWith('/api/deposits')) {
+      return {
+        accounts: [
+          {
+            id: 'md-wajib-1',
+            deposit_type_id: 'dt-wajib',
+            deposit_types: { id: 'dt-wajib', name: 'Simpanan Wajib', code: 'WAJIB' }
+          },
+          {
+            id: 'md-belanja-1',
+            deposit_type_id: 'dt-belanja',
+            deposit_types: { id: 'dt-belanja', name: 'Simpanan Belanja', code: 'BELANJA' }
+          },
+          {
+            id: 'md-lebaran-1',
+            deposit_type_id: 'dt-lebaran',
+            deposit_types: { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN' }
+          }
+        ],
+        transactions: [
+          {
+            id: 'tx-migrasi-wajib',
+            member_deposit_id: 'md-wajib-1',
+            amount: 3000000,
+            description: 'Migrasi Saldo Awal (As-Is)',
+            transaction_type: 'deposit',
+            created_at: '2024-01-01T00:00:00.000Z'
+          }
+        ],
+        types: [
+          { id: 'dt-wajib', name: 'Simpanan Wajib', code: 'WAJIB' },
+          { id: 'dt-belanja', name: 'Simpanan Belanja', code: 'BELANJA' },
+          { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN' }
+        ]
+      };
+    }
+    if (url.startsWith('/api/members/')) {
+      return {
+        member: {
+          id: 'm-123',
+          created_at: '2024-03-01T00:00:00.000Z',
+          tgl_awal_anggota: '2024-03-01'
+        }
+      };
+    }
+    return {};
+  });
+}
 
 describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
+    setupDefaultModalApiFetchMock();
   });
 
   describe('Static UI Rendering & Header Info', () => {
@@ -535,53 +515,106 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
   });
 
   describe('Database Synchronization Calls', () => {
-    it('invokes supabase insert query when a month checkbox is checked', async () => {
-      // Direct call verification
-      await supabase.from('deposit_transactions').insert([
+    it('invokes POST /api/deposits/transactions when a month checkbox is saved with evidence', async () => {
+      await saveMonthDepositWithEvidence({
+        memberDepositId: 'md-wajib-1',
+        year: 2024,
+        month: 1,
+        amount: 150000,
+        description: 'Setoran Matriks WAJIB Jan 2024',
+        memberNrp: '78010234',
+        memberName: 'Briptu Agus Susanto',
+        depositTypeName: 'Simpanan Wajib'
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/transactions',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"member_deposit_id":"md-wajib-1"')
+        })
+      );
+      const postCall = vi.mocked(apiFetch).mock.calls.find(
+        ([url, init]) => url === '/api/deposits/transactions' && init?.method === 'POST'
+      );
+      const sentBody = JSON.parse(String(postCall?.[1]?.body || '{}'));
+      expect(sentBody).toMatchObject({
+        member_deposit_id: 'md-wajib-1',
+        amount: 150000,
+        for_month: 1,
+        for_year: 2024,
+        transaction_type: 'deposit',
+        record_cash_flow: true,
+        replace_period: true
+      });
+    });
+
+    it('invokes DELETE /api/deposits/transactions when a month checkbox is unchecked', async () => {
+      const res = await cancelMonthDepositWithReason(
+        'md-wajib-1',
+        2024,
+        1,
+        'Salah input periode',
         {
-          member_deposit_id: 'md-wajib-1',
-          amount: 150000,
-          for_month: 1,
-          for_year: 2024,
-          transaction_type: 'deposit',
-          description: 'Setoran Matriks WAJIB Jan 2024'
+          memberNrp: '78010234',
+          memberName: 'Briptu Agus Susanto',
+          depositTypeName: 'Simpanan Wajib'
         }
-      ]);
+      );
 
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
+      expect(res).toEqual({
+        success: true,
+        cancelledCount: 1,
+        reversedAmount: 150000
+      });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/transactions',
+        expect.objectContaining({
+          method: 'DELETE',
+          body: expect.stringContaining('"notes":"Salah input periode"')
+        })
+      );
     });
 
-    it('invokes supabase delete query when a month checkbox is unchecked', async () => {
-      await supabase
-        .from('deposit_transactions')
-        .delete()
-        .eq('member_deposit_id', 'md-wajib-1')
-        .eq('for_month', 1)
-        .eq('for_year', 2024);
-
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
-    });
-
-    it('cleans up bulk migration records when monthly breakdown is created or synced', async () => {
-      // Simulasikan pemanggilan query pembersihan record migrasi
-      const delQuery = supabase.from('deposit_transactions').delete();
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
-      expect(delQuery.eq).toBeDefined();
-    });
-
-    it('inserts placeholder transaction with description "Saldo Simpanan Belum Teralokasi" when unchecking all', async () => {
-      await supabase.from('deposit_transactions').insert([
-        {
+    it('cleans up bulk migration records via /api/deposits/import matrix_overwrite when monthly breakdown is synced', async () => {
+      await apiFetch('/api/deposits/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'matrix_overwrite',
           member_deposit_id: 'md-wajib-1',
-          amount: 10200000,
-          for_month: null,
-          for_year: null,
-          transaction_type: 'deposit',
-          description: 'Saldo Simpanan Belum Teralokasi'
-        }
-      ]);
+          delete_tx_ids: ['tx-migrasi-wajib'],
+          rows: []
+        })
+      });
 
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/import',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"mode":"matrix_overwrite"')
+        })
+      );
+    });
+
+    it('skips cash_flow recording when saving placeholder transaction "Saldo Simpanan Belum Teralokasi"', async () => {
+      await saveMonthDepositWithEvidence({
+        memberDepositId: 'md-wajib-1',
+        year: 2024,
+        month: 1,
+        amount: 10200000,
+        description: 'Saldo Simpanan Belum Teralokasi'
+      });
+
+      const postCall = vi.mocked(apiFetch).mock.calls.find(
+        ([url, init]) => url === '/api/deposits/transactions' && init?.method === 'POST'
+      );
+      const sentBody = JSON.parse(String(postCall?.[1]?.body || '{}'));
+      expect(sentBody).toMatchObject({
+        member_deposit_id: 'md-wajib-1',
+        amount: 10200000,
+        description: 'Saldo Simpanan Belum Teralokasi',
+        record_cash_flow: false
+      });
     });
   });
 
