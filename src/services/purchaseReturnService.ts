@@ -1,9 +1,14 @@
-import { ApiError, apiFetch } from '../lib/apiClient';
+import { apiFetch } from '../lib/apiClient';
 import {
   generateNextCompactRegister,
   getNextCompactRegister,
   resolveValidDate,
 } from '../utils/receiptGenerator';
+
+interface ApiErrorLike extends Error {
+  status: number;
+  data?: unknown;
+}
 
 export const isValidUUID = (str: unknown): str is string =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
@@ -181,9 +186,15 @@ export async function generateNextReturnNumber(dateStr?: string): Promise<string
   });
 }
 
+function isApiError(e: unknown): e is ApiErrorLike {
+  if (!e || typeof e !== 'object') return false;
+  const rec = e as { name?: unknown; status?: unknown };
+  return rec.name === 'ApiError' && typeof rec.status === 'number';
+}
+
 export function shouldFallback(e: any): boolean {
   if (!e) return false;
-  if (e instanceof ApiError) {
+  if (isApiError(e)) {
     return false;
   }
   const code = String(e.code || '');
@@ -348,7 +359,7 @@ export async function getPurchaseReturnDetail(returnId: string): Promise<Purchas
 
     return formatReturnRecord(record);
   } catch (err: any) {
-    if (err instanceof ApiError && err.status === 404) {
+    if (isApiError(err) && err.status === 404) {
       return null;
     }
     if (shouldFallback(err)) {
@@ -441,7 +452,7 @@ export async function createPurchaseReturn(
 
     return formatReturnRecord(res.data);
   } catch (err: any) {
-    if (err instanceof ApiError) {
+    if (isApiError(err)) {
       throw err;
     }
 
@@ -589,7 +600,7 @@ export async function completeReturnClaim(
 
     return res;
   } catch (err: any) {
-    if (err instanceof ApiError) {
+    if (isApiError(err)) {
       throw err;
     }
 
@@ -722,7 +733,7 @@ export async function updatePurchaseReturn(
 
     return formatReturnRecord(res.data);
   } catch (err: any) {
-    if (err instanceof ApiError) {
+    if (isApiError(err)) {
       throw err;
     }
     if (shouldFallback(err)) {
