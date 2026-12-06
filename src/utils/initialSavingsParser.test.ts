@@ -6,17 +6,18 @@ import {
   parseInitialSavingsExcel,
 } from './initialSavingsParser';
 import { syncInitialSavingsBalances } from '../services/memberService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
+
+const mockedApiFetch = vi.mocked(apiFetch);
 
 describe('initialSavingsParser', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
   it('builds a 7-column template workbook populated with active members and 0 defaults', async () => {
@@ -45,6 +46,21 @@ describe('initialSavingsParser', () => {
     expect(row2.getCell(7).value).toBe(0);
     expect(worksheet!.getColumn('nomor_referensi').numFmt).toBe('@');
     expect(worksheet!.getColumn('nrp').numFmt).toBe('@');
+  });
+
+  it('fetches active members from GET /api/members when building template without explicit members', async () => {
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        { nomor_referensi: '0005', nrp: '55556666', nama: 'Sertu D1', status: 'aktif', membership_status: 'ACTIVE' },
+        { nomor_referensi: '0006', nrp: '77778888', nama: 'Beku D1', status: 'nonaktif', membership_status: 'SUSPENDED' },
+      ],
+    });
+
+    const workbook = await buildInitialSavingsTemplateWorkbook();
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+    const ws = workbook.getWorksheet('Saldo Awal Simpanan');
+    expect(ws!.rowCount).toBe(2);
+    expect(ws!.getRow(2).getCell(2).value).toBe('55556666');
   });
 
   it('parses uploaded Excel rows with pure as-is numbers (7-column and legacy 6-column)', async () => {
@@ -169,9 +185,10 @@ describe('initialSavingsParser', () => {
 describe('syncInitialSavingsBalances', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
-  it('throws an error if effectiveDate is missing or invalid', async () => {
+  it('throws an error if effectiveDate is missing or invalid without calling apiFetch', async () => {
     await expect(
       syncInitialSavingsBalances(
         [
@@ -187,99 +204,53 @@ describe('syncInitialSavingsBalances', () => {
         ''
       )
     ).rejects.toThrow(/Tanggal aktif saldo awal wajib diisi/);
+
+    expect(mockedApiFetch).not.toHaveBeenCalled();
   });
 
-  it('performs clean overwrite, inserts non-zero initial deposits with effectiveDate, and logs metadata', async () => {
-    const insertedTransactions: any[] = [];
-    const deletedAccountIds: string[] = [];
-    const upsertedSettings: any[] = [];
-    const insertedAuditLogs: any[] = [];
+  it('validates against GET /api/members, calls POST /api/deposits/import (opening_balance_sync), and syncs cash_flow', async () => {
+    const importPayloads: any[] = [];
+    const cashFlowPayloads: any[] = [];
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
+    mockedApiFetch.mockImplementation(async (url, init) => {
+      if (url === '/api/members') {
         return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
+          members: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
         };
       }
-      if (table === 'deposit_types') {
+      if (url === '/api/deposits/import') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        importPayloads.push(body);
         return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' },
-              { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' },
-              { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja' },
-              { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Lebaran' },
-            ],
-            error: null,
-          }),
+          success: true,
+          mode: 'opening_balance_sync',
+          updatedCount: 1,
+          skippedNrps: [],
+          effectiveDate: '2026-01-01',
+          importedCount: 3,
+          totalAmount: 800000,
         };
       }
-      if (table === 'member_deposits') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'md-pokok', deposit_type_id: 'dt-pokok' },
-                { id: 'md-wajib', deposit_type_id: 'dt-wajib' },
-                { id: 'md-belanja', deposit_type_id: 'dt-belanja' },
-                { id: 'md-lebaran', deposit_type_id: 'dt-lebaran' },
-              ],
-              error: null,
-            }),
-          }),
-        };
-      }
-      if (table === 'deposit_transactions') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((_col: string, val: string) => {
-              deletedAccountIds.push(val);
-              return {
-                or: vi.fn().mockResolvedValue({ error: null }),
-              };
-            }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedTransactions.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'system_settings') {
-        return {
-          upsert: vi.fn().mockImplementation((payload: any) => {
-            upsertedSettings.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'audit_logs') {
-        return {
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedAuditLogs.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
+      if (url === '/api/cash-flow') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        cashFlowPayloads.push(body);
+        return { synced: true, totalOpening: 800000, diff: 800000 };
       }
       return {};
     });
 
-    const result = await syncInitialSavingsBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jumlah_simpanan_pokok: 100000,
-          jumlah_simpanan_wajib: 500000,
-          jumlah_simpanan_belanja: 0,
-          jumlah_simpanan_lebaran: 200000,
-        },
-      ],
-      '2026-01-01'
-    );
+    const rows = [
+      {
+        nrp: '12345678',
+        nama: 'Budi Santoso',
+        jumlah_simpanan_pokok: 100000,
+        jumlah_simpanan_wajib: 500000,
+        jumlah_simpanan_belanja: 0,
+        jumlah_simpanan_lebaran: 200000,
+      },
+    ];
+
+    const result = await syncInitialSavingsBalances(rows, '2026-01-01');
 
     expect(result).toEqual({
       updatedCount: 1,
@@ -287,41 +258,26 @@ describe('syncInitialSavingsBalances', () => {
       effectiveDate: '2026-01-01',
     });
 
-    // All 4 deposit accounts cleaned before inserting
-    expect(deletedAccountIds).toEqual(['md-pokok', 'md-wajib', 'md-belanja', 'md-lebaran']);
-
-    // Only > 0 amounts inserted (pokok, wajib, lebaran)
-    expect(insertedTransactions).toHaveLength(3);
-    expect(insertedTransactions[0]).toMatchObject({
-      member_deposit_id: 'md-pokok',
-      transaction_type: 'deposit',
-      amount: 100000,
-      for_year: 2025,
-      for_month: 12,
-      description: 'Saldo Awal Cut-Off (s/d Des 2025)',
-      created_at: '2026-01-01T00:00:00.000Z',
+    expect(importPayloads).toHaveLength(1);
+    expect(importPayloads[0]).toEqual({
+      mode: 'opening_balance_sync',
+      effective_date: '2026-01-01',
+      rows,
     });
 
-    expect(upsertedSettings[0]).toMatchObject({
-      key: 'initial_savings_effective_date',
-      value: '2026-01-01',
-    });
-
-    expect(insertedAuditLogs[0]).toMatchObject({
-      table_name: 'deposit_transactions',
-      action: 'UPLOAD_INITIAL_SAVINGS',
-      record_id: '2026-01-01',
+    expect(cashFlowPayloads).toHaveLength(1);
+    expect(cashFlowPayloads[0]).toEqual({
+      action: 'sync_opening_savings',
+      cutOffDateStr: '2026-01-01',
+      overrideTotalOpening: 800000,
     });
   });
 
-  it('throws an error when a row with balance > 0 has an unregistered NRP or mismatched Name', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
+  it('throws an error when a row with balance > 0 has an unregistered NRP or mismatched Name without calling /api/deposits/import', async () => {
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/members') {
         return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
+          members: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
         };
       }
       return {};
@@ -362,287 +318,33 @@ describe('syncInitialSavingsBalances', () => {
     ).rejects.toThrow(
       /Nama tidak cocok! Di Excel tertulis 'Orang Lain', sedangkan di sistem untuk NRP 12345678 terdaftar atas nama 'Budi Santoso'\./
     );
-  });
 
-  it('syncs member_deposits.balance, runs .or() cleanup on PostgREST-like builders, and idempotently inserts/updates SALDO_AWAL_SIMPANAN in cash_flow', async () => {
-    const balanceUpdates: Array<{ id: string; balance: number }> = [];
-    const cashFlowRows: any[] = [];
-    const txStore: any[] = [];
-    const orCalls: string[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'deposit_types') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { id: 'dt-pokok', code: 'SP', name: 'Simpanan Pokok' },
-              { id: 'dt-wajib', code: 'SW', name: 'Simpanan Wajib' },
-              { id: 'dt-belanja', code: 'SB', name: 'Simpanan Belanja' },
-              { id: 'dt-lebaran', code: 'SL', name: 'Simpanan Lebaran' },
-            ],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'member_deposits') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (cols.includes('balance')) {
-              return Promise.resolve({ data: [], error: null });
-            }
-            return {
-              eq: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'md-pokok', deposit_type_id: 'dt-pokok' },
-                  { id: 'md-wajib', deposit_type_id: 'dt-wajib' },
-                  { id: 'md-belanja', deposit_type_id: 'dt-belanja' },
-                  { id: 'md-lebaran', deposit_type_id: 'dt-lebaran' },
-                ],
-                error: null,
-              }),
-            };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => ({
-            eq: vi.fn().mockImplementation((_col: string, id: string) => {
-              balanceUpdates.push({ id, balance: payload.balance });
-              return Promise.resolve({ error: null });
-            }),
-          })),
-        };
-      }
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((_col: string, id: string) =>
-              Promise.resolve({ data: txStore.filter((t) => t.member_deposit_id === id), error: null })
-            ),
-            then: (resolve: any) => resolve({ data: [...txStore], error: null }),
-          }),
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((_col: string, id: string) => ({
-              then: (resolve: any) => resolve({ error: null }),
-              or: vi.fn().mockImplementation((filter: string) => {
-                orCalls.push(filter);
-                for (let idx = txStore.length - 1; idx >= 0; idx--) {
-                  if (txStore[idx].member_deposit_id === id) txStore.splice(idx, 1);
-                }
-                return Promise.resolve({ error: null });
-              }),
-            })),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            const rows = Array.isArray(payload) ? payload : [payload];
-            txStore.push(...rows);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation(() => Promise.resolve({ data: [...cashFlowRows], error: null })),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            cashFlowRows.push({ id: `cf-${cashFlowRows.length + 1}`, ...payload });
-            return Promise.resolve({ error: null });
-          }),
-          update: vi.fn().mockImplementation((payload: any) => ({
-            eq: vi.fn().mockImplementation((_col: string, id: string) => {
-              const target = cashFlowRows.find((r) => r.id === id);
-              if (target) Object.assign(target, payload);
-              return Promise.resolve({ error: null });
-            }),
-          })),
-          delete: vi.fn().mockImplementation(() => ({
-            eq: vi.fn().mockImplementation((col: string, val: string) => {
-              for (let idx = cashFlowRows.length - 1; idx >= 0; idx--) {
-                if (cashFlowRows[idx][col] === val) cashFlowRows.splice(idx, 1);
-              }
-              return Promise.resolve({ error: null });
-            }),
-            in: vi.fn().mockImplementation((col: string, vals: string[]) => {
-              for (let idx = cashFlowRows.length - 1; idx >= 0; idx--) {
-                if (vals.includes(cashFlowRows[idx][col])) cashFlowRows.splice(idx, 1);
-              }
-              return Promise.resolve({ error: null });
-            }),
-          })),
-        };
-      }
-      if (table === 'system_settings') {
-        return { upsert: vi.fn().mockResolvedValue({ error: null }) };
-      }
-      if (table === 'audit_logs') {
-        return { insert: vi.fn().mockResolvedValue({ error: null }) };
-      }
-      return {};
-    });
-
-    // Impor pertama: 100.000 + 500.000 + 50.000 + 200.000 = 850.000
-    await syncInitialSavingsBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jumlah_simpanan_pokok: 100000,
-          jumlah_simpanan_wajib: 500000,
-          jumlah_simpanan_belanja: 50000,
-          jumlah_simpanan_lebaran: 200000,
-        },
-      ],
-      '2026-03-01'
-    );
-
-    expect(orCalls).toHaveLength(4);
-    for (const filterStr of orCalls) {
-      expect(filterStr).toContain('description.ilike.%saldo awal%');
-      expect(filterStr).toContain('description.ilike.%migrasi%');
-      expect(filterStr).toContain('description.ilike.%cut-off%');
-      expect(filterStr).toContain('and(for_year.eq.2026,for_month.lte.2)');
-    }
-    expect(txStore).toHaveLength(4);
-    expect(txStore[0]).toMatchObject({
-      for_year: 2026,
-      for_month: 2,
-      description: 'Saldo Awal Cut-Off (s/d Feb 2026)',
-      created_at: '2026-03-01T00:00:00.000Z',
-    });
-    expect(balanceUpdates).toEqual([
-      { id: 'md-pokok', balance: 100000 },
-      { id: 'md-wajib', balance: 500000 },
-      { id: 'md-belanja', balance: 50000 },
-      { id: 'md-lebaran', balance: 200000 },
-    ]);
-    expect(cashFlowRows).toHaveLength(1);
-    expect(cashFlowRows[0]).toMatchObject({
-      direction: 'in',
-      category: 'SALDO_AWAL_SIMPANAN',
-      amount: 850000,
-      created_at: '2026-03-01T00:00:00.000Z',
-    });
-
-    // Impor ulang dengan perubahan nominal naik: total menjadi 1.000.000 (tidak boleh duplikat baris cash_flow)
-    await syncInitialSavingsBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jumlah_simpanan_pokok: 100000,
-          jumlah_simpanan_wajib: 650000,
-          jumlah_simpanan_belanja: 50000,
-          jumlah_simpanan_lebaran: 200000,
-        },
-      ],
-      '2026-03-01'
-    );
-
-    expect(cashFlowRows).toHaveLength(1);
-    expect(cashFlowRows[0].amount).toBe(1000000);
-
-    // Impor ulang dengan perubahan nominal turun: total menjadi 600.000 (tidak boleh duplikat baris cash_flow)
-    await syncInitialSavingsBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jumlah_simpanan_pokok: 100000,
-          jumlah_simpanan_wajib: 300000,
-          jumlah_simpanan_belanja: 50000,
-          jumlah_simpanan_lebaran: 150000,
-        },
-      ],
-      '2026-03-01'
-    );
-
-    expect(cashFlowRows).toHaveLength(1);
-    expect(cashFlowRows[0].amount).toBe(600000);
-
-    // Overwrite semua saldo menjadi 0 -> baris SALDO_AWAL_SIMPANAN dihapus dari cash_flow
-    await syncInitialSavingsBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jumlah_simpanan_pokok: 0,
-          jumlah_simpanan_wajib: 0,
-          jumlah_simpanan_belanja: 0,
-          jumlah_simpanan_lebaran: 0,
-        },
-      ],
-      '2026-03-01'
-    );
-
-    expect(cashFlowRows).toHaveLength(0);
+    expect(
+      mockedApiFetch.mock.calls.some(([url]) => url === '/api/deposits/import')
+    ).toBe(false);
   });
 
   it('invokes onProgress callback sequentially from 1 to total with member name', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/members') {
         return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { id: 'mem-1', nrp: '111', nama: 'Anggota Satu' },
-              { id: 'mem-2', nrp: '222', nama: 'Anggota Dua' },
-            ],
-            error: null,
-          }),
+          members: [
+            { id: 'mem-1', nrp: '111', nama: 'Anggota Satu' },
+            { id: 'mem-2', nrp: '222', nama: 'Anggota Dua' },
+          ],
         };
       }
-      if (table === 'deposit_types') {
+      if (url === '/api/deposits/import') {
         return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { id: 'dt-pokok', code: 'SP', name: 'Simpanan Pokok' },
-              { id: 'dt-wajib', code: 'SW', name: 'Simpanan Wajib' },
-              { id: 'dt-belanja', code: 'SB', name: 'Simpanan Belanja' },
-              { id: 'dt-lebaran', code: 'SL', name: 'Simpanan Lebaran' },
-            ],
-            error: null,
-          }),
+          success: true,
+          updatedCount: 2,
+          skippedNrps: [],
+          effectiveDate: '2026-03-01',
+          totalAmount: 200000,
         };
       }
-      if (table === 'member_deposits') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: [{ id: 'md-1', deposit_type_id: 'dt-pokok' }],
-              error: null,
-            }),
-          }),
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({ data: { id: 'md-new' }, error: null }),
-            }),
-          }),
-          update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) }),
-        };
-      }
-      if (table === 'deposit_transactions') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              or: vi.fn().mockResolvedValue({ error: null }),
-            }),
-          }),
-          insert: vi.fn().mockResolvedValue({ error: null }),
-          select: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) }),
-        };
-      }
-      if (table === 'system_settings') return { upsert: vi.fn().mockResolvedValue({ error: null }) };
-      if (table === 'audit_logs') return { insert: vi.fn().mockResolvedValue({ error: null }) };
-      if (table === 'cash_flow') {
-        return {
-          select: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) }),
-          insert: vi.fn().mockResolvedValue({ error: null }),
-        };
+      if (url === '/api/cash-flow') {
+        return { synced: true, totalOpening: 200000, diff: 200000 };
       }
       return {};
     });
@@ -682,4 +384,3 @@ describe('syncInitialSavingsBalances', () => {
     });
   });
 });
-

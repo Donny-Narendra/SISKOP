@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { X, FileText } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 
 interface Props {
   memberId: string;
@@ -31,30 +31,22 @@ export default function MemberLedgerModal({ memberId, memberNrp, memberName, onC
     const fetchTransactions = async () => {
       setLoading(true);
       try {
-        const { data, error } = await supabase
-          .from('deposit_transactions')
-          .select(`
-            id, amount, created_at, description, for_month, for_year, transaction_type,
-            member_deposits!inner (
-              deposit_types (name)
-            )
-          `)
-          .eq('member_deposits.member_id', memberId)
-          .order('created_at', { ascending: false });
+        const res = await apiFetch<{ transactions?: any[] }>(
+          `/api/deposits?view=transactions&member_id=${encodeURIComponent(memberId)}`,
+          { method: 'GET' }
+        );
 
-        if (error) throw error;
-
-        const mapped = (data || []).map((row: any) => ({
+        const mapped = (res?.transactions || []).map((row: any) => ({
           id: row.id,
-          amount: row.amount,
+          amount: Number(row.amount || 0),
           created_at: row.created_at,
           description: row.description || '-',
-          for_month: row.for_month,
-          for_year: row.for_year,
+          for_month: row.for_month ?? row.period_month,
+          for_year: row.for_year ?? row.period_year,
           transaction_type: row.transaction_type,
-          deposit_name: row.member_deposits?.deposit_types?.name || 'Simpanan',
+          deposit_name: row.deposit_type_name || 'Simpanan',
         }));
-        
+
         setTransactions(mapped);
       } catch (error) {
         console.error('Error fetching ledger:', error);

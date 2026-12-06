@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getMembersComprehensiveReport,
+  getMembersTemplateExportData,
   MemberComprehensiveExportRow,
   createMember,
+  importMembersChunked,
   resetAllMembersData,
   RESET_MEMBERS_CONFIRMATION_PHRASE,
   extractMemberTHP,
@@ -16,68 +18,60 @@ import {
   deleteAnggota,
   getAnggotaWithSimpanan,
 } from './memberService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { clearTierCache } from './savingsRateService';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    rpc: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
-function makePagedChain(result: { data: any[] | null; error: any }) {
-  const chain: any = {
-    order: vi.fn(() => chain),
-    in: vi.fn(() => chain),
-    range: vi.fn().mockResolvedValue(result),
-  };
-  return chain;
-}
+const mockedApiFetch = vi.mocked(apiFetch);
 
-describe('memberService - getMembersComprehensiveReport', () => {
+describe('memberService - getMembersComprehensiveReport & getMembersTemplateExportData', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
   it('should return empty array when memberIds is empty array', async () => {
     const result = await getMembersComprehensiveReport([]);
     expect(result).toEqual([]);
-    expect(supabase.from).not.toHaveBeenCalled();
+    expect(mockedApiFetch).not.toHaveBeenCalled();
   });
 
-  it('should return empty array when no members found in database', async () => {
-    const mockFrom = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue(makePagedChain({ data: [], error: null })),
+  it('should return empty array when no members found in D1', async () => {
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [],
+      depositTypes: [],
+      memberDeposits: [],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [],
+      loanSchedules: [],
+      loanRepayments: [],
     });
-    (supabase.from as any) = mockFrom;
 
     const result = await getMembersComprehensiveReport();
     expect(result).toEqual([]);
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/reports/members-export', { method: 'GET' });
   });
 
-  it('should throw an error when member query fails', async () => {
-    const mockFrom = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue(
-        makePagedChain({
-          data: null,
-          error: { message: 'Database connection error' },
-        })
-      ),
-    });
-    (supabase.from as any) = mockFrom;
+  it('should throw descriptive error when export endpoint fails', async () => {
+    mockedApiFetch.mockRejectedValueOnce(new Error('Database connection error'));
 
     await expect(getMembersComprehensiveReport()).rejects.toThrow(
       'Gagal memuat data anggota: Database connection error'
     );
   });
 
-  it('should return 14 fields with accurate deposit & loan aggregations', async () => {
+  it('should return comprehensive fields with accurate deposit & loan aggregations', async () => {
     const mockMembers = [
       {
         id: 'member-1',
+        nomor_referensi: '0001',
         nrp: '123456',
         nama: 'Kopda Ahmad',
+        satker: 'PITU',
         tanggal_lahir: '1988-11-10',
         bank_account_number: '0011223344',
         membership_status: 'ACTIVE',
@@ -86,8 +80,10 @@ describe('memberService - getMembersComprehensiveReport', () => {
       },
       {
         id: 'member-2',
+        nomor_referensi: '',
         nrp: '654321',
         nama: 'Sertu Budi',
+        satker: '',
         tanggal_lahir: '1985-05-20',
         bank_account_number: '5566778899',
         membership_status: 'READY_TO_RESIGN',
@@ -151,30 +147,27 @@ describe('memberService - getMembersComprehensiveReport', () => {
 
     const mockRepayments = [{ loan_id: 'loan-2', amount_paid: 800000 }];
 
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      const tableMap: Record<string, any> = {
-        anggota: makePagedChain({ data: mockMembers, error: null }),
-        deposit_types: Promise.resolve({ data: mockDepositTypes, error: null }),
-        member_deposits: makePagedChain({ data: mockMemberDeposits, error: null }),
-        deposit_transactions: makePagedChain({ data: mockDepositTransactions, error: null }),
-        loans: makePagedChain({ data: mockLoans, error: null }),
-        loan_schedules: makePagedChain({ data: mockSchedules, error: null }),
-        loan_repayments: makePagedChain({ data: mockRepayments, error: null }),
-      };
-      return {
-        select: vi.fn().mockReturnValue(tableMap[table] ?? makePagedChain({ data: [], error: null })),
-      };
+    mockedApiFetch.mockResolvedValueOnce({
+      members: mockMembers,
+      depositTypes: mockDepositTypes,
+      memberDeposits: mockMemberDeposits,
+      depositTransactions: mockDepositTransactions,
+      loanTypes: [],
+      loans: mockLoans,
+      loanSchedules: mockSchedules,
+      loanRepayments: mockRepayments,
     });
 
     const report = await getMembersComprehensiveReport();
 
     expect(report).toHaveLength(2);
 
-    // Verify 14 exact fields for member-1
     const m1 = report[0];
     expect(m1).toEqual<MemberComprehensiveExportRow>({
+      nomor_referensi: '0001',
       nrp: '123456',
       nama: 'Kopda Ahmad',
+      satker: 'PITU',
       tanggal_lahir: '1988-11-10',
       bank_account_number: '0011223344',
       membership_status: 'ACTIVE',
@@ -186,15 +179,15 @@ describe('memberService - getMembersComprehensiveReport', () => {
       jumlah_pinjaman: 5000000,
       tgl_awal_pinjaman: '2024-02-01',
       tenor: 10,
-      // sisa = (500000-200000) + (500000-0) = 300000 + 500000 = 800000
       sisa_pinjaman: 800000,
     });
 
-    // Verify member-2 with repayment calculation and 0 deposits
     const m2 = report[1];
     expect(m2).toEqual<MemberComprehensiveExportRow>({
+      nomor_referensi: '',
       nrp: '654321',
       nama: 'Sertu Budi',
+      satker: '',
       tanggal_lahir: '1985-05-20',
       bank_account_number: '5566778899',
       membership_status: 'READY_TO_RESIGN',
@@ -206,35 +199,28 @@ describe('memberService - getMembersComprehensiveReport', () => {
       jumlah_pinjaman: 2000000,
       tgl_awal_pinjaman: '2024-03-10',
       tenor: 5,
-      // sisa = 2000000 - 800000 = 1200000
       sisa_pinjaman: 1200000,
     });
   });
 
   it('should fallback to member_deposits.balance when no deposit_transactions exist', async () => {
-    const mockMembers = [
-      { id: 'm-bal', nrp: '101', nama: 'Anggota Saldo Awal', tgl_awal_anggota: '2024-01-05' },
-    ];
-    const mockDepositTypes = [
-      { id: 'dt-1', code: 'POKOK', name: 'Simpanan Pokok' },
-      { id: 'dt-2', code: 'WAJIB', name: 'Simpanan Wajib' },
-    ];
-    const mockMemberDeposits = [
-      { id: 'dep-a', member_id: 'm-bal', deposit_type_id: 'dt-1', balance: 250000 },
-      { id: 'dep-b', member_id: 'm-bal', deposit_type_id: 'dt-2', balance: 500000 },
-    ];
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      const tableMap: Record<string, any> = {
-        anggota: makePagedChain({ data: mockMembers, error: null }),
-        deposit_types: Promise.resolve({ data: mockDepositTypes, error: null }),
-        member_deposits: makePagedChain({ data: mockMemberDeposits, error: null }),
-        deposit_transactions: makePagedChain({ data: [], error: null }),
-        loans: makePagedChain({ data: [], error: null }),
-      };
-      return {
-        select: vi.fn().mockReturnValue(tableMap[table] ?? makePagedChain({ data: [], error: null })),
-      };
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        { id: 'm-bal', nrp: '101', nama: 'Anggota Saldo Awal', tgl_awal_anggota: '2024-01-05' },
+      ],
+      depositTypes: [
+        { id: 'dt-1', code: 'POKOK', name: 'Simpanan Pokok' },
+        { id: 'dt-2', code: 'WAJIB', name: 'Simpanan Wajib' },
+      ],
+      memberDeposits: [
+        { id: 'dep-a', member_id: 'm-bal', deposit_type_id: 'dt-1', balance: 250000 },
+        { id: 'dep-b', member_id: 'm-bal', deposit_type_id: 'dt-2', balance: 500000 },
+      ],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [],
+      loanSchedules: [],
+      loanRepayments: [],
     });
 
     const report = await getMembersComprehensiveReport();
@@ -245,27 +231,26 @@ describe('memberService - getMembersComprehensiveReport', () => {
   });
 
   it('should safely handle members without any deposit or loan history', async () => {
-    const mockMembers = [
-      {
-        id: 'member-clean',
-        nrp: '999999',
-        nama: 'Praka Charlie',
-        tanggal_lahir: '1991-06-15',
-        bank_account_number: null,
-        membership_status: null,
-        created_at: '2025-06-01',
-        status: 'aktif',
-      },
-    ];
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return { select: vi.fn().mockReturnValue(makePagedChain({ data: mockMembers, error: null })) };
-      }
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      }
-      return { select: vi.fn().mockReturnValue(makePagedChain({ data: [], error: null })) };
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        {
+          id: 'member-clean',
+          nrp: '999999',
+          nama: 'Praka Charlie',
+          tanggal_lahir: '1991-06-15',
+          bank_account_number: null,
+          membership_status: null,
+          created_at: '2025-06-01',
+          status: 'aktif',
+        },
+      ],
+      depositTypes: [],
+      memberDeposits: [],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [],
+      loanSchedules: [],
+      loanRepayments: [],
     });
 
     const report = await getMembersComprehensiveReport();
@@ -288,36 +273,32 @@ describe('memberService - getMembersComprehensiveReport', () => {
     expect(m.sisa_pinjaman).toBe(0);
   });
 
-  it('should filter by memberIds when provided (small list)', async () => {
-    const mockInMember = vi.fn().mockReturnValue({
-      order: vi.fn().mockResolvedValue({
-        data: [{ id: 'm-selected', nrp: '111', nama: 'Selected Member', created_at: '2024-01-01' }],
-        error: null,
-      }),
-    });
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: mockInMember,
-          }),
-        };
-      }
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      }
-      return { select: vi.fn().mockReturnValue(makePagedChain({ data: [], error: null })) };
+  it('should pass member_ids query param when provided as small list', async () => {
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [{ id: 'm-selected', nrp: '111', nama: 'Selected Member', created_at: '2024-01-01' }],
+      depositTypes: [],
+      memberDeposits: [],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [],
+      loanSchedules: [],
+      loanRepayments: [],
     });
 
     const report = await getMembersComprehensiveReport(['m-selected']);
-    expect(mockInMember).toHaveBeenCalledWith('id', ['m-selected']);
+    expect(mockedApiFetch).toHaveBeenCalledWith(
+      '/api/reports/members-export?member_ids=m-selected',
+      { method: 'GET' }
+    );
     expect(report).toHaveLength(1);
     expect(report[0].nrp).toBe('111');
   });
 
-  it('should NOT use oversized .in() URL filter when exporting 894+ memberIds', async () => {
-    const manyIds = Array.from({ length: 894 }, (_, i) => `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`);
+  it('should NOT use oversized ?member_ids URL filter when exporting 894+ memberIds', async () => {
+    const manyIds = Array.from(
+      { length: 894 },
+      (_, i) => `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`
+    );
     const mockMembers = manyIds.map((id, i) => ({
       id,
       nrp: String(1000 + i),
@@ -325,145 +306,156 @@ describe('memberService - getMembersComprehensiveReport', () => {
       created_at: '2024-01-01',
     }));
 
-    const inCalls: any[][] = [];
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      }
-      const chain: any = {
-        order: vi.fn(() => chain),
-        in: vi.fn((col: string, vals: any[]) => {
-          inCalls.push([table, col, vals]);
-          return chain;
-        }),
-        range: vi.fn().mockResolvedValue({
-          data: table === 'anggota' ? mockMembers : [],
-          error: null,
-        }),
-      };
-      return { select: vi.fn().mockReturnValue(chain) };
+    mockedApiFetch.mockResolvedValueOnce({
+      members: mockMembers,
+      depositTypes: [],
+      memberDeposits: [],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [],
+      loanSchedules: [],
+      loanRepayments: [],
     });
 
     const report = await getMembersComprehensiveReport(manyIds);
     expect(report).toHaveLength(894);
-    // Pastikan tidak ada panggilan .in() dengan 894 UUID (hanya loans.status ['active', 'approved'])
-    for (const [, , vals] of inCalls) {
-      expect(vals.length).toBeLessThanOrEqual(100);
-    }
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/reports/members-export', { method: 'GET' });
   });
 
   it('should aggregate multiple active loans for the same member correctly (sum amounts, max tenor, earliest date)', async () => {
-    const mockMembers = [
-      {
-        id: 'member-multi-loans',
-        nrp: '777888',
-        nama: 'Aipda Gunawan',
-        tanggal_lahir: '1983-08-15',
-        bank_account_number: '998877',
-        membership_status: 'ACTIVE',
-        created_at: '2022-01-01',
-      },
-    ];
-
-    const mockLoans = [
-      {
-        id: 'loan-a',
-        member_id: 'member-multi-loans',
-        amount: 3000000,
-        tenor: 6,
-        disbursed_at: '2024-01-15T00:00:00Z',
-      },
-      {
-        id: 'loan-b',
-        member_id: 'member-multi-loans',
-        amount: 2000000,
-        tenor: 12,
-        disbursed_at: '2024-02-01T00:00:00Z',
-      },
-    ];
-
-    const mockRepayments = [
-      { loan_id: 'loan-a', amount_paid: 1000000 }, // sisa = 2M
-      { loan_id: 'loan-b', amount_paid: 500000 }, // sisa = 1.5M
-    ];
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      const tableMap: Record<string, any> = {
-        anggota: makePagedChain({ data: mockMembers, error: null }),
-        deposit_types: Promise.resolve({ data: [], error: null }),
-        member_deposits: makePagedChain({ data: [], error: null }),
-        deposit_transactions: makePagedChain({ data: [], error: null }),
-        loans: makePagedChain({ data: mockLoans, error: null }),
-        loan_schedules: makePagedChain({ data: [], error: null }),
-        loan_repayments: makePagedChain({ data: mockRepayments, error: null }),
-      };
-      return {
-        select: vi.fn().mockReturnValue(tableMap[table] ?? makePagedChain({ data: [], error: null })),
-      };
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        {
+          id: 'member-multi-loans',
+          nrp: '777888',
+          nama: 'Aipda Gunawan',
+          tanggal_lahir: '1983-08-15',
+          bank_account_number: '998877',
+          membership_status: 'ACTIVE',
+          created_at: '2022-01-01',
+        },
+      ],
+      depositTypes: [],
+      memberDeposits: [],
+      depositTransactions: [],
+      loanTypes: [],
+      loans: [
+        {
+          id: 'loan-a',
+          member_id: 'member-multi-loans',
+          amount: 3000000,
+          tenor: 6,
+          disbursed_at: '2024-01-15T00:00:00Z',
+        },
+        {
+          id: 'loan-b',
+          member_id: 'member-multi-loans',
+          amount: 2000000,
+          tenor: 12,
+          disbursed_at: '2024-02-01T00:00:00Z',
+        },
+      ],
+      loanSchedules: [],
+      loanRepayments: [
+        { loan_id: 'loan-a', amount_paid: 1000000 },
+        { loan_id: 'loan-b', amount_paid: 500000 },
+      ],
     });
 
     const report = await getMembersComprehensiveReport();
     expect(report).toHaveLength(1);
 
     const m = report[0];
-    expect(m.jumlah_pinjaman).toBe(5000000); // 3M + 2M
-    expect(m.sisa_pinjaman).toBe(3500000); // 2M + 1.5M
-    expect(m.tenor).toBe(12); // max(6, 12)
-    expect(m.tgl_awal_pinjaman).toBe('2024-01-15'); // earliest disbursed_at
+    expect(m.jumlah_pinjaman).toBe(5000000);
+    expect(m.sisa_pinjaman).toBe(3500000);
+    expect(m.tenor).toBe(12);
+    expect(m.tgl_awal_pinjaman).toBe('2024-01-15');
   });
 
-  it('should handle non-fatal error in loans query gracefully with console.warn', async () => {
-    const mockMembers = [
-      {
-        id: 'm-warn',
-        nrp: '555',
-        nama: 'Briptu Dian',
-        created_at: '2023-05-01',
-      },
-    ];
-
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return { select: vi.fn().mockReturnValue(makePagedChain({ data: mockMembers, error: null })) };
-      }
-      if (table === 'deposit_types') {
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      }
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockReturnValue(
-            makePagedChain({
-              data: null,
-              error: { message: 'Timeout loading loans' },
-            })
-          ),
-        };
-      }
-      return { select: vi.fn().mockReturnValue(makePagedChain({ data: [], error: null })) };
+  it('should gracefully handle missing sub-arrays in members-export payload', async () => {
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        {
+          id: 'm-partial',
+          nrp: '555',
+          nama: 'Briptu Dian',
+          created_at: '2023-05-01',
+        },
+      ],
     });
 
     const report = await getMembersComprehensiveReport();
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Gagal memuat pinjaman aktif anggota:',
-      'Timeout loading loans'
-    );
     expect(report).toHaveLength(1);
     expect(report[0].jumlah_pinjaman).toBe(0);
     expect(report[0].sisa_pinjaman).toBe(0);
+  });
 
-    warnSpy.mockRestore();
+  it('getMembersTemplateExportData returns 3-sheet template bundle from /api/reports/members-export', async () => {
+    mockedApiFetch.mockResolvedValueOnce({
+      members: [
+        {
+          id: 'm-tpl-1',
+          nomor_referensi: '0007',
+          nrp: '777777',
+          nama: 'Kopda Template',
+          satker: 'GENENG',
+          tanggal_lahir: '1990-02-02',
+          bank_account_number: '11223344',
+          membership_status: 'ACTIVE',
+          tgl_awal_anggota: '2023-03-01',
+        },
+      ],
+      depositTypes: [{ id: 'dt-sw', code: 'SW', name: 'Simpanan Wajib' }],
+      memberDeposits: [
+        { id: 'md-1', member_id: 'm-tpl-1', deposit_type_id: 'dt-sw', balance: 500000 },
+      ],
+      depositTransactions: [
+        { member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 500000 },
+      ],
+      loanTypes: [{ id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' }],
+      loans: [
+        {
+          id: 'ln-1',
+          member_id: 'm-tpl-1',
+          loan_type_id: 'lt-reg',
+          principal_amount: 6000000,
+          planned_installment_amount: 500000,
+          agreed_tenor_months: 12,
+          disbursed_at: '2025-01-01',
+          status: 'active',
+        },
+      ],
+      loanSchedules: [],
+      loanRepayments: [{ loan_id: 'ln-1', amount_paid: 1500000 }],
+    });
+
+    const bundle = await getMembersTemplateExportData();
+    expect(bundle.anggota).toHaveLength(1);
+    expect(bundle.simpanan[0]).toMatchObject({
+      nrp: '777777',
+      jumlah_simpanan_wajib: 500000,
+    });
+    expect(bundle.pinjaman[0]).toMatchObject({
+      nrp: '777777',
+      jenis_pinjaman: 'Pinjaman Reguler',
+      jumlah_pinjaman: 6000000,
+      nilai_angsuran: 500000,
+      tenor: 12,
+      total_terangsur: 1500000,
+    });
+
+    const emptyBundle = await getMembersTemplateExportData([]);
+    expect(emptyBundle).toEqual({ anggota: [], simpanan: [], pinjaman: [], members: [] });
   });
 });
 
 describe('memberService - createMember', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
-  it('should successfully create a member with bank_account_number and tgl_awal_anggota, and auto-enroll deposit accounts', async () => {
+  it('should create a member via POST /api/members with normalized fields', async () => {
     const mockCreatedMember = {
       id: 'member-101',
       nrp: '12345678',
@@ -472,45 +464,13 @@ describe('memberService - createMember', () => {
       master_thp: 6000000,
       bank_account_number: '115738953714',
       status: 'aktif',
-      membership_status: 'ACTIVE',
+      membership_status: 'ACTIVE' as const,
       created_at: new Date('2023-05-10').toISOString(),
     };
 
-    const mockDepositTypes = [
-      { id: 'dt-1', code: 'SP', name: 'Simpanan Pokok', is_active: true },
-      { id: 'dt-2', code: 'SW', name: 'Simpanan Wajib', is_active: true },
-      { id: 'dt-3', code: 'SB', name: 'Simpanan Belanja', is_active: true },
-      { id: 'dt-4', code: 'SL', name: 'Simpanan Lebaran', is_active: true },
-      { id: 'dt-5', code: 'SX', name: 'Non Aktif', is_active: false },
-    ];
-
-    const insertAnggotaSpy = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        single: vi.fn().mockResolvedValue({ data: mockCreatedMember, error: null }),
-      }),
-    });
-
-    const selectDepositTypesSpy = vi.fn().mockResolvedValue({
-      data: mockDepositTypes,
-      error: null,
-    });
-
-    const insertMemberDepositsSpy = vi.fn().mockResolvedValue({
-      data: null,
-      error: null,
-    });
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return { insert: insertAnggotaSpy };
-      }
-      if (table === 'deposit_types') {
-        return { select: selectDepositTypesSpy };
-      }
-      if (table === 'member_deposits') {
-        return { insert: insertMemberDepositsSpy };
-      }
-      return {};
+    mockedApiFetch.mockResolvedValueOnce({
+      success: true,
+      member: mockCreatedMember,
     });
 
     const result = await createMember({
@@ -523,10 +483,9 @@ describe('memberService - createMember', () => {
     });
 
     expect(result).toEqual(mockCreatedMember);
-
-    // Verify anggota insert payload
-    expect(insertAnggotaSpy).toHaveBeenCalledWith([
-      {
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', {
+      method: 'POST',
+      body: JSON.stringify({
         nomor_referensi: null,
         nrp: '12345678',
         nama: 'Serma Joni',
@@ -536,43 +495,16 @@ describe('memberService - createMember', () => {
         status: 'aktif',
         membership_status: 'ACTIVE',
         created_at: new Date('2023-05-10').toISOString(),
-      },
-    ]);
-
-    // Verify member_deposits enrolls all active deposit types
-    expect(insertMemberDepositsSpy).toHaveBeenCalledWith([
-      { member_id: 'member-101', deposit_type_id: 'dt-1', is_terminated: false },
-      { member_id: 'member-101', deposit_type_id: 'dt-2', is_terminated: false },
-      { member_id: 'member-101', deposit_type_id: 'dt-3', is_terminated: false },
-      { member_id: 'member-101', deposit_type_id: 'dt-4', is_terminated: false },
-    ]);
+      }),
+    });
   });
 
   it('should fallback to current ISO date for created_at when tgl_awal_anggota is omitted or invalid', async () => {
-    let capturedPayload: any = null;
-
-    const insertAnggotaSpy = vi.fn().mockImplementation((payload) => {
-      capturedPayload = payload[0];
-      return {
-        select: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({
-            data: { id: 'member-fallback', ...payload[0] },
-            error: null,
-          }),
-        }),
-      };
-    });
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') return { insert: insertAnggotaSpy };
-      if (table === 'deposit_types') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null }),
-          insert: vi.fn().mockResolvedValue({ error: null }),
-        };
-      }
-      if (table === 'member_deposits') return { insert: vi.fn().mockResolvedValue({ error: null }) };
-      return {};
+    const capturedPayloads: any[] = [];
+    mockedApiFetch.mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body || '{}'));
+      capturedPayloads.push(parsed);
+      return { success: true, member: { id: 'member-fallback', ...parsed } };
     });
 
     const before = Date.now();
@@ -582,182 +514,124 @@ describe('memberService - createMember', () => {
     });
     const after = Date.now();
 
-    expect(capturedPayload).not.toBeNull();
-    const parsedDate = new Date(capturedPayload.created_at).getTime();
+    const parsedDate = new Date(capturedPayloads[0].created_at).getTime();
     expect(parsedDate).toBeGreaterThanOrEqual(before - 1000);
     expect(parsedDate).toBeLessThanOrEqual(after + 1000);
 
-    // Also test invalid string
     await createMember({
       nrp: '888999-invalid',
       nama: 'Invalid Date Member',
       tgl_awal_anggota: 'not-a-valid-date',
     });
-    const parsedInvalid = new Date(capturedPayload.created_at).getTime();
+    const parsedInvalid = new Date(capturedPayloads[1].created_at).getTime();
     expect(isNaN(parsedInvalid)).toBe(false);
   });
 
-  it('should auto-seed default deposit types if deposit_types table is empty', async () => {
-    const mockCreatedMember = {
-      id: 'member-seed-test',
-      nrp: '777666',
-      nama: 'Praka Seeder',
-    };
-
-    const seededTypes = [
-      { id: 'dt-seed-1', code: 'SP', name: 'Simpanan Pokok', is_active: true },
-      { id: 'dt-seed-2', code: 'SW', name: 'Simpanan Wajib', is_active: true },
-      { id: 'dt-seed-3', code: 'SB', name: 'Simpanan Belanja', is_active: true },
-      { id: 'dt-seed-4', code: 'SL', name: 'Simpanan Lebaran', is_active: true },
-    ];
-
-    let selectCalls = 0;
-    const selectDepositTypesSpy = vi.fn().mockImplementation(() => {
-      selectCalls++;
-      if (selectCalls === 1) {
-        // First call returns empty
-        return Promise.resolve({ data: [], error: null });
-      }
-      // Refreshed call after seed
-      return Promise.resolve({ data: seededTypes, error: null });
-    });
-
-    const insertDepositTypesSpy = vi.fn().mockResolvedValue({ error: null });
-    const insertMemberDepositsSpy = vi.fn().mockResolvedValue({ error: null });
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({ data: mockCreatedMember, error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'deposit_types') {
-        return {
-          select: selectDepositTypesSpy,
-          insert: insertDepositTypesSpy,
-        };
-      }
-      if (table === 'member_deposits') {
-        return { insert: insertMemberDepositsSpy };
-      }
-      return {};
-    });
-
-    const result = await createMember({
-      nrp: '777666',
-      nama: 'Praka Seeder',
-    });
-
-    expect(result).toEqual(mockCreatedMember);
-    expect(insertDepositTypesSpy).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ code: 'SP', name: 'Simpanan Pokok' }),
-        expect.objectContaining({ code: 'SW', name: 'Simpanan Wajib' }),
-        expect.objectContaining({ code: 'SB', name: 'Simpanan Belanja' }),
-        expect.objectContaining({ code: 'SL', name: 'Simpanan Lebaran' }),
-      ])
+  it('should propagate error when POST /api/members fails', async () => {
+    mockedApiFetch.mockRejectedValueOnce(
+      new Error("Anggota dengan NRP '12345678' sudah terdaftar.")
     );
-    expect(insertMemberDepositsSpy).toHaveBeenCalledWith([
-      { member_id: 'member-seed-test', deposit_type_id: 'dt-seed-1', is_terminated: false },
-      { member_id: 'member-seed-test', deposit_type_id: 'dt-seed-2', is_terminated: false },
-      { member_id: 'member-seed-test', deposit_type_id: 'dt-seed-3', is_terminated: false },
-      { member_id: 'member-seed-test', deposit_type_id: 'dt-seed-4', is_terminated: false },
-    ]);
-  });
-
-  it('should throw descriptive error when member insert fails', async () => {
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: null,
-                error: { message: 'duplicate key value violates unique constraint "anggota_nrp_key"' },
-              }),
-            }),
-          }),
-        };
-      }
-      return {};
-    });
 
     await expect(
       createMember({
         nrp: '12345678',
         nama: 'Duplicate NRP',
       })
-    ).rejects.toThrow(
-      'Gagal mendaftarkan anggota baru: duplicate key value violates unique constraint "anggota_nrp_key"'
-    );
+    ).rejects.toThrow("Anggota dengan NRP '12345678' sudah terdaftar.");
+  });
+});
+
+describe('memberService - importMembersChunked', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
-  it('should not fail member registration if member_deposits initialization encounters an error or warning', async () => {
-    const mockCreatedMember = {
-      id: 'm-robust-1',
-      nrp: '54321',
-      nama: 'Robust Member',
-      bank_account_number: '987654321',
-      created_at: '2023-01-01T00:00:00.000Z',
-    };
+  it('should split 250 members into 3 chunks via POST /api/members/batch and POST /api/deposits/import', async () => {
+    const batchBodies: any[] = [];
+    const depositImportBodies: any[] = [];
 
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'anggota') {
+    mockedApiFetch.mockImplementation(async (url, init) => {
+      if (url === '/api/deposits?view=accounts') {
+        return { accounts: [] };
+      }
+      if (url === '/api/members/batch') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        batchBodies.push(body);
         return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({ data: mockCreatedMember, error: null }),
-            }),
-          }),
+          success: true,
+          totalProcessed: body.members.length,
+          successCount: body.members.length,
+          failedCount: 0,
+          errors: [],
         };
       }
-      if (table === 'deposit_types') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'dt-1', code: 'SP', is_active: true }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'member_deposits') {
-        return {
-          insert: vi.fn().mockResolvedValue({
-            data: null,
-            error: { message: 'Foreign key constraint violated on member_deposits' },
-          }),
-        };
+      if (url === '/api/deposits/import') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        depositImportBodies.push(body);
+        return { success: true, importedCount: body.rows.length };
       }
       return {};
     });
 
-    const result = await createMember({
-      nrp: '54321',
-      nama: 'Robust Member',
-      bank_account_number: '987654321',
+    const dummy250 = Array.from({ length: 250 }, (_, i) => ({
+      nrp: `NRP-${i + 1}`,
+      nama: `Anggota Massal ${i + 1}`,
+      tanggal_lahir: '1985-05-20',
+      bank_account_number: `112233${i + 1}`,
+      status: 'aktif',
+      membership_status: 'ACTIVE',
+      jumlah_simpanan_pokok: 100000,
+      jumlah_simpanan_wajib: 50000,
+    }));
+
+    const progressHistory: Array<{ current: number; total: number }> = [];
+    const onProgress = vi.fn((current, total) => {
+      progressHistory.push({ current, total });
     });
 
-    expect(result).toEqual(mockCreatedMember);
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Gagal menginisialisasi akun simpanan anggota:',
-      'Foreign key constraint violated on member_deposits'
-    );
+    const result = await importMembersChunked(dummy250, onProgress);
 
-    warnSpy.mockRestore();
+    expect(result).toEqual({
+      totalProcessed: 250,
+      successCount: 250,
+      failedCount: 0,
+      errors: [],
+    });
+    expect(batchBodies).toHaveLength(3);
+    expect(batchBodies[0].action).toBe('import_members');
+    expect(batchBodies[0].members).toHaveLength(100);
+    expect(batchBodies[1].members).toHaveLength(100);
+    expect(batchBodies[2].members).toHaveLength(50);
+
+    expect(depositImportBodies).toHaveLength(3);
+    expect(depositImportBodies[0].mode).toBe('matrix_overwrite');
+    expect(progressHistory).toEqual([
+      { current: 100, total: 250 },
+      { current: 200, total: 250 },
+      { current: 250, total: 250 },
+    ]);
+  });
+
+  it('should return empty result immediately when given empty array', async () => {
+    const result = await importMembersChunked([]);
+    expect(result).toEqual({
+      totalProcessed: 0,
+      successCount: 0,
+      failedCount: 0,
+      errors: [],
+    });
+    expect(mockedApiFetch).not.toHaveBeenCalled();
   });
 });
 
 describe('memberService - resetAllMembersData', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
-  it('successfully calls reset_all_members_data RPC with confirmation phrase and returns result summary', async () => {
+  it('successfully calls POST /api/system/reset and syncs opening cash_flow', async () => {
     const mockResult = {
       success: true,
       members_deleted: 15,
@@ -765,131 +639,93 @@ describe('memberService - resetAllMembersData', () => {
       message: 'Seluruh data anggota dan mutasi terkait berhasil dikosongkan.',
     };
 
-    (supabase.rpc as any) = vi.fn().mockResolvedValue({
-      data: mockResult,
-      error: null,
-    });
-    (supabase.from as any) = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: [], error: null }),
-        }),
-      }),
-      delete: vi.fn().mockReturnValue({
-        eq: vi.fn().mockResolvedValue({ error: null }),
-      }),
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/system/reset') return mockResult;
+      if (url === '/api/cash-flow') return { synced: true, totalOpening: 0, diff: 0 };
+      return {};
     });
 
     const result = await resetAllMembersData(`  ${RESET_MEMBERS_CONFIRMATION_PHRASE}  `);
 
-    expect(supabase.rpc).toHaveBeenCalledTimes(1);
-    expect(supabase.rpc).toHaveBeenCalledWith('reset_all_members_data', {
-      p_confirmation_phrase: 'RESET ANGGOTA',
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/system/reset', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reset_all_members',
+        confirmation_phrase: 'RESET ANGGOTA',
+      }),
+    });
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_opening_savings',
+        cutOffDateStr: undefined,
+        overrideTotalOpening: undefined,
+      }),
     });
     expect(result).toEqual(mockResult);
   });
 
-  it('rejects invalid confirmation phrase without calling supabase.rpc', async () => {
-    (supabase.rpc as any) = vi.fn();
-
+  it('rejects invalid confirmation phrase without calling apiFetch', async () => {
     await expect(resetAllMembersData('HAPUS')).rejects.toThrow(
       'Konfirmasi tidak valid. Ketik tepat: RESET ANGGOTA'
     );
     await expect(resetAllMembersData('')).rejects.toThrow(
       'Konfirmasi tidak valid. Ketik tepat: RESET ANGGOTA'
     );
-    expect(supabase.rpc).not.toHaveBeenCalled();
+    expect(mockedApiFetch).not.toHaveBeenCalled();
   });
 
-  it('throws clear migration error when reset_all_members_data RPC is missing (PGRST202 / schema cache)', async () => {
-    (supabase.rpc as any) = vi.fn().mockResolvedValue({
-      data: null,
-      error: {
-        code: 'PGRST202',
-        message: 'Could not find the function public.reset_all_members_data in the schema cache',
-      },
-    });
-    (supabase.from as any) = vi.fn();
+  it('propagates backend error without invoking cash_flow sync', async () => {
+    mockedApiFetch.mockRejectedValueOnce(new Error('Forbidden: Hanya admin yang diizinkan.'));
 
     await expect(resetAllMembersData()).rejects.toThrow(
-      'Fungsi database reset_all_members_data belum terpasang di Supabase. Jalankan migrasi supabase/migrations/20261122_add_reset_all_members_rpc.sql di SQL Editor Supabase terlebih dahulu.'
+      'Forbidden: Hanya admin yang diizinkan.'
     );
-    expect(supabase.from).not.toHaveBeenCalled();
+    expect(mockedApiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('throws explicit RPC error message on database failure', async () => {
-    (supabase.rpc as any) = vi.fn().mockResolvedValue({
-      data: null,
-      error: { message: 'permission denied for function reset_all_members_data' },
-    });
-
-    await expect(resetAllMembersData()).rejects.toThrow(
-      'permission denied for function reset_all_members_data'
-    );
-  });
-
-  it('removes SALDO_AWAL_SIMPANAN row from cash_flow after successful RPC reset', async () => {
-    const cashFlowRows = [
-      { id: 'cf-open-1', category: 'SALDO_AWAL_SIMPANAN', direction: 'in', amount: 2500000 },
-      { id: 'cf-other', category: 'kas_manual', direction: 'in', amount: 50000 },
-    ];
-
-    (supabase.rpc as any) = vi.fn().mockResolvedValue({
-      data: {
-        success: true,
-        members_deleted: 5,
-        cash_flow_deleted: 4,
-        message: 'Seluruh data anggota dan mutasi terkait berhasil dikosongkan.',
-      },
-      error: null,
-    });
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'cash_flow') {
+  it('still succeeds if post-reset cash_flow sync fails non-blockingly', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/system/reset') {
         return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((col: string, val: string) => ({
-              order: vi.fn().mockResolvedValue({
-                data: cashFlowRows.filter((r: any) => r[col] === val),
-                error: null,
-              }),
-            })),
-          }),
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation(async (col: string, val: string) => {
-              for (let i = cashFlowRows.length - 1; i >= 0; i--) {
-                if ((cashFlowRows[i] as any)[col] === val) cashFlowRows.splice(i, 1);
-              }
-              return { error: null };
-            }),
-          }),
+          success: true,
+          members_deleted: 5,
+          cash_flow_deleted: 4,
+          message: 'Seluruh data anggota dan mutasi terkait berhasil dikosongkan.',
         };
       }
-      return {
-        select: vi.fn().mockReturnValue({
-          range: vi.fn().mockResolvedValue({ data: [], error: null }),
-        }),
-      };
+      if (url === '/api/cash-flow') {
+        throw new Error('Network error');
+      }
+      return {};
     });
 
-    await resetAllMembersData();
-    expect(cashFlowRows.some((r) => r.category === 'SALDO_AWAL_SIMPANAN')).toBe(false);
-    expect(cashFlowRows.some((r) => r.id === 'cf-other')).toBe(true);
+    const res = await resetAllMembersData();
+    expect(res.success).toBe(true);
+    expect(res.members_deleted).toBe(5);
+    warnSpy.mockRestore();
   });
 });
 
 describe('memberService - extractMemberTHP and getActiveMembersForLoan', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedApiFetch.mockReset();
+  });
+
   it('extractMemberTHP returns positive number prioritizing take_home_pay over master_thp=0', () => {
     const member = {
       master_thp: 0,
       take_home_pay: 5000000,
-      salary: null
+      salary: null,
     };
     expect(extractMemberTHP(member)).toBe(5000000);
   });
 
   it('extractMemberTHP parses string currency values', () => {
     const member = {
-      take_home_pay: 'Rp 6.750.000,00'
+      take_home_pay: 'Rp 6.750.000,00',
     };
     expect(extractMemberTHP(member)).toBe(6750000);
   });
@@ -898,7 +734,7 @@ describe('memberService - extractMemberTHP and getActiveMembersForLoan', () => {
     const member = {
       master_thp: 0,
       take_home_pay: 0,
-      salary: 3500000
+      salary: 3500000,
     };
     expect(extractMemberTHP(member)).toBe(3500000);
   });
@@ -908,15 +744,12 @@ describe('memberService - extractMemberTHP and getActiveMembersForLoan', () => {
     expect(extractMemberTHP({})).toBe(0);
   });
 
-  it('getActiveMembersForLoan queries member table and falls back on column failure', async () => {
+  it('getActiveMembersForLoan queries /api/members?status=ACTIVE and filters active members', async () => {
     const mockData = [{ id: '1', nama: 'Wawan Gunawan', take_home_pay: 5000000 }];
-    const mockOrder = vi.fn().mockResolvedValue({ data: mockData, error: null });
-    const mockEq = vi.fn().mockReturnValue({ order: mockOrder });
-    const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-
-    (supabase.from as any) = vi.fn().mockReturnValue({ select: mockSelect });
+    mockedApiFetch.mockResolvedValueOnce({ members: mockData });
 
     const res = await getActiveMembersForLoan();
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/members?status=ACTIVE', { method: 'GET' });
     expect(res).toEqual(mockData);
   });
 });
@@ -928,21 +761,36 @@ describe('memberService - getActiveMemberDepositDefaults', () => {
   });
 
   it('mengambil default pokok dan wajib dari active savings rate tiers jika tersedia', async () => {
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'savings_rate_tiers') {
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url.startsWith('/api/deposits/rates?scope=tiers')) {
         return {
-          select: vi.fn().mockReturnValue({
-            order: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'tier-pokok-1', deposit_type_code: 'POKOK', start_year: 2024, start_month: 1, end_year: null, end_month: null, monthly_rate: 150000 },
-                  { id: 'tier-wajib-1', deposit_type_code: 'WAJIB', start_year: 2024, start_month: 1, end_year: null, end_month: null, monthly_rate: 200000 },
-                ],
-                error: null,
-              })
-            })
-          })
+          tiers: [
+            {
+              id: 'tier-pokok-1',
+              deposit_type_code: 'POKOK',
+              start_year: 2024,
+              start_month: 1,
+              end_year: null,
+              end_month: null,
+              monthly_rate: 150000,
+            },
+            {
+              id: 'tier-wajib-1',
+              deposit_type_code: 'WAJIB',
+              start_year: 2024,
+              start_month: 1,
+              end_year: null,
+              end_month: null,
+              monthly_rate: 200000,
+            },
+          ],
         };
+      }
+      if (url.startsWith('/api/deposits/rates?scope=lebaran_rates')) {
+        return { rates: [] };
+      }
+      if (url === '/api/deposits/types') {
+        return { types: [] };
       }
       return {};
     });
@@ -953,17 +801,11 @@ describe('memberService - getActiveMemberDepositDefaults', () => {
   });
 
   it('fallback ke nominal standar jika query gagal atau kosong', async () => {
-    (supabase.from as any) = vi.fn().mockImplementation(() => {
-      return {
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockReturnValue({
-            order: vi.fn().mockResolvedValue({
-              data: [],
-              error: null,
-            })
-          })
-        })
-      };
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url.startsWith('/api/deposits/rates?scope=tiers')) return { tiers: [] };
+      if (url.startsWith('/api/deposits/rates?scope=lebaran_rates')) return { rates: [] };
+      if (url === '/api/deposits/types') return { types: [] };
+      return {};
     });
 
     const defaults = await getActiveMemberDepositDefaults();
@@ -974,26 +816,16 @@ describe('memberService - getActiveMemberDepositDefaults', () => {
   });
 
   it('mengambil default dari master deposit_types jika savings_rate_tiers kosong', async () => {
-    (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-      if (table === 'savings_rate_tiers') {
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url.startsWith('/api/deposits/rates?scope=tiers')) return { tiers: [] };
+      if (url.startsWith('/api/deposits/rates?scope=lebaran_rates')) return { rates: [] };
+      if (url === '/api/deposits/types') {
         return {
-          select: vi.fn().mockReturnValue({
-            order: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'deposit_types') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { code: 'POKOK', name: 'Simpanan Pokok', default_amount: 120000, is_active: true },
-              { code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000, is_active: true },
-              { code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 300000, is_active: true },
-            ],
-            error: null,
-          }),
+          types: [
+            { code: 'POKOK', name: 'Simpanan Pokok', default_amount: 120000, is_active: true },
+            { code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000, is_active: true },
+            { code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 300000, is_active: true },
+          ],
         };
       }
       return {};
@@ -1009,39 +841,21 @@ describe('memberService - getActiveMemberDepositDefaults', () => {
 describe('memberService - CRUD and Aggregation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
   describe('fetchAllAnggotaPaged & getAnggota', () => {
-    it('harus memuat seluruh anggota dengan paginasi loop tanpa terpotong di 1.000', async () => {
-      const page1 = Array.from({ length: 1000 }, (_, i) => ({
+    it('harus memuat seluruh anggota dari D1 /api/members tanpa terpotong di 1.000', async () => {
+      const allMembers = Array.from({ length: 1150 }, (_, i) => ({
         id: `member-${i + 1}`,
         nrp: `NRP-${i + 1}`,
         nama: `Anggota ${i + 1}`,
       }));
-      const page2 = Array.from({ length: 150 }, (_, i) => ({
-        id: `member-${1000 + i + 1}`,
-        nrp: `NRP-${1000 + i + 1}`,
-        nama: `Anggota ${1000 + i + 1}`,
-      }));
 
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockImplementation((from: number) => {
-                  if (from === 0) return Promise.resolve({ data: page1, error: null });
-                  if (from === 1000) return Promise.resolve({ data: page2, error: null });
-                  return Promise.resolve({ data: [], error: null });
-                }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      mockedApiFetch.mockResolvedValueOnce({ members: allMembers, total: 1150 });
 
       const all = await fetchAllAnggotaPaged();
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
       expect(all).toHaveLength(1150);
       expect(all[0].nrp).toBe('NRP-1');
       expect(all[1149].nrp).toBe('NRP-1150');
@@ -1049,18 +863,7 @@ describe('memberService - CRUD and Aggregation', () => {
 
     it('getAnggota memanggil fetchAllAnggotaPaged', async () => {
       const dummy = [{ id: 'm-1', nrp: '001', nama: 'Test' }];
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockResolvedValue({ data: dummy, error: null }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      mockedApiFetch.mockResolvedValueOnce({ members: dummy });
 
       const res = await getAnggota();
       expect(res).toEqual(dummy);
@@ -1068,162 +871,69 @@ describe('memberService - CRUD and Aggregation', () => {
   });
 
   describe('addAnggota, updateAnggota, deleteAnggota', () => {
-    it('addAnggota menyisipkan data baru dan mengembalikan record', async () => {
+    it('addAnggota menyisipkan data baru via POST /api/members dan mengembalikan record', async () => {
       const newMember = { nrp: '777', nama: 'Prajurit Baru' };
       const returned = { id: 'm-new', ...newMember, created_at: '2026-01-01' };
 
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: returned, error: null }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      mockedApiFetch.mockResolvedValueOnce({ success: true, member: returned });
 
       const res = await addAnggota(newMember);
       expect(res).toEqual(returned);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', {
+        method: 'POST',
+        body: JSON.stringify(newMember),
+      });
     });
 
-    it('updateAnggota memperbarui data anggota berdasarkan id', async () => {
+    it('updateAnggota memperbarui data anggota via PUT /api/members/:id', async () => {
       const updates = { nama: 'Prajurit Diupdate' };
       const returned = { id: 'm-new', nrp: '777', nama: 'Prajurit Diupdate' };
 
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: returned, error: null }),
-                }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      mockedApiFetch.mockResolvedValueOnce({ success: true, member: returned });
 
       const res = await updateAnggota('m-new', updates);
       expect(res).toEqual(returned);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members/m-new', {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      });
     });
 
-    it('updateAnggota menyinkronkan take_home_pay saat master_thp diperbarui dan melakukan fallback jika kolom take_home_pay tidak ada', async () => {
-      const updatePayloads: any[] = [];
-      let callCount = 0;
-
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatePayloads.push(payload);
-              return {
-                eq: vi.fn().mockReturnValue({
-                  select: vi.fn().mockReturnValue({
-                    single: vi.fn().mockImplementation(() => {
-                      callCount += 1;
-                      if (callCount === 1) {
-                        return Promise.resolve({
-                          data: { id: 'm-sync', master_thp: 4000000, take_home_pay: 4000000 },
-                          error: null,
-                        });
-                      }
-                      if (callCount === 2) {
-                        return Promise.resolve({
-                          data: null,
-                          error: { message: 'column "take_home_pay" of relation "anggota" does not exist' },
-                        });
-                      }
-                      return Promise.resolve({
-                        data: { id: 'm-fallback', master_thp: 4500000 },
-                        error: null,
-                      });
-                    }),
-                  }),
-                }),
-              };
-            }),
-          };
-        }
-        return {};
+    it('updateAnggota menyinkronkan take_home_pay saat master_thp diperbarui', async () => {
+      const updatedPayloads: any[] = [];
+      mockedApiFetch.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        updatedPayloads.push(body);
+        return {
+          success: true,
+          member: { id: 'm-sync', ...body },
+        };
       });
 
       const res1 = await updateAnggota('m-sync', { master_thp: 4000000 });
       expect(res1.master_thp).toBe(4000000);
-      expect(updatePayloads[0]).toEqual({
+      expect(updatedPayloads[0]).toEqual({
         master_thp: 4000000,
         take_home_pay: 4000000,
       });
-
-      const res2 = await updateAnggota('m-fallback', { master_thp: 4500000 });
-      expect(res2.master_thp).toBe(4500000);
-      expect(updatePayloads[1]).toEqual({ master_thp: 4500000, take_home_pay: 4500000 });
-      expect(updatePayloads[2]).toEqual({ master_thp: 4500000 });
     });
 
-    it('deleteAnggota menghapus anggota berdasarkan id', async () => {
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            delete: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ error: null }),
-            }),
-          };
-        }
-        return {};
-      });
+    it('deleteAnggota menghapus anggota via DELETE /api/members/:id', async () => {
+      mockedApiFetch.mockResolvedValueOnce({ success: true });
 
       await expect(deleteAnggota('m-del')).resolves.toBeUndefined();
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members/m-del', {
+        method: 'DELETE',
+      });
     });
 
     it('createMember dan updateAnggota menormalisasi satker menjadi huruf kapital atau null saat kosong', async () => {
-      const insertedPayloads: any[] = [];
-      const updatedPayloads: any[] = [];
+      const sentPayloads: any[] = [];
 
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            insert: vi.fn().mockImplementation((rows: any[]) => {
-              insertedPayloads.push(rows[0]);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: 'm-satker-1', ...rows[0] },
-                    error: null,
-                  }),
-                }),
-              };
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedPayloads.push(payload);
-              return {
-                eq: vi.fn().mockReturnValue({
-                  select: vi.fn().mockReturnValue({
-                    single: vi.fn().mockResolvedValue({
-                      data: { id: 'm-satker-1', ...payload },
-                      error: null,
-                    }),
-                  }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: [{ id: 'dt-1', is_active: true }], error: null }),
-          };
-        }
-        if (table === 'member_deposits') {
-          return {
-            insert: vi.fn().mockResolvedValue({ error: null }),
-          };
-        }
-        return {};
+      mockedApiFetch.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sentPayloads.push(body);
+        return { success: true, member: { id: 'm-satker-1', ...body } };
       });
 
       const created = await createMember({
@@ -1231,7 +941,7 @@ describe('memberService - CRUD and Aggregation', () => {
         nama: 'AGUS PURWANTO',
         satker: '  pitu  ',
       });
-      expect(insertedPayloads[0].satker).toBe('PITU');
+      expect(sentPayloads[0].satker).toBe('PITU');
       expect(created.satker).toBe('PITU');
 
       await createMember({
@@ -1239,39 +949,46 @@ describe('memberService - CRUD and Aggregation', () => {
         nama: 'AGUS PURWANTO',
         satker: '   ',
       });
-      expect(insertedPayloads[1].satker).toBeNull();
+      expect(sentPayloads[1].satker).toBeNull();
 
       await updateAnggota('m-satker-1', { satker: ' geneng ' });
-      expect(updatedPayloads[0].satker).toBe('GENENG');
+      expect(sentPayloads[2].satker).toBe('GENENG');
 
       await updateAnggota('m-satker-1', { satker: '  ' });
-      expect(updatedPayloads[1].satker).toBeNull();
+      expect(sentPayloads[3].satker).toBeNull();
     });
   });
 
   describe('getAnggotaWithSimpanan', () => {
-    it('menggabungkan data anggota dengan saldo simpanan pokok dan wajib', async () => {
-      const mockAnggota = [
-        { id: 'm-1', nrp: '001', nama: 'Anggota 1' },
-        { id: 'm-2', nrp: '002', nama: 'Anggota 2' },
-      ];
-      const mockSimpanan = [
-        { id: 's-1', anggota_id: 'm-1', jenis_simpanan: 'pokok', jumlah: 100000 },
-        { id: 's-2', anggota_id: 'm-1', jenis_simpanan: 'wajib', jumlah: 50000 },
-        { id: 's-3', anggota_id: 'm-2', jenis_simpanan: 'pokok', jumlah: 100000 },
-      ];
-
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') {
+    it('menggabungkan data anggota dengan saldo simpanan pokok dan wajib dari D1', async () => {
+      mockedApiFetch.mockImplementation(async (url) => {
+        if (url === '/api/members') {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockAnggota, error: null }),
-            }),
+            members: [
+              { id: 'm-1', nrp: '001', nama: 'Anggota 1' },
+              { id: 'm-2', nrp: '002', nama: 'Anggota 2' },
+            ],
           };
         }
-        if (table === 'simpanan') {
+        if (url === '/api/deposits?view=accounts') {
           return {
-            select: vi.fn().mockResolvedValue({ data: mockSimpanan, error: null }),
+            accounts: [
+              {
+                member_id: 'm-1',
+                balance: 100000,
+                deposit_types: { code: 'SP', name: 'Simpanan Pokok' },
+              },
+              {
+                member_id: 'm-1',
+                balance: 50000,
+                deposit_types: { code: 'SW', name: 'Simpanan Wajib' },
+              },
+              {
+                member_id: 'm-2',
+                balance: 100000,
+                deposit_types: { code: 'SP', name: 'Simpanan Pokok' },
+              },
+            ],
           };
         }
         return {};
@@ -1290,20 +1007,15 @@ describe('memberService - CRUD and Aggregation', () => {
   });
 
   describe('SUSPENDED (Nonaktif Sementara)', () => {
-    it('updateAnggota menyinkronkan status=nonaktif & mencatat audit_logs saat SUSPENDED, dan membersihkan saat ACTIVE', async () => {
-      const updateSpy = vi.fn().mockImplementation((payload) => ({
-        eq: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({ data: { id: 'm-susp-1', nrp: '111', nama: 'Budi', ...payload }, error: null }),
-          }),
-        }),
-      }));
-      const auditInsertSpy = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') return { update: updateSpy };
-        if (table === 'audit_logs') return { insert: auditInsertSpy };
-        return {};
+    it('updateAnggota menyinkronkan status=nonaktif saat SUSPENDED dan membersihkan saat ACTIVE', async () => {
+      const updatePayloads: any[] = [];
+      mockedApiFetch.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        updatePayloads.push(body);
+        return {
+          success: true,
+          member: { id: 'm-susp-1', nrp: '111', nama: 'Budi', ...body },
+        };
       });
 
       const suspendedRes = await updateAnggota('m-susp-1', {
@@ -1311,43 +1023,25 @@ describe('memberService - CRUD and Aggregation', () => {
         suspension_reason: 'Instruksi Pimpinan',
       });
 
-      expect(updateSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          membership_status: 'SUSPENDED',
-          status: 'nonaktif',
-          suspension_reason: 'Instruksi Pimpinan',
-          suspended_at: expect.any(String),
-        })
-      );
+      expect(updatePayloads[0]).toEqual({
+        membership_status: 'SUSPENDED',
+        status: 'nonaktif',
+        suspension_reason: 'Instruksi Pimpinan',
+        suspended_at: expect.any(String),
+      });
       expect(suspendedRes.status).toBe('nonaktif');
-      expect(auditInsertSpy).toHaveBeenCalledWith([
-        expect.objectContaining({
-          table_name: 'anggota',
-          action: 'SUSPEND_MEMBER',
-          record_id: 'm-susp-1',
-          notes: 'Instruksi Pimpinan',
-        }),
-      ]);
 
       const activatedRes = await updateAnggota('m-susp-1', {
         membership_status: 'ACTIVE',
       });
 
-      expect(updateSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          membership_status: 'ACTIVE',
-          status: 'aktif',
-          suspended_at: null,
-          suspension_reason: null,
-        })
-      );
+      expect(updatePayloads[1]).toEqual({
+        membership_status: 'ACTIVE',
+        status: 'aktif',
+        suspended_at: null,
+        suspension_reason: null,
+      });
       expect(activatedRes.status).toBe('aktif');
-      expect(auditInsertSpy).toHaveBeenLastCalledWith([
-        expect.objectContaining({
-          action: 'ACTIVATE_MEMBER',
-          record_id: 'm-susp-1',
-        }),
-      ]);
     });
 
     it('getActiveMembersForLoan hanya mengembalikan anggota ACTIVE dan mengecualikan SUSPENDED', async () => {
@@ -1355,10 +1049,7 @@ describe('memberService - CRUD and Aggregation', () => {
         { id: 'm-1', nama: 'Aktif', status: 'aktif', membership_status: 'ACTIVE', take_home_pay: 5000000 },
         { id: 'm-2', nama: 'Beku', status: 'aktif', membership_status: 'SUSPENDED', take_home_pay: 5000000 },
       ];
-      const mockOrder = vi.fn().mockResolvedValue({ data: rawMembers, error: null });
-      const mockEq = vi.fn().mockReturnValue({ order: mockOrder });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any) = vi.fn().mockReturnValue({ select: mockSelect });
+      mockedApiFetch.mockResolvedValueOnce({ members: rawMembers });
 
       const res = await getActiveMembersForLoan();
       expect(res).toHaveLength(1);
@@ -1366,8 +1057,6 @@ describe('memberService - CRUD and Aggregation', () => {
     });
 
     it('updateMemberSuspensionStatus menolak alasan kosong atau spasi', async () => {
-      (supabase.from as any) = vi.fn();
-
       await expect(
         updateMemberSuspensionStatus({
           memberId: 'm-1',
@@ -1379,19 +1068,11 @@ describe('memberService - CRUD and Aggregation', () => {
         })
       ).rejects.toThrow('Alasan perubahan status keanggotaan wajib diisi.');
 
-      expect(supabase.from).not.toHaveBeenCalled();
+      expect(mockedApiFetch).not.toHaveBeenCalled();
     });
 
-    it('updateMemberSuspensionStatus membekukan anggota dan mencatat audit_logs SUSPEND_MEMBER', async () => {
-      const eqSpy = vi.fn().mockResolvedValue({ error: null });
-      const updateSpy = vi.fn().mockReturnValue({ eq: eqSpy });
-      const auditInsertSpy = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') return { update: updateSpy };
-        if (table === 'audit_logs') return { insert: auditInsertSpy };
-        return {};
-      });
+    it('updateMemberSuspensionStatus membekukan anggota via PUT /api/members/:id', async () => {
+      mockedApiFetch.mockResolvedValueOnce({ success: true });
 
       await updateMemberSuspensionStatus({
         memberId: 'm-agus',
@@ -1403,44 +1084,25 @@ describe('memberService - CRUD and Aggregation', () => {
         userId: 'admin-1',
       });
 
-      expect(updateSpy).toHaveBeenCalledWith({
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      const [url, init] = mockedApiFetch.mock.calls[0];
+      expect(url).toBe('/api/members/m-agus');
+      expect(init?.method).toBe('PUT');
+      const sentBody = JSON.parse(String(init?.body || '{}'));
+      expect(sentBody).toEqual({
         membership_status: 'SUSPENDED',
         status: 'nonaktif',
         suspended_at: expect.any(String),
         suspension_reason: 'Nota Dinas No. ND-10/XI/2026',
-        updated_at: expect.any(String),
       });
-      // Pastikan hanya kolom pembekuan yang diperbarui (tidak menyentuh nrp, nama, master_thp, rekening)
-      const updateArg = updateSpy.mock.calls[0][0];
-      expect(updateArg).not.toHaveProperty('nrp');
-      expect(updateArg).not.toHaveProperty('nama');
-      expect(updateArg).not.toHaveProperty('master_thp');
-      expect(updateArg).not.toHaveProperty('bank_account_number');
-      expect(eqSpy).toHaveBeenCalledWith('id', 'm-agus');
-
-      expect(auditInsertSpy).toHaveBeenCalledWith({
-        table_name: 'anggota',
-        action: 'SUSPEND_MEMBER',
-        record_id: 'm-agus',
-        entity_name: 'anggota',
-        entity_id: 'm-agus',
-        old_data: { membership_status: 'ACTIVE' },
-        new_data: { membership_status: 'SUSPENDED', reason: 'Nota Dinas No. ND-10/XI/2026' },
-        performed_by: 'admin-1',
-        notes: 'Pembekuan Sementara Anggota Agus Susanto (88010203) - Alasan: Nota Dinas No. ND-10/XI/2026',
-      });
+      expect(sentBody).not.toHaveProperty('nrp');
+      expect(sentBody).not.toHaveProperty('nama');
+      expect(sentBody).not.toHaveProperty('master_thp');
+      expect(sentBody).not.toHaveProperty('bank_account_number');
     });
 
-    it('updateMemberSuspensionStatus mengaktifkan kembali anggota dan mencatat audit_logs REACTIVATE_MEMBER', async () => {
-      const eqSpy = vi.fn().mockResolvedValue({ error: null });
-      const updateSpy = vi.fn().mockReturnValue({ eq: eqSpy });
-      const auditInsertSpy = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.from as any) = vi.fn().mockImplementation((table: string) => {
-        if (table === 'anggota') return { update: updateSpy };
-        if (table === 'audit_logs') return { insert: auditInsertSpy };
-        return {};
-      });
+    it('updateMemberSuspensionStatus mengaktifkan kembali anggota via PUT /api/members/:id', async () => {
+      mockedApiFetch.mockResolvedValueOnce({ success: true });
 
       await updateMemberSuspensionStatus({
         memberId: 'm-agus',
@@ -1451,29 +1113,15 @@ describe('memberService - CRUD and Aggregation', () => {
         reason: 'Tugas Khusus Selesai',
       });
 
-      expect(updateSpy).toHaveBeenCalledWith({
-        membership_status: 'ACTIVE',
-        status: 'aktif',
-        suspended_at: null,
-        suspension_reason: null,
-        updated_at: expect.any(String),
-      });
-      expect(eqSpy).toHaveBeenCalledWith('id', 'm-agus');
-
-      expect(auditInsertSpy).toHaveBeenCalledWith({
-        table_name: 'anggota',
-        action: 'REACTIVATE_MEMBER',
-        record_id: 'm-agus',
-        entity_name: 'anggota',
-        entity_id: 'm-agus',
-        old_data: { membership_status: 'SUSPENDED' },
-        new_data: { membership_status: 'ACTIVE', reason: 'Tugas Khusus Selesai' },
-        performed_by: null,
-        notes: 'Aktivasi Kembali Anggota Agus Susanto (88010203) - Alasan: Tugas Khusus Selesai',
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members/m-agus', {
+        method: 'PUT',
+        body: JSON.stringify({
+          membership_status: 'ACTIVE',
+          status: 'aktif',
+          suspended_at: null,
+          suspension_reason: null,
+        }),
       });
     });
   });
 });
-
-
-

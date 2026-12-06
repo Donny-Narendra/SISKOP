@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, UserCheck, Wallet, Banknote, Calendar, CheckCircle2, AlertCircle, Loader2, Info, Building2, CreditCard, Sparkles } from 'lucide-react';
 import { Anggota } from '../../services/koperasiService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import MemberLebaranRateModal from './MemberLebaranRateModal';
@@ -154,77 +154,73 @@ export default function MemberMigrationDetailModal({
     async function fetchMigrationDetails() {
       setLoading(true);
       try {
-        // 1. Fetch deposit accounts and initial migration deposit transactions
-        const { data: memberDepositsData, error: mdErr } = await supabase
-          .from('member_deposits')
-          .select(`
-            id,
-            deposit_types (
-              id,
-              name,
-              code
-            ),
-            deposit_transactions (
-              id,
-              amount,
-              transaction_type,
-              description,
-              created_at,
-              for_month,
-              for_year
-            )
-          `)
-          .eq('member_id', member!.id);
+        // 1. Fetch deposit accounts, transactions, and loans in parallel from D1
+        const [depositsRes, loansRes] = await Promise.all([
+          apiFetch<{ accounts?: any[]; transactions?: any[] }>(
+            `/api/deposits?view=all&member_id=${encodeURIComponent(member!.id)}`,
+            { method: 'GET' }
+          ).catch((mdErr: any) => {
+            console.warn('Gagal memuat deposit_transactions untuk member:', mdErr?.message || mdErr);
+            return { accounts: [], transactions: [] };
+          }),
+          apiFetch<{ loans?: any[] }>(
+            `/api/loans?member_id=${encodeURIComponent(member!.id)}`,
+            { method: 'GET' }
+          ).catch((loanErr: any) => {
+            console.warn('Gagal memuat loans untuk member:', loanErr?.message || loanErr);
+            return { loans: [] };
+          }),
+        ]);
 
-        if (mdErr) {
-          console.warn('Gagal memuat deposit_transactions untuk member:', mdErr.message);
+        const txByAccountId = new Map<string, any[]>();
+        for (const tx of depositsRes?.transactions || []) {
+          if (!tx?.member_deposit_id) continue;
+          const list = txByAccountId.get(tx.member_deposit_id) || [];
+          list.push(tx);
+          txByAccountId.set(tx.member_deposit_id, list);
         }
 
-        const depositSnapshot = extractMigrationDeposits(memberDepositsData || []);
+        const memberDepositsData = (depositsRes?.accounts || []).map((acc: any) => ({
+          ...acc,
+          deposit_transactions: txByAccountId.get(acc.id) || [],
+        }));
 
-        // 2. Fetch migration loan from loans table
-        const { data: loanData, error: loanErr } = await supabase
-          .from('loans')
-          .select(`
-            id,
-            loan_number,
-            notes,
-            amount,
-            principal_amount,
-            tenor,
-            agreed_tenor_months,
-            disbursed_at,
-            created_at,
-            status,
-            loan_repayments (
-              id,
-              amount_paid,
-              payment_date
-            ),
-            loan_schedules (
-              id,
-              period_number,
-              target_amount,
-              paid_amount,
-              status
-            )
-          `)
-          .eq('member_id', member!.id)
-          .order('created_at', { ascending: false });
+        const depositSnapshot = extractMigrationDeposits(memberDepositsData);
 
-        if (loanErr) {
-          console.warn('Gagal memuat loans untuk member:', loanErr.message);
-        }
-
+        // 2. Find migration loan and fetch full schedules & repayments via GET /api/loans/:id
+        const loanData = loansRes?.loans || [];
         let parsedLoan: MigrationLoanDetail | null = null;
-        if (loanData && loanData.length > 0) {
-          // Cari pinjaman migrasi spesifik (PINJ-MIGRASI, LOAN-MIG atau mengandung catatan migrasi)
-          const migLoan = loanData.find((l: any) =>
-            (l.loan_number && (l.loan_number.startsWith('PINJ-MIGRASI') || l.loan_number.startsWith('LOAN-MIG'))) ||
-            (l.notes && l.notes.toLowerCase().includes('migrasi'))
-          ) || loanData[0]; // fallback ke pinjaman pertama jika anggota hanya punya 1 pinjaman
+        if (loanData.length > 0) {
+          const candidateLoan =
+            loanData.find(
+              (l: any) =>
+                (l.loan_number &&
+                  (l.loan_number.startsWith('PINJ-MIGRASI') || l.loan_number.startsWith('LOAN-MIG'))) ||
+                (l.notes && l.notes.toLowerCase().includes('migrasi'))
+            ) || loanData[0];
 
-          if (migLoan && (Number(migLoan.principal_amount || migLoan.amount || 0) > 0)) {
+          let migLoan = candidateLoan;
+          if (candidateLoan?.id) {
+            try {
+              const detailRes = await apiFetch<{
+                loan?: any;
+                schedules?: any[];
+                repayments?: any[];
+              }>(`/api/loans/${encodeURIComponent(candidateLoan.id)}`, { method: 'GET' });
+              if (detailRes?.loan) {
+                migLoan = {
+                  ...candidateLoan,
+                  ...detailRes.loan,
+                  loan_schedules: detailRes.loan.loan_schedules ?? detailRes.schedules ?? [],
+                  loan_repayments: detailRes.loan.loan_repayments ?? detailRes.repayments ?? [],
+                };
+              }
+            } catch (detailErr: any) {
+              console.warn('Gagal memuat detail pinjaman migrasi:', detailErr?.message || detailErr);
+            }
+          }
+
+          if (migLoan && Number(migLoan.principal_amount || migLoan.amount || 0) > 0) {
             const principal = Number(migLoan.principal_amount || migLoan.amount || 0);
             const tenor = Number(migLoan.agreed_tenor_months || migLoan.tenor || 1);
 

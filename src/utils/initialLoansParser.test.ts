@@ -6,17 +6,18 @@ import {
   parseInitialLoansExcel,
 } from './initialLoansParser';
 import { syncInitialLoanBalances } from '../services/loanService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
+
+const mockedApiFetch = vi.mocked(apiFetch);
 
 describe('initialLoansParser', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
   it('builds a 9-column template workbook populated with active members (nomor_referensi leftmost) and reference loan types sheet', async () => {
@@ -48,7 +49,7 @@ describe('initialLoansParser', () => {
     expect(row2.getCell(4).value).toBe('');
     expect(row2.getCell(5).value).toBe(0);
     expect(sheet1!.getColumn('nomor_referensi').numFmt).toBe('@');
-    expect(sheet1!.getColumn('nrp').numFmt).toBe('@');
+    expect(worksheetSafeNumFmt(sheet1!, 'nrp')).toBe('@');
     expect(row2.getCell(4).dataValidation?.type).toBe('list');
 
     const sheet2 = workbook.getWorksheet('Referensi Jenis Pinjaman');
@@ -57,6 +58,38 @@ describe('initialLoansParser', () => {
     expect(sheet2!.getRow(2).getCell(1).value).toBe('REG');
     expect(sheet2!.getRow(2).getCell(2).value).toBe('Pinjaman Reguler');
     expect(sheet2!.getRow(2).getCell(3).value).toBe(12);
+  });
+
+  it('fetches active members and active loan types from D1 APIs when omitted in buildInitialLoansTemplateWorkbook', async () => {
+    mockedApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/loans/products?active_only=true') {
+        return {
+          products: [
+            { id: 'lt-d1', code: 'REG', name: 'Pinjaman Reguler', max_duration_months: 12, is_active: true },
+          ],
+        };
+      }
+      if (url === '/api/members') {
+        return {
+          members: [
+            { nomor_referensi: '0010', nrp: '11223344', nama: 'Anggota D1', status: 'aktif', membership_status: 'ACTIVE' },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const workbook = await buildInitialLoansTemplateWorkbook();
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/loans/products?active_only=true', { method: 'GET' });
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+
+    const sheet1 = workbook.getWorksheet('Saldo Awal Pinjaman');
+    expect(sheet1!.rowCount).toBe(2);
+    expect(sheet1!.getRow(2).getCell(2).value).toBe('11223344');
+
+    const sheet2 = workbook.getWorksheet('Referensi Jenis Pinjaman');
+    expect(sheet2!.rowCount).toBe(2);
+    expect(sheet2!.getRow(2).getCell(1).value).toBe('REG');
   });
 
   it('parses uploaded Excel rows with jumlah_pinjaman > 0, matches loan_types case-insensitively, and computes sisa_pinjaman', async () => {
@@ -183,16 +216,21 @@ describe('initialLoansParser', () => {
   });
 });
 
+function worksheetSafeNumFmt(ws: ExcelJS.Worksheet, colKey: string) {
+  return ws.getColumn(colKey).numFmt;
+}
+
 describe('syncInitialLoanBalances', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
   });
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('throws an error if a non-empty effectiveDate has an invalid date format', async () => {
+  it('throws an error if a non-empty effectiveDate has an invalid date format without calling apiFetch', async () => {
     await expect(
       syncInitialLoanBalances(
         [
@@ -214,296 +252,75 @@ describe('syncInitialLoanBalances', () => {
         'bukan-tanggal'
       )
     ).rejects.toThrow(/Tanggal aktif saldo awal pinjaman wajib diisi/);
+
+    expect(mockedApiFetch).not.toHaveBeenCalled();
   });
 
-  it('performs clean overwrite, inserts loans, FIFO loan_schedules from disbursed_at + 1 month, per-period SALDO_AWAL_MIGRASI loan_repayments & cash_flow, and clears cut-off setting', async () => {
-    const deletedRepayLoanIds: string[][] = [];
-    const deletedSchedLoanIds: string[][] = [];
-    const deletedLoanIds: string[][] = [];
-    const insertedLoans: any[] = [];
-    const insertedSchedules: any[] = [];
-    const insertedRepayments: any[] = [];
-    const insertedCashFlows: any[] = [];
-    const upsertedSettings: any[] = [];
-    const deletedSettings: Array<{ col: string; val: string }> = [];
-    const insertedAuditLogs: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  id: 'old-loan-1',
-                  loan_number: 'SALDO-AWAL-12345678-REG',
-                  loan_type_id: 'lt-1',
-                  notes: 'Saldo Awal Pinjaman (Aktif sejak 2026-01-01)',
-                },
-              ],
-              error: null,
-            }),
-          }),
-          delete: vi.fn().mockReturnValue({
-            in: vi.fn().mockImplementation((_col: string, ids: string[]) => {
-              deletedLoanIds.push(ids);
-              return Promise.resolve({ error: null });
-            }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedLoans.push(payload);
-            return {
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'new-loan-1' },
-                  error: null,
-                }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockResolvedValue({ data: [{ id: 'old-sched-1' }], error: null }),
-          }),
-          delete: vi.fn().mockReturnValue({
-            in: vi.fn().mockImplementation((_col: string, ids: string[]) => {
-              deletedSchedLoanIds.push(ids);
-              return Promise.resolve({ error: null });
-            }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any[]) => {
-            insertedSchedules.push(payload);
-            return {
-              select: vi.fn().mockResolvedValue({
-                data: payload.map((p, idx) => ({ ...p, id: `new-sched-${idx + 1}` })),
-                error: null,
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'loan_repayments') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            in: vi.fn().mockImplementation((_col: string, ids: string[]) => {
-              deletedRepayLoanIds.push(ids);
-              return Promise.resolve({ error: null });
-            }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedRepayments.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            in: vi.fn().mockResolvedValue({ error: null }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedCashFlows.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'system_settings') {
-        return {
-          upsert: vi.fn().mockImplementation((payload: any) => {
-            upsertedSettings.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((col: string, val: string) => {
-              deletedSettings.push({ col, val });
-              return Promise.resolve({ error: null });
-            }),
-          }),
-        };
-      }
-      if (table === 'audit_logs') {
-        return {
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedAuditLogs.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      return {};
-    });
-
-    const result = await syncInitialLoanBalances(
-      [
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jenis_pinjaman: 'REG',
-          loan_type_id: 'lt-1',
-          loan_type_name: 'Pinjaman Reguler',
-          jumlah_pinjaman: 4000000,
-          tgl_awal_pinjaman: '2026-01-10',
-          nilai_angsuran: 1000000,
-          tenor: 4,
-          total_terangsur: 1500000,
-          sisa_pinjaman: 2500000,
-          isValid: true,
-        },
-      ],
-      '2026-03-01'
-    );
-
+  it('returns zero counts immediately when rows array is empty', async () => {
+    const result = await syncInitialLoanBalances([], '2026-03-01');
     expect(result).toEqual({
+      insertedCount: 0,
+      skippedCount: 0,
+      skippedNrps: [],
+      effectiveDate: '2026-03-01',
+    });
+    expect(mockedApiFetch).not.toHaveBeenCalled();
+  });
+
+  it('posts rows to /api/loans/import with record_cash_flow=true and returns normalized sync summary', async () => {
+    const sampleRows = [
+      {
+        nrp: '12345678',
+        nama: 'Budi Santoso',
+        jenis_pinjaman: 'REG',
+        loan_type_id: 'lt-1',
+        loan_type_name: 'Pinjaman Reguler',
+        jumlah_pinjaman: 4000000,
+        tgl_awal_pinjaman: '2026-01-10',
+        nilai_angsuran: 1000000,
+        tenor: 4,
+        total_terangsur: 1500000,
+        sisa_pinjaman: 2500000,
+        isValid: true,
+      },
+    ];
+
+    mockedApiFetch.mockResolvedValueOnce({
+      success: true,
       insertedCount: 1,
       skippedCount: 0,
       skippedNrps: [],
       effectiveDate: '2026-03-01',
     });
 
-    expect(deletedRepayLoanIds).toEqual([['old-loan-1']]);
-    expect(deletedSchedLoanIds).toEqual([['old-loan-1']]);
-    expect(deletedLoanIds).toEqual([['old-loan-1']]);
+    const result = await syncInitialLoanBalances(sampleRows, '2026-03-01');
 
-    expect(insertedLoans[0]).toMatchObject({
-      loan_number: 'SALDO-AWAL-12345678-REG',
-      member_id: 'm-1',
-      loan_type_id: 'lt-1',
-      principal_amount: 4000000,
-      agreed_tenor_months: 4,
-      planned_installment_amount: 1000000,
-      sisa_pinjaman: 2500000,
-      disbursed_at: '2026-01-10',
-      transaction_date: '2026-01-10',
-      status: 'active',
-      notes: 'Saldo Awal Pinjaman',
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/loans/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        rows: sampleRows,
+        effective_date: '2026-03-01',
+        record_cash_flow: true,
+      }),
     });
-
-    // FIFO allocation of 1,500,000 across 4 periods of 1,000,000 starting disbursed_at + 1 month
-    expect(insertedSchedules[0]).toHaveLength(4);
-    expect(insertedSchedules[0][0]).toMatchObject({ period_number: 1, due_date: '2026-02-10', status: 'paid', paid_amount: 1000000 });
-    expect(insertedSchedules[0][1]).toMatchObject({ period_number: 2, due_date: '2026-03-10', status: 'partial', paid_amount: 500000 });
-    expect(insertedSchedules[0][2]).toMatchObject({ period_number: 3, due_date: '2026-04-10', status: 'unpaid', paid_amount: 0 });
-    expect(insertedSchedules[0][3]).toMatchObject({ period_number: 4, due_date: '2026-05-10', status: 'unpaid', paid_amount: 0 });
-
-    expect(insertedRepayments[0]).toHaveLength(2);
-    expect(insertedRepayments[0][0]).toMatchObject({
-      loan_id: 'new-loan-1',
-      schedule_id: 'new-sched-1',
-      payment_method: 'SALDO_AWAL_MIGRASI',
-      amount_paid: 1000000,
-      receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B1',
-      payment_date: '2026-02-10T08:00:00.000Z',
-      period_year: 2026,
-      period_month: 2,
-      transaction_date: '2026-02-28',
-    });
-    expect(insertedRepayments[0][1]).toMatchObject({
-      loan_id: 'new-loan-1',
-      schedule_id: 'new-sched-2',
-      payment_method: 'SALDO_AWAL_MIGRASI',
-      amount_paid: 500000,
-      receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B2',
-      payment_date: '2026-03-10T08:00:00.000Z',
-      period_year: 2026,
-      period_month: 3,
-      transaction_date: '2026-03-31',
-    });
-
-    expect(insertedCashFlows[0]).toHaveLength(2);
-    expect(insertedCashFlows[0][0]).toMatchObject({
-      direction: 'in',
-      amount: 1000000,
-      category: 'angsuran_pinjaman',
-      reference_id: 'new-sched-1',
-      transaction_date: '2026-02-28',
-      created_at: '2026-02-10T08:00:00.000Z',
-    });
-    expect(insertedCashFlows[0][0].description).toContain('KW-MIGRASI/SALDO-AWAL-12345678-REG/B1');
-    expect(insertedCashFlows[0][1]).toMatchObject({
-      direction: 'in',
-      amount: 500000,
-      category: 'angsuran_pinjaman',
-      reference_id: 'new-sched-2',
-      transaction_date: '2026-03-31',
-      created_at: '2026-03-10T08:00:00.000Z',
-    });
-
-    expect(upsertedSettings).toHaveLength(0);
-    expect(deletedSettings).toContainEqual({ col: 'key', val: 'initial_loans_effective_date' });
-
-    expect(insertedAuditLogs[0]).toMatchObject({
-      table_name: 'loans',
-      action: 'UPLOAD_INITIAL_LOANS',
-      record_id: '2026-03-01',
+    expect(result).toEqual({
+      insertedCount: 1,
+      skippedCount: 0,
+      skippedNrps: [],
+      effectiveDate: '2026-03-01',
     });
   });
 
-  it('generates schedules from tgl_awal_pinjaman + 1 month through tenor with end-of-month clamping when effectiveDate is omitted', async () => {
-    const insertedLoans: any[] = [];
-    const insertedSchedules: any[] = [];
-    const deletedSettings: Array<{ col: string; val: string }> = [];
+  it('defaults effectiveDate to today YYYY-MM-DD when omitted', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-25T10:00:00+07:00'));
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedLoans.push(payload);
-            return {
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'new-loan-eom' },
-                  error: null,
-                }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedSchedules.push(payload);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'loan_repayments' || table === 'audit_logs') {
-        return {
-          insert: vi.fn().mockResolvedValue({ error: null }),
-        };
-      }
-      if (table === 'system_settings') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((col: string, val: string) => {
-              deletedSettings.push({ col, val });
-              return Promise.resolve({ error: null });
-            }),
-          }),
-        };
-      }
-      return {};
+    mockedApiFetch.mockResolvedValueOnce({
+      success: true,
+      insertedCount: 1,
+      skippedCount: 0,
+      skippedNrps: [],
+      effectiveDate: '2026-11-25',
     });
 
     const result = await syncInitialLoanBalances([
@@ -513,52 +330,29 @@ describe('syncInitialLoanBalances', () => {
         jenis_pinjaman: 'REG',
         loan_type_id: 'lt-1',
         loan_type_name: 'Pinjaman Reguler',
-        jumlah_pinjaman: 12000000,
-        tgl_awal_pinjaman: '2025-01-31',
+        jumlah_pinjaman: 6000000,
+        tgl_awal_pinjaman: '2026-06-01',
         nilai_angsuran: 1000000,
-        tenor: 12,
-        total_terangsur: 4000000,
-        sisa_pinjaman: 8000000,
+        tenor: 6,
+        total_terangsur: 6000000,
+        sisa_pinjaman: 0,
         isValid: true,
       },
     ]);
 
-    expect(result.insertedCount).toBe(1);
-    expect(result.effectiveDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    expect(deletedSettings).toContainEqual({ col: 'key', val: 'initial_loans_effective_date' });
-    expect(insertedLoans[0]).toMatchObject({
-      sisa_pinjaman: 8000000,
-      notes: 'Saldo Awal Pinjaman',
+    expect(mockedApiFetch).toHaveBeenCalledWith('/api/loans/import', {
+      method: 'POST',
+      body: expect.stringContaining('"effective_date":"2026-11-25"'),
     });
-
-    const schedules = insertedSchedules[0];
-    expect(schedules).toHaveLength(12);
-    expect(schedules[0]).toMatchObject({ period_number: 1, due_date: '2025-02-28', status: 'paid', paid_amount: 1000000 });
-    expect(schedules[1]).toMatchObject({ period_number: 2, due_date: '2025-03-31', status: 'paid', paid_amount: 1000000 });
-    expect(schedules[2]).toMatchObject({ period_number: 3, due_date: '2025-04-30', status: 'paid', paid_amount: 1000000 });
-    expect(schedules[3]).toMatchObject({ period_number: 4, due_date: '2025-05-31', status: 'paid', paid_amount: 1000000 });
-    for (let i = 4; i < 12; i++) {
-      expect(schedules[i]).toMatchObject({
-        period_number: i + 1,
-        status: 'unpaid',
-        paid_amount: 0,
-      });
-    }
-    expect(schedules[11].due_date).toBe('2026-01-31');
+    expect(result.effectiveDate).toBe('2026-11-25');
   });
 
-  it('throws an error when a row with jumlah_pinjaman > 0 has an unregistered NRP or mismatched Name', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-            error: null,
-          }),
-        };
-      }
-      return {};
-    });
+  it('propagates server validation error when /api/loans/import rejects unregistered NRP or mismatched Name', async () => {
+    mockedApiFetch.mockRejectedValueOnce(
+      new Error(
+        'NRP 00000000 (Tidak Ada) belum terdaftar di sistem. Silakan isi/impor data anggotanya terlebih dahulu!'
+      )
+    );
 
     await expect(
       syncInitialLoanBalances(
@@ -583,265 +377,5 @@ describe('syncInitialLoanBalances', () => {
     ).rejects.toThrow(
       /NRP 00000000 \(Tidak Ada\) belum terdaftar di sistem\. Silakan isi\/impor data anggotanya terlebih dahulu!/
     );
-
-    await expect(
-      syncInitialLoanBalances(
-        [
-          {
-            nrp: '12345678',
-            nama: 'Orang Lain',
-            jenis_pinjaman: 'REG',
-            loan_type_id: 'lt-1',
-            loan_type_name: 'Pinjaman Reguler',
-            jumlah_pinjaman: 1000000,
-            tgl_awal_pinjaman: '2026-01-10',
-            nilai_angsuran: 500000,
-            tenor: 2,
-            total_terangsur: 0,
-            sisa_pinjaman: 1000000,
-            isValid: true,
-          },
-        ],
-        '2026-03-01'
-      )
-    ).rejects.toThrow(
-      /Nama tidak cocok! Di Excel tertulis 'Orang Lain', sedangkan di sistem untuk NRP 12345678 terdaftar atas nama 'Budi Santoso'\./
-    );
-  });
-
-  it('sets status = paid_off only when total_terangsur >= jumlah_pinjaman and all periods are paid, otherwise active with remaining sisa_pinjaman', async () => {
-    const insertedLoans: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'anggota') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [
-              { id: 'm-1', nrp: '75100839', nama: 'HERY SETYO WIBOWO' },
-              { id: 'm-2', nrp: '88010203', nama: 'Budi Santoso' },
-            ],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-          }),
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedLoans.push(payload);
-            return {
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: `new-loan-${insertedLoans.length}` },
-                  error: null,
-                }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'loan_schedules' || table === 'loan_repayments' || table === 'audit_logs') {
-        return {
-          insert: vi.fn().mockResolvedValue({ error: null }),
-        };
-      }
-      if (table === 'system_settings') {
-        return {
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockResolvedValue({ error: null }),
-          }),
-        };
-      }
-      return {};
-    });
-
-    await syncInitialLoanBalances(
-      [
-        {
-          nrp: '75100839',
-          nama: 'HERY SETYO WIBOWO',
-          jenis_pinjaman: 'GAJISIPA',
-          loan_type_id: 'lt-1',
-          loan_type_name: 'Gaji Sipa',
-          jumlah_pinjaman: 69000000,
-          tgl_awal_pinjaman: '2025-12-01',
-          nilai_angsuran: 734043,
-          tenor: 94,
-          total_terangsur: 8808516,
-          sisa_pinjaman: 60191484,
-          isValid: true,
-        },
-        {
-          nrp: '88010203',
-          nama: 'Budi Santoso',
-          jenis_pinjaman: 'GAJISIPA',
-          loan_type_id: 'lt-1',
-          loan_type_name: 'Gaji Sipa',
-          jumlah_pinjaman: 12000000,
-          tgl_awal_pinjaman: '2025-01-01',
-          nilai_angsuran: 1000000,
-          tenor: 12,
-          total_terangsur: 12000000,
-          sisa_pinjaman: 0,
-          isValid: true,
-        },
-      ],
-      '2026-11-24'
-    );
-
-    expect(insertedLoans).toHaveLength(2);
-    expect(insertedLoans[0]).toMatchObject({
-      loan_number: 'SALDO-AWAL-75100839-GAJISIPA',
-      status: 'active',
-      sisa_pinjaman: 60191484,
-    });
-    expect(insertedLoans[1]).toMatchObject({
-      loan_number: 'SALDO-AWAL-88010203-GAJISIPA',
-      status: 'paid_off',
-      sisa_pinjaman: 0,
-    });
-  });
-
-  it('clamps future due_date payment_date and cash_flow created_at to today while keeping loan_schedules due_date and setting paid_off status', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-11-25T10:00:00+07:00'));
-
-    try {
-      const insertedLoans: any[] = [];
-      const insertedSchedules: any[] = [];
-      const insertedRepayments: any[] = [];
-      const insertedCashFlows: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'm-1', nrp: '12345678', nama: 'Budi Santoso' }],
-              error: null,
-            }),
-          };
-        }
-        if (table === 'loans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedLoans.push(payload);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: 'new-loan-clamp' },
-                    error: null,
-                  }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'loan_schedules') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedSchedules.push(payload);
-              return {
-                select: vi.fn().mockResolvedValue({
-                  data: payload.map((p, idx) => ({ ...p, id: `new-sched-${idx + 1}` })),
-                  error: null,
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'loan_repayments') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedRepayments.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedCashFlows.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        if (table === 'system_settings') {
-          return {
-            delete: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ error: null }),
-            }),
-          };
-        }
-        if (table === 'audit_logs') {
-          return {
-            insert: vi.fn().mockResolvedValue({ error: null }),
-          };
-        }
-        return {};
-      });
-
-      const result = await syncInitialLoanBalances([
-        {
-          nrp: '12345678',
-          nama: 'Budi Santoso',
-          jenis_pinjaman: 'REG',
-          loan_type_id: 'lt-1',
-          loan_type_name: 'Pinjaman Reguler',
-          jumlah_pinjaman: 6000000,
-          tgl_awal_pinjaman: '2026-06-01',
-          nilai_angsuran: 1000000,
-          tenor: 6,
-          total_terangsur: 6000000,
-          sisa_pinjaman: 0,
-          isValid: true,
-        },
-      ]);
-
-      expect(result.insertedCount).toBe(1);
-      expect(insertedLoans[0]).toMatchObject({
-        loan_number: 'SALDO-AWAL-12345678-REG',
-        status: 'paid_off',
-        sisa_pinjaman: 0,
-      });
-
-      expect(insertedSchedules[0]).toHaveLength(6);
-      expect(insertedSchedules[0][5]).toMatchObject({
-        period_number: 6,
-        due_date: '2026-12-01',
-        paid_amount: 1000000,
-        status: 'paid',
-      });
-
-      expect(insertedRepayments[0]).toHaveLength(6);
-      expect(insertedRepayments[0][4]).toMatchObject({
-        payment_method: 'SALDO_AWAL_MIGRASI',
-        receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B5',
-        payment_date: '2026-11-01T08:00:00.000Z',
-      });
-      expect(insertedRepayments[0][5]).toMatchObject({
-        payment_method: 'SALDO_AWAL_MIGRASI',
-        receipt_number: 'KW-MIGRASI/SALDO-AWAL-12345678-REG/B6',
-        payment_date: '2026-11-25T08:00:00.000Z',
-      });
-      expect(
-        insertedRepayments[0].some((r: any) => r.payment_method === 'SALDO_AWAL')
-      ).toBe(false);
-
-      expect(insertedCashFlows[0]).toHaveLength(6);
-      expect(insertedCashFlows[0][4]).toMatchObject({
-        created_at: '2026-11-01T08:00:00.000Z',
-      });
-      expect(insertedCashFlows[0][5]).toMatchObject({
-        created_at: '2026-11-25T08:00:00.000Z',
-      });
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
-
