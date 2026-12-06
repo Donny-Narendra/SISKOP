@@ -8,16 +8,19 @@ import {
   executeYearEndClosing,
   getAnnualShuLiquidityBreakdown,
   getFiscalYearClosing,
+  getFiscalYearClosingsHistory,
+  getOrInitYearEndSettings,
+  getPriorYearAdjustments,
   recalculatePreviewWithSettings,
+  recordPriorYearAdjustment,
+  saveYearEndSettings,
   validateRatSettings,
   type YearEndClosingPreview,
 } from './yearEndClosingService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('yearEndClosingService — Pure RAT Validation & SHU Allocation', () => {
@@ -200,411 +203,229 @@ describe('yearEndClosingService — Pure RAT Validation & SHU Allocation', () =>
   });
 });
 
-function createChain(result: { data: any; error: any }) {
-  const chain: any = {
-    select: vi.fn(() => chain),
-    eq: vi.fn(() => chain),
-    in: vi.fn(() => chain),
-    gte: vi.fn(() => chain),
-    lte: vi.fn(() => chain),
-    order: vi.fn(() => chain),
-    maybeSingle: vi.fn(async () => result),
-    single: vi.fn(async () => result),
-    then: (resolve: any, reject?: any) => Promise.resolve(result).then(resolve, reject),
-  };
-  return chain;
-}
-
-describe('yearEndClosingService — Preview & 1-Click Execution Integration', () => {
+describe('yearEndClosingService — D1 API Preview, Settings, Execution & Adjustments', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('computes real accounts, net SHU (POS + goods financing margin - opex), and member rows', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'rat_shu_settings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'cash_flow') {
-        return createChain({
-          data: [
-            { id: 'cf-1', direction: 'in', amount: 30_000_000, category: 'SALDO_AWAL_SIMPANAN', created_at: '2026-01-05T00:00:00Z' },
-            { id: 'cf-2', direction: 'in', amount: 10_000_000, category: 'penjualan_tunai', reference_id: 'sale-1', created_at: '2026-06-10T00:00:00Z' },
-            { id: 'cf-3', direction: 'out', amount: 2_000_000, category: 'beban_operasional', created_at: '2026-08-12T00:00:00Z' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'sales') {
-        return createChain({
-          data: [
-            {
-              id: 'sale-1',
-              member_id: 'm-1',
-              total_amount: 10_000_000,
-              paid_cash: 10_000_000,
-              paid_credit: 0,
-              sale_status: 'completed',
-              created_at: '2026-06-10T00:00:00Z',
-            },
-            {
-              id: 'sale-2',
-              member_id: 'm-2',
-              total_amount: 4_000_000,
-              paid_cash: 0,
-              paid_credit: 4_000_000,
-              sale_status: 'completed',
-              created_at: '2026-07-15T00:00:00Z',
-            },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'sale_items') {
-        return createChain({
-          data: [
-            { sale_id: 'sale-1', product_id: 'p-1', quantity: 10 },
-            { sale_id: 'sale-2', product_id: 'p-1', quantity: 4 },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'products') {
-        return createChain({
-          data: [{ id: 'p-1', buy_price: 500_000 }], // HPP = 14 * 500k = 7,000,000
-          error: null,
-        });
-      }
-      if (table === 'loans') {
-        return createChain({
-          data: [
-            {
-              id: 'loan-1',
-              member_id: 'm-2',
-              principal_amount: 12_000_000,
-              sisa_pinjaman: 9_000_000,
-              status: 'active',
-              disbursed_at: '2026-04-01',
-              cost_price: 10_000_000,
-              markup_amount: 2_000_000,
-            },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'loan_repayments') {
-        return createChain({
-          data: [
-            {
-              id: 'rep-1',
-              loan_id: 'loan-1',
-              amount_paid: 3_000_000,
-              principal_portion: 2_000_000,
-              margin_portion: 1_000_000,
-              payment_date: '2026-09-01',
-              payment_method: 'CASH',
-            },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'store_credit_payments') {
-        return createChain({
-          data: [{ id: 'scp-1', sale_id: 'sale-2', amount: 1_500_000, payment_date: '2026-09-20' }],
-          error: null,
-        });
-      }
-      if (table === 'anggota') {
-        return createChain({
-          data: [
-            { id: 'm-1', nrp: '001', nama: 'Budi Santoso', status: 'aktif', membership_status: 'ACTIVE' },
-            { id: 'm-2', nrp: '002', nama: 'Ani Wijaya', status: 'aktif', membership_status: 'ACTIVE' },
-            { id: 'm-3', nrp: '003', nama: 'Mantan Anggota', status: 'nonaktif', membership_status: 'RESIGNED' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'member_deposits') {
-        return createChain({
-          data: [
-            { id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-1', balance: 6_000_000 },
-            { id: 'md-2', member_id: 'm-2', deposit_type_id: 'dt-1', balance: 4_000_000 },
-            { id: 'md-3', member_id: 'm-3', deposit_type_id: 'dt-1', balance: 5_000_000 },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'deposit_transactions') {
-        return createChain({
-          data: [
-            { id: 'tx-1', member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 6_000_000, created_at: '2026-02-01T00:00:00Z' },
-            { id: 'tx-2', member_deposit_id: 'md-2', transaction_type: 'deposit', amount: 4_000_000, created_at: '2026-02-01T00:00:00Z' },
-          ],
-          error: null,
-        });
-      }
-      return createChain({ data: [], error: null });
-    });
+  it('computeYearEndPreview fetches /api/year-end/preview with settings params and recalculates open previews', async () => {
+    const serverPreview: YearEndClosingPreview = {
+      fiscalYear: 2026,
+      closingDate: '2026-12-31',
+      openingNextYearDate: '2027-01-01',
+      isClosed: false,
+      closingRecord: null,
+      closingCashBalance: 38_000_000,
+      postShuCashBalance: 38_000_000,
+      closingLoanReceivable: 9_000_000,
+      closingStoreReceivable: 2_500_000,
+      closingMemberSavings: 10_000_000,
+      postShuMemberSavings: 10_000_000,
+      grossSales: 14_000_000,
+      cogs: 7_000_000,
+      grossProfit: 7_000_000,
+      goodsFinancingMargin: 1_000_000,
+      opex: 2_000_000,
+      netShuAmount: 6_000_000,
+      reserveFundAmount: 0,
+      memberBorrowerPool: 0,
+      memberDepositorPool: 0,
+      managementFundAmount: 0,
+      employeeFundAmount: 0,
+      socialFundAmount: 0,
+      educationFundAmount: 0,
+      otherFundAmount: 0,
+      memberShuTotal: 0,
+      jasaUsahaPool: 0,
+      jasaModalPool: 0,
+      totalDistributedToMembers: 0,
+      totalAllMembersSavings: 10_000_000,
+      totalAllMembersTransactions: 15_000_000,
+      memberRows: [
+        {
+          memberId: 'm-1',
+          nrp: '001',
+          nama: 'Budi Santoso',
+          totalSavingsContribution: 6_000_000,
+          totalTransactionContribution: 10_000_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+        {
+          memberId: 'm-2',
+          nrp: '002',
+          nama: 'Ani Wijaya',
+          totalSavingsContribution: 4_000_000,
+          totalTransactionContribution: 5_000_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+      ],
+      memberSnapshotSource: { source: 'live_recalculation' },
+    };
 
-    const preview = await computeYearEndPreview(2026);
+    vi.mocked(apiFetch).mockResolvedValueOnce({ preview: serverPreview });
 
-    expect(preview.isClosed).toBe(false);
-    expect(preview.closingCashBalance).toBe(38_000_000);
-    expect(preview.closingLoanReceivable).toBe(9_000_000);
-    expect(preview.closingStoreReceivable).toBe(2_500_000);
-    expect(preview.closingMemberSavings).toBe(10_000_000);
+    const settings = {
+      ...createDefaultRatSettings(2026),
+      payout_method: 'CASH_PAYOUT' as const,
+      shu_distribution_basis: 'ACCRUAL' as const,
+    };
+    const preview = await computeYearEndPreview(2026, settings);
 
-    // Omzet 14M - HPP 7M = Laba Kotor 7M + Margin Pembiayaan 1M - Opex 2M = Net SHU 6M
-    expect(preview.grossSales).toBe(14_000_000);
-    expect(preview.cogs).toBe(7_000_000);
-    expect(preview.grossProfit).toBe(7_000_000);
-    expect(preview.goodsFinancingMargin).toBe(1_000_000);
-    expect(preview.opex).toBe(2_000_000);
-    expect(preview.netShuAmount).toBe(6_000_000);
-
-    // 20% cadangan = 1.2M, 55% anggota (30% peminjam = 1.8M, 25% penyimpan = 1.5M) = 3.3M
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/year-end/preview?year=2026&shu_distribution_basis=ACCRUAL&payout_method=CASH_PAYOUT&target_deposit_type_code=BELANJA&reserve_fund_pct=20&member_borrower_pct=30&member_depositor_pct=25&management_fund_pct=10&employee_fund_pct=5&social_fund_pct=5&education_fund_pct=5'
+    );
     expect(preview.reserveFundAmount).toBe(1_200_000);
     expect(preview.memberBorrowerPool).toBe(1_800_000);
     expect(preview.memberDepositorPool).toBe(1_500_000);
     expect(preview.memberShuTotal).toBe(3_300_000);
-    expect(preview.memberRows).toHaveLength(2);
-    expect(preview.memberSnapshotSource).toEqual({ source: 'live_recalculation' });
     expect(preview.postShuCashBalance).toBe(38_000_000 - 3_300_000);
+    expect(preview.memberRows).toHaveLength(2);
   });
 
-  it('executes 1-click closing with CASH_PAYOUT: inserts PEMBAGIAN_SHU_RAT with direction="out" & audit marker', async () => {
-    const insertedClosings: any[] = [];
-    const insertedDistributions: any[] = [];
-    const insertedCashFlows: any[] = [];
-    const insertedAudits: any[] = [];
+  it('computeYearEndPreview preserves closed snapshot untouched when isClosed is true', async () => {
+    const closedPreview: YearEndClosingPreview = {
+      fiscalYear: 2025,
+      closingDate: '2025-12-31',
+      openingNextYearDate: '2026-01-01',
+      isClosed: true,
+      closingRecord: {
+        id: 'close-2025',
+        fiscal_year: 2025,
+        closing_date: '2025-12-31',
+        opening_next_year_date: '2026-01-01',
+        closing_cash_balance: 50_000_000,
+        closing_loan_receivable: 0,
+        closing_store_receivable: 0,
+        closing_member_savings: 40_000_000,
+        net_shu_amount: 10_000_000,
+        reserve_fund_amount: 2_000_000,
+        member_shu_total: 5_500_000,
+        other_fund_amount: 2_500_000,
+        payout_method: 'CASH_PAYOUT',
+        status: 'CLOSED',
+        executed_at: '2025-12-31T23:59:00Z',
+      },
+      closingCashBalance: 50_000_000,
+      postShuCashBalance: 44_500_000,
+      closingLoanReceivable: 0,
+      closingStoreReceivable: 0,
+      closingMemberSavings: 40_000_000,
+      postShuMemberSavings: 40_000_000,
+      grossSales: 0,
+      cogs: 0,
+      grossProfit: 0,
+      goodsFinancingMargin: 0,
+      opex: 0,
+      netShuAmount: 10_000_000,
+      reserveFundAmount: 2_000_000,
+      memberBorrowerPool: 3_000_000,
+      memberDepositorPool: 2_500_000,
+      managementFundAmount: 1_000_000,
+      employeeFundAmount: 500_000,
+      socialFundAmount: 500_000,
+      educationFundAmount: 500_000,
+      otherFundAmount: 2_500_000,
+      memberShuTotal: 5_500_000,
+      jasaUsahaPool: 3_000_000,
+      jasaModalPool: 2_500_000,
+      totalDistributedToMembers: 5_500_000,
+      totalAllMembersSavings: 40_000_000,
+      totalAllMembersTransactions: 0,
+      memberRows: [],
+      memberSnapshotSource: {
+        source: 'monthly_member_summaries',
+        fiscalYear: 2025,
+        periodMonth: 12,
+        cutoffDate: '2025-12-31',
+      },
+    };
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        const c = createChain({ data: null, error: null });
-        c.insert = vi.fn((payload: any) => {
-          insertedClosings.push(payload);
-          const row = { id: 'closing-2026-uuid', ...payload, executed_at: '2026-12-31T23:59:00Z' };
-          return {
-            select: vi.fn(() => ({
-              single: vi.fn(async () => ({ data: row, error: null })),
-            })),
-          };
-        });
-        return c;
-      }
-      if (table === 'rat_shu_settings') {
-        const c = createChain({ data: null, error: null });
-        c.upsert = vi.fn((payload: any) => ({
-          select: vi.fn(() => ({
-            single: vi.fn(async () => ({ data: payload, error: null })),
-          })),
-        }));
-        return c;
-      }
-      if (table === 'shu_member_distributions') {
-        return {
-          insert: vi.fn(async (rows: any[]) => {
-            insertedDistributions.push(...rows);
-            return { data: rows, error: null };
-          }),
-        };
-      }
-      if (table === 'cash_flow') {
-        const c = createChain({
-          data: [
-            { id: 'cf-1', direction: 'in', amount: 20_000_000, category: 'penjualan_tunai', reference_id: 's-1', created_at: '2026-05-01T00:00:00Z' },
-          ],
-          error: null,
-        });
-        c.insert = vi.fn(async (payload: any) => {
-          insertedCashFlows.push(payload);
-          return { data: payload, error: null };
-        });
-        return c;
-      }
-      if (table === 'sales') {
-        return createChain({
-          data: [{ id: 's-1', member_id: 'm-1', total_amount: 20_000_000, paid_cash: 20_000_000, paid_credit: 0, sale_status: 'completed', created_at: '2026-05-01T00:00:00Z' }],
-          error: null,
-        });
-      }
-      if (table === 'sale_items') {
-        return createChain({ data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 10 }], error: null });
-      }
-      if (table === 'products') {
-        return createChain({ data: [{ id: 'p-1', buy_price: 1_000_000 }], error: null }); // COGS 10M -> Net SHU 10M
-      }
-      if (table === 'anggota') {
-        return createChain({
-          data: [{ id: 'm-1', nrp: '001', nama: 'Budi', status: 'aktif', membership_status: 'ACTIVE' }],
-          error: null,
-        });
-      }
-      if (table === 'member_deposits') {
-        return createChain({ data: [{ id: 'md-1', member_id: 'm-1', balance: 5_000_000 }], error: null });
-      }
-      if (table === 'audit_logs') {
-        return {
-          insert: vi.fn(async (payload: any) => {
-            insertedAudits.push(payload);
-            return { data: payload, error: null };
-          }),
-        };
-      }
-      return createChain({ data: [], error: null });
+    vi.mocked(apiFetch).mockResolvedValueOnce({ preview: closedPreview });
+
+    const preview = await computeYearEndPreview(2025, {
+      ...createDefaultRatSettings(2025),
+      payout_method: 'CREDIT_SAVINGS',
     });
+
+    expect(preview.isClosed).toBe(true);
+    expect(preview.postShuCashBalance).toBe(44_500_000);
+  });
+
+  it('executeYearEndClosing validates settings, posts to /api/year-end/close, and maps closingRecord', async () => {
+    await expect(
+      executeYearEndClosing(2026, { ...createDefaultRatSettings(2026), reserve_fund_pct: 99 })
+    ).rejects.toThrow(/harus tepat 100%/i);
+    expect(apiFetch).not.toHaveBeenCalled();
 
     const settings = createDefaultRatSettings(2026);
-    const result = await executeYearEndClosing(2026, settings, 'Keputusan RAT 2026');
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      result: {
+        closingRecord: {
+          id: 'closing-2026-uuid',
+          fiscal_year: 2026,
+          closing_date: '2026-12-31',
+          opening_next_year_date: '2027-01-01',
+          closing_cash_balance: 20_000_000,
+          closing_loan_receivable: 0,
+          closing_store_receivable: 0,
+          closing_member_savings: 5_000_000,
+          net_shu_amount: 10_000_000,
+          reserve_fund_amount: 2_000_000,
+          member_shu_total: 5_500_000,
+          other_fund_amount: 2_500_000,
+          payout_method: 'CASH_PAYOUT',
+          status: 'CLOSED',
+          executed_at: '2026-12-31T23:59:00Z',
+        },
+        distributionsCount: 1,
+        cashFlowInserted: true,
+        creditedSavingsCount: 0,
+        openingMarkerLogged: true,
+        preview: {} as YearEndClosingPreview,
+      },
+    });
 
+    const result = await executeYearEndClosing(2026, settings, 'Keputusan RAT 2026', {
+      offsetUnpaidStoreCredit: true,
+    });
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/year-end/close', {
+      method: 'POST',
+      body: JSON.stringify({
+        fiscalYear: 2026,
+        settings: {
+          ...settings,
+          shu_distribution_basis: 'ACCRUAL',
+        },
+        notes: 'Keputusan RAT 2026',
+        options: { offsetUnpaidStoreCredit: true },
+      }),
+    });
     expect(result.closingRecord.status).toBe('CLOSED');
-    expect(result.closingRecord.fiscal_year).toBe(2026);
-    expect(result.distributionsCount).toBe(1);
     expect(result.cashFlowInserted).toBe(true);
-    expect(result.creditedSavingsCount).toBe(0);
-    expect(result.openingMarkerLogged).toBe(true);
-
-    expect(insertedClosings).toHaveLength(1);
-    expect(insertedDistributions).toHaveLength(1);
-    expect(insertedDistributions[0].total_shu_received).toBe(5_500_000);
-
-    // Must use direction: 'out' (never type: 'out')
-    expect(insertedCashFlows).toHaveLength(1);
-    expect(insertedCashFlows[0].direction).toBe('out');
-    expect(insertedCashFlows[0].type).toBeUndefined();
-    expect(insertedCashFlows[0].category).toBe('PEMBAGIAN_SHU_RAT');
-    expect(insertedCashFlows[0].amount).toBe(5_500_000);
-    expect(insertedCashFlows[0].created_at).toBe('2026-12-31T23:59:00.000Z');
-
-    expect(insertedAudits).toHaveLength(1);
-    expect(insertedAudits[0].action).toBe('OPENING_BALANCE_NEW_YEAR');
-    expect(insertedAudits[0].new_data.opening_shu_amount).toBe(0);
-    expect(insertedAudits[0].new_data.opening_cash_balance).toBe(14_500_000);
+    expect(result.distributionsCount).toBe(1);
   });
 
-  it('executes 1-click closing with CREDIT_SAVINGS: inserts deposit_transactions without touching cash_flow', async () => {
-    const insertedCashFlows: any[] = [];
-    const insertedDepositTxs: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        const c = createChain({ data: null, error: null });
-        c.insert = vi.fn((payload: any) => ({
-          select: vi.fn(() => ({
-            single: vi.fn(async () => ({ data: { id: 'close-2026', ...payload }, error: null })),
-          })),
-        }));
-        return c;
-      }
-      if (table === 'rat_shu_settings') {
-        const c = createChain({ data: null, error: null });
-        c.upsert = vi.fn((payload: any) => ({
-          select: vi.fn(() => ({
-            single: vi.fn(async () => ({ data: payload, error: null })),
-          })),
-        }));
-        return c;
-      }
-      if (table === 'shu_member_distributions') {
-        return { insert: vi.fn(async () => ({ data: [], error: null })) };
-      }
-      if (table === 'cash_flow') {
-        const c = createChain({
-          data: [{ id: 'cf-1', direction: 'in', amount: 15_000_000, category: 'penjualan_tunai', reference_id: 's-1', created_at: '2026-05-01T00:00:00Z' }],
-          error: null,
-        });
-        c.insert = vi.fn(async (payload: any) => {
-          insertedCashFlows.push(payload);
-          return { data: payload, error: null };
-        });
-        return c;
-      }
-      if (table === 'sales') {
-        return createChain({
-          data: [{ id: 's-1', member_id: 'm-1', total_amount: 15_000_000, paid_cash: 15_000_000, paid_credit: 0, sale_status: 'completed', created_at: '2026-05-01T00:00:00Z' }],
-          error: null,
-        });
-      }
-      if (table === 'sale_items') {
-        return createChain({ data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 5 }], error: null });
-      }
-      if (table === 'products') {
-        return createChain({ data: [{ id: 'p-1', buy_price: 1_000_000 }], error: null }); // Net SHU 10M
-      }
-      if (table === 'anggota') {
-        return createChain({
-          data: [{ id: 'm-1', nrp: '001', nama: 'Budi', status: 'aktif', membership_status: 'ACTIVE' }],
-          error: null,
-        });
-      }
-      if (table === 'deposit_types') {
-        return createChain({
-          data: [{ id: 'dt-sb', code: 'SB', name: 'Simpanan Belanja', can_be_withdrawn: true, is_active: true }],
-          error: null,
-        });
-      }
-      if (table === 'member_deposits') {
-        const c = createChain({
-          data: [{ id: 'md-sb-1', member_id: 'm-1', deposit_type_id: 'dt-sb', balance: 2_000_000 }],
-          error: null,
-        });
-        c.update = vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) }));
-        return c;
-      }
-      if (table === 'deposit_transactions') {
-        const c = createChain({ data: [], error: null });
-        c.insert = vi.fn(async (rows: any[]) => {
-          insertedDepositTxs.push(...rows);
-          return { data: rows, error: null };
-        });
-        return c;
-      }
-      if (table === 'audit_logs') {
-        return { insert: vi.fn(async () => ({ error: null })) };
-      }
-      return createChain({ data: [], error: null });
-    });
-
-    const settings = {
-      ...createDefaultRatSettings(2026),
-      payout_method: 'CREDIT_SAVINGS' as const,
-      target_deposit_type_code: 'BELANJA',
-    };
-    const result = await executeYearEndClosing(2026, settings);
-
-    expect(result.cashFlowInserted).toBe(false);
-    expect(insertedCashFlows).toHaveLength(0);
-    expect(result.creditedSavingsCount).toBe(1);
-    expect(insertedDepositTxs).toHaveLength(1);
-    expect(insertedDepositTxs[0].member_deposit_id).toBe('md-sb-1');
-    expect(insertedDepositTxs[0].transaction_type).toBe('deposit');
-    expect(insertedDepositTxs[0].amount).toBe(5_500_000);
-    expect(insertedDepositTxs[0].for_year).toBe(2026);
-    expect(insertedDepositTxs[0].for_month).toBe(12);
-  });
-
-  it('prevents duplicate year-end execution if fiscal year is already CLOSED', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        return createChain({
-          data: {
-            id: 'existing-closing',
-            fiscal_year: 2026,
-            closing_date: '2026-12-31',
-            opening_next_year_date: '2027-01-01',
-            status: 'CLOSED',
-            payout_method: 'CASH_PAYOUT',
-          },
-          error: null,
-        });
-      }
-      return createChain({ data: null, error: null });
-    });
+  it('prevents duplicate year-end execution when API reports year is already CLOSED', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({
+        closing: {
+          id: 'existing-closing',
+          fiscal_year: 2026,
+          closing_date: '2026-12-31',
+          opening_next_year_date: '2027-01-01',
+          status: 'CLOSED',
+          payout_method: 'CASH_PAYOUT',
+        },
+      })
+      .mockRejectedValueOnce(new Error('Tahun buku 2026 sudah berstatus CLOSED'));
 
     const existing = await getFiscalYearClosing(2026);
+    expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/year-end?action=closing&year=2026');
     expect(existing?.status).toBe('CLOSED');
 
     await expect(
@@ -612,222 +433,90 @@ describe('yearEndClosingService — Preview & 1-Click Execution Integration', ()
     ).rejects.toThrow(/sudah berstatus CLOSED/i);
   });
 
-  it('prefers December monthly_member_summaries over partial months, excludes RESIGNED, and maps Jasa Modal + Jasa Usaha (ytd_shopping + ytd_loan_margin)', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'rat_shu_settings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'cash_flow') {
-        return createChain({
-          data: [
-            { id: 'cf-1', direction: 'in', amount: 50_000_000, category: 'SALDO_AWAL_SIMPANAN', created_at: '2026-01-01T00:00:00Z' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'sales') {
-        return createChain({
-          data: [
-            { id: 's-1', member_id: 'm-1', total_amount: 20_000_000, paid_cash: 20_000_000, paid_credit: 0, sale_status: 'completed', created_at: '2026-05-01T00:00:00Z' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'sale_items') {
-        return createChain({ data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 10 }], error: null });
-      }
-      if (table === 'products') {
-        return createChain({ data: [{ id: 'p-1', buy_price: 1_000_000 }], error: null }); // Net SHU 10M
-      }
-      if (table === 'anggota') {
-        return createChain({
-          data: [
-            { id: 'm-1', nrp: '001', nama: 'Budi Santoso', tanggal_lahir: '1985-04-12', status: 'aktif', membership_status: 'ACTIVE' },
-            { id: 'm-2', nrp: '002', nama: 'Ani Wijaya', tanggal_lahir: '1990-08-20', status: 'aktif', membership_status: 'ACTIVE' },
-            { id: 'm-3', nrp: '003', nama: 'Mantan Anggota', status: 'nonaktif', membership_status: 'RESIGNED' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'monthly_closings') {
-        return createChain({
-          data: [
-            { id: 'mc-10', fiscal_year: 2026, period_month: 10, cutoff_date: '2026-10-31', closing_cash_balance: 40_000_000 },
-            { id: 'mc-12', fiscal_year: 2026, period_month: 12, cutoff_date: '2026-12-31', closing_cash_balance: 50_000_000 },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'monthly_member_summaries') {
-        return createChain({
-          data: [
-            {
-              id: 'mms-10-1',
-              fiscal_year: 2026,
-              period_month: 10,
-              member_id: 'm-1',
-              member_nrp: '001',
-              member_name: 'Budi Santoso',
-              member_status: 'ACTIVE',
-              closing_savings_total: 10_000_000,
-              ytd_shopping: 1_000_000,
-              ytd_loan_margin: 500_000,
-            },
-            {
-              id: 'mms-12-1',
-              fiscal_year: 2026,
-              period_month: 12,
-              member_id: 'm-1',
-              member_nrp: '001',
-              member_name: 'Budi Santoso',
-              member_status: 'ACTIVE',
-              closing_savings_total: 30_000_000,
-              ytd_shopping: 6_000_000,
-              ytd_loan_margin: 2_000_000,
-            },
-            {
-              id: 'mms-12-2',
-              fiscal_year: 2026,
-              period_month: 12,
-              member_id: 'm-2',
-              member_nrp: '002',
-              member_name: 'Ani Wijaya',
-              member_status: 'ACTIVE',
-              closing_savings_total: 10_000_000,
-              ytd_shopping: 1_500_000,
-              ytd_loan_margin: 500_000,
-            },
-            {
-              id: 'mms-12-3',
-              fiscal_year: 2026,
-              period_month: 12,
-              member_id: 'm-3',
-              member_nrp: '003',
-              member_name: 'Mantan Anggota',
-              member_status: 'RESIGNED',
-              closing_savings_total: 5_000_000,
-              ytd_shopping: 4_000_000,
-              ytd_loan_margin: 1_000_000,
-            },
-          ],
-          error: null,
-        });
-      }
-      return createChain({ data: [], error: null });
+  it('loads/saves RAT settings, history, and prior year adjustments via /api/year-end', async () => {
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Not found'));
+    const fallbackSettings = await getOrInitYearEndSettings(2026);
+    expect(fallbackSettings).toEqual(createDefaultRatSettings(2026));
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      settings: {
+        fiscal_year: 2026,
+        reserve_fund_pct: 25,
+        member_borrower_pct: 30,
+        member_depositor_pct: 20,
+        management_fund_pct: 10,
+        employee_fund_pct: 5,
+        social_fund_pct: 5,
+        education_fund_pct: 5,
+        payout_method: 'CREDIT_SAVINGS',
+        target_deposit_type_code: 'BELANJA',
+        shu_distribution_basis: 'REALIZED_CASH',
+      },
     });
+    const loaded = await getOrInitYearEndSettings(2026);
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/year-end?action=settings&year=2026');
+    expect(loaded.member_shu_pct).toBe(50);
+    expect(loaded.other_fund_pct).toBe(25);
+    expect(loaded.payout_method).toBe('CREDIT_SAVINGS');
+    expect(loaded.shu_distribution_basis).toBe('REALIZED_CASH');
 
-    const preview = await computeYearEndPreview(2026);
-
-    expect(preview.memberSnapshotSource).toEqual({
-      source: 'monthly_member_summaries',
-      fiscalYear: 2026,
-      periodMonth: 12,
-      cutoffDate: '2026-12-31',
+    vi.mocked(apiFetch).mockResolvedValueOnce({ settings: loaded });
+    const saved = await saveYearEndSettings(loaded);
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/year-end', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'save_settings', settings: loaded }),
     });
-    expect(preview.memberRows).toHaveLength(2);
-    expect(preview.memberRows.find((r) => r.memberId === 'm-3')).toBeUndefined();
+    expect(saved.member_business_pct).toBe(60);
 
-    const budi = preview.memberRows.find((r) => r.memberId === 'm-1')!;
-    const ani = preview.memberRows.find((r) => r.memberId === 'm-2')!;
-    expect(budi.tanggal_lahir).toBe('1985-04-12');
-    expect(budi.totalSavingsContribution).toBe(30_000_000);
-    expect(budi.totalTransactionContribution).toBe(8_000_000); // 6M + 2M
-    expect(ani.totalSavingsContribution).toBe(10_000_000);
-    expect(ani.totalTransactionContribution).toBe(2_000_000); // 1.5M + 0.5M
-    expect(preview.totalAllMembersSavings).toBe(40_000_000);
-    expect(preview.totalAllMembersTransactions).toBe(10_000_000);
-  });
-
-  it('uses latest partial-year monthly_member_summaries (e.g. October) when December is not yet approved', async () => {
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'fiscal_year_closings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'rat_shu_settings') {
-        return createChain({ data: null, error: null });
-      }
-      if (table === 'anggota') {
-        return createChain({
-          data: [
-            { id: 'm-1', nrp: '001', nama: 'Budi Santoso', status: 'aktif', membership_status: 'ACTIVE' },
-            { id: 'm-2', nrp: '002', nama: 'Ani Wijaya', status: 'aktif', membership_status: 'ACTIVE' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'monthly_closings') {
-        return createChain({
-          data: [
-            { id: 'mc-8', fiscal_year: 2026, period_month: 8, cutoff_date: '2026-08-31' },
-            { id: 'mc-10', fiscal_year: 2026, period_month: 10, cutoff_date: '2026-10-31' },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'monthly_member_summaries') {
-        return createChain({
-          data: [
-            {
-              id: 'mms-8-1',
-              fiscal_year: 2026,
-              period_month: 8,
-              member_id: 'm-1',
-              member_nrp: '001',
-              member_name: 'Budi Santoso',
-              member_status: 'ACTIVE',
-              closing_savings_total: 12_000_000,
-              ytd_shopping: 2_000_000,
-              ytd_loan_margin: 300_000,
-            },
-            {
-              id: 'mms-10-1',
-              fiscal_year: 2026,
-              period_month: 10,
-              member_id: 'm-1',
-              member_nrp: '001',
-              member_name: 'Budi Santoso',
-              member_status: 'ACTIVE',
-              closing_savings_total: 22_000_000,
-              ytd_shopping: 4_500_000,
-              ytd_loan_margin: 750_000,
-            },
-            {
-              id: 'mms-10-2',
-              fiscal_year: 2026,
-              period_month: 10,
-              member_id: 'm-2',
-              member_nrp: '002',
-              member_name: 'Ani Wijaya',
-              member_status: 'ACTIVE',
-              closing_savings_total: 18_000_000,
-              ytd_shopping: 3_000_000,
-              ytd_loan_margin: 250_000,
-            },
-          ],
-          error: null,
-        });
-      }
-      return createChain({ data: [], error: null });
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      closings: [{ id: 'c-2025', fiscal_year: 2025, status: 'CLOSED', payout_method: 'CASH_PAYOUT' }],
     });
+    const history = await getFiscalYearClosingsHistory();
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/year-end?action=history');
+    expect(history).toHaveLength(1);
 
-    const preview = await computeYearEndPreview(2026);
-
-    expect(preview.memberSnapshotSource).toEqual({
-      source: 'monthly_member_summaries',
-      fiscalYear: 2026,
-      periodMonth: 10,
-      cutoffDate: '2026-10-31',
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      adjustments: [{ id: 'adj-1', closed_fiscal_year: 2025, amount: '150000' }],
     });
-    expect(preview.memberRows).toHaveLength(2);
-    const budi = preview.memberRows.find((r) => r.memberId === 'm-1')!;
-    const ani = preview.memberRows.find((r) => r.memberId === 'm-2')!;
-    expect(budi.totalSavingsContribution).toBe(22_000_000);
-    expect(budi.totalTransactionContribution).toBe(5_250_000);
-    expect(ani.totalSavingsContribution).toBe(18_000_000);
-    expect(ani.totalTransactionContribution).toBe(3_250_000);
+    const adjustments = await getPriorYearAdjustments(2025);
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/year-end?action=adjustments&year=2025');
+    expect(adjustments[0].amount).toBe(150000);
+
+    await expect(
+      recordPriorYearAdjustment({
+        closedFiscalYear: 2025,
+        adjustmentTarget: 'MEMBER_SAVINGS',
+        direction: 'INCREASE',
+        amount: 50000,
+        referenceNo: 'BA-01',
+        reason: 'Koreksi',
+      })
+    ).rejects.toThrow(/Anggota wajib dipilih/i);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      adjustment: { id: 'adj-2', closed_fiscal_year: 2025, amount: 250000 },
+    });
+    const adj = await recordPriorYearAdjustment({
+      closedFiscalYear: 2025,
+      adjustmentTarget: 'CASH_VAULT',
+      direction: 'INCREASE',
+      amount: 250000,
+      referenceNo: ' BA-02 ',
+      reason: ' Selisih kas ',
+    });
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/year-end', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'prior_adjustment',
+        closedFiscalYear: 2025,
+        adjustmentTarget: 'CASH_VAULT',
+        direction: 'INCREASE',
+        amount: 250000,
+        referenceNo: 'BA-02',
+        reason: 'Selisih kas',
+      }),
+    });
+    expect(adj.amount).toBe(250000);
   });
 });
 
@@ -906,43 +595,19 @@ describe('yearEndClosingService — SHU Liquidity Breakdown (Store Credit Deferr
     expect(paidOff.activeDebtorCount).toBe(0);
   });
 
-  it('fetches and calculates getAnnualShuLiquidityBreakdown from Supabase tables', async () => {
-    const fromMock = supabase.from as unknown as ReturnType<typeof vi.fn>;
-    fromMock.mockImplementation((table: string) => {
-      if (table === 'sales') {
-        return createChain({
-          data: [
-            {
-              id: 's-1',
-              member_id: 'm-1',
-              total_amount: 18_000,
-              paid_credit: 18_000,
-              sale_status: 'completed',
-              transaction_date: '2026-08-12',
-            },
-          ],
-          error: null,
-        });
-      }
-      if (table === 'sale_items') {
-        return createChain({
-          data: [{ sale_id: 's-1', product_id: 'p-1', quantity: 1 }],
-          error: null,
-        });
-      }
-      if (table === 'products') {
-        return createChain({
-          data: [{ id: 'p-1', buy_price: 16_050 }],
-          error: null,
-        });
-      }
-      if (table === 'store_credit_payments') {
-        return createChain({ data: [], error: null });
-      }
-      return createChain({ data: [], error: null });
+  it('fetches getAnnualShuLiquidityBreakdown from /api/year-end?action=liquidity', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      liquidity: {
+        fiscalYear: 2026,
+        unpaidStoreCreditBalance: 18_000,
+        deferredStoreCreditMargin: 1_950,
+        activeStoreCreditCount: 1,
+        activeDebtorCount: 1,
+      },
     });
 
     const breakdown = await getAnnualShuLiquidityBreakdown(2026);
+    expect(apiFetch).toHaveBeenCalledWith('/api/year-end?action=liquidity&year=2026');
     expect(breakdown).toEqual({
       fiscalYear: 2026,
       unpaidStoreCreditBalance: 18_000,

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ExcelJS from 'exceljs';
 import {
   fetchMembersSalaryAndAccounts,
+  fetchMemberSalaryData,
   confirmSalaryReconciliation,
   applySalaryReconciliation,
   parseSalaryReconciliationFile,
@@ -12,29 +13,20 @@ import {
   MemberSalaryAccountItem,
   SalaryImportProgress,
 } from './salaryImportService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => {
-  return {
-    supabase: {
-      from: vi.fn(),
-      rpc: vi.fn(),
-      auth: {
-        getUser: vi.fn(),
-      },
-    },
-  };
-});
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
 
 describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  describe('fetchMembersSalaryAndAccounts', () => {
-    it('memuat seluruh anggota dengan paginasi loop (>1.000 anggota) tanpa terpotong di 1.000', async () => {
-      // Mock page 1 (1.000 anggota) dan page 2 (300 anggota)
-      const page1 = Array.from({ length: 1000 }, (_, i) => ({
+  describe('fetchMembersSalaryAndAccounts & fetchMemberSalaryData', () => {
+    it('memuat seluruh anggota (>1.000 anggota) dari GET /api/members tanpa terpotong di 1.000', async () => {
+      const members = Array.from({ length: 1300 }, (_, i) => ({
         id: `mem-${i + 1}`,
         nrp: `NRP-${i + 1}`,
         nama: `Anggota ${i + 1}`,
@@ -46,46 +38,16 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         membership_status: 'ACTIVE',
       }));
 
-      const page2 = Array.from({ length: 300 }, (_, i) => ({
-        id: `mem-${1000 + i + 1}`,
-        nrp: `NRP-${1000 + i + 1}`,
-        nama: `Anggota ${1000 + i + 1}`,
-        tanggal_lahir: '1981-09-18',
-        bank_account_number: `ACC-${1000 + i + 1}`,
-        take_home_pay: 6000000,
-        master_thp: 6000000,
-        status: 'aktif',
-        membership_status: 'ACTIVE',
-      }));
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockImplementation((from: number, to: number) => {
-                  if (from === 0) {
-                    return Promise.resolve({ data: page1, error: null });
-                  }
-                  if (from === 1000) {
-                    return Promise.resolve({ data: page2, error: null });
-                  }
-                  return Promise.resolve({ data: [], error: null });
-                }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ members });
 
       const result = await fetchMembersSalaryAndAccounts();
+      expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
       expect(result).toHaveLength(1300);
       expect(result[0].nrp).toBe('NRP-1');
       expect(result[1299].nrp).toBe('NRP-1300');
     });
 
-    it('memuat data dalam 1 batch jika jumlah data kurang dari 1.000', async () => {
+    it('memuat data dalam 1 batch jika jumlah data kurang dari 1.000 via fetchMemberSalaryData & fetchMembersSalaryAndAccounts', async () => {
       const sampleData: MemberSalaryAccountItem[] = [
         {
           id: 'mem-1',
@@ -99,118 +61,77 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         },
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockResolvedValue({ data: sampleData, error: null }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+      vi.mocked(apiFetch).mockResolvedValue({ members: sampleData });
 
       const result = await fetchMembersSalaryAndAccounts();
       expect(result).toHaveLength(1);
       expect(result[0].nama).toBe('Budi Santoso');
+
+      const salaryData = await fetchMemberSalaryData();
+      expect(salaryData).toHaveLength(1);
+      expect(salaryData[0].nrp).toBe('111111');
     });
 
-    it('mengembalikan array kosong jika tabel kosong', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockResolvedValue({ data: [], error: null }),
-              }),
-            }),
-          };
-        }
-        return {};
+    it('mengembalikan array kosong jika daftar anggota kosong', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ members: [] });
+
+      const result = await fetchMembersSalaryAndAccounts();
+      expect(result).toEqual([]);
+    });
+
+    it('menangani fallback error (42P01 / network) dengan mengembalikan array kosong', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce({
+        code: '42P01',
+        message: 'relation "anggota" does not exist',
       });
 
       const result = await fetchMembersSalaryAndAccounts();
       expect(result).toEqual([]);
     });
 
-    it('menangani fallback error (tabel belum ada 42P01 / network) dengan mengembalikan array kosong', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockResolvedValue({
-                  data: null,
-                  error: { code: '42P01', message: 'relation "anggota" does not exist' },
-                }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
+    it('melempar error jika terjadi error fatal non-fallback', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Unique violation'));
 
-      const result = await fetchMembersSalaryAndAccounts();
-      expect(result).toEqual([]);
-    });
-
-    it('melempar error jika terjadi database error fatal non-fallback', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                range: vi.fn().mockResolvedValue({
-                  data: null,
-                  error: { code: '23505', message: 'Unique violation' },
-                }),
-              }),
-            }),
-          };
-        }
-        return {};
-      });
-
-      await expect(fetchMembersSalaryAndAccounts()).rejects.toThrow(
-        /Gagal mengambil data gaji dan rekening anggota/
-      );
+      await expect(fetchMembersSalaryAndAccounts()).rejects.toThrow('Unique violation');
     });
   });
 
   describe('confirmSalaryReconciliation', () => {
-    it('memanggil rpc batch_update_salary_reconciliation dengan payload dan user id admin', async () => {
-      (supabase.auth.getUser as any).mockResolvedValue({
-        data: { user: { id: 'admin-uuid-123' } },
-      });
-      (supabase.rpc as any).mockResolvedValue({ error: null });
+    it('memanggil POST /api/members/batch dengan action update_salary dan payload terpetakan', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, updatedCount: 1 });
 
       const payload = [
         {
           nrp: '123456',
           take_home_pay: 5000000,
+          angsuran_lain_lain: 250000,
           final_account_number: '987654321',
         },
       ];
 
       const success = await confirmSalaryReconciliation(payload);
       expect(success).toBe(true);
-      expect(supabase.rpc).toHaveBeenCalledWith('batch_update_salary_reconciliation', {
-        payload,
-        admin_id: 'admin-uuid-123',
+      expect(apiFetch).toHaveBeenCalledWith('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_salary',
+          items: [
+            {
+              nrp: '123456',
+              master_thp: 5000000,
+              take_home_pay: 5000000,
+              angsuran_lain_lain: 250000,
+              bank_account_number: '987654321',
+            },
+          ],
+        }),
       });
     });
 
-    it('melempar error jika rpc mengembalikan error', async () => {
-      (supabase.auth.getUser as any).mockResolvedValue({
-        data: { user: null },
-      });
-      (supabase.rpc as any).mockResolvedValue({
-        error: new Error('RPC execution failed'),
-      });
+    it('melempar error jika endpoint mengembalikan error', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Batch update failed'));
 
-      await expect(confirmSalaryReconciliation([])).rejects.toThrow('RPC execution failed');
+      await expect(confirmSalaryReconciliation([])).rejects.toThrow('Batch update failed');
     });
   });
 
@@ -237,15 +158,8 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
   });
 
   describe('applySalaryReconciliation', () => {
-    it('mengupdate take_home_pay, master_thp, salary, dan bank_account_number ke tabel anggota', async () => {
-      const mockEq = vi.fn().mockResolvedValue({ error: null });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
+    it('mengirim master_thp, take_home_pay, angsuran_lain_lain, dan bank_account_number via POST /api/members/batch', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, updatedCount: 2 });
 
       const previewRows = [
         {
@@ -256,6 +170,7 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         {
           nrp: '67890',
           take_home_pay: 4500000,
+          angsuran_lain_lain: 'Rp 1.000.000',
           bank_account_number: '123456789',
         },
       ];
@@ -263,218 +178,61 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       const success = await applySalaryReconciliation(previewRows);
       expect(success).toBe(true);
 
-      expect(supabase.from).toHaveBeenCalledWith('anggota');
-      expect(mockUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          take_home_pay: 5000000,
-          master_thp: 5000000,
-          salary: 5000000,
-          bank_account_number: '987654321',
-        })
-      );
-      // Memastikan updated_at tidak disertakan agar tidak memicu schema cache error
-      expect(mockUpdate).not.toHaveBeenCalledWith(
-        expect.objectContaining({
-          updated_at: expect.anything(),
-        })
-      );
-      expect(mockEq).toHaveBeenCalledWith('nrp', '12345');
-      expect(mockEq).toHaveBeenCalledWith('nrp', '67890');
+      expect(apiFetch).toHaveBeenCalledWith('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_salary',
+          items: [
+            {
+              nrp: '12345',
+              master_thp: 5000000,
+              take_home_pay: 5000000,
+              bank_account_number: '987654321',
+            },
+            {
+              nrp: '67890',
+              master_thp: 4500000,
+              take_home_pay: 4500000,
+              angsuran_lain_lain: 1000000,
+              bank_account_number: '123456789',
+            },
+          ],
+        }),
+      });
     });
 
-    it('melanjutkan proses baris anggota lain saat salah satu NRP gagal dan melaporkan semua NRP yang gagal', async () => {
-      const mockEq = vi.fn().mockImplementation((col: string, val: string) => {
-        if (val === '11111') {
-          return Promise.resolve({
-            error: { message: "Could not find the 'updated_at' column of 'anggota' in the schema cache" },
-          });
-        }
-        return Promise.resolve({ error: null });
-      });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
+    it('melanjutkan proses chunk berikutnya saat salah satu chunk gagal dan melaporkan semua error', async () => {
+      vi.mocked(apiFetch)
+        .mockRejectedValueOnce(new Error('Chunk 1 failed'))
+        .mockResolvedValueOnce({ success: true, updatedCount: 1 });
 
       const previewRows = [
-        { nrp: '11111', thp: 5000000 },
+        ...Array.from({ length: 20 }, (_, i) => ({ nrp: String(10000 + i), thp: 5000000 })),
         { nrp: '22222', thp: 6000000 },
       ];
 
-      await expect(applySalaryReconciliation(previewRows)).rejects.toThrow(
-        /Gagal update NRP 11111/
-      );
-      // Pastikan NRP 22222 tetap dieksekusi meskipun baris pertama gagal
-      expect(mockEq).toHaveBeenCalledWith('nrp', '22222');
+      await expect(applySalaryReconciliation(previewRows)).rejects.toThrow('Chunk 1 failed');
+      expect(apiFetch).toHaveBeenCalledTimes(2);
     });
 
-    it('melakukan retry tanpa kolom salary jika kolom salary tidak ada di skema database', async () => {
-      let callCount = 0;
-      const mockEq = vi.fn().mockImplementation(() => {
-        callCount++;
-        if (callCount === 1) {
-          return Promise.resolve({
-            error: { message: 'column "salary" of relation "anggota" does not exist' },
-          });
-        }
-        return Promise.resolve({ error: null });
-      });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
+    it('melempar error jika server mengembalikan errors array dalam payload respons', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: false,
+        updatedCount: 0,
+        errors: ['NRP 11111 tidak ditemukan'],
       });
 
-      const previewRows = [
-        {
-          nrp: '99999',
-          thp: 7500000,
-          rekening_baru: '555666777',
-        },
-      ];
-
-      const success = await applySalaryReconciliation(previewRows);
-      expect(success).toBe(true);
-      expect(mockUpdate).toHaveBeenCalledTimes(2);
-      // Panggilan kedua tidak menyertakan salary
-      expect(mockUpdate).toHaveBeenLastCalledWith(
-        expect.not.objectContaining({
-          salary: expect.anything(),
-        })
-      );
+      await expect(
+        applySalaryReconciliation([{ nrp: '11111', thp: 5000000 }])
+      ).rejects.toThrow('NRP 11111 tidak ditemukan');
     });
 
-    it('melempar error jika database gagal mengupdate baris anggota', async () => {
-      const mockEq = vi.fn().mockResolvedValue({
-        error: { message: 'Network connection lost' },
-      });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
+    it('melempar error jika panggilan API gagal (network connection lost)', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Network connection lost'));
 
-      const previewRows = [
-        {
-          nrp: '11111',
-          thp: 5000000,
-        },
-      ];
-
-      await expect(applySalaryReconciliation(previewRows)).rejects.toThrow(
-        /Gagal update NRP 11111: Network connection lost/
-      );
-    });
-
-    it('mengupdate gaji_pokok dan angsuran_lain_lain ke tabel anggota serta mendukung fallback jika kolom angsuran_lain_lain belum ada', async () => {
-      const mockEq = vi.fn().mockResolvedValue({ error: null });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
-
-      const previewRows = [
-        {
-          nrp: '95168420',
-          gaji_pokok: 6000000,
-          angsuran_lain_lain: 'Rp 1.000.000',
-          rekening_baru: '1122334455',
-        },
-      ];
-
-      const success = await applySalaryReconciliation(previewRows);
-      expect(success).toBe(true);
-      expect(mockUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          master_thp: 6000000,
-          take_home_pay: 6000000,
-          salary: 6000000,
-          angsuran_lain_lain: 1000000,
-          bank_account_number: '1122334455',
-        })
-      );
-      expect(mockEq).toHaveBeenCalledWith('nrp', '95168420');
-    });
-
-    it('melakukan retry tanpa angsuran_lain_lain jika kolom belum ada di database', async () => {
-      let callCount = 0;
-      const mockEq = vi.fn().mockImplementation(() => {
-        callCount++;
-        if (callCount === 1) {
-          return Promise.resolve({
-            error: { message: 'column "angsuran_lain_lain" of relation "anggota" does not exist' },
-          });
-        }
-        return Promise.resolve({ error: null });
-      });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
-
-      const success = await applySalaryReconciliation([
-        { nrp: '95168420', gaji_pokok: 6000000, angsuran_lain_lain: 1000000 },
-      ]);
-      expect(success).toBe(true);
-      expect(mockUpdate).toHaveBeenCalledTimes(2);
-      expect(mockUpdate).toHaveBeenLastCalledWith(
-        expect.not.objectContaining({
-          angsuran_lain_lain: expect.anything(),
-        })
-      );
-    });
-
-    it('mencatat log pembaruan bulanan IMPORT_GAJI_BULANAN ke public.audit_logs setelah berhasil update anggota', async () => {
-      const mockEq = vi.fn().mockResolvedValue({ error: null });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      const mockAuditInsert = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.auth.getUser as any).mockResolvedValue({
-        data: { user: { id: 'admin-123' } },
-      });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        if (table === 'audit_logs') {
-          return { insert: mockAuditInsert };
-        }
-        return {};
-      });
-
-      const success = await applySalaryReconciliation([
-        { nrp: '95168420', gaji_pokok: 6500000, angsuran_lain_lain: 750000 },
-        { nrp: '11223344', gaji_pokok: 5000000, angsuran_lain_lain: 0 },
-      ]);
-
-      expect(success).toBe(true);
-      expect(mockAuditInsert).toHaveBeenCalledTimes(1);
-      expect(mockAuditInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          table_name: 'anggota',
-          action: 'IMPORT_GAJI_BULANAN',
-          record_id: 'BATCH',
-          performed_by: 'admin-123',
-          new_data: expect.objectContaining({
-            updated_count: 2,
-            total_rows: 2,
-          }),
-        })
-      );
+      await expect(
+        applySalaryReconciliation([{ nrp: '11111', thp: 5000000 }])
+      ).rejects.toThrow('Network connection lost');
     });
   });
 
@@ -535,9 +293,9 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       expect(row3.getCell(6).value).toBe(0);
     });
 
-    it('mengambil anggota aktif urut nama ASC dan mengunduh file Template_Rekonsiliasi_YYYY-MM-DD.xlsx', async () => {
-      const mockOrder = vi.fn().mockResolvedValue({
-        data: [
+    it('mengambil anggota aktif dari GET /api/members?status=aktif dan mengunduh file Template_Rekonsiliasi_YYYY-MM-DD.xlsx', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        members: [
           {
             id: 'm-1',
             nomor_referensi: 'REF-001',
@@ -549,15 +307,6 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
             angsuran_lain_lain: 500000,
           },
         ],
-        error: null,
-      });
-      const mockEq = vi.fn().mockReturnValue({ order: mockOrder });
-      const mockSelect = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { select: mockSelect };
-        }
-        return {};
       });
 
       const originalWindow = (globalThis as any).window;
@@ -588,11 +337,7 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       try {
         const result = await downloadSalaryReconciliationTemplate();
         expect(result).toBe(true);
-        expect(mockSelect).toHaveBeenCalledWith(
-          'id, nomor_referensi, nrp, nama, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain'
-        );
-        expect(mockEq).toHaveBeenCalledWith('status', 'aktif');
-        expect(mockOrder).toHaveBeenCalledWith('nama', { ascending: true });
+        expect(apiFetch).toHaveBeenCalledWith('/api/members?status=aktif', { method: 'GET' });
 
         const today = new Date().toISOString().split('T')[0];
         expect(setAttributeMock).toHaveBeenCalledWith(
@@ -609,18 +354,8 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
 
   describe('parseSalaryReconciliationFile', () => {
     it('memparsing template 6 kolom dengan nomor_referensi di paling kiri dan mempertahankan kompatibilitas 5 kolom', async () => {
-      const mockIn = vi.fn().mockResolvedValue({
-        data: [
-          { nrp: '95168420', nama: 'Agus Susanto', bank_account_number: '123456' },
-        ],
-        error: null,
-      });
-      const mockSelect = vi.fn().mockReturnValue({ in: mockIn });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { select: mockSelect };
-        }
-        return {};
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        members: [{ nrp: '95168420', nama: 'Agus Susanto', bank_account_number: '123456' }],
       });
 
       const wb6 = new ExcelJS.Workbook();
@@ -631,6 +366,7 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       const file6 = { arrayBuffer: async () => buf6 } as unknown as File;
 
       const res6 = await parseSalaryReconciliationFile(file6);
+      expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
       expect(res6).toHaveLength(1);
       expect(res6[0]).toMatchObject({
         nomor_referensi: '009911',
@@ -643,18 +379,8 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
     });
 
     it('memparsing template 5 kolom (Gaji Pokok & Angsuran Lain-lain) dan mendukung fallback header lama Take Home Pay (THP)', async () => {
-      const mockIn = vi.fn().mockResolvedValue({
-        data: [
-          { nrp: '95168420', nama: 'Agus Susanto', bank_account_number: '123456' },
-        ],
-        error: null,
-      });
-      const mockSelect = vi.fn().mockReturnValue({ in: mockIn });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { select: mockSelect };
-        }
-        return {};
+      vi.mocked(apiFetch).mockResolvedValue({
+        members: [{ nrp: '95168420', nama: 'Agus Susanto', bank_account_number: '123456' }],
       });
 
       // 1. File format 5 kolom baru
@@ -713,24 +439,11 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
     });
 
     it('mencocokkan NRP numerik 99999999, NRP nol di depan (00050543), serta header Gaji Pokok (Rp) & Angsuran Lain-lain (Rp)', async () => {
-      const dbMembers = [
-        { nrp: '99999999', nama: 'anggota tes 1', bank_account_number: '112233' },
-        { nrp: '00050543', nama: 'Anggota Nol Depan', bank_account_number: '445566' },
-      ];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockImplementation((_col: string, nrps: string[]) => {
-                const matched = dbMembers.filter((m) => nrps.includes(m.nrp));
-                return Promise.resolve({ data: matched, error: null });
-              }),
-              range: vi.fn().mockResolvedValue({ data: dbMembers, error: null }),
-            }),
-          };
-        }
-        return {};
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        members: [
+          { nrp: '99999999', nama: 'anggota tes 1', bank_account_number: '112233' },
+          { nrp: '00050543', nama: 'Anggota Nol Depan', bank_account_number: '445566' },
+        ],
       });
 
       const wb = new ExcelJS.Workbook();
@@ -760,54 +473,13 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
     });
   });
 
-  describe('resolveMemberSalary & multi-column retry in applySalaryReconciliation', () => {
+  describe('resolveMemberSalary', () => {
     it('resolveMemberSalary menangani kombinasi master_thp, take_home_pay, string terformat, dan 0', () => {
       expect(resolveMemberSalary({ master_thp: 4000000, take_home_pay: 0 })).toBe(4000000);
       expect(resolveMemberSalary({ master_thp: 0, take_home_pay: 4500000 })).toBe(4500000);
       expect(resolveMemberSalary({ master_thp: 'Rp 4.000.000', take_home_pay: 0 })).toBe(4000000);
       expect(resolveMemberSalary({ master_thp: 0, take_home_pay: 0, salary: 0 })).toBe(0);
       expect(resolveMemberSalary(null)).toBe(0);
-    });
-
-    it('applySalaryReconciliation melakukan retry berulang saat salary DAN angsuran_lain_lain keduanya tidak ada di DB', async () => {
-      let callCount = 0;
-      const mockEq = vi.fn().mockImplementation(() => {
-        callCount += 1;
-        if (callCount === 1) {
-          return Promise.resolve({
-            error: { message: 'column "salary" of relation "anggota" does not exist' },
-          });
-        }
-        if (callCount === 2) {
-          return Promise.resolve({
-            error: { message: 'column "angsuran_lain_lain" of relation "anggota" does not exist' },
-          });
-        }
-        return Promise.resolve({ error: null });
-      });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
-
-      const ok = await applySalaryReconciliation([
-        {
-          nrp: '99999999',
-          gaji_pokok: 4000000,
-          angsuran_lain_lain: 200000,
-        },
-      ]);
-
-      expect(ok).toBe(true);
-      expect(mockUpdate).toHaveBeenCalledTimes(3);
-      expect(mockUpdate).toHaveBeenLastCalledWith({
-        master_thp: 4000000,
-        take_home_pay: 4000000,
-      });
-      expect(mockEq).toHaveBeenCalledWith('nrp', '99999999');
     });
   });
 
@@ -819,17 +491,7 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         bank_account_number: `REK-${idx + 1}`,
       }));
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: dbMembers, error: null }),
-              range: vi.fn().mockResolvedValue({ data: dbMembers, error: null }),
-            }),
-          };
-        }
-        return {};
-      });
+      vi.mocked(apiFetch).mockResolvedValueOnce({ members: dbMembers });
 
       const wb = new ExcelJS.Workbook();
       const ws = wb.addWorksheet('Template Rekonsiliasi');
@@ -864,15 +526,8 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       });
     });
 
-    it('applySalaryReconciliation memanggil onProgress per baris, melewati NOT_FOUND ke skippedCount, dan tetap mengembalikan true', async () => {
-      const mockEq = vi.fn().mockResolvedValue({ error: null });
-      const mockUpdate = vi.fn().mockReturnValue({ eq: mockEq });
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'anggota') {
-          return { update: mockUpdate };
-        }
-        return {};
-      });
+    it('applySalaryReconciliation memanggil onProgress per chunk, melewati NOT_FOUND ke skippedCount, dan mengembalikan true', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, updatedCount: 1 });
 
       const progressUpdates: SalaryImportProgress[] = [];
       const ok = await applySalaryReconciliation(
@@ -902,9 +557,23 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
       );
 
       expect(ok).toBe(true);
-      expect(mockEq).toHaveBeenCalledTimes(1);
-      expect(mockEq).toHaveBeenCalledWith('nrp', '10001');
-      expect(progressUpdates).toHaveLength(3);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_salary',
+          items: [
+            {
+              nrp: '10001',
+              master_thp: 5500000,
+              take_home_pay: 5500000,
+              angsuran_lain_lain: 200000,
+              bank_account_number: '111222',
+            },
+          ],
+        }),
+      });
+      expect(progressUpdates).toHaveLength(2);
       expect(progressUpdates[0]).toMatchObject({
         processed: 0,
         total: 2,
@@ -912,13 +581,6 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         skippedCount: 0,
       });
       expect(progressUpdates[1]).toMatchObject({
-        processed: 1,
-        total: 2,
-        updatedCount: 1,
-        skippedCount: 0,
-        currentLabel: 'Budi (NRP: 10001)',
-      });
-      expect(progressUpdates[2]).toMatchObject({
         processed: 2,
         total: 2,
         updatedCount: 1,
