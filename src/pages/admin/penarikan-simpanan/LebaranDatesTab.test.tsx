@@ -3,13 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import LebaranDatesTab from './LebaranDatesTab';
 
-// Mock Supabase
-vi.mock('../../../lib/supabaseClient', () => ({
-  supabase: {
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'admin-001' } }, error: null })
-    }
-  }
+vi.mock('../../../services/bulkWithdrawalService', () => ({
+  bulkWithdrawalService: {
+    getLebaranDisbursementCycles: vi.fn().mockResolvedValue([]),
+    getCycleRecipients: vi.fn().mockResolvedValue([]),
+  },
+  resolveCycleEffectiveDate: (cycle?: { cut_off_date?: string; disbursement_date?: string } | null) =>
+    cycle?.cut_off_date || cycle?.disbursement_date || null,
+  formatCycleDisplayDate: (cycle?: { cut_off_date?: string; disbursement_date?: string } | null) =>
+    cycle?.cut_off_date || cycle?.disbursement_date ? '10 April 2024' : '-',
 }));
 
 describe('LebaranDatesTab Component', () => {
