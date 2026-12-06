@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { getProductCategories } from './koperasiService';
 
 /**
@@ -112,18 +112,13 @@ export async function parseCategoryUpload(file: File): Promise<ParseResult> {
 }
 
 /**
- * 3. Batch insert new categories using Supabase
+ * 3. Batch insert new categories via D1 API
  */
 export async function batchInsertCategories(categories: string[]) {
   if (categories.length === 0) return;
 
-  const payload = categories.map(name => ({ name }));
-
-  const { error } = await supabase
-    .from('product_categories')
-    .insert(payload);
-
-  if (error) {
-    throw new Error(`Gagal menyimpan kategori batch: ${error.message}`);
-  }
+  await apiFetch('/api/products/categories', {
+    method: 'POST',
+    body: JSON.stringify({ categories }),
+  });
 }

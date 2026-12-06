@@ -245,7 +245,7 @@ export default function LaporanRetail() {
         );
       }
     } catch (e: any) {
-      const errMsg = e?.message || 'Gagal memuat data. Periksa koneksi dan konfigurasi Supabase.';
+      const errMsg = e?.message || 'Gagal memuat data laporan retail. Periksa koneksi server.';
       console.error('Error loading retail report:', e);
       setError(errMsg);
       showToast(errMsg, 'error');

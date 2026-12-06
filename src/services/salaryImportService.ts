@@ -1038,8 +1038,7 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     memberLebaranRates,
     periodDepositTxs,
     loanMatrixRes,
-    unpaidStoreCreditSchedules,
-    activeStoreCreditPlans,
+    storeCreditRes,
     activeFailedDebits,
   ] = await Promise.all([
     fetchAllRowsSafe<any>('deposit_types', 'id, code, name, default_amount'),
@@ -1054,20 +1053,24 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       `/api/loans/matrix?year=${encodeURIComponent(String(year))}`,
       { method: 'GET' }
     ).catch(() => ({ loans: [], schedules: [] })),
-    fetchAllRowsSafe<any>(
-      'store_credit_schedules',
-      'member_id, due_year, due_month, target_amount, paid_amount, status',
-      (q) => q.eq('due_year', year).eq('due_month', month).in('status', ['unpaid', 'partial'])
-    ),
-    fetchAllRowsSafe<any>(
-      'store_credit_installment_plans',
-      'id, member_id, monthly_installment, status',
-      (q) => q.eq('status', 'active')
-    ),
+    apiFetch<{ plans?: any[]; schedules?: any[] }>(
+      '/api/store-credit?plan_status=active',
+      { method: 'GET' }
+    ).catch(() => ({ plans: [], schedules: [] })),
     fetchAllRowsSafe<any>('failed_debits', 'member_id, remaining_balance, status', (q) =>
       q.eq('status', 'active')
     ),
   ]);
+
+  const unpaidStoreCreditSchedules = (storeCreditRes?.schedules || []).filter(
+    (s: any) =>
+      Number(s?.due_year) === year &&
+      Number(s?.due_month) === month &&
+      ['unpaid', 'partial'].includes(String(s?.status || '').toLowerCase())
+  );
+  const activeStoreCreditPlans = (storeCreditRes?.plans || []).filter(
+    (p: any) => String(p?.status || '').toLowerCase() === 'active'
+  );
 
   const activeLoans = (loanMatrixRes?.loans || []).filter((l: any) =>
     ['active', 'approved', 'berjalan', 'disbursed'].includes(String(l?.status || '').toLowerCase())

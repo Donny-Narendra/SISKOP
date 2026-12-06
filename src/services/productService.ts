@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import type { Produk } from './koperasiService';
 
 export interface ImportProgress {
@@ -47,41 +47,25 @@ interface ProductUpsertPayload {
 }
 
 /**
- * Mengambil seluruh baris produk dari public.products menggunakan paged fetching
- * agar tidak terpotong batas max_rows = 1000 pada PostgREST.
+ * Mengambil seluruh baris produk dari D1 via GET /api/products.
  */
 export async function fetchAllProductsPaged(): Promise<Produk[]> {
-  const PAGE_SIZE = 1000;
-  const allProducts: Produk[] = [];
-  let from = 0;
-
-  while (true) {
-    const { data, error } = await supabase
-      .from('products')
-      .select('*')
-      .order('name', { ascending: true })
-      .range(from, from + PAGE_SIZE - 1);
-
-    if (error) {
-      console.error('Error fetching paged products:', error);
-      throw new Error(`Gagal mengambil data produk: ${error.message}`);
-    }
-
-    const rows = (data ?? []) as Produk[];
-    allProducts.push(...rows);
-
-    if (rows.length < PAGE_SIZE) {
-      break;
-    }
-    from += PAGE_SIZE;
-  }
-
-  return allProducts;
+  const res = await apiFetch<{ products?: Produk[] }>('/api/products', {
+    method: 'GET',
+  });
+  return (res.products ?? []).map((p) => ({
+    ...p,
+    buy_price: Number(p.buy_price ?? 0),
+    sell_price: Number(p.sell_price ?? 0),
+    stock: Number(p.stock ?? 0),
+    min_stock_alert: Number(p.min_stock_alert ?? 5),
+    is_active: Boolean(p.is_active),
+  }));
 }
 
 /**
  * Mengimpor produk dari baris Excel dengan deduplikasi SKU dan chunked upsert
- * (maksimal 100 baris per batch) berbasis onConflict: 'sku'.
+ * (maksimal 100 baris per batch) melalui POST /api/products.
  * Tidak menyertakan category_id agar kategori produk lama yang sudah diatur admin tetap terjaga.
  */
 export async function importProductsFromExcel(
@@ -141,8 +125,6 @@ export async function importProductsFromExcel(
     return { totalCount: 0, duplicateMergedCount, totalBatches: 0 };
   }
 
-  // Pisahkan baris yang memiliki category_id dan yang tidak agar PostgREST
-  // tidak mengisi null secara otomatis pada baris yang tidak menyertakan category_id.
   const withCategory = uniqueProducts.filter((p) => p.category_id !== undefined);
   const withoutCategory = uniqueProducts.filter((p) => p.category_id === undefined);
 
@@ -167,13 +149,10 @@ export async function importProductsFromExcel(
         totalCount,
       });
 
-      const { error } = await supabase
-        .from('products')
-        .upsert(batch, { onConflict: 'sku' });
-
-      if (error) {
-        throw new Error(`Gagal pada batch ${currentBatch}/${totalBatches}: ${error.message}`);
-      }
+      await apiFetch('/api/products', {
+        method: 'POST',
+        body: JSON.stringify({ products: batch }),
+      });
     }
   }
 
@@ -185,102 +164,53 @@ export async function importProductsFromExcel(
 }
 
 /**
- * Mereset stok seluruh produk di tabel public.products menjadi 0.
+ * Mereset stok seluruh produk di tabel products menjadi 0.
  */
 export async function resetAllProductStockToZero(): Promise<void> {
   await bulkSetAllProductStock(0);
 }
 
 /**
- * Menghapus seluruh data produk dari tabel public.products secara bertahap (chunked).
- * Melempar error yang jelas jika ada produk yang masih terikat riwayat transaksi.
+ * Menghapus seluruh data produk dari tabel products di D1.
  */
 export async function deleteAllProductsInventory(): Promise<number> {
-  const allProducts = await fetchAllProductsPaged();
-  if (allProducts.length === 0) return 0;
+  const res = await apiFetch<{ success: boolean; deletedCount?: number }>('/api/products', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'delete_all' }),
+  });
 
-  const CHUNK_SIZE = 100;
-  let deletedCount = 0;
-
-  for (let i = 0; i < allProducts.length; i += CHUNK_SIZE) {
-    const ids = allProducts.slice(i, i + CHUNK_SIZE).map((p) => p.id);
-    const { error } = await supabase
-      .from('products')
-      .delete()
-      .in('id', ids);
-
-    if (error) {
-      if (error.code === '23503' || error.message.toLowerCase().includes('foreign key')) {
-        throw new Error(
-          'Sebagian produk tidak dapat dihapus karena sudah memiliki riwayat transaksi/mutasi stok. Gunakan opsi "Reset Stok ke 0" atau lakukan Reset Data Transaksional terlebih dahulu.'
-        );
-      }
-      throw new Error(`Gagal menghapus produk inventory: ${error.message}`);
-    }
-    deletedCount += ids.length;
-  }
-
-  return deletedCount;
+  return Number(res.deletedCount ?? 0);
 }
 
 /**
- * Memperbarui stok seluruh produk di tabel public.products menjadi targetStock (default 100)
- * untuk keperluan uji coba katalog, POS kasir, retur pembelian, dan mutasi gudang.
+ * Memperbarui stok seluruh produk di tabel products menjadi targetStock (default 100).
  */
 export async function bulkSetAllProductStock(targetStock: number = 100): Promise<void> {
-  const { error } = await supabase
-    .from('products')
-    .update({
-      stock: targetStock,
-      updated_at: new Date().toISOString(),
-    })
-    .not('id', 'is', null);
-
-  if (error) throw error;
+  await apiFetch('/api/products', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'bulk_set_stock',
+      target_stock: targetStock,
+    }),
+  });
 }
 
 /**
  * Memperbarui harga jual produk (sell_price) langsung dari kasir POS
- * serta mencatat perubahan harga tersebut ke tabel public.audit_logs (best-effort).
+ * serta mencatat perubahan harga tersebut ke audit_logs di server.
  */
 export async function updateProductSellPriceFromPos(
   productId: string,
   newSellPrice: number,
-  oldSellPrice: number,
-  userId?: string
+  _oldSellPrice: number,
+  _userId?: string
 ): Promise<void> {
   const validPrice = Math.max(0, Math.round(Number(newSellPrice) || 0));
 
-  const { error } = await supabase
-    .from('products')
-    .update({
+  await apiFetch(`/api/products/${encodeURIComponent(productId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({
       sell_price: validPrice,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', productId);
-
-  if (error) throw error;
-
-  const validPerformerId =
-    userId && userId !== '00000000-0000-0000-0000-000000000000' ? userId : null;
-
-  // Catat jejak perubahan harga ke audit_logs (best-effort)
-  try {
-    const { error: auditError } = await supabase.from('audit_logs').insert({
-      table_name: 'products',
-      record_id: productId,
-      entity_name: 'products',
-      entity_id: productId,
-      action: 'UPDATE_SELL_PRICE_POS',
-      old_data: { sell_price: oldSellPrice },
-      new_data: { sell_price: validPrice },
-      performed_by: validPerformerId,
-      notes: `Perubahan harga jual langsung dari kasir POS: Rp ${oldSellPrice.toLocaleString('id-ID')} -> Rp ${validPrice.toLocaleString('id-ID')}`,
-    });
-    if (auditError) {
-      console.warn('Audit log update harga POS dilewati:', auditError);
-    }
-  } catch (auditErr) {
-    console.warn('Audit log update harga POS dilewati:', auditErr);
-  }
+    }),
+  });
 }

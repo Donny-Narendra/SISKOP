@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
 export interface CashierShift {
   id: string;
@@ -254,72 +254,55 @@ export function resetLocalShiftState(): void {
   }
 }
 
+function mapApiShift(row: any): CashierShift {
+  const initialCash = sanitizeNumber(row?.initial_cash);
+  const cashSales = sanitizeNumber(row?.cash_sales);
+  const expectedCash =
+    row?.expected_cash !== undefined ? sanitizeNumber(row.expected_cash) : initialCash + cashSales;
+  return {
+    id: String(row.id),
+    cashier_id: String(row.cashier_id || ''),
+    shift_number: String(row.shift_number || ''),
+    opened_at: String(row.opened_at || row.created_at || new Date().toISOString()),
+    closed_at: row.closed_at ?? null,
+    initial_cash: initialCash,
+    cash_sales: cashSales,
+    deposit_sales: row.deposit_sales !== undefined ? sanitizeNumber(row.deposit_sales) : undefined,
+    credit_sales: row.credit_sales !== undefined ? sanitizeNumber(row.credit_sales) : undefined,
+    non_cash_sales: row.non_cash_sales !== undefined ? sanitizeNumber(row.non_cash_sales) : undefined,
+    total_sales: row.total_sales !== undefined ? sanitizeNumber(row.total_sales) : undefined,
+    transaction_count:
+      row.transaction_count !== undefined ? sanitizeNumber(row.transaction_count) : undefined,
+    expected_cash: expectedCash,
+    actual_cash: sanitizeNumber(row?.actual_cash),
+    difference: sanitizeNumber(row?.difference),
+    status: row?.status === 'closed' ? 'closed' : 'open',
+    notes: row?.notes ?? null,
+    cashier_name: row?.cashier_name ?? undefined,
+    created_at: row?.created_at,
+  };
+}
+
 /**
  * Ambil shift aktif (status = 'open') untuk kasir atau sesi saat ini
  */
 export async function getActiveShift(cashierId?: string): Promise<CashierShift | null> {
   try {
-    let query = supabase
-      .from('cashier_shifts')
-      .select('*')
-      .eq('status', 'open');
-
+    const params = new URLSearchParams({ active: 'true' });
     if (cashierId) {
-      query = query.eq('cashier_id', cashierId);
+      params.set('cashier_id', cashierId);
     }
 
-    const { data, error } = await query
-      .order('opened_at', { ascending: false })
-      .limit(1);
+    const res = await apiFetch<{ shift: any | null }>(`/api/pos/shifts?${params.toString()}`, {
+      method: 'GET',
+    });
 
-    if (error) {
-      console.warn('Supabase cashier_shifts getActiveShift failed, fallback ke local storage:', error.message);
-      const local = getLocalActiveShift();
-      if (local && (!cashierId || local.cashier_id === cashierId) && local.status === 'open') {
-        return local;
-      }
-      return null;
-    }
-
-    if (data && data.length > 0) {
-      const row = data[0];
-      let cashierName: string | undefined;
-
-      if (row.cashier_id) {
-        try {
-          const { data: pData } = await supabase
-            .from('pengelola')
-            .select('nama')
-            .eq('id', row.cashier_id)
-            .single();
-          if (pData?.nama) cashierName = pData.nama;
-        } catch {
-          // ignore lookup error
-        }
-      }
-
-      const shift: CashierShift = {
-        id: row.id,
-        cashier_id: row.cashier_id,
-        shift_number: row.shift_number,
-        opened_at: row.opened_at,
-        closed_at: row.closed_at,
-        initial_cash: sanitizeNumber(row.initial_cash),
-        cash_sales: sanitizeNumber(row.cash_sales),
-        expected_cash: sanitizeNumber(row.expected_cash),
-        actual_cash: sanitizeNumber(row.actual_cash),
-        difference: sanitizeNumber(row.difference),
-        status: row.status,
-        notes: row.notes,
-        cashier_name: cashierName,
-        created_at: row.created_at
-      };
-
+    if (res.shift) {
+      const shift = mapApiShift(res.shift);
       saveLocalActiveShift(shift);
       return shift;
     }
 
-    // Tidak ada shift aktif di database
     saveLocalActiveShift(null);
     return null;
   } catch (err: any) {
@@ -338,82 +321,20 @@ export async function getActiveShift(cashierId?: string): Promise<CashierShift |
 export async function openShift(payload: OpenShiftPayload): Promise<CashierShift> {
   const initialCash = Math.max(0, sanitizeNumber(payload.initialCash, 0));
 
-  // 1. Validasi kasir tidak memiliki shift aktif yang menggantung
-  const active = await getActiveShift(payload.cashierId);
-  if (active && active.status === 'open') {
-    throw new Error(`Kasir masih memiliki shift aktif (${active.shift_number}) yang belum ditutup. Harap tutup shift tersebut terlebih dahulu.`);
+  const res = await apiFetch<{ shift: any }>('/api/pos/shifts', {
+    method: 'POST',
+    body: JSON.stringify({
+      cashier_id: payload.cashierId,
+      initial_cash: initialCash,
+      notes: payload.notes || null,
+    }),
+  });
+
+  const shift = mapApiShift(res.shift);
+  if (!shift.cashier_name && payload.cashierName) {
+    shift.cashier_name = payload.cashierName;
   }
 
-  const shiftId = generateUUID();
-  const shiftNumber = generateShiftNumber();
-  const now = new Date().toISOString();
-
-  const shift: CashierShift = {
-    id: shiftId,
-    cashier_id: payload.cashierId,
-    shift_number: shiftNumber,
-    opened_at: now,
-    closed_at: null,
-    initial_cash: initialCash,
-    cash_sales: 0,
-    expected_cash: initialCash,
-    actual_cash: 0,
-    difference: 0,
-    status: 'open',
-    notes: payload.notes || null,
-    cashier_name: payload.cashierName,
-    created_at: now
-  };
-
-  // 2. Simpan ke database Supabase cashier_shifts
-  try {
-    const { data, error } = await supabase
-      .from('cashier_shifts')
-      .insert({
-        id: shift.id,
-        cashier_id: shift.cashier_id,
-        shift_number: shift.shift_number,
-        opened_at: shift.opened_at,
-        initial_cash: shift.initial_cash,
-        cash_sales: 0,
-        expected_cash: shift.initial_cash,
-        actual_cash: 0,
-        difference: 0,
-        status: 'open',
-        notes: shift.notes
-      })
-      .select()
-      .single();
-
-    if (error) {
-      console.warn('Gagal insert cashier_shifts ke Supabase, aktifkan local fallback:', error.message);
-    } else if (data) {
-      shift.id = data.id;
-      shift.shift_number = data.shift_number;
-      shift.created_at = data.created_at;
-    }
-  } catch (dbErr: any) {
-    console.warn('Supabase cashier_shifts error saat openShift:', dbErr?.message || dbErr);
-  }
-
-  // 3. Catat mutasi pengeluaran kas kecil di cash_flow
-  if (initialCash > 0) {
-    try {
-      const { error: cfError } = await supabase.from('cash_flow').insert({
-        direction: 'out',
-        amount: initialCash,
-        category: 'MODAL_KASIR_AWAL',
-        reference_id: shift.id
-      });
-      if (cfError) {
-        console.warn('Gagal mencatat cash_flow MODAL_KASIR_AWAL:', cfError.message);
-      }
-    } catch (cfErr: any) {
-      console.warn('Exception saat mencatat cash_flow MODAL_KASIR_AWAL:', cfErr?.message || cfErr);
-    }
-  }
-
-  // 4. Update memory & local storage
   saveLocalActiveShift(shift);
   return shift;
 }
@@ -423,307 +344,103 @@ export async function openShift(payload: OpenShiftPayload): Promise<CashierShift
  */
 export async function getShiftSalesSummary(
   shiftId: string,
-  cashierId?: string,
-  openedAt?: string
+  _cashierId?: string,
+  _openedAt?: string
 ): Promise<ShiftReconciliationSummary> {
-  // 1. Ambil info shift untuk initial_cash
-  let shift: CashierShift | null = null;
-  const localActive = getLocalActiveShift();
-  if (localActive && localActive.id === shiftId) {
-    shift = localActive;
-  } else {
-    const history = getLocalShiftHistory();
-    shift = history.find(s => s.id === shiftId) || null;
-  }
-
-  if (!shift) {
-    try {
-      const { data } = await supabase
-        .from('cashier_shifts')
-        .select('*')
-        .eq('id', shiftId)
-        .single();
-      if (data) {
-        shift = {
-          id: data.id,
-          cashier_id: data.cashier_id,
-          shift_number: data.shift_number,
-          opened_at: data.opened_at,
-          closed_at: data.closed_at,
-          initial_cash: sanitizeNumber(data.initial_cash),
-          cash_sales: sanitizeNumber(data.cash_sales),
-          expected_cash: sanitizeNumber(data.expected_cash),
-          actual_cash: sanitizeNumber(data.actual_cash),
-          difference: sanitizeNumber(data.difference),
-          status: data.status,
-          notes: data.notes,
-          created_at: data.created_at
-        };
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const initialCash = shift ? sanitizeNumber(shift.initial_cash) : 0;
-  const effectiveCashierId = cashierId || shift?.cashier_id;
-  const effectiveOpenedAt = openedAt || shift?.opened_at;
-
-  let salesRows: any[] = [];
-
   try {
-    // 1. Coba query berdasarkan shift_id langsung
-    const { data: salesByShift, error: shiftErr } = await supabase
-      .from('sales')
-      .select('id, total_amount, paid_cash, paid_deposit, paid_credit, paid_amount, payment_scheme, sale_status, created_at')
-      .eq('shift_id', shiftId);
+    const res = await apiFetch<{ shift: any; summary?: ShiftReconciliationSummary }>(
+      `/api/pos/shifts?shift_id=${encodeURIComponent(shiftId)}`,
+      { method: 'GET' }
+    );
 
-    if (!shiftErr && salesByShift && salesByShift.length > 0) {
-      salesRows = salesByShift;
+    if (res.summary) {
+      return {
+        shiftId: res.summary.shiftId || shiftId,
+        initialCash: sanitizeNumber(res.summary.initialCash),
+        cashSales: sanitizeNumber(res.summary.cashSales),
+        nonCashSales: sanitizeNumber(res.summary.nonCashSales),
+        depositSales: sanitizeNumber(res.summary.depositSales),
+        creditSales: sanitizeNumber(res.summary.creditSales),
+        totalSales: sanitizeNumber(res.summary.totalSales),
+        expectedCash: sanitizeNumber(res.summary.expectedCash),
+        actualCash: sanitizeNumber(res.summary.actualCash),
+        difference: sanitizeNumber(res.summary.difference),
+        transactionCount: sanitizeNumber(res.summary.transactionCount),
+      };
     }
 
-    // 2. Robust fallback jika shift_id masih kosong / tidak ditemukan (transaksi orphan atau selisih timestamp)
-    if (salesRows.length === 0 && effectiveOpenedAt) {
-      // Beri toleransi waktu mulai 2 menit sebelum opened_at untuk antisipasi jeda detik client-server
-      const openedAtTime = new Date(new Date(effectiveOpenedAt).getTime() - 2 * 60 * 1000).toISOString();
-      const closedAtTime = shift?.closed_at
-        ? new Date(new Date(shift.closed_at).getTime() + 2 * 60 * 1000).toISOString()
-        : new Date(Date.now() + 2 * 60 * 1000).toISOString();
-
-      let fallbackQuery = supabase
-        .from('sales')
-        .select('id, total_amount, paid_cash, paid_deposit, paid_credit, paid_amount, payment_scheme, sale_status, created_at')
-        .gte('created_at', openedAtTime)
-        .lte('created_at', closedAtTime);
-
-      if (effectiveCashierId) {
-        fallbackQuery = fallbackQuery.eq('cashier_id', effectiveCashierId);
-      }
-
-      const { data: fallbackSales, error: fallbackErr } = await fallbackQuery;
-      if (!fallbackErr && fallbackSales && fallbackSales.length > 0) {
-        salesRows = fallbackSales;
-      }
+    if (res.shift) {
+      const mapped = mapApiShift(res.shift);
+      return {
+        shiftId,
+        initialCash: mapped.initial_cash,
+        cashSales: mapped.cash_sales,
+        nonCashSales: sanitizeNumber(mapped.non_cash_sales),
+        depositSales: sanitizeNumber(mapped.deposit_sales),
+        creditSales: sanitizeNumber(mapped.credit_sales),
+        totalSales: sanitizeNumber(mapped.total_sales),
+        expectedCash: mapped.expected_cash,
+        actualCash: mapped.actual_cash,
+        difference: mapped.difference,
+        transactionCount: sanitizeNumber(mapped.transaction_count),
+      };
     }
   } catch (err: any) {
-    console.warn('Gagal memuat sales untuk summary shift:', err?.message || err);
+    console.warn('Gagal memuat sales summary shift dari API D1:', err?.message || err);
   }
 
-  // Filter transaksi yang valid (bukan dibatalkan atau parked)
-  const validSales = salesRows.filter(s => {
-    const saleStatus = String(s.sale_status || '').toLowerCase();
-    return saleStatus !== 'cancelled' && saleStatus !== 'parked';
-  });
+  const localActive = getLocalActiveShift();
+  const fallbackShift =
+    localActive && localActive.id === shiftId
+      ? localActive
+      : getLocalShiftHistory().find((s) => s.id === shiftId) || null;
 
-  // 3. Hitung total uang tunai masuk (cash sales) & transaksi
-  let totalCashSales = 0;
-  let depositSales = 0;
-  let creditSales = 0;
-  let totalSales = 0;
-  let transactionCount = 0;
-
-  for (const s of validSales) {
-    const d = Math.max(0, sanitizeNumber(s.paid_deposit));
-    const cr = Math.max(0, sanitizeNumber(s.paid_credit));
-    const tot = Math.max(0, sanitizeNumber(s.total_amount, sanitizeNumber(s.paid_cash) + d + cr));
-    const nonCash = d + cr;
-    const maxCashPortion = Math.max(0, tot - nonCash);
-
-    let c = Math.max(0, sanitizeNumber(s.paid_cash));
-
-    // Jika paid_cash > 0, uang fisik yang masuk ke kasir adalah nominal belanja tunai riil (setelah dipotong kembalian)
-    if (c > 0) {
-      c = Math.min(c, maxCashPortion);
-    } else if (!d && !cr && (s.payment_scheme === 'cash' || tot > 0)) {
-      c = tot;
-    }
-
-    if (c > 0 || tot > 0) {
-      transactionCount += 1;
-    }
-
-    totalCashSales += c;
-    depositSales += d;
-    creditSales += cr;
-    totalSales += tot;
-  }
-
-  const nonCashSales = depositSales + creditSales;
-  const expectedCash = initialCash + totalCashSales;
-  const actualCash = shift?.actual_cash !== undefined ? sanitizeNumber(shift.actual_cash) : 0;
-  const difference = actualCash - expectedCash;
+  const initialCash = fallbackShift ? sanitizeNumber(fallbackShift.initial_cash) : 0;
+  const cashSales = fallbackShift ? sanitizeNumber(fallbackShift.cash_sales) : 0;
+  const expectedCash = initialCash + cashSales;
+  const actualCash = fallbackShift ? sanitizeNumber(fallbackShift.actual_cash) : 0;
 
   return {
     shiftId,
     initialCash,
-    cashSales: totalCashSales,
-    nonCashSales,
-    depositSales,
-    creditSales,
-    totalSales,
+    cashSales,
+    nonCashSales: fallbackShift ? sanitizeNumber(fallbackShift.non_cash_sales) : 0,
+    depositSales: fallbackShift ? sanitizeNumber(fallbackShift.deposit_sales) : 0,
+    creditSales: fallbackShift ? sanitizeNumber(fallbackShift.credit_sales) : 0,
+    totalSales: fallbackShift ? sanitizeNumber(fallbackShift.total_sales, cashSales) : cashSales,
     expectedCash,
     actualCash,
-    difference,
-    transactionCount
+    difference: actualCash - expectedCash,
+    transactionCount: fallbackShift ? sanitizeNumber(fallbackShift.transaction_count) : 0,
   };
 }
 
 /**
- * Tutup shift operasional kasir, rekonsiliasi kas fisik, dan catat mutasi cash_flow
+ * Alias for compatibility
+ */
+export const getShiftReconciliation = getShiftSalesSummary;
+
+/**
+ * Tutup shift operasional kasir dan rekonsiliasi kas fisik
  */
 export async function closeShift(payload: CloseShiftPayload): Promise<CashierShift> {
-  // 1. Temukan shift yang akan ditutup
-  let shift: CashierShift | null = null;
-  const localActive = getLocalActiveShift();
-  if (localActive && localActive.id === payload.shiftId) {
-    shift = { ...localActive };
-  } else {
-    const history = getLocalShiftHistory();
-    const found = history.find(s => s.id === payload.shiftId);
-    if (found) shift = { ...found };
-  }
-
-  if (!shift) {
-    try {
-      const { data } = await supabase
-        .from('cashier_shifts')
-        .select('*')
-        .eq('id', payload.shiftId)
-        .single();
-      if (data) {
-        shift = {
-          id: data.id,
-          cashier_id: data.cashier_id,
-          shift_number: data.shift_number,
-          opened_at: data.opened_at,
-          closed_at: data.closed_at,
-          initial_cash: sanitizeNumber(data.initial_cash),
-          cash_sales: sanitizeNumber(data.cash_sales),
-          expected_cash: sanitizeNumber(data.expected_cash),
-          actual_cash: sanitizeNumber(data.actual_cash),
-          difference: sanitizeNumber(data.difference),
-          status: data.status,
-          notes: data.notes,
-          created_at: data.created_at
-        };
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (!shift) {
-    throw new Error(`Shift dengan ID ${payload.shiftId} tidak ditemukan.`);
-  }
-
-  if (shift.status === 'closed') {
-    return shift;
-  }
-
-  // 2. Hitung ringkasan penjualan aktual
-  const summary = await getShiftSalesSummary(payload.shiftId, shift.cashier_id, shift.opened_at);
-  const initialCash = sanitizeNumber(shift.initial_cash);
-  const cashSales = summary.cashSales;
-  const expectedCash = initialCash + cashSales;
   const actualCash = sanitizeNumber(payload.actualCash, 0);
-  const difference = actualCash - expectedCash;
-  const closedAt = new Date().toISOString();
-  const notes = payload.notes !== undefined ? payload.notes : (shift.notes || '');
 
-  shift.closed_at = closedAt;
-  shift.cash_sales = cashSales;
-  shift.deposit_sales = summary.depositSales ?? 0;
-  shift.credit_sales = summary.creditSales ?? 0;
-  shift.non_cash_sales = summary.nonCashSales;
-  shift.total_sales = summary.totalSales;
-  shift.transaction_count = summary.transactionCount;
-  shift.expected_cash = expectedCash;
-  shift.actual_cash = actualCash;
-  shift.difference = difference;
-  shift.status = 'closed';
-  shift.notes = notes;
-
-  // 3. Update status shift di Supabase cashier_shifts
-  try {
-    const { error: updateError } = await supabase
-      .from('cashier_shifts')
-      .update({
-        closed_at: closedAt,
-        cash_sales: cashSales,
-        expected_cash: expectedCash,
+  const res = await apiFetch<{ shift: any; summary?: ShiftReconciliationSummary }>(
+    '/api/pos/shifts',
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        shift_id: payload.shiftId,
         actual_cash: actualCash,
-        difference: difference,
-        status: 'closed',
-        notes: notes
-      })
-      .eq('id', shift.id);
-
-    if (updateError) {
-      console.warn('Gagal update cashier_shifts di Supabase saat closeShift:', updateError.message);
+        notes: payload.notes,
+      }),
     }
-  } catch (dbErr: any) {
-    console.warn('Exception saat update cashier_shifts closeShift:', dbErr?.message || dbErr);
-  }
+  );
 
-  // 4. Catat mutasi kas di cash_flow
-  // 4a. Pengembalian modal kasir awal (jika initial_cash > 0)
-  if (initialCash > 0) {
-    try {
-      const { error: cfError } = await supabase.from('cash_flow').insert({
-        direction: 'in',
-        amount: initialCash,
-        category: 'PENGEMBALIAN_MODAL_KASIR',
-        reference_id: shift.id
-      });
-      if (cfError) console.warn('Gagal mencatat cash_flow PENGEMBALIAN_MODAL_KASIR:', cfError.message);
-    } catch (cfErr: any) {
-      console.warn('Exception cash_flow PENGEMBALIAN_MODAL_KASIR:', cfErr?.message || cfErr);
-    }
-  }
+  const shift = mapApiShift(res.shift);
 
-  // 4b. Setoran penjualan kasir tunai (jika cash_sales > 0)
-  if (cashSales > 0) {
-    try {
-      const { error: cfError } = await supabase.from('cash_flow').insert({
-        direction: 'in',
-        amount: cashSales,
-        category: 'PENJUALAN_KASIR_TUNAI',
-        reference_id: shift.id
-      });
-      if (cfError) console.warn('Gagal mencatat cash_flow PENJUALAN_KASIR_TUNAI:', cfError.message);
-    } catch (cfErr: any) {
-      console.warn('Exception cash_flow PENJUALAN_KASIR_TUNAI:', cfErr?.message || cfErr);
-    }
-  }
-
-  // 4c. Selisih kasir (lebih atau kurang)
-  if (difference > 0) {
-    try {
-      const { error: cfError } = await supabase.from('cash_flow').insert({
-        direction: 'in',
-        amount: Math.abs(difference),
-        category: 'SELISIH_LEBIH_KASIR',
-        reference_id: shift.id
-      });
-      if (cfError) console.warn('Gagal mencatat cash_flow SELISIH_LEBIH_KASIR:', cfError.message);
-    } catch (cfErr: any) {
-      console.warn('Exception cash_flow SELISIH_LEBIH_KASIR:', cfErr?.message || cfErr);
-    }
-  } else if (difference < 0) {
-    try {
-      const { error: cfError } = await supabase.from('cash_flow').insert({
-        direction: 'out',
-        amount: Math.abs(difference),
-        category: 'SELISIH_KURANG_KASIR',
-        reference_id: shift.id
-      });
-      if (cfError) console.warn('Gagal mencatat cash_flow SELISIH_KURANG_KASIR:', cfError.message);
-    } catch (cfErr: any) {
-      console.warn('Exception cash_flow SELISIH_KURANG_KASIR:', cfErr?.message || cfErr);
-    }
-  }
-
-  // 5. Update local state & history
+  const localActive = getLocalActiveShift();
   if (localActive && localActive.id === shift.id) {
     saveLocalActiveShift(null);
   }
@@ -737,72 +454,19 @@ export async function closeShift(payload: CloseShiftPayload): Promise<CashierShi
  */
 export async function getShiftHistory(startDate?: string, endDate?: string): Promise<CashierShift[]> {
   try {
-    let query = supabase
-      .from('cashier_shifts')
-      .select('*')
-      .order('opened_at', { ascending: false });
+    const params = new URLSearchParams();
+    if (startDate) params.set('start_date', startDate);
+    if (endDate) params.set('end_date', endDate);
 
-    const startIso = startDate ? `${startDate}T00:00:00+07:00` : undefined;
-    const endIso = endDate ? `${endDate}T23:59:59.999+07:00` : undefined;
+    const qs = params.toString();
+    const res = await apiFetch<{ shifts?: any[] }>(
+      `/api/pos/shifts${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
 
-    if (startIso && endIso && typeof (query as any).or === 'function') {
-      query = query.or(
-        `and(opened_at.gte.${startIso},opened_at.lte.${endIso}),and(closed_at.gte.${startIso},closed_at.lte.${endIso})`
-      );
-    } else {
-      if (startIso) {
-        query = query.gte('opened_at', startIso);
-      }
-      if (endIso) {
-        query = query.lte('opened_at', endIso);
-      }
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      console.warn('Supabase getShiftHistory error, menggunakan local fallback:', error.message);
-      return filterLocalShiftHistory(startDate, endDate);
-    }
-
-    if (data) {
-      const cashierIds = [...new Set(data.map(d => d.cashier_id).filter(Boolean))];
-      const cashierMap: Record<string, string> = {};
-      if (cashierIds.length > 0) {
-        try {
-          const { data: pengelolaList } = await supabase
-            .from('pengelola')
-            .select('id, nama')
-            .in('id', cashierIds);
-          pengelolaList?.forEach(p => {
-            cashierMap[p.id] = p.nama;
-          });
-        } catch {
-          // ignore lookup errors
-        }
-      }
-
-      const list: CashierShift[] = data.map(row => ({
-        id: row.id,
-        cashier_id: row.cashier_id,
-        shift_number: row.shift_number,
-        opened_at: row.opened_at,
-        closed_at: row.closed_at,
-        initial_cash: sanitizeNumber(row.initial_cash),
-        cash_sales: sanitizeNumber(row.cash_sales),
-        expected_cash: sanitizeNumber(row.expected_cash),
-        actual_cash: sanitizeNumber(row.actual_cash),
-        difference: sanitizeNumber(row.difference),
-        status: row.status,
-        notes: row.notes,
-        cashier_name: cashierMap[row.cashier_id] || undefined,
-        created_at: row.created_at
-      }));
-
-      // Merge into local history
-      saveLocalShiftHistory(list);
-      return list;
-    }
-    return filterLocalShiftHistory(startDate, endDate);
+    const list: CashierShift[] = (res.shifts ?? []).map(mapApiShift);
+    saveLocalShiftHistory(list);
+    return list;
   } catch (err: any) {
     console.warn('Error getShiftHistory:', err?.message || err);
     return filterLocalShiftHistory(startDate, endDate);

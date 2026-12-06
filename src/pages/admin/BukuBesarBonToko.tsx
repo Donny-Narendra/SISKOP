@@ -49,8 +49,9 @@ import {
   SATKER_ALL,
   SATKER_UNASSIGNED,
 } from '../../utils/satkerHelper';
-import { getSaleDetailByInvoice, SaleDetail } from '../../services/shoppingSavingsLedgerService';
-import { supabase } from '../../lib/supabaseClient';
+import { getSaleReceiptDetail } from '../../services/retail-report.service';
+import type { SaleDetail } from '../../services/shoppingSavingsLedgerService';
+import { apiFetch } from '../../lib/apiClient';
 import StoreCreditScheduleModal from '../../components/pos/StoreCreditScheduleModal';
 
 interface MemberOption {
@@ -207,30 +208,13 @@ export default function BukuBesarBonToko() {
 
   const fetchMembers = async () => {
     try {
-      let { data, error }: { data: any; error: any } = await supabase
-        .from('anggota')
-        .select('id, nomor_referensi, nama, nrp, satker')
-        .order('nama', { ascending: true });
-
-      if (error && error.message) {
-        const msg = String(error.message).toLowerCase();
-        if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
-          const retry = await supabase
-            .from('anggota')
-            .select('id, nama, nrp')
-            .order('nama', { ascending: true });
-          data = retry.data;
-          error = retry.error;
-        }
-      }
-
-      if (error) {
-        console.warn('Gagal memuat daftar anggota:', error.message);
-        return;
-      }
+      const res = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      const rows = (res.members || []).sort((a: any, b: any) =>
+        String(a?.nama || '').localeCompare(String(b?.nama || ''), 'id-ID')
+      );
 
       setMembers(
-        (data || []).map((m: any) => ({
+        rows.map((m: any) => ({
           id: m.id,
           nama: m.nama || 'Tanpa Nama',
           nrp: m.nrp || '-',
@@ -675,9 +659,40 @@ export default function BukuBesarBonToko() {
     setIsLoadingSaleDetail(true);
     setSelectedSaleDetail(null);
     try {
-      const detail = await getSaleDetailByInvoice(invoiceNo);
-      if (detail) {
-        setSelectedSaleDetail(detail);
+      const matched = ledgerItems.find(
+        (it) => it.sale_id && (it.reference_no === invoiceNo || it.parent_invoice_no === invoiceNo)
+      );
+      if (!matched?.sale_id) {
+        showToast('Data rincian struk tidak ditemukan', 'warning');
+        return;
+      }
+
+      const receipt = await getSaleReceiptDetail(matched.sale_id);
+      if (receipt) {
+        setSelectedSaleDetail({
+          id: receipt.id,
+          sale_number: receipt.sale_number,
+          created_at: receipt.created_at || receipt.transaction_date || new Date().toISOString(),
+          cashier_name: receipt.cashier_name,
+          member_name: receipt.member?.nama || matched.member_name || 'Anggota',
+          member_nrp: receipt.member?.nrp || matched.member_nrp || '-',
+          subtotal: receipt.subtotal,
+          discount: receipt.discount,
+          total_amount: receipt.total_amount,
+          paid_amount: receipt.total_amount,
+          paid_cash: receipt.paid_cash,
+          paid_deposit: receipt.paid_deposit,
+          paid_credit: receipt.paid_credit,
+          payment_scheme: receipt.payment_scheme,
+          items: (receipt.items || []).map((it) => ({
+            id: it.id,
+            product_id: it.product_id ?? undefined,
+            product_name: it.product_name,
+            quantity: it.qty,
+            unit_price: it.unit_price,
+            subtotal: it.subtotal,
+          })),
+        });
       } else {
         showToast('Data rincian struk tidak ditemukan', 'warning');
       }

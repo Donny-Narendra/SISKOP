@@ -271,74 +271,36 @@ export async function updatePengelola(id: string, updates: Partial<Omit<Pengelol
  * Save a new transaction
  */
 export async function saveTransaction(items: any[], total: number, payment: number) {
-  const { data: userData } = await supabase.auth.getUser();
-  const userId = userData?.user?.id || null;
+  const res = await apiFetch<{
+    success: boolean;
+    sale_id?: string;
+    sale_number?: string;
+    change?: number;
+  }>('/api/pos/checkout', {
+    method: 'POST',
+    body: JSON.stringify({
+      subtotal: total,
+      discount: 0,
+      total_amount: total,
+      paid_cash: payment,
+      paid_deposit: 0,
+      paid_credit: 0,
+      payment_scheme: 'cash',
+      items: (items || []).map((item) => ({
+        product_id: item.id ?? item.product_id,
+        product_name: item.name || item.product_name || 'Produk',
+        qty: item.qty ?? item.quantity ?? 1,
+        price: item.price ?? item.unit_price ?? 0,
+      })),
+    }),
+  });
 
-  const txData = {
+  return {
+    id: res.sale_id || 'tx-d1',
     total,
     payment,
-    change: payment - total,
-    pengelola_id: userId,
+    change: res.change ?? Math.max(0, payment - total),
   };
-
-  const { data: tx, error: txError } = await supabase
-    .from('transaksi')
-    .insert([txData])
-    .select()
-    .single();
-
-  if (txError) {
-    if (shouldFallback(txError)) {
-      console.warn('Table "transaksi" does not exist yet. Simulating success.');
-      return { id: 'dummy-tx-id', ...txData };
-    }
-    console.error('Error inserting transaction:', txError.message);
-    throw new Error(`Failed to insert transaction: ${txError.message}`);
-  }
-
-  if (tx && items.length > 0) {
-    const itemsData = items.map(item => ({
-      transaksi_id: tx.id,
-      product_id: item.id,
-      qty: item.qty,
-      price: item.price,
-      subtotal: item.subtotal,
-      product_name: item.name
-    }));
-
-    const { error: itemsError } = await supabase
-      .from('transaksi_item')
-      .insert(itemsData);
-
-    if (itemsError) {
-       if (shouldFallback(itemsError)) {
-         console.warn('Table "transaksi_item" does not exist yet. Simulating success.');
-       } else {
-         throw new Error(`Gagal menyimpan detail transaksi: ${itemsError.message}`);
-       }
-    }
-    
-    for (const item of items) {
-      if (!item.id.startsWith('barcode-') && !item.id.startsWith('dummy-')) {
-        const { data: prodData, error: prodError } = await supabase.from('products').select('stock').eq('id', item.id).single();
-        if (prodError) {
-          throw new Error(`Gagal membaca stok barang ${item.name}: ${prodError.message}`);
-        }
-        
-        if (prodData) {
-          const { error: updateError } = await supabase.from('products')
-            .update({ stock: Math.max(0, prodData.stock - item.qty) })
-            .eq('id', item.id);
-            
-          if (updateError) {
-            throw new Error(`Gagal mengurangi stok barang ${item.name}: ${updateError.message}`);
-          }
-        }
-      }
-    }
-  }
-
-  return tx;
 }
 
 // ==========================================
@@ -347,60 +309,37 @@ export async function saveTransaction(items: any[], total: number, payment: numb
 export interface ProductCategory {
   id: string;
   name: string;
+  description?: string | null;
+  product_count?: number;
 }
 
 export async function getProductCategories(): Promise<ProductCategory[]> {
-  const { data, error } = await supabase
-    .from('product_categories')
-    .select('*')
-    .order('name');
-  
-  if (error) {
-    if (shouldFallback(error)) {
-      return [{ id: 'cat-1', name: 'Sembako' }, { id: 'cat-2', name: 'Minuman' }];
-    }
-    console.error('Error fetching categories:', error.message);
-    throw new Error(`Gagal mengambil kategori produk: ${error.message}`);
-  }
-  return data as ProductCategory[];
+  const res = await apiFetch<{ categories?: ProductCategory[] }>('/api/products/categories', {
+    method: 'GET',
+  });
+  return res.categories ?? [];
 }
 
 export async function addProductCategory(name: string): Promise<ProductCategory> {
-  const { data, error } = await supabase
-    .from('product_categories')
-    .insert([{ name }])
-    .select()
-    .single();
-
-  if (error) {
-    throw new Error(`Gagal menambah kategori: ${error.message}`);
-  }
-  return data as ProductCategory;
+  const res = await apiFetch<{ category: ProductCategory }>('/api/products/categories', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  });
+  return res.category;
 }
 
 export async function updateProductCategory(id: string, name: string): Promise<ProductCategory> {
-  const { data, error } = await supabase
-    .from('product_categories')
-    .update({ name })
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (error) {
-    throw new Error(`Gagal mengubah kategori: ${error.message}`);
-  }
-  return data as ProductCategory;
+  const res = await apiFetch<{ category: ProductCategory }>('/api/products/categories', {
+    method: 'PUT',
+    body: JSON.stringify({ id, name }),
+  });
+  return res.category;
 }
 
 export async function deleteProductCategory(id: string): Promise<void> {
-  const { error } = await supabase
-    .from('product_categories')
-    .delete()
-    .eq('id', id);
-
-  if (error) {
-    throw new Error(`Gagal menghapus kategori (Pastikan tidak ada produk yang menggunakan kategori ini): ${error.message}`);
-  }
+  await apiFetch(`/api/products/categories?id=${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export interface Produk {
@@ -408,6 +347,8 @@ export interface Produk {
   sku: string;
   name: string;
   category_id?: string | null;
+  category_name?: string | null;
+  product_categories?: { id: string; name: string | null } | null;
   unit: string;
   buy_price: number;
   sell_price: number;
@@ -419,58 +360,39 @@ export interface Produk {
 }
 
 export async function getProduk(): Promise<Produk[]> {
-  const { data, error } = await supabase
-    .from('products')
-    .select('*')
-    .order('created_at', { ascending: false });
-
-  if (error) {
-    console.error('Error fetching products:', error);
-    throw new Error(`Gagal mengambil data produk: ${error.message}`);
-  }
-
-  return data as Produk[];
+  const res = await apiFetch<{ products?: Produk[] }>('/api/products', {
+    method: 'GET',
+  });
+  return (res.products ?? []).map((p) => ({
+    ...p,
+    buy_price: Number(p.buy_price ?? 0),
+    sell_price: Number(p.sell_price ?? 0),
+    stock: Number(p.stock ?? 0),
+    min_stock_alert: Number(p.min_stock_alert ?? 5),
+    is_active: Boolean(p.is_active),
+  }));
 }
 
 export async function addProduk(produk: Omit<Produk, 'id' | 'created_at' | 'updated_at'>): Promise<Produk> {
-  const { data, error } = await supabase
-    .from('products')
-    .insert([produk])
-    .select()
-    .single();
-
-  if (error) {
-    console.error('Error adding product:', error);
-    throw new Error(`Gagal menambah produk: ${error.message}`);
-  }
-  return data;
+  const res = await apiFetch<{ product: Produk }>('/api/products', {
+    method: 'POST',
+    body: JSON.stringify(produk),
+  });
+  return res.product;
 }
 
 export async function updateProduk(id: string, updates: Partial<Omit<Produk, 'id' | 'created_at' | 'updated_at'>>): Promise<Produk> {
-  const { data, error } = await supabase
-    .from('products')
-    .update({ ...updates, updated_at: new Date().toISOString() })
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (error) {
-    console.error('Error updating product:', error);
-    throw new Error(`Gagal mengupdate produk: ${error.message}`);
-  }
-  return data;
+  const res = await apiFetch<{ product: Produk }>(`/api/products/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(updates),
+  });
+  return res.product;
 }
 
 export async function deleteProduk(id: string): Promise<void> {
-  const { error } = await supabase
-    .from('products')
-    .delete()
-    .eq('id', id);
-
-  if (error) {
-    console.error('Error deleting product:', error);
-    throw new Error(`Gagal menghapus produk: ${error.message}`);
-  }
+  await apiFetch(`/api/products/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 // ==========================================

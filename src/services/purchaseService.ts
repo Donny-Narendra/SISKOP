@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
 export const isValidUUID = (str: unknown): str is string =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
@@ -155,197 +155,20 @@ function shouldFallback(e: any): boolean {
   );
 }
 
-async function executeDirectSupabasePurchaseUpdate(
-  purchaseId: string,
-  remotePurchase: any,
-  payload: UpdatePurchasePayload,
-  changeReason: string,
-  user: { id: string; name: string }
-): Promise<UpdatePurchaseResult> {
-  const oldItems: { id?: string; product_id: string; qty: number; buy_price: number }[] = remotePurchase.purchase_items || [];
-
-  // 1. Snapshot data lama
-  const oldDataSnapshot = {
-    purchase: {
-      id: remotePurchase.id,
-      invoice_number: remotePurchase.invoice_number,
-      purchase_date: remotePurchase.purchase_date,
-      total_amount: remotePurchase.total_amount
-    },
-    items: oldItems
-  };
-
-  // 2. Rekonsiliasi delta stok per produk: delta = (new_qty - old_qty)
-  const productDeltas = new Map<string, { oldQty: number; newQty: number; newBuyPrice: number }>();
-  for (const item of oldItems) {
-    const existing = productDeltas.get(item.product_id) || { oldQty: 0, newQty: 0, newBuyPrice: item.buy_price };
-    existing.oldQty += Number(item.qty) || 0;
-    productDeltas.set(item.product_id, existing);
-  }
-
-  for (const item of payload.items) {
-    const existing = productDeltas.get(item.produkId) || { oldQty: 0, newQty: 0, newBuyPrice: item.hargaBeli };
-    existing.newQty += Number(item.qty) || 0;
-    existing.newBuyPrice = Number(item.hargaBeli) || 0;
-    productDeltas.set(item.produkId, existing);
-  }
-
-  // 3. Validasi stok tidak boleh minus di database
-  for (const [prodId, data] of productDeltas.entries()) {
-    const delta = data.newQty - data.oldQty;
-    const { data: prodData } = await supabase.from('products').select('id, name, stock').eq('id', prodId).single();
-    if (prodData) {
-      if (prodData.stock + delta < 0) {
-        throw new Error(
-          `Stok produk "${prodData.name}" tidak mencukupi untuk dikurangi. Stok saat ini: ${prodData.stock}, dibutuhkan pengurangan: ${Math.abs(delta)}. Sebagian barang sudah terjual.`
-        );
-      }
-    }
-  }
-
-  // 4. Update stok & buy_price di database
-  for (const [prodId, data] of productDeltas.entries()) {
-    const delta = data.newQty - data.oldQty;
-    const { data: prodData } = await supabase.from('products').select('stock').eq('id', prodId).single();
-    if (prodData) {
-      const updatePayload: any = { stock: prodData.stock + delta };
-      if (data.newQty > 0) {
-        updatePayload.buy_price = data.newBuyPrice;
-      }
-      await supabase.from('products').update(updatePayload).eq('id', prodId);
-    }
-  }
-
-  // 5. Update purchase_items: hapus item lama, insert item baru
-  await supabase.from('purchase_items').delete().eq('purchase_id', purchaseId);
-
-  const itemsToInsert = payload.items.map(it => ({
-    purchase_id: purchaseId,
-    product_id: it.produkId,
-    qty: it.qty,
-    buy_price: it.hargaBeli
-  }));
-  await supabase.from('purchase_items').insert(itemsToInsert);
-
-  // 6. Hitung ulang total dan update purchases
-  const totalAmount = payload.items.reduce((sum, item) => sum + (item.qty * item.hargaBeli), 0);
-  const nowIso = new Date().toISOString();
-
-  await supabase.from('purchases').update({
-    invoice_number: payload.noFaktur.trim(),
-    purchase_date: payload.tanggal,
-    total_amount: totalAmount
-  }).eq('id', purchaseId);
-
-  // 7. Snapshot data baru
-  const newDataSnapshot = {
-    purchase: {
-      id: purchaseId,
-      invoice_number: payload.noFaktur.trim(),
-      purchase_date: payload.tanggal,
-      total_amount: totalAmount
-    },
-    items: itemsToInsert
-  };
-
-  // 8. Catat audit log perubahan
-  let auditLogId = `audit-${Date.now()}`;
-  try {
-    const { data: auditData } = (await recordPurchaseAuditLog(
-      purchaseId,
-      oldDataSnapshot,
-      newDataSnapshot,
-      changeReason.trim(),
-      user
-    )) as { data: any[] | null; error: any };
-    if (auditData && auditData[0]?.id) {
-      auditLogId = auditData[0].id;
-    }
-  } catch (auditErr) {
-    console.warn('Gagal mencatat audit log:', auditErr);
-  }
-
-  return {
-    success: true,
-    purchase_id: purchaseId,
-    invoice_number: payload.noFaktur.trim(),
-    total_amount: totalAmount,
-    audit_log_id: auditLogId,
-    updated_at: nowIso
-  };
-}
-
 async function fallbackUpdatePurchaseInvoice(
   purchaseId: string,
   payload: UpdatePurchasePayload,
   changeReason: string,
   user: { id: string; name: string }
 ): Promise<UpdatePurchaseResult> {
-  // 1. Coba periksa apakah faktur ada di database remote Supabase terlebih dahulu
-  let remotePurchase: any = null;
-  try {
-    const query = supabase.from?.('purchases');
-    if (query && typeof query.select === 'function') {
-      const { data: dbPurchase } = await query
-        .select(`
-          id,
-          invoice_number,
-          purchase_date,
-          total_amount,
-          purchase_items (
-            id,
-            product_id,
-            qty,
-            buy_price
-          )
-        `)
-        .eq('id', purchaseId)
-        .maybeSingle();
-
-      if (dbPurchase) {
-        remotePurchase = dbPurchase;
-      } else if (payload.noFaktur) {
-        const { data: dbByInv } = await query
-          .select(`
-            id,
-            invoice_number,
-            purchase_date,
-            total_amount,
-            purchase_items (
-              id,
-              product_id,
-              qty,
-              buy_price
-            )
-          `)
-          .eq('invoice_number', payload.noFaktur.trim())
-          .maybeSingle();
-        if (dbByInv) {
-          remotePurchase = dbByInv;
-        }
-      }
-    }
-  } catch {
-    // Database offline atau dalam unit test mock, beralih ke in-memory store
-  }
-
-  if (remotePurchase) {
-    return await executeDirectSupabasePurchaseUpdate(
-      remotePurchase.id,
-      remotePurchase,
-      payload,
-      changeReason,
-      user
-    );
-  }
-
-  // 2. Jika tidak ditemukan di database remote atau offline, cari di state in-memory mock
   let purchase = mockPurchases.find(p => p.id === purchaseId);
   if (!purchase && payload.noFaktur) {
     purchase = mockPurchases.find(p => p.noFaktur === payload.noFaktur.trim());
   }
   if (!purchase) {
-    throw new Error(`Faktur pembelian dengan ID ${purchaseId} tidak ditemukan.`);
+    throw new Error(
+      `Faktur pembelian dengan ID ${purchaseId} belum mendukung penyuntingan atomik di backend D1 saat ini.`
+    );
   }
 
   // 2. Snapshot data lama
@@ -500,86 +323,17 @@ export async function updatePurchaseInvoice(
     }
   }
 
-  // 2. Panggil RPC Supabase untuk mutasi atomik & audit logging
+  // Eksekusi melalui store lokal jika ID ada pada state mock; jika ID berasal dari D1,
+  // koreksi faktur membutuhkan endpoint PUT /api/products/stock-movements atau returs/penyesuaian.
+  return await fallbackUpdatePurchaseInvoice(purchaseId, payload, changeReason, user);
+}
+
+function parseJsonSafe(raw: unknown): any {
+  if (typeof raw !== 'string') return raw;
   try {
-    const { data, error } = await supabase.rpc('update_purchase_invoice_atomic', {
-      p_purchase_id: purchaseId,
-      p_invoice_number: payload.noFaktur.trim(),
-      p_purchase_date: payload.tanggal,
-      p_items: payload.items.map(item => ({
-        product_id: item.produkId,
-        qty: item.qty,
-        buy_price: item.hargaBeli
-      })),
-      p_change_reason: changeReason.trim(),
-      p_user_id: isValidUUID(user?.id) ? user.id : null,
-      p_user_name: user?.name || null
-    });
-
-    if (error) {
-      const msg = error.message || '';
-      const isBusinessError =
-        error.code === 'P0001' ||
-        msg.includes('tidak mencukupi') ||
-        msg.includes('Alasan perubahan') ||
-        msg.includes('Nomor faktur') ||
-        msg.includes('tidak ditemukan') ||
-        msg.includes('lebih besar dari 0') ||
-        msg.includes('tidak boleh negatif');
-
-      if (msg.includes('tidak ditemukan') && payload.noFaktur) {
-        try {
-          const query = supabase.from?.('purchases');
-          if (query && typeof query.select === 'function') {
-            const { data: realPurchase } = await query
-              .select('id')
-              .eq('invoice_number', payload.noFaktur.trim())
-              .maybeSingle();
-
-            if (realPurchase && realPurchase.id && realPurchase.id !== purchaseId) {
-              console.warn(`ID faktur usang (${purchaseId}), mencoba update dengan ID terbaru (${realPurchase.id})`);
-              return await updatePurchaseInvoice(realPurchase.id, payload, changeReason, user);
-            }
-          }
-        } catch {
-          // Abaikan error lookup
-        }
-      }
-
-      if (isBusinessError) {
-        throw new Error(msg);
-      }
-
-      if (shouldFallback(error)) {
-        console.warn('RPC "update_purchase_invoice_atomic" gagal atau belum tersedia. Beralih ke fallback:', error.message);
-        return await fallbackUpdatePurchaseInvoice(purchaseId, payload, changeReason, user);
-      }
-
-      throw new Error(`Gagal memperbarui faktur pembelian: ${msg}`);
-    }
-
-    return data as UpdatePurchaseResult;
-  } catch (err: any) {
-    const errMsg = err?.message || '';
-    if (
-      errMsg.includes('Alasan perubahan') ||
-      errMsg.includes('Nomor faktur') ||
-      errMsg.includes('tidak mencukupi') ||
-      errMsg.includes('tidak ditemukan') ||
-      errMsg.includes('lebih besar dari 0') ||
-      errMsg.includes('tidak boleh negatif') ||
-      errMsg.includes('harus memiliki minimal satu') ||
-      errMsg.includes('harus disertakan')
-    ) {
-      throw err;
-    }
-
-    if (shouldFallback(err)) {
-      console.warn('Terjadi kesalahan koneksi atau RPC. Beralih ke fallback:', err.message);
-      return await fallbackUpdatePurchaseInvoice(purchaseId, payload, changeReason, user);
-    }
-
-    throw err;
+    return JSON.parse(raw);
+  } catch {
+    return raw;
   }
 }
 
@@ -589,38 +343,49 @@ export async function getPurchaseAuditLogs(purchaseId: string): Promise<Purchase
   }
 
   try {
-    const { data, error } = await supabase
-      .from('audit_logs')
-      .select('*')
-      .eq('entity_id', purchaseId)
-      .order('created_at', { ascending: false });
+    const res = await apiFetch<{ logs?: any[] }>(
+      '/api/audit-logs?table_name=purchases&limit=1000',
+      { method: 'GET' }
+    );
 
-    if (error) {
-      if (shouldFallback(error)) {
-        console.warn('Tabel "audit_logs" belum tersedia atau offline. Mengambil log dari fallback in-memory.');
-        return mockPurchaseAuditLogs.filter(log => log.entity_id === purchaseId || log.record_id === purchaseId);
-      }
-      throw new Error(`Gagal memuat log audit: ${error.message}`);
+    const matching = (res.logs ?? [])
+      .filter((log) => log.entity_id === purchaseId || log.record_id === purchaseId)
+      .map((log) => ({
+        id: String(log.id),
+        table_name: log.table_name,
+        record_id: log.record_id,
+        entity_id: String(log.entity_id || log.record_id || ''),
+        entity_name: log.entity_name,
+        action: String(log.action || ''),
+        old_data: parseJsonSafe(log.old_data),
+        new_data: parseJsonSafe(log.new_data),
+        performed_by: log.user_id ?? log.performed_by ?? null,
+        performer_name: log.performer_name ?? null,
+        notes: String(log.notes || ''),
+        created_at: String(log.created_at || ''),
+      }));
+
+    if (matching.length > 0) {
+      return matching;
     }
 
-    if (data && data.length > 0) {
-      return data as PurchaseAuditLog[];
-    }
-
-    // Jika kosong di database remote, periksa apakah ada log lokal in-memory
-    const localLogs = mockPurchaseAuditLogs.filter(log => log.entity_id === purchaseId || log.record_id === purchaseId);
-    return localLogs.length > 0 ? localLogs : [];
+    return mockPurchaseAuditLogs.filter(
+      (log) => log.entity_id === purchaseId || log.record_id === purchaseId
+    );
   } catch (err: any) {
     if (shouldFallback(err)) {
-      return mockPurchaseAuditLogs.filter(log => log.entity_id === purchaseId || log.record_id === purchaseId);
+      return mockPurchaseAuditLogs.filter(
+        (log) => log.entity_id === purchaseId || log.record_id === purchaseId
+      );
     }
-    throw err;
+    return mockPurchaseAuditLogs.filter(
+      (log) => log.entity_id === purchaseId || log.record_id === purchaseId
+    );
   }
 }
 
 /**
- * Menyimpan log audit mutasi faktur pembelian secara langsung ke public.audit_logs
- * dengan memastikan table_name ('purchases'), action, dan record_id selalu non-null.
+ * Menyimpan log audit mutasi faktur pembelian secara lokal untuk fallback kompatibilitas.
  */
 export async function recordPurchaseAuditLog(
   purchaseId: string,
@@ -629,16 +394,20 @@ export async function recordPurchaseAuditLog(
   reason: string,
   user: { id: string; name?: string }
 ) {
-  return await supabase.from('audit_logs').insert({
-    table_name: 'purchases', // WAJIB: kolom NOT NULL
-    action: 'UPDATE',         // WAJIB: kolom NOT NULL
-    record_id: purchaseId,    // WAJIB: kolom NOT NULL (text)
+  const entry: PurchaseAuditLog = {
+    id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    table_name: 'purchases',
+    record_id: purchaseId,
+    entity_name: 'purchases',
+    entity_id: purchaseId,
+    action: 'UPDATE',
     old_data: oldData,
     new_data: newData,
     performed_by: isValidUUID(user?.id) ? user.id : null,
     performer_name: user?.name || null,
     notes: reason || 'Koreksi faktur pembelian',
-    entity_name: 'purchases',
-    entity_id: isValidUUID(purchaseId) ? purchaseId : null,
-  });
+    created_at: new Date().toISOString(),
+  };
+  mockPurchaseAuditLogs.unshift(entry);
+  return { data: [entry], error: null };
 }

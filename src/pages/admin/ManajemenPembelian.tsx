@@ -22,7 +22,7 @@ import {
   type PurchaseChecklistData,
   type PurchaseInvoicePdfMode
 } from '../../utils/purchaseInvoicePdf';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -136,21 +136,15 @@ export default function ManajemenPembelian() {
 
   const fetchCurrentUser = async () => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      const res = await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' });
+      const user = res?.user;
       if (user) {
-        const { data: profile } = await supabase
-          .from('pengelola')
-          .select('nama, role')
-          .eq('id', user.id)
-          .single();
-
         setCurrentUser({
           id: user.id,
-          name: profile?.nama || user.user_metadata?.nama || user.email || 'Pengelola',
-          role: profile?.role || 'admin'
+          name: user.full_name || user.nama || user.email || 'Pengelola',
+          role: user.role || 'admin'
         });
       } else {
-        // Fallback for development / demo mode
         setCurrentUser({
           id: 'dev-admin-id',
           name: 'Admin SIMKOP',

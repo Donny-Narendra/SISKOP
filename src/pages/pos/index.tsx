@@ -16,7 +16,7 @@ import OperatorOpnameDrawer from '../../components/pos/OperatorOpnameDrawer';
 import { processCheckout } from '../../services/posCheckoutService';
 import { getMemberFinancials, MemberFinancials } from '../../services/posCreditService';
 import { holdTransaction, getParkedSales } from '../../services/posParkedService';
-import { cleanupExpiredParkedSales, getPosSettings } from '../../services/posSettingsService';
+import { getPosSettings } from '../../services/posSettingsService';
 import { getActiveShift, CashierShift } from '../../services/cashierShiftService';
 import {
   ensureDailyOpnameAssignments,
@@ -25,7 +25,7 @@ import {
   submitRecountObservation,
   type OperatorBlindTask,
 } from '../../services/stockOpnameService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { Produk } from '../../services/koperasiService';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
@@ -130,8 +130,9 @@ export default function POSPage() {
 
     async function initSession() {
       try {
-        const { data: { user } } = await supabase.auth.getUser();
-        let cashierInfo: {
+        const meRes = await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' });
+        const user = meRes?.user;
+        const cashierInfo: {
           id: string;
           nama: string;
           role?: string;
@@ -140,49 +141,12 @@ export default function POSPage() {
           opname_only_login?: boolean;
         } = {
           id: user?.id || '00000000-0000-0000-0000-000000000000',
-          nama: 'Kasir POS',
-          role: user?.app_metadata?.role || 'operator',
-          can_access_pos: true,
-          can_access_opname: true,
-          opname_only_login: false,
+          nama: user?.full_name || user?.nama || user?.email || 'Kasir POS',
+          role: user?.role || 'operator',
+          can_access_pos: user ? user.can_access_pos !== false : true,
+          can_access_opname: user ? user.can_access_opname !== false : true,
+          opname_only_login: Boolean(user?.opname_only ?? user?.opname_only_login),
         };
-
-        if (user?.id) {
-          const { data: pengelola, error: pengelolaErr } = await supabase
-            .from('pengelola')
-            .select('id, nama, role, can_access_pos, can_access_opname, opname_only_login')
-            .eq('id', user.id)
-            .single();
-
-          if (!pengelolaErr && pengelola) {
-            const effectiveRole = pengelola.role || user.app_metadata?.role || 'operator';
-            cashierInfo = {
-              id: pengelola.id,
-              nama: pengelola.nama || 'Kasir POS',
-              role: effectiveRole,
-              can_access_pos: pengelola.can_access_pos !== false,
-              can_access_opname: pengelola.can_access_opname !== false,
-              opname_only_login: Boolean(pengelola.opname_only_login),
-            };
-          } else {
-            const { data: basicPengelola } = await supabase
-              .from('pengelola')
-              .select('id, nama, role')
-              .eq('id', user.id)
-              .single();
-            const effectiveRole = basicPengelola?.role || user.app_metadata?.role || 'operator';
-            if (basicPengelola?.nama) {
-              cashierInfo = {
-                ...cashierInfo,
-                id: basicPengelola.id,
-                nama: basicPengelola.nama,
-                role: effectiveRole,
-              };
-            } else {
-              cashierInfo.role = effectiveRole;
-            }
-          }
-        }
 
         if (
           cashierInfo.role !== 'admin' &&
@@ -231,14 +195,18 @@ export default function POSPage() {
     loadProductCatalog();
     refreshParkedCount();
 
-    // Auto-cleanup expired parked transactions on POS startup
-    cleanupExpiredParkedSales().then(res => {
-      if (res.success && res.cleanedCount > 0) {
-        showToast(`Auto-restock: ${res.cleanedCount} transaksi kadaluwarsa dibersihkan.`, 'info');
-        loadProductCatalog();
-        refreshParkedCount();
-      }
-    });
+    // Auto-cleanup expired parked transactions on POS startup via D1 API
+    apiFetch<{ cleanedCount?: number }>('/api/pos/parked-notes?cleanup_expired=true', {
+      method: 'GET',
+    })
+      .then(res => {
+        if (res && Number(res.cleanedCount ?? 0) > 0) {
+          showToast(`Auto-restock: ${res.cleanedCount} transaksi kadaluwarsa dibersihkan.`, 'info');
+          loadProductCatalog();
+          refreshParkedCount();
+        }
+      })
+      .catch(() => {});
 
     const loadActivePosMembers = async () => {
       const filterActive = (rows: any[] | null | undefined) =>
@@ -248,28 +216,15 @@ export default function POSPage() {
           return st === 'aktif' && mst === 'ACTIVE';
         });
 
-      const { data, error } = await supabase
-        .from('anggota')
-        .select('id, nomor_referensi, nrp, nama, satker, tanggal_lahir, take_home_pay, status, membership_status')
-        .eq('status', 'aktif');
-
-      if (
-        error &&
-        (
-          error.code === '42703' ||
-          error.code === 'PGRST204' ||
-          String(error.message || '').toLowerCase().includes('satker')
-        )
-      ) {
-        const fallbackRes = await supabase
-          .from('anggota')
-          .select('id, nomor_referensi, nrp, nama, tanggal_lahir, take_home_pay, status, membership_status')
-          .eq('status', 'aktif');
-        setMembers(filterActive(fallbackRes.data));
-        return;
+      try {
+        const res = await apiFetch<{ members?: any[] }>('/api/members?status=aktif', {
+          method: 'GET',
+        });
+        setMembers(filterActive(res.members));
+      } catch (err) {
+        console.warn('Gagal memuat daftar anggota POS:', err);
+        setMembers([]);
       }
-
-      setMembers(filterActive(data));
     };
 
     loadActivePosMembers();
