@@ -19,21 +19,14 @@ vi.mock('../../context/FeedbackContext', () => ({
   }),
 }));
 
-// Mock Supabase
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        order: vi.fn().mockResolvedValue({
-          data: [
-            { id: 'm-1', nama: 'Sertu Budi', nrp: '12345' },
-            { id: 'm-2', nama: 'Kopda Joko', nrp: '67890' }
-          ],
-          error: null
-        })
-      })
-    })
-  }
+// Mock apiClient
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({
+    members: [
+      { id: 'm-1', nama: 'Sertu Budi', nrp: '12345' },
+      { id: 'm-2', nama: 'Kopda Joko', nrp: '67890' }
+    ]
+  })
 }));
 
 // Mock shoppingSavingsLedgerService

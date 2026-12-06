@@ -5,14 +5,13 @@ import {
   getMemberShoppingLedger,
   getSaleDetailByInvoice,
   syncOrphanSalesToDepositLedger,
-  sanitizeNumber
+  sanitizeNumber,
+  ShoppingLedgerItem
 } from './shoppingSavingsLedgerService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn()
 }));
 
 describe('shoppingSavingsLedgerService', () => {
@@ -30,29 +29,18 @@ describe('shoppingSavingsLedgerService', () => {
   });
 
   describe('getBelanjaDepositTypeIds', () => {
-    it('mengidentifikasi kode BELANJA, SB, atau nama belanja', async () => {
-      const mockSelect = vi.fn().mockResolvedValue({
-        data: [
-          { id: 'dt-1', code: 'BELANJA', name: 'Simpanan Belanja' },
-          { id: 'dt-2', code: 'SW', name: 'Simpanan Wajib' },
-          { id: 'dt-3', code: 'SB', name: 'Tabungan Belanja Hari Raya' }
-        ],
-        error: null
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: mockSelect
+    it('mengidentifikasi kode BELANJA, SB, atau nama belanja dari D1 endpoint', async () => {
+      (apiFetch as any).mockResolvedValue({
+        depositTypeIds: ['dt-1', 'dt-3']
       });
 
       const ids = await getBelanjaDepositTypeIds();
       expect(ids).toEqual(['dt-1', 'dt-3']);
-      expect(supabase.from).toHaveBeenCalledWith('deposit_types');
+      expect(apiFetch).toHaveBeenCalledWith('/api/reports/shopping-savings-ledger?mode=types');
     });
 
-    it('mengembalikan array kosong jika query error', async () => {
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockResolvedValue({ data: null, error: { message: 'Timeout' } })
-      });
+    it('mengembalikan array kosong jika request gagal', async () => {
+      (apiFetch as any).mockRejectedValue(new Error('Timeout'));
 
       const ids = await getBelanjaDepositTypeIds();
       expect(ids).toEqual([]);
@@ -61,48 +49,38 @@ describe('shoppingSavingsLedgerService', () => {
 
   describe('getShoppingSavingsSummary', () => {
     it('menghitung total setoran, penarikan/belanja, sisa saldo, dan jumlah anggota pengguna', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja' }],
-              error: null
-            })
-          };
+      (apiFetch as any).mockImplementation((url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') {
+          return Promise.resolve({ success: true, syncedCount: 0 });
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'md-1', member_id: 'm-1' },
-                  { id: 'md-2', member_id: 'm-2' }
-                ],
-                error: null
-              })
-            })
-          };
+        if (url.startsWith('/api/reports/shopping-savings-ledger')) {
+          return Promise.resolve({
+            summary: {
+              totalDeposit: 300000,
+              totalWithdrawal: 85000,
+              currentBalance: 215000,
+              activeMemberCount: 2,
+              totalTransactions: 4
+            }
+          });
         }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  { member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 100000 },
-                  { member_deposit_id: 'md-1', transaction_type: 'withdrawal', amount: 35000 },
-                  { member_deposit_id: 'md-2', transaction_type: 'deposit', amount: 200000 },
-                  { member_deposit_id: 'md-2', transaction_type: 'withdrawal', amount: 50000 }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return Promise.resolve({});
       });
 
       const summary = await getShoppingSavingsSummary();
 
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        1,
+        '/api/reports/shopping-savings-ledger',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ action: 'sync_orphan_sales' })
+        })
+      );
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        2,
+        '/api/reports/shopping-savings-ledger?mode=ledger'
+      );
       expect(summary.totalDeposit).toBe(300000);
       expect(summary.totalWithdrawal).toBe(85000);
       expect(summary.currentBalance).toBe(215000);
@@ -113,85 +91,61 @@ describe('shoppingSavingsLedgerService', () => {
 
   describe('getMemberShoppingLedger', () => {
     it('menghitung running balance kronologis dengan tepat untuk setiap mutasi', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja' }],
-              error: null
-            })
-          };
+      const mockItems: ShoppingLedgerItem[] = [
+        {
+          id: 'tx-1',
+          member_deposit_id: 'md-1',
+          transaction_date: '2026-01-05T08:00:00Z',
+          member_id: 'm-1',
+          member_name: 'Sertu Budi',
+          member_nrp: '12345',
+          transaction_type: 'deposit',
+          amount: 100000,
+          debit: 100000,
+          credit: 0,
+          running_balance: 100000,
+          member_running_balance: 100000,
+          reference_no: 'TRX-001',
+          description: 'Iuran Simpanan Belanja Jan 2026',
+          payment_method: 'potong_gaji',
+          cashier_id: 'p-1',
+          cashier_name: 'Kasir Maya',
+          created_at: '2026-01-05T08:00:00Z',
+          is_pos_sale: false
+        },
+        {
+          id: 'tx-2',
+          member_deposit_id: 'md-1',
+          transaction_date: '2026-01-10T12:30:00Z',
+          member_id: 'm-1',
+          member_name: 'Sertu Budi',
+          member_nrp: '12345',
+          transaction_type: 'withdrawal',
+          amount: 45000,
+          debit: 0,
+          credit: 45000,
+          running_balance: 55000,
+          member_running_balance: 55000,
+          reference_no: 'INV-20260110-01',
+          description: 'Belanja Toko di Kasir POS (INV-20260110-01)',
+          notes: 'Transaksi kasir',
+          payment_method: 'potong_simpanan_belanja',
+          cashier_id: 'p-1',
+          cashier_name: 'Kasir Maya',
+          created_at: '2026-01-10T12:30:00Z',
+          is_pos_sale: true
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-belanja' }
-                ],
-                error: null
-              })
-            })
-          };
+      ];
+
+      (apiFetch as any).mockImplementation((_url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') {
+          return Promise.resolve({ success: true, syncedCount: 0 });
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-1', nama: 'Sertu Budi', nrp: '12345' }],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'p-1', nama: 'Kasir Maya' }],
-              error: null
-            })
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'tx-1',
-                      member_deposit_id: 'md-1',
-                      transaction_date: '2026-01-05T08:00:00Z',
-                      transaction_type: 'deposit',
-                      amount: 100000,
-                      description: 'Iuran Simpanan Belanja Jan 2026',
-                      reference_no: 'TRX-001',
-                      payment_method: 'potong_gaji',
-                      notes: null,
-                      created_by: 'p-1',
-                      created_at: '2026-01-05T08:00:00Z'
-                    },
-                    {
-                      id: 'tx-2',
-                      member_deposit_id: 'md-1',
-                      transaction_date: '2026-01-10T12:30:00Z',
-                      transaction_type: 'withdrawal',
-                      amount: 45000,
-                      description: 'Belanja Toko di Kasir POS (INV-20260110-01)',
-                      reference_no: 'INV-20260110-01',
-                      payment_method: 'potong_simpanan_belanja',
-                      notes: 'Transaksi kasir',
-                      created_by: 'p-1',
-                      created_at: '2026-01-10T12:30:00Z'
-                    }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return Promise.resolve({
+          items: mockItems,
+          openingBalance: 0,
+          totalItems: 2
+        });
       });
 
       const result = await getMemberShoppingLedger();
@@ -212,140 +166,125 @@ describe('shoppingSavingsLedgerService', () => {
       expect(result.items[1].cashier_name).toBe('Kasir Maya');
     });
 
-    it('mendukung filter jenis mutasi deposit atau withdrawal', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja' }],
-              error: null
-            })
-          };
+    it('mendukung filter jenis mutasi deposit atau withdrawal serta parameter query lengkap', async () => {
+      (apiFetch as any).mockImplementation((url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') {
+          return Promise.resolve({ success: true, syncedCount: 0 });
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-belanja' }],
-                error: null
-              })
-            })
-          };
+        if (url.includes('transaction_type=deposit')) {
+          return Promise.resolve({
+            items: [
+              {
+                id: 'tx-1',
+                member_deposit_id: 'md-1',
+                transaction_date: '2026-01-01',
+                member_id: 'm-1',
+                member_name: 'Sertu Budi',
+                member_nrp: '12345',
+                transaction_type: 'deposit',
+                amount: 100000,
+                debit: 100000,
+                credit: 0,
+                running_balance: 100000,
+                member_running_balance: 100000,
+                reference_no: 'SETORAN',
+                description: 'Setoran',
+                created_at: '2026-01-01',
+                is_pos_sale: false
+              }
+            ],
+            openingBalance: 0,
+            totalItems: 1
+          });
         }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-1', nama: 'Sertu Budi', nrp: '12345' }],
-                error: null
-              })
-            })
-          };
+        if (url.includes('transaction_type=withdrawal')) {
+          return Promise.resolve({
+            items: [
+              {
+                id: 'tx-2',
+                member_deposit_id: 'md-1',
+                transaction_date: '2026-01-02',
+                member_id: 'm-1',
+                member_name: 'Sertu Budi',
+                member_nrp: '12345',
+                transaction_type: 'withdrawal',
+                amount: 40000,
+                debit: 0,
+                credit: 40000,
+                running_balance: 60000,
+                member_running_balance: 60000,
+                reference_no: 'INV-002',
+                description: 'Belanja POS',
+                created_at: '2026-01-02',
+                is_pos_sale: true
+              }
+            ],
+            openingBalance: 100000,
+            totalItems: 1
+          });
         }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockResolvedValue({ data: [], error: null })
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    { id: 'tx-1', member_deposit_id: 'md-1', transaction_type: 'deposit', amount: 100000, created_at: '2026-01-01' },
-                    { id: 'tx-2', member_deposit_id: 'md-1', transaction_type: 'withdrawal', amount: 40000, created_at: '2026-01-02' }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return Promise.resolve({ items: [], openingBalance: 0, totalItems: 0 });
       });
 
       const resDepositOnly = await getMemberShoppingLedger({ transactionType: 'deposit' });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/reports/shopping-savings-ledger?mode=ledger&transaction_type=deposit'
+      );
       expect(resDepositOnly.items).toHaveLength(1);
       expect(resDepositOnly.items[0].transaction_type).toBe('deposit');
 
-      const resWithdrawalOnly = await getMemberShoppingLedger({ transactionType: 'withdrawal' });
+      const resWithdrawalOnly = await getMemberShoppingLedger({
+        memberId: 'm-1',
+        startDate: '2026-01-01',
+        endDate: '2026-01-31',
+        transactionType: 'withdrawal',
+        searchQuery: 'Budi'
+      });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/reports/shopping-savings-ledger?mode=ledger&member_id=m-1&start_date=2026-01-01&end_date=2026-01-31&transaction_type=withdrawal&search=Budi'
+      );
       expect(resWithdrawalOnly.items).toHaveLength(1);
       expect(resWithdrawalOnly.items[0].transaction_type).toBe('withdrawal');
+      expect(resWithdrawalOnly.openingBalance).toBe(100000);
     });
   });
 
   describe('getSaleDetailByInvoice', () => {
     it('mengambil data struk belanja POS dan daftar item barangnya', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: {
-                    id: 'sale-123',
-                    sale_number: 'INV-20260110-001',
-                    created_at: '2026-01-10T12:00:00Z',
-                    cashier_id: 'cashier-1',
-                    member_id: 'member-1',
-                    subtotal: 50000,
-                    discount: 0,
-                    total_amount: 50000,
-                    paid_amount: 50000,
-                    paid_cash: 0,
-                    paid_deposit: 50000,
-                    paid_credit: 0,
-                    payment_scheme: 'deposit'
-                  },
-                  error: null
-                })
-              })
-            })
-          };
+      (apiFetch as any).mockResolvedValue({
+        sale: {
+          id: 'sale-123',
+          sale_number: 'INV-20260110-001',
+          created_at: '2026-01-10T12:00:00Z',
+          cashier_name: 'Siti Rahma',
+          member_name: 'Mayor Dani',
+          member_nrp: '998877',
+          subtotal: 50000,
+          discount: 0,
+          total_amount: 50000,
+          paid_amount: 50000,
+          paid_cash: 0,
+          paid_deposit: 50000,
+          paid_credit: 0,
+          payment_scheme: 'deposit',
+          items: [
+            {
+              id: 'si-1',
+              product_id: 'p-1',
+              product_name: 'Beras Premium 5kg',
+              quantity: 1,
+              unit_price: 50000,
+              subtotal: 50000
+            }
+          ]
         }
-        if (table === 'sale_items') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'si-1',
-                    product_id: 'p-1',
-                    product_name: 'Beras Premium 5kg',
-                    quantity: 1,
-                    unit_price: 50000,
-                    subtotal: 50000
-                  }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { nama: 'Siti Rahma' }, error: null })
-              })
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { nama: 'Mayor Dani', nrp: '998877' }, error: null })
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
       });
 
       const detail = await getSaleDetailByInvoice('INV-20260110-001');
 
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/reports/shopping-savings-ledger?mode=sale_detail&sale_number=INV-20260110-001&sale_id=INV-20260110-001'
+      );
       expect(detail).not.toBeNull();
       expect(detail?.sale_number).toBe('INV-20260110-001');
       expect(detail?.member_name).toBe('Mayor Dani');
@@ -356,13 +295,7 @@ describe('shoppingSavingsLedgerService', () => {
     });
 
     it('mengembalikan null jika nomor invoice tidak ditemukan', async () => {
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-          })
-        })
-      });
+      (apiFetch as any).mockResolvedValue({ sale: null });
 
       const detail = await getSaleDetailByInvoice('NON-EXISTENT');
       expect(detail).toBeNull();
@@ -370,264 +303,91 @@ describe('shoppingSavingsLedgerService', () => {
   });
 
   describe('syncOrphanSalesToDepositLedger', () => {
-    it('menyinkronkan orphan sales dengan paid_deposit > 0 ke deposit_transactions', async () => {
-      const mockDepositTxInsert = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'sale-orphan-1',
-                      sale_number: 'INV-20261105-01',
-                      member_id: 'member-123',
-                      paid_deposit: 21000,
-                      cashier_id: 'cashier-456',
-                      created_at: '2026-11-05T10:00:00Z',
-                      sale_status: 'completed'
-                    }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: { id: 'dt-belanja-id', code: 'BELANJA' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }) // not yet existing
-              })
-            }),
-            insert: mockDepositTxInsert
-          };
-        }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({
-                    data: { id: 'member-dep-account-id' },
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      });
+    it('mengirim POST action sync_orphan_sales ke /api/reports/shopping-savings-ledger', async () => {
+      (apiFetch as any).mockResolvedValue({ success: true, syncedCount: 1 });
 
       await syncOrphanSalesToDepositLedger();
 
-      expect(mockDepositTxInsert).toHaveBeenCalledTimes(1);
-      expect(mockDepositTxInsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          member_deposit_id: 'member-dep-account-id',
-          transaction_type: 'withdrawal',
-          amount: 21000,
-          reference_no: 'INV-20261105-01',
-          payment_method: 'potong_simpanan_belanja',
-          description: 'Belanja Kasir POS (INV-20261105-01)',
-          created_by: 'cashier-456'
-        })
-      );
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/reports/shopping-savings-ledger', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'sync_orphan_sales' })
+      });
     });
 
-    it('tidak menduplikasi mutasi jika reference_no sudah ada di deposit_transactions', async () => {
-      const mockDepositTxInsert = vi.fn().mockResolvedValue({ error: null });
+    it('menangani error sinkronisasi dengan aman tanpa melempar exception', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      (apiFetch as any).mockRejectedValue(new Error('Network error'));
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'sale-already-synced',
-                      sale_number: 'INV-20261105-99',
-                      member_id: 'member-123',
-                      paid_deposit: 21000,
-                      cashier_id: 'cashier-456',
-                      created_at: '2026-11-05T10:00:00Z',
-                      sale_status: 'completed'
-                    }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: { id: 'dt-belanja-id', code: 'BELANJA' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: { id: 'existing-tx-id' }, // already exists
-                  error: null
-                })
-              })
-            }),
-            insert: mockDepositTxInsert
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      });
-
-      await syncOrphanSalesToDepositLedger();
-
-      expect(mockDepositTxInsert).not.toHaveBeenCalled();
+      await expect(syncOrphanSalesToDepositLedger()).resolves.toBeUndefined();
+      expect(warnSpy).toHaveBeenCalled();
+      warnSpy.mockRestore();
     });
 
     it('menampilkan transaksi belanja kasir POS Rp 21.000 dengan nota pembelanjaan di buku besar belanja', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_types') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'dt-belanja-1', code: 'BELANJA' }, error: null })
-              }),
-              then: (resolve: any) => resolve({ data: [{ id: 'dt-belanja-1', code: 'BELANJA', name: 'Simpanan Belanja' }], error: null })
-            })
-          };
+      (apiFetch as any).mockImplementation((_url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') {
+          return Promise.resolve({ success: true, syncedCount: 1 });
         }
-        if (table === 'member_deposits') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-belanja-1' }],
-                error: null
-              }),
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'md-1' }, error: null })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'sale-pos-21k',
-                      sale_number: 'INV-20261105-001',
-                      member_id: 'm-1',
-                      cashier_id: 'p-1',
-                      paid_deposit: 21000,
-                      total_amount: 21000,
-                      payment_scheme: 'split',
-                      sale_status: 'completed',
-                      created_at: '2026-11-05T09:30:00Z'
-                    }
-                  ],
-                  error: null
-                }),
-                then: (resolve: any) => resolve({
-                  data: [
-                    {
-                      id: 'sale-pos-21k',
-                      sale_number: 'INV-20261105-001',
-                      member_id: 'm-1',
-                      cashier_id: 'p-1',
-                      paid_deposit: 21000,
-                      total_amount: 21000,
-                      payment_scheme: 'split',
-                      sale_status: 'completed',
-                      created_at: '2026-11-05T09:30:00Z'
-                    }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-1', nama: 'Sertu Budi', nrp: '12345' }],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'p-1', nama: 'Kasir Andi' }],
-              error: null
-            })
-          };
-        }
-        if (table === 'deposit_transactions') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'tx-setoran-1',
-                      member_deposit_id: 'md-1',
-                      transaction_type: 'deposit',
-                      amount: 7450000,
-                      description: 'Setoran Simpanan Belanja',
-                      reference_no: 'SETORAN-01',
-                      created_at: '2026-11-01T08:00:00Z'
-                    }
-                  ],
-                  error: null
-                })
-              }),
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-              })
-            }),
-            insert: vi.fn().mockResolvedValue({ error: null })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        return Promise.resolve({
+          items: [
+            {
+              id: 'tx-setoran-1',
+              member_deposit_id: 'md-1',
+              transaction_date: '2026-11-01T08:00:00Z',
+              member_id: 'm-1',
+              member_name: 'Sertu Budi',
+              member_nrp: '12345',
+              transaction_type: 'deposit',
+              amount: 7450000,
+              debit: 7450000,
+              credit: 0,
+              running_balance: 7450000,
+              member_running_balance: 7450000,
+              reference_no: 'SETORAN-01',
+              description: 'Setoran Simpanan Belanja',
+              created_at: '2026-11-01T08:00:00Z',
+              is_pos_sale: false
+            },
+            {
+              id: 'tx-pos-21k',
+              member_deposit_id: 'md-1',
+              transaction_date: '2026-11-05T09:30:00Z',
+              member_id: 'm-1',
+              member_name: 'Sertu Budi',
+              member_nrp: '12345',
+              transaction_type: 'withdrawal',
+              amount: 21000,
+              debit: 0,
+              credit: 21000,
+              running_balance: 7450000 - 21000,
+              member_running_balance: 7450000 - 21000,
+              reference_no: 'INV-20261105-001',
+              description: 'Belanja Kasir POS (INV-20261105-001)',
+              payment_method: 'potong_simpanan_belanja',
+              cashier_id: 'p-1',
+              cashier_name: 'Kasir Andi',
+              created_at: '2026-11-05T09:30:00Z',
+              is_pos_sale: true
+            }
+          ],
+          openingBalance: 0,
+          totalItems: 2
+        });
       });
 
       const res = await getMemberShoppingLedger();
 
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        1,
+        '/api/reports/shopping-savings-ledger',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ action: 'sync_orphan_sales' })
+        })
+      );
       expect(res.items.length).toBeGreaterThanOrEqual(2);
-      
+
       const depositItem = res.items.find(i => i.transaction_type === 'deposit');
       expect(depositItem).toBeDefined();
       expect(depositItem?.amount).toBe(7450000);
@@ -645,4 +405,3 @@ describe('shoppingSavingsLedgerService', () => {
     });
   });
 });
-

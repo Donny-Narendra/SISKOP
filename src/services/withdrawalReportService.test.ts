@@ -13,12 +13,10 @@ import {
   sanitizeNumber,
   WithdrawalLedgerItem
 } from './withdrawalReportService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn()
 }));
 
 describe('withdrawalReportService', () => {
@@ -26,21 +24,8 @@ describe('withdrawalReportService', () => {
     vi.clearAllMocks();
   });
 
-  function createQueryMock(data: any, error: any = null) {
-    const obj: any = {};
-    const mockPromise = Promise.resolve({ data, error });
-    obj.select = vi.fn(() => obj);
-    obj.eq = vi.fn(() => obj);
-    obj.gte = vi.fn(() => obj);
-    obj.lte = vi.fn(() => obj);
-    obj.in = vi.fn(() => obj);
-    obj.order = vi.fn(() => obj);
-    obj.then = (onResolve: any, onReject: any) => mockPromise.then(onResolve, onReject);
-    return obj;
-  }
-
   describe('getWithdrawableDepositTypes', () => {
-    it('fetches deposit types ordered by name ascending', async () => {
+    it('fetches deposit types ordered by name ascending from /api/reports/withdrawals', async () => {
       const mockTypes: DepositTypeOption[] = [
         { id: 'dt-1', code: 'BELANJA', name: 'Simpanan Belanja Bulanan', can_be_withdrawn: true },
         { id: 'dt-2', code: 'LEBARAN', name: 'Simpanan Hari Raya (Lebaran)', can_be_withdrawn: true },
@@ -48,18 +33,18 @@ describe('withdrawalReportService', () => {
         { id: 'dt-4', code: 'WAJIB', name: 'Simpanan Wajib', can_be_withdrawn: false }
       ];
 
-      (supabase.from as any).mockReturnValue(createQueryMock(mockTypes, null));
+      (apiFetch as any).mockResolvedValue({ depositTypes: mockTypes });
 
       const types = await getWithdrawableDepositTypes();
 
-      expect(supabase.from).toHaveBeenCalledWith('deposit_types');
+      expect(apiFetch).toHaveBeenCalledWith('/api/reports/withdrawals?view=types');
       expect(types).toEqual(mockTypes);
       expect(types).toHaveLength(4);
     });
 
-    it('returns empty array and logs error when query fails', async () => {
+    it('returns empty array and logs error when API request fails', async () => {
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      (supabase.from as any).mockReturnValue(createQueryMock(null, { message: 'Database connection failed' }));
+      (apiFetch as any).mockRejectedValue(new Error('Database connection failed'));
 
       const types = await getWithdrawableDepositTypes();
 
@@ -132,6 +117,7 @@ describe('withdrawalReportService', () => {
       {
         id: 'tx-1',
         amount: 1000000,
+        transaction_date: '2025-04-10',
         created_at: '2025-04-10T10:00:00.000Z',
         reference_no: 'WD-2025-001',
         payment_method: 'transfer',
@@ -140,29 +126,20 @@ describe('withdrawalReportService', () => {
         created_by: 'user-admin-1',
         transaction_type: 'withdrawal',
         member_deposit_id: 'md-1',
-        member_deposits: {
-          id: 'md-1',
-          member_id: 'm-1',
-          deposit_type_id: 'dt-1',
-          deposit_types: {
-            id: 'dt-1',
-            name: 'Simpanan Lebaran',
-            code: 'SL'
-          },
-          anggota: {
-            id: 'm-1',
-            nama: 'Budi Santoso',
-            nrp: '123456',
-            tanggal_lahir: '1982-05-10',
-            bank_name: 'BRI',
-            bank_account_number: '1234-01-000123-50-1',
-            status: 'aktif'
-          }
-        }
+        member_id: 'm-1',
+        member_name: 'Budi Santoso',
+        member_nrp: '123456',
+        tanggal_lahir: '1982-05-10',
+        bank_name: 'BRI',
+        bank_account_number: '1234-01-000123-50-1',
+        deposit_type_id: 'dt-1',
+        deposit_type_code: 'SL',
+        deposit_type_name: 'Simpanan Lebaran'
       },
       {
         id: 'tx-2',
         amount: 500000,
+        transaction_date: '2025-04-11',
         created_at: '2025-04-11T14:30:00.000Z',
         reference_no: 'WD-2025-002',
         payment_method: 'tunai',
@@ -171,59 +148,38 @@ describe('withdrawalReportService', () => {
         created_by: 'user-admin-1',
         transaction_type: 'withdrawal',
         member_deposit_id: 'md-2',
-        member_deposits: {
-          id: 'md-2',
-          member_id: 'm-2',
-          deposit_type_id: 'dt-2',
-          deposit_types: {
-            id: 'dt-2',
-            name: 'Simpanan Belanja',
-            code: 'SB'
-          },
-          anggota: {
-            id: 'm-2',
-            nama: 'Siti Aminah',
-            nrp: '654321',
-            tanggal_lahir: '1989-11-20',
-            bank_name: 'Mandiri',
-            bank_account_number: '137-00-1234567-8',
-            status: 'aktif'
-          }
-        }
+        member_id: 'm-2',
+        member_name: 'Siti Aminah',
+        member_nrp: '654321',
+        tanggal_lahir: '1989-11-20',
+        bank_name: 'Mandiri',
+        bank_account_number: '137-00-1234567-8',
+        deposit_type_id: 'dt-2',
+        deposit_type_code: 'SB',
+        deposit_type_name: 'Simpanan Belanja'
       }
     ];
 
-    const mockLoansData = [
-      {
-        id: 'loan-1',
-        member_id: 'm-1',
-        amount: 5000000,
-        status: 'active',
-        loan_repayments: [
-          { amount_paid: 1000000 },
-          { amount_paid: 1000000 }
-        ]
+    const mockActiveLoansByMember = {
+      'm-1': {
+        count: 1,
+        totalBalance: 3000000
       }
-    ];
+    };
 
     it('successfully fetches and maps withdrawal transactions with active loan detection', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') {
-          return createQueryMock(mockTxData, null);
-        }
-        if (table === 'loans') {
-          return createQueryMock(mockLoansData, null);
-        }
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
       });
 
       const result = await getWithdrawalDetailedLedger();
 
       expect(result).toHaveLength(2);
-      expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
-      expect(supabase.from).toHaveBeenCalledWith('loans');
+      expect(apiFetch).toHaveBeenCalledWith('/api/reports/withdrawals');
 
-      // Member 1 has active loan (5,000,000 - 2,000,000 = 3,000,000 remaining)
+      // Member 1 has active loan (remaining 3,000,000)
       const item1 = result.find(r => r.member_id === 'm-1');
       expect(item1).toBeDefined();
       expect(item1?.has_active_loan).toBe(true);
@@ -242,11 +198,28 @@ describe('withdrawalReportService', () => {
       expect(item2?.member_name).toBe('Siti Aminah');
     });
 
+    it('passes start_date and end_date query params to /api/reports/withdrawals', async () => {
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
+      });
+
+      await getWithdrawalDetailedLedger({
+        startDate: '2025-04-01',
+        endDate: '2025-04-30'
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/reports/withdrawals?start_date=2025-04-01&end_date=2025-04-30'
+      );
+    });
+
     it('applies depositTypeCode filter properly', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(mockTxData, null);
-        if (table === 'loans') return createQueryMock(mockLoansData, null);
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
       });
 
       // Filter by category 'lebaran'
@@ -265,6 +238,7 @@ describe('withdrawalReportService', () => {
         {
           id: 'tx-term-1',
           amount: 3500000,
+          transaction_date: '2025-05-01',
           created_at: '2025-05-01T08:00:00.000Z',
           reference_no: 'TRM-2025-001',
           payment_method: 'transfer',
@@ -273,34 +247,26 @@ describe('withdrawalReportService', () => {
           created_by: 'admin-1',
           transaction_type: 'termination',
           member_deposit_id: 'md-3',
-          member_deposits: {
-            id: 'md-3',
-            member_id: 'm-3',
-            deposit_type_id: 'dt-3',
-            deposit_types: {
-              id: 'dt-3',
-              name: 'Simpanan Pokok',
-              code: 'POKOK'
-            },
-            anggota: {
-              id: 'm-3',
-              nama: 'Agus Sutanto',
-              nrp: '789012',
-              tanggal_lahir: '1978-03-14',
-              bank_name: 'BNI',
-              bank_account_number: '987654321',
-              status: 'nonaktif'
-            }
-          }
+          member_id: 'm-3',
+          member_name: 'Agus Sutanto',
+          member_nrp: '789012',
+          tanggal_lahir: '1978-03-14',
+          bank_name: 'BNI',
+          bank_account_number: '987654321',
+          deposit_type_id: 'dt-3',
+          deposit_type_code: 'POKOK',
+          deposit_type_name: 'Simpanan Pokok'
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(termTxData, null);
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: termTxData,
+        activeLoansByMember: {}
       });
 
       const result = await getWithdrawalDetailedLedger({ depositTypeCode: 'TERMINATION' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/reports/withdrawals?transaction_type=termination');
       expect(result).toHaveLength(1);
       expect(result[0].member_name).toBe('Agus Sutanto');
       expect(result[0].amount).toBe(3500000);
@@ -313,6 +279,7 @@ describe('withdrawalReportService', () => {
         {
           id: 'tx-custom-1',
           amount: 750000,
+          transaction_date: '2025-04-12',
           created_at: '2025-04-12T11:00:00.000Z',
           reference_no: 'WD-2025-003',
           payment_method: 'tunai',
@@ -321,31 +288,22 @@ describe('withdrawalReportService', () => {
           created_by: 'admin-1',
           transaction_type: 'withdrawal',
           member_deposit_id: 'md-4',
-          member_deposits: {
-            id: 'md-4',
-            member_id: 'm-4',
-            deposit_type_id: 'dt-pendidikan',
-            deposit_types: {
-              id: 'dt-pendidikan',
-              name: 'Simpanan Pendidikan',
-              code: 'PENDIDIKAN'
-            },
-            anggota: {
-              id: 'm-4',
-              nama: 'Dewi Lestari',
-              nrp: '112233',
-              tanggal_lahir: '1980-07-22',
-              bank_name: 'BRI',
-              bank_account_number: '1122-3344-55',
-              status: 'aktif'
-            }
-          }
+          member_id: 'm-4',
+          member_name: 'Dewi Lestari',
+          member_nrp: '112233',
+          tanggal_lahir: '1980-07-22',
+          bank_name: 'BRI',
+          bank_account_number: '1122-3344-55',
+          deposit_type_id: 'dt-pendidikan',
+          deposit_type_code: 'PENDIDIKAN',
+          deposit_type_name: 'Simpanan Pendidikan'
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(customTxData, null);
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: customTxData,
+        activeLoansByMember: {}
       });
 
       // Filter by dynamic code 'PENDIDIKAN'
@@ -371,10 +329,10 @@ describe('withdrawalReportService', () => {
     });
 
     it('applies paymentMethod filter properly', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(mockTxData, null);
-        if (table === 'loans') return createQueryMock(mockLoansData, null);
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
       });
 
       const tunaiOnly = await getWithdrawalDetailedLedger({ paymentMethod: 'tunai' });
@@ -387,10 +345,10 @@ describe('withdrawalReportService', () => {
     });
 
     it('applies hasActiveLoanOnly filter properly', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(mockTxData, null);
-        if (table === 'loans') return createQueryMock(mockLoansData, null);
-        return createQueryMock([], null);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
       });
 
       const activeLoanOnly = await getWithdrawalDetailedLedger({ hasActiveLoanOnly: true });
@@ -399,11 +357,11 @@ describe('withdrawalReportService', () => {
       expect(activeLoanOnly[0].has_active_loan).toBe(true);
     });
 
-    it('applies searchQuery filter matching name, NRP, rank, or reference number', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(mockTxData, null);
-        if (table === 'loans') return createQueryMock(mockLoansData, null);
-        return createQueryMock([], null);
+    it('applies searchQuery filter matching name, NRP, birth date, or reference number', async () => {
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: mockTxData,
+        activeLoansByMember: mockActiveLoansByMember
       });
 
       const byName = await getWithdrawalDetailedLedger({ searchQuery: 'Budi' });
@@ -419,14 +377,14 @@ describe('withdrawalReportService', () => {
       expect(byRef[0].member_name).toBe('Budi Santoso');
     });
 
-    it('returns empty array when transaction query returns error', async () => {
-      (supabase.from as any).mockReturnValue(createQueryMock(null, { message: 'Database connection failed' }));
+    it('returns empty array when API request returns an error', async () => {
+      (apiFetch as any).mockRejectedValue(new Error('Database connection failed'));
 
       const result = await getWithdrawalDetailedLedger();
       expect(result).toEqual([]);
     });
 
-    it('successfully resolves Wawan Gunawan withdrawal and unlinked relationships from description', async () => {
+    it('successfully resolves Wawan Gunawan withdrawal and falls back to Lebaran type from description/notes', async () => {
       const unlinkedTx = [
         {
           id: 'tx-wawan',
@@ -438,37 +396,22 @@ describe('withdrawalReportService', () => {
           description: 'Penarikan Simpanan Lebaran - Wawan Gunawan',
           created_by: 'admin-1',
           transaction_type: 'withdrawal',
-          member_deposit_id: 'md-orphan',
-          member_deposits: null // Unlinked
-        }
-      ];
-
-      const anggotaList = [
-        {
-          id: 'm-wawan',
-          nama: 'Wawan Gunawan',
-          nrp: '92185332',
+          member_deposit_id: 'md-wawan',
+          member_id: 'm-wawan',
+          member_name: 'Wawan Gunawan',
+          member_nrp: '92185332',
           tanggal_lahir: '1992-03-10',
           bank_name: 'BRI',
           bank_account_number: '92185332001',
-          status: 'aktif'
+          deposit_type_code: null,
+          deposit_type_name: null
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') {
-          return createQueryMock(unlinkedTx);
-        }
-        if (table === 'member_deposits') {
-          return createQueryMock([]);
-        }
-        if (table === 'anggota') {
-          return createQueryMock(anggotaList);
-        }
-        if (table === 'loans') {
-          return createQueryMock([]);
-        }
-        return createQueryMock([]);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: unlinkedTx,
+        activeLoansByMember: {}
       });
 
       const result = await getWithdrawalDetailedLedger();
@@ -481,7 +424,7 @@ describe('withdrawalReportService', () => {
       expect(result[0].reference_no).toBe('KW-WD-991');
     });
 
-    it('resolves POS cashier transaction INV-1794286975137 to Yanto Santoso and Simpanan Belanja Bulanan via sales cross-lookup', async () => {
+    it('resolves POS cashier transaction INV-1794286975137 to Yanto Santoso and Simpanan Belanja Bulanan', async () => {
       const posTx = [
         {
           id: 'tx-pos-yanto',
@@ -493,48 +436,22 @@ describe('withdrawalReportService', () => {
           description: 'Belanja Kasir POS (INV-1794286975137)',
           created_by: 'cashier-01',
           transaction_type: 'withdrawal',
-          member_deposit_id: 'md-orphan-pos',
-          member_deposits: null // Relasi terputus atau tidak terjoin
-        }
-      ];
-
-      const salesList = [
-        {
-          id: 'sale-001',
-          sale_number: 'INV-1794286975137',
-          member_id: 'mem-yanto'
-        }
-      ];
-
-      const anggotaList = [
-        {
-          id: 'mem-yanto',
-          nama: 'Yanto Santoso',
-          nrp: '96316180',
+          member_deposit_id: 'md-yanto',
+          member_id: 'mem-yanto',
+          member_name: 'Yanto Santoso',
+          member_nrp: '96316180',
           tanggal_lahir: '1986-07-15',
           bank_name: 'BRI',
           bank_account_number: '9631618001',
-          status: 'aktif'
+          deposit_type_code: null,
+          deposit_type_name: null
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') {
-          return createQueryMock(posTx);
-        }
-        if (table === 'member_deposits') {
-          return createQueryMock([]);
-        }
-        if (table === 'sales') {
-          return createQueryMock(salesList);
-        }
-        if (table === 'anggota') {
-          return createQueryMock(anggotaList);
-        }
-        if (table === 'loans') {
-          return createQueryMock([]);
-        }
-        return createQueryMock([]);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: posTx,
+        activeLoansByMember: {}
       });
 
       const result = await getWithdrawalDetailedLedger();
@@ -548,7 +465,7 @@ describe('withdrawalReportService', () => {
       expect(result[0].reference_no).toBe('INV-1794286975137');
     });
 
-    it('resolves member from md.member_id when nested anggota join in member_deposits is null', async () => {
+    it('normalizes Simpanan Belanja name to Simpanan Belanja Bulanan when code is BELANJA', async () => {
       const txData = [
         {
           id: 'tx-md-yanto',
@@ -561,34 +478,22 @@ describe('withdrawalReportService', () => {
           created_by: 'cashier-01',
           transaction_type: 'withdrawal',
           member_deposit_id: 'md-yanto',
-          member_deposits: {
-            id: 'md-yanto',
-            member_id: 'mem-yanto',
-            deposit_type_id: 'dt-belanja',
-            deposit_types: { id: 'dt-belanja', name: 'Simpanan Belanja Bulanan', code: 'BELANJA' },
-            anggota: null // PostgREST join returned null
-          }
-        }
-      ];
-
-      const anggotaList = [
-        {
-          id: 'mem-yanto',
-          nama: 'Yanto Santoso',
-          nrp: '96316180',
+          member_id: 'mem-yanto',
+          member_name: 'Yanto Santoso',
+          member_nrp: '96316180',
           tanggal_lahir: '1986-07-15',
           bank_name: 'BRI',
           bank_account_number: '9631618001',
-          status: 'aktif'
+          deposit_type_id: 'dt-belanja',
+          deposit_type_code: 'BELANJA',
+          deposit_type_name: 'Simpanan Belanja'
         }
       ];
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'deposit_transactions') return createQueryMock(txData);
-        if (table === 'member_deposits') return createQueryMock([]);
-        if (table === 'sales') return createQueryMock([]);
-        if (table === 'anggota') return createQueryMock(anggotaList);
-        return createQueryMock([]);
+      (apiFetch as any).mockResolvedValue({
+        depositTypes: [],
+        transactions: txData,
+        activeLoansByMember: {}
       });
 
       const result = await getWithdrawalDetailedLedger();
@@ -599,7 +504,7 @@ describe('withdrawalReportService', () => {
     });
 
     it('handles unexpected exceptions gracefully', async () => {
-      (supabase.from as any).mockImplementation(() => {
+      (apiFetch as any).mockImplementation(() => {
         throw new Error('Fatal socket failure');
       });
 
