@@ -205,6 +205,7 @@ describe('StoreCreditScheduleModal Component', () => {
     expect(html).not.toContain('loan-matrix');
     expect(html).not.toContain('/admin/loan-matrix');
     expect(html).not.toContain('Matriks Pinjaman');
-    expect(html).toContain('Buku Besar Bon Toko');
+    expect(html).toContain('Buku Bantu Angsuran Bon Toko');
+    expect(html).toContain('kredit bon toko');
   });
 });

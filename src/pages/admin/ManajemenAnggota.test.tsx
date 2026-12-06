@@ -207,8 +207,8 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).not.toContain('Ekspor PDF');
       expect(html).toContain('Impor Anggota (.xlsx)');
       expect(html).toContain('whitespace-nowrap');
-      expect(html).toContain('Saldo Awal Simpanan');
-      expect(html).toContain('Saldo Awal Pinjaman');
+      expect(html).toContain('Impor Saldo Simpanan');
+      expect(html).toContain('Impor Saldo Pinjaman');
       expect(html).toContain('border-amber-300');
       expect(html).toContain('bg-amber-50');
       expect(html).toContain('text-amber-800');
@@ -226,7 +226,7 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('Reset Data');
       expect(html).toContain('lucide-rotate-ccw');
       expect(html).toContain('bg-rose-50');
-      expect(html).toContain('border-rose-300');
+      expect(html).toContain('border-rose-200');
       expect(html).toContain('text-rose-700');
       expect(html).toContain('title="Kosongkan seluruh data anggota, simpanan, dan pinjaman"');
     });
@@ -475,7 +475,8 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
 
       expect(html).toContain('Upload Saldo Awal Simpanan');
       expect(html).toContain('Unduh Template Saldo Awal (.xlsx)');
-      expect(html).toContain('Tanggal Saldo Awal Dinyatakan Aktif');
+      expect(html).toContain('Rangkuman Saldo Simpanan Akhir Bulan');
+      expect(html).toContain('Saldo Simpanan Awal Bulan');
       expect(html).toContain('type="date"');
       expect(html).toContain('Pernyataan Verifikasi Saldo Awal:');
       expect(html).toContain('type="checkbox"');
