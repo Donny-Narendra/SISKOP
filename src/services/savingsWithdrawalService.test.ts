@@ -1,12 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { withdrawSavings, getWithdrawableSavings } from './savingsWithdrawalService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    rpc: vi.fn(),
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('savingsWithdrawalService', () => {
@@ -14,31 +11,72 @@ describe('savingsWithdrawalService', () => {
     vi.clearAllMocks();
   });
 
-  function createChainMock(data: any, error: any = null) {
-    const obj: any = {};
-    const p = Promise.resolve({ data, error });
-    obj.select = vi.fn(() => obj);
-    obj.eq = vi.fn(() => obj);
-    obj.in = vi.fn(() => obj);
-    obj.insert = vi.fn(() => obj);
-    obj.update = vi.fn(() => obj);
-    obj.single = vi.fn(() => p);
-    obj.then = (onRes: any, onRej: any) => p.then(onRes, onRej);
-    return obj;
-  }
-
-  it('withdrawSavings injects withdrawal transaction with valid enum and reference_no when RPC is available', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: { success: true, transaction_id: 'tx-atomic-1' },
-      error: null
+  it('getWithdrawableSavings queries GET /api/deposits?view=accounts and filters withdrawable accounts with positive balance', async () => {
+    (apiFetch as any).mockResolvedValue({
+      accounts: [
+        {
+          id: 'md-leb-01',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-leb',
+          balance: 1500000,
+          deposit_types: {
+            id: 'dt-leb',
+            code: 'LEBARAN',
+            name: 'Simpanan Lebaran',
+            can_be_withdrawn: true,
+          },
+        },
+        {
+          id: 'md-ss-01',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-ss',
+          balance: 0,
+          deposit_types: {
+            id: 'dt-ss',
+            code: 'SS',
+            name: 'Simpanan Sukarela',
+            can_be_withdrawn: true,
+          },
+        },
+        {
+          id: 'md-sw-01',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-sw',
+          balance: 2000000,
+          deposit_types: {
+            id: 'dt-sw',
+            code: 'SW',
+            name: 'Simpanan Wajib',
+            can_be_withdrawn: false,
+          },
+        },
+      ],
     });
 
-    const updateMock = createChainMock({ id: 'tx-atomic-1' });
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_transactions') {
-        return updateMock;
-      }
-      return createChainMock([]);
+    const result = await getWithdrawableSavings('mem-1');
+
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/deposits?view=accounts&member_id=mem-1',
+      { method: 'GET' }
+    );
+    expect(result).toEqual([
+      {
+        member_deposit_id: 'md-leb-01',
+        deposit_type_id: 'dt-leb',
+        deposit_name: 'Simpanan Lebaran',
+        deposit_code: 'LEBARAN',
+        saldo: 1500000,
+      },
+    ]);
+  });
+
+  it('withdrawSavings posts withdrawal payload with explicit reference_no and description to /api/deposits/transactions', async () => {
+    (apiFetch as any).mockResolvedValue({
+      success: true,
+      transaction: {
+        id: 'tx-atomic-1',
+        reference_no: 'KW-WD-WAWAN-01',
+      },
     });
 
     const res = await withdrawSavings({
@@ -50,227 +88,104 @@ describe('savingsWithdrawalService', () => {
       notes: 'Pencairan Simpanan Lebaran (Transfer)',
       created_by: 'user-admin-1',
       jenisSimpananLabel: 'Simpanan Lebaran',
-      namaAnggota: 'Wawan Gunawan'
+      namaAnggota: 'Wawan Gunawan',
+    });
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const [url, options] = (apiFetch as any).mock.calls[0];
+    expect(url).toBe('/api/deposits/transactions');
+    expect(options.method).toBe('POST');
+    expect(JSON.parse(options.body)).toEqual({
+      member_deposit_id: 'md-leb-01',
+      amount: 1500000,
+      transaction_type: 'withdrawal',
+      payment_method: 'transfer',
+      reference_no: 'KW-WD-WAWAN-01',
+      description: 'Penarikan Simpanan Lebaran - Wawan Gunawan',
+      notes: 'Pencairan Simpanan Lebaran (Transfer)',
     });
 
     expect(res.id).toBe('tx-atomic-1');
     expect(res.reference_no).toBe('KW-WD-WAWAN-01');
-    expect(supabase.from).toHaveBeenCalledWith('deposit_transactions');
   });
 
-  it('withdrawSavings falls back to manual insert with transaction_type withdrawal and cash_flow when RPC fails or not deployed', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: null,
-      error: { message: 'function withdraw_savings_atomic does not exist' }
-    });
-
-    const selectMock = createChainMock([
-      { amount: 3000000, transaction_type: 'deposit' }
-    ]);
-    const insertTxMock = createChainMock({
-      id: 'tx-manual-1',
-      member_deposit_id: 'md-leb-01',
-      transaction_type: 'withdrawal',
-      amount: 1500000,
-      reference_no: 'KW-WD-WAWAN-02'
-    });
-    const cashFlowMock = createChainMock([]);
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_transactions') {
-        const chain: any = {};
-        chain.select = vi.fn(() => ({
-          eq: vi.fn(() => Promise.resolve({ data: [{ amount: 3000000, transaction_type: 'deposit' }], error: null }))
-        }));
-        chain.insert = vi.fn((rows: any[]) => {
-          expect(rows[0].transaction_type).toBe('withdrawal');
-          expect(rows[0].amount).toBe(1500000);
-          expect(rows[0].reference_no).toBe('KW-WD-WAWAN-02');
-          return {
-            select: vi.fn(() => ({
-              single: vi.fn(() => Promise.resolve({
-                data: { id: 'tx-manual-1', ...rows[0] },
-                error: null
-              }))
-            }))
-          };
-        });
-        return chain;
-      }
-      if (table === 'cash_flow') {
-        return {
-          insert: vi.fn(() => Promise.resolve({ data: [], error: null }))
-        };
-      }
-      return createChainMock([]);
+  it('withdrawSavings formats individual Lebaran cash flow description and generates KS reference_no when omitted', async () => {
+    (apiFetch as any).mockImplementation(async (_url: string, opts: RequestInit) => {
+      const parsed = JSON.parse(String(opts.body));
+      return {
+        success: true,
+        transaction: {
+          id: 'tx-leb-auto',
+          reference_no: parsed.reference_no,
+        },
+      };
     });
 
     const res = await withdrawSavings({
       member_deposit_id: 'md-leb-01',
       amount: 1500000,
       payment_method: 'transfer',
-      reference_no: 'KW-WD-WAWAN-02',
-      jenisSimpananLabel: 'Simpanan Lebaran',
-      namaAnggota: 'Wawan Gunawan'
+      jenisSimpananLabel: 'Simpanan Hari Raya (Lebaran)',
+      depositTypeCode: 'LEBARAN',
+      nrpAnggota: '88010001',
+      namaAnggota: 'Wawan Gunawan',
     });
 
-    expect(res.id).toBe('tx-manual-1');
-    expect(res.reference_no).toBe('KW-WD-WAWAN-02');
+    const [, options] = (apiFetch as any).mock.calls[0];
+    const body = JSON.parse(options.body);
+    expect(body.transaction_type).toBe('withdrawal');
+    expect(body.reference_no).toMatch(/^KS-\d{8}$/);
+    expect(body.description).toBe(
+      'Pencairan Simpanan Hari Raya (Lebaran) (Personal) — 88010001 - Wawan Gunawan (Rp 1.500.000)'
+    );
+    expect(body.notes).toBe('Pencairan simpanan anggota');
+    expect(res.id).toBe('tx-leb-auto');
+    expect(res.reference_no).toBe(body.reference_no);
   });
 
-  it('withdrawSavings throws error when balance is insufficient', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: null,
-      error: { message: 'RPC not found' }
-    });
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(() => Promise.resolve({ data: [{ amount: 500000, transaction_type: 'deposit' }], error: null }))
-          }))
-        };
-      }
-      return createChainMock([]);
-    });
-
-    await expect(
-      withdrawSavings({
-        member_deposit_id: 'md-leb-01',
-        amount: 1000000,
-        payment_method: 'tunai',
-        description: 'Tarik simpanan'
-      })
-    ).rejects.toThrow('Saldo tidak mencukupi untuk penarikan');
-  });
-
-  it('writes rich individual withdrawal description to cash_flow on RPC path and resolves missing NRP/type from DB', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: { success: true, transaction_id: 'tx-atomic-leb' },
-      error: null
-    });
-
-    let updatedCashFlowPayload: any = null;
-    let updatedCashFlowEqVal: string | null = null;
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'member_deposits') {
-        return createChainMock({
-          id: 'md-leb-01',
-          member_id: 'mem-1',
-          deposit_type_id: 'dt-leb'
-        });
-      }
-      if (table === 'anggota') {
-        return createChainMock({ id: 'mem-1', nrp: '88010001', nama: 'Wawan Gunawan' });
-      }
-      if (table === 'deposit_types') {
-        return createChainMock({
-          id: 'dt-leb',
-          code: 'LEBARAN',
-          name: 'Simpanan Hari Raya (Lebaran)'
-        });
-      }
-      if (table === 'cash_flow') {
-        return {
-          update: vi.fn((payload: any) => {
-            updatedCashFlowPayload = payload;
-            return {
-              eq: vi.fn((_col: string, val: string) => {
-                updatedCashFlowEqVal = val;
-                return Promise.resolve({ data: [], error: null });
-              })
-            };
-          })
-        };
-      }
-      return createChainMock([]);
-    });
-
-    await withdrawSavings({
-      member_deposit_id: 'md-leb-01',
-      amount: 1500000,
-      payment_method: 'transfer',
-      reference_no: 'KW-WD-WAWAN-03'
-    });
-
-    expect(updatedCashFlowEqVal).toBe('tx-atomic-leb');
-    expect(updatedCashFlowPayload).toEqual({
-      description:
-        'Pencairan Simpanan Hari Raya (Lebaran) (Personal) — 88010001 - Wawan Gunawan (Rp 1.500.000)'
-    });
-  });
-
-  it('writes formatted description on manual fallback and retries without description on PGRST204 error', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: null,
-      error: { message: 'RPC not found' }
-    });
-
-    const cashFlowInserts: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_transactions') {
-        return {
-          select: vi.fn(() => ({
-            eq: vi.fn(() =>
-              Promise.resolve({
-                data: [{ amount: 2000000, transaction_type: 'deposit' }],
-                error: null
-              })
-            )
-          })),
-          insert: vi.fn((rows: any[]) => ({
-            select: vi.fn(() => ({
-              single: vi.fn(() =>
-                Promise.resolve({ data: { id: 'tx-manual-wajib', ...rows[0] }, error: null })
-              )
-            }))
-          }))
-        };
-      }
-      if (table === 'cash_flow') {
-        return {
-          insert: vi.fn((rows: any[]) => {
-            cashFlowInserts.push(rows[0]);
-            if (cashFlowInserts.length === 1) {
-              return Promise.resolve({
-                data: null,
-                error: { code: 'PGRST204', message: "Could not find the 'description' column" }
-              });
-            }
-            return Promise.resolve({ data: rows, error: null });
-          })
-        };
-      }
-      return createChainMock([]);
+  it('withdrawSavings formats individual non-Lebaran description correctly', async () => {
+    (apiFetch as any).mockResolvedValue({
+      success: true,
+      transaction: { id: 'tx-wajib-1', reference_no: 'KS-99990001' },
     });
 
     await withdrawSavings({
       member_deposit_id: 'md-wajib-01',
       amount: 500000,
       payment_method: 'tunai',
+      reference_no: 'KS-99990001',
       jenisSimpananLabel: 'Simpanan Wajib',
       depositTypeCode: 'SW',
       namaAnggota: 'Budi Santoso',
-      nrpAnggota: '88010001'
+      nrpAnggota: '88010001',
     });
 
-    expect(cashFlowInserts).toHaveLength(2);
-    expect(cashFlowInserts[0]).toMatchObject({
-      direction: 'out',
-      category: 'penarikan_simpanan',
-      amount: 500000,
-      reference_id: 'tx-manual-wajib',
-      description: 'Pencairan Simpanan Wajib — 88010001 - Budi Santoso (Rp 500.000)'
-    });
-    expect(cashFlowInserts[1]).toEqual({
-      direction: 'out',
-      category: 'penarikan_simpanan',
-      amount: 500000,
-      reference_id: 'tx-manual-wajib'
-    });
+    const [, options] = (apiFetch as any).mock.calls[0];
+    const body = JSON.parse(options.body);
+    expect(body.description).toBe(
+      'Pencairan Simpanan Wajib — 88010001 - Budi Santoso (Rp 500.000)'
+    );
+    expect(body.transaction_type).toBe('withdrawal');
+    expect(body.payment_method).toBe('tunai');
+  });
+
+  it('withdrawSavings throws insufficient balance error when backend rejects withdrawal', async () => {
+    (apiFetch as any).mockRejectedValue(
+      new Error('Saldo tidak mencukupi untuk penarikan')
+    );
+
+    await expect(
+      withdrawSavings({
+        member_deposit_id: 'md-leb-01',
+        amount: 1000000,
+        payment_method: 'tunai',
+        description: 'Tarik simpanan',
+      })
+    ).rejects.toThrow('Saldo tidak mencukupi untuk penarikan');
+
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/deposits/transactions',
+      expect.objectContaining({ method: 'POST' })
+    );
   });
 });
-

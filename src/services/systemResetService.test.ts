@@ -7,13 +7,10 @@ import {
   executeSystemTransactionalReset,
   getTransactionalResetPreview,
 } from './systemResetService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    rpc: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 const mockStorage: Record<string, string> = {};
@@ -43,14 +40,14 @@ describe('systemResetService', () => {
     localStorageMock.clear();
   });
 
-  it('defines the exact 9 whitelisted master tables', () => {
+  it('defines the exact 9 whitelisted master tables matching D1 schema', () => {
     const tableNames = PRESERVED_MASTER_TABLES.map((item) => item.name);
     expect(tableNames).toEqual([
       'anggota',
       'deposit_types',
-      'koperasi_profile',
+      'cooperative_settings',
       'loan_types',
-      'pengelola',
+      'users',
       'pos_settings',
       'product_categories',
       'products',
@@ -59,7 +56,7 @@ describe('systemResetService', () => {
     expect(tableNames).toHaveLength(9);
   });
 
-  it('rejects empty, invalid, and lowercase confirmation phrases without calling supabase.rpc', async () => {
+  it('rejects empty, invalid, and lowercase confirmation phrases without calling apiFetch', async () => {
     await expect(executeSystemTransactionalReset('')).rejects.toThrow(
       `Frasa konfirmasi tidak valid. Ketik tepat: ${RESET_CONFIRMATION_PHRASE}`
     );
@@ -70,36 +67,37 @@ describe('systemResetService', () => {
       `Frasa konfirmasi tidak valid. Ketik tepat: ${RESET_CONFIRMATION_PHRASE}`
     );
 
-    expect(supabase.rpc).not.toHaveBeenCalled();
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
-  it('calls reset_transactional_data_keep_masters RPC, normalizes result, and clears transactional localStorage', async () => {
+  it('calls POST /api/system/reset, normalizes result, and clears transactional localStorage', async () => {
     mockStorage.simkop_active_shift_id = 'shift-1';
     mockStorage.simkop_active_shift_data = '{"id":"shift-1"}';
     mockStorage.simkop_pos_cart = '[{"id":"p1"}]';
     mockStorage.simkop_parked_sales_local = '[{"id":"park-1"}]';
     mockStorage.simkop_koperasi_profile = '{"nama_koperasi":"UTUH"}';
 
-    (supabase.rpc as any).mockResolvedValue({
-      data: {
-        success: true,
-        truncated_count: 14,
-        truncated_tables: ['public.cash_flow', 'public.deposit_transactions', 'public.sales'],
-        preserved_tables: PRESERVED_MASTER_TABLES.map((t) => t.name),
-        restored_members_count: 2,
-      },
-      error: null,
+    (apiFetch as any).mockResolvedValue({
+      success: true,
+      truncated_count: 14,
+      truncated_tables: ['cash_flow', 'deposit_transactions', 'sales'],
+      preserved_tables: PRESERVED_MASTER_TABLES.map((t) => t.name),
+      restored_members_count: 2,
     });
 
     const result = await executeSystemTransactionalReset('  RESET DATA TRANSAKSI  ');
 
-    expect(supabase.rpc).toHaveBeenCalledWith('reset_transactional_data_keep_masters', {
-      p_confirmation_phrase: 'RESET DATA TRANSAKSI',
+    expect(apiFetch).toHaveBeenCalledWith('/api/system/reset', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reset_transactional',
+        confirmation_phrase: 'RESET DATA TRANSAKSI',
+      }),
     });
     expect(result).toEqual({
       success: true,
       truncatedCount: 14,
-      truncatedTables: ['public.cash_flow', 'public.deposit_transactions', 'public.sales'],
+      truncatedTables: ['cash_flow', 'deposit_transactions', 'sales'],
       preservedTables: PRESERVED_MASTER_TABLES.map((t) => t.name),
       restoredMembersCount: 2,
     });
@@ -111,59 +109,47 @@ describe('systemResetService', () => {
     expect(mockStorage.simkop_koperasi_profile).toBe('{"nama_koperasi":"UTUH"}');
   });
 
-  it('surfaces clear migration guidance when RPC is missing in schema cache (PGRST202)', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: null,
-      error: {
-        code: 'PGRST202',
-        message: 'Could not find the function public.reset_transactional_data_keep_masters(p_confirmation_phrase) in the schema cache',
-      },
-    });
+  it('propagates unauthorized or backend execution errors from /api/system/reset without clearing caches', async () => {
+    mockStorage.simkop_active_shift_id = 'shift-1';
+
+    (apiFetch as any).mockRejectedValue(
+      new Error('Forbidden: Hanya admin yang diizinkan mengakses sumber daya ini.')
+    );
 
     await expect(executeSystemTransactionalReset('RESET DATA TRANSAKSI')).rejects.toThrow(
-      'supabase/migrations/20261120_add_reset_transactional_data_rpc.sql'
+      'Forbidden: Hanya admin yang diizinkan mengakses sumber daya ini.'
     );
+    expect(mockStorage.simkop_active_shift_id).toBe('shift-1');
   });
 
-  it('passes through unauthorized or database execution errors from RPC', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: null,
-      error: {
-        code: 'P0001',
-        message: 'Unauthorized: Hanya admin yang diizinkan menjalankan reset data transaksional.',
-      },
+  it('getTransactionalResetPreview calls GET /api/system/reset and aggregates row counts safely', async () => {
+    (apiFetch as any).mockResolvedValue({
+      totalRows: 180,
+      tables: [
+        { table: 'cash_flow', label: 'Arus Kas', count: 42 },
+        { table: 'deposit_transactions', label: 'Mutasi Simpanan', count: 120 },
+        { table: 'sales', label: 'Penjualan POS', count: 18 },
+      ],
     });
-
-    await expect(executeSystemTransactionalReset('RESET DATA TRANSAKSI')).rejects.toThrow(
-      'Unauthorized: Hanya admin yang diizinkan menjalankan reset data transaksional.'
-    );
-  });
-
-  it('getTransactionalResetPreview aggregates row counts and tolerates missing/failing tables', async () => {
-    const countsByTable: Record<string, { count: number | null; error: any }> = {
-      cash_flow: { count: 42, error: null },
-      deposit_transactions: { count: 120, error: null },
-      sales: { count: 18, error: null },
-      fiscal_year_closings: { count: null, error: { code: '42P01', message: 'relation does not exist' } },
-    };
-
-    (supabase.from as any).mockImplementation((table: string) => ({
-      select: vi.fn().mockImplementation(() => {
-        if (table === 'purchase_returns') {
-          return Promise.reject(new Error('network timeout'));
-        }
-        const entry = countsByTable[table] ?? { count: 0, error: null };
-        return Promise.resolve(entry);
-      }),
-    }));
 
     const preview = await getTransactionalResetPreview();
 
+    expect(apiFetch).toHaveBeenCalledWith('/api/system/reset');
     expect(preview.tables).toHaveLength(TRANSACTIONAL_PREVIEW_TABLES.length);
     expect(preview.totalRows).toBe(180);
     expect(preview.tables.find((t) => t.table === 'cash_flow')?.count).toBe(42);
     expect(preview.tables.find((t) => t.table === 'fiscal_year_closings')?.count).toBe(0);
     expect(preview.tables.find((t) => t.table === 'purchase_returns')?.count).toBe(0);
+  });
+
+  it('getTransactionalResetPreview falls back to zero counts when API fails', async () => {
+    (apiFetch as any).mockRejectedValue(new Error('Network timeout'));
+
+    const preview = await getTransactionalResetPreview();
+
+    expect(preview.tables).toHaveLength(TRANSACTIONAL_PREVIEW_TABLES.length);
+    expect(preview.totalRows).toBe(0);
+    expect(preview.tables.every((t) => t.count === 0)).toBe(true);
   });
 
   it('clearTransactionalLocalCaches safely handles localStorage errors', () => {
