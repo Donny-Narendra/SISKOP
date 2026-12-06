@@ -70,6 +70,8 @@ export const onRequestGet: AppPagesFunction = async (context) => {
   const isExport = url.searchParams.get('export') === 'true';
   const tableNameFilter = (url.searchParams.get('table_name') || '').trim();
   const actionFilter = (url.searchParams.get('action') || '').trim();
+  const entityIdFilter = (url.searchParams.get('entity_id') || '').trim();
+  const recordIdFilter = (url.searchParams.get('record_id') || '').trim();
 
   const whereClauses: string[] = [];
   const bindValues: unknown[] = [];
@@ -81,6 +83,14 @@ export const onRequestGet: AppPagesFunction = async (context) => {
   if (actionFilter) {
     whereClauses.push('action = ?');
     bindValues.push(actionFilter);
+  }
+  if (entityIdFilter) {
+    whereClauses.push('entity_id = ?');
+    bindValues.push(entityIdFilter);
+  }
+  if (recordIdFilter) {
+    whereClauses.push('record_id = ?');
+    bindValues.push(recordIdFilter);
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
