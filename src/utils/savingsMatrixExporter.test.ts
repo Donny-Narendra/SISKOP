@@ -7,37 +7,13 @@ import {
   generateHorizontalMonths,
   calculateDeterministicBaseline
 } from './savingsMatrixExporter';
-import { supabase } from '../lib/supabaseClient';
-import { SavingsRateTier } from '../services/savingsRateService';
+import { apiFetch } from '../lib/apiClient';
+import { clearTierCache, SavingsRateTier } from '../services/savingsRateService';
 
-// Mock Supabase
-vi.mock('../lib/supabaseClient', () => {
-  const createMockBuilder = (data: any = []) => {
-    const builder: any = {
-      select: vi.fn().mockImplementation(() => builder),
-      order: vi.fn().mockImplementation(() => builder),
-      eq: vi.fn().mockImplementation(() => builder),
-      then: (resolve: any) => Promise.resolve({ data, error: null }).then(resolve)
-    };
-    return builder;
-  };
-
-  return {
-    supabase: {
-      from: vi.fn().mockImplementation(() => createMockBuilder([]))
-    }
-  };
-});
-
-const createMockBuilder = (data: any = []) => {
-  const builder: any = {
-    select: vi.fn().mockImplementation(() => builder),
-    order: vi.fn().mockImplementation(() => builder),
-    eq: vi.fn().mockImplementation(() => builder),
-    then: (resolve: any) => Promise.resolve({ data, error: null }).then(resolve)
-  };
-  return builder;
-};
+// Mock apiClient
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn()
+}));
 
 describe('savingsMatrixExporter', () => {
   let mockClick: any;
@@ -160,12 +136,22 @@ describe('savingsMatrixExporter', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearTierCache();
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'deposit_types') {
-        return createMockBuilder([{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }]);
+    (apiFetch as any).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits/types')) {
+        return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
       }
-      return createMockBuilder([]);
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [] };
+      }
+      if (url.startsWith('/api/members')) {
+        return { members: [] };
+      }
+      if (url.startsWith('/api/deposits')) {
+        return { accounts: [], transactions: [], types: [] };
+      }
+      return {};
     });
 
     mockClick = vi.fn();
@@ -458,40 +444,33 @@ describe('savingsMatrixExporter', () => {
       expect(statusCf.rules[2].formulae).toEqual(['"LEBIH"']);
     });
 
-    it('should query Supabase when options.members, rateTiers, or memberDeposits are not provided', async () => {
-      (supabase.from as any).mockImplementation((tableName: string) => {
-        if (tableName === 'anggota') {
+    it('should query D1 APIs when options.members, rateTiers, or memberDeposits are not provided', async () => {
+      const flatAccounts = mockMemberDeposits.map(({ deposit_transactions: _txs, ...acc }) => acc);
+      const flatTransactions = mockMemberDeposits.flatMap((md) =>
+        (md.deposit_transactions || []).map((tx: any) => ({
+          ...tx,
+          member_deposit_id: md.id
+        }))
+      );
+
+      (apiFetch as any).mockImplementation(async (url: string) => {
+        if (url === '/api/members') {
+          return { members: mockMembers, total: mockMembers.length };
+        }
+        if (url === '/api/deposits/types') {
+          return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
+        }
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: mockRateTiers };
+        }
+        if (url === '/api/deposits?view=all') {
           return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({
-                data: mockMembers,
-                error: null
-              })
-            })
+            accounts: flatAccounts,
+            transactions: flatTransactions,
+            types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }]
           };
         }
-        if (tableName === 'deposit_types') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }],
-              error: null
-            })
-          };
-        }
-        if (tableName === 'savings_rate_tiers') {
-          return createMockBuilder(mockRateTiers);
-        }
-        if (tableName === 'member_deposits') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: mockMemberDeposits,
-              error: null
-            })
-          };
-        }
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null })
-        };
+        return {};
       });
 
       const wb = await generateSavingsMatrixWorkbook({
@@ -503,8 +482,49 @@ describe('savingsMatrixExporter', () => {
         autoSave: false
       });
 
-      expect(supabase.from).toHaveBeenCalledWith('anggota');
-      expect(supabase.from).toHaveBeenCalledWith('deposit_types');
+      expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/deposits/rates?scope=tiers&deposit_type_code=WAJIB',
+        { method: 'GET' }
+      );
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all', { method: 'GET' });
+
+      const ws = wb.getWorksheet('Matriks WAJIB');
+      expect(ws).toBeDefined();
+      // Baris 2 (Budi Santoso): 1 bulan (Mar-26 di col 5), Total di col 6, Saldo Acuan DB di col 7
+      expect(ws!.getRow(2).getCell(4).value).toBe(300000);
+      expect(ws!.getRow(2).getCell(7).value).toBe(300000);
+    });
+
+    it('should fallback to /api/deposits/rates directly when getRateTiers returns empty', async () => {
+      let rateCalls = 0;
+      (apiFetch as any).mockImplementation(async (url: string) => {
+        if (url === '/api/members') {
+          return { members: mockMembers };
+        }
+        if (url === '/api/deposits/types') {
+          return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
+        }
+        if (url.startsWith('/api/deposits/rates')) {
+          rateCalls += 1;
+          // Panggilan pertama dari getRateTiers kosong, panggilan fallback mengembalikan tiers
+          return { tiers: rateCalls === 1 ? [] : mockRateTiers };
+        }
+        if (url === '/api/deposits?view=all') {
+          return { accounts: [], transactions: [], types: [] };
+        }
+        return {};
+      });
+
+      const wb = await generateSavingsMatrixWorkbook({
+        depositTypeCode: 'WAJIB',
+        endYear: 2026,
+        endMonth: 5,
+        autoSave: false
+      });
+
+      expect(rateCalls).toBe(2);
       expect(wb.getWorksheet('Matriks WAJIB')).toBeDefined();
     });
 
@@ -564,27 +584,20 @@ describe('savingsMatrixExporter', () => {
         { id: 'm4', nrp: '004', nama: 'Member No Status', created_at: '2024-01-01', status: null, membership_status: null }
       ];
 
-      (supabase.from as any).mockImplementation((tableName: string) => {
-        if (tableName === 'anggota') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              expect(cols).not.toContain('tgl_awal_anggota');
-              return {
-                order: vi.fn().mockResolvedValue({
-                  data: variedMembers,
-                  error: null
-                })
-              };
-            })
-          };
+      (apiFetch as any).mockImplementation(async (url: string) => {
+        if (url === '/api/members') {
+          return { members: variedMembers, total: variedMembers.length };
         }
-        if (tableName === 'deposit_types') {
-          return { select: vi.fn().mockResolvedValue({ data: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }], error: null }) };
+        if (url === '/api/deposits/types') {
+          return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
         }
-        if (tableName === 'savings_rate_tiers') {
-          return createMockBuilder(mockRateTiers);
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: mockRateTiers };
         }
-        return createMockBuilder([]);
+        if (url === '/api/deposits?view=all') {
+          return { accounts: [], transactions: [], types: [] };
+        }
+        return {};
       });
 
       const wb = await generateSavingsMatrixWorkbook({

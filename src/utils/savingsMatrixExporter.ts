@@ -7,7 +7,7 @@
 
 import ExcelJS from 'exceljs';
 import type ExcelJSType from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import {
   getRateTiers,
   getApplicableRate,
@@ -159,29 +159,8 @@ export async function generateSavingsMatrixWorkbook(
   let members: any[] = options.members || [];
   if (!options.members) {
     try {
-      const selectBuilder: any = supabase
-        .from('anggota')
-        .select(`
-          id,
-          nrp,
-          nama,
-          created_at,
-          status,
-          membership_status
-        `);
-
-      let resp: any;
-      if (typeof selectBuilder.order === 'function') {
-        resp = await selectBuilder.order('nama', { ascending: true });
-      } else {
-        resp = await selectBuilder;
-      }
-
-      if (resp?.error) {
-        throw resp.error;
-      }
-
-      const allMembers = resp?.data || [];
+      const resp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      const allMembers = Array.isArray(resp?.members) ? resp.members : [];
       const filtered = allMembers.filter((m: any) => {
         return (
           m.status?.toLowerCase() === 'aktif' ||
@@ -197,13 +176,7 @@ export async function generateSavingsMatrixWorkbook(
   }
 
   // 2. Ambil master deposit_types
-  let targetDepTypeId: string | undefined;
-  try {
-    const { data: dTypes } = await supabase
-      .from('deposit_types')
-      .select('id, name, code');
-
-    const dtList = dTypes || [];
+  const findMatchingDepositTypeId = (dtList: any[]): string | undefined => {
     const match = dtList.find((dt: any) => {
       const c = (dt.code || '').toUpperCase();
       const n = (dt.name || '').toLowerCase();
@@ -212,7 +185,14 @@ export async function generateSavingsMatrixWorkbook(
       if (depositTypeCode === 'LEBARAN') return c === 'LEBARAN' || c === 'SL' || n.includes('lebaran') || n.includes('hari raya');
       return c === depositTypeCode;
     });
-    targetDepTypeId = match?.id;
+    return match?.id;
+  };
+
+  let targetDepTypeId: string | undefined;
+  try {
+    const typesResp = await apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' });
+    const dtList = Array.isArray(typesResp?.types) ? typesResp.types : [];
+    targetDepTypeId = findMatchingDepositTypeId(dtList);
   } catch (err) {
     console.warn('Gagal memuat deposit_types:', err);
   }
@@ -228,13 +208,12 @@ export async function generateSavingsMatrixWorkbook(
 
     if (!rateTiers || rateTiers.length === 0) {
       try {
-        const { data: tiers } = await supabase
-          .from('savings_rate_tiers')
-          .select('*')
-          .order('start_year', { ascending: true })
-          .order('start_month', { ascending: true });
-        if (tiers && tiers.length > 0) {
-          rateTiers = tiers as any;
+        const ratesResp = await apiFetch<{ tiers?: SavingsRateTier[] }>(
+          `/api/deposits/rates?scope=tiers&deposit_type_code=${encodeURIComponent(depositTypeCode)}`,
+          { method: 'GET' }
+        );
+        if (Array.isArray(ratesResp?.tiers) && ratesResp.tiers.length > 0) {
+          rateTiers = ratesResp.tiers;
         }
       } catch (err) {
         console.warn('Gagal query savings_rate_tiers:', err);
@@ -246,28 +225,36 @@ export async function generateSavingsMatrixWorkbook(
     }
   }
 
-  // 4. Ambil member_deposits & deposit_transactions
+  // 4. Ambil member_deposits & deposit_transactions dari D1 (/api/deposits?view=all)
   let memberDeposits: any[] = options.memberDeposits || [];
   if (!options.memberDeposits) {
     try {
-      const { data: mdData } = await supabase
-        .from('member_deposits')
-        .select(`
-          id,
-          member_id,
-          deposit_type_id,
-          deposit_types ( id, name, code ),
-          deposit_transactions (
-            id,
-            amount,
-            for_month,
-            for_year,
-            transaction_type,
-            description,
-            created_at
-          )
-        `);
-      memberDeposits = mdData || [];
+      const depResp = await apiFetch<{
+        accounts?: any[];
+        transactions?: any[];
+        types?: any[];
+      }>('/api/deposits?view=all', { method: 'GET' });
+      const accounts = Array.isArray(depResp?.accounts) ? depResp.accounts : [];
+      const transactions = Array.isArray(depResp?.transactions) ? depResp.transactions : [];
+
+      if (!targetDepTypeId && Array.isArray(depResp?.types)) {
+        targetDepTypeId = findMatchingDepositTypeId(depResp.types);
+      }
+
+      const txByAccountId = new Map<string, any[]>();
+      for (const tx of transactions) {
+        if (!tx?.member_deposit_id) continue;
+        const list = txByAccountId.get(tx.member_deposit_id) || [];
+        list.push(tx);
+        txByAccountId.set(tx.member_deposit_id, list);
+      }
+
+      memberDeposits = accounts.map((acc: any) => ({
+        ...acc,
+        deposit_transactions: Array.isArray(acc.deposit_transactions)
+          ? acc.deposit_transactions
+          : txByAccountId.get(acc.id) || []
+      }));
     } catch (err) {
       console.warn('Gagal memuat member_deposits:', err);
       memberDeposits = [];
