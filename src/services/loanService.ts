@@ -1330,7 +1330,7 @@ export const loanService = {
 
   /**
    * Penyelarasan in-memory porsi pokok & margin pada jadwal pembiayaan barang
-   * tanpa pemanggilan query Supabase langsung.
+   * secara deterministik berbasis data D1 tanpa kueri tambahan.
    */
   async reconcileOverpaidSchedules(
     _loanId: string,
