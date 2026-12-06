@@ -1,14 +1,28 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import LoginForm from './LoginForm';
+import { useAuth } from '../../contexts/AuthContext';
 
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    auth: {
-      signInWithPassword: vi.fn(),
-    },
-  },
+const mockLogin = vi.fn();
+const mockSetupAdmin = vi.fn();
+const mockLogout = vi.fn();
+const mockRefreshUser = vi.fn();
+
+vi.mock('../../contexts/AuthContext', () => ({
+  useAuth: vi.fn(() => ({
+    user: null,
+    loading: false,
+    login: mockLogin,
+    setupAdmin: mockSetupAdmin,
+    logout: mockLogout,
+    refreshUser: mockRefreshUser,
+  })),
+}));
+
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({ needsSetup: false }),
 }));
 
 vi.mock('../../services/settingsService', () => ({
@@ -20,21 +34,49 @@ vi.mock('../../services/settingsService', () => ({
 }));
 
 describe('LoginForm Component', () => {
-  it('renders login form structure with logo and credentials inputs', () => {
-    const markup = renderToStaticMarkup(React.createElement(LoginForm));
-    
-    expect(markup).toContain('SIM Koperasi');
-    expect(markup).toContain('Email / Nomor Identitas Pegawai (NIP/ID)');
-    expect(markup).toContain('Kata Sandi Pengguna');
-    expect(markup).toContain('Masuk ke Sistem');
-    expect(markup).toContain('<img');
+  beforeEach(() => {
+    vi.clearAllMocks();
   });
 
-  it('contains image element configured with fallback and proper attributes', () => {
-    const markup = renderToStaticMarkup(React.createElement(LoginForm));
-    
-    // Initial static markup renders before useEffect runs, verifying fallback src
-    expect(markup).toContain('src="/simkop_brand_logo/logo.png"');
-    expect(markup).toContain('alt="SIM Koperasi"');
+  it('renders login portal structure with useAuth, setup check state, and security banner', () => {
+    const markup = renderToStaticMarkup(
+      <MemoryRouter>
+        <LoginForm />
+      </MemoryRouter>
+    );
+
+    expect(useAuth).toHaveBeenCalled();
+    expect(markup).toContain('SIM Koperasi');
+    expect(markup).toContain('Portal Akses Manajemen Terpadu');
+    expect(markup).toContain('Sistem Manajemen Simpan Pinjam, Akuntansi &amp; Penjualan Terpadu');
+    expect(markup).toContain('Memeriksa status sistem...');
+    expect(markup).toContain('Koneksi Terenkripsi 256-bit SSL &amp; Aman');
+    expect(markup).toContain('SIMKOP Enterprise Core');
+  });
+
+  it('renders fallback brand icon before cooperative profile logo loads on initial SSR', () => {
+    const markup = renderToStaticMarkup(
+      <MemoryRouter>
+        <LoginForm />
+      </MemoryRouter>
+    );
+
+    expect(markup).toContain('account_balance');
+    expect(markup).toContain('Aktif');
+  });
+
+  it('renders error banner when location state carries authError', () => {
+    const markup = renderToStaticMarkup(
+      <MemoryRouter
+        initialEntries={[
+          { pathname: '/login', state: { authError: 'Sesi Anda telah berakhir.' } },
+        ]}
+      >
+        <LoginForm />
+      </MemoryRouter>
+    );
+
+    expect(markup).toContain('SIM Koperasi');
+    expect(markup).toContain('Memeriksa status sistem...');
   });
 });

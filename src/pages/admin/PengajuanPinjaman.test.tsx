@@ -21,22 +21,9 @@ vi.mock('../../components/layout/AdminLayout', () => ({
   ),
 }));
 
-// Mock supabaseClient
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(() => ({
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      order: vi.fn().mockResolvedValue({
-        data: [
-          { id: 'm-1', nrp: '11111', nama: 'Sertu Bambang' },
-          { id: 'm-2', nrp: '22222', nama: 'Kopda Suryo' }
-        ],
-        error: null
-      }),
-      single: vi.fn().mockResolvedValue({ data: null, error: null })
-    }))
-  }
+// Mock apiClient
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
 }));
 
 describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {

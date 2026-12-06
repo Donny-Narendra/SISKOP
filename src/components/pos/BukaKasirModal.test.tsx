@@ -24,22 +24,17 @@ vi.mock('../../services/cashierShiftService', () => ({
   }),
 }));
 
-const mockSignOut = vi.fn().mockResolvedValue({ error: null });
+const mockLogout = vi.fn().mockResolvedValue(undefined);
 
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: null }, error: null }),
-      signOut: () => mockSignOut(),
-    },
-    from: vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({ data: null, error: null }),
-        }),
-      }),
-    }),
-  },
+vi.mock('../../contexts/AuthContext', () => ({
+  useOptionalAuth: () => ({
+    user: null,
+    loading: false,
+    login: vi.fn(),
+    setupAdmin: vi.fn(),
+    logout: mockLogout,
+    refreshUser: vi.fn(),
+  }),
 }));
 
 describe('BukaKasirModal Component', () => {
