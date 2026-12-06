@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { ApiError, apiFetch } from '../lib/apiClient';
 import {
   getRateTiers,
   getApplicableRate,
@@ -249,25 +249,15 @@ export const OFFICIAL_CUTOFF_DATE = '2026-03-01';
  */
 export async function getInitialSavingsCutOffDate(transactions?: any[]): Promise<string | null> {
   try {
-    const query: any = supabase.from('system_settings').select('key, value');
-    if (typeof query?.eq === 'function') {
-      const eqQ = query.eq('key', 'initial_savings_effective_date');
-      const res = typeof eqQ?.maybeSingle === 'function'
-        ? await eqQ.maybeSingle()
-        : (typeof eqQ?.single === 'function' ? await eqQ.single() : await eqQ);
-      const rowData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-      if (rowData?.value) {
-        const valStr = String(rowData.value).slice(0, 10);
-        return valStr >= OFFICIAL_CUTOFF_DATE ? valStr : OFFICIAL_CUTOFF_DATE;
-      }
-    } else if (query && typeof query.then === 'function') {
-      const res = await query;
-      const rows = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
-      const found = rows.find((r: any) => r?.key === 'initial_savings_effective_date');
-      if (found?.value) {
-        const valStr = String(found.value).slice(0, 10);
-        return valStr >= OFFICIAL_CUTOFF_DATE ? valStr : OFFICIAL_CUTOFF_DATE;
-      }
+    const res = await apiFetch<{
+      key?: string;
+      value?: string | null;
+      setting?: { value?: string | null } | null;
+    }>('/api/system-settings?key=initial_savings_effective_date', { method: 'GET' });
+    const settingVal = res?.value ?? res?.setting?.value ?? null;
+    if (settingVal) {
+      const valStr = String(settingVal).slice(0, 10);
+      return valStr >= OFFICIAL_CUTOFF_DATE ? valStr : OFFICIAL_CUTOFF_DATE;
     }
   } catch {
     // Abaikan dan lanjut ke fallback transaksi
@@ -801,16 +791,15 @@ export async function reconcileSingleMemberDeposit(
 
     if (!rateTiers || rateTiers.length === 0) {
       try {
-        const { data: tiers } = await supabase
-          .from('savings_rate_tiers')
-          .select('*')
-          .order('start_year', { ascending: true })
-          .order('start_month', { ascending: true });
-        if (tiers && tiers.length > 0) {
-          rateTiers = tiers as any;
+        const ratesResp = await apiFetch<{ tiers?: SavingsRateTier[] }>(
+          '/api/deposits/rates?scope=tiers',
+          { method: 'GET' }
+        );
+        if (Array.isArray(ratesResp?.tiers) && ratesResp.tiers.length > 0) {
+          rateTiers = ratesResp.tiers;
         }
       } catch (err) {
-        console.warn('Gagal query savings_rate_tiers langsung:', err);
+        console.warn('Gagal query /api/deposits/rates:', err);
       }
     }
 
@@ -828,17 +817,34 @@ export async function reconcileSingleMemberDeposit(
     }
   }
 
-  // 2. Ambil master deposit_types jika tidak disediakan
+  // 2 & 4. Ambil master deposit_types & member_deposits + deposit_transactions dari D1 bila belum disediakan
   let dtList = options?.depTypes;
-  if (!dtList || dtList.length === 0) {
+  let mDeposits: any[] = options?.memberDeposits || [];
+  if (!dtList || dtList.length === 0 || !mDeposits || mDeposits.length === 0) {
     try {
-      const { data: dTypes } = await supabase
-        .from('deposit_types')
-        .select('id, name, code, default_amount');
-      dtList = dTypes || [];
+      const depResp = await apiFetch<{
+        types?: any[];
+        accounts?: any[];
+        transactions?: any[];
+      }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`, { method: 'GET' });
+
+      if (!dtList || dtList.length === 0) {
+        dtList = Array.isArray(depResp?.types) ? depResp.types : [];
+      }
+      if (!mDeposits || mDeposits.length === 0) {
+        const accounts = Array.isArray(depResp?.accounts) ? depResp.accounts : [];
+        const transactions = Array.isArray(depResp?.transactions) ? depResp.transactions : [];
+        mDeposits = accounts.map((acc: any) => ({
+          ...acc,
+          deposit_transactions: Array.isArray(acc.deposit_transactions)
+            ? acc.deposit_transactions
+            : transactions.filter((t: any) => t.member_deposit_id === acc.id),
+        }));
+      }
     } catch (err) {
-      console.warn('Gagal memuat deposit_types:', err);
-      dtList = [];
+      console.warn(`Gagal memuat /api/deposits untuk memberId ${memberId}:`, err);
+      dtList = dtList || [];
+      mDeposits = mDeposits || [];
     }
   }
 
@@ -864,65 +870,13 @@ export async function reconcileSingleMemberDeposit(
   let effectiveJoin = options?.joinDate;
   if (!effectiveJoin && memberId) {
     try {
-      let memberQuery: any = supabase
-        .from('anggota')
-        .select('created_at');
-
-      let memberRecord: any = null;
-      if (typeof memberQuery.eq === 'function') {
-        const eqQuery = memberQuery.eq('id', memberId);
-        if (eqQuery && typeof eqQuery.single === 'function') {
-          const resp = await eqQuery.single();
-          memberRecord = resp.data;
-        } else if (eqQuery && typeof eqQuery.then === 'function') {
-          const resp = await eqQuery;
-          memberRecord = Array.isArray(resp.data) ? resp.data[0] : resp.data;
-        }
-      }
-
+      const memResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      const memberRecord = (memResp?.members || []).find((m: any) => m?.id === memberId);
       if (memberRecord) {
         effectiveJoin = memberRecord.tgl_awal_anggota || memberRecord.created_at;
       }
     } catch (err) {
       console.warn('Gagal query join date anggota:', err);
-    }
-  }
-
-  // 4. Ambil data member_deposits untuk member ini
-  let mDeposits: any[] = options?.memberDeposits || [];
-  if (!mDeposits || mDeposits.length === 0) {
-    try {
-      let mdQuery: any = supabase
-        .from('member_deposits')
-        .select(`
-          id,
-          member_id,
-          deposit_type_id,
-          deposit_types ( id, name, code ),
-          deposit_transactions (
-            id,
-            amount,
-            for_month,
-            for_year,
-            transaction_type,
-            description,
-            created_at
-          )
-        `);
-
-      if (typeof mdQuery.eq === 'function') {
-        const resp = await mdQuery.eq('member_id', memberId);
-        mDeposits = resp.data || [];
-      } else if (typeof mdQuery.in === 'function') {
-        const resp = await mdQuery.in('member_id', [memberId]);
-        mDeposits = resp.data || [];
-      } else {
-        const resp = await mdQuery;
-        mDeposits = resp.data || [];
-      }
-    } catch (err) {
-      console.warn(`Gagal query member_deposits untuk memberId ${memberId}:`, err);
-      mDeposits = [];
     }
   }
 
@@ -933,65 +887,15 @@ export async function reconcileSingleMemberDeposit(
     return resolvedCode === targetType;
   });
 
-  // Cari atau buat (upsert) rekening di public.member_deposits jika belum ada
-  if (!md && targetDepTypeId) {
-    try {
-      let existingId: string | null = null;
-      const checkQuery: any = supabase
-        .from('member_deposits')
-        .select('id');
-
-      if (typeof checkQuery.eq === 'function') {
-        const eqQuery = checkQuery.eq('member_id', memberId);
-        if (eqQuery && typeof eqQuery.eq === 'function') {
-          const eqTypeQuery = eqQuery.eq('deposit_type_id', targetDepTypeId);
-          const checkRes = typeof eqTypeQuery.maybeSingle === 'function'
-            ? await eqTypeQuery.maybeSingle()
-            : await eqTypeQuery;
-          if (checkRes?.data) {
-            const row = Array.isArray(checkRes.data) ? checkRes.data[0] : checkRes.data;
-            existingId = row?.id;
-          }
-        }
-      }
-
-      const tableDeposits: any = supabase.from('member_deposits');
-      if (!existingId && typeof tableDeposits.insert === 'function') {
-        const insQuery: any = tableDeposits
-          .insert({
-            member_id: memberId,
-            deposit_type_id: targetDepTypeId,
-            is_terminated: false
-          });
-
-        let insRes: any = null;
-        if (typeof insQuery.select === 'function') {
-          const selQuery = insQuery.select('id');
-          insRes = typeof selQuery.maybeSingle === 'function'
-            ? await selQuery.maybeSingle()
-            : (typeof selQuery.single === 'function' ? await selQuery.single() : await selQuery);
-        } else {
-          insRes = await insQuery;
-        }
-
-        if (insRes?.data) {
-          const row = Array.isArray(insRes.data) ? insRes.data[0] : insRes.data;
-          existingId = row?.id;
-        }
-      }
-
-      if (existingId) {
-        md = {
-          id: existingId,
-          member_id: memberId,
-          deposit_type_id: targetDepTypeId,
-          deposit_types: { id: targetDepTypeId, code: targetType },
-          deposit_transactions: []
-        };
-      }
-    } catch (upsertErr) {
-      console.warn(`Gagal upsert member_deposits untuk ${memberId} (${targetType}):`, upsertErr);
-    }
+  // Jika rekening belum ada namun ada targetBalance eksplisit, siapkan placeholder agar /api/deposits/import auto-provision
+  if (!md && targetDepTypeId && (options?.targetBalance ?? 0) > 0) {
+    md = {
+      id: '',
+      member_id: memberId,
+      deposit_type_id: targetDepTypeId,
+      deposit_types: { id: targetDepTypeId, code: targetType },
+      deposit_transactions: [],
+    };
   }
 
   if (!md) {
@@ -1125,16 +1029,24 @@ export async function reconcileSingleMemberDeposit(
 
       if (unsettledRoutineTxIds.length > 0) {
         try {
-          const delInQuery: any = supabase.from('deposit_transactions').delete();
-          if (typeof delInQuery.in === 'function') {
-            await delInQuery.in('id', unsettledRoutineTxIds);
-          }
+          await apiFetch('/api/deposits/transactions', {
+            method: 'DELETE',
+            body: JSON.stringify({
+              ids: unsettledRoutineTxIds,
+              notes: 'Pembersihan mutasi LEBARAN belum settled',
+            }),
+          });
         } catch (e) {
           console.warn('Gagal membersihkan mutasi LEBARAN unsettled:', e);
         }
       }
     }
-    return { success: true, memberDepositId: md.id, matchedKeys: [], insertedCount: 0 };
+    return {
+      success: true,
+      ...(md.id ? { memberDepositId: md.id } : {}),
+      matchedKeys: [],
+      insertedCount: 0,
+    };
   }
 
   // 6. Grid rentang tahun / timeline bulan mulai dari periode pengesahan saldo awal (cut-off) ke depan
@@ -1161,7 +1073,7 @@ export async function reconcileSingleMemberDeposit(
     targetType,
     rateTiers,
     effectiveJoin,
-    md.id,
+    md.id || undefined,
     targetType === 'LEBARAN' ? effectiveLebaranCutOff : undefined,
     effectiveInitialCutOff,
     dtList,
@@ -1170,183 +1082,107 @@ export async function reconcileSingleMemberDeposit(
   );
   const matchedKeys = fifoResult.matchedKeys;
 
-  // 8. Hapus transaksi rutin bulanan lama pada rentang grid (lindungi mutasi migrasi riil & Saldo Awal)
-  const oldRoutineTxIds = txs
-    .filter((t: any) => {
-      if (t.transaction_type !== 'deposit') return false;
-      const desc = (t.description || '').toLowerCase();
-      if (
-        desc.includes('migra') ||
-        desc.includes('saldo awal') ||
-        desc.includes('historical') ||
-        desc.includes('one-time') ||
-        desc.includes('belum teralokasi')
-      ) {
-        return false;
-      }
-      // Jika mode Cut-Off Saldo Awal aktif, lindungi seluruh transaksi sebelum bulan cut-off
-      if (effectiveInitialCutOff && t.for_year && t.for_month && isMonthBeforeCutOff(t.for_year, t.for_month, effectiveInitialCutOff)) {
-        return false;
-      }
-      // Khusus LEBARAN: lindungi seluruh transaksi yang berada pada atau sebelum cut-off date siklus selesai
-      if (targetType === 'LEBARAN' && effectiveLebaranCutOff) {
-        if (t.for_year && t.for_month && isMonthSettledByCutOff(t.for_year, t.for_month, effectiveLebaranCutOff)) {
-          return false;
-        }
-        if (t.transaction_date && new Date(t.transaction_date) <= new Date(effectiveLebaranCutOff)) {
-          return false;
-        }
-        if (t.created_at && new Date(t.created_at) <= new Date(effectiveLebaranCutOff)) {
-          return false;
-        }
-      }
-      const y = t.for_year;
-      return (y && y >= sYear && y <= eYear) || desc.includes('setoran matriks') || desc.includes('rekonsiliasi otomatis');
-    })
-    .map((t: any) => t.id)
-    .filter(Boolean);
+  // 8. Kumpulkan ID transaksi rutin bulanan lama yang boleh dihapus (lindungi mutasi migrasi riil & Saldo Awal & Lebaran settled)
+  const idsToDelete = new Set<string>();
+  for (const t of txs) {
+    if (!t?.id) continue;
+    if (t.transaction_type !== 'deposit') continue;
+    const desc = (t.description || '').toLowerCase();
 
-  if (oldRoutineTxIds.length > 0) {
-    const delInQuery: any = supabase.from('deposit_transactions').delete();
-    if (typeof delInQuery.in === 'function') {
-      const { error: delErr } = await delInQuery.in('id', oldRoutineTxIds);
-      if (delErr) throw delErr;
+    if (effectiveInitialCutOff && t.for_year && t.for_month && isMonthBeforeCutOff(t.for_year, t.for_month, effectiveInitialCutOff)) {
+      continue;
     }
-  }
 
-  // Juga eksekusi query delete bermetode chained seperti modal jika didukung (hanya jika BUKAN mode Cut-Off & non-LEBARAN)
-  if (!effectiveInitialCutOff && (targetType !== 'LEBARAN' || !effectiveLebaranCutOff)) {
-    const deleteQuery: any = supabase
-      .from('deposit_transactions')
-      .delete();
+    if (targetType === 'LEBARAN' && effectiveLebaranCutOff) {
+      if (t.for_year && t.for_month && isMonthSettledByCutOff(t.for_year, t.for_month, effectiveLebaranCutOff)) {
+        continue;
+      }
+      if (t.transaction_date && new Date(t.transaction_date) <= new Date(effectiveLebaranCutOff)) {
+        continue;
+      }
+      if (t.created_at && new Date(t.created_at) <= new Date(effectiveLebaranCutOff)) {
+        continue;
+      }
+    }
 
-    if (typeof deleteQuery.eq === 'function') {
-      const eqQuery = deleteQuery.eq('member_deposit_id', md.id);
-      if (eqQuery && typeof eqQuery.gte === 'function') {
-        const gteQuery = eqQuery.gte('for_year', sYear);
-        if (gteQuery && typeof gteQuery.lte === 'function') {
-          const lteQuery = gteQuery.lte('for_year', eYear);
-          if (lteQuery && typeof lteQuery.eq === 'function') {
-            const typeQuery = lteQuery.eq('transaction_type', 'deposit');
-            if (typeQuery && typeof typeQuery.neq === 'function') {
-              await typeQuery.neq('description', 'Migrasi Saldo Awal (As-Is)');
-            } else if (typeQuery && typeof typeQuery.then === 'function') {
-              await typeQuery;
-            }
-          }
-        }
+    const isOpeningOrBulk =
+      desc.includes('migra') ||
+      desc.includes('saldo awal') ||
+      desc.includes('historical') ||
+      desc.includes('one-time') ||
+      desc.includes('belum teralokasi');
+
+    if (!isOpeningOrBulk) {
+      const y = Number(t.for_year);
+      if ((y >= sYear && y <= eYear) || desc.includes('setoran matriks') || desc.includes('rekonsiliasi otomatis')) {
+        idsToDelete.add(String(t.id));
+      }
+    } else if (!effectiveInitialCutOff && matchedKeys.length > 0 && (targetType !== 'LEBARAN' || !effectiveLebaranCutOff)) {
+      const isUnallocatedOrMatrixPurge =
+        t.for_month === null ||
+        t.for_month === undefined ||
+        desc.includes('saldo awal migrasi sistem') ||
+        desc.includes('belum teralokasi') ||
+        desc.includes('matriks') ||
+        desc.includes('rekonsiliasi') ||
+        (desc.includes('migrasi') && t.description !== 'Migrasi Saldo Awal (As-Is)');
+      if (isUnallocatedOrMatrixPurge) {
+        idsToDelete.add(String(t.id));
       }
     }
   }
 
-  // 9. Singkirkan transaksi gelondongan migrasi / penampung belum teralokasi jika matchedKeys > 0
-  // PENTING: Dalam mode Cut-Off Saldo Awal, JANGAN PERNAH menghapus/memecah Saldo Awal Simpanan!
-  if (!effectiveInitialCutOff && matchedKeys.length > 0) {
-    try {
-      const bulkMigrationTxIds = txs
-        .filter((t: any) => {
-          const desc = (t.description || '').toLowerCase();
-          const isBulk =
-            desc.includes('migra') ||
-            desc.includes('saldo awal') ||
-            desc.includes('belum teralokasi');
-          if (!isBulk) return false;
-          // Khusus LEBARAN: lindungi transaksi migrasi lampau yang sudah settled
-          if (targetType === 'LEBARAN' && effectiveLebaranCutOff) {
-            if (t.for_year && t.for_month && isMonthSettledByCutOff(t.for_year, t.for_month, effectiveLebaranCutOff)) {
-              return false;
-            }
-            if (t.transaction_date && new Date(t.transaction_date) <= new Date(effectiveLebaranCutOff)) {
-              return false;
-            }
-            if (t.created_at && new Date(t.created_at) <= new Date(effectiveLebaranCutOff)) {
-              return false;
-            }
-          }
-          return (
-            t.for_month === null ||
-            t.for_month === undefined ||
-            desc.includes('saldo awal migrasi sistem') ||
-            desc.includes('belum teralokasi')
-          );
-        })
-        .map((t: any) => t.id)
-        .filter(Boolean);
-
-      if (bulkMigrationTxIds.length > 0) {
-        const delByIdQuery: any = supabase.from('deposit_transactions').delete();
-        if (typeof delByIdQuery.in === 'function') {
-          await delByIdQuery.in('id', bulkMigrationTxIds);
-        }
-      }
-
-      if (targetType !== 'LEBARAN' || !effectiveLebaranCutOff) {
-        const delQuery: any = supabase.from('deposit_transactions').delete();
-        if (typeof delQuery.eq === 'function') {
-          const eqQuery = delQuery.eq('member_deposit_id', md.id);
-          if (eqQuery && typeof eqQuery.is === 'function') {
-            const isQuery = eqQuery.is('for_month', null);
-            if (isQuery && typeof isQuery.ilike === 'function') {
-              await isQuery.ilike('description', '%migrasi%');
-            } else if (isQuery && typeof isQuery.then === 'function') {
-              await isQuery;
-            }
-          } else if (eqQuery && typeof eqQuery.then === 'function') {
-            await eqQuery;
-          }
-        }
-      }
-    } catch (delBulkErr) {
-      console.warn('Gagal menghapus transaksi migrasi gelondongan:', delBulkErr);
-    }
-  }
-
-  // Enforce Clean Purge per Member Deposit Account:
-  // Bersihkan seluruh transaksi ledger migrasi/rekonsiliasi lama pada akun deposit ini sebelum menyisipkan mutasi baru
-  // Khusus mode Cut-Off Saldo Awal & LEBARAN dengan siklus selesai, hindari purge blanket agar Saldo Awal / masa lalu tidak terhapus
-  if (!effectiveInitialCutOff && (targetType !== 'LEBARAN' || !effectiveLebaranCutOff)) {
-    try {
-      const delPurgeBuilder: any = supabase
-        .from('deposit_transactions')
-        .delete();
-
-      if (typeof delPurgeBuilder.eq === 'function') {
-        const eqBuilder = delPurgeBuilder.eq('member_deposit_id', md.id);
-        if (eqBuilder && typeof eqBuilder.or === 'function') {
-          const { error: delErr } = await eqBuilder.or(
-            'description.ilike.%matriks%,description.ilike.%rekonsiliasi%,description.ilike.%migrasi%,description.ilike.%saldo awal%,description.ilike.%belum teralokasi%'
-          );
-          if (delErr) {
-            console.warn('Peringatan saat purge transaksi buku besar lama:', delErr);
-          }
-        }
-      }
-    } catch (purgeErr) {
-      console.warn('Exception saat purge transaksi buku besar lama:', purgeErr);
-    }
-  }
-
-  // 10. Simpan transaksi baru untuk setiap bulan yang dicocokkan FIFO
+  // 10. Simpan transaksi baru & hapus mutasi lama secara atomik via /api/deposits/import (matrix_overwrite)
   const txsToInsert = fifoResult.allocatedTransactions.map(item => ({
-    member_deposit_id: md.id,
+    member_id: memberId,
+    ...(md.id ? { member_deposit_id: md.id } : {}),
+    deposit_type_id: targetDepTypeId || md.deposit_type_id,
+    deposit_type_code: targetType,
     amount: item.amount,
     for_month: item.for_month,
     for_year: item.for_year,
+    period_month: item.for_month,
+    period_year: item.for_year,
     transaction_date: getEffectivePeriodDateIso(item.for_year, item.for_month),
-    transaction_type: 'deposit',
-    description: item.description
+    description: item.description,
   }));
 
-  if (txsToInsert.length > 0) {
-    const { error: insErr } = await supabase
-      .from('deposit_transactions')
-      .insert(txsToInsert);
-    if (insErr) throw insErr;
+  if (idsToDelete.size > 0 || txsToInsert.length > 0) {
+    await apiFetch('/api/deposits/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'matrix_overwrite',
+        member_id: memberId,
+        deposit_type_id: targetDepTypeId || md.deposit_type_id,
+        deposit_type_code: targetType,
+        delete_tx_ids: Array.from(idsToDelete),
+        record_cash_flow: false,
+        rows: txsToInsert,
+      }),
+    });
+  }
+
+  let resolvedDepositId = md.id;
+  if (!resolvedDepositId && txsToInsert.length > 0) {
+    try {
+      const accResp = await apiFetch<{ accounts?: any[] }>(
+        `/api/deposits?view=accounts&member_id=${encodeURIComponent(memberId)}`,
+        { method: 'GET' }
+      );
+      const created = (accResp?.accounts || []).find(
+        (acc: any) => acc?.deposit_type_id === (targetDepTypeId || md.deposit_type_id)
+      );
+      if (created?.id) {
+        resolvedDepositId = created.id;
+      }
+    } catch {
+      // ignore optional account ID lookup
+    }
   }
 
   return {
     success: true,
-    memberDepositId: md.id,
+    ...(resolvedDepositId ? { memberDepositId: resolvedDepositId } : {}),
     matchedKeys,
     insertedCount: txsToInsert.length,
     allocatedTransactions: fifoResult.allocatedTransactions,
@@ -1370,41 +1206,15 @@ export async function bulkCheckAllUpToCurrentMonth(
   const currentYear = today.getFullYear();
   const currentMonth = today.getMonth() + 1; // 1 - 12
 
-  // 1. Ambil seluruh anggota aktif dari public.anggota
-  let membersQuery: any = supabase
-    .from('anggota')
-    .select('id, nrp, nama, created_at, status, membership_status');
-
+  // 1. Ambil seluruh anggota aktif dari /api/members
   let membersData: any[] = [];
-  let membersError: any = null;
-
-  if (typeof membersQuery.eq === 'function') {
-    const eqQuery = membersQuery.eq('status', 'aktif');
-    if (eqQuery && typeof eqQuery.order === 'function') {
-      const resp = await eqQuery.order('nama', { ascending: true });
-      membersData = resp.data || [];
-      membersError = resp.error;
-    } else if (eqQuery && typeof eqQuery.then === 'function') {
-      const resp = await eqQuery;
-      membersData = resp.data || [];
-      membersError = resp.error;
-    }
-  }
-
-  if ((!membersData || membersData.length === 0) && !membersError) {
-    if (typeof membersQuery.order === 'function') {
-      const resp = await membersQuery.order('nama', { ascending: true });
-      membersData = resp.data || [];
-      membersError = resp.error;
-    } else if (typeof membersQuery.then === 'function') {
-      const resp = await membersQuery;
-      membersData = resp.data || [];
-      membersError = resp.error;
-    }
-  }
-
-  if (membersError) {
-    throw new Error(`Gagal memuat data anggota: ${membersError.message || membersError}`);
+  try {
+    const membersResp = await apiFetch<{ members?: any[] }>('/api/members?status=ACTIVE', {
+      method: 'GET',
+    });
+    membersData = Array.isArray(membersResp?.members) ? membersResp.members : [];
+  } catch (membersError: any) {
+    throw new Error(`Gagal memuat data anggota: ${membersError?.message || membersError}`);
   }
 
   const activeMembers = (membersData || []).filter((m: any) => {
@@ -1436,15 +1246,36 @@ export async function bulkCheckAllUpToCurrentMonth(
     }
   }
 
-  // 3. Ambil data rekening simpanan & master tarif bertingkat
+  // 3. Ambil data rekening simpanan, transaksi, jenis simpanan & master tarif bertingkat
   let depTypes: any[] = [];
+  let allAccounts: any[] = [];
+  let allTransactions: any[] = [];
   try {
-    const { data: dtData } = await supabase
-      .from('deposit_types')
-      .select('id, code, name, default_amount');
-    depTypes = dtData || [];
+    const depositsResp = await apiFetch<{
+      types?: any[];
+      accounts?: any[];
+      transactions?: any[];
+    }>('/api/deposits?view=all', { method: 'GET' });
+    depTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+    allAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+    allTransactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
   } catch (err) {
-    console.warn('Gagal memuat deposit_types:', err);
+    console.warn('Gagal memuat /api/deposits?view=all:', err);
+  }
+
+  const accountByMemberType = new Map<string, any>();
+  for (const acc of allAccounts) {
+    if (acc?.member_id && acc?.deposit_type_id) {
+      accountByMemberType.set(`${acc.member_id}::${acc.deposit_type_id}`, acc);
+    }
+  }
+
+  const txsByAccountId = new Map<string, any[]>();
+  for (const tx of allTransactions) {
+    if (!tx?.member_deposit_id) continue;
+    const list = txsByAccountId.get(tx.member_deposit_id) || [];
+    list.push(tx);
+    txsByAccountId.set(tx.member_deposit_id, list);
   }
 
   let rateTiers: SavingsRateTier[] = [];
@@ -1456,16 +1287,15 @@ export async function bulkCheckAllUpToCurrentMonth(
 
   if (!rateTiers || rateTiers.length === 0) {
     try {
-      const { data: tiers } = await supabase
-        .from('savings_rate_tiers')
-        .select('*')
-        .order('start_year', { ascending: true })
-        .order('start_month', { ascending: true });
-      if (tiers && tiers.length > 0) {
-        rateTiers = tiers as any;
+      const ratesResp = await apiFetch<{ tiers?: SavingsRateTier[] }>(
+        '/api/deposits/rates?scope=tiers',
+        { method: 'GET' }
+      );
+      if (Array.isArray(ratesResp?.tiers) && ratesResp.tiers.length > 0) {
+        rateTiers = ratesResp.tiers;
       }
     } catch (err) {
-      console.warn('Gagal query savings_rate_tiers langsung:', err);
+      console.warn('Gagal query /api/deposits/rates:', err);
     }
   }
 
@@ -1474,7 +1304,7 @@ export async function bulkCheckAllUpToCurrentMonth(
   }
 
   // Ambil tanggal pengesahan Saldo Awal Simpanan (Cut-Off) sekali saja di awal
-  const initialSavingsCutOffDate = await getInitialSavingsCutOffDate();
+  const initialSavingsCutOffDate = await getInitialSavingsCutOffDate(allTransactions);
 
   // Ambil siklus pencairan lebaran terakhir yang selesai sekali saja di awal untuk cache efisien
   let lastLebaranCutOffDate: string | null = null;
@@ -1510,7 +1340,7 @@ export async function bulkCheckAllUpToCurrentMonth(
     }
 
     try {
-      const parsedJoin = new Date(member.created_at || '2022-01-01');
+      const parsedJoin = new Date(member.tgl_awal_anggota || member.created_at || '2022-01-01');
       const joinDate = isNaN(parsedJoin.getTime()) ? new Date('2022-01-01') : parsedJoin;
       const joinYear = joinDate.getFullYear();
       const joinMonth = joinDate.getMonth() + 1;
@@ -1525,116 +1355,34 @@ export async function bulkCheckAllUpToCurrentMonth(
           });
           if (!dType) continue;
 
-          // Pastikan rekening simpanan tersedia
-          let memberDepositId: string | null = null;
-          const checkQuery: any = supabase.from('member_deposits').select('id');
-          if (typeof checkQuery.eq === 'function') {
-            const eqQuery = checkQuery.eq('member_id', member.id);
-            if (eqQuery && typeof eqQuery.eq === 'function') {
-              const eqTypeQuery = eqQuery.eq('deposit_type_id', dType.id);
-              const checkRes = typeof eqTypeQuery.maybeSingle === 'function'
-                ? await eqTypeQuery.maybeSingle()
-                : await eqTypeQuery;
-              if (checkRes?.data) {
-                const row = Array.isArray(checkRes.data) ? checkRes.data[0] : checkRes.data;
-                memberDepositId = row?.id || null;
-              }
-            }
-          }
+          const existingAccount = accountByMemberType.get(`${member.id}::${dType.id}`);
+          const memberDepositId = existingAccount?.id || '';
+          const existingTxs = memberDepositId ? (txsByAccountId.get(memberDepositId) || []) : [];
 
-          if (!memberDepositId) {
-            const tableDeposits: any = supabase.from('member_deposits');
-            if (typeof tableDeposits.insert === 'function') {
-              const insQuery = tableDeposits.insert({
-                member_id: member.id,
-                deposit_type_id: dType.id,
-                is_terminated: false
-              });
-
-              let insRes: any = null;
-              if (typeof insQuery.select === 'function') {
-                const selQuery = insQuery.select('id');
-                insRes = typeof selQuery.maybeSingle === 'function'
-                  ? await selQuery.maybeSingle()
-                  : (typeof selQuery.single === 'function' ? await selQuery.single() : await selQuery);
-              } else {
-                insRes = await insQuery;
-              }
-
-              if (insRes?.data) {
-                const row = Array.isArray(insRes.data) ? insRes.data[0] : insRes.data;
-                memberDepositId = row?.id || null;
-              }
-            }
-          }
-
-          if (!memberDepositId) {
-            console.warn(`Lewati simpanan ${typeCode} untuk ${member.nama}: akun rekening tidak dapat dibuat/ditemukan.`);
-            continue;
-          }
-
-          // Bersihkan transaksi alokasi bulanan lama (lindungi histori LEBARAN & bulan pra-cut-off Saldo Awal)
+          // Tentukan transaksi lama yang boleh dibersihkan (lindungi histori LEBARAN, withdrawal & Saldo Awal pra-cut-off)
+          const deleteTxIds: string[] = [];
           if (initialSavingsCutOffDate) {
-            try {
-              const txListRes: any = await supabase
-                .from('deposit_transactions')
-                .select('id, for_year, for_month, description, transaction_type')
-                .eq('member_deposit_id', memberDepositId);
-              const existingTxs = Array.isArray(txListRes?.data) ? txListRes.data : [];
-              const postCutoffIdsToDelete = existingTxs
-                .filter((t: any) => {
-                  if (isProtectedSavingsTransaction(t, initialSavingsCutOffDate)) {
-                    return false;
-                  }
-                  if (
-                    typeCode === 'LEBARAN' &&
-                    lastLebaranCutOffDate &&
-                    t.for_year &&
-                    isMonthSettledByCutOff(Number(t.for_year), Number(t.for_month), lastLebaranCutOffDate)
-                  ) {
-                    return false;
-                  }
-                  return true;
-                })
-                .map((t: any) => t.id)
-                .filter(Boolean);
-              if (postCutoffIdsToDelete.length > 0) {
-                await deleteCashFlowByReferenceIds(postCutoffIdsToDelete);
-                const delIn: any = supabase.from('deposit_transactions').delete();
-                if (typeof delIn.in === 'function') {
-                  await delIn.in('id', postCutoffIdsToDelete);
-                }
+            for (const t of existingTxs) {
+              if (!t?.id) continue;
+              if (isProtectedSavingsTransaction(t, initialSavingsCutOffDate)) {
+                continue;
               }
-            } catch {
-              // Abaikan jika gagal membersihkan transaksi pasca cut-off
+              if (
+                typeCode === 'LEBARAN' &&
+                lastLebaranCutOffDate &&
+                t.for_year &&
+                isMonthSettledByCutOff(Number(t.for_year), Number(t.for_month), lastLebaranCutOffDate)
+              ) {
+                continue;
+              }
+              deleteTxIds.push(String(t.id));
             }
           } else if (typeCode !== 'LEBARAN' || !lastLebaranCutOffDate) {
-            const delQuery: any = supabase.from('deposit_transactions').delete();
-            if (typeof delQuery.eq === 'function') {
-              const eqQuery = delQuery.eq('member_deposit_id', memberDepositId);
-              if (eqQuery && typeof eqQuery.not === 'function') {
-                await eqQuery.not('for_month', 'is', null);
-              } else if (eqQuery && typeof eqQuery.then === 'function') {
-                await eqQuery;
-              }
-            }
-          }
-
-          // Bersihkan saldo migrasi penampung belum teralokasi (for_month IS NULL) hanya jika BUKAN mode Cut-Off Saldo Awal
-          if (!initialSavingsCutOffDate && (typeCode !== 'LEBARAN' || !lastLebaranCutOffDate)) {
-            try {
-              const delBulk: any = supabase.from('deposit_transactions').delete();
-              if (typeof delBulk.eq === 'function') {
-                const eqBulk = delBulk.eq('member_deposit_id', memberDepositId);
-                if (eqBulk && typeof eqBulk.is === 'function') {
-                  const isBulk = eqBulk.is('for_month', null);
-                  if (isBulk && typeof isBulk.then === 'function') {
-                    await isBulk;
-                  }
-                }
-              }
-            } catch {
-              // ignore
+            for (const t of existingTxs) {
+              if (!t?.id) continue;
+              if (String(t.transaction_type || '').toLowerCase() === 'withdrawal') continue;
+              if (isOpeningOrMigrationDepositDescription(t.description)) continue;
+              deleteTxIds.push(String(t.id));
             }
           }
 
@@ -1662,54 +1410,36 @@ export async function bulkCheckAllUpToCurrentMonth(
                 }) || 200000;
 
               txsToInsert.push({
-                member_deposit_id: memberDepositId,
-                transaction_type: 'deposit',
+                member_id: member.id,
+                nrp: member.nrp,
+                ...(memberDepositId ? { member_deposit_id: memberDepositId } : {}),
+                deposit_type_id: dType.id,
+                deposit_type_code: typeCode,
                 amount: rateAmount,
                 for_month: mon,
                 for_year: y,
+                period_month: mon,
+                period_year: y,
                 transaction_date: getEffectivePeriodDateIso(y, mon),
                 description: `Centang Setoran Rutin Matriks (${typeCode})`
               });
             }
           }
 
-          // Chunking insert mutasi (max 100 rows per request)
-          const CHUNK_SIZE = 100;
-          for (let c = 0; c < txsToInsert.length; c += CHUNK_SIZE) {
-            const chunk = txsToInsert.slice(c, c + CHUNK_SIZE);
-            const insertBuilder: any = supabase.from('deposit_transactions').insert(chunk);
-            let insRes: any;
-            let insertedChunkRows: any[] = [];
-            if (insertBuilder && typeof insertBuilder.select === 'function') {
-              insRes = await insertBuilder.select(
-                'id, member_deposit_id, amount, for_month, for_year, reference_no, created_at'
-              );
-              insertedChunkRows = Array.isArray(insRes?.data) ? insRes.data : [];
-            } else {
-              insRes = await insertBuilder;
-            }
-            if (insRes?.error) {
-              console.error(`Gagal insert mutasi ${typeCode} chunk untuk ${member.nama}:`, insRes.error);
-              throw insRes.error;
-            }
-            for (const insertedRow of insertedChunkRows) {
-              if (!insertedRow?.id) continue;
-              const rowYear = Number(insertedRow.for_year || 0);
-              const rowMonth = Number(insertedRow.for_month || 0);
-              if (rowYear > 0 && rowMonth > 0) {
-                await insertMatrixDepositCashFlowRow({
-                  txId: String(insertedRow.id),
-                  amount: Number(insertedRow.amount || 0),
-                  month: rowMonth,
-                  year: rowYear,
-                  referenceNo: insertedRow.reference_no || null,
-                  createdAt: insertedRow.created_at || null,
-                  memberNrp: member.nrp || null,
-                  memberName: member.nama || null,
-                  depositTypeName: dType?.name || null
-                });
-              }
-            }
+          if (deleteTxIds.length > 0 || txsToInsert.length > 0) {
+            await apiFetch('/api/deposits/import', {
+              method: 'POST',
+              body: JSON.stringify({
+                mode: 'matrix_overwrite',
+                member_id: member.id,
+                deposit_type_id: dType.id,
+                deposit_type_code: typeCode,
+                delete_tx_ids: deleteTxIds,
+                record_cash_flow: true,
+                category: 'Setoran Simpanan',
+                rows: txsToInsert,
+              }),
+            });
           }
 
           memberSuccessCount++;
@@ -1728,7 +1458,7 @@ export async function bulkCheckAllUpToCurrentMonth(
       totalFailed++;
     }
 
-    // Throttle jeda antar anggota agar browser responsif dan terhindar dari rate limit
+    // Throttle jeda antar anggota agar browser responsif
     if ((m + 1) % BATCH_MEMBER_SIZE === 0) {
       await new Promise(resolve => setTimeout(resolve, 60));
     }
@@ -1737,59 +1467,21 @@ export async function bulkCheckAllUpToCurrentMonth(
   return { totalSuccess, totalFailed };
 }
 
-function isPostgrestColumnError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    err?.code === 'PGRST204' ||
-    err?.code === '42703' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
-}
-
-async function matrixSafeFetchSingleById<T = any>(
-  table: string,
-  columns: string,
-  id: string
-): Promise<T | null> {
-  try {
-    const tableRef: any = supabase?.from?.(table);
-    if (!tableRef || typeof tableRef.select !== 'function') return null;
-    const q: any = tableRef.select(columns);
-    if (!q || typeof q.eq !== 'function') return null;
-    const eqQ: any = q.eq('id', id);
-    const res =
-      typeof eqQ?.maybeSingle === 'function'
-        ? await eqQ.maybeSingle()
-        : typeof eqQ?.single === 'function'
-        ? await eqQ.single()
-        : await eqQ;
-    if (res?.error) return null;
-    const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    return (row as T) ?? null;
-  } catch {
-    return null;
-  }
-}
-
 async function deleteCashFlowByReferenceIds(txIds: string[]): Promise<void> {
   const uniqueIds = Array.from(new Set((txIds || []).map((id) => String(id || '')).filter(Boolean)));
   if (uniqueIds.length === 0) return;
 
   try {
-    const cfTable: any = supabase?.from?.('cash_flow');
-    if (!cfTable || typeof cfTable.delete !== 'function') return;
+    const cfResp = await apiFetch<{ transactions?: Array<{ id?: string; reference_id?: string | null }> }>(
+      '/api/cash-flow',
+      { method: 'GET' }
+    );
+    const matchingCfIds = (cfResp?.transactions || [])
+      .filter((cf) => cf?.id && cf?.reference_id && uniqueIds.includes(String(cf.reference_id)))
+      .map((cf) => String(cf.id));
 
-    for (let i = 0; i < uniqueIds.length; i += 100) {
-      const chunk = uniqueIds.slice(i, i + 100);
-      const delQ: any = cfTable.delete();
-      if (delQ && typeof delQ.in === 'function') {
-        await delQ.in('reference_id', chunk);
-      } else if (delQ && typeof delQ.eq === 'function') {
-        for (const refId of chunk) {
-          await cfTable.delete().eq('reference_id', refId);
-        }
-      }
+    for (const cfId of matchingCfIds) {
+      await apiFetch(`/api/cash-flow/${encodeURIComponent(cfId)}`, { method: 'DELETE' });
     }
   } catch (err) {
     console.warn('Catatan: Gagal menghapus entri cash_flow terkait setoran matriks:', err);
@@ -1819,26 +1511,15 @@ async function resolveDepositContextForCashFlow(
   }
 
   try {
-    const md = await matrixSafeFetchSingleById<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id',
-      memberDepositId
-    );
+    const depResp = await apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', {
+      method: 'GET',
+    });
+    const md = (depResp?.accounts || []).find((a: any) => a?.id === memberDepositId);
     if (md) {
-      const [memberRow, typeRow] = await Promise.all([
-        (!memberNrp || !memberName) && md.member_id
-          ? matrixSafeFetchSingleById<any>('anggota', 'id, nrp, nama', String(md.member_id))
-          : Promise.resolve(null),
-        !depositTypeName && md.deposit_type_id
-          ? matrixSafeFetchSingleById<any>('deposit_types', 'id, code, name', String(md.deposit_type_id))
-          : Promise.resolve(null),
-      ]);
-      if (memberRow) {
-        if (!memberNrp && memberRow.nrp) memberNrp = String(memberRow.nrp);
-        if (!memberName && memberRow.nama) memberName = String(memberRow.nama);
-      }
-      if (typeRow && !depositTypeName && typeRow.name) {
-        depositTypeName = String(typeRow.name);
+      if (!memberNrp && md.anggota?.nrp) memberNrp = String(md.anggota.nrp);
+      if (!memberName && md.anggota?.nama) memberName = String(md.anggota.nama);
+      if (!depositTypeName && md.deposit_types?.name) {
+        depositTypeName = String(md.deposit_types.name);
       }
     }
   } catch {
@@ -1852,27 +1533,16 @@ async function resolveCurrentAdminInfo(): Promise<{ id: string | null; name: str
   let userId: string | null = null;
   let adminName = 'Pengelola';
   try {
-    if (supabase?.auth && typeof supabase.auth.getUser === 'function') {
-      const { data: authData } = await supabase.auth.getUser();
-      if (authData?.user) {
-        userId = authData.user.id || null;
-        adminName =
-          authData.user.user_metadata?.nama ||
-          authData.user.user_metadata?.name ||
-          authData.user.user_metadata?.full_name ||
-          authData.user.email ||
-          'Pengelola';
-      }
+    const meResp = await apiFetch<{ user?: { id?: string; full_name?: string; email?: string } }>(
+      '/api/auth/me',
+      { method: 'GET' }
+    );
+    if (meResp?.user) {
+      userId = meResp.user.id || null;
+      adminName = meResp.user.full_name || meResp.user.email || 'Pengelola';
     }
   } catch {
     // fallback to default name
-  }
-
-  if (userId && (adminName === 'Pengelola' || adminName.includes('@'))) {
-    const pengelolaRow = await matrixSafeFetchSingleById<any>('pengelola', 'id, nama', userId);
-    if (pengelolaRow?.nama) {
-      adminName = String(pengelolaRow.nama);
-    }
   }
 
   return { id: userId, name: adminName };
@@ -1894,9 +1564,6 @@ async function insertMatrixCancellationCashFlowRow(params: {
   if (roundedAmount <= 0) return;
 
   try {
-    const cfTable: any = supabase?.from?.('cash_flow');
-    if (!cfTable || typeof cfTable.insert !== 'function') return;
-
     const description = formatMatrixCancellationCashFlowDescription({
       depositTypeName: params.depositTypeName,
       month: params.month,
@@ -1909,35 +1576,18 @@ async function insertMatrixCancellationCashFlowRow(params: {
     const createdAt = params.createdAt || new Date().toISOString();
     const transactionDate = getEffectivePeriodDateIso(params.year, params.month, createdAt);
 
-    const res: any = await cfTable.insert({
-      direction: 'out',
-      category: CANCELLATION_REVERSAL_CATEGORY,
-      amount: roundedAmount,
-      reference_id: params.txId || null,
-      description,
-      transaction_date: transactionDate,
-      created_at: createdAt,
-    });
-
-    if (res?.error && isPostgrestColumnError(res.error)) {
-      const noTxDateRes: any = await cfTable.insert({
+    await apiFetch('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'create',
         direction: 'out',
         category: CANCELLATION_REVERSAL_CATEGORY,
         amount: roundedAmount,
         reference_id: params.txId || null,
         description,
-        created_at: createdAt,
-      });
-      if (noTxDateRes?.error && isPostgrestColumnError(noTxDateRes.error)) {
-        await cfTable.insert({
-          direction: 'out',
-          category: CANCELLATION_REVERSAL_CATEGORY,
-          amount: roundedAmount,
-          reference_id: params.txId || null,
-          created_at: createdAt,
-        });
-      }
-    }
+        transaction_date: transactionDate,
+      }),
+    });
   } catch (err) {
     console.warn('Catatan: Gagal mencatat jurnal balik pembatalan setoran matriks:', err);
   }
@@ -2021,9 +1671,6 @@ export async function insertMatrixDepositCashFlowRow(params: {
   const roundedAmount = Math.round(Number(params.amount || 0));
   if (!params.txId || roundedAmount <= 0) return;
 
-  const cfTable: any = supabase?.from?.('cash_flow');
-  if (!cfTable || typeof cfTable.insert !== 'function') return;
-
   const description = formatMatrixDepositCashFlowDescription({
     depositTypeName: params.depositTypeName,
     month: params.month,
@@ -2035,60 +1682,28 @@ export async function insertMatrixDepositCashFlowRow(params: {
   const createdAt = params.createdAt || new Date().toISOString();
   const transactionDate = getEffectivePeriodDateIso(params.year, params.month, createdAt);
 
-  const res: any = await cfTable.insert({
-    direction: 'in',
-    category: 'Setoran Simpanan',
-    amount: roundedAmount,
-    reference_id: params.txId,
-    description,
-    transaction_date: transactionDate,
-    created_at: createdAt,
-  });
-
-  if (res?.error && isPostgrestColumnError(res.error)) {
-    const noTxDateRes: any = await cfTable.insert({
-      direction: 'in',
-      category: 'Setoran Simpanan',
-      amount: roundedAmount,
-      reference_id: params.txId,
-      description,
-      created_at: createdAt,
-    });
-    if (!noTxDateRes?.error) return;
-
-    if (isPostgrestColumnError(noTxDateRes.error)) {
-      const fallbackRes: any = await cfTable.insert({
+  try {
+    await apiFetch('/api/cash-flow', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'create',
         direction: 'in',
         category: 'Setoran Simpanan',
         amount: roundedAmount,
         reference_id: params.txId,
-        created_at: createdAt,
-      });
-      if (fallbackRes?.error) {
-        console.error('[Matrix -> CashFlow] Insert gagal:', fallbackRes.error);
-        throw new Error(
-          `Gagal mencatat ke Arus Kas: ${fallbackRes.error.message || String(fallbackRes.error)}`
-        );
-      }
-      return;
-    }
-
-    console.error('[Matrix -> CashFlow] Insert gagal:', noTxDateRes.error);
-    throw new Error(
-      `Gagal mencatat ke Arus Kas: ${noTxDateRes.error.message || String(noTxDateRes.error)}`
-    );
-  }
-
-  if (res?.error) {
-    console.error('[Matrix -> CashFlow] Insert gagal:', res.error);
-    throw new Error(`Gagal mencatat ke Arus Kas: ${res.error.message || String(res.error)}`);
+        description,
+        transaction_date: transactionDate,
+      }),
+    });
+  } catch (err: any) {
+    console.error('[Matrix -> CashFlow] Insert gagal:', err);
+    throw new Error(`Gagal mencatat ke Arus Kas: ${err?.message || String(err)}`);
   }
 }
 
 /**
- * Menyimpan pencatatan setoran bulanan individual ke deposit_transactions
- * lengkap dengan dokumentasi bukti pembayaran (nomor referensi, metode bayar, catatan, admin pencatat)
- * serta menyinkronkan mutasi kas masuk ke public.cash_flow untuk periode aktif pasca cut-off.
+ * Menyimpan pencatatan setoran bulanan individual ke deposit_transactions melalui /api/deposits/transactions
+ * lengkap dengan bukti pembayaran dan sinkronisasi arus kas atomik.
  */
 export async function saveMonthDepositWithEvidence(
   payload: CheckMonthPayload
@@ -2097,158 +1712,55 @@ export async function saveMonthDepositWithEvidence(
     throw new Error('memberDepositId, month, dan year wajib diisi');
   }
 
-  // 1. Ambil admin yang sedang login
-  let currentUserId: string | null = null;
-  try {
-    if (supabase.auth && typeof supabase.auth.getUser === 'function') {
-      const { data: authData } = await supabase.auth.getUser();
-      currentUserId = authData?.user?.id || null;
+  const description =
+    payload.description ||
+    `Setoran Matriks Bulan ${MONTH_NAMES[payload.month - 1] || payload.month} ${payload.year}`;
+  const isOpeningDesc = isOpeningOrMigrationDepositDescription(description);
+  const roundedAmount = Math.round(Number(payload.amount || 0));
+  const shouldRecordCashFlow = !isOpeningDesc && roundedAmount > 0;
+  const cashFlowDescription = shouldRecordCashFlow
+    ? formatMatrixDepositCashFlowDescription({
+        depositTypeName: payload.depositTypeName,
+        month: payload.month,
+        year: payload.year,
+        memberNrp: payload.memberNrp,
+        memberName: payload.memberName,
+        referenceNo: payload.referenceNo,
+      })
+    : undefined;
+
+  const resp = await apiFetch<{ success?: boolean; transaction?: any }>(
+    '/api/deposits/transactions',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        member_deposit_id: payload.memberDepositId,
+        amount: payload.amount,
+        transaction_type: 'deposit',
+        for_month: payload.month,
+        for_year: payload.year,
+        period_month: payload.month,
+        period_year: payload.year,
+        transaction_date: getEffectivePeriodDateIso(payload.year, payload.month),
+        description,
+        reference_no: payload.referenceNo || null,
+        payment_method: payload.paymentMethod || 'tunai',
+        notes: payload.notes || null,
+        replace_period: true,
+        record_cash_flow: shouldRecordCashFlow,
+        category: 'Setoran Simpanan',
+        ...(cashFlowDescription ? { cash_flow_description: cashFlowDescription } : {}),
+      }),
     }
-  } catch {
-    // abaikan jika tidak dalam sesi auth aktif
-  }
+  );
 
-  // 2. Ambil & bersihkan mutasi lama (termasuk cash_flow terkait) untuk periode (member_deposit_id, year, month) jika ada
-  // Pastikan mutasi Saldo Awal / Cut-Off atau withdrawal tidak pernah terhapus
-  let selectExecuted = false;
-  let deletableIds: string[] = [];
-  try {
-    const dtTable: any = supabase?.from?.('deposit_transactions');
-    if (dtTable && typeof dtTable.select === 'function') {
-      const selQ: any = dtTable.select('id, transaction_type, description');
-      if (selQ && typeof selQ.eq === 'function') {
-        const sq1 = selQ.eq('member_deposit_id', payload.memberDepositId);
-        if (sq1 && typeof sq1.eq === 'function') {
-          const sq2 = sq1.eq('for_year', payload.year);
-          const oldRes: any =
-            sq2 && typeof sq2.eq === 'function'
-              ? await sq2.eq('for_month', payload.month)
-              : await sq2;
-          if (oldRes && !oldRes.error && Array.isArray(oldRes.data)) {
-            selectExecuted = true;
-            deletableIds = oldRes.data
-              .filter(
-                (r: any) =>
-                  r?.transaction_type !== 'withdrawal' &&
-                  !isOpeningOrMigrationDepositDescription(r?.description)
-              )
-              .map((r: any) => String(r?.id || ''))
-              .filter(Boolean);
-            if (deletableIds.length > 0) {
-              await deleteCashFlowByReferenceIds(deletableIds);
-            }
-          }
-        }
-      }
-    }
-  } catch {
-    // non-blocking orphan cleanup
-  }
-
-  try {
-    if (selectExecuted) {
-      if (deletableIds.length > 0) {
-        const delQuery: any = supabase.from('deposit_transactions').delete();
-        if (typeof delQuery?.in === 'function') {
-          await delQuery.in('id', deletableIds);
-        } else if (typeof delQuery?.eq === 'function') {
-          const q1 = delQuery.eq('member_deposit_id', payload.memberDepositId);
-          if (q1 && typeof q1.eq === 'function') {
-            const q2 = q1.eq('for_year', payload.year);
-            if (q2 && typeof q2.eq === 'function') {
-              await q2.eq('for_month', payload.month);
-            } else if (q2 && typeof q2.then === 'function') {
-              await q2;
-            }
-          } else if (q1 && typeof q1.then === 'function') {
-            await q1;
-          }
-        }
-      }
-    } else {
-      const delQuery: any = supabase.from('deposit_transactions').delete();
-      if (typeof delQuery.eq === 'function') {
-        const q1 = delQuery.eq('member_deposit_id', payload.memberDepositId);
-        if (q1 && typeof q1.eq === 'function') {
-          const q2 = q1.eq('for_year', payload.year);
-          if (q2 && typeof q2.eq === 'function') {
-            await q2.eq('for_month', payload.month);
-          } else if (q2 && typeof q2.then === 'function') {
-            await q2;
-          }
-        } else if (q1 && typeof q1.then === 'function') {
-          await q1;
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Gagal membersihkan mutasi lama sebelum simpan bukti:', err);
-  }
-
-  // 3. Sisipkan transaksi baru dengan atribut bukti lengkap
-  const rowToInsert = {
-    member_deposit_id: payload.memberDepositId,
-    amount: payload.amount,
-    transaction_type: 'deposit',
-    for_month: payload.month,
-    for_year: payload.year,
-    transaction_date: getEffectivePeriodDateIso(payload.year, payload.month),
-    description: payload.description || `Setoran Matriks Bulan ${MONTH_NAMES[payload.month - 1] || payload.month} ${payload.year}`,
-    reference_no: payload.referenceNo || null,
-    payment_method: payload.paymentMethod || 'tunai',
-    notes: payload.notes || null,
-    created_by: currentUserId
-  };
-
-  const insertQuery: any = supabase.from('deposit_transactions').insert(rowToInsert);
-  let insertedData: any = null;
-
-  if (typeof insertQuery.select === 'function') {
-    const sel = insertQuery.select();
-    const res = typeof sel.single === 'function' ? await sel.single() : await sel;
-    if (res?.error) throw res.error;
-    insertedData = res?.data;
-  } else {
-    const res = await insertQuery;
-    if (res?.error) throw res.error;
-    insertedData = res?.data;
-  }
-
-  // 4. Catat kas masuk ke public.cash_flow untuk setiap setoran non-saldo-awal
-  const insertedRow = Array.isArray(insertedData) ? insertedData[0] : insertedData;
-  const insertedTxId = insertedRow?.id ? String(insertedRow.id) : null;
-  if (
-    insertedTxId &&
-    Math.round(Number(payload.amount || 0)) > 0 &&
-    !isOpeningOrMigrationDepositDescription(rowToInsert.description)
-  ) {
-    const ctx = await resolveDepositContextForCashFlow(payload.memberDepositId, {
-      memberNrp: payload.memberNrp,
-      memberName: payload.memberName,
-      depositTypeName: payload.depositTypeName,
-    });
-    await insertMatrixDepositCashFlowRow({
-      txId: insertedTxId,
-      amount: payload.amount,
-      month: payload.month,
-      year: payload.year,
-      referenceNo: payload.referenceNo || insertedRow?.reference_no || null,
-      createdAt: insertedRow?.created_at || null,
-      memberNrp: ctx.memberNrp,
-      memberName: ctx.memberName,
-      depositTypeName: ctx.depositTypeName,
-    });
-  }
-
-  return { success: true, data: insertedData };
+  return { success: true, data: resp?.transaction ?? null };
 }
 
 /**
- * Membatalkan (uncheck) setoran bulanan individual pada matriks simpanan:
- * Mengambil transaksi aktif, mencatat audit log eksplisit ke public.audit_logs
- * dengan alasan pembatalan dan identitas admin, menghapus transaksi dari deposit_transactions
- * agar saldo anggota akurat, lalu menyisipkan 1 baris Jurnal Balik (Reversal Entry)
- * `KOREKSI_PEMBATALAN` ke `public.cash_flow` tanpa menghapus baris setoran asli.
+ * Membatalkan (uncheck) setoran bulanan individual pada matriks simpanan melalui DELETE /api/deposits/transactions
+ * secara atomik: menghapus transaksi (non-protected), menyesuaikan member_deposits.balance,
+ * membersihkan cash_flow terkait, dan mencatat audit log dengan alasan pembatalan.
  */
 export async function cancelMonthDepositWithReason(
   memberDepositId: string,
@@ -2273,178 +1785,35 @@ export async function cancelMonthDepositWithReason(
     throw new Error('Alasan pembatalan minimal 3 karakter');
   }
 
-  // 1. Ambil transaksi yang akan dihapus
-  let existingTxs: any[] = [];
   try {
-    const selQuery: any = supabase.from('deposit_transactions').select('*');
-    if (typeof selQuery.eq === 'function') {
-      const q1 = selQuery.eq('member_deposit_id', memberDepositId);
-      if (q1 && typeof q1.eq === 'function') {
-        const q2 = q1.eq('for_year', year);
-        if (q2 && typeof q2.eq === 'function') {
-          const res = await q2.eq('for_month', month);
-          existingTxs = res.data || [];
-        } else if (q2 && typeof q2.then === 'function') {
-          const res = await q2;
-          existingTxs = res.data || [];
-        }
-      } else if (q1 && typeof q1.then === 'function') {
-        const res = await q1;
-        existingTxs = res.data || [];
-      }
-    }
-  } catch (selErr) {
-    console.warn('Gagal memuat transaksi yang akan dibatalkan:', selErr);
-  }
-
-  const deletableTxs = (existingTxs || []).filter(
-    (tx: any) =>
-      tx?.transaction_type !== 'withdrawal' &&
-      !isOpeningOrMigrationDepositDescription(tx?.description)
-  );
-
-  if (deletableTxs.length === 0) {
-    return { success: true, cancelledCount: 0, reversedAmount: 0 };
-  }
-
-  // 2. Ambil admin yang sedang login
-  const adminInfo = await resolveCurrentAdminInfo();
-  const currentUserId = adminInfo.id;
-  const currentUserName = options?.adminName?.trim() || adminInfo.name;
-
-  // 3. Catat audit log eksplisit ke audit_logs untuk setiap transaksi yang dibatalkan
-  for (const tx of deletableTxs) {
-    try {
-      const auditPayload = {
-        table_name: 'deposit_transactions',
-        action: 'DELETE',
-        record_id: tx.id ? String(tx.id) : undefined,
-        entity_name: 'deposit_transactions',
-        entity_id: memberDepositId,
-        old_data: tx,
-        performed_by: currentUserId,
-        performer_name: currentUserName,
+    const res = await apiFetch<{
+      success?: boolean;
+      cancelledCount?: number;
+      deletedCount?: number;
+      reversedAmount?: number;
+    }>('/api/deposits/transactions', {
+      method: 'DELETE',
+      body: JSON.stringify({
+        member_deposit_id: memberDepositId,
+        for_year: year,
+        for_month: month,
         notes: trimmedReason,
-        created_at: new Date().toISOString()
-      };
-      await supabase.from('audit_logs').insert(auditPayload);
-    } catch (auditErr) {
-      console.warn('Gagal mencatat riwayat audit pembatalan:', auditErr);
-    }
+        member_nrp: options?.memberNrp,
+        member_name: options?.memberName,
+        deposit_type_name: options?.depositTypeName,
+        admin_name: options?.adminName,
+      }),
+    });
 
-    // 3b. Perbarui deskripsi transaksi menjadi alasan pembatalan admin sebelum dihapus
-    // agar trigger database trg_audit_deposit_tx_delete secara otomatis menangkap alasan ini sebagai OLD.description
-    if (tx.id) {
-      try {
-        const tableRef: any = supabase.from('deposit_transactions');
-        if (typeof tableRef.update === 'function') {
-          const updBuilder = tableRef.update({
-            description: trimmedReason
-          });
-          if (typeof updBuilder.eq === 'function') {
-            await updBuilder.eq('id', tx.id);
-          }
-        }
-      } catch (updErr) {
-        console.warn('Gagal memperbarui deskripsi transaksi sebelum pembatalan:', updErr);
-      }
+    const cancelledCount = Number(res?.cancelledCount ?? res?.deletedCount ?? 0);
+    const reversedAmount = Number(res?.reversedAmount ?? 0);
+    return { success: true, cancelledCount, reversedAmount };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return { success: true, cancelledCount: 0, reversedAmount: 0 };
     }
+    throw err;
   }
-
-  // 4. Hapus hanya transaksi setoran rutin dari deposit_transactions (lindungi Saldo Awal & withdrawal)
-  const cancelledTxIds = deletableTxs
-    .map((tx: any) => (tx?.id ? String(tx.id) : ''))
-    .filter(Boolean);
-
-  const delQuery: any = supabase.from('deposit_transactions').delete();
-  if (cancelledTxIds.length > 0 && typeof delQuery?.in === 'function') {
-    const delRes = await delQuery.in('id', cancelledTxIds);
-    if (delRes?.error) throw delRes.error;
-  } else if (typeof delQuery?.eq === 'function') {
-    const q1 = delQuery.eq('member_deposit_id', memberDepositId);
-    if (q1 && typeof q1.eq === 'function') {
-      const q2 = q1.eq('for_year', year);
-      if (q2 && typeof q2.eq === 'function') {
-        const delRes = await q2.eq('for_month', month);
-        if (delRes?.error) throw delRes.error;
-      } else if (q2 && typeof q2.then === 'function') {
-        const delRes = await q2;
-        if (delRes?.error) throw delRes.error;
-      }
-    }
-  }
-
-  // 4b. Catat 1 baris Jurnal Balik (Reversal Entry) ke public.cash_flow (baris setoran asli tetap utuh)
-  const canceledAmount = deletableTxs.reduce(
-    (sum: number, tx: any) => sum + Math.round(Number(tx?.amount || 0)),
-    0
-  );
-  if (canceledAmount > 0) {
-    const effectiveCutOffDate =
-      (await getInitialSavingsCutOffDate()) || OFFICIAL_CUTOFF_DATE;
-    let shouldRecordReversal = !isMonthBeforeCutOff(year, month, effectiveCutOffDate);
-    if (!shouldRecordReversal && cancelledTxIds.length > 0) {
-      try {
-        const cfTable: any = supabase?.from?.('cash_flow');
-        if (cfTable && typeof cfTable.select === 'function') {
-          const selQ: any = cfTable.select('id');
-          if (selQ && typeof selQ.in === 'function') {
-            const cfCheckRes: any = await selQ.in('reference_id', cancelledTxIds);
-            if (Array.isArray(cfCheckRes?.data) && cfCheckRes.data.length > 0) {
-              shouldRecordReversal = true;
-            }
-          }
-        }
-      } catch {
-        // Non-blocking fallback
-      }
-    }
-    if (shouldRecordReversal) {
-      const ctx = await resolveDepositContextForCashFlow(memberDepositId, {
-        memberNrp: options?.memberNrp,
-        memberName: options?.memberName,
-        depositTypeName: options?.depositTypeName,
-      });
-      await insertMatrixCancellationCashFlowRow({
-        txId: cancelledTxIds[0] || null,
-        amount: canceledAmount,
-        month,
-        year,
-        cancelReason: trimmedReason,
-        adminName: currentUserName,
-        memberNrp: ctx.memberNrp,
-        memberName: ctx.memberName,
-        depositTypeName: ctx.depositTypeName,
-      });
-    }
-  }
-
-  // 4c. Pastikan catatan audit log untuk transaksi yang baru dihapus memuat alasan admin
-  for (const tx of deletableTxs) {
-    if (tx.id) {
-      try {
-        const auditTable: any = supabase.from('audit_logs');
-        if (typeof auditTable.update === 'function') {
-          const auditUpd = auditTable.update({
-            notes: trimmedReason
-          });
-          if (typeof auditUpd.eq === 'function') {
-            const qTbl = auditUpd.eq('table_name', 'deposit_transactions');
-            if (qTbl && typeof qTbl.eq === 'function') {
-              const qRec = qTbl.eq('record_id', String(tx.id));
-              if (qRec && typeof qRec.eq === 'function') {
-                await qRec.eq('action', 'DELETE');
-              }
-            }
-          }
-        }
-      } catch {
-        // ignore non-critical update
-      }
-    }
-  }
-
-  return { success: true, cancelledCount: deletableTxs.length, reversedAmount: canceledAmount };
 }
 
 /**
@@ -2477,6 +1846,24 @@ export const isSystemDefaultDescription = (text?: string | null): boolean => {
  * dengan log pembatalan atau perubahan dari tabel public.audit_logs (status DELETE/UPDATE),
  * diurutkan secara kronologis dari yang terbaru ke terlama.
  */
+function safeParseAuditData(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, any>;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, any>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
 export async function getMonthAuditHistory(
   memberDepositId: string,
   year: number,
@@ -2486,98 +1873,85 @@ export async function getMonthAuditHistory(
     return [];
   }
 
-  // 1. Ambil transaksi aktif dari deposit_transactions
+  // 1. Ambil transaksi aktif dari /api/deposits?view=transactions
   let activeTxs: any[] = [];
   try {
-    const selTx: any = supabase.from('deposit_transactions').select('*');
-    if (typeof selTx.eq === 'function') {
-      const q1 = selTx.eq('member_deposit_id', memberDepositId);
-      if (q1 && typeof q1.eq === 'function') {
-        const q2 = q1.eq('for_year', year);
-        if (q2 && typeof q2.eq === 'function') {
-          const res = await q2.eq('for_month', month);
-          activeTxs = res.data || [];
-        } else if (q2 && typeof q2.then === 'function') {
-          const res = await q2;
-          activeTxs = res.data || [];
-        }
-      }
-    }
+    const txResp = await apiFetch<{ transactions?: any[] }>(
+      `/api/deposits?view=transactions&period_year=${encodeURIComponent(String(year))}&period_month=${encodeURIComponent(String(month))}`,
+      { method: 'GET' }
+    );
+    activeTxs = (txResp?.transactions || []).filter((tx: any) => {
+      if (tx?.member_deposit_id !== memberDepositId) return false;
+      const ty = Number(tx?.for_year ?? tx?.period_year ?? 0);
+      const tm = Number(tx?.for_month ?? tx?.period_month ?? 0);
+      return ty === Number(year) && tm === Number(month);
+    });
   } catch (err) {
     console.warn('Gagal mengambil transaksi aktif untuk riwayat audit:', err);
   }
 
-  // 2. Ambil catatan audit_logs terkait deposit_transactions dan memberDepositId
+  // 2. Ambil catatan audit_logs dari /api/audit-logs
   let auditLogs: any[] = [];
   try {
-    const selAudit: any = supabase.from('audit_logs').select('*');
-    if (typeof selAudit.eq === 'function') {
-      const q1 = selAudit.eq('table_name', 'deposit_transactions');
-      if (q1 && typeof q1.eq === 'function') {
-        const q2 = q1.eq('entity_id', memberDepositId);
-        let res: any;
-        if (q2 && typeof q2.order === 'function') {
-          res = await q2.order('created_at', { ascending: false });
-        } else if (q2 && typeof q2.then === 'function') {
-          res = await q2;
-        } else {
-          res = await q2;
-        }
-        auditLogs = res?.data || [];
-      }
-    }
+    const auditResp = await apiFetch<{ logs?: any[] }>(
+      `/api/audit-logs?table_name=deposit_transactions&entity_id=${encodeURIComponent(memberDepositId)}&limit=1000`,
+      { method: 'GET' }
+    );
+    auditLogs = Array.isArray(auditResp?.logs) ? auditResp.logs : [];
   } catch (err) {
     console.warn('Gagal mengambil audit_logs untuk riwayat audit:', err);
   }
 
   // Filter audit logs yang relevan dengan for_year dan for_month ini
   const matchingLogs = (auditLogs || []).filter((log: any) => {
-    const oldD = log.old_data || {};
-    const newD = log.new_data || {};
-    const logMonth = oldD.for_month ?? newD.for_month;
-    const logYear = oldD.for_year ?? newD.for_year;
+    const oldD = safeParseAuditData(log.old_data);
+    const newD = safeParseAuditData(log.new_data);
+    const logMonth = oldD.for_month ?? oldD.period_month ?? newD.for_month ?? newD.period_month;
+    const logYear = oldD.for_year ?? oldD.period_year ?? newD.for_year ?? newD.period_year;
     return Number(logMonth) === Number(month) && Number(logYear) === Number(year);
   });
 
   // 3. Kumpulkan user IDs untuk lookup nama pengelola jika belum ada nama eksplisit
   const userIdsToLookup = new Set<string>();
   activeTxs.forEach((tx: any) => {
-    if (tx.created_by) userIdsToLookup.add(tx.created_by);
+    if (tx.created_by && !tx.performer_name) userIdsToLookup.add(tx.created_by);
   });
   matchingLogs.forEach((log: any) => {
-    if (log.performed_by && !log.performer_name) {
-      userIdsToLookup.add(log.performed_by);
+    const perfId = log.performed_by || log.user_id;
+    if (perfId && !log.performer_name) {
+      userIdsToLookup.add(perfId);
     }
   });
 
   const performerNames = new Map<string, string>();
   if (userIdsToLookup.size > 0) {
     try {
-      const pengelolaQuery: any = supabase.from('pengelola').select('id, nama');
-      if (typeof pengelolaQuery.in === 'function') {
-        const { data: pList } = await pengelolaQuery.in('id', Array.from(userIdsToLookup));
-        (pList || []).forEach((p: any) => {
-          if (p.id && p.nama) performerNames.set(p.id, p.nama);
-        });
-      }
+      const usersResp = await apiFetch<{ users?: Array<{ id?: string; nama?: string; full_name?: string }> }>(
+        '/api/manage-users',
+        { method: 'GET' }
+      );
+      (usersResp?.users || []).forEach((u) => {
+        const display = u.full_name || u.nama;
+        if (u.id && display) performerNames.set(u.id, display);
+      });
     } catch {
-      // abaikan jika tabel pengelola tidak tersedia di mock
+      // Non-blocking: operator non-admin tetap dapat melihat riwayat
     }
   }
 
   // 4. Petakan transaksi aktif ke MonthAuditHistoryItem
   const activeItems: MonthAuditHistoryItem[] = activeTxs.map((tx: any) => {
     const performer =
-      (tx.created_by ? performerNames.get(tx.created_by) : undefined) ||
       tx.performer_name ||
+      (tx.created_by ? performerNames.get(tx.created_by) : undefined) ||
       'Pengelola';
 
     return {
       id: String(tx.id),
       action: 'CREATE',
       amount: tx.amount ? Number(tx.amount) : undefined,
-      forMonth: Number(tx.for_month),
-      forYear: Number(tx.for_year),
+      forMonth: Number(tx.for_month ?? tx.period_month ?? month),
+      forYear: Number(tx.for_year ?? tx.period_year ?? year),
       referenceNo: tx.reference_no || undefined,
       paymentMethod: tx.payment_method || undefined,
       notes: tx.notes || tx.description || undefined,
@@ -2589,27 +1963,28 @@ export async function getMonthAuditHistory(
 
   // 5. Petakan catatan audit log ke MonthAuditHistoryItem
   const auditItems: MonthAuditHistoryItem[] = matchingLogs.map((log: any) => {
-    const oldD = log.old_data || {};
-    const newD = log.new_data || {};
+    const oldD = safeParseAuditData(log.old_data);
+    const newD = safeParseAuditData(log.new_data);
     const amt = oldD.amount ?? newD.amount;
     const refNo = oldD.reference_no ?? newD.reference_no;
     const payMethod = oldD.payment_method ?? newD.payment_method;
+    const perfId = log.performed_by || log.user_id;
     const performer =
       log.performer_name ||
-      (log.performed_by ? performerNames.get(log.performed_by) : undefined) ||
+      (perfId ? performerNames.get(perfId) : undefined) ||
       'Pengelola';
 
     return {
       id: String(log.id),
       action: (log.action || 'DELETE') as 'CREATE' | 'UPDATE' | 'DELETE',
       amount: amt !== undefined && amt !== null ? Number(amt) : undefined,
-      forMonth: Number(oldD.for_month ?? newD.for_month ?? month),
-      forYear: Number(oldD.for_year ?? newD.for_year ?? year),
+      forMonth: Number(oldD.for_month ?? oldD.period_month ?? newD.for_month ?? newD.period_month ?? month),
+      forYear: Number(oldD.for_year ?? oldD.period_year ?? newD.for_year ?? newD.period_year ?? year),
       referenceNo: refNo || undefined,
       paymentMethod: payMethod || undefined,
       notes: log.notes || oldD.notes || oldD.description || undefined,
       performerName: performer,
-      performerId: log.performed_by || undefined,
+      performerId: perfId || undefined,
       createdAt: log.created_at || new Date().toISOString()
     };
   });
@@ -2752,173 +2127,141 @@ export async function getSavingsDiscrepancyBreakdown(
     }
   }
 
-  // 3. Resolusi identitas akun simpanan (targetDepositId & targetMemberId)
+  // 3 & 4. Resolusi akun simpanan dan transaksi pengurang melalui /api/deposits?view=all
   let targetDepositId = memberDepositId;
   let targetMemberId = memberId;
 
-  // Jika memberDepositId ada tapi memberId kosong, cari member_id-nya
+  const initialQueryUrl = targetMemberId && !targetDepositId
+    ? `/api/deposits?view=all&member_id=${encodeURIComponent(targetMemberId)}`
+    : '/api/deposits?view=all';
+
+  let depData = await apiFetch<{
+    accounts?: any[];
+    transactions?: any[];
+    types?: any[];
+  }>(initialQueryUrl, { method: 'GET' });
+
+  let accounts = Array.isArray(depData?.accounts) ? depData.accounts : [];
+  let transactions = Array.isArray(depData?.transactions) ? depData.transactions : [];
+  let types = Array.isArray(depData?.types) ? depData.types : [];
+
+  // Jika targetMemberId awalnya sebenarnya adalah member_deposit_id (fallback dari signature lama), muat ulang tanpa filter member_id
+  if (!targetDepositId && targetMemberId && accounts.length === 0) {
+    depData = await apiFetch<{
+      accounts?: any[];
+      transactions?: any[];
+      types?: any[];
+    }>('/api/deposits?view=all', { method: 'GET' });
+    accounts = Array.isArray(depData?.accounts) ? depData.accounts : [];
+    transactions = Array.isArray(depData?.transactions) ? depData.transactions : [];
+    types = Array.isArray(depData?.types) ? depData.types : [];
+  }
+
   if (targetDepositId && !targetMemberId) {
-    try {
-      const { data: md } = await supabase
-        .from('member_deposits')
-        .select('id, member_id')
-        .eq('id', targetDepositId)
-        .maybeSingle();
-      if (md?.member_id) {
-        targetMemberId = md.member_id;
-      }
-    } catch {
-      // Abaikan
+    const matchedAcc = accounts.find((a: any) => a?.id === targetDepositId);
+    if (matchedAcc?.member_id) {
+      targetMemberId = matchedAcc.member_id;
     }
   }
 
-  // Jika targetDepositId kosong namun targetMemberId ada:
-  // Cek apakah targetMemberId sebenarnya adalah ID di tabel member_deposits
   if (!targetDepositId && targetMemberId) {
-    try {
-      const { data: mdDirect } = await supabase
-        .from('member_deposits')
-        .select('id, member_id')
-        .eq('id', targetMemberId)
-        .maybeSingle();
-      if (mdDirect?.id) {
-        targetDepositId = mdDirect.id;
-        if (mdDirect.member_id) targetMemberId = mdDirect.member_id;
-      }
-    } catch {
-      // Abaikan
+    const directAcc = accounts.find((a: any) => a?.id === targetMemberId);
+    if (directAcc?.id) {
+      targetDepositId = directAcc.id;
+      if (directAcc.member_id) targetMemberId = directAcc.member_id;
     }
   }
 
-  // Jika targetDepositId masih kosong namun targetMemberId & depositTypeCode ada, cari ID member_deposits
   if (!targetDepositId && targetMemberId && depositTypeCode) {
-    try {
-      const { data: depTypes } = await supabase
-        .from('deposit_types')
-        .select('id, code')
-        .ilike('code', `%${depositTypeCode}%`);
-
-      const depTypeId = depTypes?.[0]?.id;
-      if (depTypeId) {
-        const { data: md } = await supabase
-          .from('member_deposits')
-          .select('id')
-          .eq('member_id', targetMemberId)
-          .eq('deposit_type_id', depTypeId)
-          .maybeSingle();
-        if (md?.id) targetDepositId = md.id;
+    const normalizedCode = depositTypeCode.trim().toUpperCase();
+    const matchedType = types.find((dt: any) => {
+      const code = String(dt?.code || '').toUpperCase();
+      const name = String(dt?.name || '').toLowerCase();
+      return (
+        code === normalizedCode ||
+        code.includes(normalizedCode) ||
+        name.includes(normalizedCode.toLowerCase())
+      );
+    });
+    const depTypeId = matchedType?.id;
+    if (depTypeId) {
+      const matchedAcc = accounts.find(
+        (a: any) => a?.member_id === targetMemberId && a?.deposit_type_id === depTypeId
+      );
+      if (matchedAcc?.id) {
+        targetDepositId = matchedAcc.id;
       }
-    } catch {
-      // Fallback
     }
   }
 
   const rawList: any[] = [];
 
-  // 4. Kueri Transaksi Pengurang dari deposit_transactions
   if (targetDepositId) {
-    let txQuery: any = supabase
-      .from('deposit_transactions')
-      .select(`
-        id,
-        created_at,
-        amount,
-        reference_no,
-        description,
-        payment_method,
-        created_by,
-        notes
-      `)
-      .eq('member_deposit_id', targetDepositId);
+    const accountTxs = transactions
+      .filter((tx: any) => tx?.member_deposit_id === targetDepositId)
+      .sort(
+        (a: any, b: any) =>
+          new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
 
-    // Kriteria transaksi pengeluaran (pada PostgreSQL enum deposit_tx_type: 'withdrawal')
-    if (typeof txQuery.in === 'function') {
-      txQuery = txQuery.in('transaction_type', ['withdrawal']);
-    }
-    if (typeof txQuery.order === 'function') {
-      txQuery = txQuery.order('created_at', { ascending: false });
-    }
+    const withdrawals = accountTxs.filter(
+      (tx: any) => String(tx?.transaction_type || '').toLowerCase() === 'withdrawal'
+    );
 
-    const { data: withdrawals, error: txError } = await txQuery;
-    if (txError) throw txError;
-
-    if (withdrawals && withdrawals.length > 0) {
+    if (withdrawals.length > 0) {
       rawList.push(...withdrawals);
     } else {
-      // Fallback kueri deposit_transactions untuk kriteria amount < 0, description ilike, atau payment_method
-      try {
-        const { data: altTx } = await supabase
-          .from('deposit_transactions')
-          .select(`
-            id,
-            created_at,
-            amount,
-            reference_no,
-            description,
-            payment_method,
-            created_by,
-            notes
-          `)
-          .eq('member_deposit_id', targetDepositId)
-          .or('amount.lt.0,description.ilike.%belanja%,description.ilike.%tarik%,payment_method.eq.potong_simpanan_belanja')
-          .order('created_at', { ascending: false });
-        if (altTx && altTx.length > 0) {
-          rawList.push(...altTx);
-        }
-      } catch {
-        // Abaikan jika query or tidak didukung di mock / env
+      const altTx = accountTxs.filter((tx: any) => {
+        const amt = Number(tx?.amount || 0);
+        const desc = String(tx?.description || '').toLowerCase();
+        const pm = String(tx?.payment_method || '').toLowerCase();
+        return (
+          amt < 0 ||
+          desc.includes('belanja') ||
+          desc.includes('tarik') ||
+          pm === 'potong_simpanan_belanja'
+        );
+      });
+      if (altTx.length > 0) {
+        rawList.push(...altTx);
       }
     }
   }
 
-  // 5. Fallback & Rekonsiliasi ke Tabel Penjualan Kasir POS (public.sales)
-  // Digunakan jika transaksi belanja di deposit_transactions kosong atau ada penjualan kasir yang belum tersinkron
+  // 5. Fallback & Rekonsiliasi ke Penjualan Kasir POS melalui /api/reports/retail?section=eod
   if (targetMemberId && (depositTypeCode?.toUpperCase() === 'BELANJA' || !depositTypeCode)) {
     try {
-      // Coba query dengan invoice_number terlebih dahulu sesuai spec
-      let { data: posSales, error: salesErr } = await supabase
-        .from('sales')
-        .select('id, invoice_number, created_at, paid_deposit, total_amount, payment_scheme, cashier_id')
-        .eq('member_id', targetMemberId)
-        .gt('paid_deposit', 0)
-        .order('created_at', { ascending: false });
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const retailRes = await apiFetch<{ transactions?: any[] }>(
+        `/api/reports/retail?section=eod&start_date=2020-01-01&end_date=${encodeURIComponent(todayIso)}`,
+        { method: 'GET' }
+      );
+      const posSales = (retailRes?.transactions || []).filter(
+        (sale: any) =>
+          sale?.member_id === targetMemberId && Number(sale?.paid_deposit || 0) > 0
+      );
 
-      // Jika kolom invoice_number tidak ada di schema (menggunakan sale_number), lakukan fallback
-      if (salesErr) {
-        const { data: salesByNumber, error: numErr } = await supabase
-          .from('sales')
-          .select('id, sale_number, created_at, paid_deposit, total_amount, payment_scheme, cashier_id')
-          .eq('member_id', targetMemberId)
-          .gt('paid_deposit', 0)
-          .order('created_at', { ascending: false });
-        if (!numErr && salesByNumber) {
-          posSales = salesByNumber.map(s => ({
-            ...s,
-            invoice_number: (s as any).sale_number
-          }));
-          salesErr = null;
-        }
-      }
-
-      if (!salesErr && posSales && posSales.length > 0) {
+      if (posSales.length > 0) {
         const existingRefs = new Set(
-          rawList.map(w => (w.reference_no || '').toUpperCase().trim()).filter(Boolean)
+          rawList.map((w) => (w.reference_no || '').toUpperCase().trim()).filter(Boolean)
         );
 
         for (const sale of posSales) {
-          const invNo = (sale as any).invoice_number || (sale as any).sale_number || `INV-${sale.id}`;
+          const invNo =
+            sale.invoice_number || sale.sale_number || `INV-${sale.id}`;
           if (!existingRefs.has(invNo.toUpperCase().trim())) {
             const amount = Math.abs(Number(sale.paid_deposit || 0));
             if (amount > 0) {
               rawList.push({
                 id: sale.id,
                 created_at: sale.created_at || new Date().toISOString(),
-                transaction_date: sale.created_at || new Date().toISOString(),
+                transaction_date: sale.transaction_date || sale.created_at || new Date().toISOString(),
                 amount,
                 reference_no: invNo,
                 description: `Belanja Kasir POS (Struk ${invNo})`,
                 payment_method: 'potong_simpanan_belanja',
                 created_by: sale.cashier_id,
+                cashier_name: sale.cashier_name || sale.pengelola?.nama || undefined,
                 is_pos_sale: true,
                 source: 'sales_pos'
               });
@@ -2928,7 +2271,7 @@ export async function getSavingsDiscrepancyBreakdown(
         }
       }
     } catch {
-      // Abaikan jika tabel sales tidak dapat diakses
+      // Abaikan jika endpoint retail tidak tersedia
     }
   }
 
@@ -2936,20 +2279,27 @@ export async function getSavingsDiscrepancyBreakdown(
     return { withdrawals: [], totalSpent: 0 };
   }
 
-  // 6. Ambil data nama kasir/pengelola untuk setiap created_by
-  const cashierIds = Array.from(new Set(rawList.map(w => w.created_by).filter(Boolean)));
+  // 6. Lengkapi nama kasir/pengelola untuk item yang belum memiliki cashier_name
+  const missingCashierIds = Array.from(
+    new Set(
+      rawList
+        .filter((w) => w.created_by && !w.cashier_name)
+        .map((w) => String(w.created_by))
+    )
+  );
   const cashierMap = new Map<string, string>();
-  if (cashierIds.length > 0) {
+  if (missingCashierIds.length > 0) {
     try {
-      const { data: cashiers } = await supabase
-        .from('pengelola')
-        .select('id, nama')
-        .in('id', cashierIds);
-      (cashiers || []).forEach((c: any) => {
-        if (c?.id && c?.nama) cashierMap.set(c.id, c.nama);
+      const usersRes = await apiFetch<{ users?: Array<{ id?: string; nama?: string; full_name?: string }> }>(
+        '/api/manage-users',
+        { method: 'GET' }
+      );
+      (usersRes?.users || []).forEach((u) => {
+        const display = u.full_name || u.nama;
+        if (u?.id && display) cashierMap.set(u.id, display);
       });
     } catch {
-      // Abaikan jika tabel pengelola tidak dapat diakses
+      // Abaikan jika user non-admin tidak memiliki akses /api/manage-users
     }
   }
 
@@ -2975,7 +2325,7 @@ export async function getSavingsDiscrepancyBreakdown(
       description: w.description || undefined,
       payment_method: w.payment_method || undefined,
       created_by: w.created_by || undefined,
-      cashier_name: w.created_by ? cashierMap.get(w.created_by) : undefined,
+      cashier_name: w.cashier_name || (w.created_by ? cashierMap.get(w.created_by) : undefined),
       notes: w.notes || undefined,
       is_pos_sale: isPos,
       source: w.source

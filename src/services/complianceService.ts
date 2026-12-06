@@ -2,7 +2,7 @@
  * complianceService.ts
  * Layanan kepatuhan simpanan anggota, analisis audit, dan rekonsiliasi mutasi buku besar.
  */
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import type { ParsedMonthlyDeposit } from '../utils/savingsMatrixImporter';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
@@ -28,57 +28,114 @@ export interface DepositTypeItem {
 }
 
 /**
- * Helper untuk mengambil seluruh data dari Supabase dengan paging otomatis
- * guna mengatasi batasan default 1.000 baris per request pada PostgREST.
+ * Helper kompatibel D1 untuk mengambil seluruh data dari endpoint Cloudflare D1
+ * sambil mendukung filter chain opsional untuk caller eksternal.
  */
 export async function fetchAllPaged<T = any>(
   table: string,
-  columns: string,
+  _columns: string,
   filterFn?: (query: any) => any
 ): Promise<{ data: T[]; error: any }> {
-  const PAGE_SIZE = 1000;
-  let allData: T[] = [];
-  let page = 0;
-  let hasMore = true;
-  let lastError: any = null;
-
-  while (hasMore) {
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    let query: any = supabase.from(table).select(columns);
+  try {
+    const filters: Array<{ op: 'eq' | 'in'; col: string; val: any }> = [];
     if (filterFn) {
-      query = filterFn(query);
+      const chain: any = {
+        eq: (col: string, val: any) => {
+          filters.push({ op: 'eq', col, val });
+          return chain;
+        },
+        in: (col: string, val: any[]) => {
+          filters.push({ op: 'in', col, val });
+          return chain;
+        },
+        order: () => chain,
+        limit: () => chain,
+        gte: () => chain,
+        lte: () => chain,
+        neq: () => chain,
+      };
+      filterFn(chain);
     }
 
-    if (typeof query.range === 'function') {
-      const { data, error } = await query.range(from, to);
-      if (error) {
-        lastError = error;
-        hasMore = false;
-        break;
-      }
-      if (!data || data.length === 0) {
-        hasMore = false;
+    let rows: any[] = [];
+
+    if (table === 'deposit_transactions') {
+      const memberEq = filters.find((f) => f.op === 'eq' && f.col === 'member_id');
+      const url = memberEq
+        ? `/api/deposits?view=transactions&member_id=${encodeURIComponent(String(memberEq.val))}`
+        : '/api/deposits?view=transactions';
+      const resp = await apiFetch<{ transactions?: any[] }>(url, { method: 'GET' });
+      rows = Array.isArray(resp?.transactions) ? resp.transactions : [];
+    } else if (table === 'member_deposits') {
+      const memberEq = filters.find((f) => f.op === 'eq' && f.col === 'member_id');
+      const url = memberEq
+        ? `/api/deposits?view=accounts&member_id=${encodeURIComponent(String(memberEq.val))}`
+        : '/api/deposits?view=accounts';
+      const resp = await apiFetch<{ accounts?: any[] }>(url, { method: 'GET' });
+      rows = Array.isArray(resp?.accounts) ? resp.accounts : [];
+    } else if (table === 'deposit_types') {
+      const resp = await apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' });
+      rows = Array.isArray(resp?.types) ? resp.types : [];
+    } else if (table === 'anggota') {
+      const resp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      rows = Array.isArray(resp?.members) ? resp.members : [];
+    } else if (table === 'savings_rate_tiers') {
+      const resp = await apiFetch<{ tiers?: any[] }>('/api/deposits/rates?scope=tiers', {
+        method: 'GET',
+      });
+      rows = Array.isArray(resp?.tiers) ? resp.tiers : [];
+    } else if (table === 'member_lebaran_rates') {
+      const resp = await apiFetch<{ memberRates?: any[] }>(
+        '/api/deposits/rates?scope=member_lebaran',
+        { method: 'GET' }
+      );
+      rows = Array.isArray(resp?.memberRates) ? resp.memberRates : [];
+    } else if (table === 'view_member_net_savings') {
+      const resp = await apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', {
+        method: 'GET',
+      });
+      const accounts = Array.isArray(resp?.accounts) ? resp.accounts : [];
+      rows = accounts.map((acc: any) => ({
+        member_id: acc.member_id,
+        deposit_type_code: acc.deposit_types?.code ?? acc.deposit_type_code,
+        deposit_type_name: acc.deposit_types?.name ?? acc.deposit_type_name,
+        net_cash_balance: Number(acc.balance ?? 0),
+      }));
+    } else if (table === 'system_settings') {
+      const keyEq = filters.find((f) => f.op === 'eq' && f.col === 'key');
+      if (keyEq) {
+        const resp = await apiFetch<{ key?: string; value?: string | null; setting?: any }>(
+          `/api/system-settings?key=${encodeURIComponent(String(keyEq.val))}`,
+          { method: 'GET' }
+        );
+        rows = resp?.setting
+          ? [resp.setting]
+          : resp?.value !== undefined
+            ? [{ key: String(keyEq.val), value: resp.value }]
+            : [];
       } else {
-        allData.push(...data);
-        if (data.length < PAGE_SIZE) {
-          hasMore = false;
-        } else {
-          page++;
-        }
+        const resp = await apiFetch<{ settings?: any[] }>('/api/system-settings', {
+          method: 'GET',
+        });
+        rows = Array.isArray(resp?.settings) ? resp.settings : [];
       }
-    } else {
-      const { data, error } = await query;
-      if (error) {
-        lastError = error;
-      } else if (data && Array.isArray(data)) {
-        allData = data;
-      }
-      hasMore = false;
     }
-  }
 
-  return { data: allData, error: lastError };
+    if (filters.length > 0) {
+      rows = rows.filter((row: any) =>
+        filters.every((f) => {
+          const val = row?.[f.col] ?? row?.member_deposits?.[f.col];
+          if (f.op === 'eq') return val === f.val;
+          if (f.op === 'in') return Array.isArray(f.val) && f.val.includes(val);
+          return true;
+        })
+      );
+    }
+
+    return { data: rows as T[], error: null };
+  } catch (error: any) {
+    return { data: [] as T[], error };
+  }
 }
 
 /**
@@ -115,15 +172,22 @@ export async function getSavingsComplianceAvailableYears(
   const candidateYears: number[] = [currentYear];
 
   try {
-    // 1. Fetch deposit types
-    const { data: dTypes, error: dTypesError } = await supabase
-      .from('deposit_types')
-      .select('*');
+    // 1. Fetch deposit types & deposit transactions from D1
+    let dTypes: any[] = [];
+    let txList: any[] = [];
+    try {
+      const depositsResp = await apiFetch<{
+        types?: any[];
+        transactions?: any[];
+      }>('/api/deposits?view=all', { method: 'GET' });
+      dTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+      txList = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+    } catch (depositsErr) {
+      console.error('Error fetching deposit types/transactions for available years:', depositsErr);
+      return [currentYear];
+    }
 
-    if (dTypesError || !dTypes || dTypes.length === 0) {
-      if (dTypesError) {
-        console.error('Error fetching deposit types for available years:', dTypesError);
-      }
+    if (!dTypes || dTypes.length === 0) {
       return [currentYear];
     }
 
@@ -131,32 +195,17 @@ export async function getSavingsComplianceAvailableYears(
     const wajibType = matchDepositType(dTypes, ['WAJIB', 'SW'], ['wajib']);
     const lebaranType = matchDepositType(dTypes, ['LEBARAN', 'SL'], ['lebaran', 'hari raya']);
 
-    // 2. Fetch all active members from public.anggota (BUKAN members)
+    // 2. Fetch all members from /api/members
     let members: any[] = [];
-    let membersError: any = null;
-
-    const selectBuilder: any = supabase
-      .from('anggota')
-      .select('id, nama, nrp, status, membership_status, created_at');
-
-    if (typeof selectBuilder.order === 'function') {
-      const resp = await selectBuilder.order('nama', { ascending: true });
-      members = resp.data || [];
-      membersError = resp.error;
-    } else if (typeof selectBuilder.eq === 'function') {
-      const resp = await selectBuilder.eq('status', 'aktif');
-      members = resp.data || [];
-      membersError = resp.error;
-    } else {
-      const resp = await selectBuilder;
-      members = resp.data || [];
-      membersError = resp.error;
+    try {
+      const membersResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      members = Array.isArray(membersResp?.members) ? membersResp.members : [];
+    } catch (membersError) {
+      console.error('Error fetching active members for available years:', membersError);
+      return [currentYear];
     }
 
-    if (membersError || !members || members.length === 0) {
-      if (membersError) {
-        console.error('Error fetching active members for available years:', membersError);
-      }
+    if (!members || members.length === 0) {
       return [currentYear];
     }
 
@@ -169,19 +218,6 @@ export async function getSavingsComplianceAvailableYears(
 
     const membersToUse = activeMembers.length > 0 ? activeMembers : members;
     members = membersToUse;
-
-    // 3. Fetch deposit transactions with automatic paging (supporting >1000 records)
-    const { data: transactions, error: txError } = await fetchAllPaged(
-      'deposit_transactions',
-      'amount, transaction_type, for_year, for_month, created_at, description, member_deposits!inner(member_id, deposit_type_id)'
-    );
-
-    if (txError) {
-      console.error('Error fetching deposit transactions for available years:', txError);
-      return [currentYear];
-    }
-
-    const txList = transactions || [];
 
     // Helper to extract transaction metadata safely
     const parseTx = (tx: any) => {
@@ -420,23 +456,14 @@ export function parseCutoffDateInfo(dateStr?: string | null): CutoffDateInfo | n
 export async function resolveCutoffDateInfo(transactions?: any[] | null): Promise<CutoffDateInfo | null> {
   let rawCutoffDateStr: string | null = null;
   try {
-    const settingsQuery: any = supabase.from('system_settings').select('key, value');
-    if (typeof settingsQuery?.eq === 'function') {
-      const eqQ = settingsQuery.eq('key', 'initial_savings_effective_date');
-      const res = typeof eqQ?.maybeSingle === 'function'
-        ? await eqQ.maybeSingle()
-        : (typeof eqQ?.single === 'function' ? await eqQ.single() : await eqQ);
-      const rowData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-      if (rowData?.value) {
-        rawCutoffDateStr = String(rowData.value);
-      }
-    } else if (settingsQuery && typeof settingsQuery.then === 'function') {
-      const res = await settingsQuery;
-      const rows = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
-      const found = rows.find((r: any) => r?.key === 'initial_savings_effective_date');
-      if (found?.value) {
-        rawCutoffDateStr = String(found.value);
-      }
+    const res = await apiFetch<{
+      key?: string;
+      value?: string | null;
+      setting?: { value?: string | null } | null;
+    }>('/api/system-settings?key=initial_savings_effective_date', { method: 'GET' });
+    const settingVal = res?.value ?? res?.setting?.value ?? null;
+    if (settingVal) {
+      rawCutoffDateStr = String(settingVal);
     }
   } catch {
     // Fallback ke pemindaian deskripsi transaksi di bawah
@@ -609,9 +636,23 @@ export async function getComplianceMatrixData(
     (typeof yearOrRolling === 'string' && yearOrRolling.toLowerCase() === 'rolling') ||
     refMonth !== undefined;
 
-  // 1. Ambil tipe simpanan
-  const { data: dTypes } = await supabase.from('deposit_types').select('*');
-  const typeList = dTypes || [];
+  // 1 & 2. Ambil tipe simpanan, rekening simpanan, dan transaksi dari Cloudflare D1
+  let typeList: any[] = [];
+  let memberDepositsList: any[] = [];
+  let transactions: any[] = [];
+  try {
+    const depositsResp = await apiFetch<{
+      types?: any[];
+      accounts?: any[];
+      transactions?: any[];
+    }>('/api/deposits?view=all', { method: 'GET' });
+    typeList = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+    memberDepositsList = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+    transactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+  } catch (err) {
+    console.warn('Gagal memuat data simpanan dari /api/deposits?view=all:', err);
+  }
+
   const typeMap: Record<string, string> = {};
   typeList.forEach((dt: any) => {
     typeMap[(dt.name || '').toLowerCase()] = dt.id;
@@ -655,22 +696,12 @@ export async function getComplianceMatrixData(
       .map((dt: any) => dt.id)
   );
 
-  // 2. Ambil Rekening Simpanan & Transaksi Secara Terpisah (LEFT JOIN) dengan paging
-  const { data: memberDepositsList } = await fetchAllPaged(
-    'member_deposits',
-    'id, member_id, deposit_type_id'
-  );
   const mdMap = new Map<string, { member_id: string; deposit_type_id: string }>();
   (memberDepositsList || []).forEach((md: any) => {
     if (md.id) {
       mdMap.set(md.id, { member_id: md.member_id, deposit_type_id: md.deposit_type_id });
     }
   });
-
-  const { data: transactions } = await fetchAllPaged(
-    'deposit_transactions',
-    'id, member_deposit_id, amount, transaction_type, for_year, for_month, created_at, description, reference_no, notes, member_deposits(member_id, deposit_type_id)'
-  );
 
   // Helper untuk mengekstrak member_id dan deposit_type_id dari transaksi
   const parseTxInfo = (tx: any) => {
@@ -742,8 +773,7 @@ export async function getComplianceMatrixData(
   const cutoffIndex = periods[0].periodIndex;
   const windowStartIndex = cutoffIndex;
 
-  // 4. Ambil seluruh anggota dari public.anggota (BUKAN members)
-  // WAJIB mengambil seluruh anggota aktif dari public.anggota yang terdaftar pada atau sebelum akhir jendela periode
+  // 4. Ambil seluruh anggota dari /api/members (termasuk anggota SUSPENDED agar saldo tetap terlihat di neraca)
   const endPeriod = periods[11];
   const lastDayOfMonth = new Date(endPeriod.year, endPeriod.month, 0).getDate();
   const windowEndIso = `${endPeriod.year}-${String(endPeriod.month).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}T23:59:59.999Z`;
@@ -752,113 +782,10 @@ export async function getComplianceMatrixData(
   let memberErr: any = null;
 
   try {
-    const runMemberQuery = async (selectCols: string) => {
-      const memberSelectBuilder: any = supabase
-        .from('anggota')
-        .select(selectCols);
-
-      let rows: any[] = [];
-      let err: any = null;
-      let executed = false;
-
-      // Gunakan .or(...) di PostgREST agar anggota SUSPENDED (status='nonaktif') tetap termuat bersama anggota aktif,
-      // lalu fallback ke .eq('status', 'aktif') untuk kompatibilitas mock unit test.
-      if (typeof memberSelectBuilder.or === 'function') {
-        const orBuilder = memberSelectBuilder.or('status.eq.aktif,membership_status.in.(ACTIVE,SUSPENDED)');
-        if (orBuilder && typeof orBuilder.lte === 'function') {
-          const lteBuilder = orBuilder.lte('created_at', windowEndIso);
-          if (lteBuilder && typeof lteBuilder.order === 'function') {
-            const resp = await lteBuilder.order('nama', { ascending: true });
-            rows = resp.data || [];
-            err = resp.error;
-            executed = true;
-          } else {
-            const resp = await (lteBuilder || orBuilder);
-            rows = resp.data || [];
-            err = resp.error;
-            executed = true;
-          }
-        } else if (orBuilder && typeof orBuilder.order === 'function') {
-          const resp = await orBuilder.order('nama', { ascending: true });
-          rows = resp.data || [];
-          err = resp.error;
-          executed = true;
-        } else if (orBuilder && typeof orBuilder.then === 'function') {
-          const resp = await orBuilder;
-          rows = resp.data || [];
-          err = resp.error;
-          executed = true;
-        }
-      }
-
-      // Chaining kueri Supabase PostgREST fallback: .eq('status', 'aktif').lte('created_at', windowEndIso).order('nama', { ascending: true })
-      if (!executed && typeof memberSelectBuilder.eq === 'function') {
-        const eqBuilder = memberSelectBuilder.eq('status', 'aktif');
-        if (eqBuilder && typeof eqBuilder.lte === 'function') {
-          const lteBuilder = eqBuilder.lte('created_at', windowEndIso);
-          if (lteBuilder && typeof lteBuilder.order === 'function') {
-            const resp = await lteBuilder.order('nama', { ascending: true });
-            rows = resp.data || [];
-            err = resp.error;
-            executed = true;
-          } else {
-            const resp = await (lteBuilder || eqBuilder);
-            rows = resp.data || [];
-            err = resp.error;
-            executed = true;
-          }
-        } else if (eqBuilder && typeof eqBuilder.order === 'function') {
-          const resp = await eqBuilder.order('nama', { ascending: true });
-          rows = resp.data || [];
-          err = resp.error;
-          executed = true;
-        } else if (eqBuilder && typeof eqBuilder.then === 'function') {
-          const resp = await eqBuilder;
-          rows = resp.data || [];
-          err = resp.error;
-          executed = true;
-        }
-      }
-
-      if (!executed) {
-        if (typeof memberSelectBuilder.order === 'function') {
-          const resp = await memberSelectBuilder.order('nama', { ascending: true });
-          rows = resp.data || [];
-          err = resp.error;
-        } else {
-          const resp = await memberSelectBuilder;
-          rows = resp.data || [];
-          err = resp.error;
-        }
-      }
-
-      // Jika filter status di DB mengembalikan data kosong (misal karena status legacy bernilai NULL),
-      // lakukan fallback query tanpa filter status agar data anggota aktif tetap diambil
-      if ((!rows || rows.length === 0) && !err && typeof memberSelectBuilder.order === 'function') {
-        const fallbackResp = await memberSelectBuilder.order('nama', { ascending: true });
-        if (fallbackResp?.data && fallbackResp.data.length > 0) {
-          rows = fallbackResp.data;
-        }
-      }
-
-      return { rows, err };
-    };
-
-    const fullCols = 'id, nomor_referensi, nrp, nama, satker, tanggal_lahir, bank_account_number, membership_status, created_at, status, suspended_at, suspension_reason';
-    const baseCols = 'id, nrp, nama, tanggal_lahir, bank_account_number, membership_status, created_at, status, suspended_at, suspension_reason';
-
-    let result = await runMemberQuery(fullCols);
-    if (result.err && result.err.message) {
-      const msg = String(result.err.message).toLowerCase();
-      if (msg.includes('satker') || msg.includes('nomor_referensi') || msg.includes('schema cache') || msg.includes('does not exist')) {
-        result = await runMemberQuery(baseCols);
-      }
-    }
-
-    rawMembers = result.rows;
-    memberErr = result.err;
+    const membersResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+    rawMembers = Array.isArray(membersResp?.members) ? membersResp.members : [];
   } catch (err: any) {
-    console.error('Error fetching members from anggota for compliance matrix:', err);
+    console.error('Error fetching members from /api/members for compliance matrix:', err);
     memberErr = err;
   }
 
@@ -867,7 +794,9 @@ export async function getComplianceMatrixData(
     return { rows: [], targets: { wajib: 0, belanja: 0, lebaran: 0 } };
   }
 
-  const allMembers = rawMembers || [];
+  const allMembers = [...(rawMembers || [])].sort((a: any, b: any) =>
+    String(a?.nama || '').localeCompare(String(b?.nama || ''), 'id')
+  );
 
   // Filter anggota aktif & nonaktif sementara (SUSPENDED tetap dimuat agar saldo tersimpan tetap terlihat di neraca)
   const activeMembers = allMembers.filter((m: any) => {
@@ -888,37 +817,29 @@ export async function getComplianceMatrixData(
     return isNaN(joinDate.getTime()) || joinDate <= windowEndDate;
   });
 
-  // Ambil data master tarif berjenjang dari savings_rate_tiers
+  // Ambil data master tarif berjenjang & komitmen tarif Lebaran personal dari /api/deposits/rates
   let rateTiers: SavingsRateTier[] = [];
+  let memberLebaranRates: MemberLebaranRate[] = [];
   try {
-    const { data: tiersData, error: tiersErr } = await supabase
-      .from('savings_rate_tiers')
-      .select('*')
-      .order('start_year', { ascending: true })
-      .order('start_month', { ascending: true });
-    if (!tiersErr && tiersData && tiersData.length > 0) {
-      rateTiers = tiersData;
-    } else {
-      rateTiers = await getRateTiers(undefined, false);
-    }
+    const ratesRes = await apiFetch<{
+      tiers?: SavingsRateTier[];
+      memberRates?: MemberLebaranRate[];
+    }>('/api/deposits/rates', { method: 'GET' });
+    rateTiers = Array.isArray(ratesRes?.tiers) ? ratesRes.tiers : [];
+    memberLebaranRates = Array.isArray(ratesRes?.memberRates) ? ratesRes.memberRates : [];
   } catch {
     try {
       rateTiers = await getRateTiers(undefined, false);
     } catch {
       rateTiers = [];
     }
+    memberLebaranRates = await getMemberLebaranRates(undefined, true).catch(
+      () => [] as MemberLebaranRate[]
+    );
   }
 
-  // Ambil komitmen tarif Simpanan Lebaran personal per anggota
-  const memberLebaranRates: MemberLebaranRate[] = await getMemberLebaranRates(undefined, true).catch(
-    () => [] as MemberLebaranRate[]
-  );
-
-  // 5. Ambil transaksi pokok dengan paging
-  const { data: pokokTxs } = await fetchAllPaged(
-    'deposit_transactions',
-    'id, member_deposit_id, amount, transaction_type, member_deposits(member_id, deposit_type_id)'
-  );
+  // 5. Hitung pelunasan simpanan pokok dari transaksi yang sudah dimuat
+  const pokokTxs = transactions;
 
   const pokokPaidByMember = new Set<string>();
   const openingPokokByMember: Record<string, number> = {};
@@ -956,49 +877,40 @@ export async function getComplianceMatrixData(
   // Ambil tanggal pengesahan saldo awal (cut-off) dari system_settings atau transaksi Saldo Awal Simpanan
   const cutoffInfo = await resolveCutoffDateInfo(transactions);
 
-  // 3b. Query view_member_net_savings untuk posisi saldo kas riil netto (gunakan fetchAllPaged anti-1000-baris)
+  // 3b. Hitung posisi saldo kas riil netto dari member_deposits.balance (dari /api/deposits?view=all)
   const netSavingsByMember: Record<string, MemberNetSavings> = {};
-  try {
-    const { data: viewNetSavings, error: viewError } = await fetchAllPaged<any>(
-      'view_member_net_savings',
-      'member_id, deposit_type_code, deposit_type_name, net_cash_balance'
-    );
+  (memberDepositsList || []).forEach((acc: any) => {
+    const mId = acc?.member_id;
+    if (!mId || acc.balance === undefined || acc.balance === null) return;
 
-    if (!viewError && Array.isArray(viewNetSavings) && viewNetSavings.length > 0) {
-      viewNetSavings.forEach((row: any) => {
-        const mId = row.member_id;
-        if (!mId) return;
-        if (!netSavingsByMember[mId]) {
-          netSavingsByMember[mId] = { wajib: 0, belanja: 0, lebaran: 0, total: 0 };
-        }
+    const dtObj = acc.deposit_types || typeList.find((t: any) => t.id === acc.deposit_type_id);
+    const code = String(dtObj?.code || acc.deposit_type_code || '').toUpperCase();
+    const name = String(dtObj?.name || acc.deposit_type_name || '').toLowerCase();
+    const netAmt = Number(acc.balance) || 0;
 
-        const code = (row.deposit_type_code || '').toUpperCase();
-        const name = (row.deposit_type_name || '').toLowerCase();
-        const netAmt = Number(row.net_cash_balance) || 0;
-
-        if (code === 'WAJIB' || code === 'SW' || name.includes('wajib')) {
-          netSavingsByMember[mId].wajib += netAmt;
-        } else if (code === 'BELANJA' || code === 'SB' || name.includes('belanja')) {
-          netSavingsByMember[mId].belanja += netAmt;
-        } else if (
-          code === 'LEBARAN' ||
-          code === 'SL' ||
-          code === 'SHR' ||
-          name.includes('lebaran') ||
-          name.includes('hari raya')
-        ) {
-          netSavingsByMember[mId].lebaran += netAmt;
-        }
-      });
-
-      Object.keys(netSavingsByMember).forEach((mId) => {
-        const s = netSavingsByMember[mId];
-        s.total = s.wajib + s.belanja + s.lebaran;
-      });
+    if (!netSavingsByMember[mId]) {
+      netSavingsByMember[mId] = { wajib: 0, belanja: 0, lebaran: 0, total: 0 };
     }
-  } catch (err) {
-    // Fallback resilien ke kalkulasi log transaksi jika view belum tersedia
-  }
+
+    if (code === 'WAJIB' || code === 'SW' || name.includes('wajib')) {
+      netSavingsByMember[mId].wajib += netAmt;
+    } else if (code === 'BELANJA' || code === 'SB' || name.includes('belanja')) {
+      netSavingsByMember[mId].belanja += netAmt;
+    } else if (
+      code === 'LEBARAN' ||
+      code === 'SL' ||
+      code === 'SHR' ||
+      name.includes('lebaran') ||
+      name.includes('hari raya')
+    ) {
+      netSavingsByMember[mId].lebaran += netAmt;
+    }
+  });
+
+  Object.keys(netSavingsByMember).forEach((mId) => {
+    const s = netSavingsByMember[mId];
+    s.total = s.wajib + s.belanja + s.lebaran;
+  });
 
   // Helper untuk mengidentifikasi transaksi saldo awal cut-off resmi
   const isInitialSavingsCutoffTx = (tx: any): boolean => {
@@ -1649,13 +1561,31 @@ export async function importSavingsMatrixLedger(
   }
 
   try {
-    // 1. Resolusi Deposit Type ID
-    const { data: dTypes, error: dtErr } = await supabase
-      .from('deposit_types')
-      .select('id, name, code');
+    // 1. Resolusi Deposit Type ID dari /api/deposits?view=all
+    let dTypes: any[] = [];
+    let existingAccounts: any[] = [];
+    try {
+      const depositsResp = await apiFetch<{ types?: any[]; accounts?: any[] }>(
+        '/api/deposits?view=all',
+        { method: 'GET' }
+      );
+      dTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+      existingAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+    } catch (dtErr: any) {
+      const msg = 'Gagal memuat tipe simpanan: ' + (dtErr?.message || String(dtErr));
+      return {
+        success: false,
+        totalMembers: 0,
+        totalTransactions: 0,
+        totalSuccess: 0,
+        totalFailed: 0,
+        errorList: [msg],
+        errors: [msg]
+      };
+    }
 
-    if (dtErr || !dTypes || dTypes.length === 0) {
-      const msg = 'Gagal memuat tipe simpanan: ' + (dtErr?.message || 'Data deposit_types kosong');
+    if (!dTypes || dTypes.length === 0) {
+      const msg = 'Gagal memuat tipe simpanan: Data deposit_types kosong';
       return {
         success: false,
         totalMembers: 0,
@@ -1689,40 +1619,32 @@ export async function importSavingsMatrixLedger(
       };
     }
 
-    // 2. Auto-Provisioning Akun member_deposits
+    // 2. Resolusi Master Anggota dari /api/members
     const uniqueNrps = Array.from(
       new Set(mutations.map(m => String(m.nrp || '').trim()).filter(Boolean))
     );
 
-    // Ambil seluruh ID anggota dari public.anggota yang cocok dengan nrp pada file Excel
+    let allMembers: any[] = [];
+    try {
+      const membersResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
+      allMembers = Array.isArray(membersResp?.members) ? membersResp.members : [];
+    } catch (mErr: any) {
+      const msg = 'Gagal memuat data anggota: ' + (mErr?.message || String(mErr));
+      return {
+        success: false,
+        totalMembers: 0,
+        totalTransactions: 0,
+        totalSuccess: 0,
+        totalFailed: 0,
+        errorList: [msg],
+        errors: [msg]
+      };
+    }
+
     const nrpToMemberMap = new Map<string, any>();
-    const NRP_CHUNK_SIZE = 100;
-    for (let i = 0; i < uniqueNrps.length; i += NRP_CHUNK_SIZE) {
-      const chunk = uniqueNrps.slice(i, i + NRP_CHUNK_SIZE);
-      const { data: members, error: mErr } = await supabase
-        .from('anggota')
-        .select('id, nrp, nama, status, membership_status')
-        .in('nrp', chunk);
-
-      if (mErr) {
-        const msg = 'Gagal memuat data anggota: ' + mErr.message;
-        return {
-          success: false,
-          totalMembers: 0,
-          totalTransactions: 0,
-          totalSuccess: 0,
-          totalFailed: 0,
-          errorList: [msg],
-          errors: [msg]
-        };
-      }
-
-      if (members) {
-        for (const m of members) {
-          if (m.nrp) {
-            nrpToMemberMap.set(String(m.nrp).trim().toUpperCase(), m);
-          }
-        }
+    for (const m of allMembers) {
+      if (m?.nrp) {
+        nrpToMemberMap.set(String(m.nrp).trim().toUpperCase(), m);
       }
     }
 
@@ -1761,87 +1683,14 @@ export async function importSavingsMatrixLedger(
       }
     }
 
-    const matchedMemberIds = matchedMembers.map(m => m.id);
-
-    // Periksa akun rekening member_deposits yang sudah ada
     const memberIdToDepositId = new Map<string, string>();
-    for (let i = 0; i < matchedMemberIds.length; i += 100) {
-      const chunkIds = matchedMemberIds.slice(i, i + 100);
-      const { data: existingDeposits, error: depErr } = await supabase
-        .from('member_deposits')
-        .select('id, member_id, deposit_type_id')
-        .eq('deposit_type_id', targetType.id)
-        .in('member_id', chunkIds);
-
-      if (depErr) {
-        const msg = 'Gagal memuat member_deposits: ' + depErr.message;
-        errorList.push(msg);
-        return {
-          success: false,
-          totalMembers: 0,
-          totalTransactions: 0,
-          totalSuccess: 0,
-          totalFailed: 0,
-          errorList,
-          errors: errorList
-        };
-      }
-
-      if (existingDeposits) {
-        for (const dep of existingDeposits) {
-          memberIdToDepositId.set(dep.member_id, dep.id);
-        }
+    for (const acc of existingAccounts) {
+      if (acc?.member_id && acc?.deposit_type_id === targetType.id && acc?.id) {
+        memberIdToDepositId.set(acc.member_id, acc.id);
       }
     }
 
-    // Auto-provision jika ada anggota yang belum memiliki baris rekening di member_deposits
-    const missingDepositMembers = matchedMembers.filter(m => !memberIdToDepositId.has(m.id));
-    if (missingDepositMembers.length > 0) {
-      const newDepositRows = missingDepositMembers.map(mem => ({
-        member_id: mem.id,
-        deposit_type_id: targetType!.id,
-        is_terminated: false,
-        status: 'active'
-      }));
-
-      for (let i = 0; i < newDepositRows.length; i += 100) {
-        const insertChunk = newDepositRows.slice(i, i + 100);
-        const insBuilder: any = supabase.from('member_deposits').insert(insertChunk);
-
-        let createdDeps: any = null;
-        if (typeof insBuilder.select === 'function') {
-          const { data, error } = await insBuilder.select('id, member_id');
-          if (error) {
-            console.warn('Gagal insert member_deposits:', error.message);
-          } else {
-            createdDeps = data;
-          }
-        } else {
-          const { error } = await insBuilder;
-          if (error) {
-            console.warn('Gagal insert member_deposits:', error.message);
-          }
-        }
-
-        if (!createdDeps || createdDeps.length === 0) {
-          const chunkMemberIds = insertChunk.map(r => r.member_id);
-          const { data: refetched } = await supabase
-            .from('member_deposits')
-            .select('id, member_id')
-            .eq('deposit_type_id', targetType.id)
-            .in('member_id', chunkMemberIds);
-          createdDeps = refetched || [];
-        }
-
-        if (createdDeps) {
-          for (const cd of createdDeps) {
-            memberIdToDepositId.set(cd.member_id, cd.id);
-          }
-        }
-      }
-    }
-
-    // 3. Isolasi Pemrosesan per Anggota (Try-Catch per Baris) & 4. Chunking Massal
+    // 3. Isolasi Pemrosesan per Anggota (Try-Catch per Anggota) via POST /api/deposits/import (mode: 'matrix_overwrite')
     let totalSuccess = 0;
     let totalFailed = 0;
     let totalTransactions = 0;
@@ -1867,56 +1716,7 @@ export async function importSavingsMatrixLedger(
       }
 
       try {
-        let depositAccountId = memberIdToDepositId.get(member.id);
-        if (!depositAccountId) {
-          // Auto-provision via upsert jika belum terdaftar di map (menjamin akun Setyawan Pratama dkk selalu tersedia)
-          const { data: upsertData } = await supabase
-            .from('member_deposits')
-            .upsert(
-              {
-                member_id: member.id,
-                deposit_type_id: targetType.id,
-                is_terminated: false,
-                status: 'active'
-              },
-              { onConflict: 'member_id,deposit_type_id' }
-            )
-            .select('id')
-            .maybeSingle();
-
-          if (upsertData?.id) {
-            depositAccountId = upsertData.id;
-          } else {
-            const { data: refetched } = await supabase
-              .from('member_deposits')
-              .select('id')
-              .eq('member_id', member.id)
-              .eq('deposit_type_id', targetType.id)
-              .maybeSingle();
-            depositAccountId = refetched?.id;
-          }
-
-          if (depositAccountId) {
-            memberIdToDepositId.set(member.id, depositAccountId);
-          }
-        }
-
-        if (!depositAccountId) {
-          throw new Error(`Akun rekening simpanan tidak ditemukan untuk anggota ${currentMemberName}`);
-        }
-
-        // Hapus seluruh mutasi lama milik akun simpanan ini untuk memastikan data baru bersih (Strict Clean Overwrite)
-        const { error: delErr } = await supabase
-          .from('deposit_transactions')
-          .delete()
-          .eq('member_deposit_id', depositAccountId);
-
-        if (delErr) {
-          console.error(`Gagal menghapus mutasi lama untuk deposit ID ${depositAccountId}:`, delErr);
-          throw delErr;
-        }
-
-        // d. Kumpulkan mutasi bulanan & saldo awal cut-off milik anggota ini yang memiliki amount > 0
+        const depositAccountId = memberIdToDepositId.get(member.id);
         const memberMutations = validMutations.filter(
           m => String(m.nrp || '').trim().toUpperCase() === memberNrpUpper
         );
@@ -1925,40 +1725,50 @@ export async function importSavingsMatrixLedger(
           const isCutOffOpening = Boolean(m.isOpeningBalance) || (m.year === 2026 && m.month === 2);
           if (isCutOffOpening) {
             return {
-              member_deposit_id: depositAccountId,
-              transaction_type: 'deposit',
+              member_id: member.id,
+              nrp: member.nrp,
+              ...(depositAccountId ? { member_deposit_id: depositAccountId } : {}),
+              deposit_type_id: targetType!.id,
+              deposit_type_code: depositTypeCode,
               amount: Math.round(m.amount),
               for_month: 2,
               for_year: 2026,
+              period_month: 2,
+              period_year: 2026,
               transaction_date: getEffectivePeriodDateIso(2026, 2),
               description: 'Saldo Awal Cut-Off (s/d Feb 2026)',
               created_at: '2026-03-01T00:00:00.000Z'
             };
           }
           return {
-            member_deposit_id: depositAccountId,
-            transaction_type: 'deposit',
+            member_id: member.id,
+            nrp: member.nrp,
+            ...(depositAccountId ? { member_deposit_id: depositAccountId } : {}),
+            deposit_type_id: targetType!.id,
+            deposit_type_code: depositTypeCode,
             amount: Math.round(m.amount),
             for_month: m.month,
             for_year: m.year,
+            period_month: m.month,
+            period_year: m.year,
             transaction_date: getEffectivePeriodDateIso(m.year, m.month),
             description: 'Import Matriks Buku Besar Excel',
             created_at: new Date(m.year, m.month - 1, 10).toISOString()
           };
         });
 
-        // e. Chunking Massal Transaksi Baru (Maksimal 100 Baris per Request)
-        const CHUNK_SIZE = 100;
-        for (let i = 0; i < memberTransactions.length; i += CHUNK_SIZE) {
-          const batch = memberTransactions.slice(i, i + CHUNK_SIZE);
-          const { error: insErr } = await supabase
-            .from('deposit_transactions')
-            .insert(batch);
-          if (insErr) {
-            console.error(`Gagal menyimpan batch transaksi ${i} - ${i + CHUNK_SIZE} (${currentMemberName}):`, insErr);
-            throw insErr;
-          }
-        }
+        await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: 'matrix_overwrite',
+            deposit_type_id: targetType.id,
+            deposit_type_code: depositTypeCode,
+            overwrite_member_ids: [member.id],
+            ...(depositAccountId ? { overwrite_account_ids: [depositAccountId] } : {}),
+            record_cash_flow: false,
+            rows: memberTransactions,
+          }),
+        });
 
         totalTransactions += memberTransactions.length;
         totalSuccess++;
@@ -2015,10 +1825,7 @@ export interface PayPrincipalSavingsPayload {
 }
 
 /**
- * Melakukan pembayaran / pelunasan Simpanan Pokok anggota:
- * 1. Mengidentifikasi atau memastikan akun rekening member_deposits untuk jenis simpanan POKOK.
- * 2. Menyisipkan transaksi setoran ke public.deposit_transactions.
- * 3. Mengembalikan mutasi transaksi yang tersimpan.
+ * Melakukan pembayaran / pelunasan Simpanan Pokok anggota melalui endpoint D1.
  */
 export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayload): Promise<{
   success: boolean;
@@ -2034,132 +1841,56 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
       throw new Error('Nominal setoran simpanan pokok harus lebih dari 0');
     }
 
-    // 1. Ambil atau identifikasi deposit_types untuk POKOK
-    let pokokTypeId: string | null = null;
-    const { data: dTypes, error: dtError } = await supabase
-      .from('deposit_types')
-      .select('id, code, name');
+    // 1. Ambil master deposit_types & akun simpanan anggota dari /api/deposits?view=all
+    const depositsResp = await apiFetch<{ types?: any[]; accounts?: any[] }>(
+      `/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`,
+      { method: 'GET' }
+    );
+    const dTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+    const memberAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
 
-    if (dtError) {
-      console.warn('Gagal memuat deposit_types:', dtError);
-    }
-
-    if (dTypes && dTypes.length > 0) {
-      const matched = matchDepositType(dTypes, ['POKOK', 'SP'], ['pokok']);
-      if (matched) {
-        pokokTypeId = matched.id;
-      }
-    }
-
-    if (!pokokTypeId) {
-      const directQuery: any = supabase
-        .from('deposit_types')
-        .select('id, code, name');
-      const { data: directData } = await directQuery;
-      if (directData && Array.isArray(directData)) {
-        const found = directData.find((d: any) =>
-          (d.code || '').toUpperCase() === 'POKOK' ||
-          (d.code || '').toUpperCase() === 'SP' ||
-          (d.name || '').toLowerCase().includes('pokok')
-        );
-        if (found) {
-          pokokTypeId = found.id;
-        }
-      }
-    }
-
-    if (!pokokTypeId) {
+    const matchedType = matchDepositType(dTypes, ['POKOK', 'SP'], ['pokok']);
+    if (!matchedType?.id) {
       throw new Error('Jenis simpanan pokok tidak ditemukan di master deposit_types.');
     }
 
-    // 2. Cari atau buat akun rekening member_deposits milik anggota untuk POKOK
-    let memberDepositId: string | null = null;
-    const checkQuery: any = supabase
-      .from('member_deposits')
-      .select('id, member_id, deposit_type_id');
+    const existingAccount = memberAccounts.find(
+      (acc: any) => acc?.member_id === memberId && acc?.deposit_type_id === matchedType.id
+    );
 
-    if (typeof checkQuery.eq === 'function') {
-      const eqMember = checkQuery.eq('member_id', memberId);
-      if (eqMember && typeof eqMember.eq === 'function') {
-        const eqType = eqMember.eq('deposit_type_id', pokokTypeId);
-        const checkRes = typeof eqType.maybeSingle === 'function'
-          ? await eqType.maybeSingle()
-          : (typeof eqType.single === 'function' ? await eqType.single() : await eqType);
-        if (checkRes?.data) {
-          const row = Array.isArray(checkRes.data) ? checkRes.data[0] : checkRes.data;
-          memberDepositId = row?.id;
-        }
-      }
-    }
-
-    // Jika rekening belum ada, buat baris rekening baru di public.member_deposits
-    if (!memberDepositId) {
-      const tableDeposits: any = supabase.from('member_deposits');
-      const insPayload = {
-        member_id: memberId,
-        deposit_type_id: pokokTypeId,
-        is_terminated: false,
-        created_at: new Date().toISOString()
-      };
-
-      const insQuery = tableDeposits.insert(insPayload);
-      let insRes: any = null;
-      if (typeof insQuery.select === 'function') {
-        const selQuery = insQuery.select('id');
-        insRes = typeof selQuery.maybeSingle === 'function'
-          ? await selQuery.maybeSingle()
-          : (typeof selQuery.single === 'function' ? await selQuery.single() : await selQuery);
-      } else {
-        insRes = await insQuery;
-      }
-
-      if (insRes?.error) {
-        throw insRes.error;
-      }
-      if (insRes?.data) {
-        const row = Array.isArray(insRes.data) ? insRes.data[0] : insRes.data;
-        memberDepositId = row?.id;
-      }
-    }
-
-    if (!memberDepositId) {
-      throw new Error('Gagal membuat rekening simpanan pokok anggota.');
-    }
-
-    // 3. Sisipkan transaksi setoran ke public.deposit_transactions
-    const refNo = await generateNextCompactRegister(supabase, {
+    // 2. Hasilkan nomor register KSYYMM-XXXX melalui /api/registers/next
+    const refNo = await generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
     });
-    const txRow = {
-      member_deposit_id: memberDepositId,
-      transaction_type: 'deposit',
-      amount: amount,
-      payment_method: paymentMethod || 'cash',
-      reference_no: refNo,
-      transaction_date: getEffectivePeriodDateIso(null, null),
-      description: notes || 'Pelunasan Simpanan Pokok Anggota',
-      created_at: new Date().toISOString()
-    };
 
-    const insertTxQuery: any = supabase.from('deposit_transactions').insert(txRow);
-    let insertedData: any = null;
-
-    if (typeof insertTxQuery.select === 'function') {
-      const sel = insertTxQuery.select();
-      const res = typeof sel.single === 'function' ? await sel.single() : await sel;
-      if (res?.error) throw res.error;
-      insertedData = res?.data;
-    } else {
-      const res = await insertTxQuery;
-      if (res?.error) throw res.error;
-      insertedData = res?.data;
-    }
+    // 3. Catat setoran (auto-provisioning member_deposits ditangani atomik oleh backend)
+    const txRes = await apiFetch<{ success?: boolean; transaction?: any }>(
+      '/api/deposits/transactions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(existingAccount?.id
+            ? { member_deposit_id: existingAccount.id }
+            : {
+                member_id: memberId,
+                deposit_type_id: matchedType.id,
+                deposit_type_code: matchedType.code || 'POKOK',
+              }),
+          transaction_type: 'deposit',
+          amount,
+          payment_method: paymentMethod || 'cash',
+          reference_no: refNo,
+          transaction_date: getEffectivePeriodDateIso(null, null),
+          description: notes || 'Pelunasan Simpanan Pokok Anggota',
+        }),
+      }
+    );
 
     return {
       success: true,
-      data: insertedData || txRow
+      data: txRes?.transaction,
     };
   } catch (err: any) {
     console.error('Error saat pelunasan simpanan pokok:', err);
