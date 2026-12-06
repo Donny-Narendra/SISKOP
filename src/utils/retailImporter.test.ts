@@ -2,12 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
 import { parseExcelSaleDate, parseHistoricalSalesExcel } from './retailImporter';
 import { fetchAllPaged, importHistoricalSalesBatch } from '../services/retail-report.service';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('retailImporter', () => {
@@ -81,87 +79,41 @@ describe('fetchAllPaged & importHistoricalSalesBatch', () => {
     expect(rangeMock).toHaveBeenNthCalledWith(3, 2000, 2999);
   });
 
-  it('importHistoricalSalesBatch chunks products, cleanup, sales, and sale_items at CHUNK_SIZE = 100', async () => {
-    const invoices = Array.from({ length: 210 }, (_, idx) => ({
-      notaNo: `NOTA-${idx + 1}`,
-      saleDate: '2026-05-04',
-      totalAmount: 10000,
-      totalQty: 2,
-      items: [
-        {
-          sku: `SKU-${idx % 120}`,
-          name: `Item ${idx % 120}`,
-          quantity: 2,
-          salePrice: 5000,
-          buyPrice: 3000,
-          subtotal: 10000,
-        },
-      ],
-    }));
-
-    const productUpsertCalls: number[] = [];
-    const salesInsertCalls: number[] = [];
-    const saleItemsInsertCalls: number[] = [];
-
-    const mockFrom = supabase.from as any;
-    mockFrom.mockImplementation((table: string) => {
-      if (table === 'products') {
-        return {
-          select: vi.fn().mockReturnValue({
-            range: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'p-0', sku: 'SKU-0', name: 'Item 0', buy_price: 3000, sell_price: 5000 },
-              ],
-              error: null,
-            }),
-          }),
-          upsert: vi.fn().mockImplementation((batch: any[]) => {
-            productUpsertCalls.push(batch.length);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      if (table === 'sales') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              range: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-          }),
-          insert: vi.fn().mockImplementation((batch: any[]) => {
-            salesInsertCalls.push(batch.length);
-            return {
-              select: vi.fn().mockResolvedValue({
-                data: batch.map((b, i) => ({ id: `sale-${salesInsertCalls.length}-${i}`, sale_number: b.sale_number })),
-                error: null,
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'sale_items') {
-        return {
-          insert: vi.fn().mockImplementation((batch: any[]) => {
-            saleItemsInsertCalls.push(batch.length);
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      return {};
+  it('importHistoricalSalesBatch returns empty summary for empty invoices and throws explicit D1 unavailability for non-empty batch', async () => {
+    const emptyResult = await importHistoricalSalesBatch([], { syncToCashFlow: false });
+    expect(emptyResult).toEqual({
+      importedInvoices: 0,
+      importedItems: 0,
+      createdProducts: 0,
+      replacedInvoices: 0,
+      syncedCashFlowCount: 0,
     });
+    expect(apiFetch).not.toHaveBeenCalled();
 
-    const progressUpdates: number[] = [];
-    const result = await importHistoricalSalesBatch(
-      invoices,
-      { syncToCashFlow: false },
-      (p) => progressUpdates.push(p.processedRows)
+    const invoices = [
+      {
+        notaNo: 'NOTA-1',
+        saleDate: '2026-05-04',
+        totalAmount: 10000,
+        totalQty: 2,
+        items: [
+          {
+            sku: 'SKU-1',
+            name: 'Item 1',
+            quantity: 2,
+            salePrice: 5000,
+            buyPrice: 3000,
+            subtotal: 10000,
+          },
+        ],
+      },
+    ];
+
+    await expect(
+      importHistoricalSalesBatch(invoices, { syncToCashFlow: false })
+    ).rejects.toThrow(
+      'Impor batch riwayat penjualan historis belum tersedia pada endpoint Cloudflare D1 saat ini.'
     );
-
-    expect(result.importedInvoices).toBe(210);
-    expect(result.importedItems).toBe(210);
-    expect(productUpsertCalls).toEqual([100, 19]); // 120 unique SKUs minus 1 existing = 119
-    expect(salesInsertCalls).toEqual([100, 100, 10]);
-    expect(saleItemsInsertCalls).toEqual([100, 100, 10]);
-    expect(progressUpdates.length).toBeGreaterThan(0);
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 });

@@ -1,17 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import ExcelJS from 'exceljs';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts } from './productExcelService';
-import { getProduk } from './koperasiService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('./koperasiService', () => ({
-  getProduk: vi.fn(),
-}));
-
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('productExcelService', () => {
@@ -28,7 +21,11 @@ describe('productExcelService', () => {
   });
 
   describe('exportProductTemplate', () => {
-    it('should generate template Excel with exactly 7 standard columns without category column', async () => {
+    it('should generate template Excel with 8 columns including kategori and Daftar Kategori sheet', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        categories: [{ id: 'cat-1', name: 'Sembako' }],
+      });
+
       let createdBlob: Blob | null = null;
       const mockClick = vi.fn();
       const mockAnchor = { href: '', download: '', click: mockClick };
@@ -54,6 +51,7 @@ describe('productExcelService', () => {
 
       await exportProductTemplate();
 
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/categories', { method: 'GET' });
       expect(mockCreateElement).toHaveBeenCalledWith('a');
       expect(mockAnchor.download).toBe('template_katalog_produk.xlsx');
       expect(mockClick).toHaveBeenCalled();
@@ -72,25 +70,30 @@ describe('productExcelService', () => {
         headers.push(String(cell.value).trim());
       });
 
-      // Verify exact 7 columns
       expect(headers).toEqual([
         'sku',
         'nama_produk',
+        'kategori',
         'satuan',
         'harga_beli',
         'harga_jual',
         'stok_awal',
         'min_stok_alert',
       ]);
-      expect(headers.length).toBe(7);
-      expect(headers).not.toContain('kategori');
+      expect(headers.length).toBe(8);
 
       // Verify placeholder rows exist and have proper data
       expect(sheet!.rowCount).toBeGreaterThanOrEqual(3); // 1 header + 2 placeholder rows
       const row2Sku = sheet!.getRow(2).getCell(1).value;
       const row2Name = sheet!.getRow(2).getCell(2).value;
+      const row2Category = sheet!.getRow(2).getCell(3).value;
       expect(row2Sku).toBe('1234567890123');
       expect(row2Name).toBe('Minyak Cengkeh 50ml');
+      expect(row2Category).toBe('Sembako');
+
+      const catSheet = workbook.getWorksheet('Daftar Kategori');
+      expect(catSheet).toBeDefined();
+      expect(catSheet!.getRow(2).getCell(1).value).toBe('Sembako');
     });
   });
 
@@ -114,19 +117,29 @@ describe('productExcelService', () => {
     }
 
     it('should successfully parse 7-column Excel without category, mapping categoryName to null', async () => {
-      vi.mocked(getProduk).mockResolvedValue([
-        {
-          id: 'prod-existing',
-          sku: 'SKU-002',
-          name: 'Produk Eksisting',
-          unit: 'pcs',
-          buy_price: 15000,
-          sell_price: 20000,
-          stock: 10,
-          min_stock_alert: 5,
-          is_active: true,
-        } as any,
-      ]);
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/products') {
+          return {
+            products: [
+              {
+                id: 'prod-existing',
+                sku: 'SKU-002',
+                name: 'Produk Eksisting',
+                unit: 'pcs',
+                buy_price: 15000,
+                sell_price: 20000,
+                stock: 10,
+                min_stock_alert: 5,
+                is_active: true,
+              },
+            ],
+          };
+        }
+        if (url === '/api/products/categories') {
+          return { categories: [] };
+        }
+        return {};
+      });
 
       const headers = ['sku', 'nama_produk', 'satuan', 'harga_beli', 'harga_jual', 'stok_awal', 'min_stok_alert'];
       const rows = [
@@ -137,6 +150,8 @@ describe('productExcelService', () => {
       const file = await createMockExcelFile(headers, rows);
       const result = await parseProductUpload(file);
 
+      expect(apiFetch).toHaveBeenCalledWith('/api/products', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/categories', { method: 'GET' });
       expect(result.totalRows).toBe(2);
       expect(result.newCategoriesToCreate).toEqual([]);
 
@@ -187,7 +202,11 @@ describe('productExcelService', () => {
     });
 
     it('should skip rows with missing sku or product name and deduplicate by SKU', async () => {
-      vi.mocked(getProduk).mockResolvedValue([]);
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/products') return { products: [] };
+        if (url === '/api/products/categories') return { categories: [] };
+        return {};
+      });
 
       const headers = ['sku', 'nama_produk', 'satuan', 'harga_beli', 'harga_jual', 'stok_awal', 'min_stok_alert'];
       const rows = [
@@ -204,17 +223,14 @@ describe('productExcelService', () => {
       expect(result.newProducts).toHaveLength(1);
       expect(result.newProducts[0].sku).toBe('SKU-DUP');
       expect(result.newProducts[0].name).toBe('Barang Duplikat Overwrite');
-      expect(result.newProducts[0].sell_price).toBe(25000 > 2500 ? 2500 : 2500);
+      expect(result.newProducts[0].sell_price).toBe(2500);
       expect(result.newProducts[0].stock).toBe(15);
     });
   });
 
   describe('batchUpsertProducts', () => {
-    it('should upsert products payload with category_id set to null', async () => {
-      const mockUpsert = vi.fn().mockResolvedValue({ error: null });
-      vi.mocked(supabase.from).mockReturnValue({
-        upsert: mockUpsert,
-      } as any);
+    it('should upsert products payload via POST /api/products without category_id when unspecified', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
 
       const parseResult = {
         newProducts: [
@@ -247,62 +263,55 @@ describe('productExcelService', () => {
         totalRows: 2,
       };
 
-      await batchUpsertProducts(parseResult);
+      const res = await batchUpsertProducts(parseResult);
 
-      expect(supabase.from).toHaveBeenCalledWith('products');
-      expect(mockUpsert).toHaveBeenCalledWith(
-        [
-          {
-            sku: 'SKU-A',
-            name: 'Produk A',
-            category_id: null,
-            unit: 'pcs',
-            buy_price: 10000,
-            sell_price: 12000,
-            stock: 20,
-            min_stock_alert: 5,
-            is_active: true,
-          },
-          {
-            sku: 'SKU-B',
-            name: 'Produk B',
-            category_id: null,
-            unit: 'botol',
-            buy_price: 25000,
-            sell_price: 30000,
-            stock: 10,
-            min_stock_alert: 2,
-            is_active: true,
-          },
-        ],
-        { onConflict: 'sku' }
-      );
+      expect(res).toEqual({ totalCount: 2, duplicateMergedCount: 0, totalBatches: 1 });
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/products', {
+        method: 'POST',
+        body: expect.any(String),
+      });
+
+      const body = JSON.parse((vi.mocked(apiFetch).mock.calls[0][1] as RequestInit).body as string);
+      expect(body.products).toHaveLength(2);
+      expect(body.products[0]).toMatchObject({
+        sku: 'SKU-A',
+        name: 'Produk A',
+        unit: 'pcs',
+        buy_price: 10000,
+        sell_price: 12000,
+        stock: 20,
+        min_stock_alert: 5,
+        is_active: true,
+      });
+      expect(body.products[0]).not.toHaveProperty('category_id');
+      expect(body.products[1]).toMatchObject({
+        sku: 'SKU-B',
+        name: 'Produk B',
+        unit: 'botol',
+        buy_price: 25000,
+        sell_price: 30000,
+        stock: 10,
+        min_stock_alert: 2,
+        is_active: true,
+      });
+      expect(body.products[1]).not.toHaveProperty('category_id');
     });
 
     it('should do nothing if product list is empty', async () => {
-      const mockUpsert = vi.fn();
-      vi.mocked(supabase.from).mockReturnValue({
-        upsert: mockUpsert,
-      } as any);
-
-      await batchUpsertProducts({
+      const res = await batchUpsertProducts({
         newProducts: [],
         updatedProducts: [],
         newCategoriesToCreate: [],
         totalRows: 0,
       });
 
-      expect(supabase.from).not.toHaveBeenCalled();
-      expect(mockUpsert).not.toHaveBeenCalled();
+      expect(res).toEqual({ totalCount: 0, duplicateMergedCount: 0, totalBatches: 0 });
+      expect(apiFetch).not.toHaveBeenCalled();
     });
 
-    it('should throw error when Supabase upsert fails', async () => {
-      const mockUpsert = vi.fn().mockResolvedValue({
-        error: { message: 'Database connection failed' },
-      });
-      vi.mocked(supabase.from).mockReturnValue({
-        upsert: mockUpsert,
-      } as any);
+    it('should throw error when POST /api/products fails', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Database connection failed'));
 
       const parseResult = {
         newProducts: [
@@ -323,9 +332,7 @@ describe('productExcelService', () => {
         totalRows: 1,
       };
 
-      await expect(batchUpsertProducts(parseResult)).rejects.toThrow(
-        'Gagal menyimpan produk batch: Database connection failed'
-      );
+      await expect(batchUpsertProducts(parseResult)).rejects.toThrow('Database connection failed');
     });
   });
 });

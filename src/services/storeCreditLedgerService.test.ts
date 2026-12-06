@@ -16,14 +16,15 @@ import {
   formatStoreCreditCashFlowDescription,
   getActiveStoreCreditByMember,
   applyStoreCreditShuOffset,
-  isShuOffsetStoreCreditPayment
+  isShuOffsetStoreCreditPayment,
+  extractParentInvoiceFromNotes,
+  extractInstallmentPeriodNumber,
+  resolvePaymentEffectiveTimestamp,
 } from './storeCreditLedgerService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('storeCreditLedgerService', () => {
@@ -31,240 +32,201 @@ describe('storeCreditLedgerService', () => {
     vi.clearAllMocks();
   });
 
-  describe('sanitizeNumber', () => {
+  describe('sanitizeNumber & Pure Helpers', () => {
     it('mengubah string atau number menjadi format number yang benar', () => {
       expect(sanitizeNumber('50000')).toBe(50000);
       expect(sanitizeNumber(25000)).toBe(25000);
       expect(sanitizeNumber(undefined, 0)).toBe(0);
       expect(sanitizeNumber('invalid', 10)).toBe(10);
     });
+
+    it('mengekstrak parent invoice dan nomor periode angsuran dari notes/receipt', () => {
+      expect(extractParentInvoiceFromNotes('[Potong Gaji] Angsuran | Ref: INV-20261101-01')).toBe(
+        'INV-20261101-01'
+      );
+      expect(extractInstallmentPeriodNumber('KWT-ANGS-237087-P2-512', 'Angsuran')).toBe(2);
+      expect(extractInstallmentPeriodNumber('KWT-01', 'Angsuran Bon Periode 3')).toBe(3);
+    });
+
+    it('menggunakan created_at saat payment_date berupa date-only agar belanja POS tetap terurut sebelum cicilan hari sama', () => {
+      const saleCreatedAt = '2026-11-22T04:04:00.000Z';
+      const resolved = resolvePaymentEffectiveTimestamp({
+        payment_date: '2026-11-22',
+        created_at: '2026-11-22T05:10:00.000Z',
+      });
+      expect(resolved).toBe('2026-11-22T05:10:00.000Z');
+      expect(new Date(resolved).getTime()).toBeGreaterThan(new Date(saleCreatedAt).getTime());
+    });
+
+    it('mengidentifikasi pembayaran kompensasi potong SHU dari payment_method maupun notes', () => {
+      expect(isShuOffsetStoreCreditPayment({ payment_method: 'kompensasi_potong_shu' })).toBe(true);
+      expect(
+        isShuOffsetStoreCreditPayment({
+          payment_method: 'potong_gaji',
+          notes: '[Kompensasi Potong SHU] Kompensasi Potong SHU Tahun Buku 2026',
+        })
+      ).toBe(true);
+      expect(isShuOffsetStoreCreditPayment({ payment_method: 'tunai', notes: 'Bayar kasir' })).toBe(
+        false
+      );
+    });
   });
 
   describe('getStoreCreditSummary', () => {
-    it('menghitung total tagihan belanja bon, pelunasan, sisa utang, dan jumlah anggota berutang', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'sale-1', member_id: 'm-1', paid_credit: 150000, sale_status: 'completed' },
-                  { id: 'sale-2', member_id: 'm-2', paid_credit: 250000, sale_status: 'completed' },
-                  { id: 'sale-3', member_id: 'm-1', paid_credit: 50000, sale_status: 'completed' }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'pay-1', member_id: 'm-1', amount: 100000 },
-                { id: 'pay-2', member_id: 'm-2', amount: 250000 } // m-2 lunas
-              ],
-              error: null
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    it('memuat ringkasan metrik global Piutang Bon Toko dari GET /api/store-credit', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        summary: {
+          totalCreditSales: 450000,
+          totalPaid: 350000,
+          outstandingDebt: 100000,
+          activeDebtorCount: 1,
+          totalTransactions: 5,
+        },
       });
 
       const summary = await getStoreCreditSummary();
 
-      expect(summary.totalCreditSales).toBe(450000); // 150k + 250k + 50k
-      expect(summary.totalPaid).toBe(350000);        // 100k + 250k
-      expect(summary.outstandingDebt).toBe(100000);   // 450k - 350k
-      expect(summary.activeDebtorCount).toBe(1);      // m-1 masih utang 100k, m-2 lunas (0)
-      expect(summary.totalTransactions).toBe(5);      // 3 sales + 2 payments
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
+      expect(summary.totalCreditSales).toBe(450000);
+      expect(summary.totalPaid).toBe(350000);
+      expect(summary.outstandingDebt).toBe(100000);
+      expect(summary.activeDebtorCount).toBe(1);
+      expect(summary.totalTransactions).toBe(5);
+    });
+
+    it('mengembalikan summary kosong yang aman jika request gagal', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('D1 timeout'));
+
+      const summary = await getStoreCreditSummary();
+      expect(summary).toEqual({
+        totalCreditSales: 0,
+        totalPaid: 0,
+        outstandingDebt: 0,
+        activeDebtorCount: 0,
+        totalTransactions: 0,
+      });
     });
   });
 
   describe('getStoreCreditLedger', () => {
-    it('menghitung saldo utang berjalan (running debt) secara kronologis untuk setiap transaksi anggota', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'sale-101',
-                    sale_number: 'INV-20261101-01',
-                    member_id: 'm-1',
-                    cashier_id: 'p-1',
-                    paid_credit: 100000,
-                    total_amount: 100000,
-                    payment_scheme: 'store_credit',
-                    sale_status: 'completed',
-                    created_at: '2026-11-01T08:00:00Z'
-                  },
-                  {
-                    id: 'sale-102',
-                    sale_number: 'INV-20261103-01',
-                    member_id: 'm-1',
-                    cashier_id: 'p-1',
-                    paid_credit: 50000,
-                    total_amount: 50000,
-                    payment_scheme: 'store_credit',
-                    sale_status: 'completed',
-                    created_at: '2026-11-03T10:00:00Z'
-                  }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  id: 'pay-201',
-                  sale_id: 'sale-101',
-                  member_id: 'm-1',
-                  amount: 70000,
-                  payment_method: 'potong_gaji',
-                  payment_date: '2026-11-02T09:00:00Z',
-                  reference_no: 'BYR-001',
-                  notes: 'Cicilan gaji Nov',
-                  received_by: 'p-1',
-                  created_at: '2026-11-02T09:00:00Z'
-                }
-              ],
-              error: null
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-1', nama: 'Serma Agus', nrp: '778899', tanggal_lahir: '1984-04-12' }],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'p-1', nama: 'Kasir Toko Maya' }],
-              error: null
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    it('memuat mutasi buku besar bon toko dengan running_debt dan parent_invoice_no dari /api/store-credit', async () => {
+      const mockLedger = [
+        {
+          id: 'sale-101',
+          date: '2026-11-01T08:00:00Z',
+          member_id: 'm-1',
+          member_name: 'Serma Agus',
+          member_nrp: '778899',
+          reference_no: 'INV-20261101-01',
+          description: 'Belanja Bon Toko',
+          debit: 100000,
+          credit: 0,
+          running_debt: 100000,
+          status: 'PARTIAL',
+          cashier_name: 'Kasir Toko Maya',
+          source_type: 'sale',
+        },
+        {
+          id: 'pay-201',
+          date: '2026-11-02T09:00:00Z',
+          member_id: 'm-1',
+          member_name: 'Serma Agus',
+          member_nrp: '778899',
+          reference_no: 'BYR-001',
+          parent_invoice_no: 'INV-20261101-01',
+          period_number: 1,
+          description: 'Cicilan gaji Nov',
+          debit: 0,
+          credit: 70000,
+          running_debt: 30000,
+          status: 'PARTIAL',
+          cashier_name: 'Kasir Toko Maya',
+          source_type: 'payment',
+        },
+        {
+          id: 'sale-102',
+          date: '2026-11-03T10:00:00Z',
+          member_id: 'm-1',
+          member_name: 'Serma Agus',
+          member_nrp: '778899',
+          reference_no: 'INV-20261103-01',
+          description: 'Belanja Bon Toko',
+          debit: 50000,
+          credit: 0,
+          running_debt: 80000,
+          status: 'UNPAID',
+          cashier_name: 'Kasir Toko Maya',
+          source_type: 'sale',
+        },
+      ];
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        ledger: mockLedger,
+        summary: {
+          totalCreditSales: 150000,
+          totalPaid: 70000,
+          outstandingDebt: 80000,
+          activeDebtorCount: 1,
+          totalTransactions: 3,
+        },
+        totalItems: 3,
       });
 
       const ledger = await getStoreCreditLedger();
 
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
       expect(ledger.items).toHaveLength(3);
-
-      // Item 1: Belanja Bon 100.000 pada 1 Nov
-      expect(ledger.items[0].reference_no).toBe('INV-20261101-01');
-      expect(ledger.items[0].debit).toBe(100000);
-      expect(ledger.items[0].credit).toBe(0);
       expect(ledger.items[0].running_debt).toBe(100000);
-      expect(ledger.items[0].source_type).toBe('sale');
-
-      // Item 2: Pembayaran Cicilan 70.000 pada 2 Nov
-      expect(ledger.items[1].reference_no).toBe('BYR-001');
-      expect(ledger.items[1].debit).toBe(0);
-      expect(ledger.items[1].credit).toBe(70000);
-      expect(ledger.items[1].running_debt).toBe(30000); // 100k - 70k = 30k
-      expect(ledger.items[1].source_type).toBe('payment');
-
-      // Item 3: Belanja Bon Tambahan 50.000 pada 3 Nov
-      expect(ledger.items[2].reference_no).toBe('INV-20261103-01');
-      expect(ledger.items[2].debit).toBe(50000);
-      expect(ledger.items[2].credit).toBe(0);
-      expect(ledger.items[2].running_debt).toBe(80000); // 30k + 50k = 80k
-      expect(ledger.items[2].source_type).toBe('sale');
+      expect(ledger.items[1].running_debt).toBe(30000);
+      expect(ledger.items[1].parent_invoice_no).toBe('INV-20261101-01');
+      expect(ledger.items[2].running_debt).toBe(80000);
+      expect(ledger.totalItems).toBe(3);
     });
 
-    it('mendukung filter status PAID dan UNPAID', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 's-1', paid_credit: 100000, sale_number: 'INV-1', member_id: 'm-1', created_at: '2026-11-01' },
-                  { id: 's-2', paid_credit: 50000, sale_number: 'INV-2', member_id: 'm-2', created_at: '2026-11-02' }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'p-1', sale_id: 's-1', amount: 100000, member_id: 'm-1', created_at: '2026-11-03' } // s-1 lunas
-              ],
-              error: null
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({ in: vi.fn().mockResolvedValue({ data: [], error: null }) })
-          };
-        }
-        if (table === 'pengelola') {
-          return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    it('mengirim parameter filter status, member_id, tanggal, dan search pada URL query string', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        ledger: [
+          {
+            id: 's-2',
+            date: '2026-11-02',
+            member_id: 'm-2',
+            member_name: 'Budi',
+            member_nrp: '1234',
+            reference_no: 'INV-2',
+            description: 'Bon',
+            debit: 50000,
+            credit: 0,
+            running_debt: 50000,
+            status: 'UNPAID',
+            cashier_name: 'Kasir',
+            source_type: 'sale',
+          },
+        ],
+        totalItems: 1,
       });
 
-      const resUnpaid = await getStoreCreditLedger({ statusFilter: 'UNPAID' });
+      const resUnpaid = await getStoreCreditLedger({
+        memberId: 'm-2',
+        statusFilter: 'UNPAID',
+        startDate: '2026-11-01',
+        endDate: '2026-11-30',
+        searchQuery: 'INV-2',
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/store-credit?member_id=m-2&status=UNPAID&start_date=2026-11-01&end_date=2026-11-30&search=INV-2',
+        { method: 'GET' }
+      );
       expect(resUnpaid.items).toHaveLength(1);
       expect(resUnpaid.items[0].reference_no).toBe('INV-2');
     });
   });
 
   describe('settleStoreCredit', () => {
-    it('menyimpan pembayaran cicilan ke store_credit_payments dengan skema valid (tanpa member_id) dan mencatat cash_flow untuk tunai', async () => {
-      const mockInsertPayment = vi.fn().mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({ data: { id: 'new-pay-uuid' }, error: null })
-        })
-      });
-      const mockInsertCashFlow = vi.fn().mockResolvedValue({ error: null });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_payments') {
-          return {
-            insert: mockInsertPayment,
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [
-                      { id: 'sale-1', paid_credit: 50000, sale_status: 'completed', created_at: '2026-11-01' }
-                    ],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'cash_flow') {
-          return { insert: mockInsertCashFlow };
-        }
-        return {};
+    it('mengirim pembayaran cicilan ke POST /api/store-credit/payments dan mengembalikan paymentId', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        paymentId: 'new-pay-uuid',
       });
 
       const res = await settleStoreCredit({
@@ -273,1081 +235,270 @@ describe('storeCreditLedgerService', () => {
         amount: 50000,
         paymentMethod: 'tunai',
         referenceNo: 'KWITANSI-01',
-        notes: 'Bayar lunas kasir'
+        notes: 'Bayar lunas kasir',
       });
 
       expect(res.success).toBe(true);
       expect(res.paymentId).toBe('new-pay-uuid');
-
-      const insertArg = mockInsertPayment.mock.calls[0][0];
-      expect(insertArg).toEqual(
-        expect.objectContaining({
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'settle',
+          member_id: 'm-1',
           sale_id: 'sale-1',
           amount: 50000,
+          payment_method: 'tunai',
           receipt_number: 'KWITANSI-01',
-          notes: expect.stringContaining('Bayar lunas kasir')
-        })
-      );
-      // Memastikan kolom member_id TIDAK disertakan dalam payload
-      expect(insertArg).not.toHaveProperty('member_id');
-      expect(insertArg).toHaveProperty('payment_date');
-      expect(insertArg).toHaveProperty('created_at');
-
-      expect(mockInsertCashFlow).toHaveBeenCalledWith(
-        expect.objectContaining({
-          direction: 'in',
-          amount: 50000,
-          category: 'PELUNASAN_BON_TOKO',
-          reference_id: 'new-pay-uuid',
-          description: expect.stringContaining('KWITANSI-01')
-        })
-      );
+          notes: 'Bayar lunas kasir',
+          transaction_date: undefined,
+          period_year: undefined,
+          period_month: undefined,
+        }),
+      });
     });
 
-    it('mendukung pelunasan global per anggota dengan alokasi FIFO ke nota sales tertua', async () => {
-      const insertedRows: any[] = [];
-      const mockInsertPayment = vi.fn().mockImplementation((payload) => {
-        insertedRows.push(payload);
-        return {
-          select: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({ data: { id: `pay-${insertedRows.length}` }, error: null })
-          })
-        };
+    it('mendukung pelunasan global per anggota tanpa saleId untuk alokasi FIFO di D1', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        payment: { id: 'pay-fifo-1' },
       });
 
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [
-                      { id: 'sale-oldest', paid_credit: 20000, sale_status: 'completed', created_at: '2026-11-01' },
-                      { id: 'sale-newest', paid_credit: 50000, sale_status: 'completed', created_at: '2026-11-03' }
-                    ],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            }),
-            insert: mockInsertPayment
-          };
-        }
-        return {};
-      });
-
-      // Bayar Rp 35.000 global (harus alokasikan 20k ke oldest, 15k ke newest)
       const res = await settleStoreCredit({
         memberId: 'm-1',
         amount: 35000,
         paymentMethod: 'potong_gaji',
-        referenceNo: 'BYR-GLOBAL'
+        referenceNo: 'BYR-GLOBAL',
+        transactionDate: '2026-11-25',
+        periodYear: 2026,
+        periodMonth: 11,
       });
 
       expect(res.success).toBe(true);
-      expect(insertedRows).toHaveLength(2);
-
-      // Baris 1: sale-oldest (20.000)
-      expect(insertedRows[0].sale_id).toBe('sale-oldest');
-      expect(insertedRows[0].amount).toBe(20000);
-      expect(insertedRows[0]).not.toHaveProperty('member_id');
-
-      // Baris 2: sale-newest (15.000)
-      expect(insertedRows[1].sale_id).toBe('sale-newest');
-      expect(insertedRows[1].amount).toBe(15000);
-      expect(insertedRows[1]).not.toHaveProperty('member_id');
+      expect(res.paymentId).toBe('pay-fifo-1');
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'settle',
+          member_id: 'm-1',
+          sale_id: undefined,
+          amount: 35000,
+          payment_method: 'potong_gaji',
+          receipt_number: 'BYR-GLOBAL',
+          notes: undefined,
+          transaction_date: '2026-11-25',
+          period_year: 2026,
+          period_month: 11,
+        }),
+      });
     });
 
-    it('gagal jika nominal pembayaran nol atau negatif', async () => {
-      const res = await settleStoreCredit({
+    it('gagal jika nominal pembayaran nol atau negatif maupun memberId kosong', async () => {
+      const resZero = await settleStoreCredit({
         memberId: 'm-1',
         amount: 0,
-        paymentMethod: 'potong_gaji'
+        paymentMethod: 'potong_gaji',
       });
+      expect(resZero.success).toBe(false);
+      expect(resZero.error).toContain('lebih dari Rp 0');
 
-      expect(res.success).toBe(false);
-      expect(res.error).toContain('lebih dari Rp 0');
+      const resNoMember = await settleStoreCredit({
+        memberId: '',
+        amount: 10000,
+        paymentMethod: 'tunai',
+      });
+      expect(resNoMember.success).toBe(false);
+      expect(resNoMember.error).toContain('Pilih anggota');
+      expect(apiFetch).not.toHaveBeenCalled();
     });
   });
 
-  describe('getMemberActiveDebt', () => {
-    it('mengembalikan sisa utang bon anggota dengan tepat', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockResolvedValue({
-                  data: [
-                    { id: 'sale-1', paid_credit: 120000, sale_status: 'completed' },
-                    { id: 'sale-2', paid_credit: 80000, sale_status: 'completed' }
-                  ],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ sale_id: 'sale-1', amount: 75000 }],
-                error: null
-              }),
-              eq: vi.fn().mockResolvedValue({
-                data: [{ amount: 75000 }],
-                error: null
-              })
-            })
-          };
-        }
-        return {};
-      });
+  describe('getMemberActiveDebt & getMembersWithDebt', () => {
+    it('getMemberActiveDebt mengembalikan sisa utang bon anggota dengan tepat dan clamping >= 0', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ unpaidBalance: 40000 });
 
-      const debt = await getMemberActiveDebt('member-123');
-      expect(debt).toBe(125000); // 200.000 total sales - 75.000 total paid
+      const debt = await getMemberActiveDebt('m-1');
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/store-credit?mode=member-summary&member_id=m-1',
+        { method: 'GET' }
+      );
+      expect(debt).toBe(40000);
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({ unpaidBalance: -5000 });
+      expect(await getMemberActiveDebt('m-1')).toBe(0);
     });
-  });
 
-  describe('getMembersWithDebt', () => {
-    it('mengembalikan daftar anggota yang masih memiliki sisa utang > 0', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'sale-m1', member_id: 'm-1', paid_credit: 100000, sale_status: 'completed' },
-                  { id: 'sale-m2', member_id: 'm-2', paid_credit: 50000, sale_status: 'completed' }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { sale_id: 'sale-m2', member_id: 'm-2', amount: 50000 } // m-2 lunas
-              ],
-              error: null
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [{ id: 'm-1', nama: 'Sertu Budi', nrp: '12345' }],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return {};
+    it('getMembersWithDebt mengembalikan daftar anggota yang masih memiliki sisa utang > 0 terurut nama', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        ledger: [
+          { member_id: 'm-2', member_name: 'Zainal', member_nrp: '222', debit: 100000, credit: 0 },
+          { member_id: 'm-1', member_name: 'Andi', member_nrp: '111', debit: 150000, credit: 50000 },
+          { member_id: 'm-3', member_name: 'Lunas Member', member_nrp: '333', debit: 80000, credit: 80000 },
+        ],
       });
 
       const debtors = await getMembersWithDebt();
-      expect(debtors).toHaveLength(1);
-      expect(debtors[0].id).toBe('m-1');
-      expect(debtors[0].debt).toBe(100000);
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
+      expect(debtors).toEqual([
+        { id: 'm-1', nama: 'Andi', nrp: '111', debt: 100000 },
+        { id: 'm-2', nama: 'Zainal', nrp: '222', debt: 100000 },
+      ]);
     });
   });
 
-  describe('getMemberUnpaidStoreCreditSummary', () => {
-    it('mengambil sisa saldo dari activePlan dan jadwal jika rencana aktif ada', async () => {
-      const activePlanMock = {
-        id: 'plan-1',
-        member_id: 'm-1',
-        total_consolidated_debt: 600000,
-        tenor_months: 3,
-        monthly_installment: 200000,
-        status: 'active',
-        created_at: '2026-11-01T00:00:00Z'
-      };
-
-      const schedulesMock = [
-        { id: 'sch-1', plan_id: 'plan-1', period_number: 1, target_amount: 200000, paid_amount: 200000, status: 'paid' },
-        { id: 'sch-2', plan_id: 'plan-1', period_number: 2, target_amount: 200000, paid_amount: 50000, status: 'partial' },
-        { id: 'sch-3', plan_id: 'plan-1', period_number: 3, target_amount: 200000, paid_amount: 0, status: 'unpaid' }
-      ];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    limit: vi.fn().mockResolvedValue({
-                      data: [activePlanMock],
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: schedulesMock,
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockResolvedValue({
-                  data: [],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+  describe('getMemberUnpaidStoreCreditSummary & createOrTakeoverStoreCreditPlan', () => {
+    it('mengambil sisa saldo, activePlan, existingTenor, dan existingMonthlyInstallment dari member-summary', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        unpaidBalance: 150000,
+        activePlan: {
+          id: 'plan-1',
+          member_id: 'm-1',
+          total_amount: 150000,
+          tenor_months: 3,
+          monthly_installment: 50000,
+          status: 'active',
+        },
+        existingTenor: 3,
+        existingMonthlyInstallment: 50000,
       });
 
       const summary = await getMemberUnpaidStoreCreditSummary('m-1');
-
-      // sch-1: 0 remaining, sch-2: 150.000 remaining, sch-3: 200.000 remaining -> total 350.000
-      expect(summary.unpaidBalance).toBe(350000);
-      expect(summary.activePlan).toBeDefined();
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/store-credit?mode=member-summary&member_id=m-1',
+        { method: 'GET' }
+      );
+      expect(summary.unpaidBalance).toBe(150000);
       expect(summary.activePlan?.id).toBe('plan-1');
       expect(summary.existingTenor).toBe(3);
-      expect(summary.existingMonthlyInstallment).toBe(200000);
-      expect(summary.activePlan?.schedules).toHaveLength(3);
+      expect(summary.existingMonthlyInstallment).toBe(50000);
     });
 
-    it('mengambil sisa saldo dari ledgerDebt historis jika tidak ada activePlan', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    limit: vi.fn().mockResolvedValue({
-                      data: [],
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockResolvedValue({
-                  data: [{ id: 'sale-hist-1', paid_credit: 175000, sale_status: 'completed' }],
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ amount: 25000, sale_id: 'sale-hist-1' }],
-                error: null
-              }),
-              eq: vi.fn().mockResolvedValue({
-                data: [{ amount: 25000 }],
-                error: null
-              })
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    it('mengembalikan default aman jika memberId kosong atau API error', async () => {
+      expect(await getMemberUnpaidStoreCreditSummary('')).toEqual({
+        unpaidBalance: 0,
+        activePlan: null,
+        existingTenor: 1,
+        existingMonthlyInstallment: 0,
       });
 
-      const summary = await getMemberUnpaidStoreCreditSummary('m-no-plan');
-
-      expect(summary.unpaidBalance).toBe(150000); // 175k - 25k
-      expect(summary.activePlan).toBeNull();
-      expect(summary.existingTenor).toBe(1);
-      expect(summary.existingMonthlyInstallment).toBe(150000);
-    });
-  });
-
-  describe('createOrTakeoverStoreCreditPlan', () => {
-    it('mengubah rencana aktif lama menjadi superseded dan menyusun jadwal dengan presisi pembulatan', async () => {
-      let updatedPlanPayload: any = null;
-      let insertedPlanPayload: any = null;
-      let insertedSchedulesPayload: any[] = [];
-      const tablesAccessed: string[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        tablesAccessed.push(table);
-        if (table === 'store_credit_installment_plans') {
-          return {
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedPlanPayload = payload;
-              return {
-                eq: vi.fn().mockReturnValue({
-                  eq: vi.fn().mockResolvedValue({ data: null, error: null })
-                })
-              };
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedPlanPayload = payload;
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: 'plan-new-99', ...payload },
-                    error: null
-                  })
-                })
-              };
-            })
-          };
-        }
-        if (table === 'store_credit_schedules') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any[]) => {
-              insertedSchedulesPayload = payload;
-              return {
-                select: vi.fn().mockResolvedValue({
-                  data: payload.map((p, idx) => ({ id: `sch-new-${idx + 1}`, ...p })),
-                  error: null
-                })
-              };
-            })
-          };
-        }
-        return {};
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Network error'));
+      expect(await getMemberUnpaidStoreCreditSummary('m-1')).toEqual({
+        unpaidBalance: 0,
+        activePlan: null,
+        existingTenor: 1,
+        existingMonthlyInstallment: 0,
       });
-
-      // previousUnpaidBalance: 50.000, newCreditAmount: 50.000 -> total: 100.000, tenor: 3 bulan
-      // monthlyInstallment = Math.round(100.000 / 3) = 33.333
-      // period 1: 33.333, period 2: 33.333, period 3: 100.000 - (33.333 * 2) = 33.334
-      const result = await createOrTakeoverStoreCreditPlan({
-        memberId: 'm-dedi',
-        saleId: 'sale-999',
-        previousUnpaidBalance: 50000,
-        newCreditAmount: 50000,
-        tenorMonths: 3,
-        userId: 'admin-1',
-        baseDate: '2026-11-15'
-      });
-
-      expect(result.success).toBe(true);
-      expect(result.planId).toBe('plan-new-99');
-
-      // Verifikasi rencana lama diubah jadi superseded
-      expect(updatedPlanPayload.status).toBe('superseded');
-
-      // Verifikasi rencana baru
-      expect(insertedPlanPayload.member_id).toBe('m-dedi');
-      expect(insertedPlanPayload.previous_unpaid_balance).toBe(50000);
-      expect(insertedPlanPayload.new_credit_amount).toBe(50000);
-      expect(insertedPlanPayload.total_consolidated_debt).toBe(100000);
-      expect(insertedPlanPayload.tenor_months).toBe(3);
-      expect(insertedPlanPayload.monthly_installment).toBe(33333);
-      expect(insertedPlanPayload.status).toBe('active');
-
-      // Verifikasi jadwal angsuran
-      expect(insertedSchedulesPayload).toHaveLength(3);
-      expect(insertedSchedulesPayload[0].target_amount).toBe(33333);
-      expect(insertedSchedulesPayload[1].target_amount).toBe(33333);
-      expect(insertedSchedulesPayload[2].target_amount).toBe(33334); // Pembulatan periode terakhir!
-
-      // Total target_amount harus tepat sama dengan total_consolidated_debt
-      const totalScheduleTarget = insertedSchedulesPayload.reduce((sum, s) => sum + s.target_amount, 0);
-      expect(totalScheduleTarget).toBe(100000);
-
-      // Verifikasi jatuh tempo bulan berikutnya (+1, +2, +3)
-      expect(insertedSchedulesPayload[0].due_date).toBe('2026-12-15');
-      expect(insertedSchedulesPayload[1].due_date).toBe('2027-01-15');
-      expect(insertedSchedulesPayload[2].due_date).toBe('2027-02-15');
-
-      // Verifikasi isolasi: tabel loans dan loan_schedules tidak boleh disentuh
-      expect(tablesAccessed).not.toContain('loans');
-      expect(tablesAccessed).not.toContain('loan_schedules');
-    });
-  });
-
-  describe('getActiveStoreCreditPlans', () => {
-    it('mengambil rencana aktif beserta relasi profil anggota dan jadwal terurut', async () => {
-      const mockData = [
-        {
-          id: 'plan-10',
-          member_id: 'm-1',
-          total_consolidated_debt: 300000,
-          status: 'active',
-          anggota: { id: 'm-1', nama: 'Kopda Ahmad', nrp: '654321', tanggal_lahir: '1988-11-10' },
-          store_credit_schedules: [
-            { id: 's-2', period_number: 2, target_amount: 150000 },
-            { id: 's-1', period_number: 1, target_amount: 150000 }
-          ]
-        }
-      ];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: mockData,
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return {};
-      });
-
-      const plans = await getActiveStoreCreditPlans();
-      expect(plans).toHaveLength(1);
-      expect(plans[0].anggota?.nama).toBe('Kopda Ahmad');
-      expect(plans[0].schedules[0].period_number).toBe(1);
-      expect(plans[0].schedules[1].period_number).toBe(2);
-    });
-  });
-
-  describe('payStoreCreditSchedule', () => {
-    it('memperbarui jadwal menjadi paid, memanggil settleStoreCredit, dan mengubah status plan menjadi paid_off jika semua lunas', async () => {
-      let updatedSchedule: any = null;
-      let updatedPlan: any = null;
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === '*') {
-                return {
-                  eq: vi.fn().mockReturnValue({
-                    single: vi.fn().mockResolvedValue({
-                      data: {
-                        id: 'sch-final',
-                        plan_id: 'plan-target',
-                        period_number: 2,
-                        target_amount: 100000,
-                        paid_amount: 0,
-                        status: 'unpaid'
-                      },
-                      error: null
-                    })
-                  })
-                };
-              }
-              // select id, status untuk cek all schedules
-              return {
-                eq: vi.fn().mockResolvedValue({
-                  data: [
-                    { id: 'sch-prev', status: 'paid' },
-                    { id: 'sch-final', status: 'paid' }
-                  ],
-                  error: null
-                })
-              };
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedSchedule = payload;
-              return {
-                eq: vi.fn().mockResolvedValue({ data: null, error: null })
-              };
-            })
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: {
-                    id: 'plan-target',
-                    member_id: 'm-target',
-                    status: 'active'
-                  },
-                  error: null
-                })
-              })
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedPlan = payload;
-              return {
-                eq: vi.fn().mockResolvedValue({ data: null, error: null })
-              };
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-t1', paid_credit: 100000, sale_status: 'completed' }],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [],
-                error: null
-              })
-            }),
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'payment-sync-100' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return {};
-      });
-
-      const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-final',
-        amount: 100000,
-        paymentMethod: 'potong_gaji',
-        receiptNo: 'BYR-SCHEDULE-100',
-        notes: 'Angsuran Bon Ke-2 via Potong Gaji'
-      });
-
-      expect(res.success).toBe(true);
-      expect(res.scheduleId).toBe('sch-final');
-      expect(res.paymentId).toBe('payment-sync-100');
-
-      // Verifikasi status jadwal menjadi 'paid' dan receipt_number unik per periode
-      expect(updatedSchedule.status).toBe('paid');
-      expect(updatedSchedule.paid_amount).toBe(100000);
-      expect(updatedSchedule.receipt_number).toMatch(/^BYR-SCHEDULE-100-P2-\d{3}$/);
-
-      // Verifikasi rencana diupdate menjadi 'paid_off'
-      expect(updatedPlan).toBeDefined();
-      expect(updatedPlan.status).toBe('paid_off');
     });
 
-    it('memperbarui jadwal menjadi partial jika pembayaran kurang dari target_amount dan tidak menandai plan paid_off', async () => {
-      let updatedSchedule: any = null;
-      let updatedPlan: any = null;
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === '*') {
-                return {
-                  eq: vi.fn().mockReturnValue({
-                    single: vi.fn().mockResolvedValue({
-                      data: {
-                        id: 'sch-part',
-                        plan_id: 'plan-target-2',
-                        period_number: 1,
-                        target_amount: 100000,
-                        paid_amount: 0,
-                        status: 'unpaid'
-                      },
-                      error: null
-                    })
-                  })
-                };
-              }
-              return {
-                eq: vi.fn().mockResolvedValue({
-                  data: [{ id: 'sch-part', status: 'partial' }],
-                  error: null
-                })
-              };
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedSchedule = payload;
-              return {
-                eq: vi.fn().mockResolvedValue({ data: null, error: null })
-              };
-            })
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: {
-                    id: 'plan-target-2',
-                    member_id: 'm-target-2',
-                    status: 'active'
-                  },
-                  error: null
-                })
-              })
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedPlan = payload;
-              return {
-                eq: vi.fn().mockResolvedValue({ data: null, error: null })
-              };
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-t2', paid_credit: 100000, sale_status: 'completed' }],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            }),
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'payment-part-1' },
-                  error: null
-                })
-              })
-            })
-          };
-        }
-        return {};
-      });
-
-      const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-part',
-        amount: 40000,
-        paymentMethod: 'potong_gaji'
-      });
-
-      expect(res.success).toBe(true);
-      expect(updatedSchedule.status).toBe('partial');
-      expect(updatedSchedule.paid_amount).toBe(40000);
-      expect(updatedPlan).toBeNull(); // Plan tidak boleh jadi paid_off
-    });
-
-    it('tidak memperbarui jadwal atau plan jika INSERT ke store_credit_payments gagal', async () => {
-      let scheduleUpdated = false;
-      let planUpdated = false;
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: {
-                    id: 'sch-fail',
-                    plan_id: 'plan-fail',
-                    period_number: 1,
-                    target_amount: 100000,
-                    paid_amount: 0,
-                    status: 'unpaid'
-                  },
-                  error: null
-                })
-              })
-            }),
-            update: vi.fn().mockImplementation(() => {
-              scheduleUpdated = true;
-              return { eq: vi.fn().mockResolvedValue({ data: null, error: null }) };
-            })
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'plan-fail', member_id: 'm-fail', status: 'active' },
-                  error: null
-                })
-              })
-            }),
-            update: vi.fn().mockImplementation(() => {
-              planUpdated = true;
-              return { eq: vi.fn().mockResolvedValue({ data: null, error: null }) };
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-fail', paid_credit: 100000, sale_status: 'completed' }],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            }),
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: null,
-                  error: { message: 'duplicate key value violates unique constraint "store_credit_payments_receipt_number_key"' }
-                })
-              })
-            })
-          };
-        }
-        return {};
-      });
-
-      const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-fail',
-        amount: 100000,
-        paymentMethod: 'potong_gaji',
-        receiptNo: 'KWT-DUP'
+    it('createOrTakeoverStoreCreditPlan mengembalikan pesan bahwa takeover dijalankan atomik di /api/pos/checkout', async () => {
+      const res = await createOrTakeoverStoreCreditPlan({
+        memberId: 'm-1',
+        saleId: 's-1',
+        previousUnpaidBalance: 0,
+        newCreditAmount: 100000,
+        tenorMonths: 2,
       });
 
       expect(res.success).toBe(false);
-      expect(res.error).toContain('duplicate key');
-      expect(scheduleUpdated).toBe(false);
-      expect(planUpdated).toBe(false);
+      expect(res.error).toContain('/api/pos/checkout');
+    });
+  });
+
+  describe('getActiveStoreCreditPlans & payStoreCreditSchedule', () => {
+    it('getActiveStoreCreditPlans mengambil rencana aktif dan mengurutkan schedules berdasarkan period_number', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        plans: [
+          {
+            id: 'plan-1',
+            member_id: 'm-1',
+            status: 'active',
+            schedules: [
+              { id: 'sch-2', period_number: 2, target_amount: 50000 },
+              { id: 'sch-1', period_number: 1, target_amount: 50000 },
+            ],
+          },
+        ],
+      });
+
+      const plans = await getActiveStoreCreditPlans();
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit?plan_status=active', {
+        method: 'GET',
+      });
+      expect(plans).toHaveLength(1);
+      expect(plans[0].schedules.map((s) => s.period_number)).toEqual([1, 2]);
     });
 
-    it('menghasilkan receipt_number unik per periode saat beberapa periode dilunasi beruntun dengan receiptNo sama', async () => {
-      const insertedReceipts: string[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === '*') {
-                return {
-                  eq: vi.fn().mockImplementation((_col: string, id: string) => ({
-                    single: vi.fn().mockResolvedValue({
-                      data: {
-                        id,
-                        plan_id: 'plan-multi',
-                        period_number: id === 'sch-p1' ? 1 : 2,
-                        target_amount: 100000,
-                        paid_amount: 0,
-                        status: 'unpaid'
-                      },
-                      error: null
-                    })
-                  }))
-                };
-              }
-              return {
-                eq: vi.fn().mockResolvedValue({
-                  data: [
-                    { id: 'sch-p1', status: 'paid' },
-                    { id: 'sch-p2', status: 'unpaid' }
-                  ],
-                  error: null
-                })
-              };
-            }),
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: null, error: null })
-            })
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'plan-multi', member_id: 'm-multi', status: 'active' },
-                  error: null
-                })
-              })
-            }),
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: null, error: null })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-multi', paid_credit: 200000, sale_status: 'completed' }],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedReceipts.push(payload.receipt_number);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: `pay-${insertedReceipts.length}` },
-                    error: null
-                  })
-                })
-              };
-            })
-          };
-        }
-        return {};
-      });
-
-      const res1 = await payStoreCreditSchedule({
-        scheduleId: 'sch-p1',
-        amount: 100000,
-        paymentMethod: 'potong_gaji',
-        receiptNo: 'KWT-ANGS-610459'
-      });
-      const res2 = await payStoreCreditSchedule({
-        scheduleId: 'sch-p2',
-        amount: 100000,
-        paymentMethod: 'potong_gaji',
-        receiptNo: 'KWT-ANGS-610459'
-      });
-
-      expect(res1.success).toBe(true);
-      expect(res2.success).toBe(true);
-      expect(insertedReceipts).toHaveLength(2);
-      expect(insertedReceipts[0]).toMatch(/^KWT-ANGS-610459-P1-\d{3}$/);
-      expect(insertedReceipts[1]).toMatch(/^KWT-ANGS-610459-P2-\d{3}$/);
-      expect(insertedReceipts[0]).not.toBe(insertedReceipts[1]);
-    });
-
-    it('mencatat cash_flow (direction=in, category=PELUNASAN_BON_TOKO) saat pelunasan angsuran via potong_gaji', async () => {
-      const cashFlowInserts: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === '*') {
-                return {
-                  eq: vi.fn().mockReturnValue({
-                    single: vi.fn().mockResolvedValue({
-                      data: { id: 'sch-cf-1', plan_id: 'plan-cf-1', period_number: 1, target_amount: 30000, paid_amount: 0, status: 'unpaid' },
-                      error: null
-                    })
-                  })
-                };
-              }
-              return {
-                eq: vi.fn().mockResolvedValue({ data: [{ id: 'sch-cf-1', status: 'paid' }], error: null })
-              };
-            }),
-            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) })
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { id: 'plan-cf-1', member_id: 'm-cf-1', status: 'active' }, error: null })
-              })
-            }),
-            update: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { nama: 'Budi Santoso', nrp: '123456' }, error: null })
-              })
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({ data: [{ id: 'sale-cf-1', paid_credit: 30000, sale_status: 'completed' }], error: null })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({ in: vi.fn().mockResolvedValue({ data: [], error: null }) }),
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({ data: { id: 'pay-cf-1' }, error: null })
-              })
-            })
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-              })
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              cashFlowInserts.push(payload);
-              return Promise.resolve({ error: null });
-            })
-          };
-        }
-        return {};
+    it('payStoreCreditSchedule mengirim action pay_schedule ke POST /api/store-credit/payments', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        scheduleId: 'sch-1',
+        paymentId: 'pay-sch-1',
       });
 
       const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-cf-1',
-        amount: 30000,
+        scheduleId: 'sch-1',
+        amount: 50000,
         paymentMethod: 'potong_gaji',
-        receiptNo: 'KWT-CF-01'
+        receiptNo: 'KWT-ANGS-01',
+        notes: 'Angsuran Januari 2026',
       });
 
-      expect(res.success).toBe(true);
-      expect(cashFlowInserts).toHaveLength(1);
-      expect(cashFlowInserts[0]).toEqual(
-        expect.objectContaining({
-          direction: 'in',
-          category: 'PELUNASAN_BON_TOKO',
-          amount: 30000,
-          reference_id: 'pay-cf-1',
-          description: expect.stringContaining('123456 - Budi Santoso')
-        })
-      );
-      expect(cashFlowInserts[0].description).toContain('Piutang -Rp 30.000');
-      expect(cashFlowInserts[0].description).toContain('Sisa Piutang: Rp 0');
+      expect(res).toEqual({
+        success: true,
+        scheduleId: 'sch-1',
+        paymentId: 'pay-sch-1',
+      });
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'pay_schedule',
+          schedule_id: 'sch-1',
+          amount: 50000,
+          payment_method: 'potong_gaji',
+          receipt_number: 'KWT-ANGS-01',
+          notes: 'Angsuran Januari 2026',
+        }),
+      });
+    });
+
+    it('payStoreCreditSchedule memvalidasi scheduleId dan nominal > 0 serta mengembalikan error jika API gagal', async () => {
+      const noSched = await payStoreCreditSchedule({
+        scheduleId: '',
+        amount: 50000,
+        paymentMethod: 'tunai',
+      });
+      expect(noSched.success).toBe(false);
+      expect(noSched.error).toContain('ID jadwal angsuran');
+
+      const zeroAmt = await payStoreCreditSchedule({
+        scheduleId: 'sch-1',
+        amount: 0,
+        paymentMethod: 'tunai',
+      });
+      expect(zeroAmt.success).toBe(false);
+      expect(zeroAmt.error).toContain('Nominal pembayaran harus lebih dari 0');
+
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Schedule sudah lunas'));
+      const errRes = await payStoreCreditSchedule({
+        scheduleId: 'sch-1',
+        amount: 50000,
+        paymentMethod: 'tunai',
+      });
+      expect(errRes).toEqual({
+        success: false,
+        error: 'Schedule sudah lunas',
+      });
     });
   });
 
-  describe('syncUnrecordedStoreCreditPaymentsToCashFlow', () => {
-    it('hanya menyisipkan pembayaran bon yang belum memiliki reference_id di cash_flow (idempoten)', async () => {
-      const cashFlowInserts: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 'pay-old-1', sale_id: 'sale-1', amount: 20000, receipt_number: 'BYR-001', notes: '[Tunai]', created_at: '2026-11-01T10:00:00Z' },
-                  { id: 'pay-old-2', sale_id: 'sale-2', amount: 30000, receipt_number: 'BYR-002', notes: '[Potong Gaji]', created_at: '2026-11-02T10:00:00Z' }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === 'reference_id') {
-                return {
-                  in: vi.fn().mockResolvedValue({
-                    data: [{ reference_id: 'pay-old-1' }],
-                    error: null
-                  })
-                };
-              }
-              return {
-                eq: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                })
-              };
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              cashFlowInserts.push(payload);
-              return Promise.resolve({ error: null });
-            })
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'sale-2', member_id: 'm-2', paid_credit: 30000 }],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-2', nama: 'Siti Aminah', nrp: '654321' }],
-                error: null
-              })
-            })
-          };
-        }
-        return {};
-      });
-
-      const res = await syncStoreCreditPaymentsToCashFlow();
-
-      expect(res.syncedCount).toBe(1);
-      expect(cashFlowInserts).toHaveLength(1);
-      expect(cashFlowInserts[0]).toEqual(
-        expect.objectContaining({
-          direction: 'in',
-          category: 'PELUNASAN_BON_TOKO',
-          amount: 30000,
-          reference_id: 'pay-old-2',
-          created_at: '2026-11-02T10:00:00Z',
-          description: expect.stringContaining('654321 - Siti Aminah')
-        })
-      );
-      expect(cashFlowInserts[0].description).toContain('Piutang -Rp 30.000');
-      expect(cashFlowInserts[0].description).toContain('Sisa Piutang: Rp 0');
+  describe('syncUnrecordedStoreCreditPaymentsToCashFlow & formatStoreCreditCashFlowDescription', () => {
+    it('syncUnrecordedStoreCreditPaymentsToCashFlow mengembalikan syncedCount = 0 karena D1 menulis cash_flow secara atomik', async () => {
+      const res1 = await syncUnrecordedStoreCreditPaymentsToCashFlow();
+      const res2 = await syncStoreCreditPaymentsToCashFlow();
+      expect(res1).toEqual({ syncedCount: 0 });
+      expect(res2).toEqual({ syncedCount: 0 });
+      expect(apiFetch).not.toHaveBeenCalled();
     });
-  });
 
-  describe('formatStoreCreditCashFlowDescription & getOutstandingStoreCreditSummary', () => {
     it('formats explicit cash flow descriptions for Potong Gaji, Tunai Kasir, and Transfer Bank', () => {
       expect(
         formatStoreCreditCashFlowDescription({
@@ -1385,29 +536,14 @@ describe('storeCreditLedgerService', () => {
     });
 
     it('getOutstandingStoreCreditSummary returns totalOutstandingReceivable and activeDebtorsCount', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 's-1', member_id: 'm-1', paid_credit: 200000, sale_status: 'completed' },
-                  { id: 's-2', member_id: 'm-2', paid_credit: 100000, sale_status: 'completed' },
-                ],
-                error: null,
-              }),
-            }),
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'p-1', sale_id: 's-1', amount: 50000 }],
-              error: null,
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        summary: {
+          totalCreditSales: 300000,
+          totalPaid: 50000,
+          outstandingDebt: 250000,
+          activeDebtorCount: 2,
+          totalTransactions: 3,
+        },
       });
 
       const summary = await getOutstandingStoreCreditSummary();
@@ -1418,621 +554,82 @@ describe('storeCreditLedgerService', () => {
         totalRepaid: 50000,
       });
     });
-
-    it('settleStoreCredit records Piutang -Rp and remaining Sisa Piutang across partial payment and full payoff', async () => {
-      const cashFlowInserts: any[] = [];
-      let paymentSeq = 0;
-      const existingPayments: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-1', paid_credit: 100000, sale_status: 'completed', created_at: '2026-11-10' }],
-                    error: null,
-                  }),
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockImplementation(async () => ({ data: [...existingPayments], error: null })),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              paymentSeq += 1;
-              const row = { id: `pay-seq-${paymentSeq}`, ...payload };
-              existingPayments.push(row);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: row, error: null }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: { nama: 'Budi', nrp: '112233' }, error: null }),
-              }),
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-              }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              cashFlowInserts.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return {};
-      });
-
-      const res1 = await settleStoreCredit({
-        memberId: 'm-1',
-        amount: 40000,
-        paymentMethod: 'potong_gaji',
-        referenceNo: 'BYR-P1',
-      });
-      expect(res1.success).toBe(true);
-      expect(cashFlowInserts[0].description).toContain('Piutang -Rp 40.000 (Sisa Piutang: Rp 60.000)');
-
-      const res2 = await settleStoreCredit({
-        memberId: 'm-1',
-        amount: 60000,
-        paymentMethod: 'tunai',
-        referenceNo: 'BYR-P2',
-      });
-      expect(res2.success).toBe(true);
-      expect(cashFlowInserts[1].description).toContain('Piutang -Rp 60.000 (Sisa Piutang: Rp 0)');
-    });
-  });
-
-  describe('Parent Invoice Reference (Ref: INV-...) & Chronological Running Debt', () => {
-    it('mengurutkan belanja POS sebelum cicilan di hari yang sama (meski payment_date berupa YYYY-MM-DD), menghitung running_debt bertahap, dan menautkan parent_invoice_no', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'sale-hariyanto',
-                    sale_number: 'INV-1795320240356',
-                    member_id: 'm-hari',
-                    cashier_id: 'p-1',
-                    paid_credit: 90000,
-                    total_amount: 90000,
-                    payment_scheme: 'store_credit',
-                    sale_status: 'completed',
-                    created_at: '2026-11-22T04:04:00.000Z' // 11:04 WIB
-                  }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                {
-                  id: 'pay-p1',
-                  sale_id: 'sale-hariyanto',
-                  amount: 30000,
-                  payment_date: '2026-11-22', // Date-only 00:00Z = 07:00 WIB (sebelum 11:04 WIB)
-                  receipt_number: 'KWT-ANGS-237087-P1-461',
-                  notes: '[Potong Gaji] Angsuran Bon Periode 1', // Belum ada Ref: INV-...
-                  created_by: 'p-1',
-                  created_at: '2026-11-22T05:10:00.000Z'
-                },
-                {
-                  id: 'pay-p2',
-                  sale_id: 'sale-hariyanto',
-                  amount: 30000,
-                  payment_date: '2026-11-22',
-                  receipt_number: 'KWT-ANGS-237087-P2-512',
-                  notes: '[Potong Gaji] Angsuran Bon Periode 2',
-                  created_by: 'p-1',
-                  created_at: '2026-11-22T05:15:00.000Z'
-                },
-                {
-                  id: 'pay-p3',
-                  sale_id: 'sale-hariyanto',
-                  amount: 30000,
-                  payment_date: '2026-11-22',
-                  receipt_number: 'KWT-ANGS-237087-P3-699',
-                  notes: '[Potong Gaji] Angsuran Bon Periode 3',
-                  created_by: 'p-1',
-                  created_at: '2026-11-22T05:20:00.000Z'
-                }
-              ],
-              error: null
-            })
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({
-                data: [{ id: 'm-hari', nama: 'HARIYANTO', nrp: '31001234', tanggal_lahir: null }],
-                error: null
-              })
-            })
-          };
-        }
-        if (table === 'pengelola') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [{ id: 'p-1', nama: 'Admin Koperasi' }],
-              error: null
-            })
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      });
-
-      const ledger = await getStoreCreditLedger();
-
-      expect(ledger.items).toHaveLength(4);
-
-      // Baris 0: Nota Induk Belanja Bon POS
-      expect(ledger.items[0].source_type).toBe('sale');
-      expect(ledger.items[0].reference_no).toBe('INV-1795320240356');
-      expect(ledger.items[0].running_debt).toBe(90000);
-
-      // Baris 1-3: Pelunasan P1, P2, P3 bertahap 90k -> 60k -> 30k -> 0
-      expect(ledger.items[1].reference_no).toBe('KWT-ANGS-237087-P1-461');
-      expect(ledger.items[1].parent_invoice_no).toBe('INV-1795320240356');
-      expect(ledger.items[1].period_number).toBe(1);
-      expect(ledger.items[1].date).toBe('2026-11-22T05:10:00.000Z');
-      expect(ledger.items[1].running_debt).toBe(60000);
-
-      expect(ledger.items[2].reference_no).toBe('KWT-ANGS-237087-P2-512');
-      expect(ledger.items[2].parent_invoice_no).toBe('INV-1795320240356');
-      expect(ledger.items[2].period_number).toBe(2);
-      expect(ledger.items[2].running_debt).toBe(30000);
-
-      expect(ledger.items[3].reference_no).toBe('KWT-ANGS-237087-P3-699');
-      expect(ledger.items[3].parent_invoice_no).toBe('INV-1795320240356');
-      expect(ledger.items[3].period_number).toBe(3);
-      expect(ledger.items[3].running_debt).toBe(0);
-    });
-
-    it('settleStoreCredit menyematkan | Ref: INV-... pada kolom notes saat sale_number tersedia', async () => {
-      const insertedPayloads: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [
-                      {
-                        id: 'sale-ref-1',
-                        sale_number: 'INV-1795320240356',
-                        paid_credit: 90000,
-                        sale_status: 'completed',
-                        created_at: '2026-11-22T04:04:00Z'
-                      }
-                    ],
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null })
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedPayloads.push(payload);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'pay-ref-1' }, error: null })
-                })
-              };
-            })
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-              })
-            }),
-            insert: vi.fn().mockResolvedValue({ error: null })
-          };
-        }
-        return {};
-      });
-
-      const res = await settleStoreCredit({
-        memberId: 'm-hari',
-        amount: 30000,
-        paymentMethod: 'potong_gaji',
-        referenceNo: 'KWT-ANGS-111-P1-123',
-        notes: 'Angsuran Bon Periode Ke-1'
-      });
-
-      expect(res.success).toBe(true);
-      expect(insertedPayloads).toHaveLength(1);
-      expect(insertedPayloads[0].notes).toBe(
-        '[Potong Gaji] Angsuran Bon Periode Ke-1 | Ref: INV-1795320240356'
-      );
-    });
-
-    it('payStoreCreditSchedule membukukan transaction_date akhir bulan periode terbayar (Jan 2026 -> 2026-01-31) ke payments, schedules, dan cash_flow', async () => {
-      const insertedPayments: any[] = [];
-      const updatedSchedules: any[] = [];
-      const insertedCashFlows: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockImplementation((cols: string) => {
-              if (cols === '*') {
-                return {
-                  eq: vi.fn().mockReturnValue({
-                    single: vi.fn().mockResolvedValue({
-                      data: {
-                        id: 'sch-jan-1',
-                        plan_id: 'plan-jan-1',
-                        period_number: 1,
-                        due_year: 2026,
-                        due_month: 1,
-                        due_date: '2026-01-15',
-                        target_amount: 100000,
-                        paid_amount: 0,
-                        status: 'unpaid',
-                      },
-                      error: null,
-                    }),
-                  }),
-                };
-              }
-              return {
-                eq: vi.fn().mockResolvedValue({
-                  data: [{ id: 'sch-jan-1', status: 'paid' }],
-                  error: null,
-                }),
-              };
-            }),
-            update: vi.fn().mockImplementation((payload: any) => {
-              updatedSchedules.push(payload);
-              return { eq: vi.fn().mockResolvedValue({ data: null, error: null }) };
-            }),
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'plan-jan-1', member_id: 'm-jan', status: 'active' },
-                  error: null,
-                }),
-              }),
-            }),
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue({ data: null, error: null }),
-            }),
-          };
-        }
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'sale-jan-bon', sale_number: 'POS2601-0001', paid_credit: 100000, sale_status: 'completed' }],
-                    error: null,
-                  }),
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'anggota') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({
-                  data: { id: 'm-jan', nama: 'Anggota Jan', nrp: '1001' },
-                  error: null,
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null }),
-              ilike: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedPayments.push(payload);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'pay-jan-1' }, error: null }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-              }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedCashFlows.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return {};
-      });
-
-      const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-jan-1',
-        amount: 100000,
-        paymentMethod: 'potong_gaji',
-        receiptNo: 'KB2601-0001',
-      });
-
-      expect(res.success).toBe(true);
-      expect(insertedPayments[0]).toMatchObject({
-        payment_date: '2026-01-31',
-        transaction_date: '2026-01-31',
-        period_year: 2026,
-        period_month: 1,
-      });
-      expect(updatedSchedules[0]).toMatchObject({
-        status: 'paid',
-        transaction_date: '2026-01-31',
-        period_year: 2026,
-        period_month: 1,
-      });
-      expect(insertedCashFlows[0]).toMatchObject({
-        category: 'PELUNASAN_BON_TOKO',
-        direction: 'in',
-        amount: 100000,
-        transaction_date: '2026-01-31',
-      });
-    });
   });
 
   describe('getActiveStoreCreditByMember & applyStoreCreditShuOffset', () => {
-    it('mengembalikan sisa piutang bon toko aktif per member_id', async () => {
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              gt: vi.fn().mockResolvedValue({
-                data: [
-                  { id: 's-1', member_id: 'm-1', paid_credit: 18000, sale_status: 'completed', created_at: '2026-11-10T08:00:00Z' },
-                  { id: 's-2', member_id: 'm-2', paid_credit: 50000, sale_status: 'completed', created_at: '2026-11-12T08:00:00Z' },
-                ],
-                error: null,
-              }),
-            }),
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockResolvedValue({
-              data: [
-                { id: 'p-1', sale_id: 's-2', amount: 50000, payment_date: '2026-11-20' },
-              ],
-              error: null,
-            }),
-          };
-        }
-        return {};
+    it('mengembalikan sisa piutang bon toko aktif per member_id hingga tanggal asOfDate', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        ledger: [
+          { member_id: 'm-1', debit: 18000, credit: 0 },
+          { member_id: 'm-2', debit: 50000, credit: 0 },
+          { member_id: 'm-2', debit: 0, credit: 50000 },
+        ],
       });
 
       const activeMap = await getActiveStoreCreditByMember('2026-12-31');
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit?end_date=2026-12-31', {
+        method: 'GET',
+      });
       expect(activeMap).toEqual({ 'm-1': 18000 });
     });
 
-    it('melunasi tagihan dan jadwal bon toko secara FIFO tanpa menulis kas masuk ke cash_flow', async () => {
-      const insertedPayments: any[] = [];
-      const insertedCashFlow: any[] = [];
-      const updatedSchedules: any[] = [];
-      const updatedPlans: any[] = [];
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'sales') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                gt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [
-                      {
-                        id: 'sale-bon-1',
-                        sale_number: 'INV-20261110-01',
-                        paid_credit: 18000,
-                        sale_status: 'completed',
-                        created_at: '2026-11-10T08:00:00Z',
-                      },
-                    ],
-                    error: null,
-                  }),
-                }),
-              }),
-            }),
-          };
-        }
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null }),
-              ilike: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedPayments.push(payload);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({ data: { id: 'pay-shu-1' }, error: null }),
-                }),
-              };
-            }),
-          };
-        }
-        if (table === 'store_credit_installment_plans') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockReturnValue({
-                  order: vi.fn().mockResolvedValue({
-                    data: [{ id: 'plan-1', status: 'active' }],
-                    error: null,
-                  }),
-                }),
-              }),
-            }),
-            update: vi.fn().mockImplementation((payload: any) => ({
-              eq: vi.fn().mockImplementation(() => {
-                updatedPlans.push(payload);
-                return Promise.resolve({ error: null });
-              }),
-            })),
-          };
-        }
-        if (table === 'store_credit_schedules') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 'sch-1',
-                      plan_id: 'plan-1',
-                      member_id: 'm-1',
-                      period_number: 1,
-                      target_amount: 18000,
-                      paid_amount: 0,
-                      status: 'unpaid',
-                    },
-                  ],
-                  error: null,
-                }),
-              }),
-            }),
-            update: vi.fn().mockImplementation((payload: any) => ({
-              eq: vi.fn().mockImplementation(() => {
-                updatedSchedules.push(payload);
-                return Promise.resolve({ error: null });
-              }),
-            })),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedCashFlow.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return {};
+    it('melunasi tagihan bon toko via kompensasi_potong_shu pada /api/store-credit/payments dan mengembalikan agregat sukses', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        payments: [{ id: 'pay-shu-1', amount: 18000 }],
       });
 
       const res = await applyStoreCreditShuOffset(
-        [{ memberId: 'm-1', amount: 18000 }],
+        [
+          { memberId: 'm-1', amount: 18000 },
+          { memberId: 'm-zero', amount: 0 },
+        ],
         '2026-12-31',
         2026
       );
 
-      expect(res.errors).toEqual([]);
-      expect(res.settledMembersCount).toBe(1);
-      expect(res.totalOffsetAmount).toBe(18000);
-      expect(res.settledSchedulesCount).toBe(1);
-      expect(insertedPayments).toHaveLength(1);
-      expect(insertedPayments[0]).toMatchObject({
-        sale_id: 'sale-bon-1',
-        amount: 18000,
-        payment_date: '2026-12-31',
-        transaction_date: '2026-12-31',
-        period_year: 2026,
-        period_month: 12,
+      expect(res).toEqual({
+        settledMembersCount: 1,
+        totalOffsetAmount: 18000,
+        settledSchedulesCount: 1,
+        errors: [],
       });
-      expect(insertedPayments[0].notes).toContain('[Kompensasi Potong SHU]');
-      expect(isShuOffsetStoreCreditPayment(insertedPayments[0])).toBe(true);
-      expect(updatedSchedules[0]).toMatchObject({
-        paid_amount: 18000,
-        status: 'paid',
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'settle',
+          member_id: 'm-1',
+          amount: 18000,
+          payment_method: 'kompensasi_potong_shu',
+          notes: 'Kompensasi Potong SHU Tahun Buku 2026',
+          transaction_date: '2026-12-31',
+          period_year: 2026,
+          period_month: 12,
+        }),
       });
-      expect(updatedPlans[0]).toMatchObject({ status: 'paid_off' });
-      expect(insertedCashFlow).toHaveLength(0);
     });
 
-    it('syncUnrecordedStoreCreditPaymentsToCashFlow melewati pembayaran Kompensasi Potong SHU agar tidak terjadi duplikasi kas masuk', async () => {
-      const insertedCashFlow: any[] = [];
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'store_credit_payments') {
-          return {
-            select: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'pay-shu-offset',
-                    sale_id: 's-1',
-                    amount: 18000,
-                    payment_date: '2026-12-31',
-                    notes: '[Kompensasi Potong SHU] Kompensasi Potong SHU Tahun Buku 2026',
-                    created_at: '2026-12-31T23:59:00.000Z',
-                  },
-                ],
-                error: null,
-              }),
-            }),
-          };
-        }
-        if (table === 'cash_flow') {
-          return {
-            select: vi.fn().mockReturnValue({
-              in: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedCashFlow.push(payload);
-              return Promise.resolve({ error: null });
-            }),
-          };
-        }
-        return { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
-      });
+    it('menangkap kegagalan kompensasi per anggota ke dalam array errors tanpa menghentikan batch berikutnya', async () => {
+      vi.mocked(apiFetch)
+        .mockRejectedValueOnce(new Error('Saldo bon tidak ditemukan'))
+        .mockResolvedValueOnce({ success: true, payments: [{ id: 'pay-shu-2' }] });
 
-      const syncRes = await syncUnrecordedStoreCreditPaymentsToCashFlow();
-      expect(syncRes.syncedCount).toBe(0);
-      expect(insertedCashFlow).toHaveLength(0);
+      const res = await applyStoreCreditShuOffset(
+        [
+          { memberId: 'm-fail', amount: 25000 },
+          { memberId: 'm-ok', amount: 30000 },
+        ],
+        '2026-12-31',
+        2026
+      );
+
+      expect(res.settledMembersCount).toBe(1);
+      expect(res.totalOffsetAmount).toBe(30000);
+      expect(res.settledSchedulesCount).toBe(1);
+      expect(res.errors).toEqual([
+        'Gagal memproses kompensasi bon anggota m-fail: Saldo bon tidak ditemukan',
+      ]);
     });
   });
 });
-
-
