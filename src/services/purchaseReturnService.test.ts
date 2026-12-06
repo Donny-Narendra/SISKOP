@@ -11,32 +11,29 @@ import {
   generateNextReturnNumber,
   isValidUUID,
   resetPurchaseReturnMockState,
-  setMockSuppliers,
-  getMockSuppliers,
   setMockReturnProducts,
   getMockReturnProducts,
   setMockReturns,
-  getMockReturns,
   CreatePurchaseReturnPayload,
   Supplier,
-  shouldFallback
+  shouldFallback,
 } from './purchaseReturnService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    rpc: vi.fn(),
-    from: vi.fn()
-  }
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
-vi.mock('./auditService', () => ({
-  insertAuditLog: vi.fn().mockResolvedValue({ data: [{ id: 'mock-audit-123' }], error: null })
-}));
+const mockedApiFetch = vi.mocked(apiFetch);
+
+function makeApiError(status: number, message: string) {
+  return Object.assign(new Error(message), { name: 'ApiError', status });
+}
 
 describe('purchaseReturnService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedApiFetch.mockReset();
     resetPurchaseReturnMockState();
   });
 
@@ -54,42 +51,50 @@ describe('purchaseReturnService', () => {
       expect(returnNumber).toMatch(/^RB2610-\d{4}$/);
     });
 
-    it('should return RB2611-0002 from generateNextReturnNumber when RB2611-0001 exists', async () => {
-      const ilikeMock = vi.fn().mockResolvedValue({
-        data: [{ return_number: 'RB2611-0001' }],
-        error: null
-      });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'purchase_returns') {
-          return {
-            select: vi.fn().mockReturnValue({
-              ilike: ilikeMock
-            })
-          };
-        }
-        return undefined;
+    it('should return RB2611-0002 from generateNextReturnNumber via /api/registers/next', async () => {
+      mockedApiFetch.mockResolvedValueOnce({
+        code: 'RB2611-0002',
+        prefix: 'RB2611-',
+        sequence: 2,
       });
 
       const nextNumber = await generateNextReturnNumber('2026-11-14');
       expect(nextNumber).toBe('RB2611-0002');
-      expect(ilikeMock).toHaveBeenCalledWith('return_number', 'RB2611-%');
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      const calledUrl = mockedApiFetch.mock.calls[0][0];
+      expect(calledUrl).toContain('/api/registers/next?');
+      expect(calledUrl).toContain('table=purchase_returns');
+      expect(calledUrl).toContain('column=return_number');
+      expect(calledUrl).toContain('prefix=RB');
+      expect(calledUrl).toContain('date=2026-11-14');
     });
 
-    it('should use highest sequence number when gaps exist in generateNextReturnNumber', async () => {
-      const ilikeMock = vi.fn().mockResolvedValue({
-        data: [
-          { return_number: 'RB2611-0001' },
-          { return_number: 'RB2611-0004' }
-        ],
-        error: null
-      });
-
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          ilike: ilikeMock
-        })
-      });
+    it('should fallback to highest sequence number from mockReturns when /api/registers/next is offline', async () => {
+      mockedApiFetch.mockResolvedValueOnce(undefined as any);
+      setMockReturns([
+        {
+          id: 'r1',
+          return_number: 'RB2611-0001',
+          return_date: '2026-11-01',
+          supplier_name: 'PT A',
+          return_type: 'PIUTANG_PENGGANTIAN',
+          claim_status: 'MENUNGGU_PENGGANTIAN',
+          total_amount: 10000,
+          created_at: '2026-11-01T00:00:00Z',
+          updated_at: '2026-11-01T00:00:00Z',
+        },
+        {
+          id: 'r2',
+          return_number: 'RB2611-0004',
+          return_date: '2026-11-05',
+          supplier_name: 'PT B',
+          return_type: 'PIUTANG_PENGGANTIAN',
+          claim_status: 'MENUNGGU_PENGGANTIAN',
+          total_amount: 20000,
+          created_at: '2026-11-05T00:00:00Z',
+          updated_at: '2026-11-05T00:00:00Z',
+        },
+      ]);
 
       const nextNumber = await generateNextReturnNumber('2026-11-14');
       expect(nextNumber).toBe('RB2611-0005');
@@ -97,39 +102,38 @@ describe('purchaseReturnService', () => {
   });
 
   describe('getSuppliers', () => {
-    it('should return fallback suppliers list when database is offline or not configured', async () => {
-      (supabase.from as any).mockReturnValue(undefined);
+    it('should return fallback suppliers list when API is offline or unmocked', async () => {
+      mockedApiFetch.mockResolvedValueOnce(undefined as any);
 
       const suppliers = await getSuppliers();
       expect(suppliers.length).toBeGreaterThan(0);
       expect(suppliers[0].name).toContain('Indofood');
     });
 
-    it('should return suppliers from database when available', async () => {
+    it('should return suppliers from GET /api/suppliers when available', async () => {
       const dbSuppliers: Supplier[] = [
-        { id: 'sup-db-1', name: 'PT Sumber Alfaria', phone: '021-123456', address: 'Tangerang' }
+        { id: 'sup-db-1', name: 'PT Sumber Alfaria', phone: '021-123456', address: 'Tangerang' },
       ];
 
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: dbSuppliers, error: null })
-        })
-      });
+      mockedApiFetch.mockResolvedValueOnce({ suppliers: dbSuppliers });
 
       const suppliers = await getSuppliers();
       expect(suppliers).toEqual(dbSuppliers);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/suppliers', { method: 'GET' });
     });
 
-    it('should fallback if database query returns error with fallback code', async () => {
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: null, error: { code: '42P01', message: 'relation does not exist' } })
-        })
-      });
+    it('should fallback if API call throws a network error', async () => {
+      mockedApiFetch.mockRejectedValueOnce(new Error('Failed to fetch'));
 
       const suppliers = await getSuppliers();
       expect(suppliers.length).toBeGreaterThan(0);
       expect(suppliers[0].name).toContain('Indofood');
+    });
+
+    it('should rethrow ApiError (401/403) without falling back', async () => {
+      mockedApiFetch.mockRejectedValueOnce(makeApiError(401, 'Unauthorized'));
+
+      await expect(getSuppliers()).rejects.toThrow('Unauthorized');
     });
   });
 
@@ -141,9 +145,7 @@ describe('purchaseReturnService', () => {
       supplier_name: 'PT Indofood Sukses Makmur',
       original_invoice_number: 'INV-2026-001',
       return_type: 'PIUTANG_PENGGANTIAN',
-      items: [
-        { product_id: 'prod-1', qty: 2, cost_per_unit: 70000, reason: 'Kemasan rusak' }
-      ]
+      items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000, reason: 'Kemasan rusak' }],
     };
 
     it('should throw an error if supplier_name is empty', async () => {
@@ -168,7 +170,7 @@ describe('purchaseReturnService', () => {
       await expect(
         createPurchaseReturn({
           ...validPayload,
-          items: [{ product_id: '', qty: 1, cost_per_unit: 10000 }]
+          items: [{ product_id: '', qty: 1, cost_per_unit: 10000 }],
         })
       ).rejects.toThrow('Setiap item retur harus memiliki ID produk.');
     });
@@ -177,14 +179,14 @@ describe('purchaseReturnService', () => {
       await expect(
         createPurchaseReturn({
           ...validPayload,
-          items: [{ product_id: 'prod-1', qty: 0, cost_per_unit: 10000 }]
+          items: [{ product_id: 'prod-1', qty: 0, cost_per_unit: 10000 }],
         })
       ).rejects.toThrow('Kuantitas item retur harus lebih besar dari 0.');
 
       await expect(
         createPurchaseReturn({
           ...validPayload,
-          items: [{ product_id: 'prod-1', qty: -5, cost_per_unit: 10000 }]
+          items: [{ product_id: 'prod-1', qty: -5, cost_per_unit: 10000 }],
         })
       ).rejects.toThrow('Kuantitas item retur harus lebih besar dari 0.');
     });
@@ -193,41 +195,112 @@ describe('purchaseReturnService', () => {
       await expect(
         createPurchaseReturn({
           ...validPayload,
-          items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: -100 }]
+          items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: -100 }],
         })
       ).rejects.toThrow('Biaya/harga beli per unit tidak boleh negatif.');
     });
   });
 
-  describe('createPurchaseReturn - Business Logic & Stock Deduction', () => {
+  describe('createPurchaseReturn - D1 API & In-Memory Stock Deduction', () => {
     beforeEach(() => {
-      (supabase.from as any).mockReturnValue(undefined);
       setMockReturnProducts([
         { id: 'prod-1', name: 'Beras Premium 5kg', sku: 'BRS-01', stock: 10, buy_price: 70000 },
-        { id: 'prod-2', name: 'Minyak Goreng 2L', sku: 'MYK-02', stock: 5, buy_price: 30000 }
+        { id: 'prod-2', name: 'Minyak Goreng 2L', sku: 'MYK-02', stock: 5, buy_price: 30000 },
       ]);
     });
 
-    it('should reject return creation if requested qty exceeds current warehouse stock', async () => {
+    it('should call POST /api/purchase-returns and return formatted record when API succeeds', async () => {
+      mockedApiFetch
+        .mockResolvedValueOnce({ code: 'RB2611-0001' })
+        .mockResolvedValueOnce({
+          success: true,
+          data: {
+            id: 'ret-d1-1',
+            return_number: 'RB2611-0001',
+            return_date: '2026-11-14',
+            supplier_id: 'sup-1',
+            supplier_name: 'PT Indofood Sukses Makmur',
+            return_type: 'PIUTANG_PENGGANTIAN',
+            claim_status: 'MENUNGGU_PENGGANTIAN',
+            total_amount: 140000,
+            created_at: '2026-11-14T10:00:00Z',
+            updated_at: '2026-11-14T10:00:00Z',
+            items: [
+              {
+                id: 'item-1',
+                return_id: 'ret-d1-1',
+                product_id: 'prod-1',
+                product_name: 'Beras Premium 5kg',
+                sku: 'BRS-01',
+                qty: 2,
+                cost_per_unit: 70000,
+                subtotal: 140000,
+              },
+            ],
+          },
+        });
+
+      const result = await createPurchaseReturn(
+        {
+          return_date: '2026-11-14',
+          supplier_id: 'sup-1',
+          supplier_name: 'PT Indofood Sukses Makmur',
+          return_type: 'PIUTANG_PENGGANTIAN',
+          items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000 }],
+        },
+        'user-1',
+        'Admin SIMKOP'
+      );
+
+      expect(result.id).toBe('ret-d1-1');
+      expect(result.return_number).toBe('RB2611-0001');
+      expect(result.claim_status).toBe('MENUNGGU_PENGGANTIAN');
+      expect(result.items?.[0].product_name).toBe('Beras Premium 5kg');
+      expect(mockedApiFetch).toHaveBeenNthCalledWith(
+        2,
+        '/api/purchase-returns',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+
+    it('should propagate insufficient stock error from API without in-memory fallback', async () => {
+      mockedApiFetch.mockRejectedValueOnce(
+        makeApiError(
+          409,
+          'Stok produk "Beras Premium 5kg" tidak mencukupi untuk diretur. Stok saat ini: 2, kuantitas retur: 5'
+        )
+      );
+
+      await expect(
+        createPurchaseReturn({
+          return_number: 'RB2611-0009',
+          return_date: '2026-11-14',
+          supplier_name: 'PT Indofood',
+          return_type: 'PIUTANG_PENGGANTIAN',
+          items: [{ product_id: 'prod-1', qty: 5, cost_per_unit: 70000 }],
+        })
+      ).rejects.toThrow('Stok produk "Beras Premium 5kg" tidak mencukupi untuk diretur.');
+    });
+
+    it('should reject return creation in mock fallback if requested qty exceeds current warehouse stock', async () => {
       const payload: CreatePurchaseReturnPayload = {
         return_date: '2026-10-30',
         supplier_name: 'PT Indofood Sukses Makmur',
         return_type: 'PIUTANG_PENGGANTIAN',
         items: [
-          { product_id: 'prod-1', qty: 15, cost_per_unit: 70000, reason: 'Cacat produksi' }
-        ]
+          { product_id: 'prod-1', qty: 15, cost_per_unit: 70000, reason: 'Cacat produksi' },
+        ],
       };
 
       await expect(createPurchaseReturn(payload)).rejects.toThrow(
         'Stok produk "Beras Premium 5kg" tidak mencukupi untuk diretur. Stok saat ini: 10, kuantitas retur: 15'
       );
 
-      // Pastikan stok tidak berkurang jika validasi gagal
       const products = getMockReturnProducts();
-      expect(products.find(p => p.id === 'prod-1')?.stock).toBe(10);
+      expect(products.find((p) => p.id === 'prod-1')?.stock).toBe(10);
     });
 
-    it('should successfully create return with PIUTANG_PENGGANTIAN and deduct physical stock', async () => {
+    it('should successfully create return with PIUTANG_PENGGANTIAN and deduct physical stock in fallback mode', async () => {
       const payload: CreatePurchaseReturnPayload = {
         return_date: '2026-10-30',
         supplier_name: 'PT Indofood Sukses Makmur',
@@ -235,8 +308,8 @@ describe('purchaseReturnService', () => {
         return_type: 'PIUTANG_PENGGANTIAN',
         notes: 'Retur 3 karung beras bocor kemasan',
         items: [
-          { product_id: 'prod-1', qty: 3, cost_per_unit: 70000, reason: 'Bocor kemasan' }
-        ]
+          { product_id: 'prod-1', qty: 3, cost_per_unit: 70000, reason: 'Bocor kemasan' },
+        ],
       };
 
       const result = await createPurchaseReturn(payload, 'user-1', 'Admin Budi');
@@ -249,9 +322,8 @@ describe('purchaseReturnService', () => {
       expect(result.items?.length).toBe(1);
       expect(result.items?.[0].subtotal).toBe(210000);
 
-      // Verifikasi stok fisik berkurang dari 10 menjadi 7
       const products = getMockReturnProducts();
-      expect(products.find(p => p.id === 'prod-1')?.stock).toBe(7);
+      expect(products.find((p) => p.id === 'prod-1')?.stock).toBe(7);
     });
 
     it('should set claim_status to HAPUS_BUKU when return_type is BARANG_RUSAK', async () => {
@@ -259,9 +331,7 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'Wings Food',
         return_type: 'BARANG_RUSAK',
-        items: [
-          { product_id: 'prod-2', qty: 2, cost_per_unit: 30000, reason: 'Barang basi' }
-        ]
+        items: [{ product_id: 'prod-2', qty: 2, cost_per_unit: 30000, reason: 'Barang basi' }],
       };
 
       const result = await createPurchaseReturn(payload);
@@ -271,151 +341,108 @@ describe('purchaseReturnService', () => {
       expect(result.total_amount).toBe(60000);
 
       const products = getMockReturnProducts();
-      expect(products.find(p => p.id === 'prod-2')?.stock).toBe(3);
+      expect(products.find((p) => p.id === 'prod-2')?.stock).toBe(3);
     });
   });
 
-  describe('createPurchaseReturn - Duplicate Key (23505) Auto-Retry', () => {
-    it('should automatically retry with RB2611-0002 and succeed when first insert returns 23505', async () => {
-      const insertedPayloads: any[] = [];
-      let insertAttempt = 0;
-
-      const returnInsertSingleMock = vi.fn().mockImplementation(async () => {
-        insertAttempt++;
-        if (insertAttempt === 1) {
-          return {
-            data: null,
-            error: {
-              code: '23505',
-              message: 'duplicate key value violates unique constraint "purchase_returns_return_number_key"'
-            }
-          };
-        }
-        return {
-          data: {
-            id: 'ret-uuid-2',
-            return_number: insertedPayloads[insertAttempt - 1].return_number,
-            return_date: '2026-11-14',
-            supplier_name: 'PT Indofood Sukses Makmur',
-            return_type: 'PIUTANG_PENGGANTIAN',
-            claim_status: 'MENUNGGU_PENGGANTIAN',
-            total_amount: 140000
-          },
-          error: null
-        };
-      });
-
-      const returnSelectIlikeMock = vi.fn().mockResolvedValue({
-        data: [{ return_number: 'RB2611-0001' }],
-        error: null
-      });
-
-      const productUpdateEqMock = vi.fn().mockResolvedValue({ data: null, error: null });
-      const productUpdateMock = vi.fn().mockReturnValue({ eq: productUpdateEqMock });
-
-      (supabase.from as any).mockImplementation((table: string) => {
-        if (table === 'purchase_returns') {
-          return {
-            select: vi.fn().mockReturnValue({
-              ilike: returnSelectIlikeMock
-            }),
-            insert: vi.fn().mockImplementation((payload: any) => {
-              insertedPayloads.push(payload);
-              return {
-                select: vi.fn().mockReturnValue({
-                  single: returnInsertSingleMock
-                })
-              };
-            })
-          };
-        }
-        if (table === 'products') {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: { id: 'prod-1', name: 'Beras Premium 5kg', stock: 10 },
-                  error: null
-                })
-              })
-            }),
-            update: productUpdateMock
-          };
-        }
-        if (table === 'purchase_return_items') {
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'item-uuid-1',
-                    return_id: 'ret-uuid-2',
-                    product_id: 'prod-1',
-                    qty: 2,
-                    cost_per_unit: 70000,
-                    subtotal: 140000
-                  }
-                ],
-                error: null
-              })
-            })
-          };
-        }
-        return undefined;
-      });
-
-      const result = await createPurchaseReturn(
-        {
-          return_number: 'RB2611-0001',
-          return_date: '2026-11-14',
-          supplier_name: 'PT Indofood Sukses Makmur',
-          return_type: 'PIUTANG_PENGGANTIAN',
-          items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000 }]
-        },
-        'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-        'Admin SIMKOP'
-      );
-
-      expect(insertAttempt).toBe(2);
-      expect(insertedPayloads[0].return_number).toBe('RB2611-0001');
-      expect(insertedPayloads[1].return_number).toBe('RB2611-0002');
-      expect(result.return_number).toBe('RB2611-0002');
-      expect(productUpdateMock).toHaveBeenCalledTimes(1);
-      expect(productUpdateMock).toHaveBeenCalledWith(
-        expect.objectContaining({ stock: 8 })
-      );
-    });
-  });
-
-  describe('completeReturnClaim - Stock Restock & State Mutation', () => {
+  describe('completeReturnClaim - D1 Endpoint, Double-Claim Guard & Stock Restock', () => {
     beforeEach(() => {
-      (supabase.from as any).mockReturnValue(undefined);
-      (supabase.rpc as any).mockReturnValue(undefined);
-
       setMockReturnProducts([
         { id: 'prod-1', name: 'Beras Premium 5kg', sku: 'BRS-01', stock: 7, buy_price: 70000 },
-        { id: 'prod-2', name: 'Minyak Goreng 2L', sku: 'MYK-02', stock: 3, buy_price: 30000 }
+        { id: 'prod-2', name: 'Minyak Goreng 2L', sku: 'MYK-02', stock: 3, buy_price: 30000 },
       ]);
     });
 
     it('should throw an error if returnId is empty or whitespace', async () => {
       await expect(completeReturnClaim('')).rejects.toThrow('ID retur pembelian harus disertakan.');
-      await expect(completeReturnClaim('   ')).rejects.toThrow('ID retur pembelian harus disertakan.');
+      await expect(completeReturnClaim('   ')).rejects.toThrow(
+        'ID retur pembelian harus disertakan.'
+      );
     });
 
-    it('should throw an error if return record is not found', async () => {
+    it('should call POST /api/purchase-returns/:id/complete and return result directly when API succeeds', async () => {
+      const returnId = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
+      const mockApiResult = {
+        success: true,
+        return_id: returnId,
+        claim_status: 'SELESAI_DIGANTI' as const,
+        items_restocked: 2,
+        total_restocked_qty: 5,
+        completed_at: new Date().toISOString(),
+      };
+
+      mockedApiFetch.mockResolvedValueOnce(mockApiResult);
+
+      const res = await completeReturnClaim(
+        returnId,
+        'f47ac10b-58cc-4372-a567-0e02b2c3d480',
+        'Diterima dari supplier'
+      );
+
+      expect(res).toEqual(mockApiResult);
+      expect(mockedApiFetch).toHaveBeenCalledWith(
+        `/api/purchase-returns/${returnId}/complete`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            user_id: 'f47ac10b-58cc-4372-a567-0e02b2c3d480',
+            notes: 'Diterima dari supplier',
+          }),
+        }
+      );
+    });
+
+    it('should throw business validation error without fallback when API rejects duplicate claim (409)', async () => {
+      mockedApiFetch.mockRejectedValueOnce(
+        makeApiError(
+          409,
+          'Status klaim retur bukan MENUNGGU_PENGGANTIAN (status saat ini: SELESAI_DIGANTI). Klaim sudah diproses sebelumnya.'
+        )
+      );
+
+      await expect(
+        completeReturnClaim('f47ac10b-58cc-4372-a567-0e02b2c3d479')
+      ).rejects.toThrow('Status klaim retur bukan MENUNGGU_PENGGANTIAN');
+    });
+
+    it('should work identically via service object method or destructured function', async () => {
+      const returnId = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
+      const mockApiResult = {
+        success: true,
+        return_id: returnId,
+        claim_status: 'SELESAI_DIGANTI' as const,
+        items_restocked: 1,
+        total_restocked_qty: 2,
+        completed_at: new Date().toISOString(),
+      };
+
+      mockedApiFetch.mockResolvedValue(mockApiResult);
+
+      const viaService = await purchaseReturnService.completeReturnClaim(
+        returnId,
+        undefined,
+        'Via service'
+      );
+      expect(viaService).toEqual(mockApiResult);
+
+      const { completeReturnClaim: destructuredFn } = purchaseReturnService;
+      const viaDestructuring = await destructuredFn(returnId, undefined, 'Via destructuring');
+      expect(viaDestructuring).toEqual(mockApiResult);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should throw an error if return record is not found in mock fallback', async () => {
       await expect(completeReturnClaim('non-existent-id')).rejects.toThrow(
         'Data retur pembelian dengan ID non-existent-id tidak ditemukan.'
       );
     });
 
     it('should reject claim completion if return_type is not PIUTANG_PENGGANTIAN', async () => {
-      // Buat retur bertipe BARANG_RUSAK
       const ret = await createPurchaseReturn({
         return_date: '2026-10-30',
         supplier_name: 'Wings Food',
         return_type: 'BARANG_RUSAK',
-        items: [{ product_id: 'prod-2', qty: 1, cost_per_unit: 30000 }]
+        items: [{ product_id: 'prod-2', qty: 1, cost_per_unit: 30000 }],
       });
 
       await expect(completeReturnClaim(ret.id)).rejects.toThrow(
@@ -423,19 +450,16 @@ describe('purchaseReturnService', () => {
       );
     });
 
-    it('should successfully complete claim: update claim_status to SELESAI_DIGANTI and restock products', async () => {
-      // 1. Buat retur penggantian 3 unit prod-1
+    it('should successfully complete claim in fallback mode: update claim_status to SELESAI_DIGANTI and restock products', async () => {
       const ret = await createPurchaseReturn({
         return_date: '2026-10-30',
         supplier_name: 'PT Indofood Sukses Makmur',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 3, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 3, cost_per_unit: 70000 }],
       });
 
-      // Stok awal 7 berkurang 3 menjadi 4 saat retur dibuat
-      expect(getMockReturnProducts().find(p => p.id === 'prod-1')?.stock).toBe(4);
+      expect(getMockReturnProducts().find((p) => p.id === 'prod-1')?.stock).toBe(4);
 
-      // 2. Selesaikan klaim penggantian (supplier mengirim barang pengganti baru)
       const claimResult = await completeReturnClaim(
         ret.id,
         'user-uuid-1',
@@ -448,10 +472,8 @@ describe('purchaseReturnService', () => {
       expect(claimResult.total_restocked_qty).toBe(3);
       expect(claimResult.completed_at).toBeDefined();
 
-      // 3. Verifikasi stok bertambah kembali (restocked) dari 4 menjadi 7
-      expect(getMockReturnProducts().find(p => p.id === 'prod-1')?.stock).toBe(7);
+      expect(getMockReturnProducts().find((p) => p.id === 'prod-1')?.stock).toBe(7);
 
-      // 4. Verifikasi detail retur statusnya menjadi SELESAI_DIGANTI dan ada replacement_received_at
       const updatedDetail = await getPurchaseReturnDetail(ret.id);
       expect(updatedDetail?.claim_status).toBe('SELESAI_DIGANTI');
       expect(updatedDetail?.replacement_received_at).toBeDefined();
@@ -462,132 +484,68 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'PT Indofood',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000 }],
       });
 
-      // Selesaikan klaim pertama kali
       await completeReturnClaim(ret.id);
 
-      // Upaya penyelesaian kedua kali harus ditolak
       await expect(completeReturnClaim(ret.id)).rejects.toThrow(
         'Status klaim retur bukan MENUNGGU_PENGGANTIAN (status saat ini: SELESAI_DIGANTI). Klaim sudah diproses sebelumnya.'
       );
     });
   });
 
-  describe('completeReturnClaim - RPC Handling & Error Passthrough', () => {
-    it('should return RPC result directly when RPC execution succeeds', async () => {
-      const mockRpcResult = {
-        success: true,
-        return_id: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-        claim_status: 'SELESAI_DIGANTI',
-        items_restocked: 2,
-        total_restocked_qty: 5,
-        completed_at: new Date().toISOString()
-      };
-
-      (supabase.rpc as any).mockResolvedValue({
-        data: mockRpcResult,
-        error: null
-      });
-
-      const res = await completeReturnClaim(
-        'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-        'f47ac10b-58cc-4372-a567-0e02b2c3d480',
-        'Diterima RPC'
-      );
-
-      expect(res).toEqual(mockRpcResult);
-      expect(supabase.rpc).toHaveBeenCalledWith('complete_return_claim', {
-        p_return_id: 'f47ac10b-58cc-4372-a567-0e02b2c3d479',
-        p_user_id: 'f47ac10b-58cc-4372-a567-0e02b2c3d480',
-        p_notes: 'Diterima RPC'
-      });
-    });
-
-    it('should throw business validation error without fallback when RPC raises exception', async () => {
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: {
-          code: 'P0001',
-          message: 'Status klaim retur bukan MENUNGGU_PENGGANTIAN (status saat ini: SELESAI_DIGANTI). Klaim sudah diproses sebelumnya.'
-        }
-      });
-
-      await expect(
-        completeReturnClaim('f47ac10b-58cc-4372-a567-0e02b2c3d479')
-      ).rejects.toThrow('Status klaim retur bukan MENUNGGU_PENGGANTIAN');
-    });
-
-    it('should fallback gracefully if RPC function is missing (code 42883)', async () => {
-      // Sediakan mock data in-memory
-      const ret = await createPurchaseReturn({
-        return_date: '2026-10-30',
-        supplier_name: 'PT Indofood',
-        return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
-      });
-
-      (supabase.rpc as any).mockResolvedValue({
-        data: null,
-        error: {
-          code: '42883',
-          message: 'could not find the function complete_return_claim'
-        }
-      });
-
-      const result = await completeReturnClaim(ret.id);
-      expect(result.success).toBe(true);
-      expect(result.claim_status).toBe('SELESAI_DIGANTI');
-    });
-
-    it('should preserve supabase "this" context when calling supabase.rpc via service object or destructuring', async () => {
-      const returnId = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
-      const mockRpcResult = {
-        success: true,
-        return_id: returnId,
-        claim_status: 'SELESAI_DIGANTI',
-        items_restocked: 1,
-        total_restocked_qty: 2,
-        completed_at: new Date().toISOString()
-      };
-
-      const restRpcMock = vi.fn().mockResolvedValue({ data: mockRpcResult, error: null });
-      (supabase as any).rest = { rpc: restRpcMock };
-      (supabase.rpc as any).mockImplementation(function (this: any, fnName: string, params: any) {
-        // Simulates SupabaseClient.prototype.rpc accessing this.rest
-        expect(this).toBe(supabase);
-        return this.rest.rpc(fnName, params);
-      });
-
-      try {
-        const viaService = await purchaseReturnService.completeReturnClaim(returnId, undefined, 'Via service');
-        expect(viaService).toEqual(mockRpcResult);
-
-        const { completeReturnClaim: destructuredFn } = purchaseReturnService;
-        const viaDestructuring = await destructuredFn(returnId, undefined, 'Via destructuring');
-        expect(viaDestructuring).toEqual(mockRpcResult);
-
-        expect(restRpcMock).toHaveBeenCalledTimes(2);
-      } finally {
-        delete (supabase as any).rest;
-        (supabase.rpc as any).mockReset();
-      }
-    });
-  });
-
   describe('getPurchaseReturns & getPurchaseReturnDetail', () => {
-    beforeEach(() => {
-      (supabase.from as any).mockReturnValue(undefined);
+    it('should fetch returns from GET /api/purchase-returns', async () => {
+      mockedApiFetch.mockResolvedValueOnce({
+        returns: [
+          {
+            id: 'ret-1',
+            return_number: 'RB2611-0001',
+            return_date: '2026-11-10',
+            supplier_name: 'PT Sumber Makmur',
+            return_type: 'PIUTANG_PENGGANTIAN',
+            claim_status: 'MENUNGGU_PENGGANTIAN',
+            total_amount: 100000,
+            created_at: '2026-11-10T08:00:00Z',
+            updated_at: '2026-11-10T08:00:00Z',
+            items: [
+              {
+                id: 'item-1',
+                return_id: 'ret-1',
+                product_id: 'prod-1',
+                product_name: 'Beras',
+                sku: 'BRS-01',
+                qty: 1,
+                cost_per_unit: 100000,
+                subtotal: 100000,
+              },
+            ],
+          },
+        ],
+      });
+
+      const list = await getPurchaseReturns();
+      expect(list).toHaveLength(1);
+      expect(list[0].return_number).toBe('RB2611-0001');
+      expect(list[0].items?.[0].sku).toBe('BRS-01');
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/purchase-returns', { method: 'GET' });
     });
 
-    it('should list returns in reverse chronological order', async () => {
+    it('should return null from getPurchaseReturnDetail when API returns 404', async () => {
+      mockedApiFetch.mockRejectedValueOnce(makeApiError(404, 'Not found'));
+
+      const detail = await getPurchaseReturnDetail('missing-id');
+      expect(detail).toBeNull();
+    });
+
+    it('should list returns in reverse chronological order in mock fallback mode', async () => {
       await createPurchaseReturn({
         return_number: 'RET/202610/0001',
         return_date: '2026-10-25',
         supplier_name: 'Supplier A',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }],
       });
 
       await createPurchaseReturn({
@@ -595,7 +553,7 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-28',
         supplier_name: 'Supplier B',
         return_type: 'BARANG_RUSAK',
-        items: [{ product_id: 'prod-2', qty: 2, cost_per_unit: 30000 }]
+        items: [{ product_id: 'prod-2', qty: 2, cost_per_unit: 30000 }],
       });
 
       const list = await getPurchaseReturns();
@@ -615,7 +573,7 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'Supplier C',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000, reason: 'Pecah botol' }]
+        items: [{ product_id: 'prod-1', qty: 2, cost_per_unit: 70000, reason: 'Pecah botol' }],
       });
 
       const detail = await getPurchaseReturnDetail(ret.id);
@@ -628,14 +586,43 @@ describe('purchaseReturnService', () => {
   });
 
   describe('updatePurchaseReturn', () => {
-    beforeEach(() => {
-      (supabase.from as any).mockReturnValue(undefined);
+    it('should call PUT /api/purchase-returns/:id and return updated data when API succeeds', async () => {
+      mockedApiFetch.mockResolvedValueOnce({
+        success: true,
+        data: {
+          id: 'ret-1',
+          return_number: 'RB2611-0001-REV',
+          return_date: '2026-11-10',
+          supplier_name: 'Supplier A',
+          return_type: 'PIUTANG_PENGGANTIAN',
+          claim_status: 'MENUNGGU_PENGGANTIAN',
+          total_amount: 70000,
+          notes: 'Catatan diperbarui',
+          created_at: '2026-11-10T00:00:00Z',
+          updated_at: '2026-11-11T00:00:00Z',
+          items: [],
+        },
+      });
+
+      const updated = await updatePurchaseReturn(
+        'ret-1',
+        { return_number: 'RB2611-0001-REV', notes: 'Catatan diperbarui' },
+        'user-1',
+        'Koreksi nomor retur dan catatan'
+      );
+
+      expect(updated.return_number).toBe('RB2611-0001-REV');
+      expect(updated.notes).toBe('Catatan diperbarui');
+      expect(mockedApiFetch).toHaveBeenCalledWith(
+        '/api/purchase-returns/ret-1',
+        expect.objectContaining({ method: 'PUT' })
+      );
     });
 
     it('should reject update if returnId is empty', async () => {
-      await expect(
-        updatePurchaseReturn('', { notes: 'Catatan baru' })
-      ).rejects.toThrow('ID retur pembelian harus disertakan.');
+      await expect(updatePurchaseReturn('', { notes: 'Catatan baru' })).rejects.toThrow(
+        'ID retur pembelian harus disertakan.'
+      );
     });
 
     it('should reject update if change reason is too short', async () => {
@@ -643,7 +630,7 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'Supplier A',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }],
       });
 
       await expect(
@@ -656,7 +643,7 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'Supplier A',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }],
       });
 
       const updated = await updatePurchaseReturn(
@@ -673,13 +660,18 @@ describe('purchaseReturnService', () => {
         return_date: '2026-10-30',
         supplier_name: 'Supplier A',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }],
       });
 
       await completeReturnClaim(ret.id);
 
       await expect(
-        updatePurchaseReturn(ret.id, { notes: 'Perubahan baru' }, 'user-1', 'Alasan perubahan yang cukup panjang')
+        updatePurchaseReturn(
+          ret.id,
+          { notes: 'Perubahan baru' },
+          'user-1',
+          'Alasan perubahan yang cukup panjang'
+        )
       ).rejects.toThrow('Retur pembelian yang klaimnya sudah selesai tidak dapat diubah.');
     });
 
@@ -689,14 +681,14 @@ describe('purchaseReturnService', () => {
         supplier_name: 'Supplier A',
         original_invoice_number: 'INV-001',
         return_type: 'PIUTANG_PENGGANTIAN',
-        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }]
+        items: [{ product_id: 'prod-1', qty: 1, cost_per_unit: 70000 }],
       });
 
       const updated = await updatePurchaseReturn(
         ret.id,
         {
           notes: 'Update keterangan retur klaim garansi supplier',
-          original_invoice_number: 'INV-001-REV'
+          original_invoice_number: 'INV-001-REV',
         },
         'user-1',
         'Koreksi nomor faktur asli dari distributor'
@@ -707,11 +699,16 @@ describe('purchaseReturnService', () => {
     });
   });
 
-  describe('shouldFallback & column schema tolerance', () => {
-    it('should identify undefined_column (code 42703) and column does not exist as fallbackable', () => {
-      expect(shouldFallback({ code: '42703', message: 'column products_2.barcode does not exist' })).toBe(true);
+  describe('shouldFallback & ApiError tolerance', () => {
+    it('should identify undefined_column (code 42703) and column does not exist as fallbackable, while rejecting ApiError', () => {
+      expect(
+        shouldFallback({ code: '42703', message: 'column products_2.barcode does not exist' })
+      ).toBe(true);
       expect(shouldFallback({ message: 'column products_2.barcode does not exist' })).toBe(true);
-      expect(shouldFallback({ code: '42P01', message: 'relation public.purchase_returns does not exist' })).toBe(true);
+      expect(
+        shouldFallback({ code: '42P01', message: 'relation public.purchase_returns does not exist' })
+      ).toBe(true);
+      expect(shouldFallback(makeApiError(409, 'Conflict'))).toBe(false);
       expect(shouldFallback(null)).toBe(false);
     });
   });
@@ -734,13 +731,48 @@ describe('purchaseReturnService', () => {
 
     it('should calculate correct bounds for 10, 25, 50, and 100 pageSize options', () => {
       const total = 55;
-      expect(calculatePagination(total, 1, 10)).toEqual({ totalPages: 6, validPage: 1, startIndex: 0, endIndex: 10 });
-      expect(calculatePagination(total, 6, 10)).toEqual({ totalPages: 6, validPage: 6, startIndex: 50, endIndex: 55 });
-      expect(calculatePagination(total, 1, 25)).toEqual({ totalPages: 3, validPage: 1, startIndex: 0, endIndex: 25 });
-      expect(calculatePagination(total, 3, 25)).toEqual({ totalPages: 3, validPage: 3, startIndex: 50, endIndex: 55 });
-      expect(calculatePagination(total, 1, 50)).toEqual({ totalPages: 2, validPage: 1, startIndex: 0, endIndex: 50 });
-      expect(calculatePagination(total, 2, 50)).toEqual({ totalPages: 2, validPage: 2, startIndex: 50, endIndex: 55 });
-      expect(calculatePagination(total, 1, 100)).toEqual({ totalPages: 1, validPage: 1, startIndex: 0, endIndex: 55 });
+      expect(calculatePagination(total, 1, 10)).toEqual({
+        totalPages: 6,
+        validPage: 1,
+        startIndex: 0,
+        endIndex: 10,
+      });
+      expect(calculatePagination(total, 6, 10)).toEqual({
+        totalPages: 6,
+        validPage: 6,
+        startIndex: 50,
+        endIndex: 55,
+      });
+      expect(calculatePagination(total, 1, 25)).toEqual({
+        totalPages: 3,
+        validPage: 1,
+        startIndex: 0,
+        endIndex: 25,
+      });
+      expect(calculatePagination(total, 3, 25)).toEqual({
+        totalPages: 3,
+        validPage: 3,
+        startIndex: 50,
+        endIndex: 55,
+      });
+      expect(calculatePagination(total, 1, 50)).toEqual({
+        totalPages: 2,
+        validPage: 1,
+        startIndex: 0,
+        endIndex: 50,
+      });
+      expect(calculatePagination(total, 2, 50)).toEqual({
+        totalPages: 2,
+        validPage: 2,
+        startIndex: 50,
+        endIndex: 55,
+      });
+      expect(calculatePagination(total, 1, 100)).toEqual({
+        totalPages: 1,
+        validPage: 1,
+        startIndex: 0,
+        endIndex: 55,
+      });
     });
 
     it('should clamp page numbers exceeding totalPages safely', () => {

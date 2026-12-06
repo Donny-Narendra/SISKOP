@@ -27,7 +27,7 @@ import {
   Supplier,
   PurchaseReturnType,
 } from '../../services/purchaseReturnService';
-import { supabase } from '../../lib/supabaseClient';
+import { useAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
 
 interface ReturnCartItem {
@@ -45,8 +45,15 @@ interface ReturnCartItem {
 export default function InputReturPembelian() {
   const navigate = useNavigate();
   const { showToast } = useFeedback();
+  const { user } = useAuth();
 
-  const [currentUser, setCurrentUser] = useState<{ id: string; name: string; role: string } | null>(null);
+  const currentUser = user
+    ? {
+        id: user.id,
+        name: user.full_name || user.email || 'Pengelola',
+        role: user.role,
+      }
+    : null;
   const [products, setProducts] = useState<Produk[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [loadingInitial, setLoadingInitial] = useState<boolean>(true);
@@ -96,7 +103,6 @@ export default function InputReturPembelian() {
 
   useEffect(() => {
     fetchInitialData();
-    fetchCurrentUser();
   }, []);
 
   // Update return number when return date changes
@@ -108,37 +114,6 @@ export default function InputReturPembelian() {
     }
     refreshReturnNumber(returnDate);
   }, [returnDate]);
-
-  const fetchCurrentUser = async () => {
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
-        const { data: profile } = await supabase
-          .from('pengelola')
-          .select('nama, role')
-          .eq('id', user.id)
-          .single();
-
-        setCurrentUser({
-          id: user.id,
-          name: profile?.nama || user.user_metadata?.nama || user.email || 'Pengelola',
-          role: profile?.role || 'admin',
-        });
-      } else {
-        setCurrentUser({
-          id: 'dev-admin-id',
-          name: 'Admin SIMKOP',
-          role: 'admin',
-        });
-      }
-    } catch {
-      setCurrentUser({
-        id: 'dev-admin-id',
-        name: 'Admin SIMKOP',
-        role: 'admin',
-      });
-    }
-  };
 
   const fetchInitialData = async () => {
     try {
