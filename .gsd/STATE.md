@@ -1,12 +1,12 @@
 ## Current Position
 - **Phase**: 101 (Fase 4 Wave 2: Migrasi Modul Pinjaman ke Cloudflare Pages Functions + D1)
-- **Task**: Planning complete
-- **Status**: Ready for execution
+- **Task**: Wave 1 & Wave 2 complete (`101-1-PLAN.md` & `101-2-PLAN.md`)
+- **Status**: Complete — verified empirically against local D1 & `wrangler pages dev`
 
 ## Last Session Summary
-Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) planned across 2 waves:
-- **Wave 1 (`.gsd/phases/101/101-1-PLAN.md`)**: 9 endpoint Cloudflare Pages Functions di `functions/api/loans/` (`products.ts`, `index.ts`, `active-same-type.ts`, `[id].ts`, `[id]/approve.ts`, `[id]/reject.ts`, `repayments.ts`, `matrix.ts`, `import.ts`) selaras dengan skema aktual `migrations/0002_members_savings_loans.sql` (`loan_types`, `loans`, `loan_schedules`, `loan_repayments`) dan `migrations/0003_pos_cashflow_closing.sql` (`cash_flow.direction`).
-- **Wave 2 (`.gsd/phases/101/101-2-PLAN.md`)**: Migrasi `loanService.ts`, `loanMatrixService.ts`, bagian pinjaman `salaryImportService.ts`, dan pembersihan query langsung Supabase pada halaman pinjaman/setoran + uji empiris 6 skenario E2E pada `wrangler pages dev`.
+Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) completed:
+- **Wave 1 (`.gsd/phases/101/101-1-SUMMARY.md`)**: 9 Cloudflare Pages Functions endpoints built in `functions/api/loans/` (`fe0ef65b`, `c0c22f91`).
+- **Wave 2 (`.gsd/phases/101/101-2-SUMMARY.md`)**: Migrated `loanService.ts`, `loanMatrixService.ts`, loan billing portion of `salaryImportService.ts`, `PengajuanPinjaman.tsx`, `ApprovalPinjaman.tsx`, `DetailPinjaman.tsx`, and `SetoranPage.tsx` to `apiFetch('/api/loans...')` (`13326d84`); verified `tsc --noEmit`, `tsc -p functions/tsconfig.json --noEmit`, `npm run build`, 8 UI/component test suites (204 tests), and all 6 empirical E2E scenarios against `wrangler pages dev` + local D1.
 
 ## Next Steps
-1. `/execute 101` — eksekusi Wave 1 & Wave 2 migrasi modul pinjaman ke Cloudflare D1.
+1. `/verify 101` — final phase verification and cleanup/alignment of service-level unit test mocks (`loanService.test.ts`, `loanMatrixService.test.ts`).
