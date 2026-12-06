@@ -142,9 +142,16 @@ async function fetchShiftsWithLiveSales(
   const endIso = new Date(`${endDate}T23:59:59.999+07:00`).toISOString();
 
   const whereClauses = [
-    `((cs.opened_at >= ? AND cs.opened_at <= ?) OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ? AND cs.closed_at <= ?))`,
+    `((cs.opened_at >= ? AND cs.opened_at <= ?)
+      OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ? AND cs.closed_at <= ?)
+      OR EXISTS (
+        SELECT 1 FROM sales sx
+        WHERE sx.shift_id = cs.id
+          AND sx.transaction_date BETWEEN ? AND ?
+          AND LOWER(COALESCE(sx.sale_status, 'completed')) NOT IN ('cancelled', 'parked')
+      ))`,
   ];
-  const bindings: unknown[] = [startIso, endIso, startIso, endIso];
+  const bindings: unknown[] = [startIso, endIso, startIso, endIso, startDate, endDate];
 
   if (cashierId && cashierId !== 'all') {
     whereClauses.push('cs.cashier_id = ?');

@@ -257,15 +257,40 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   if (startIso && endIso) {
     whereClauses.push(
-      `((cs.opened_at >= ? AND cs.opened_at <= ?) OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ? AND cs.closed_at <= ?))`
+      `((cs.opened_at >= ? AND cs.opened_at <= ?)
+        OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ? AND cs.closed_at <= ?)
+        OR EXISTS (
+          SELECT 1 FROM sales sx
+          WHERE sx.shift_id = cs.id
+            AND sx.transaction_date BETWEEN ? AND ?
+            AND LOWER(COALESCE(sx.sale_status, 'completed')) NOT IN ('cancelled', 'parked')
+        ))`
     );
-    bindings.push(startIso, endIso, startIso, endIso);
+    bindings.push(startIso, endIso, startIso, endIso, startDate, endDate);
   } else if (startIso) {
-    whereClauses.push('(cs.opened_at >= ? OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ?))');
-    bindings.push(startIso, startIso);
+    whereClauses.push(
+      `(cs.opened_at >= ?
+        OR (cs.closed_at IS NOT NULL AND cs.closed_at >= ?)
+        OR EXISTS (
+          SELECT 1 FROM sales sx
+          WHERE sx.shift_id = cs.id
+            AND sx.transaction_date >= ?
+            AND LOWER(COALESCE(sx.sale_status, 'completed')) NOT IN ('cancelled', 'parked')
+        ))`
+    );
+    bindings.push(startIso, startIso, startDate);
   } else if (endIso) {
-    whereClauses.push('(cs.opened_at <= ? OR (cs.closed_at IS NOT NULL AND cs.closed_at <= ?))');
-    bindings.push(endIso, endIso);
+    whereClauses.push(
+      `(cs.opened_at <= ?
+        OR (cs.closed_at IS NOT NULL AND cs.closed_at <= ?)
+        OR EXISTS (
+          SELECT 1 FROM sales sx
+          WHERE sx.shift_id = cs.id
+            AND sx.transaction_date <= ?
+            AND LOWER(COALESCE(sx.sale_status, 'completed')) NOT IN ('cancelled', 'parked')
+        ))`
+    );
+    bindings.push(endIso, endIso, endDate);
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
