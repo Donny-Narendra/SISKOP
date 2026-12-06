@@ -1,12 +1,17 @@
 ## Current Position
-- **Phase**: 101 (Fase 4 Wave 2: Migrasi Modul Pinjaman ke Cloudflare Pages Functions + D1)
-- **Task**: Wave 1 & Wave 2 complete (`101-1-PLAN.md` & `101-2-PLAN.md`)
-- **Status**: Complete — verified empirically against local D1 & `wrangler pages dev`
+- **Phase**: 101 (completed)
+- **Task**: All tasks complete
+- **Status**: Verified
 
 ## Last Session Summary
-Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) completed:
-- **Wave 1 (`.gsd/phases/101/101-1-SUMMARY.md`)**: 9 Cloudflare Pages Functions endpoints built in `functions/api/loans/` (`fe0ef65b`, `c0c22f91`).
-- **Wave 2 (`.gsd/phases/101/101-2-SUMMARY.md`)**: Migrated `loanService.ts`, `loanMatrixService.ts`, loan billing portion of `salaryImportService.ts`, `PengajuanPinjaman.tsx`, `ApprovalPinjaman.tsx`, `DetailPinjaman.tsx`, and `SetoranPage.tsx` to `apiFetch('/api/loans...')` (`13326d84`); verified `tsc --noEmit`, `tsc -p functions/tsconfig.json --noEmit`, `npm run build`, 8 UI/component test suites (204 tests), and all 6 empirical E2E scenarios against `wrangler pages dev` + local D1.
+Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) executed and verified (`PASS`, `7/7` must-haves):
+- **Wave 1 (`101-1-PLAN.md`, commits `fe0ef65b`, `c0c22f91`)**:
+  - 9 endpoint Cloudflare Pages Functions di `functions/api/loans/` (`products.ts`, `index.ts`, `active-same-type.ts`, `[id].ts`, `[id]/approve.ts`, `[id]/reject.ts`, `repayments.ts`, `matrix.ts`, `import.ts`) menggunakan `env.DB` (D1), `executeChunkedBatch`, `toIntRupiah`, `getEffectivePeriodDateIso`, `requireAdmin`, dan `writeAuditLog`.
+  - Validasi server-side Top-Up sejenis, approval rollover atomik bebas orphan (`payment_method = 'Kompensasi Top-Up'`), keseimbangan `cash_flow` (`direction = 'in' | 'out'`), serta pelunasan/pembatalan angsuran berbasis tanggal efektif periode.
+- **Wave 2 (`101-2-PLAN.md`, commits `13326d84`, `f7763abc`)**:
+  - Migrasi `src/services/loanService.ts`, `src/services/loanMatrixService.ts`, bagian angsuran pinjaman `src/services/salaryImportService.ts`, dan pembersihan query langsung Supabase pada halaman pinjaman admin (`PengajuanPinjaman.tsx`, `ApprovalPinjaman.tsx`, `DetailPinjaman.tsx`, `LoanMatrix.tsx`, `TerimaSetoran.tsx`, `SetoranPage.tsx`) ke `apiFetch('/api/loans...')`.
+  - Verifikasi `npx tsc -p functions/tsconfig.json --noEmit`, `npm run build`, dan 6 skenario uji empiris E2E pada `wrangler pages dev` + D1 lokal.
+- **Verifikasi Independen (`.gsd/phases/101/VERIFICATION.md`)**: `PASS` (`7/7` must-haves, `0` failures).
 
 ## Next Steps
-1. `/verify 101` — final phase verification and cleanup/alignment of service-level unit test mocks (`loanService.test.ts`, `loanMatrixService.test.ts`).
+1. Lanjutkan ke gelombang migrasi Cloudflare D1 berikutnya (misalnya Modul POS / Inventori / Arus Kas / Laporan Keuangan / Tutup Bulan).
