@@ -18,7 +18,7 @@ import {
   type PaidOffLoanReportRow,
   type LoanTypeOption,
 } from '../../services/paidOffLoansReportService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 
 // Mock AdminLayout
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -27,11 +27,9 @@ vi.mock('../../components/layout/AdminLayout', () => ({
   ),
 }));
 
-// Mock supabaseClient
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+// Mock apiClient
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 const sampleLoanTypes: LoanTypeOption[] = [
@@ -258,9 +256,8 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
     vi.clearAllMocks();
   });
 
-  it('includes active loans whose loan_schedules are 100% paid (Prabowo Hadi, NRP 97109810), syncs status, and resolves loan_types.name', async () => {
-    const updateEqMock = vi.fn().mockResolvedValue({ data: null, error: null });
-    const updateMock = vi.fn().mockReturnValue({ eq: updateEqMock });
+  it('includes active loans whose loan_schedules are 100% paid (Prabowo Hadi, NRP 97109810), syncs status via PATCH /api/loans/:id, and resolves loan_types.name', async () => {
+    const patchCalls: Array<{ url: string; body: any }> = [];
 
     const mockLoans = [
       {
@@ -275,7 +272,27 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
         disbursed_at: '2024-10-25',
         status: 'active', // Belum ter-update completed tapi 24 jadwal sudah lunas
         loan_types: { id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' },
-        member: { id: 'mem-prabowo', nrp: '97109810', nama: 'Prabowo Hadi', tanggal_lahir: '1983-08-15' },
+        anggota: { id: 'mem-prabowo', nrp: '97109810', nama: 'Prabowo Hadi', tanggal_lahir: '1983-08-15' },
+        loan_schedules: Array.from({ length: 24 }, (_, idx) => ({
+          id: `sp-${idx + 1}`,
+          loan_id: 'loan-prabowo-1',
+          period_number: idx + 1,
+          due_date: `2025-${String((idx % 12) + 1).padStart(2, '0')}-25`,
+          target_amount: 1000000,
+          paid_amount: 1000000,
+          status: 'paid',
+        })),
+        loan_repayments: [
+          {
+            id: 'rep-prabowo-24',
+            loan_id: 'loan-prabowo-1',
+            schedule_id: 'sp-24',
+            amount_paid: 1000000,
+            payment_date: '2026-10-25T10:00:00.000Z',
+            payment_method: 'potong_gaji',
+            receipt_number: 'KW-PINJ/PINJ-MIGRASI-97109810/B24',
+          },
+        ],
       },
       {
         id: 'loan-unpaid-99',
@@ -287,7 +304,19 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
         status: 'active',
         sisa_pinjaman: 5000000,
         loan_types: { id: 'lt-khs', code: 'KHS', name: 'Pinjaman Khusus' },
-        member: { id: 'mem-other', nrp: '11112222', nama: 'Anggota Belum Lunas', tanggal_lahir: '1988-11-10' },
+        anggota: { id: 'mem-other', nrp: '11112222', nama: 'Anggota Belum Lunas', tanggal_lahir: '1988-11-10' },
+        loan_schedules: [
+          {
+            id: 'su-1',
+            loan_id: 'loan-unpaid-99',
+            period_number: 1,
+            due_date: '2026-01-25',
+            target_amount: 1000000,
+            paid_amount: 0,
+            status: 'unpaid',
+          },
+        ],
+        loan_repayments: [],
       },
       {
         id: 'loan-old-completed',
@@ -299,83 +328,32 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
         disbursed_at: '2024-06-15',
         status: 'completed',
         loan_types: { id: 'lt-khs', code: 'KHS', name: 'Pinjaman Khusus' },
-        member: { id: 'mem-budi', nrp: '88010203', nama: 'Budi Santoso', tanggal_lahir: '1985-05-20' },
+        anggota: { id: 'mem-budi', nrp: '88010203', nama: 'Budi Santoso', tanggal_lahir: '1985-05-20' },
+        loan_schedules: [],
+        loan_repayments: [
+          {
+            id: 'rep-budi-12',
+            loan_id: 'loan-old-completed',
+            schedule_id: null,
+            amount_paid: 12000000,
+            payment_date: '2025-06-15T09:00:00.000Z',
+            payment_method: 'transfer',
+            receipt_number: 'KW-2025-009',
+          },
+        ],
       },
     ];
 
-    const mockSchedules = [
-      ...Array.from({ length: 24 }, (_, idx) => ({
-        id: `sp-${idx + 1}`,
-        loan_id: 'loan-prabowo-1',
-        period_number: idx + 1,
-        due_date: `2025-${String((idx % 12) + 1).padStart(2, '0')}-25`,
-        target_amount: 1000000,
-        paid_amount: 1000000,
-        status: 'paid',
-      })),
-      {
-        id: 'su-1',
-        loan_id: 'loan-unpaid-99',
-        period_number: 1,
-        due_date: '2026-01-25',
-        target_amount: 1000000,
-        paid_amount: 0,
-        status: 'unpaid',
-      },
-    ];
-
-    const mockRepayments = [
-      {
-        id: 'rep-prabowo-24',
-        loan_id: 'loan-prabowo-1',
-        schedule_id: 'sp-24',
-        amount_paid: 1000000,
-        payment_date: '2026-10-25T10:00:00.000Z',
-        payment_method: 'potong_gaji',
-        receipt_number: 'KW-PINJ/PINJ-MIGRASI-97109810/B24',
-      },
-      {
-        id: 'rep-budi-12',
-        loan_id: 'loan-old-completed',
-        schedule_id: null,
-        amount_paid: 12000000,
-        payment_date: '2025-06-15T09:00:00.000Z',
-        payment_method: 'transfer',
-        receipt_number: 'KW-2025-009',
-      },
-    ];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: mockLoans, error: null }),
-          update: updateMock,
-        };
+    vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/reports/paid-off-loans') {
+        return { loans: mockLoans, loanTypes: sampleLoanTypes };
       }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockSchedules, error: null }),
-            }),
-          }),
-        };
+      if (url === '/api/loans/products') {
+        return { loan_types: sampleLoanTypes };
       }
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: mockRepayments, error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'loan_types') {
-        return {
-          select: vi.fn().mockReturnValue({
-            order: vi.fn().mockResolvedValue({ data: sampleLoanTypes, error: null }),
-          }),
-        };
+      if (url.startsWith('/api/loans/') && init?.method === 'PATCH') {
+        patchCalls.push({ url, body: JSON.parse(String(init.body || '{}')) });
+        return { success: true };
       }
       return {};
     });
@@ -398,10 +376,12 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
     expect(summary.rows.some((r) => r.memberName === 'Anggota Belum Lunas')).toBe(false);
 
     // Auto-sync status 'active' -> 'completed' dipanggil untuk Prabowo Hadi
-    expect(updateMock).toHaveBeenCalledWith({ status: 'completed' });
-    expect(updateEqMock).toHaveBeenCalledWith('id', 'loan-prabowo-1');
+    expect(patchCalls).toContainEqual({
+      url: '/api/loans/loan-prabowo-1',
+      body: { status: 'completed', sisa_pinjaman: 0 },
+    });
 
-    // getLoanTypesForFilter works
+    // getLoanTypesForFilter works via /api/loans/products
     const types = await getLoanTypesForFilter();
     expect(types).toHaveLength(2);
   });
@@ -424,14 +404,7 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
     expect(certDoc.getNumberOfPages()).toBeGreaterThanOrEqual(1);
   });
 
-  it('filters paid-off loans server-side by fiscalYear (2026 vs 2025) and excludes loans settled in a different year', async () => {
-    const repayGteMock = vi.fn();
-    const repayLteMock = vi.fn();
-    const schedEqMock = vi.fn();
-    const schedGteMock = vi.fn();
-    const schedLteMock = vi.fn();
-    const loansIdInMock = vi.fn();
-
+  it('filters paid-off loans by fiscalYear (2026 vs 2025) and excludes loans settled in a different year', async () => {
     const loan2026 = {
       id: 'loan-2026-only',
       loan_number: 'PJ-2026-001',
@@ -443,7 +416,26 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
       updated_at: '2026-03-15T10:00:00.000Z',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' },
-      member: { id: 'mem-1', nrp: '10001', nama: 'Anggota 2026', tanggal_lahir: '1990-01-01' },
+      anggota: { id: 'mem-1', nrp: '10001', nama: 'Anggota 2026', tanggal_lahir: '1990-01-01' },
+      loan_schedules: [],
+      loan_repayments: [
+        {
+          id: 'r-2025-part',
+          loan_id: 'loan-2026-only',
+          schedule_id: null,
+          amount_paid: 1000000,
+          payment_date: '2025-12-10T10:00:00.000Z',
+          payment_method: 'potong_gaji',
+        },
+        {
+          id: 'r-2026-final',
+          loan_id: 'loan-2026-only',
+          schedule_id: null,
+          amount_paid: 4000000,
+          payment_date: '2026-03-15T10:00:00.000Z',
+          payment_method: 'potong_gaji',
+        },
+      ],
     };
 
     const loan2025 = {
@@ -457,138 +449,35 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
       updated_at: '2025-04-10T10:00:00.000Z',
       status: 'paid_off',
       loan_types: { id: 'lt-khs', code: 'KHS', name: 'Pinjaman Khusus' },
-      member: { id: 'mem-2', nrp: '10002', nama: 'Anggota 2025', tanggal_lahir: '1991-02-02' },
+      anggota: { id: 'mem-2', nrp: '10002', nama: 'Anggota 2025', tanggal_lahir: '1991-02-02' },
+      loan_schedules: [],
+      loan_repayments: [
+        {
+          id: 'r-2025-full',
+          loan_id: 'loan-2025-only',
+          schedule_id: null,
+          amount_paid: 3000000,
+          payment_date: '2025-04-10T10:00:00.000Z',
+          payment_method: 'transfer',
+        },
+      ],
     };
 
-    const allRepayments = [
-      {
-        id: 'r-2025-part',
-        loan_id: 'loan-2026-only',
-        schedule_id: null,
-        amount_paid: 1000000,
-        payment_date: '2025-12-10T10:00:00.000Z',
-        payment_method: 'potong_gaji',
-      },
-      {
-        id: 'r-2026-final',
-        loan_id: 'loan-2026-only',
-        schedule_id: null,
-        amount_paid: 4000000,
-        payment_date: '2026-03-15T10:00:00.000Z',
-        payment_method: 'potong_gaji',
-      },
-      {
-        id: 'r-2025-full',
-        loan_id: 'loan-2025-only',
-        schedule_id: null,
-        amount_paid: 3000000,
-        payment_date: '2025-04-10T10:00:00.000Z',
-        payment_method: 'transfer',
-      },
-    ];
-
-    let activeYear = 2026;
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn((cols: string) => {
-            if (cols === 'loan_id') {
-              return {
-                gte: repayGteMock.mockImplementation((_col: string, start: string) => ({
-                  lte: repayLteMock.mockImplementation((_col2: string, end: string) => {
-                    const filtered = allRepayments
-                      .filter((r) => r.payment_date >= start && r.payment_date <= end)
-                      .map((r) => ({ loan_id: r.loan_id }));
-                    return Promise.resolve({ data: filtered, error: null });
-                  }),
-                })),
-              };
-            }
-            return {
-              in: vi.fn((_col: string, ids: string[]) => ({
-                order: vi.fn().mockResolvedValue({
-                  data: allRepayments.filter((r) => ids.includes(r.loan_id)),
-                  error: null,
-                }),
-              })),
-            };
-          }),
-        };
-      }
-
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn((cols: string) => {
-            if (cols === 'loan_id') {
-              return {
-                eq: schedEqMock.mockImplementation(() => ({
-                  gte: schedGteMock.mockImplementation(() => ({
-                    lte: schedLteMock.mockImplementation(() =>
-                      Promise.resolve({ data: [], error: null })
-                    ),
-                  })),
-                })),
-              };
-            }
-            return {
-              in: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({ data: [], error: null }),
-              }),
-            };
-          }),
-        };
-      }
-
-      if (table === 'loans') {
-        return {
-          select: vi.fn((cols: string) => {
-            if (cols === 'id') {
-              return {
-                in: vi.fn(() => ({
-                  gte: vi.fn((_col: string, start: string) => ({
-                    lte: vi.fn((_col2: string, end: string) => {
-                      const matches = [loan2026, loan2025]
-                        .filter((l) => l.updated_at >= start && l.updated_at <= end)
-                        .map((l) => ({ id: l.id }));
-                      return Promise.resolve({ data: matches, error: null });
-                    }),
-                  })),
-                })),
-              };
-            }
-            return {
-              in: loansIdInMock.mockImplementation((_col: string, ids: string[]) =>
-                Promise.resolve({
-                  data: [loan2026, loan2025].filter((l) => ids.includes(l.id)),
-                  error: null,
-                })
-              ),
-            };
-          }),
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValue({
+      loans: [loan2026, loan2025],
+      loanTypes: sampleLoanTypes,
     });
 
-    // 1. Query default active year 2026 -> only loan-2026-only fetched and returned
-    activeYear = 2026;
-    const res2026 = await getPaidOffLoansReport(activeYear);
-    expect(repayGteMock).toHaveBeenCalledWith('payment_date', '2026-01-01T00:00:00.000Z');
-    expect(repayLteMock).toHaveBeenCalledWith('payment_date', '2026-12-31T23:59:59.999Z');
-    expect(schedEqMock).toHaveBeenCalledWith('status', 'paid');
-    expect(schedGteMock).toHaveBeenCalledWith('due_date', '2026-01-01');
-    expect(schedLteMock).toHaveBeenCalledWith('due_date', '2026-12-31');
-    expect(loansIdInMock).toHaveBeenCalledWith('id', ['loan-2026-only']);
+    // 1. Query default active year 2026 -> only loan-2026-only returned
+    const res2026 = await getPaidOffLoansReport(2026);
+    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?fiscal_year=2026');
     expect(res2026.rows).toHaveLength(1);
     expect(res2026.rows[0].loanId).toBe('loan-2026-only');
     expect(res2026.rows[0].paidOffYear).toBe(2026);
 
     // 2. Query historical year 2025 -> loan-2026-only (which had a partial 2025 payment) is excluded because final payoff was 2026
-    activeYear = 2025;
-    const res2025 = await getPaidOffLoansReport(activeYear);
-    expect(repayGteMock).toHaveBeenCalledWith('payment_date', '2025-01-01T00:00:00.000Z');
-    expect(repayLteMock).toHaveBeenCalledWith('payment_date', '2025-12-31T23:59:59.999Z');
+    const res2025 = await getPaidOffLoansReport(2025);
+    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?fiscal_year=2025');
     expect(res2025.rows).toHaveLength(1);
     expect(res2025.rows[0].loanId).toBe('loan-2025-only');
     expect(res2025.rows[0].paidOffYear).toBe(2025);
@@ -615,63 +504,39 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
         name: 'Pembiayaan Barang',
         financing_scheme: 'GOODS_MARKUP',
       },
-      member: { id: 'mem-goods', nrp: '87010011', nama: 'Surya Pratama', tanggal_lahir: '1985-05-20' },
+      anggota: { id: 'mem-goods', nrp: '87010011', nama: 'Surya Pratama', tanggal_lahir: '1985-05-20' },
+      loan_schedules: [
+        {
+          id: 'sg-1',
+          loan_id: 'loan-goods-1',
+          period_number: 1,
+          due_date: '2026-11-19',
+          target_amount: 2100000,
+          principal_portion: 2000000,
+          margin_portion: 100000,
+          paid_amount: 2100000,
+          status: 'paid',
+        },
+      ],
+      loan_repayments: [
+        {
+          id: 'rg-1',
+          loan_id: 'loan-goods-1',
+          schedule_id: 'sg-1',
+          amount_paid: 2100000,
+          principal_portion: 2000000,
+          margin_portion: 100000,
+          payment_date: '2026-11-19T08:00:00.000Z',
+          payment_method: 'potong_gaji',
+          receipt_number: 'KW-PINJ/LOAN-1795083121561/B1/20261119-TCD',
+          notes: 'Pelunasan pembiayaan barang',
+        },
+      ],
     };
 
-    const goodsSchedules = [
-      {
-        id: 'sg-1',
-        loan_id: 'loan-goods-1',
-        period_number: 1,
-        due_date: '2026-11-19',
-        target_amount: 2100000,
-        principal_portion: 2000000,
-        margin_portion: 100000,
-        paid_amount: 2100000,
-        status: 'paid',
-      },
-    ];
-
-    const goodsRepayments = [
-      {
-        id: 'rg-1',
-        loan_id: 'loan-goods-1',
-        schedule_id: 'sg-1',
-        amount_paid: 2100000,
-        principal_portion: 2000000,
-        margin_portion: 100000,
-        payment_date: '2026-11-19T08:00:00.000Z',
-        payment_method: 'potong_gaji',
-        receipt_number: 'KW-PINJ/LOAN-1795083121561/B1/20261119-TCD',
-        notes: 'Pelunasan pembiayaan barang',
-      },
-    ];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: [goodsLoan], error: null }),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: goodsSchedules, error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: goodsRepayments, error: null }),
-            }),
-          }),
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      loans: [goodsLoan],
+      loanTypes: [],
     });
 
     const summary = await getPaidOffLoansReport();
@@ -974,41 +839,8 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
     expect(cashHtml).toContain('bg-emerald-50');
   });
 
-  it('excludes partially-paid SALDO-AWAL loan (HERY SETYO WIBOWO) from getPaidOffLoansReport, repairs it to active, and keeps truly settled LN2611-0002', async () => {
-    const updateEqMock = vi.fn().mockResolvedValue({ data: null, error: null });
-    const updateMock = vi.fn().mockReturnValue({ eq: updateEqMock });
-
-    const heryLoan = {
-      id: 'loan-hery-1',
-      loan_number: 'SALDO-AWAL-75100839-GAJISIPA',
-      member_id: 'mem-hery',
-      loan_type_id: 'lt-reg',
-      principal_amount: 69000000,
-      tenor: 94,
-      agreed_tenor_months: 94,
-      monthly_target: 734043,
-      disbursed_at: '2025-12-01',
-      status: 'paid_off',
-      sisa_pinjaman: 0,
-      loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-hery', nrp: '75100839', nama: 'HERY SETYO WIBOWO', tanggal_lahir: '1975-10-08' },
-    };
-
-    const ln2611Loan = {
-      id: 'loan-ln2611-2',
-      loan_number: 'LN2611-0002',
-      member_id: 'mem-tes-1',
-      loan_type_id: 'lt-brg',
-      principal_amount: 2020000,
-      tenor: 3,
-      agreed_tenor_months: 3,
-      monthly_target: 673334,
-      disbursed_at: '2026-11-20',
-      status: 'paid_off',
-      sisa_pinjaman: 0,
-      loan_types: { id: 'lt-brg', code: 'PEMBIAYAAN_BARANG', name: 'Pembiayaan Barang' },
-      member: { id: 'mem-tes-1', nrp: '200001', nama: 'anggota tes 1', tanggal_lahir: '1990-01-01' },
-    };
+  it('excludes partially-paid SALDO-AWAL loan (HERY SETYO WIBOWO) from getPaidOffLoansReport, repairs it to active via PATCH /api/loans/:id, and keeps truly settled LN2611-0002', async () => {
+    const patchCalls: Array<{ url: string; body: any }> = [];
 
     const herySchedules = Array.from({ length: 94 }, (_, idx) => {
       const period = idx + 1;
@@ -1024,48 +856,62 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
       };
     });
 
-    const lnSchedules = [
-      { id: 'sl-1', loan_id: 'loan-ln2611-2', period_number: 1, due_date: '2026-12-24', target_amount: 673334, paid_amount: 673334, status: 'paid' },
-      { id: 'sl-2', loan_id: 'loan-ln2611-2', period_number: 2, due_date: '2027-01-24', target_amount: 673333, paid_amount: 673333, status: 'paid' },
-      { id: 'sl-3', loan_id: 'loan-ln2611-2', period_number: 3, due_date: '2027-02-24', target_amount: 673333, paid_amount: 673333, status: 'paid' },
-    ];
+    const heryLoan = {
+      id: 'loan-hery-1',
+      loan_number: 'SALDO-AWAL-75100839-GAJISIPA',
+      member_id: 'mem-hery',
+      loan_type_id: 'lt-reg',
+      principal_amount: 69000000,
+      tenor: 94,
+      agreed_tenor_months: 94,
+      monthly_target: 734043,
+      disbursed_at: '2025-12-01',
+      status: 'paid_off',
+      sisa_pinjaman: 0,
+      loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
+      anggota: { id: 'mem-hery', nrp: '75100839', nama: 'HERY SETYO WIBOWO', tanggal_lahir: '1975-10-08' },
+      loan_schedules: herySchedules,
+      loan_repayments: [],
+    };
 
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: [heryLoan, ln2611Loan], error: null }),
-          update: updateMock,
-        };
+    const ln2611Loan = {
+      id: 'loan-ln2611-2',
+      loan_number: 'LN2611-0002',
+      member_id: 'mem-tes-1',
+      loan_type_id: 'lt-brg',
+      principal_amount: 2020000,
+      tenor: 3,
+      agreed_tenor_months: 3,
+      monthly_target: 673334,
+      disbursed_at: '2026-11-20',
+      status: 'paid_off',
+      sisa_pinjaman: 0,
+      loan_types: { id: 'lt-brg', code: 'PEMBIAYAAN_BARANG', name: 'Pembiayaan Barang' },
+      anggota: { id: 'mem-tes-1', nrp: '200001', nama: 'anggota tes 1', tanggal_lahir: '1990-01-01' },
+      loan_schedules: [
+        { id: 'sl-1', loan_id: 'loan-ln2611-2', period_number: 1, due_date: '2026-12-24', target_amount: 673334, paid_amount: 673334, status: 'paid' },
+        { id: 'sl-2', loan_id: 'loan-ln2611-2', period_number: 2, due_date: '2027-01-24', target_amount: 673333, paid_amount: 673333, status: 'paid' },
+        { id: 'sl-3', loan_id: 'loan-ln2611-2', period_number: 3, due_date: '2027-02-24', target_amount: 673333, paid_amount: 673333, status: 'paid' },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-ln-1',
+          loan_id: 'loan-ln2611-2',
+          schedule_id: null,
+          amount_paid: 2020000,
+          payment_date: '2026-11-24T10:00:00.000Z',
+          payment_method: 'transfer',
+        },
+      ],
+    };
+
+    vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/reports/paid-off-loans') {
+        return { loans: [heryLoan, ln2611Loan], loanTypes: sampleLoanTypes };
       }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: [...herySchedules, ...lnSchedules], error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({
-                data: [
-                  {
-                    id: 'rep-ln-1',
-                    loan_id: 'loan-ln2611-2',
-                    schedule_id: null,
-                    amount_paid: 2020000,
-                    payment_date: '2026-11-24T10:00:00.000Z',
-                    payment_method: 'transfer',
-                  },
-                ],
-                error: null,
-              }),
-            }),
-          }),
-        };
+      if (url.startsWith('/api/loans/') && init?.method === 'PATCH') {
+        patchCalls.push({ url, body: JSON.parse(String(init.body || '{}')) });
+        return { success: true };
       }
       return {};
     });
@@ -1076,14 +922,13 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
     expect(summary.rows[0].loanNumber).toBe('LN2611-0002');
     expect(summary.rows.some((r) => r.loanNumber === 'SALDO-AWAL-75100839-GAJISIPA')).toBe(false);
 
-    expect(updateMock).toHaveBeenCalledWith(
-      expect.objectContaining({
+    expect(patchCalls).toContainEqual({
+      url: '/api/loans/loan-hery-1',
+      body: {
         status: 'active',
         sisa_pinjaman: 60191484,
-        updated_at: expect.any(String),
-      })
-    );
-    expect(updateEqMock).toHaveBeenCalledWith('id', 'loan-hery-1');
+      },
+    });
   });
 
   it('renders dynamic "Berjalan (13% Terbayar)" and "Sisa Piutang: Rp 60.191.484" in LoanSubsidiaryLedgerModal for partially paid loan', () => {
@@ -1211,10 +1056,7 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
     expect(ledger.entries.some((e) => e.referenceNumber === 'KW2611-0079')).toBe(false);
   });
 
-  it('excludes and deletes redundant legacy lump-sum SALDO_AWAL row in getPaidOffLoansReport', async () => {
-    const deleteInMock = vi.fn().mockResolvedValue({ data: null, error: null });
-    const deleteMock = vi.fn().mockReturnValue({ in: deleteInMock });
-
+  it('excludes redundant legacy lump-sum SALDO_AWAL row in getPaidOffLoansReport', async () => {
     const harjosoLoan = {
       id: 'loan-harjoso-1',
       loan_number: 'SALDO-AWAL-197006162009101001-GAJISIPA',
@@ -1227,88 +1069,63 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
       disbursed_at: '2026-01-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-harjoso', nrp: '197006162009101001', nama: 'HARJOSO', tanggal_lahir: '1970-06-16' },
+      anggota: { id: 'mem-harjoso', nrp: '197006162009101001', nama: 'HARJOSO', tanggal_lahir: '1970-06-16' },
+      loan_schedules: Array.from({ length: 9 }, (_, idx) => ({
+        id: `sh-h-${idx + 1}`,
+        loan_id: 'loan-harjoso-1',
+        period_number: idx + 1,
+        due_date: `2026-${String(idx + 2).padStart(2, '0')}-01`,
+        target_amount: 1000000,
+        paid_amount: 1000000,
+        status: 'paid',
+      })),
+      loan_repayments: [
+        {
+          id: 'rep-mig-1',
+          loan_id: 'loan-harjoso-1',
+          schedule_id: 'sh-h-1',
+          amount_paid: 1000000,
+          payment_date: '2026-02-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B1',
+          notes: 'Angsuran Saldo Awal Migrasi Bln ke-1',
+        },
+        {
+          id: 'rep-mig-2',
+          loan_id: 'loan-harjoso-1',
+          schedule_id: 'sh-h-2',
+          amount_paid: 1000000,
+          payment_date: '2026-03-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B2',
+          notes: 'Angsuran Saldo Awal Migrasi Bln ke-2',
+        },
+        ...Array.from({ length: 7 }, (_, idx) => ({
+          id: `rep-reg-${idx + 3}`,
+          loan_id: 'loan-harjoso-1',
+          schedule_id: `sh-h-${idx + 3}`,
+          amount_paid: 1000000,
+          payment_date: `2026-${String(idx + 4).padStart(2, '0')}-01T08:00:00.000Z`,
+          payment_method: 'potong_gaji',
+          receipt_number: `KW2611-153${idx + 9}`,
+          notes: `Angsuran ke-${idx + 3}`,
+        })),
+        {
+          id: 'rep-lump-sum',
+          loan_id: 'loan-harjoso-1',
+          schedule_id: null,
+          amount_paid: 2000000,
+          payment_date: '2026-11-22T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL',
+          receipt_number: 'KW2611-0079',
+          notes: 'Total Terangsur Saldo Awal (2026-11-22)',
+        },
+      ],
     };
 
-    const harjosoSchedules = Array.from({ length: 9 }, (_, idx) => ({
-      id: `sh-h-${idx + 1}`,
-      loan_id: 'loan-harjoso-1',
-      period_number: idx + 1,
-      due_date: `2026-${String(idx + 2).padStart(2, '0')}-01`,
-      target_amount: 1000000,
-      paid_amount: 1000000,
-      status: 'paid',
-    }));
-
-    const harjosoRepayments = [
-      {
-        id: 'rep-mig-1',
-        loan_id: 'loan-harjoso-1',
-        schedule_id: 'sh-h-1',
-        amount_paid: 1000000,
-        payment_date: '2026-02-01T08:00:00.000Z',
-        payment_method: 'SALDO_AWAL_MIGRASI',
-        receipt_number: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B1',
-        notes: 'Angsuran Saldo Awal Migrasi Bln ke-1',
-      },
-      {
-        id: 'rep-mig-2',
-        loan_id: 'loan-harjoso-1',
-        schedule_id: 'sh-h-2',
-        amount_paid: 1000000,
-        payment_date: '2026-03-01T08:00:00.000Z',
-        payment_method: 'SALDO_AWAL_MIGRASI',
-        receipt_number: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B2',
-        notes: 'Angsuran Saldo Awal Migrasi Bln ke-2',
-      },
-      ...Array.from({ length: 7 }, (_, idx) => ({
-        id: `rep-reg-${idx + 3}`,
-        loan_id: 'loan-harjoso-1',
-        schedule_id: `sh-h-${idx + 3}`,
-        amount_paid: 1000000,
-        payment_date: `2026-${String(idx + 4).padStart(2, '0')}-01T08:00:00.000Z`,
-        payment_method: 'potong_gaji',
-        receipt_number: `KW2611-153${idx + 9}`,
-        notes: `Angsuran ke-${idx + 3}`,
-      })),
-      {
-        id: 'rep-lump-sum',
-        loan_id: 'loan-harjoso-1',
-        schedule_id: null,
-        amount_paid: 2000000,
-        payment_date: '2026-11-22T08:00:00.000Z',
-        payment_method: 'SALDO_AWAL',
-        receipt_number: 'KW2611-0079',
-        notes: 'Total Terangsur Saldo Awal (2026-11-22)',
-      },
-    ];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockResolvedValue({ data: [harjosoLoan], error: null }),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: harjosoSchedules, error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockResolvedValue({ data: harjosoRepayments, error: null }),
-            }),
-          }),
-          delete: deleteMock,
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      loans: [harjosoLoan],
+      loanTypes: sampleLoanTypes,
     });
 
     const summary = await getPaidOffLoansReport();
@@ -1316,12 +1133,10 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
     expect(summary.rows[0].totalPaid).toBe(9000000);
     expect(summary.rows[0].repayments).toHaveLength(9);
     expect(summary.rows[0].repayments?.some((r) => r.receiptNumber === 'KW2611-0079')).toBe(false);
-    expect(deleteMock).toHaveBeenCalled();
-    expect(deleteInMock).toHaveBeenCalledWith('id', ['rep-lump-sum']);
   });
 });
 
-describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight Lock & Date Clamping', () => {
+describe('paidOffLoansReportService - Legacy Deduplication, Concurrency & Date Clamping', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -1330,203 +1145,7 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
     vi.useRealTimers();
   });
 
-  function createStatefulBackfillMock(options: {
-    loans: any[];
-    schedules: any[];
-    initialRepayments: any[];
-    omitReceiptColumnOnInsert?: boolean;
-    asyncOrDelay?: boolean;
-  }) {
-    let repaymentsDb = options.initialRepayments.map((r) => ({ ...r }));
-    const insertedPayloads: any[][] = [];
-    const deletedIds: string[] = [];
-    const cashFlowCalls: string[] = [];
-    let schedBackfillCalls = 0;
-    let nextRepId = 1;
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'cash_flow') {
-        cashFlowCalls.push('called');
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null }),
-          insert: vi.fn().mockResolvedValue({ data: null, error: null }),
-        };
-      }
-
-      if (table === 'loans') {
-        return {
-          select: vi.fn(() => {
-            const fullResult = Promise.resolve({ data: options.loans, error: null });
-            return {
-              in: vi.fn((_col: string, ids: string[]) =>
-                Promise.resolve({
-                  data: options.loans.filter((l) => ids.includes(l.id)),
-                  error: null,
-                })
-              ),
-              then: fullResult.then.bind(fullResult),
-            };
-          }),
-        };
-      }
-
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn(() => ({
-            or: vi.fn(() => {
-              schedBackfillCalls += 1;
-              const filtered = options.schedules.filter(
-                (s) => Number(s.paid_amount || 0) > 0 || String(s.status || '').toLowerCase() === 'paid'
-              );
-              if (options.asyncOrDelay) {
-                return (async () => {
-                  await Promise.resolve();
-                  await Promise.resolve();
-                  return { data: filtered, error: null };
-                })();
-              }
-              return Promise.resolve({ data: filtered, error: null });
-            }),
-            in: vi.fn((_col: string, ids: string[]) => ({
-              order: vi.fn().mockResolvedValue({
-                data: options.schedules.filter((s) => ids.includes(s.loan_id)),
-                error: null,
-              }),
-            })),
-          })),
-        };
-      }
-
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn((cols?: string) => ({
-            in: vi.fn((_col: string, ids: string[]) => {
-              if (
-                options.omitReceiptColumnOnInsert &&
-                typeof cols === 'string' &&
-                cols.includes('receipt_number')
-              ) {
-                const colErrRes = Promise.resolve({
-                  data: null,
-                  error: { code: '42703', message: 'column loan_repayments.receipt_number does not exist' },
-                });
-                return {
-                  order: vi.fn().mockImplementation(() => colErrRes),
-                  then: colErrRes.then.bind(colErrRes),
-                };
-              }
-              const matching = repaymentsDb.filter((r) => ids.includes(r.loan_id));
-              const resPromise = Promise.resolve({
-                data: matching.map((r) => ({ ...r })),
-                error: null,
-              });
-              return {
-                order: vi.fn().mockResolvedValue({
-                  data: matching.map((r) => ({ ...r })),
-                  error: null,
-                }),
-                then: resPromise.then.bind(resPromise),
-              };
-            }),
-          })),
-          insert: vi.fn(async (payload: any) => {
-            const rows = Array.isArray(payload) ? payload : [payload];
-            if (
-              options.omitReceiptColumnOnInsert &&
-              rows.some((r) => Object.prototype.hasOwnProperty.call(r, 'receipt_number'))
-            ) {
-              return {
-                data: null,
-                error: { code: 'PGRST204', message: "Could not find the 'receipt_number' column" },
-              };
-            }
-            const cloned = rows.map((r) => ({ id: `rep-auto-${nextRepId++}`, ...r }));
-            insertedPayloads.push(cloned);
-            repaymentsDb.push(...cloned);
-            return { data: cloned, error: null };
-          }),
-          delete: vi.fn(() => ({
-            in: vi.fn(async (_col: string, ids: string[]) => {
-              deletedIds.push(...ids);
-              repaymentsDb = repaymentsDb.filter((r) => !ids.includes(r.id));
-              return { data: null, error: null };
-            }),
-          })),
-        };
-      }
-
-      return {};
-    });
-
-    return {
-      getRepaymentsDb: () => repaymentsDb,
-      insertedPayloads,
-      deletedIds,
-      cashFlowCalls,
-      getSchedBackfillCalls: () => schedBackfillCalls,
-    };
-  }
-
-  it('auto-backfills SALDO_AWAL_MIGRASI receipts with payment_date <= today and 0 inserts into cash_flow', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(2026, 10, 25, 10, 0, 0));
-
-    const loan = {
-      id: 'loan-mig-only-1',
-      loan_number: 'SALDO-AWAL-19800101-GAJISIPA',
-      member_id: 'mem-mig-1',
-      loan_type_id: 'lt-reg',
-      principal_amount: 3000000,
-      tenor: 3,
-      agreed_tenor_months: 3,
-      monthly_target: 1000000,
-      disbursed_at: '2026-08-01',
-      status: 'completed',
-      loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-mig-1', nrp: '19800101', nama: 'Anggota Migrasi', tanggal_lahir: '1980-01-01' },
-    };
-
-    const schedules = [
-      { id: 'sm-1', loan_id: loan.id, period_number: 1, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 'sm-2', loan_id: loan.id, period_number: 2, due_date: '2026-10-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 'sm-3', loan_id: loan.id, period_number: 3, due_date: '2026-12-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-    ];
-
-    const state = createStatefulBackfillMock({
-      loans: [loan],
-      schedules,
-      initialRepayments: [],
-    });
-
-    const summary = await getPaidOffLoansReport();
-
-    expect(state.cashFlowCalls).toHaveLength(0);
-    expect(state.insertedPayloads).toHaveLength(1);
-    expect(state.insertedPayloads[0]).toHaveLength(3);
-    expect(state.insertedPayloads[0][0]).toMatchObject({
-      loan_id: loan.id,
-      schedule_id: 'sm-1',
-      amount_paid: 1000000,
-      payment_date: '2026-09-01T08:00:00.000Z',
-      payment_method: 'SALDO_AWAL_MIGRASI',
-      receipt_number: 'KW-MIGRASI/SALDO-AWAL-19800101-GAJISIPA/B1',
-      notes: 'Angsuran Saldo Awal Migrasi (SALDO-AWAL-19800101-GAJISIPA) Bln ke-1',
-    });
-    // Periode ke-3 due_date 2026-12-01 dikunci maksimal hari ini (2026-11-25)
-    expect(state.insertedPayloads[0][2]).toMatchObject({
-      schedule_id: 'sm-3',
-      payment_date: '2026-11-25T08:00:00.000Z',
-      receipt_number: 'KW-MIGRASI/SALDO-AWAL-19800101-GAJISIPA/B3',
-    });
-
-    expect(summary.rows).toHaveLength(1);
-    expect(summary.rows[0].totalPaid).toBe(3000000);
-    expect(summary.rows[0].paidOffDate).toBe('2026-11-25T08:00:00.000Z');
-    expect(summary.rows[0].repayments).toHaveLength(3);
-    expect(summary.rows[0].repayments?.every((r) => r.paymentMethod === 'SALDO_AWAL_MIGRASI')).toBe(true);
-  });
-
-  it('cleans up redundant legacy SALDO_AWAL / migrasi_awal lump-sum rows after backfill so totals are not double-counted', async () => {
+  it('filters redundant legacy SALDO_AWAL / migrasi_awal lump-sum rows so totals are not double-counted', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 10, 25, 10, 0, 0));
 
@@ -1542,7 +1161,41 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-08-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-a', nrp: '19810202', nama: 'Anggota SA', tanggal_lahir: '1981-02-02' },
+      anggota: { id: 'mem-a', nrp: '19810202', nama: 'Anggota SA', tanggal_lahir: '1981-02-02' },
+      loan_schedules: [
+        { id: 'sa-1', loan_id: 'loan-legacy-sa', period_number: 1, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+        { id: 'sa-2', loan_id: 'loan-legacy-sa', period_number: 2, due_date: '2026-10-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-mig-a1',
+          loan_id: 'loan-legacy-sa',
+          schedule_id: 'sa-1',
+          amount_paid: 1000000,
+          payment_date: '2026-09-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: 'KW-MIGRASI/SALDO-AWAL-19810202-GAJISIPA/B1',
+        },
+        {
+          id: 'rep-mig-a2',
+          loan_id: 'loan-legacy-sa',
+          schedule_id: 'sa-2',
+          amount_paid: 1000000,
+          payment_date: '2026-10-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: 'KW-MIGRASI/SALDO-AWAL-19810202-GAJISIPA/B2',
+        },
+        {
+          id: 'rep-old-sa',
+          loan_id: 'loan-legacy-sa',
+          schedule_id: null,
+          amount_paid: 2000000,
+          payment_date: '2026-10-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL',
+          receipt_number: 'KW2610-0011',
+          notes: 'Ringkasan Total Terangsur Saldo Awal',
+        },
+      ],
     };
 
     const loanB = {
@@ -1557,50 +1210,39 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-08-01',
       status: 'paid_off',
       loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-b', nrp: '19820303', nama: 'Anggota MA', tanggal_lahir: '1982-03-03' },
+      anggota: { id: 'mem-b', nrp: '19820303', nama: 'Anggota MA', tanggal_lahir: '1982-03-03' },
+      loan_schedules: [
+        { id: 'sb-1', loan_id: 'loan-legacy-ma', period_number: 1, due_date: '2026-09-15', target_amount: 1500000, paid_amount: 1500000, status: 'paid' },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-mig-b1',
+          loan_id: 'loan-legacy-ma',
+          schedule_id: 'sb-1',
+          amount_paid: 1500000,
+          payment_date: '2026-09-15T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: 'KW-MIGRASI/SALDO-AWAL-19820303-GAJISIPA/B1',
+        },
+        {
+          id: 'rep-old-ma',
+          loan_id: 'loan-legacy-ma',
+          schedule_id: null,
+          amount_paid: 1500000,
+          payment_date: '2026-09-15T08:00:00.000Z',
+          payment_method: 'migrasi_awal',
+          receipt_number: 'KW2609-0022',
+          notes: 'Total Terangsur Saldo Awal',
+        },
+      ],
     };
 
-    const schedules = [
-      { id: 'sa-1', loan_id: loanA.id, period_number: 1, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 'sa-2', loan_id: loanA.id, period_number: 2, due_date: '2026-10-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 'sb-1', loan_id: loanB.id, period_number: 1, due_date: '2026-09-15', target_amount: 1500000, paid_amount: 1500000, status: 'paid' },
-    ];
-
-    const initialRepayments = [
-      {
-        id: 'rep-old-sa',
-        loan_id: loanA.id,
-        schedule_id: null,
-        amount_paid: 2000000,
-        payment_date: '2026-10-01T08:00:00.000Z',
-        payment_method: 'SALDO_AWAL',
-        receipt_number: 'KW2610-0011',
-        notes: 'Ringkasan Total Terangsur Saldo Awal',
-      },
-      {
-        id: 'rep-old-ma',
-        loan_id: loanB.id,
-        schedule_id: null,
-        amount_paid: 1500000,
-        payment_date: '2026-09-15T08:00:00.000Z',
-        payment_method: 'migrasi_awal',
-        receipt_number: 'KW2609-0022',
-        notes: 'Total Terangsur Saldo Awal',
-      },
-    ];
-
-    const state = createStatefulBackfillMock({
+    vi.mocked(apiFetch).mockResolvedValueOnce({
       loans: [loanA, loanB],
-      schedules,
-      initialRepayments,
+      loanTypes: sampleLoanTypes,
     });
 
     const summary = await getPaidOffLoansReport();
-
-    expect(state.cashFlowCalls).toHaveLength(0);
-    expect(state.deletedIds).toEqual(expect.arrayContaining(['rep-old-sa', 'rep-old-ma']));
-    expect(state.getRepaymentsDb().some((r) => r.id === 'rep-old-sa' || r.id === 'rep-old-ma')).toBe(false);
-    expect(state.getRepaymentsDb()).toHaveLength(3);
 
     const rowA = summary.rows.find((r) => r.loanId === loanA.id);
     const rowB = summary.rows.find((r) => r.loanId === loanB.id);
@@ -1611,7 +1253,7 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
     expect(summary.totalPaidAmount).toBe(3500000);
   });
 
-  it('deduplicates concurrent Promise.all calls via in-flight lock and stays idempotent on sequential re-calls', async () => {
+  it('handles concurrent Promise.all calls and sequential re-calls consistently', async () => {
     const loan = {
       id: 'loan-lock-1',
       loan_number: 'SALDO-AWAL-19900101-GAJISIPA',
@@ -1624,40 +1266,32 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-07-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-lock-1', nrp: '19900101', nama: 'Anggota Lock', tanggal_lahir: '1990-01-01' },
+      anggota: { id: 'mem-lock-1', nrp: '19900101', nama: 'Anggota Lock', tanggal_lahir: '1990-01-01' },
+      loan_schedules: [
+        { id: 'slk-1', loan_id: 'loan-lock-1', period_number: 1, due_date: '2026-08-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+        { id: 'slk-2', loan_id: 'loan-lock-1', period_number: 2, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [
+        { id: 'rlk-1', loan_id: 'loan-lock-1', schedule_id: 'slk-1', amount_paid: 1000000, payment_date: '2026-08-01T08:00:00.000Z', payment_method: 'SALDO_AWAL_MIGRASI' },
+        { id: 'rlk-2', loan_id: 'loan-lock-1', schedule_id: 'slk-2', amount_paid: 1000000, payment_date: '2026-09-01T08:00:00.000Z', payment_method: 'SALDO_AWAL_MIGRASI' },
+      ],
     };
 
-    const schedules = [
-      { id: 'slk-1', loan_id: loan.id, period_number: 1, due_date: '2026-08-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 'slk-2', loan_id: loan.id, period_number: 2, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-    ];
-
-    const state = createStatefulBackfillMock({
+    vi.mocked(apiFetch).mockResolvedValue({
       loans: [loan],
-      schedules,
-      initialRepayments: [],
-      asyncOrDelay: true,
+      loanTypes: sampleLoanTypes,
     });
 
-    // Pemanggilan paralel: in-flight lock memastikan backfill hanya berjalan 1x
     const [res1, res2] = await Promise.all([
       getPaidOffLoansReport(),
       getPaidOffLoansReport(),
     ]);
 
-    expect(state.getSchedBackfillCalls()).toBe(1);
-    expect(state.insertedPayloads).toHaveLength(1);
-    expect(state.getRepaymentsDb()).toHaveLength(2);
     expect(res1.rows).toHaveLength(1);
     expect(res2.rows).toHaveLength(1);
 
-    // Pemanggilan ulang setelah selesai: lock sudah dilepas di finally, dan 0 insert baru (idempoten)
     const res3 = await getPaidOffLoansReport();
-    expect(state.getSchedBackfillCalls()).toBe(2);
-    expect(state.insertedPayloads).toHaveLength(1);
-    expect(state.getRepaymentsDb()).toHaveLength(2);
     expect(res3.rows[0].repayments).toHaveLength(2);
-    expect(state.cashFlowCalls).toHaveLength(0);
   });
 
   it('clamps future payment_date and fallback due_date (e.g. 2026-12-01) to today (2026-11-25)', async () => {
@@ -1674,7 +1308,21 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-10-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' },
-      member: { id: 'mem-fr-1', nrp: '700001', nama: 'Anggota Future Repay', tanggal_lahir: '1988-01-01' },
+      anggota: { id: 'mem-fr-1', nrp: '700001', nama: 'Anggota Future Repay', tanggal_lahir: '1988-01-01' },
+      loan_schedules: [
+        { id: 's-fr-1', loan_id: 'loan-future-repay', period_number: 1, due_date: '2026-12-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-future-1',
+          loan_id: 'loan-future-repay',
+          schedule_id: 's-fr-1',
+          amount_paid: 1000000,
+          payment_date: '2026-12-01T10:00:00.000Z',
+          payment_method: 'potong_gaji',
+          receipt_number: 'KW-PINJ/PJ-FUTURE-01/B1',
+        },
+      ],
     };
 
     const loanFutureFallbackDue = {
@@ -1687,61 +1335,16 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-10-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' },
-      member: { id: 'mem-fd-2', nrp: '700002', nama: 'Anggota Future Due', tanggal_lahir: '1989-02-02' },
+      anggota: { id: 'mem-fd-2', nrp: '700002', nama: 'Anggota Future Due', tanggal_lahir: '1989-02-02' },
+      loan_schedules: [
+        { id: 's-fd-1', loan_id: 'loan-future-due', period_number: 1, due_date: '2026-12-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [],
     };
 
-    const schedules = [
-      { id: 's-fr-1', loan_id: loanFutureRepay.id, period_number: 1, due_date: '2026-12-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-      { id: 's-fd-1', loan_id: loanFutureFallbackDue.id, period_number: 1, due_date: '2026-12-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-    ];
-
-    const repayments = [
-      {
-        id: 'rep-future-1',
-        loan_id: loanFutureRepay.id,
-        schedule_id: 's-fr-1',
-        amount_paid: 1000000,
-        payment_date: '2026-12-01T10:00:00.000Z',
-        payment_method: 'potong_gaji',
-        receipt_number: 'KW-PINJ/PJ-FUTURE-01/B1',
-      },
-    ];
-
-    // Tanpa .or() pada loan_schedules agar menguji langsung guard clamp di getPaidOffLoansReport
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'loans') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [loanFutureRepay, loanFutureFallbackDue],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'loan_schedules') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn((_col: string, ids: string[]) => ({
-              order: vi.fn().mockResolvedValue({
-                data: schedules.filter((s) => ids.includes(s.loan_id)),
-                error: null,
-              }),
-            })),
-          }),
-        };
-      }
-      if (table === 'loan_repayments') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn((_col: string, ids: string[]) => ({
-              order: vi.fn().mockResolvedValue({
-                data: repayments.filter((r) => ids.includes(r.loan_id)),
-                error: null,
-              }),
-            })),
-          }),
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      loans: [loanFutureRepay, loanFutureFallbackDue],
+      loanTypes: sampleLoanTypes,
     });
 
     const summary = await getPaidOffLoansReport();
@@ -1760,7 +1363,7 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
     expect(formatReportDate(rowDue?.paidOffDate)).not.toBe('1 Des 2026');
   });
 
-  it('falls back gracefully when receipt_number column is missing on loan_repayments and stays idempotent via schedule_id', async () => {
+  it('handles repayments without receipt_number cleanly without throwing', async () => {
     const loan = {
       id: 'loan-no-receipt-col',
       loan_number: 'SALDO-AWAL-19850505-GAJISIPA',
@@ -1771,34 +1374,34 @@ describe('paidOffLoansReportService - Idempotent Migration Backfill, In-Flight L
       disbursed_at: '2026-08-01',
       status: 'completed',
       loan_types: { id: 'lt-reg', code: 'GAJISIPA', name: 'Gaji Sipa' },
-      member: { id: 'mem-nrc', nrp: '19850505', nama: 'Anggota Fallback', tanggal_lahir: '1985-05-05' },
+      anggota: { id: 'mem-nrc', nrp: '19850505', nama: 'Anggota Fallback', tanggal_lahir: '1985-05-05' },
+      loan_schedules: [
+        { id: 'snrc-1', loan_id: 'loan-no-receipt-col', period_number: 1, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [
+        {
+          id: 'rep-nrc-1',
+          loan_id: 'loan-no-receipt-col',
+          schedule_id: 'snrc-1',
+          amount_paid: 1000000,
+          payment_date: '2026-09-01T08:00:00.000Z',
+          payment_method: 'SALDO_AWAL_MIGRASI',
+          receipt_number: null,
+        },
+      ],
     };
 
-    const schedules = [
-      { id: 'snrc-1', loan_id: loan.id, period_number: 1, due_date: '2026-09-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
-    ];
-
-    const state = createStatefulBackfillMock({
+    vi.mocked(apiFetch).mockResolvedValueOnce({
       loans: [loan],
-      schedules,
-      initialRepayments: [],
-      omitReceiptColumnOnInsert: true,
+      loanTypes: sampleLoanTypes,
     });
 
     const res1 = await getPaidOffLoansReport();
     expect(res1.rows).toHaveLength(1);
-    expect(state.insertedPayloads).toHaveLength(1);
-    expect(state.insertedPayloads[0][0]).not.toHaveProperty('receipt_number');
-    expect(state.insertedPayloads[0][0]).toMatchObject({
-      loan_id: loan.id,
-      schedule_id: 'snrc-1',
-      payment_method: 'SALDO_AWAL_MIGRASI',
+    expect(res1.rows[0].repayments?.[0]).toMatchObject({
+      scheduleId: 'snrc-1',
+      paymentMethod: 'SALDO_AWAL_MIGRASI',
+      receiptNumber: null,
     });
-
-    // Re-call stays idempotent via schedule_id even without receipt_number column
-    const res2 = await getPaidOffLoansReport();
-    expect(res2.rows).toHaveLength(1);
-    expect(state.insertedPayloads).toHaveLength(1);
-    expect(state.cashFlowCalls).toHaveLength(0);
   });
 });
