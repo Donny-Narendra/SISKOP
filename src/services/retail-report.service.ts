@@ -10,8 +10,8 @@ const CHUNK_SIZE = 100;
 const yieldToBrowser = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
 
 /**
- * Mengambil seluruh baris dari kueri Supabase menggunakan paginasi .range(from, from + 999)
- * agar tidak terpotong batas max_rows = 1000 PostgREST.
+ * Mengambil seluruh baris dari builder kueri secara berulang menggunakan paginasi .range(from, from + 999)
+ * per halaman (PAGE_SIZE = 1000) agar tidak terpotong batas jumlah baris per permintaan.
  * Tetap kompatibel dengan mock unit test yang tidak menyediakan method .range().
  */
 export async function fetchAllPaged<T = any>(

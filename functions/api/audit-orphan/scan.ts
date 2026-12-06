@@ -1220,9 +1220,10 @@ export const onRequestGet: AppPagesFunction = async (context) => {
 
   const { env } = context;
 
-  // Query all 9 existing D1 tables in parallel without 1000-row cap.
-  // Legacy Supabase tables `loan_installments` & `lebaran_disbursement_cycles`
-  // do NOT exist in D1 and intentionally default to empty arrays [].
+  // Query all 9 primary D1 tables in parallel without a 1000-row cap.
+  // `loan_installments` is an unused legacy schema in D1, and
+  // `lebaran_disbursement_cycles` (added via D1 migration 0006) is not scanned here;
+  // both intentionally default to empty arrays [].
   const [
     cashFlowsRes,
     loansRes,
