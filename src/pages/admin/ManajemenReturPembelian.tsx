@@ -32,17 +32,24 @@ import {
   ClaimStatus,
   PurchaseReturnType,
 } from '../../services/purchaseReturnService';
-import { supabase } from '../../lib/supabaseClient';
+import { useAuth } from '../../contexts/AuthContext';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenReturPembelian() {
   const navigate = useNavigate();
   const { showToast } = useFeedback();
+  const { user } = useAuth();
 
   const [returns, setReturns] = useState<PurchaseReturn[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
-  const [currentUser, setCurrentUser] = useState<{ id: string; name: string; role: string } | null>(null);
+  const currentUser = user
+    ? {
+        id: user.id,
+        name: user.full_name || user.email || 'Pengelola',
+        role: user.role,
+      }
+    : null;
 
   // Filter & Search states
   const [searchTerm, setSearchTerm] = useState('');
@@ -74,39 +81,7 @@ export default function ManajemenReturPembelian() {
 
   useEffect(() => {
     fetchReturns();
-    fetchCurrentUser();
   }, []);
-
-  const fetchCurrentUser = async () => {
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
-        const { data: profile } = await supabase
-          .from('pengelola')
-          .select('nama, role')
-          .eq('id', user.id)
-          .single();
-
-        setCurrentUser({
-          id: user.id,
-          name: profile?.nama || user.user_metadata?.nama || user.email || 'Pengelola',
-          role: profile?.role || 'admin',
-        });
-      } else {
-        setCurrentUser({
-          id: 'dev-admin-id',
-          name: 'Admin SIMKOP',
-          role: 'admin',
-        });
-      }
-    } catch {
-      setCurrentUser({
-        id: 'dev-admin-id',
-        name: 'Admin SIMKOP',
-        role: 'admin',
-      });
-    }
-  };
 
   const fetchReturns = async () => {
     try {
