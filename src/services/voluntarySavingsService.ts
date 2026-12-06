@@ -1,7 +1,5 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { DepositType } from './depositManagementService';
-import { insertAuditLog } from './auditService';
-import { formatIndividualWithdrawalCashFlowDescription } from '../utils/withdrawalCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
 
 export interface AdditionalDepositProduct extends DepositType {
@@ -97,31 +95,54 @@ function getFrequencyLabel(frequencyType?: string): string {
   return frequencyType || '-';
 }
 
-async function fetchAllPaged<T = any>(
-  table: string,
-  selectColumns: string,
-  applyFilter?: (q: any) => any
-): Promise<T[]> {
-  const pageSize = 1000;
-  let offset = 0;
-  const results: T[] = [];
+interface DepositAccountApiRow {
+  id: string;
+  member_id: string;
+  deposit_type_id: string;
+  balance?: number;
+}
 
-  while (true) {
-    let query = supabase.from(table).select(selectColumns).range(offset, offset + pageSize - 1);
-    if (applyFilter) {
-      query = applyFilter(query);
-    }
-    const { data, error } = await query;
-    if (error) {
-      throw new Error(`Gagal memuat data ${table}: ${error.message}`);
-    }
-    const rows = (data || []) as T[];
-    results.push(...rows);
-    if (rows.length < pageSize) break;
-    offset += pageSize;
-  }
+interface DepositTransactionApiRow {
+  id: string;
+  member_deposit_id?: string | null;
+  member_id?: string | null;
+  deposit_type_id?: string | null;
+  amount: number;
+  transaction_type?: string | null;
+  transaction_date?: string | null;
+  created_at?: string | null;
+  reference_no?: string | null;
+  description?: string | null;
+  payment_method?: string | null;
+}
 
-  return results;
+interface MemberApiRow {
+  id: string;
+  nrp?: string | null;
+  nama?: string | null;
+  status?: string | null;
+  bank_account_number?: string | null;
+}
+
+function getTransactionSortTimestamp(tx: {
+  transaction_date?: string | null;
+  created_at?: string | null;
+}): number {
+  const raw = tx.transaction_date || tx.created_at || '';
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function compareTransactionsAsc(
+  a: { id?: string; transaction_date?: string | null; created_at?: string | null },
+  b: { id?: string; transaction_date?: string | null; created_at?: string | null }
+): number {
+  const diff = getTransactionSortTimestamp(a) - getTransactionSortTimestamp(b);
+  if (diff !== 0) return diff;
+  const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  if (createdCmp !== 0) return createdCmp;
+  return String(a.id || '').localeCompare(String(b.id || ''));
 }
 
 /**
@@ -129,77 +150,94 @@ async function fetchAllPaged<T = any>(
  * dengan mengecualikan Simpanan Pokok secara ketat.
  */
 export async function getAdditionalDepositProducts(): Promise<AdditionalDepositProduct[]> {
-  const { data, error } = await supabase
-    .from('deposit_types')
-    .select('*')
-    .eq('is_active', true)
-    .order('name', { ascending: true });
+  const res = await apiFetch<{ types?: DepositType[] }>('/api/deposits/types', {
+    method: 'GET',
+  });
 
-  if (error) {
-    throw new Error(`Gagal memuat produk simpanan tambahan: ${error.message}`);
-  }
-
-  return (data || [])
-    .filter((dt: any) => isAdditionalFrequency(dt.frequency_type) && !isPokokProduct(dt))
-    .map((dt: any) => ({
+  return (res?.types || [])
+    .filter(
+      (dt) =>
+        dt.is_active !== false &&
+        isAdditionalFrequency(dt.frequency_type) &&
+        !isPokokProduct(dt)
+    )
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+    .map((dt) => ({
       ...dt,
       frequency_label: getFrequencyLabel(dt.frequency_type),
     }));
 }
 
 /**
- * Mengambil daftar seluruh anggota aktif (paginasi anti-1000-baris) beserta ringkasan
+ * Mengambil daftar seluruh anggota aktif beserta ringkasan
  * saldo bersih masing-masing produk simpanan tambahan.
  */
 export async function getMembersWithAdditionalSavingsSummary(): Promise<{
   products: AdditionalDepositProduct[];
   members: MemberAdditionalSavingsSummary[];
 }> {
-  const products = await getAdditionalDepositProducts();
-  const productIds = products.map((p) => p.id);
+  const [products, membersRes] = await Promise.all([
+    getAdditionalDepositProducts(),
+    apiFetch<{ members?: MemberApiRow[] }>('/api/members?status=aktif', {
+      method: 'GET',
+    }),
+  ]);
 
-  const membersRaw = await fetchAllPaged<any>('anggota', 'id, nrp, nama, status, bank_account_number', (q) =>
-    q.eq('status', 'aktif').order('nama', { ascending: true })
+  const membersRaw = [...(membersRes?.members || [])].sort((a, b) =>
+    String(a.nama || '').localeCompare(String(b.nama || ''))
   );
+  const productIdSet = new Set(products.map((p) => p.id));
 
-  let memberDeposits: any[] = [];
-  if (productIds.length > 0) {
-    memberDeposits = await fetchAllPaged<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id',
-      (q) => q.in('deposit_type_id', productIds)
+  let accounts: DepositAccountApiRow[] = [];
+  let transactions: DepositTransactionApiRow[] = [];
+
+  if (productIdSet.size > 0) {
+    const depositsRes = await apiFetch<{
+      accounts?: DepositAccountApiRow[];
+      transactions?: DepositTransactionApiRow[];
+    }>('/api/deposits?view=all', { method: 'GET' });
+
+    accounts = (depositsRes?.accounts || []).filter((acc) =>
+      productIdSet.has(acc.deposit_type_id)
     );
+    transactions = depositsRes?.transactions || [];
   }
 
-  const depositIds = memberDeposits.map((md) => md.id).filter(Boolean);
-  const allTxs: any[] = [];
-  if (depositIds.length > 0) {
-    const chunkSize = 200;
-    for (let i = 0; i < depositIds.length; i += chunkSize) {
-      const chunk = depositIds.slice(i, i + chunkSize);
-      const chunkTxs = await fetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, amount, transaction_type',
-        (q) => q.in('member_deposit_id', chunk)
-      );
-      allTxs.push(...chunkTxs);
+  const accountById = new Map<string, DepositAccountApiRow>();
+  for (const acc of accounts) {
+    if (acc.id) {
+      accountById.set(acc.id, acc);
     }
   }
 
   const netByAccountId = new Map<string, number>();
-  for (const tx of allTxs) {
-    const accId = tx.member_deposit_id;
-    if (!accId) continue;
+  const accountsWithTx = new Set<string>();
+  const balanceByMemberProduct = new Map<string, number>();
+
+  for (const tx of transactions) {
     const amt = Number(tx.amount || 0);
     const delta = tx.transaction_type === 'withdrawal' ? -amt : amt;
-    netByAccountId.set(accId, (netByAccountId.get(accId) || 0) + delta);
+    const accId = tx.member_deposit_id || '';
+
+    if (accId && accountById.has(accId)) {
+      accountsWithTx.add(accId);
+      netByAccountId.set(accId, (netByAccountId.get(accId) || 0) + delta);
+    } else if (
+      tx.member_id &&
+      tx.deposit_type_id &&
+      productIdSet.has(tx.deposit_type_id)
+    ) {
+      const key = `${tx.member_id}::${tx.deposit_type_id}`;
+      balanceByMemberProduct.set(key, (balanceByMemberProduct.get(key) || 0) + delta);
+    }
   }
 
-  const balanceByMemberProduct = new Map<string, number>();
-  for (const md of memberDeposits) {
-    const key = `${md.member_id}::${md.deposit_type_id}`;
-    const accNet = netByAccountId.get(md.id) || 0;
-    balanceByMemberProduct.set(key, (balanceByMemberProduct.get(key) || 0) + accNet);
+  for (const acc of accounts) {
+    const key = `${acc.member_id}::${acc.deposit_type_id}`;
+    const accBalance = accountsWithTx.has(acc.id)
+      ? netByAccountId.get(acc.id) || 0
+      : Number(acc.balance ?? 0);
+    balanceByMemberProduct.set(key, (balanceByMemberProduct.get(key) || 0) + accBalance);
   }
 
   const members: MemberAdditionalSavingsSummary[] = membersRaw.map((m) => {
@@ -242,18 +280,7 @@ export async function getMemberProductStatement(
   memberId: string,
   depositTypeId: string
 ): Promise<MemberProductStatement> {
-  const { data: accounts, error: accErr } = await supabase
-    .from('member_deposits')
-    .select('id, member_id, deposit_type_id')
-    .eq('member_id', memberId)
-    .eq('deposit_type_id', depositTypeId);
-
-  if (accErr) {
-    throw new Error(`Gagal memuat rekening simpanan anggota: ${accErr.message}`);
-  }
-
-  const accountIds = (accounts || []).map((a: any) => a.id).filter(Boolean);
-  if (accountIds.length === 0) {
+  if (!memberId || !depositTypeId) {
     return {
       memberId,
       depositTypeId,
@@ -265,17 +292,39 @@ export async function getMemberProductStatement(
     };
   }
 
-  const txs = await fetchAllPaged<any>(
-    'deposit_transactions',
-    '*',
-    (q) => q.in('member_deposit_id', accountIds).order('created_at', { ascending: true }).order('id', { ascending: true })
-  );
+  const params = new URLSearchParams({
+    view: 'all',
+    member_id: memberId,
+    deposit_type_id: depositTypeId,
+  });
+  const res = await apiFetch<{
+    accounts?: DepositAccountApiRow[];
+    transactions?: DepositTransactionApiRow[];
+  }>(`/api/deposits?${params.toString()}`, { method: 'GET' });
+
+  const accounts = res?.accounts || [];
+  const accountIds = accounts.map((a) => a.id).filter(Boolean);
+  const rawTxs = res?.transactions || [];
+
+  if (accountIds.length === 0 && rawTxs.length === 0) {
+    return {
+      memberId,
+      depositTypeId,
+      memberDepositId: null,
+      currentBalance: 0,
+      totalCredit: 0,
+      totalDebit: 0,
+      entries: [],
+    };
+  }
+
+  const txs = [...rawTxs].sort(compareTransactionsAsc);
 
   let runningBalance = 0;
   let totalCredit = 0;
   let totalDebit = 0;
 
-  const entries: StatementEntry[] = txs.map((tx: any) => {
+  const entries: StatementEntry[] = txs.map((tx) => {
     const amt = Number(tx.amount || 0);
     const isDeposit = !tx.transaction_type || tx.transaction_type === 'deposit';
     const credit = isDeposit ? amt : 0;
@@ -288,7 +337,8 @@ export async function getMemberProductStatement(
       id: tx.id,
       date: tx.transaction_date || tx.created_at || new Date().toISOString(),
       referenceNo: tx.reference_no || `TRX-${String(tx.id).slice(0, 8).toUpperCase()}`,
-      description: tx.description || (isDeposit ? 'Setoran Simpanan Mandiri' : 'Penarikan Simpanan'),
+      description:
+        tx.description || (isDeposit ? 'Setoran Simpanan Mandiri' : 'Penarikan Simpanan'),
       paymentMethod: tx.payment_method || '-',
       transactionType: tx.transaction_type || 'deposit',
       credit,
@@ -300,7 +350,7 @@ export async function getMemberProductStatement(
   return {
     memberId,
     depositTypeId,
-    memberDepositId: accountIds[0],
+    memberDepositId: accountIds[0] ?? rawTxs[0]?.member_deposit_id ?? null,
     currentBalance: runningBalance,
     totalCredit,
     totalDebit,
@@ -308,23 +358,13 @@ export async function getMemberProductStatement(
   };
 }
 
-function isPostgrestColumnError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    err?.code === 'PGRST204' ||
-    err?.code === '42703' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
-}
-
 /**
- * Mencatat setoran simpanan mandiri langsung ke rekening anggota dan audit_logs.
+ * Mencatat setoran simpanan mandiri langsung melalui endpoint D1 `/api/deposits/transactions`.
  */
 export async function recordVoluntaryDeposit(
   payload: RecordVoluntaryDepositPayload
 ): Promise<{ transactionId: string; referenceNo: string; memberDepositId: string }> {
-  const amount = Number(payload.amount || 0);
+  const amount = Math.round(Number(payload.amount || 0));
   if (!payload.memberId || !payload.depositTypeId) {
     throw new Error('Anggota dan produk simpanan wajib dipilih.');
   }
@@ -332,114 +372,49 @@ export async function recordVoluntaryDeposit(
     throw new Error('Nominal setoran harus lebih besar dari 0.');
   }
 
-  // 1. Pastikan rekening member_deposits tersedia
-  const { data: existingAccounts, error: findErr } = await supabase
-    .from('member_deposits')
-    .select('id')
-    .eq('member_id', payload.memberId)
-    .eq('deposit_type_id', payload.depositTypeId)
-    .limit(1);
-
-  if (findErr) {
-    throw new Error(`Gagal memeriksa rekening simpanan: ${findErr.message}`);
-  }
-
-  let memberDepositId = existingAccounts?.[0]?.id as string | undefined;
-  if (!memberDepositId) {
-    const { data: createdAcc, error: createErr } = await supabase
-      .from('member_deposits')
-      .insert({
-        member_id: payload.memberId,
-        deposit_type_id: payload.depositTypeId,
-      })
-      .select('id')
-      .single();
-
-    if (createErr || !createdAcc?.id) {
-      throw new Error(`Gagal membuat rekening simpanan anggota: ${createErr?.message || 'Unknown error'}`);
-    }
-    memberDepositId = createdAcc.id;
-  }
-
   const now = new Date();
   const referenceNo =
     (payload.referenceNo || '').trim() ||
-    (await generateNextCompactRegister(supabase, {
+    (await generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
       date: now,
     }));
-  const description = (payload.notes || '').trim() || `Setoran Mandiri (${payload.paymentMethod || 'Tunai'})`;
+  const description =
+    (payload.notes || '').trim() ||
+    `Setoran Mandiri (${payload.paymentMethod || 'Tunai'})`;
 
-  const fullInsert: Record<string, any> = {
-    member_deposit_id: memberDepositId,
-    transaction_type: 'deposit',
-    amount,
-    for_month: now.getMonth() + 1,
-    for_year: now.getFullYear(),
-    description,
-    reference_no: referenceNo,
-    payment_method: payload.paymentMethod || 'Tunai',
-    transaction_date: now.toISOString(),
-  };
-
-  let insertedTx: any = null;
-  const { data: d1, error: e1 } = await supabase
-    .from('deposit_transactions')
-    .insert(fullInsert)
-    .select('id')
-    .single();
-
-  if (!e1) {
-    insertedTx = d1;
-  } else if (isPostgrestColumnError(e1)) {
-    const fallbackPayload: Record<string, any> = {
-      member_deposit_id: memberDepositId,
+  const res = await apiFetch<{
+    success?: boolean;
+    transaction?: {
+      id?: string;
+      member_deposit_id?: string;
+      reference_no?: string | null;
+    } | null;
+    account?: { id?: string } | null;
+  }>('/api/deposits/transactions', {
+    method: 'POST',
+    body: JSON.stringify({
       transaction_type: 'deposit',
+      member_id: payload.memberId,
+      deposit_type_id: payload.depositTypeId,
       amount,
-      for_month: now.getMonth() + 1,
-      for_year: now.getFullYear(),
-      description: `${description} [${referenceNo}]`,
-    };
-    const { data: d2, error: e2 } = await supabase
-      .from('deposit_transactions')
-      .insert(fallbackPayload)
-      .select('id')
-      .single();
-    if (e2) {
-      throw new Error(`Gagal menyimpan setoran mandiri: ${e2.message}`);
-    }
-    insertedTx = d2;
-  } else {
-    throw new Error(`Gagal menyimpan setoran mandiri: ${e1.message}`);
-  }
+      payment_method: payload.paymentMethod || 'Tunai',
+      reference_no: referenceNo,
+      description,
+      notes: payload.notes?.trim() || undefined,
+    }),
+  });
 
-  const txId = String(insertedTx?.id || referenceNo);
-
-  try {
-    await insertAuditLog({
-      table_name: 'deposit_transactions',
-      action: 'VOLUNTARY_DEPOSIT',
-      record_id: txId,
-      performed_by: payload.userId || null,
-      notes: `Setoran mandiri ${referenceNo} sebesar ${amount}`,
-      new_data: {
-        member_id: payload.memberId,
-        deposit_type_id: payload.depositTypeId,
-        member_deposit_id: memberDepositId,
-        amount,
-        payment_method: payload.paymentMethod,
-        reference_no: referenceNo,
-      },
-    });
-  } catch {
-    // Non-blocking audit log
-  }
+  const txId = String(res?.transaction?.id || referenceNo);
+  const memberDepositId = String(
+    res?.transaction?.member_deposit_id || res?.account?.id || ''
+  );
 
   return {
     transactionId: txId,
-    referenceNo,
+    referenceNo: String(res?.transaction?.reference_no || referenceNo),
     memberDepositId,
   };
 }
@@ -455,19 +430,23 @@ export async function getMemberActiveLoanSummary(
   }
 
   try {
-    const { data, error } = await supabase
-      .from('loans')
-      .select('id, sisa_pinjaman, principal_amount, amount, status')
-      .eq('member_id', memberId)
-      .in('status', ['active', 'approved'])
-      .gt('sisa_pinjaman', 0);
+    const res = await apiFetch<{
+      loans?: Array<{
+        id: string;
+        sisa_pinjaman?: number;
+        principal_amount?: number;
+        amount?: number;
+        status?: string;
+      }>;
+    }>(`/api/loans?member_id=${encodeURIComponent(memberId)}&status=ACTIVE`, {
+      method: 'GET',
+    });
 
-    if (error) {
-      return { activeLoanCount: 0, totalRemainingDebt: 0 };
-    }
+    const rows = (res?.loans || []).filter(
+      (row) => Number(row.sisa_pinjaman ?? 0) > 0
+    );
 
-    const rows = data || [];
-    const totalRemainingDebt = rows.reduce((sum: number, row: any) => {
+    const totalRemainingDebt = rows.reduce((sum, row) => {
       const sisa = Number(row.sisa_pinjaman ?? row.principal_amount ?? row.amount ?? 0);
       return sum + Math.max(0, sisa);
     }, 0);
@@ -482,7 +461,8 @@ export async function getMemberActiveLoanSummary(
 }
 
 /**
- * Mencatat pencairan / penarikan simpanan tambahan ke deposit_transactions, cash_flow, dan audit_logs.
+ * Mencatat pencairan / penarikan simpanan tambahan via D1 `/api/deposits/transactions`
+ * (server melakukan guard saldo atomik, mencatat `cash_flow` keluar, dan menulis `audit_logs`).
  */
 export async function recordVoluntaryWithdrawal(
   payload: RecordVoluntaryWithdrawalPayload
@@ -498,43 +478,10 @@ export async function recordVoluntaryWithdrawal(
     throw new Error('Alasan / keperluan pencairan wajib diisi.');
   }
 
-  // 1. Cek akun member_deposits dan verifikasi saldo bersih terkini
-  const { data: accounts, error: accErr } = await supabase
-    .from('member_deposits')
-    .select('id')
-    .eq('member_id', payload.memberId)
-    .eq('deposit_type_id', payload.depositTypeId);
-
-  if (accErr) {
-    throw new Error(`Gagal memeriksa rekening simpanan: ${accErr.message}`);
-  }
-
-  const accountIds = (accounts || []).map((a: any) => a.id).filter(Boolean);
-  if (accountIds.length === 0) {
-    throw new Error('Saldo tidak mencukupi untuk pencairan ini.');
-  }
-
-  const txs = await fetchAllPaged<any>(
-    'deposit_transactions',
-    'id, amount, transaction_type',
-    (q) => q.in('member_deposit_id', accountIds)
-  );
-
-  const currentBalance = txs.reduce((bal: number, tx: any) => {
-    const amt = Number(tx.amount || 0);
-    return tx.transaction_type === 'withdrawal' ? bal - amt : bal + amt;
-  }, 0);
-
-  if (amount > currentBalance) {
-    throw new Error('Saldo tidak mencukupi untuk pencairan ini.');
-  }
-
-  const memberDepositId = accountIds[0];
   const now = new Date();
-  const nowIso = now.toISOString();
   const finalRef =
     payload.referenceNo?.trim() ||
-    (await generateNextCompactRegister(supabase, {
+    (await generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
@@ -546,113 +493,37 @@ export async function recordVoluntaryWithdrawal(
       : 'Tunai';
   const fullDescription = `Pencairan ${payload.depositTypeName} (${methodLabel}) - ${payload.notes.trim()}`;
 
-  // Langkah A — Catat Debet Penarikan ke public.deposit_transactions
-  const fullInsert: Record<string, any> = {
-    member_deposit_id: memberDepositId,
-    transaction_type: 'withdrawal',
-    amount,
-    for_month: now.getMonth() + 1,
-    for_year: now.getFullYear(),
-    description: fullDescription,
-    reference_no: finalRef,
-    payment_method: payload.paymentMethod,
-    notes: payload.notes.trim(),
-    transaction_date: nowIso,
-    created_by: payload.userId || null,
-    created_at: nowIso,
-  };
-
-  let txData: any = null;
-  const { data: d1, error: e1 } = await supabase
-    .from('deposit_transactions')
-    .insert(fullInsert)
-    .select()
-    .single();
-
-  if (!e1) {
-    txData = d1;
-  } else if (isPostgrestColumnError(e1)) {
-    const fallbackInsert: Record<string, any> = {
-      member_deposit_id: memberDepositId,
+  const res = await apiFetch<{
+    success?: boolean;
+    transaction?: {
+      id?: string;
+      member_deposit_id?: string;
+      reference_no?: string | null;
+    } | null;
+    account?: { id?: string } | null;
+  }>('/api/deposits/transactions', {
+    method: 'POST',
+    body: JSON.stringify({
       transaction_type: 'withdrawal',
+      member_id: payload.memberId,
+      deposit_type_id: payload.depositTypeId,
       amount,
-      for_month: now.getMonth() + 1,
-      for_year: now.getFullYear(),
-      description: `${fullDescription} [${finalRef}]`,
-      reference_no: finalRef,
       payment_method: payload.paymentMethod,
-    };
-    const { data: d2, error: e2 } = await supabase
-      .from('deposit_transactions')
-      .insert(fallbackInsert)
-      .select()
-      .single();
-    if (e2) {
-      throw new Error(`Gagal menyimpan pencairan simpanan: ${e2.message}`);
-    }
-    txData = d2;
-  } else {
-    throw new Error(`Gagal menyimpan pencairan simpanan: ${e1.message}`);
-  }
-
-  const txId = String(txData?.id || finalRef);
-
-  // Langkah B — Catat Pengeluaran Kas ke public.cash_flow
-  const cashFlowDescription = formatIndividualWithdrawalCashFlowDescription({
-    depositTypeName: payload.depositTypeName,
-    memberNrp: payload.memberNrp,
-    memberName: payload.memberName,
-    amount,
+      reference_no: finalRef,
+      description: fullDescription,
+      notes: payload.notes.trim(),
+      category: 'PENARIKAN_SIMPANAN',
+    }),
   });
 
-  try {
-    const { error: cfErr } = await supabase.from('cash_flow').insert({
-      direction: 'out',
-      category: 'PENARIKAN_SIMPANAN',
-      amount,
-      description: cashFlowDescription,
-      reference_id: txId,
-      created_by: payload.userId || null,
-      created_at: nowIso,
-    });
-    if (cfErr && isPostgrestColumnError(cfErr)) {
-      await supabase.from('cash_flow').insert({
-        direction: 'out',
-        category: 'PENARIKAN_SIMPANAN',
-        amount,
-        reference_id: txId,
-      });
-    }
-  } catch {
-    // Non-blocking cash_flow fallback
-  }
-
-  // Langkah C — Catat Rekam Jejak ke public.audit_logs
-  try {
-    await insertAuditLog({
-      table_name: 'deposit_transactions',
-      action: 'VOLUNTARY_WITHDRAWAL',
-      record_id: txId,
-      entity_name: 'deposit_transactions',
-      entity_id: txId,
-      new_data: {
-        member_id: payload.memberId,
-        deposit_type: payload.depositTypeName,
-        amount,
-        payment_method: payload.paymentMethod,
-        reference_no: finalRef,
-        notes: payload.notes.trim(),
-      },
-      performed_by: payload.userId || null,
-      notes: `${fullDescription} (${finalRef})`,
-    });
-  } catch {
-    // Non-blocking audit log
-  }
+  const txId = String(res?.transaction?.id || finalRef);
+  const memberDepositId = String(
+    res?.transaction?.member_deposit_id || res?.account?.id || ''
+  );
 
   return {
     transactionId: txId,
-    referenceNo: finalRef,
+    referenceNo: String(res?.transaction?.reference_no || finalRef),
     memberDepositId,
   };
 }

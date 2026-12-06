@@ -4,17 +4,14 @@ import { describe, it, expect, vi } from 'vitest';
 import CycleRecipientsModal from './CycleRecipientsModal';
 import { LebaranDisbursementCycle } from '../../../services/bulkWithdrawalService';
 
-// Mock Supabase
-vi.mock('../../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(() => ({
-      select: vi.fn(() => ({
-        eq: vi.fn(() => ({
-          order: vi.fn(() => Promise.resolve({ data: [], error: null }))
-        }))
-      }))
-    }))
-  }
+vi.mock('../../../services/bulkWithdrawalService', () => ({
+  bulkWithdrawalService: {
+    getCycleRecipients: vi.fn().mockResolvedValue([]),
+  },
+  resolveCycleEffectiveDate: (cycle?: { cut_off_date?: string; disbursement_date?: string } | null) =>
+    cycle?.cut_off_date || cycle?.disbursement_date || null,
+  formatCycleDisplayDate: (cycle?: { cut_off_date?: string; disbursement_date?: string } | null) =>
+    cycle?.cut_off_date || cycle?.disbursement_date ? '10 April 2024' : '-',
 }));
 
 describe('CycleRecipientsModal Component', () => {
