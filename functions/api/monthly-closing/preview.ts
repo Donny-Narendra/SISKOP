@@ -1,0 +1,1991 @@
+import { jsonResponse } from '../../lib/auth';
+import { getEffectivePeriodDateIso, toIntRupiah } from '../../lib/d1Helpers';
+import type { AppPagesFunction } from '../../lib/types';
+
+export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
+
+export interface MemberActiveLoanTypeBreakdown {
+  typeId?: string | null;
+  typeCode?: string | null;
+  typeName: string;
+  remaining: number;
+}
+
+export interface MonthlyMemberSummaryRowD1 {
+  memberId: string;
+  memberNrp: string;
+  memberName: string;
+  satker?: string | null;
+  nomorReferensi?: string | null;
+  memberStatus: MonthlyMemberSummaryStatus;
+  openingPokok: number;
+  inPokok: number;
+  outPokok: number;
+  closingPokok: number;
+  openingWajib: number;
+  inWajib: number;
+  outWajib: number;
+  closingWajib: number;
+  openingBelanja: number;
+  inBelanja: number;
+  outBelanja: number;
+  closingBelanja: number;
+  openingLebaran: number;
+  inLebaran: number;
+  outLebaran: number;
+  closingLebaran: number;
+  closingSavingsTotal: number;
+  openingLoan: number;
+  newLoan: number;
+  paidLoan: number;
+  closingLoan: number;
+  activeLoanTypes: MemberActiveLoanTypeBreakdown[];
+  openingStoreCredit: number;
+  newStoreCredit: number;
+  paidStoreCredit: number;
+  closingStoreCredit: number;
+  openingFailedDebit: number;
+  newFailedDebit: number;
+  paidFailedDebit: number;
+  closingFailedDebit: number;
+  closingTotalReceivables: number;
+  monthlyShopping: number;
+  ytdShopping: number;
+  monthlyLoanMargin: number;
+  ytdLoanMargin: number;
+}
+
+export interface MonthlyClosingSnapshotD1 {
+  fiscalYear: number;
+  periodMonth: number;
+  cutoffDate: string;
+  openingCashBalance: number;
+  monthlyCashIn: number;
+  monthlyCashOut: number;
+  closingCashBalance: number;
+  totalSavingsBalance: number;
+  savingsPokok: number;
+  savingsWajib: number;
+  savingsBelanja: number;
+  savingsLebaran: number;
+  activeLoanCount: number;
+  totalLoanReceivable: number;
+  totalStoreCreditReceivable: number;
+  totalFailedDebitReceivable: number;
+  inventoryValuation: number;
+  unpaidSupplierDebt: number;
+  totalAssets: number;
+  totalLiabilities: number;
+  initialCapitalAndReserves: number;
+  totalEquity: number;
+  totalPassiva: number;
+  monthlyRevenue: number;
+  monthlyCogs: number;
+  monthlyGrossProfit: number;
+  monthlyFinancingMargin: number;
+  monthlyOpnameImpact: number;
+  monthlyOpex: number;
+  monthlyNetShu: number;
+  ytdRevenue: number;
+  ytdCogs: number;
+  ytdGrossProfit: number;
+  ytdFinancingMargin: number;
+  ytdOpnameImpact: number;
+  ytdOpex: number;
+  ytdNetShu: number;
+  memberSummaries: MonthlyMemberSummaryRowD1[];
+  rollForwardSource: {
+    fiscalYear: number;
+    periodMonth: number;
+    mode: 'roll_forward' | 'bootstrap';
+  };
+}
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function extractDatePart(raw?: string | null): string {
+  if (!raw) return '';
+  const match = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
+
+function resolveLatestDate(prev: string | undefined, candidate: string): string {
+  if (!candidate) return prev || '';
+  if (!prev) return candidate;
+  return candidate > prev ? candidate : prev;
+}
+
+function stripResignedNrpPrefix(nrp?: string | null): string {
+  return String(nrp || '')
+    .trim()
+    .replace(/^\(lama\s*\d+\)\s*/i, '')
+    .trim();
+}
+
+function isResignedMemberRecord(member: {
+  status?: string | null;
+  membership_status?: string | null;
+}): boolean {
+  const mst = String(member.membership_status || '').trim().toUpperCase();
+  const st = String(member.status || '').trim().toLowerCase();
+  return mst === 'RESIGNED' || st === 'keluar' || (!mst && st === 'nonaktif');
+}
+
+function normalizeDepositTypeCode(codeOrName?: string | null): string {
+  const raw = String(codeOrName || '').trim().toUpperCase();
+  if (!raw) return '';
+  if (raw === 'SP' || raw === 'POKOK') return 'POKOK';
+  if (raw === 'SW' || raw === 'WAJIB') return 'WAJIB';
+  if (raw === 'SB' || raw === 'BELANJA') return 'BELANJA';
+  if (
+    raw === 'SL' ||
+    raw === 'SHR' ||
+    raw === 'HARI_RAYA' ||
+    raw === 'THR' ||
+    raw === 'LEBARAN'
+  ) {
+    return 'LEBARAN';
+  }
+  if (raw.includes('POKOK')) return 'POKOK';
+  if (raw.includes('WAJIB')) return 'WAJIB';
+  if (raw.includes('BELANJA')) return 'BELANJA';
+  if (raw.includes('LEBARAN') || raw.includes('HARI RAYA')) return 'LEBARAN';
+  return raw;
+}
+
+function isOpeningCashFlowCategory(category?: string | null): boolean {
+  const norm = String(category || '').toUpperCase().trim();
+  return norm === 'SALDO_AWAL_SIMPANAN' || norm.startsWith('SALDO_AWAL');
+}
+
+function isPosCashSaleCategory(category?: string | null): boolean {
+  const norm = String(category || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  return (
+    norm === 'PENJUALAN_TUNAI' ||
+    norm === 'PENJUALAN_KASIR_TUNAI' ||
+    norm === 'POS_TUNAI' ||
+    norm === 'PENJUALAN_POS'
+  );
+}
+
+function isMemberClearanceCategory(category?: string | null): boolean {
+  const norm = String(category || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '_');
+  return norm === 'KLIRING_ANGGOTA_KELUAR';
+}
+
+function extractNrpFromClearanceDescription(description?: string | null): string | null {
+  const raw = String(description || '').trim();
+  if (!raw || raw === '-') return null;
+  const header = raw.split('|')[0] || raw;
+  const structuredMatch = header.match(
+    /(?:—|–|-)\s*(?:\(lama\s*\d+\)\s*)?([A-Za-z0-9./-]*\d{3,}[A-Za-z0-9./-]*)\s*-\s+/i
+  );
+  if (structuredMatch?.[1]) return structuredMatch[1].trim();
+  const fallbackMatch = header.match(/\b(\d{6,})\b/);
+  return fallbackMatch?.[1] ? fallbackMatch[1].trim() : null;
+}
+
+function descriptionContainsClearanceMemberNrp(
+  description?: string | null,
+  memberNrp?: string | null
+): boolean {
+  const cleanNrp = stripResignedNrpPrefix(memberNrp);
+  if (!cleanNrp || cleanNrp === '-') return false;
+  const extracted = extractNrpFromClearanceDescription(description);
+  if (extracted && extracted.toLowerCase() === cleanNrp.toLowerCase()) return true;
+  const raw = String(description || '').trim();
+  if (!raw || raw === '-') return false;
+  const header = raw.split('|')[0] || raw;
+  const escaped = cleanNrp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^0-9A-Za-z])${escaped}(?:$|[^0-9A-Za-z])`, 'i').test(header);
+}
+
+function deduplicateClearanceRows<
+  T extends {
+    id?: string | null;
+    category?: string | null;
+    reference_id?: string | null;
+    description?: string | null;
+    created_at?: string | null;
+  },
+>(rows: T[]): T[] {
+  if (rows.length <= 1) return rows;
+  const clearanceRows = rows.filter((r) => isMemberClearanceCategory(r.category));
+  if (clearanceRows.length <= 1) return rows;
+
+  const sorted = [...clearanceRows].sort((a, b) => {
+    const rawA = String(a.created_at || '').trim();
+    const rawB = String(b.created_at || '').trim();
+    const ta = rawA ? Date.parse(rawA) : NaN;
+    const tb = rawB ? Date.parse(rawB) : NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    if (rawA !== rawB) return rawA < rawB ? -1 : 1;
+    const idA = String(a.id || '').toLowerCase();
+    const idB = String(b.id || '').toLowerCase();
+    return idA < idB ? -1 : idA > idB ? 1 : 0;
+  });
+
+  const duplicates = new Set<T>();
+  const seenRefIds = new Set<string>();
+  const seenNrps = new Set<string>();
+  const seenDescs = new Set<string>();
+
+  for (const row of sorted) {
+    const refKey = String(row.reference_id || '').trim().toLowerCase();
+    const rawDesc = String(row.description || '').trim();
+    const nrpKey = (extractNrpFromClearanceDescription(rawDesc) || '').toLowerCase();
+    const normDesc = rawDesc && rawDesc !== '-' ? rawDesc.toLowerCase() : '';
+    const isDup =
+      (refKey !== '' && seenRefIds.has(refKey)) ||
+      (nrpKey !== '' && seenNrps.has(nrpKey)) ||
+      (refKey === '' && nrpKey === '' && normDesc !== '' && seenDescs.has(normDesc));
+    if (isDup) {
+      duplicates.add(row);
+      continue;
+    }
+    if (refKey) seenRefIds.add(refKey);
+    if (nrpKey) seenNrps.add(nrpKey);
+    if (normDesc) seenDescs.add(normDesc);
+  }
+
+  return duplicates.size === 0 ? rows : rows.filter((r) => !duplicates.has(r));
+}
+
+function isClearanceWithdrawalTx(tx: {
+  transaction_type?: string | null;
+  description?: string | null;
+  notes?: string | null;
+  reference_no?: string | null;
+}): boolean {
+  if (String(tx.transaction_type || '').toLowerCase() !== 'withdrawal') return false;
+  const desc = String(tx.description || '');
+  const notes = String(tx.notes || '');
+  const refUpper = String(tx.reference_no || '').trim().toUpperCase();
+  const pattern = /kliring|pengunduran\s*diri|clearance|resign|penutupan\s*(rekening|simpanan)/i;
+  return (
+    pattern.test(desc) ||
+    pattern.test(notes) ||
+    refUpper.startsWith('CLR-') ||
+    refUpper.startsWith('KLR-')
+  );
+}
+
+function isClearanceLoanRepayment(repay: {
+  payment_method?: string | null;
+  notes?: string | null;
+}): boolean {
+  const methodUpper = String(repay.payment_method || '').toUpperCase();
+  const notes = String(repay.notes || '');
+  return (
+    methodUpper.includes('KLIRING') ||
+    /kliring|pengunduran\s*diri|net\s*settlement|clearance/i.test(notes)
+  );
+}
+
+function isTopupCompensationPaymentMethod(method?: string | null): boolean {
+  const norm = String(method ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+  return (
+    norm === 'TOPUP_COMPENSATION' ||
+    norm === 'KOMPENSASI TOP-UP' ||
+    norm === 'KOMPENSASI_TOP_UP' ||
+    norm === 'KOMPENSASI_TOPUP'
+  );
+}
+
+function isOpeningBalanceLoanRecord(loan: {
+  loan_number?: string | null;
+  notes?: string | null;
+}): boolean {
+  const loanNumberUpper = String(loan.loan_number || '').trim().toUpperCase();
+  if (
+    loanNumberUpper.startsWith('SALDO-AWAL-') ||
+    loanNumberUpper.startsWith('PINJ-MIGRASI-') ||
+    loanNumberUpper.startsWith('LOAN-MIG-')
+  ) {
+    return true;
+  }
+  const notesLower = String(loan.notes || '').toLowerCase();
+  return (
+    notesLower.includes('saldo awal') ||
+    notesLower.includes('cut-off') ||
+    notesLower.includes('migrasi pinjaman')
+  );
+}
+
+function filterRedundantLegacyRepayments<
+  T extends {
+    schedule_id?: unknown;
+    payment_method?: unknown;
+    receipt_number?: unknown;
+    notes?: unknown;
+  },
+>(repayments: T[]): T[] {
+  if (repayments.length === 0) return [];
+  const hasPerPeriodMigrasi = repayments.some((r) => {
+    const m = String(r.payment_method || '').trim().toUpperCase();
+    const rec = String(r.receipt_number || '').trim().toUpperCase();
+    return m === 'SALDO_AWAL_MIGRASI' || rec.startsWith('KW-MIGRASI/');
+  });
+  const hasPerPeriodTopup = repayments.some(
+    (r) => Boolean(r.schedule_id) && isTopupCompensationPaymentMethod(String(r.payment_method || ''))
+  );
+
+  return repayments.filter((r) => {
+    const methodUpper = String(r.payment_method || '').trim().toUpperCase();
+    const receiptUpper = String(r.receipt_number || '').trim().toUpperCase();
+    const notesLower = String(r.notes || '').trim().toLowerCase();
+    const hasScheduleId = Boolean(r.schedule_id);
+
+    if (
+      hasPerPeriodMigrasi &&
+      methodUpper !== 'SALDO_AWAL_MIGRASI' &&
+      !receiptUpper.startsWith('KW-MIGRASI/') &&
+      (notesLower.includes('total terangsur saldo awal') ||
+        (!hasScheduleId && (methodUpper === 'SALDO_AWAL' || methodUpper === 'MIGRASI_AWAL')))
+    ) {
+      return false;
+    }
+    if (hasPerPeriodTopup && !hasScheduleId && isTopupCompensationPaymentMethod(methodUpper)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function calculateRepaymentPortions(params: {
+  amountPaid: number;
+  targetAmount: number;
+  scheduleMarginPortion?: number | null;
+  loanCostPrice?: number | null;
+  loanMarkupAmount?: number | null;
+  loanTotalAmount?: number | null;
+}): { principalPortion: number; marginPortion: number } {
+  const paid = Math.max(0, Math.round(params.amountPaid || 0));
+  if (paid <= 0) return { principalPortion: 0, marginPortion: 0 };
+
+  const target = Math.max(0, Math.round(params.targetAmount || 0));
+  const schedMargin = Math.max(0, Math.round(params.scheduleMarginPortion || 0));
+  const loanMarkup = Math.max(0, Math.round(params.loanMarkupAmount || 0));
+  const loanTotal = Math.max(
+    0,
+    Math.round(params.loanTotalAmount || 0) ||
+      Math.round(params.loanCostPrice || 0) + loanMarkup
+  );
+
+  if (target > 0 && paid > target + 5) {
+    if (loanMarkup > 0 && loanTotal > 0) {
+      const marginPortion = Math.min(paid, Math.round((paid * loanMarkup) / loanTotal));
+      return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
+    }
+    if (schedMargin > 0) {
+      const marginPortion = Math.min(paid, Math.round((paid * schedMargin) / target));
+      return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
+    }
+  }
+
+  if (schedMargin > 0 && target > 0) {
+    const isExactOrFull = paid >= target || Math.abs(target - paid) <= 5;
+    const marginPortion = isExactOrFull
+      ? Math.min(paid, schedMargin)
+      : Math.min(paid, Math.round((paid * schedMargin) / target));
+    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
+  }
+
+  if (loanMarkup > 0 && loanTotal > 0) {
+    const marginPortion = Math.min(paid, Math.round((paid * loanMarkup) / loanTotal));
+    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
+  }
+
+  return { principalPortion: paid, marginPortion: 0 };
+}
+
+function classifyDepositTxPeriod(
+  tx: {
+    transaction_type?: string | null;
+    for_year?: number | null;
+    for_month?: number | null;
+    transaction_date?: string | null;
+    created_at?: string | null;
+  },
+  year: number,
+  month: number,
+  monthStartDate: string,
+  monthEndDate: string,
+  hasValidMemberRollForward: boolean
+): 'before' | 'in_month' | 'after' | 'ignore' {
+  const txType = String(tx.transaction_type || 'deposit').toLowerCase();
+  if (
+    txType === 'deposit' &&
+    tx.for_year !== null &&
+    tx.for_year !== undefined &&
+    tx.for_month !== null &&
+    tx.for_month !== undefined
+  ) {
+    const fy = Number(tx.for_year);
+    const fm = Number(tx.for_month);
+    if (Number.isInteger(fy) && fy >= 1900 && fy <= 2100 && Number.isInteger(fm) && fm >= 1 && fm <= 12) {
+      if (fy < year || (fy === year && fm < month)) return 'before';
+      if (fy === year && fm === month) return 'in_month';
+      return 'after';
+    }
+  }
+
+  const effTxDate = extractDatePart(tx.transaction_date) || extractDatePart(tx.created_at);
+  if (effTxDate) {
+    if (effTxDate < monthStartDate) return 'before';
+    if (effTxDate <= monthEndDate) return 'in_month';
+    return 'after';
+  }
+
+  if (tx.for_year !== null && tx.for_year !== undefined) {
+    const fy = Number(tx.for_year);
+    const fm = Number(tx.for_month ?? 12);
+    if (fy < year || (fy === year && fm < month)) return 'before';
+    if (fy === year && fm === month) return 'in_month';
+    return 'after';
+  }
+  return hasValidMemberRollForward ? 'ignore' : 'before';
+}
+
+function classifyPeriodRow(
+  row: {
+    transaction_date?: string | null;
+    tx_date?: string | null;
+    payment_date?: string | null;
+    period_year?: number | null;
+    period_month?: number | null;
+    created_at?: string | null;
+  },
+  year: number,
+  month: number,
+  monthStartDate: string,
+  monthEndDate: string,
+  preferPeriodOverTxDate: boolean
+): 'before' | 'in_month' | 'after' {
+  if (preferPeriodOverTxDate && row.period_year !== null && row.period_month !== null) {
+    const py = Number(row.period_year);
+    const pm = Number(row.period_month);
+    if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+      if (py < year || (py === year && pm < month)) return 'before';
+      if (py === year && pm === month) return 'in_month';
+      return 'after';
+    }
+  }
+
+  const d =
+    extractDatePart(row.transaction_date) ||
+    extractDatePart(row.tx_date) ||
+    extractDatePart(row.payment_date) ||
+    extractDatePart(row.created_at);
+  if (d) {
+    if (d < monthStartDate) return 'before';
+    if (d <= monthEndDate) return 'in_month';
+    return 'after';
+  }
+
+  if (row.period_year !== null && row.period_month !== null) {
+    const py = Number(row.period_year);
+    const pm = Number(row.period_month);
+    if (Number.isInteger(py) && Number.isInteger(pm)) {
+      if (py < year || (py === year && pm < month)) return 'before';
+      if (py === year && pm === month) return 'in_month';
+      return 'after';
+    }
+  }
+  return 'before';
+}
+
+function resolveLoanEffectiveDate(loan: {
+  transaction_date?: string | null;
+  disbursed_at?: string | null;
+  start_date?: string | null;
+  created_at?: string | null;
+}): string {
+  return (
+    extractDatePart(loan.transaction_date) ||
+    extractDatePart(loan.disbursed_at) ||
+    extractDatePart(loan.start_date) ||
+    extractDatePart(loan.created_at)
+  );
+}
+
+function resolveLoanRepaymentEffectiveDate(repay: {
+  payment_method?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
+  transaction_date?: string | null;
+  payment_date?: string | null;
+  created_at?: string | null;
+}): string {
+  const method = String(repay.payment_method || '').trim().toUpperCase();
+  if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
+    const py = Number(repay.period_year);
+    const pm = Number(repay.period_month);
+    if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+      return getEffectivePeriodDateIso(py, pm);
+    }
+  }
+  return (
+    extractDatePart(repay.transaction_date) ||
+    extractDatePart(repay.payment_date) ||
+    extractDatePart(repay.created_at)
+  );
+}
+
+function resolveStoreCreditPaymentEffectiveDate(p: {
+  transaction_date?: string | null;
+  period_year?: number | null;
+  period_month?: number | null;
+  payment_date?: string | null;
+  created_at?: string | null;
+}): string {
+  const explicitTx = extractDatePart(p.transaction_date);
+  if (explicitTx) return explicitTx;
+  const py = Number(p.period_year);
+  const pm = Number(p.period_month);
+  if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+    return getEffectivePeriodDateIso(py, pm);
+  }
+  return extractDatePart(p.payment_date) || extractDatePart(p.created_at);
+}
+
+// ─── Core Roll-Forward Calculator ────────────────────────────────────────────
+
+export async function calculateMonthlySnapshotD1(
+  db: D1Database,
+  year: number,
+  month: number
+): Promise<MonthlyClosingSnapshotD1> {
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    throw new Error('Tahun buku tidak valid (wajib 2000-2100).');
+  }
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw new Error('Bulan periode harus antara 1 sampai 12.');
+  }
+
+  const mm = String(month).padStart(2, '0');
+  const monthStartDate = `${year}-${mm}-01`;
+  const monthEndDate = getEffectivePeriodDateIso(year, month);
+  const yearStartDate = `${year}-01-01`;
+
+  const prevPeriod = month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 };
+  const [prevClosing, prevMemberRes] = await Promise.all([
+    db
+      .prepare('SELECT * FROM monthly_closings WHERE fiscal_year = ? AND period_month = ? LIMIT 1')
+      .bind(prevPeriod.year, prevPeriod.month)
+      .first<Record<string, unknown>>(),
+    db
+      .prepare(
+        `SELECT mms.*, a.satker AS satker, a.nomor_referensi AS nomor_referensi
+         FROM monthly_member_summaries mms
+         LEFT JOIN anggota a ON a.id = mms.member_id
+         WHERE mms.fiscal_year = ? AND mms.period_month = ?`
+      )
+      .bind(prevPeriod.year, prevPeriod.month)
+      .all<Record<string, unknown>>(),
+  ]);
+
+  const prevMemberSummaries = prevClosing ? (prevMemberRes.results ?? []) : [];
+  const hasPrevClosing = Boolean(prevClosing);
+  const hasValidMemberRollForward = Boolean(prevClosing && prevMemberSummaries.length > 0);
+
+  const prevMemberById = new Map<string, Record<string, unknown>>();
+  for (const pm of prevMemberSummaries) {
+    if (pm.member_id) prevMemberById.set(String(pm.member_id), pm);
+  }
+
+  const prevYtdComponentsNonZero = Boolean(
+    prevClosing &&
+      (toIntRupiah(prevClosing.ytd_revenue, 0) !== 0 ||
+        toIntRupiah(prevClosing.ytd_cogs, 0) !== 0 ||
+        toIntRupiah(prevClosing.ytd_financing_margin, 0) !== 0 ||
+        toIntRupiah(prevClosing.ytd_opname_impact, 0) !== 0 ||
+        toIntRupiah(prevClosing.ytd_opex, 0) !== 0)
+  );
+  const isLegacyZeroedYtdArchive = Boolean(
+    prevClosing && toIntRupiah(prevClosing.ytd_net_shu, 0) !== 0 && !prevYtdComponentsNonZero
+  );
+  const hasValidSameYearYtdRollForward = Boolean(
+    month > 1 && prevClosing && !isLegacyZeroedYtdArchive
+  );
+  const needFullYtdScan = month > 1 && !hasValidSameYearYtdRollForward;
+
+  const rollForwardSource = hasValidMemberRollForward
+    ? { fiscalYear: prevPeriod.year, periodMonth: prevPeriod.month, mode: 'roll_forward' as const }
+    : { fiscalYear: year, periodMonth: month, mode: 'bootstrap' as const };
+
+  const useMonthlyCfWindowOnly = hasPrevClosing && !needFullYtdScan;
+  const useMonthlySalesWindowOnly =
+    hasPrevClosing && hasValidMemberRollForward && !needFullYtdScan;
+
+  const cfSql = useMonthlyCfWindowOnly
+    ? `SELECT id, transaction_date, created_at, description, category, direction, amount, reference_id
+       FROM cash_flow
+       WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) BETWEEN ? AND ?
+       ORDER BY COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) ASC, created_at ASC`
+    : hasPrevClosing && needFullYtdScan
+      ? `SELECT id, transaction_date, created_at, description, category, direction, amount, reference_id
+         FROM cash_flow
+         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) BETWEEN ? AND ?
+         ORDER BY COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) ASC, created_at ASC`
+      : `SELECT id, transaction_date, created_at, description, category, direction, amount, reference_id
+         FROM cash_flow
+         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?
+         ORDER BY COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) ASC, created_at ASC`;
+
+  const cfBindings = useMonthlyCfWindowOnly
+    ? [monthStartDate, monthEndDate]
+    : hasPrevClosing && needFullYtdScan
+      ? [yearStartDate, monthEndDate]
+      : [monthEndDate];
+
+  const salesSql = useMonthlySalesWindowOnly
+    ? `SELECT id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit,
+              sale_status, transaction_date, period_year, period_month, created_at
+       FROM sales
+       WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) BETWEEN ? AND ?`
+    : hasPrevClosing && hasValidMemberRollForward && needFullYtdScan
+      ? `SELECT id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit,
+                sale_status, transaction_date, period_year, period_month, created_at
+         FROM sales
+         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) BETWEEN ? AND ?`
+      : `SELECT id, sale_number, member_id, total_amount, paid_cash, paid_deposit, paid_credit,
+                sale_status, transaction_date, period_year, period_month, created_at
+         FROM sales
+         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`;
+
+  const salesBindings = useMonthlySalesWindowOnly
+    ? [monthStartDate, monthEndDate]
+    : hasPrevClosing && hasValidMemberRollForward && needFullYtdScan
+      ? [yearStartDate, monthEndDate]
+      : [monthEndDate];
+
+  const [
+    cfRes,
+    clearanceCfAllRes,
+    salesRes,
+    anggotaRes,
+    clearanceLogsRes,
+    depositTypesRes,
+    memberDepositsRes,
+    depositTxRes,
+    loansRes,
+    loanTypesRes,
+    repaymentsRes,
+    schedulesRes,
+    scPaymentsRes,
+    failedDebitTxRes,
+    failedDebitsRes,
+    productsRes,
+    unpaidSupplierRow,
+    opnameRes,
+  ] = await Promise.all([
+    db.prepare(cfSql).bind(...cfBindings).all<{
+      id: string;
+      transaction_date: string | null;
+      created_at: string;
+      description: string | null;
+      category: string;
+      direction: string;
+      amount: number;
+      reference_id: string | null;
+    }>(),
+    db
+      .prepare(
+        `SELECT id, transaction_date, created_at, description, category, reference_id
+         FROM cash_flow
+         WHERE UPPER(REPLACE(TRIM(category), ' ', '_')) = 'KLIRING_ANGGOTA_KELUAR'`
+      )
+      .all<{
+        id: string;
+        transaction_date: string | null;
+        created_at: string;
+        description: string | null;
+        category: string;
+        reference_id: string | null;
+      }>(),
+    db.prepare(salesSql).bind(...salesBindings).all<{
+      id: string;
+      sale_number: string | null;
+      member_id: string | null;
+      total_amount: number;
+      paid_cash: number;
+      paid_deposit: number;
+      paid_credit: number;
+      sale_status: string;
+      transaction_date: string | null;
+      period_year: number | null;
+      period_month: number | null;
+      created_at: string;
+    }>(),
+    db
+      .prepare(
+        `SELECT id, nrp, nama, satker, nomor_referensi, status, membership_status, updated_at
+         FROM anggota`
+      )
+      .all<{
+        id: string;
+        nrp: string;
+        nama: string;
+        satker: string | null;
+        nomor_referensi: string | null;
+        status: string;
+        membership_status: string;
+        updated_at: string | null;
+      }>(),
+    db.prepare('SELECT anggota_id, created_at FROM member_clearance_logs').all<{
+      anggota_id: string;
+      created_at: string;
+    }>(),
+    db.prepare('SELECT id, code, name FROM deposit_types').all<{
+      id: string;
+      code: string;
+      name: string;
+    }>(),
+    db.prepare('SELECT id, member_id, deposit_type_id, balance FROM member_deposits').all<{
+      id: string;
+      member_id: string;
+      deposit_type_id: string;
+      balance: number;
+    }>(),
+    db
+      .prepare(
+        `SELECT id, member_deposit_id, transaction_type, amount, for_year, for_month,
+                transaction_date, description, reference_no, notes, created_at
+         FROM deposit_transactions`
+      )
+      .all<{
+        id: string;
+        member_deposit_id: string;
+        transaction_type: string;
+        amount: number;
+        for_year: number | null;
+        for_month: number | null;
+        transaction_date: string | null;
+        description: string | null;
+        reference_no: string | null;
+        notes: string | null;
+        created_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, loan_number, member_id, loan_type_id, amount, principal_amount,
+                sisa_pinjaman, status, disbursed_at, start_date, transaction_date,
+                created_at, cost_price, markup_amount, notes
+         FROM loans`
+      )
+      .all<{
+        id: string;
+        loan_number: string | null;
+        member_id: string;
+        loan_type_id: string | null;
+        amount: number;
+        principal_amount: number;
+        sisa_pinjaman: number;
+        status: string;
+        disbursed_at: string | null;
+        start_date: string | null;
+        transaction_date: string | null;
+        created_at: string;
+        cost_price: number;
+        markup_amount: number;
+        notes: string | null;
+      }>(),
+    db.prepare('SELECT id, code, name FROM loan_types').all<{
+      id: string;
+      code: string;
+      name: string;
+    }>(),
+    db
+      .prepare(
+        `SELECT id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
+                period_year, period_month, transaction_date, payment_date,
+                payment_method, receipt_number, notes, created_at
+         FROM loan_repayments`
+      )
+      .all<{
+        id: string;
+        loan_id: string;
+        schedule_id: string | null;
+        amount_paid: number;
+        principal_portion: number;
+        margin_portion: number;
+        period_year: number | null;
+        period_month: number | null;
+        transaction_date: string | null;
+        payment_date: string | null;
+        payment_method: string | null;
+        receipt_number: string | null;
+        notes: string | null;
+        created_at: string;
+      }>(),
+    db
+      .prepare('SELECT id, target_amount, principal_portion, margin_portion FROM loan_schedules')
+      .all<{
+        id: string;
+        target_amount: number;
+        principal_portion: number;
+        margin_portion: number;
+      }>(),
+    db
+      .prepare(
+        `SELECT scp.id, scp.sale_id, scp.member_id, scp.amount, scp.transaction_date,
+                scp.period_year, scp.period_month, scp.payment_date, scp.created_at,
+                s.member_id AS sale_member_id
+         FROM store_credit_payments scp
+         LEFT JOIN sales s ON s.id = scp.sale_id`
+      )
+      .all<{
+        id: string;
+        sale_id: string | null;
+        member_id: string | null;
+        amount: number;
+        transaction_date: string | null;
+        period_year: number | null;
+        period_month: number | null;
+        payment_date: string | null;
+        created_at: string;
+        sale_member_id: string | null;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, failed_debit_id, member_id, tx_type, amount, tx_date,
+                transaction_date, period_year, period_month, created_at
+         FROM failed_debit_transactions`
+      )
+      .all<{
+        id: string;
+        failed_debit_id: string;
+        member_id: string;
+        tx_type: string;
+        amount: number;
+        tx_date: string | null;
+        transaction_date: string | null;
+        period_year: number | null;
+        period_month: number | null;
+        created_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, total_principal, total_paid, remaining_balance,
+                status, transaction_date, period_year, period_month, created_at, updated_at
+         FROM failed_debits`
+      )
+      .all<{
+        id: string;
+        member_id: string;
+        total_principal: number;
+        total_paid: number;
+        remaining_balance: number;
+        status: string;
+        transaction_date: string | null;
+        period_year: number | null;
+        period_month: number | null;
+        created_at: string;
+        updated_at: string;
+      }>(),
+    db.prepare('SELECT id, buy_price, stock, is_active FROM products').all<{
+      id: string;
+      buy_price: number;
+      stock: number;
+      is_active: number;
+    }>(),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(total_amount), 0) AS unpaid_debt
+         FROM purchases
+         WHERE LOWER(COALESCE(payment_status, 'paid')) != 'paid'
+           AND COALESCE(NULLIF(purchase_date, ''), substr(created_at, 1, 10)) <= ?`
+      )
+      .bind(monthEndDate)
+      .first<{ unpaid_debt: number }>(),
+    db
+      .prepare(
+        `SELECT id, qty_in, qty_out, unit_cost, created_at
+         FROM stock_opname_adjustments
+         WHERE substr(created_at, 1, 10) BETWEEN ? AND ?`
+      )
+      .bind(needFullYtdScan ? yearStartDate : monthStartDate, monthEndDate)
+      .all<{
+        id: string;
+        qty_in: number;
+        qty_out: number;
+        unit_cost: number;
+        created_at: string;
+      }>(),
+  ]);
+
+  // ── 1. Arus Kas ──
+  const resolveCfEffDate = (r: { transaction_date?: string | null; created_at?: string | null }) =>
+    extractDatePart(r.transaction_date) || extractDatePart(r.created_at);
+
+  const cfUpToMonthEnd = deduplicateClearanceRows(
+    (cfRes.results ?? []).filter((r) => {
+      const d = resolveCfEffDate(r);
+      return !d || d <= monthEndDate;
+    })
+  );
+  const cfInMonth = cfUpToMonthEnd.filter((r) => {
+    const d = resolveCfEffDate(r);
+    return !d || (d >= monthStartDate && d <= monthEndDate);
+  });
+
+  const resolveSaleEffDate = (s: {
+    transaction_date?: string | null;
+    period_year?: number | null;
+    period_month?: number | null;
+    created_at?: string | null;
+  }) => {
+    const tx = extractDatePart(s.transaction_date);
+    if (tx) return tx;
+    const py = Number(s.period_year);
+    const pm = Number(s.period_month);
+    if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+      return getEffectivePeriodDateIso(py, pm);
+    }
+    return extractDatePart(s.created_at);
+  };
+
+  const completedSalesUpToMonthEnd = (salesRes.results ?? []).filter((s) => {
+    if (s.sale_status && String(s.sale_status).toLowerCase() !== 'completed') return false;
+    const d = resolveSaleEffDate(s);
+    return !d || d <= monthEndDate;
+  });
+  const completedSalesInMonth = completedSalesUpToMonthEnd.filter((s) => {
+    const d = resolveSaleEffDate(s);
+    return !d || (d >= monthStartDate && d <= monthEndDate);
+  });
+
+  let openingCashBalance = 0;
+  let monthlyCashIn = 0;
+  let monthlyCashOut = 0;
+
+  if (hasPrevClosing && prevClosing) {
+    openingCashBalance = toIntRupiah(prevClosing.closing_cash_balance, 0);
+    for (const row of cfInMonth) {
+      const amt = toIntRupiah(row.amount, 0);
+      if (amt === 0) continue;
+      const isOut = String(row.direction || '').toLowerCase() === 'out';
+      if (isOpeningCashFlowCategory(row.category)) {
+        openingCashBalance += isOut ? -amt : amt;
+      } else {
+        if (isOut) monthlyCashOut += amt;
+        else monthlyCashIn += amt;
+      }
+    }
+
+    const posCfInMonth = cfInMonth.filter((r) => isPosCashSaleCategory(r.category));
+    const hasPosCfWithoutRef = posCfInMonth.some((r) => !r.reference_id);
+    const existingPosRefs = new Set(posCfInMonth.map((r) => r.reference_id).filter(Boolean).map(String));
+    if (!hasPosCfWithoutRef) {
+      for (const s of completedSalesInMonth) {
+        const paidCash = Math.max(0, toIntRupiah(s.paid_cash, 0));
+        if (paidCash > 0 && !existingPosRefs.has(s.id)) monthlyCashIn += paidCash;
+      }
+    }
+  } else {
+    for (const row of cfUpToMonthEnd) {
+      const amt = toIntRupiah(row.amount, 0);
+      if (amt === 0) continue;
+      const isOut = String(row.direction || '').toLowerCase() === 'out';
+      const d = resolveCfEffDate(row);
+      const isPrior = d !== '' && d < monthStartDate;
+      if (isPrior || isOpeningCashFlowCategory(row.category)) {
+        openingCashBalance += isOut ? -amt : amt;
+      } else {
+        if (isOut) monthlyCashOut += amt;
+        else monthlyCashIn += amt;
+      }
+    }
+
+    const posCfRows = cfUpToMonthEnd.filter((r) => isPosCashSaleCategory(r.category));
+    const hasPosCfWithoutRef = posCfRows.some((r) => !r.reference_id);
+    const existingPosRefs = new Set(posCfRows.map((r) => r.reference_id).filter(Boolean).map(String));
+    if (!hasPosCfWithoutRef) {
+      for (const s of completedSalesUpToMonthEnd) {
+        const paidCash = Math.max(0, toIntRupiah(s.paid_cash, 0));
+        if (paidCash <= 0 || existingPosRefs.has(s.id)) continue;
+        const d = resolveSaleEffDate(s);
+        if (d !== '' && d < monthStartDate) openingCashBalance += paidCash;
+        else monthlyCashIn += paidCash;
+      }
+    }
+  }
+
+  const closingCashBalance = openingCashBalance + monthlyCashIn - monthlyCashOut;
+
+  // ── 2a. Indeks Simpanan ──
+  const depositTypeCodeById = new Map<string, string>();
+  for (const dt of depositTypesRes.results ?? []) {
+    depositTypeCodeById.set(dt.id, normalizeDepositTypeCode(dt.code || dt.name));
+  }
+
+  const mdById = new Map<string, (NonNullable<typeof memberDepositsRes.results>)[number]>();
+  const mdsByMemberId = new Map<string, NonNullable<typeof memberDepositsRes.results>>();
+  for (const md of memberDepositsRes.results ?? []) {
+    mdById.set(md.id, md);
+    const list = mdsByMemberId.get(md.member_id) ?? [];
+    list.push(md);
+    mdsByMemberId.set(md.member_id, list);
+  }
+
+  const mdHasAnyTx = new Set<string>();
+  const beforeNetByMdId = new Map<string, number>();
+  const inMonthInByMdId = new Map<string, number>();
+  const inMonthOutByMdId = new Map<string, number>();
+  const memberHasDepositMutationInMonth = new Set<string>();
+  const clearanceTxDateByMember = new Map<string, string>();
+
+  for (const tx of depositTxRes.results ?? []) {
+    const mdId = tx.member_deposit_id;
+    if (!mdId) continue;
+    mdHasAnyTx.add(mdId);
+    const md = mdById.get(mdId);
+    const mId = md?.member_id || '';
+    const txType = String(tx.transaction_type || 'deposit').toLowerCase();
+
+    if (mId && (isClearanceWithdrawalTx(tx) || txType === 'termination')) {
+      const cDate = extractDatePart(tx.transaction_date || tx.created_at);
+      if (cDate) {
+        clearanceTxDateByMember.set(mId, resolveLatestDate(clearanceTxDateByMember.get(mId), cDate));
+      }
+    }
+
+    const bucket = classifyDepositTxPeriod(
+      tx,
+      year,
+      month,
+      monthStartDate,
+      monthEndDate,
+      hasValidMemberRollForward
+    );
+    const amt = Math.max(0, toIntRupiah(tx.amount, 0));
+    const isOut = txType === 'withdrawal' || txType === 'termination';
+
+    if (bucket === 'before') {
+      beforeNetByMdId.set(mdId, (beforeNetByMdId.get(mdId) || 0) + (isOut ? -amt : amt));
+    } else if (bucket === 'in_month') {
+      if (mId && amt > 0) memberHasDepositMutationInMonth.add(mId);
+      if (isOut) inMonthOutByMdId.set(mdId, (inMonthOutByMdId.get(mdId) || 0) + amt);
+      else inMonthInByMdId.set(mdId, (inMonthInByMdId.get(mdId) || 0) + amt);
+    }
+  }
+
+  // ── 2b. Pinjaman & Deduplikasi Angsuran ──
+  const loanTypeMap = new Map<string, { code: string | null; name: string }>();
+  for (const lt of loanTypesRes.results ?? []) {
+    loanTypeMap.set(lt.id, {
+      code: lt.code || null,
+      name: (lt.name || lt.code || 'Reguler').trim() || 'Reguler',
+    });
+  }
+
+  const loanMap = new Map<string, (NonNullable<typeof loansRes.results>)[number]>();
+  const loansByMemberId = new Map<string, NonNullable<typeof loansRes.results>>();
+  for (const l of loansRes.results ?? []) {
+    loanMap.set(l.id, l);
+    const list = loansByMemberId.get(l.member_id) ?? [];
+    list.push(l);
+    loansByMemberId.set(l.member_id, list);
+  }
+
+  const rawRepaymentsByLoanId = new Map<string, NonNullable<typeof repaymentsRes.results>>();
+  for (const r of repaymentsRes.results ?? []) {
+    const list = rawRepaymentsByLoanId.get(r.loan_id) ?? [];
+    list.push(r);
+    rawRepaymentsByLoanId.set(r.loan_id, list);
+  }
+
+  const cleanedRepaymentsByLoanId = new Map<string, NonNullable<typeof repaymentsRes.results>>();
+  const cleanedRepayments: NonNullable<typeof repaymentsRes.results> = [];
+  for (const [lid, list] of rawRepaymentsByLoanId.entries()) {
+    const cleaned = filterRedundantLegacyRepayments(list);
+    cleanedRepaymentsByLoanId.set(lid, cleaned);
+    cleanedRepayments.push(...cleaned);
+  }
+
+  const clearanceRepayDateByMember = new Map<string, string>();
+  const memberHasLoanActivityInMonth = new Set<string>();
+  for (const r of cleanedRepayments) {
+    const loan = loanMap.get(r.loan_id);
+    const mId = loan?.member_id || '';
+    if (!mId) continue;
+    const pDate = resolveLoanRepaymentEffectiveDate(r);
+    if (isClearanceLoanRepayment(r) && pDate) {
+      clearanceRepayDateByMember.set(mId, resolveLatestDate(clearanceRepayDateByMember.get(mId), pDate));
+    }
+    if (toIntRupiah(r.amount_paid, 0) > 0 && (!pDate || (pDate >= monthStartDate && pDate <= monthEndDate))) {
+      memberHasLoanActivityInMonth.add(mId);
+    }
+  }
+
+  for (const l of loansRes.results ?? []) {
+    const st = String(l.status || '').toLowerCase();
+    if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(st)) continue;
+    const eff = resolveLoanEffectiveDate(l);
+    if (eff && eff >= monthStartDate && eff <= monthEndDate && l.member_id) {
+      memberHasLoanActivityInMonth.add(l.member_id);
+    }
+  }
+
+  // ── 2c. Bon Toko & Belanja Anggota ──
+  const memberPriorCreditSales = new Map<string, number>();
+  const memberNewStoreCreditMap = new Map<string, number>();
+  const memberMonthlyShoppingMap = new Map<string, number>();
+  const memberYtdShoppingScanMap = new Map<string, number>();
+  const memberHasStoreActivityInMonth = new Set<string>();
+
+  const unlinkedPriorCreditSalesBySale = new Map<string, number>();
+  let unlinkedNewStoreCredit = 0;
+
+  for (const s of completedSalesUpToMonthEnd) {
+    const d = resolveSaleEffDate(s);
+    const mId = s.member_id || '';
+    const totalAmt = Math.max(0, toIntRupiah(s.total_amount, 0));
+    const creditAmt = Math.max(0, toIntRupiah(s.paid_credit, 0));
+    const inMonth = !d || (d >= monthStartDate && d <= monthEndDate);
+    const isPrior = d !== '' && d < monthStartDate;
+    const inYtd = !d || (d >= yearStartDate && d <= monthEndDate);
+
+    if (mId) {
+      if (inMonth) {
+        if (totalAmt > 0 || creditAmt > 0) memberHasStoreActivityInMonth.add(mId);
+        memberMonthlyShoppingMap.set(mId, (memberMonthlyShoppingMap.get(mId) || 0) + totalAmt);
+        memberNewStoreCreditMap.set(mId, (memberNewStoreCreditMap.get(mId) || 0) + creditAmt);
+      } else if (isPrior) {
+        memberPriorCreditSales.set(mId, (memberPriorCreditSales.get(mId) || 0) + creditAmt);
+      }
+      if (inYtd) {
+        memberYtdShoppingScanMap.set(mId, (memberYtdShoppingScanMap.get(mId) || 0) + totalAmt);
+      }
+    } else if (creditAmt > 0) {
+      if (inMonth) unlinkedNewStoreCredit += creditAmt;
+      else if (isPrior) {
+        unlinkedPriorCreditSalesBySale.set(
+          s.id,
+          (unlinkedPriorCreditSalesBySale.get(s.id) || 0) + creditAmt
+        );
+      }
+    }
+  }
+
+  const memberPriorPaidSc = new Map<string, number>();
+  const memberPaidScInMonth = new Map<string, number>();
+  let unlinkedPriorPaidSc = 0;
+  let unlinkedPaidScInMonth = 0;
+
+  for (const p of scPaymentsRes.results ?? []) {
+    const pDate = resolveStoreCreditPaymentEffectiveDate(p);
+    if (pDate && pDate > monthEndDate) continue;
+    const amt = Math.max(0, toIntRupiah(p.amount, 0));
+    if (amt <= 0) continue;
+
+    const isPrior = pDate !== '' && pDate < monthStartDate;
+    const isInMonth = !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
+    const mId = p.member_id || p.sale_member_id || '';
+
+    if (mId) {
+      if (isInMonth) {
+        memberHasStoreActivityInMonth.add(mId);
+        memberPaidScInMonth.set(mId, (memberPaidScInMonth.get(mId) || 0) + amt);
+      } else if (isPrior) {
+        memberPriorPaidSc.set(mId, (memberPriorPaidSc.get(mId) || 0) + amt);
+      }
+    } else {
+      if (isInMonth) unlinkedPaidScInMonth += amt;
+      else if (isPrior) unlinkedPriorPaidSc += amt;
+    }
+  }
+
+  // ── 2d. Tanggal Kliring Anggota RESIGNED ──
+  const clearanceLogDateByMember = new Map<string, string>();
+  for (const log of clearanceLogsRes.results ?? []) {
+    const d = extractDatePart(log.created_at);
+    if (log.anggota_id && d) {
+      clearanceLogDateByMember.set(
+        log.anggota_id,
+        resolveLatestDate(clearanceLogDateByMember.get(log.anggota_id), d)
+      );
+    }
+  }
+
+  const allClearanceCfRows = deduplicateClearanceRows(clearanceCfAllRes.results ?? []);
+  const anggotaRows = anggotaRes.results ?? [];
+  const clearanceDateByMemberId = new Map<string, string>();
+
+  for (const m of anggotaRows) {
+    if (!isResignedMemberRecord(m)) continue;
+    const fromLog = clearanceLogDateByMember.get(m.id) || '';
+    if (fromLog) {
+      clearanceDateByMemberId.set(m.id, fromLog);
+      continue;
+    }
+
+    let fromCf = '';
+    for (const cf of allClearanceCfRows) {
+      const refMatch = cf.reference_id && cf.reference_id === m.id;
+      const nrpMatch = descriptionContainsClearanceMemberNrp(cf.description, m.nrp);
+      if (refMatch || nrpMatch) {
+        fromCf = resolveLatestDate(fromCf, resolveCfEffDate(cf));
+      }
+    }
+    if (fromCf) {
+      clearanceDateByMemberId.set(m.id, fromCf);
+      continue;
+    }
+
+    const fromTx = clearanceTxDateByMember.get(m.id) || '';
+    if (fromTx) {
+      clearanceDateByMemberId.set(m.id, fromTx);
+      continue;
+    }
+
+    const fromRepay = clearanceRepayDateByMember.get(m.id) || '';
+    if (fromRepay) {
+      clearanceDateByMemberId.set(m.id, fromRepay);
+      continue;
+    }
+
+    clearanceDateByMemberId.set(m.id, extractDatePart(m.updated_at) || '');
+  }
+
+  // ── 2e. Gagal Debet (Dana Talangan) ──
+  const memberPriorFailedDebitDisb = new Map<string, number>();
+  const memberNewFailedDebitInMonth = new Map<string, number>();
+  const memberPriorFailedDebitPaid = new Map<string, number>();
+  const memberPaidFailedDebitInMonth = new Map<string, number>();
+  const memberHasFailedDebitActivityInMonth = new Set<string>();
+  const fdIdsWithTx = new Set<string>();
+
+  for (const tx of failedDebitTxRes.results ?? []) {
+    if (tx.failed_debit_id) fdIdsWithTx.add(tx.failed_debit_id);
+    const mId = tx.member_id;
+    if (!mId) continue;
+    const txType = String(tx.tx_type || '').toLowerCase().trim();
+    const amt = Math.max(0, toIntRupiah(tx.amount, 0));
+    if (amt <= 0) continue;
+
+    const bucket = classifyPeriodRow(tx, year, month, monthStartDate, monthEndDate, true);
+    if (bucket === 'after') continue;
+
+    if (txType === 'disbursement' || txType === 'topup') {
+      if (bucket === 'before') {
+        memberPriorFailedDebitDisb.set(mId, (memberPriorFailedDebitDisb.get(mId) || 0) + amt);
+      } else {
+        memberHasFailedDebitActivityInMonth.add(mId);
+        memberNewFailedDebitInMonth.set(mId, (memberNewFailedDebitInMonth.get(mId) || 0) + amt);
+      }
+    } else if (txType === 'payment') {
+      if (bucket === 'before') {
+        memberPriorFailedDebitPaid.set(mId, (memberPriorFailedDebitPaid.get(mId) || 0) + amt);
+      } else {
+        memberHasFailedDebitActivityInMonth.add(mId);
+        memberPaidFailedDebitInMonth.set(mId, (memberPaidFailedDebitInMonth.get(mId) || 0) + amt);
+      }
+    }
+  }
+
+  for (const fd of failedDebitsRes.results ?? []) {
+    if (fdIdsWithTx.has(fd.id)) continue;
+    const mId = fd.member_id;
+    if (!mId) continue;
+    const principal = Math.max(0, toIntRupiah(fd.total_principal, 0));
+    const paid = Math.max(0, toIntRupiah(fd.total_paid, 0));
+    if (principal <= 0 && paid <= 0) continue;
+    const bucket = classifyPeriodRow(fd, year, month, monthStartDate, monthEndDate, true);
+    if (bucket === 'after') continue;
+    if (bucket === 'before') {
+      if (principal > 0) memberPriorFailedDebitDisb.set(mId, (memberPriorFailedDebitDisb.get(mId) || 0) + principal);
+      if (paid > 0) memberPriorFailedDebitPaid.set(mId, (memberPriorFailedDebitPaid.get(mId) || 0) + paid);
+    } else {
+      memberHasFailedDebitActivityInMonth.add(mId);
+      if (principal > 0) memberNewFailedDebitInMonth.set(mId, (memberNewFailedDebitInMonth.get(mId) || 0) + principal);
+      if (paid > 0) memberPaidFailedDebitInMonth.set(mId, (memberPaidFailedDebitInMonth.get(mId) || 0) + paid);
+    }
+  }
+
+  // ── 3. Margin Pembiayaan Barang ──
+  const scheduleLookup = new Map<string, (NonNullable<typeof schedulesRes.results>)[number]>();
+  for (const s of schedulesRes.results ?? []) {
+    scheduleLookup.set(s.id, s);
+  }
+
+  let monthlyFinancingMargin = 0;
+  let ytdFinancingMarginScan = 0;
+  const memberMonthlyLoanMarginMap = new Map<string, number>();
+  const memberYtdLoanMarginScanMap = new Map<string, number>();
+
+  for (const r of cleanedRepayments) {
+    const method = String(r.payment_method || '').toUpperCase();
+    if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) continue;
+    const paidAmt = Math.max(0, toIntRupiah(r.amount_paid, 0));
+    if (paidAmt <= 0) continue;
+
+    const pDate = resolveLoanRepaymentEffectiveDate(r);
+    const inTargetRange = needFullYtdScan
+      ? !pDate || (pDate >= yearStartDate && pDate <= monthEndDate)
+      : !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
+    if (!inTargetRange) continue;
+
+    const loan = loanMap.get(r.loan_id);
+    const sched = r.schedule_id ? scheduleLookup.get(r.schedule_id) : undefined;
+    const explicitMargin = Math.max(0, toIntRupiah(r.margin_portion, 0));
+
+    let marginPortion = 0;
+    if (explicitMargin > 0) {
+      marginPortion = explicitMargin;
+    } else {
+      const portions = calculateRepaymentPortions({
+        amountPaid: paidAmt,
+        targetAmount: toIntRupiah(sched?.target_amount, paidAmt),
+        scheduleMarginPortion: sched?.margin_portion,
+        loanCostPrice: loan?.cost_price,
+        loanMarkupAmount: loan?.markup_amount,
+        loanTotalAmount:
+          toIntRupiah(loan?.principal_amount, 0) > 0
+            ? toIntRupiah(loan?.principal_amount, 0)
+            : toIntRupiah(loan?.amount, 0),
+      });
+      marginPortion = portions.marginPortion;
+    }
+
+    if (marginPortion > 0) {
+      const isInMonth = !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
+      const mId = loan?.member_id || '';
+      ytdFinancingMarginScan += marginPortion;
+      if (mId) {
+        memberYtdLoanMarginScanMap.set(mId, (memberYtdLoanMarginScanMap.get(mId) || 0) + marginPortion);
+      }
+      if (isInMonth) {
+        monthlyFinancingMargin += marginPortion;
+        if (mId) {
+          memberMonthlyLoanMarginMap.set(mId, (memberMonthlyLoanMarginMap.get(mId) || 0) + marginPortion);
+        }
+      }
+    }
+  }
+
+  // ── 4. Susun Member Summaries (ACTIVE vs RESIGNED) ──
+  interface MemberEntrySpec {
+    memberId: string;
+    memberNrp: string;
+    memberName: string;
+    satker: string | null;
+    nomorReferensi: string | null;
+    memberStatus: MonthlyMemberSummaryStatus;
+    needsResignationClearance: boolean;
+  }
+
+  const memberSpecs: MemberEntrySpec[] = [];
+  const seenMemberIds = new Set<string>();
+
+  for (const m of anggotaRows) {
+    seenMemberIds.add(m.id);
+    const satker = m.satker ? String(m.satker).trim() : null;
+    const nomorReferensi = m.nomor_referensi ? String(m.nomor_referensi).trim() : null;
+    const prevMember = prevMemberById.get(m.id);
+    const prevTotalBalance = prevMember
+      ? toIntRupiah(prevMember.closing_savings_total, 0) +
+        toIntRupiah(prevMember.closing_loan, 0) +
+        toIntRupiah(prevMember.closing_store_credit, 0) +
+        toIntRupiah(prevMember.closing_failed_debit, 0)
+      : 0;
+
+    if (!isResignedMemberRecord(m)) {
+      memberSpecs.push({
+        memberId: m.id,
+        memberNrp: stripResignedNrpPrefix(m.nrp),
+        memberName: String(m.nama || '').trim(),
+        satker,
+        nomorReferensi,
+        memberStatus: 'ACTIVE',
+        needsResignationClearance: false,
+      });
+      continue;
+    }
+
+    const cDate = clearanceDateByMemberId.get(m.id) || '';
+    if (cDate !== '' && cDate > monthEndDate) {
+      memberSpecs.push({
+        memberId: m.id,
+        memberNrp: stripResignedNrpPrefix(m.nrp),
+        memberName: String(m.nama || '').trim(),
+        satker,
+        nomorReferensi,
+        memberStatus: 'ACTIVE',
+        needsResignationClearance: false,
+      });
+      continue;
+    }
+
+    const clearedInMonth = cDate !== '' && cDate >= monthStartDate && cDate <= monthEndDate;
+    const hasMonthActivity =
+      memberHasDepositMutationInMonth.has(m.id) ||
+      memberHasLoanActivityInMonth.has(m.id) ||
+      memberHasStoreActivityInMonth.has(m.id) ||
+      memberHasFailedDebitActivityInMonth.has(m.id);
+
+    if (clearedInMonth || prevTotalBalance > 0 || hasMonthActivity) {
+      memberSpecs.push({
+        memberId: m.id,
+        memberNrp: stripResignedNrpPrefix(m.nrp),
+        memberName: String(m.nama || '').trim(),
+        satker,
+        nomorReferensi,
+        memberStatus: 'RESIGNED',
+        needsResignationClearance: true,
+      });
+    }
+  }
+
+  if (hasValidMemberRollForward) {
+    for (const pm of prevMemberSummaries) {
+      const mId = String(pm.member_id || '');
+      if (!mId || seenMemberIds.has(mId)) continue;
+      const prevTotal =
+        toIntRupiah(pm.closing_savings_total, 0) +
+        toIntRupiah(pm.closing_loan, 0) +
+        toIntRupiah(pm.closing_store_credit, 0) +
+        toIntRupiah(pm.closing_failed_debit, 0);
+      if (String(pm.member_status || '').toUpperCase() === 'ACTIVE' && prevTotal > 0) {
+        memberSpecs.push({
+          memberId: mId,
+          memberNrp: stripResignedNrpPrefix(String(pm.member_nrp || '')),
+          memberName: String(pm.member_name || ''),
+          satker: pm.satker ? String(pm.satker).trim() : null,
+          nomorReferensi: pm.nomor_referensi ? String(pm.nomor_referensi).trim() : null,
+          memberStatus: 'ACTIVE',
+          needsResignationClearance: false,
+        });
+      }
+    }
+  }
+
+  let activeLoanCount = 0;
+  const memberSummaries: MonthlyMemberSummaryRowD1[] = [];
+
+  for (const spec of memberSpecs) {
+    const mId = spec.memberId;
+    const prevMember = prevMemberById.get(mId);
+    const memberMds = mdsByMemberId.get(mId) ?? [];
+
+    const buckets: Record<
+      'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN',
+      { opening: number; inAmt: number; outAmt: number; closing: number }
+    > = {
+      POKOK: { opening: 0, inAmt: 0, outAmt: 0, closing: 0 },
+      WAJIB: { opening: 0, inAmt: 0, outAmt: 0, closing: 0 },
+      BELANJA: { opening: 0, inAmt: 0, outAmt: 0, closing: 0 },
+      LEBARAN: { opening: 0, inAmt: 0, outAmt: 0, closing: 0 },
+    };
+
+    if (hasValidMemberRollForward) {
+      buckets.POKOK.opening = Math.max(0, toIntRupiah(prevMember?.closing_pokok, 0));
+      buckets.WAJIB.opening = Math.max(0, toIntRupiah(prevMember?.closing_wajib, 0));
+      buckets.BELANJA.opening = Math.max(0, toIntRupiah(prevMember?.closing_belanja, 0));
+      buckets.LEBARAN.opening = Math.max(0, toIntRupiah(prevMember?.closing_lebaran, 0));
+    }
+
+    for (const md of memberMds) {
+      const code = depositTypeCodeById.get(md.deposit_type_id) || '';
+      if (code !== 'POKOK' && code !== 'WAJIB' && code !== 'BELANJA' && code !== 'LEBARAN') continue;
+      const b = buckets[code];
+      if (!hasValidMemberRollForward) {
+        if (mdHasAnyTx.has(md.id)) {
+          b.opening += beforeNetByMdId.get(md.id) || 0;
+          b.inAmt += inMonthInByMdId.get(md.id) || 0;
+          b.outAmt += inMonthOutByMdId.get(md.id) || 0;
+        } else {
+          b.opening += Math.max(0, toIntRupiah(md.balance, 0));
+        }
+      } else {
+        b.inAmt += inMonthInByMdId.get(md.id) || 0;
+        b.outAmt += inMonthOutByMdId.get(md.id) || 0;
+      }
+    }
+
+    for (const key of ['POKOK', 'WAJIB', 'BELANJA', 'LEBARAN'] as const) {
+      const b = buckets[key];
+      b.opening = Math.max(0, Math.round(b.opening));
+      b.inAmt = Math.max(0, Math.round(b.inAmt));
+      b.outAmt = Math.max(0, Math.round(b.outAmt));
+      if (spec.needsResignationClearance) {
+        const netBefore = Math.max(0, b.opening + b.inAmt - b.outAmt);
+        if (netBefore > 0) b.outAmt += netBefore;
+        b.closing = 0;
+      } else {
+        b.closing = Math.max(0, b.opening + b.inAmt - b.outAmt);
+      }
+    }
+
+    const closingSavingsTotal =
+      buckets.POKOK.closing +
+      buckets.WAJIB.closing +
+      buckets.BELANJA.closing +
+      buckets.LEBARAN.closing;
+
+    // Loans
+    const memberLoans = (loansByMemberId.get(mId) ?? []).filter((l) => {
+      const st = String(l.status || '').toLowerCase();
+      return !['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(st);
+    });
+
+    let openingLoan = hasValidMemberRollForward
+      ? Math.max(0, toIntRupiah(prevMember?.closing_loan, 0))
+      : 0;
+    let newLoan = 0;
+    let paidLoan = 0;
+    let bootstrapClosingLoan = 0;
+    let memberActiveLoans = 0;
+    let memberEligibleLoanCount = 0;
+    const activeLoanTypeMap = new Map<string, MemberActiveLoanTypeBreakdown>();
+
+    for (const loan of memberLoans) {
+      const effectiveDate = resolveLoanEffectiveDate(loan);
+      if (effectiveDate && effectiveDate > monthEndDate) continue;
+
+      memberEligibleLoanCount += 1;
+      const st = String(loan.status || '').toLowerCase();
+      const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid'].includes(st);
+      const principal = Math.max(
+        0,
+        toIntRupiah(loan.principal_amount, 0) > 0
+          ? toIntRupiah(loan.principal_amount, 0)
+          : toIntRupiah(loan.amount, 0)
+      );
+      const loanRepays = cleanedRepaymentsByLoanId.get(loan.id) ?? [];
+      const isOpeningLoan = isOpeningBalanceLoanRecord(loan);
+
+      let paidBeforeStart = 0;
+      let paidInMonth = 0;
+      let paidAfterEnd = 0;
+      for (const r of loanRepays) {
+        const amt = Math.max(0, toIntRupiah(r.amount_paid, 0));
+        if (amt <= 0) continue;
+        const pDate = resolveLoanRepaymentEffectiveDate(r);
+        if (pDate) {
+          if (pDate < monthStartDate) paidBeforeStart += amt;
+          else if (pDate <= monthEndDate) paidInMonth += amt;
+          else paidAfterEnd += amt;
+        } else {
+          const bucket = classifyPeriodRow(r, year, month, monthStartDate, monthEndDate, true);
+          if (bucket === 'before') paidBeforeStart += amt;
+          else if (bucket === 'in_month') paidInMonth += amt;
+          else paidAfterEnd += amt;
+        }
+      }
+
+      const currentRem = isClosedStatus ? 0 : Math.max(0, toIntRupiah(loan.sisa_pinjaman, 0));
+      const remainingAtMonthEnd = Math.min(
+        principal || currentRem + paidAfterEnd,
+        currentRem + paidAfterEnd
+      );
+
+      const isDisbursedInMonth =
+        !isOpeningLoan &&
+        Boolean(effectiveDate && effectiveDate >= monthStartDate && effectiveDate <= monthEndDate);
+      if (isDisbursedInMonth) {
+        newLoan += principal;
+      } else if (
+        isOpeningLoan &&
+        hasValidMemberRollForward &&
+        effectiveDate &&
+        effectiveDate >= monthStartDate &&
+        effectiveDate <= monthEndDate
+      ) {
+        openingLoan += Math.max(0, principal - paidBeforeStart);
+      }
+      paidLoan += paidInMonth;
+
+      if (!hasValidMemberRollForward) {
+        if (!isDisbursedInMonth) {
+          openingLoan += Math.min(
+            principal || remainingAtMonthEnd + paidInMonth,
+            remainingAtMonthEnd + paidInMonth
+          );
+        }
+        bootstrapClosingLoan += remainingAtMonthEnd;
+      }
+
+      if (remainingAtMonthEnd > 0) {
+        memberActiveLoans += 1;
+        const typeId = loan.loan_type_id || null;
+        const mappedLt = typeId ? loanTypeMap.get(typeId) : undefined;
+        const resolvedTypeName =
+          mappedLt?.name ||
+          (toIntRupiah(loan.cost_price, 0) > 0 || toIntRupiah(loan.markup_amount, 0) > 0
+            ? 'Pembiayaan Barang'
+            : 'Reguler');
+        const resolvedTypeCode = mappedLt?.code ?? null;
+        const existingType = activeLoanTypeMap.get(resolvedTypeName);
+        if (existingType) existingType.remaining += remainingAtMonthEnd;
+        else {
+          activeLoanTypeMap.set(resolvedTypeName, {
+            typeId,
+            typeCode: resolvedTypeCode,
+            typeName: resolvedTypeName,
+            remaining: remainingAtMonthEnd,
+          });
+        }
+      }
+    }
+
+    let closingLoan = hasValidMemberRollForward
+      ? Math.max(0, Math.round(openingLoan + newLoan - paidLoan))
+      : Math.max(0, Math.round(bootstrapClosingLoan));
+
+    if (spec.needsResignationClearance) {
+      const residual = Math.max(0, Math.round(openingLoan + newLoan - paidLoan));
+      if (residual > 0) paidLoan += residual;
+      closingLoan = 0;
+    } else if (memberActiveLoans > 0) {
+      activeLoanCount += memberActiveLoans;
+    } else if (closingLoan > 0 && memberEligibleLoanCount === 0) {
+      activeLoanCount += 1;
+    }
+
+    const activeLoanTypes: MemberActiveLoanTypeBreakdown[] =
+      spec.needsResignationClearance || closingLoan <= 0
+        ? []
+        : Array.from(activeLoanTypeMap.values()).sort((a, b) => b.remaining - a.remaining);
+
+    // Store credit
+    const openingStoreCredit = hasValidMemberRollForward
+      ? Math.max(0, toIntRupiah(prevMember?.closing_store_credit, 0))
+      : Math.max(0, Math.round((memberPriorCreditSales.get(mId) || 0) - (memberPriorPaidSc.get(mId) || 0)));
+    const newStoreCredit = Math.round(memberNewStoreCreditMap.get(mId) || 0);
+    let paidStoreCredit = Math.round(memberPaidScInMonth.get(mId) || 0);
+    let closingStoreCredit = Math.max(0, Math.round(openingStoreCredit + newStoreCredit - paidStoreCredit));
+    if (spec.needsResignationClearance) {
+      const residual = Math.max(0, Math.round(openingStoreCredit + newStoreCredit - paidStoreCredit));
+      if (residual > 0) paidStoreCredit += residual;
+      closingStoreCredit = 0;
+    }
+
+    // Failed debit
+    const openingFailedDebit = hasValidMemberRollForward
+      ? Math.max(0, toIntRupiah(prevMember?.closing_failed_debit, 0))
+      : Math.max(
+          0,
+          Math.round((memberPriorFailedDebitDisb.get(mId) || 0) - (memberPriorFailedDebitPaid.get(mId) || 0))
+        );
+    const newFailedDebit = Math.round(memberNewFailedDebitInMonth.get(mId) || 0);
+    let paidFailedDebit = Math.round(memberPaidFailedDebitInMonth.get(mId) || 0);
+    let closingFailedDebit = Math.max(
+      0,
+      Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit)
+    );
+    if (spec.needsResignationClearance) {
+      const residual = Math.max(0, Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit));
+      if (residual > 0) paidFailedDebit += residual;
+      closingFailedDebit = 0;
+    }
+
+    const monthlyShopping = Math.round(memberMonthlyShoppingMap.get(mId) || 0);
+    const monthlyLoanMargin = Math.round(memberMonthlyLoanMarginMap.get(mId) || 0);
+
+    const ytdShopping =
+      month === 1
+        ? monthlyShopping
+        : hasValidMemberRollForward && hasValidSameYearYtdRollForward
+          ? toIntRupiah(prevMember?.ytd_shopping, 0) + monthlyShopping
+          : Math.round(memberYtdShoppingScanMap.get(mId) || 0);
+
+    const ytdLoanMargin =
+      month === 1
+        ? monthlyLoanMargin
+        : hasValidMemberRollForward && hasValidSameYearYtdRollForward
+          ? toIntRupiah(prevMember?.ytd_loan_margin, 0) + monthlyLoanMargin
+          : Math.round(memberYtdLoanMarginScanMap.get(mId) || 0);
+
+    memberSummaries.push({
+      memberId: mId,
+      memberNrp: spec.memberNrp,
+      memberName: spec.memberName,
+      satker: spec.satker,
+      nomorReferensi: spec.nomorReferensi,
+      memberStatus: spec.memberStatus,
+      openingPokok: buckets.POKOK.opening,
+      inPokok: buckets.POKOK.inAmt,
+      outPokok: buckets.POKOK.outAmt,
+      closingPokok: buckets.POKOK.closing,
+      openingWajib: buckets.WAJIB.opening,
+      inWajib: buckets.WAJIB.inAmt,
+      outWajib: buckets.WAJIB.outAmt,
+      closingWajib: buckets.WAJIB.closing,
+      openingBelanja: buckets.BELANJA.opening,
+      inBelanja: buckets.BELANJA.inAmt,
+      outBelanja: buckets.BELANJA.outAmt,
+      closingBelanja: buckets.BELANJA.closing,
+      openingLebaran: buckets.LEBARAN.opening,
+      inLebaran: buckets.LEBARAN.inAmt,
+      outLebaran: buckets.LEBARAN.outAmt,
+      closingLebaran: buckets.LEBARAN.closing,
+      closingSavingsTotal,
+      openingLoan,
+      newLoan,
+      paidLoan,
+      closingLoan,
+      activeLoanTypes,
+      openingStoreCredit,
+      newStoreCredit,
+      paidStoreCredit,
+      closingStoreCredit,
+      openingFailedDebit,
+      newFailedDebit,
+      paidFailedDebit,
+      closingFailedDebit,
+      closingTotalReceivables: closingLoan + closingStoreCredit + closingFailedDebit,
+      monthlyShopping,
+      ytdShopping,
+      monthlyLoanMargin,
+      ytdLoanMargin,
+    });
+  }
+
+  memberSummaries.sort((a, b) => {
+    const nrpCmp = a.memberNrp.localeCompare(b.memberNrp, undefined, { numeric: true, sensitivity: 'base' });
+    if (nrpCmp !== 0) return nrpCmp;
+    const nameCmp = a.memberName.localeCompare(b.memberName, undefined, { sensitivity: 'base' });
+    if (nameCmp !== 0) return nameCmp;
+    return a.memberId.localeCompare(b.memberId);
+  });
+
+  const savingsPokok = memberSummaries.reduce((acc, m) => acc + m.closingPokok, 0);
+  const savingsWajib = memberSummaries.reduce((acc, m) => acc + m.closingWajib, 0);
+  const savingsBelanja = memberSummaries.reduce((acc, m) => acc + m.closingBelanja, 0);
+  const savingsLebaran = memberSummaries.reduce((acc, m) => acc + m.closingLebaran, 0);
+  const totalSavingsBalance = memberSummaries.reduce((acc, m) => acc + m.closingSavingsTotal, 0);
+  const totalLoanReceivable = memberSummaries.reduce((acc, m) => acc + m.closingLoan, 0);
+  const memberStoreCreditTotal = memberSummaries.reduce((acc, m) => acc + m.closingStoreCredit, 0);
+  const totalFailedDebitReceivable = memberSummaries.reduce((acc, m) => acc + m.closingFailedDebit, 0);
+
+  let unlinkedStoreCreditReceivable = 0;
+  if (hasValidMemberRollForward && prevClosing) {
+    const prevMemberScSum = prevMemberSummaries.reduce(
+      (acc, pm) => acc + toIntRupiah(pm.closing_store_credit, 0),
+      0
+    );
+    const prevUnlinkedSc = Math.max(
+      0,
+      toIntRupiah(prevClosing.total_store_credit_receivable, 0) - prevMemberScSum
+    );
+    unlinkedStoreCreditReceivable = Math.max(
+      0,
+      prevUnlinkedSc + unlinkedNewStoreCredit - unlinkedPaidScInMonth
+    );
+  } else {
+    const unlinkedPriorSum = Array.from(unlinkedPriorCreditSalesBySale.values()).reduce(
+      (acc, v) => acc + v,
+      0
+    );
+    unlinkedStoreCreditReceivable = Math.max(
+      0,
+      unlinkedPriorSum + unlinkedNewStoreCredit - unlinkedPriorPaidSc - unlinkedPaidScInMonth
+    );
+  }
+  const totalStoreCreditReceivable = memberStoreCreditTotal + unlinkedStoreCreditReceivable;
+
+  // ── 5. Valuasi Inventori & Hutang Supplier ──
+  const buyPriceMap = new Map<string, number>();
+  let inventoryValuation = 0;
+  for (const p of productsRes.results ?? []) {
+    buyPriceMap.set(p.id, Math.max(0, toIntRupiah(p.buy_price, 0)));
+    if (Number(p.is_active) === 0) continue;
+    inventoryValuation += Math.max(0, toIntRupiah(p.stock, 0)) * Math.max(0, toIntRupiah(p.buy_price, 0));
+  }
+  const unpaidSupplierDebt = Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
+
+  // ── 6. Kinerja Usaha & SHU Bulan M vs YTD ──
+  const salesYtd = completedSalesUpToMonthEnd.filter((s) => {
+    const d = resolveSaleEffDate(s);
+    return !d || (d >= yearStartDate && d <= monthEndDate);
+  });
+
+  const monthlySaleIds = new Set(completedSalesInMonth.map((s) => s.id));
+  const ytdSaleIds = salesYtd.map((s) => s.id);
+  const monthlyRevenue = completedSalesInMonth.reduce((sum, s) => sum + toIntRupiah(s.total_amount, 0), 0);
+  const ytdRevenueScan = needFullYtdScan
+    ? salesYtd.reduce((sum, s) => sum + toIntRupiah(s.total_amount, 0), 0)
+    : 0;
+
+  const targetSaleIdsForCogs = needFullYtdScan ? ytdSaleIds : Array.from(monthlySaleIds);
+  let monthlyCogs = 0;
+  let ytdCogsScan = 0;
+
+  if (targetSaleIdsForCogs.length > 0) {
+    const CHUNK = 80;
+    for (let i = 0; i < targetSaleIdsForCogs.length; i += CHUNK) {
+      const slice = targetSaleIdsForCogs.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const siRes = await db
+        .prepare(
+          `SELECT sale_id, product_id, qty, buy_price
+           FROM sale_items
+           WHERE sale_id IN (${placeholders})`
+        )
+        .bind(...slice)
+        .all<{ sale_id: string; product_id: string | null; qty: number; buy_price: number }>();
+
+      for (const si of siRes.results ?? []) {
+        const qty = Math.max(0, toIntRupiah(si.qty, 0));
+        const directBuy = toIntRupiah(si.buy_price, 0);
+        const unitBuy =
+          directBuy > 0
+            ? directBuy
+            : si.product_id
+              ? buyPriceMap.get(si.product_id) ?? 0
+              : 0;
+        const itemCost = qty * unitBuy;
+        ytdCogsScan += itemCost;
+        if (monthlySaleIds.has(si.sale_id)) {
+          monthlyCogs += itemCost;
+        }
+      }
+    }
+  }
+
+  let monthlyOpnameImpact = 0;
+  let ytdOpnameImpactScan = 0;
+  for (const adj of opnameRes.results ?? []) {
+    const d = extractDatePart(adj.created_at);
+    if (d && (d < yearStartDate || d > monthEndDate)) continue;
+    const netVal = (toIntRupiah(adj.qty_in, 0) - toIntRupiah(adj.qty_out, 0)) * toIntRupiah(adj.unit_cost, 0);
+    if (needFullYtdScan) ytdOpnameImpactScan += netVal;
+    if (!d || (d >= monthStartDate && d <= monthEndDate)) monthlyOpnameImpact += netVal;
+  }
+
+  let monthlyOpex = 0;
+  let ytdOpexScan = 0;
+  for (const r of cfUpToMonthEnd) {
+    if (String(r.direction || '').toLowerCase() !== 'out') continue;
+    if (String(r.category || '').trim().toLowerCase() !== 'beban_operasional') continue;
+    const d = resolveCfEffDate(r);
+    if (d && (d < yearStartDate || d > monthEndDate)) continue;
+    const amt = Math.max(0, toIntRupiah(r.amount, 0));
+    if (needFullYtdScan) ytdOpexScan += amt;
+    if (!d || (d >= monthStartDate && d <= monthEndDate)) monthlyOpex += amt;
+  }
+
+  const ytdRevenue =
+    month === 1
+      ? monthlyRevenue
+      : hasValidSameYearYtdRollForward && prevClosing
+        ? toIntRupiah(prevClosing.ytd_revenue, 0) + monthlyRevenue
+        : ytdRevenueScan;
+  const ytdCogs =
+    month === 1
+      ? monthlyCogs
+      : hasValidSameYearYtdRollForward && prevClosing
+        ? toIntRupiah(prevClosing.ytd_cogs, 0) + monthlyCogs
+        : ytdCogsScan;
+  const ytdFinancingMargin =
+    month === 1
+      ? monthlyFinancingMargin
+      : hasValidSameYearYtdRollForward && prevClosing
+        ? toIntRupiah(prevClosing.ytd_financing_margin, 0) + monthlyFinancingMargin
+        : ytdFinancingMarginScan;
+  const ytdOpnameImpact =
+    month === 1
+      ? monthlyOpnameImpact
+      : hasValidSameYearYtdRollForward && prevClosing
+        ? toIntRupiah(prevClosing.ytd_opname_impact, 0) + monthlyOpnameImpact
+        : ytdOpnameImpactScan;
+  const ytdOpex =
+    month === 1
+      ? monthlyOpex
+      : hasValidSameYearYtdRollForward && prevClosing
+        ? toIntRupiah(prevClosing.ytd_opex, 0) + monthlyOpex
+        : ytdOpexScan;
+
+  const monthlyGrossProfit = monthlyRevenue - monthlyCogs;
+  const ytdGrossProfit = ytdRevenue - ytdCogs;
+  const monthlyNetShu = monthlyGrossProfit + monthlyFinancingMargin + monthlyOpnameImpact - monthlyOpex;
+  const ytdNetShu = ytdGrossProfit + ytdFinancingMargin + ytdOpnameImpact - ytdOpex;
+
+  // Neraca 2 sisi (Aktiva = Passiva)
+  const totalAssets =
+    closingCashBalance +
+    totalLoanReceivable +
+    totalStoreCreditReceivable +
+    totalFailedDebitReceivable +
+    inventoryValuation;
+  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt;
+  const initialCapitalAndReserves = totalAssets - totalLiabilities - ytdNetShu;
+  const totalEquity = initialCapitalAndReserves + ytdNetShu;
+  const totalPassiva = totalLiabilities + totalEquity;
+
+  return {
+    fiscalYear: year,
+    periodMonth: month,
+    cutoffDate: monthEndDate,
+    openingCashBalance,
+    monthlyCashIn,
+    monthlyCashOut,
+    closingCashBalance,
+    totalSavingsBalance,
+    savingsPokok,
+    savingsWajib,
+    savingsBelanja,
+    savingsLebaran,
+    activeLoanCount,
+    totalLoanReceivable,
+    totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
+    inventoryValuation,
+    unpaidSupplierDebt,
+    totalAssets,
+    totalLiabilities,
+    initialCapitalAndReserves,
+    totalEquity,
+    totalPassiva,
+    monthlyRevenue,
+    monthlyCogs,
+    monthlyGrossProfit,
+    monthlyFinancingMargin,
+    monthlyOpnameImpact,
+    monthlyOpex,
+    monthlyNetShu,
+    ytdRevenue,
+    ytdCogs,
+    ytdGrossProfit,
+    ytdFinancingMargin,
+    ytdOpnameImpact,
+    ytdOpex,
+    ytdNetShu,
+    memberSummaries,
+    rollForwardSource,
+  };
+}
+
+export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const url = new URL(request.url);
+  const rawYear = url.searchParams.get('year');
+  const rawMonth = url.searchParams.get('month');
+
+  const year = Math.trunc(Number(rawYear));
+  const month = Math.trunc(Number(rawMonth));
+
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    return jsonResponse({ error: 'Parameter year tidak valid (wajib 2000-2100).' }, 400);
+  }
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    return jsonResponse({ error: 'Parameter month tidak valid (wajib 1-12).' }, 400);
+  }
+
+  const snapshot = await calculateMonthlySnapshotD1(env.DB, year, month);
+  return jsonResponse({ snapshot }, 200);
+};
