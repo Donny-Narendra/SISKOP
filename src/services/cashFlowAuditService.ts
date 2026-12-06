@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { isOpeningDepositTransaction } from './cashFlowService';
 import {
   formatBulkLebaranCashFlowDescription,
@@ -15,7 +15,6 @@ import {
   formatMatrixDepositShortPeriod,
   getEffectivePeriodDateIso,
   hasMemberDepositTypeComponents,
-  injectDepositTypesIntoMemberDepositDescription,
   isCancellationReversalCategory,
   isOpeningOrMigrationDepositDescription,
   isSavingsDepositCategory,
@@ -541,144 +540,148 @@ export type CashFlowReferenceBreakdown =
       journal: JournalMetadata;
     };
 
-function isPostgrestColumnError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    err?.code === 'PGRST204' ||
-    err?.code === '42703' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
+type AuditDatasetTable =
+  | 'cash_flow'
+  | 'deposit_transactions'
+  | 'member_deposits'
+  | 'deposit_types'
+  | 'anggota'
+  | 'loans'
+  | 'loan_types'
+  | 'loan_schedules'
+  | 'loan_repayments'
+  | 'failed_debits'
+  | 'failed_debit_transactions'
+  | 'sales'
+  | 'sale_items'
+  | 'products'
+  | 'store_credit_payments'
+  | 'purchases'
+  | 'purchase_returns'
+  | 'member_clearance_logs'
+  | 'system_settings'
+  | 'lebaran_disbursement_cycles'
+  | 'lebaran_disbursement_items'
+  | 'cashier_shifts'
+  | 'users'
+  | 'audit_logs';
+
+interface AuditDatasetPayload {
+  mode?: string;
+  cash_flow?: any[];
+  deposit_transactions?: any[];
+  member_deposits?: any[];
+  deposit_types?: any[];
+  anggota?: any[];
+  loans?: any[];
+  loan_types?: any[];
+  loan_schedules?: any[];
+  loan_repayments?: any[];
+  loan_installments?: any[];
+  failed_debits?: any[];
+  failed_debit_transactions?: any[];
+  sales?: any[];
+  sale_items?: any[];
+  products?: any[];
+  store_credit_payments?: any[];
+  purchases?: any[];
+  purchase_returns?: any[];
+  member_clearance_logs?: any[];
+  system_settings?: any[];
+  lebaran_disbursement_cycles?: any[];
+  lebaran_disbursement_items?: any[];
+  cashier_shifts?: any[];
+  users?: any[];
+  pengelola?: any[];
+  audit_logs?: any[];
 }
 
-async function safeFetchAllPaged<T = any>(
-  table: string,
-  columns: string
-): Promise<{ data: T[]; error: any }> {
-  try {
-    const pageSize = 1000;
-    let offset = 0;
-    const allRows: T[] = [];
-
-    while (true) {
-      const tableRef: any = supabase?.from?.(table);
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null };
-      }
-
-      const query: any = tableRef.select(columns);
-      if (query && typeof query.range === 'function') {
-        const res = await query.range(offset, offset + pageSize - 1);
-        if (res?.error) {
-          return { data: allRows, error: res.error };
-        }
-        const rows = Array.isArray(res?.data) ? res.data : [];
-        allRows.push(...rows);
-        if (rows.length < pageSize) break;
-        offset += pageSize;
-      } else if (query && typeof query.then === 'function') {
-        const res = await query;
-        if (res?.error) {
-          return { data: [], error: res.error };
-        }
-        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
-      } else {
-        return { data: [], error: null };
-      }
-    }
-
-    return { data: allRows, error: null };
-  } catch (err) {
-    return { data: [], error: err };
-  }
+interface LoanCashFlowsResponse {
+  mode?: string;
+  loan_id?: string | null;
+  loan_number?: string | null;
+  cash_flow?: any[];
+  loan_schedules?: any[];
+  loan_repayments?: any[];
 }
 
-async function safeFetchSingleById<T = any>(
-  table: string,
-  columns: string,
-  id: string
-): Promise<{ data: T | null; error: any }> {
-  try {
-    const tableRef: any = supabase?.from?.(table);
-    if (!tableRef || typeof tableRef.select !== 'function') {
-      return { data: null, error: null };
-    }
-    const q: any = tableRef.select(columns);
-    if (!q || typeof q.eq !== 'function') {
-      return { data: null, error: null };
-    }
-    const eqQ: any = q.eq('id', id);
-    if (eqQ && typeof eqQ.maybeSingle === 'function') {
-      const res = await eqQ.maybeSingle();
-      return { data: (res?.data as T) ?? null, error: res?.error ?? null };
-    }
-    if (eqQ && typeof eqQ.single === 'function') {
-      const res = await eqQ.single();
-      return { data: (res?.data as T) ?? null, error: res?.error ?? null };
-    }
-    const res = await eqQ;
-    const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    return { data: (row as T) ?? null, error: res?.error ?? null };
-  } catch (err) {
-    return { data: null, error: err };
-  }
+interface RepairResponse {
+  success?: boolean;
+  insertedCount?: number;
+  updatedCount?: number;
+  deletedCount?: number;
+  insertedIds?: string[];
+  updatedIds?: string[];
+  deletedIds?: string[];
 }
 
-async function safeFetchSingleByEq<T = any>(
-  table: string,
-  columns: string,
-  col: string,
-  val: string
-): Promise<{ data: T | null; error: any }> {
-  try {
-    const tableRef: any = supabase?.from?.(table);
-    if (!tableRef || typeof tableRef.select !== 'function') {
-      return { data: null, error: null };
-    }
-    const q: any = tableRef.select(columns);
-    if (!q || typeof q.eq !== 'function') {
-      return { data: null, error: null };
-    }
-    const eqQ: any = q.eq(col, val);
-    if (eqQ && typeof eqQ.maybeSingle === 'function') {
-      const res = await eqQ.maybeSingle();
-      return { data: (res?.data as T) ?? null, error: res?.error ?? null };
-    }
-    if (eqQ && typeof eqQ.single === 'function') {
-      const res = await eqQ.single();
-      return { data: (res?.data as T) ?? null, error: res?.error ?? null };
-    }
-    const res = await eqQ;
-    const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    return { data: (row as T) ?? null, error: res?.error ?? null };
-  } catch (err) {
-    return { data: null, error: err };
+async function fetchAuditDataset(
+  tables?: AuditDatasetTable[],
+  mode: 'raw_audit_dataset' | 'trace_back' = 'raw_audit_dataset',
+  extraParams?: Record<string, string>
+): Promise<AuditDatasetPayload> {
+  const qs = new URLSearchParams();
+  qs.set('mode', mode);
+  if (tables && tables.length > 0) {
+    qs.set('tables', tables.join(','));
   }
+  if (extraParams) {
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v) qs.set(k, v);
+    }
+  }
+  const res = await apiFetch<AuditDatasetPayload>(`/api/cash-flow/audit?${qs.toString()}`);
+  return res || {};
 }
 
-async function safeFetchListByEq<T = any>(
-  table: string,
-  columns: string,
-  col: string,
-  val: string
-): Promise<{ data: T[]; error: any }> {
-  try {
-    const tableRef: any = supabase?.from?.(table);
-    if (!tableRef || typeof tableRef.select !== 'function') {
-      return { data: [], error: null };
-    }
-    const q: any = tableRef.select(columns);
-    if (!q || typeof q.eq !== 'function') {
-      return { data: [], error: null };
-    }
-    const res = await q.eq(col, val);
-    return {
-      data: Array.isArray(res?.data) ? (res.data as T[]) : [],
-      error: res?.error ?? null,
-    };
-  } catch (err) {
-    return { data: [], error: err };
-  }
+async function applyCashFlowRepairs(payload: {
+  source: string;
+  groups?: Array<{
+    updates?: Array<{
+      id: string;
+      amount?: number;
+      reference_id?: string | null;
+      description?: string | null;
+      transaction_date?: string;
+    }>;
+    deletes?: string[];
+    inserts?: Array<{
+      id?: string;
+      direction: 'in' | 'out';
+      amount: number;
+      category: string;
+      reference_id?: string | null;
+      description?: string | null;
+      transaction_date?: string;
+      created_at?: string;
+    }>;
+  }>;
+  updates?: Array<{
+    id: string;
+    amount?: number;
+    reference_id?: string | null;
+    description?: string | null;
+    transaction_date?: string;
+  }>;
+  deletes?: string[];
+  inserts?: Array<{
+    id?: string;
+    direction: 'in' | 'out';
+    amount: number;
+    category: string;
+    reference_id?: string | null;
+    description?: string | null;
+    transaction_date?: string;
+    created_at?: string;
+  }>;
+}): Promise<RepairResponse> {
+  return apiFetch<RepairResponse>('/api/cash-flow/audit', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'apply_cash_flow_repairs',
+      ...payload,
+    }),
+  });
 }
 
 function classifyDepositTypeBucket(
@@ -738,110 +741,26 @@ function formatMemberSummary(
   return summary;
 }
 
-async function safeFetchMemberWithBankById(memberId: string): Promise<any | null> {
-  if (!memberId) return null;
-  let res = await safeFetchSingleById<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir, bank_name, bank_account_number',
-    memberId
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir, bank_account_number',
-      memberId
-    );
-  }
-  return res.data ?? null;
-}
-
-async function safeFetchByIds<T = any>(
-  table: string,
-  columns: string,
-  ids: string[],
-  fallbackColumns?: string
-): Promise<T[]> {
-  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  if (uniqueIds.length === 0) return [];
-
-  const runQuery = async (cols: string): Promise<{ data: T[]; error: any; unsupportedIn?: boolean }> => {
-    try {
-      const tableRef: any = supabase?.from?.(table);
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null };
-      }
-      const results: T[] = [];
-      for (let i = 0; i < uniqueIds.length; i += 200) {
-        const chunk = uniqueIds.slice(i, i + 200);
-        const q: any = tableRef.select(cols);
-        if (!q || typeof q.in !== 'function') {
-          return { data: [], error: null, unsupportedIn: true };
-        }
-        const res = await q.in('id', chunk);
-        if (res?.error) {
-          return { data: results, error: res.error };
-        }
-        if (Array.isArray(res?.data)) {
-          results.push(...res.data);
-        }
-      }
-      return { data: results, error: null };
-    } catch (err) {
-      return { data: [], error: err };
-    }
-  };
-
-  let res = await runQuery(columns);
-  if (res.unsupportedIn) {
-    const idSet = new Set(uniqueIds);
-    let paged = await safeFetchAllPaged<T>(table, columns);
-    if (paged.error && fallbackColumns && isPostgrestColumnError(paged.error)) {
-      paged = await safeFetchAllPaged<T>(table, fallbackColumns);
-    }
-    if (paged.data.length > 0) {
-      return paged.data.filter((r: any) => r?.id && idSet.has(String(r.id)));
-    }
-    const perId: T[] = [];
-    for (const id of uniqueIds) {
-      let sRes = await safeFetchSingleById<T>(table, columns, id);
-      if (sRes.error && fallbackColumns && isPostgrestColumnError(sRes.error)) {
-        sRes = await safeFetchSingleById<T>(table, fallbackColumns, id);
-      }
-      if (sRes.data) perId.push(sRes.data);
-    }
-    return perId;
-  }
-
-  if (res.error && fallbackColumns && isPostgrestColumnError(res.error)) {
-    res = await runQuery(fallbackColumns);
-  }
-  return res.data;
-}
-
-async function safeFetchMembersWithBankByIds(
+function buildMembersWithBankMap(
+  anggotaRows: any[],
   memberIds: string[]
-): Promise<Map<string, { id: string; nrp: string; nama: string; tanggal_lahir: string | null; bankName: string; bankAccountNumber: string }>> {
-  const rows = await safeFetchByIds<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir, bank_name, bank_account_number',
-    memberIds,
-    'id, nrp, nama, tanggal_lahir, bank_account_number'
-  );
+): Map<string, { id: string; nrp: string; nama: string; tanggal_lahir: string | null; bankName: string; bankAccountNumber: string }> {
+  const idSet = new Set(memberIds.filter(Boolean));
   const map = new Map<
     string,
     { id: string; nrp: string; nama: string; tanggal_lahir: string | null; bankName: string; bankAccountNumber: string }
   >();
-  for (const m of rows) {
-    if (m?.id) {
-      map.set(String(m.id), {
-        id: String(m.id),
-        nrp: String(m.nrp || '-'),
-        nama: String(m.nama || '-'),
-        tanggal_lahir: m.tanggal_lahir ?? null,
-        bankName: String(m.bank_name || ''),
-        bankAccountNumber: String(m.bank_account_number || ''),
-      });
-    }
+  for (const m of anggotaRows || []) {
+    const id = String(m?.id || '');
+    if (!id || (idSet.size > 0 && !idSet.has(id))) continue;
+    map.set(id, {
+      id,
+      nrp: String(m.nrp || '-'),
+      nama: String(m.nama || '-'),
+      tanggal_lahir: m.tanggal_lahir ?? null,
+      bankName: String(m.bank_name || ''),
+      bankAccountNumber: String(m.bank_account_number || ''),
+    });
   }
   return map;
 }
@@ -887,107 +806,6 @@ function hasCommonDate(a: string[], b: string[]): boolean {
   if (a.length === 0 || b.length === 0) return false;
   const setB = new Set(b);
   return a.some((d) => setB.has(d));
-}
-
-async function safeFetchByColumnIn<T = any>(
-  table: string,
-  columns: string,
-  columnName: string,
-  values: string[],
-  fallbackColumns?: string
-): Promise<T[]> {
-  const uniqueVals = Array.from(new Set(values.filter(Boolean)));
-  if (uniqueVals.length === 0) return [];
-
-  const runQuery = async (
-    cols: string
-  ): Promise<{ data: T[]; error: any; unsupportedIn?: boolean }> => {
-    try {
-      const tableRef: any = supabase?.from?.(table);
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null };
-      }
-      const results: T[] = [];
-      for (let i = 0; i < uniqueVals.length; i += 200) {
-        const chunk = uniqueVals.slice(i, i + 200);
-        const q: any = tableRef.select(cols);
-        if (!q || typeof q.in !== 'function') {
-          if (uniqueVals.length === 1 && q && typeof q.eq === 'function') {
-            const eqRes = await q.eq(columnName, uniqueVals[0]);
-            if (eqRes?.error) return { data: results, error: eqRes.error };
-            return { data: Array.isArray(eqRes?.data) ? eqRes.data : [], error: null };
-          }
-          return { data: [], error: null, unsupportedIn: true };
-        }
-        const res = await q.in(columnName, chunk);
-        if (res?.error) {
-          return { data: results, error: res.error };
-        }
-        if (Array.isArray(res?.data)) {
-          results.push(...res.data);
-        }
-      }
-      return { data: results, error: null };
-    } catch (err) {
-      return { data: [], error: err };
-    }
-  };
-
-  let res = await runQuery(columns);
-  if (res.unsupportedIn) {
-    const valSet = new Set(uniqueVals);
-    let paged = await safeFetchAllPaged<T>(table, columns);
-    if (paged.error && fallbackColumns && isPostgrestColumnError(paged.error)) {
-      paged = await safeFetchAllPaged<T>(table, fallbackColumns);
-    }
-    return paged.data.filter((r: any) => r?.[columnName] && valSet.has(String(r[columnName])));
-  }
-
-  if (res.error && fallbackColumns && isPostgrestColumnError(res.error)) {
-    res = await runQuery(fallbackColumns);
-  }
-  return res.data;
-}
-
-async function safeFetchAllAnggotaForClearance(): Promise<{ data: any[]; error: any }> {
-  let res = await safeFetchAllPaged<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir, status, membership_status, updated_at, created_at'
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir, status, membership_status, created_at'
-    );
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>('anggota', 'id, nrp, nama, status, created_at');
-  }
-  return res;
-}
-
-async function safeFetchMemberFullById(memberId: string): Promise<any | null> {
-  if (!memberId) return null;
-  let res = await safeFetchSingleById<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir, status, membership_status, bank_name, bank_account_number, updated_at',
-    memberId
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir, status, membership_status, bank_account_number, created_at',
-      memberId
-    );
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir, status, created_at',
-      memberId
-    );
-  }
-  return res.data ?? null;
 }
 
 const CLEARANCE_BUCKET_ORDER: Record<MemberClearanceSavingsItem['bucket'], number> = {
@@ -1193,7 +1011,6 @@ function computeMemberClearanceSettlement(params: {
       ? ledgerSavingsTotal
       : Math.max(0, Math.round(Number(clearanceLog?.total_savings || 0)));
 
-  // Hitung potongan kompensasi pinjaman saat kliring
   const loanMap = new Map<string, any>();
   for (const l of loans) {
     if (l?.id) loanMap.set(String(l.id), l);
@@ -1318,10 +1135,11 @@ function pickLatestSettlementClearanceLog(logs: any[]): any | null {
   return sorted[0] ?? null;
 }
 
-async function fetchMemberClearanceContext(
-  memberIds: string[]
-): Promise<MemberClearanceContext> {
-  const uniqueIds = Array.from(new Set(memberIds.filter(Boolean)));
+function buildMemberClearanceContextFromDataset(
+  memberIds: string[],
+  dataset: AuditDatasetPayload
+): MemberClearanceContext {
+  const uniqueIdSet = new Set(memberIds.filter(Boolean));
   const logsByMember = new Map<string, any[]>();
   const mdsByMember = new Map<string, any[]>();
   const dtMap = new Map<string, { id: string; code: string; name: string }>();
@@ -1329,51 +1147,29 @@ async function fetchMemberClearanceContext(
   const loansByMember = new Map<string, any[]>();
   const repaysByLoanId = new Map<string, any[]>();
 
-  if (uniqueIds.length === 0) {
+  if (uniqueIdSet.size === 0) {
     return { logsByMember, mdsByMember, dtMap, txsByMdId, loansByMember, repaysByLoanId };
   }
 
-  const [clearanceLogs, memberDeposits, dtRes, loans] = await Promise.all([
-    safeFetchByColumnIn<any>(
-      'member_clearance_logs',
-      'id, anggota_id, settlement_type, total_savings, total_loans, net_amount, payment_method, notes, created_at',
-      'anggota_id',
-      uniqueIds
-    ),
-    safeFetchByColumnIn<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id, balance',
-      'member_id',
-      uniqueIds,
-      'id, member_id, deposit_type_id'
-    ),
-    safeFetchAllPaged<any>('deposit_types', 'id, code, name'),
-    safeFetchByColumnIn<any>(
-      'loans',
-      'id, member_id, loan_number, amount, principal_amount, notes, status, created_at',
-      'member_id',
-      uniqueIds,
-      'id, member_id, loan_number, amount, notes, status, created_at'
-    ),
-  ]);
-
-  for (const log of clearanceLogs) {
+  for (const log of dataset.member_clearance_logs || []) {
     const mid = String(log?.anggota_id || '');
-    if (!mid) continue;
+    if (!mid || !uniqueIdSet.has(mid)) continue;
     const list = logsByMember.get(mid) || [];
     list.push(log);
     logsByMember.set(mid, list);
   }
 
-  for (const md of memberDeposits) {
+  const mdIdSet = new Set<string>();
+  for (const md of dataset.member_deposits || []) {
     const mid = String(md?.member_id || '');
-    if (!mid) continue;
+    if (!mid || !uniqueIdSet.has(mid)) continue;
     const list = mdsByMember.get(mid) || [];
     list.push(md);
     mdsByMember.set(mid, list);
+    if (md?.id) mdIdSet.add(String(md.id));
   }
 
-  for (const dt of dtRes.data || []) {
+  for (const dt of dataset.deposit_types || []) {
     if (dt?.id) {
       dtMap.set(String(dt.id), {
         id: String(dt.id),
@@ -1383,53 +1179,27 @@ async function fetchMemberClearanceContext(
     }
   }
 
-  for (const l of loans) {
+  const loanIdSet = new Set<string>();
+  for (const l of dataset.loans || []) {
     const mid = String(l?.member_id || '');
-    if (!mid) continue;
+    if (!mid || !uniqueIdSet.has(mid)) continue;
     const list = loansByMember.get(mid) || [];
     list.push(l);
     loansByMember.set(mid, list);
+    if (l?.id) loanIdSet.add(String(l.id));
   }
 
-  const mdIds = Array.from(
-    new Set(memberDeposits.map((md: any) => String(md?.id || '')).filter(Boolean))
-  );
-  const loanIds = Array.from(
-    new Set(loans.map((l: any) => String(l?.id || '')).filter(Boolean))
-  );
-
-  const [depositTransactions, loanRepayments] = await Promise.all([
-    mdIds.length > 0
-      ? safeFetchByColumnIn<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, description, reference_no, notes, transaction_date, created_at',
-          'member_deposit_id',
-          mdIds,
-          'id, member_deposit_id, transaction_type, amount, description, created_at'
-        )
-      : Promise.resolve([]),
-    loanIds.length > 0
-      ? safeFetchByColumnIn<any>(
-          'loan_repayments',
-          'id, loan_id, amount_paid, payment_method, notes, payment_date, created_at',
-          'loan_id',
-          loanIds,
-          'id, loan_id, amount_paid, payment_method, notes, payment_date'
-        )
-      : Promise.resolve([]),
-  ]);
-
-  for (const tx of depositTransactions) {
+  for (const tx of dataset.deposit_transactions || []) {
     const mdId = String(tx?.member_deposit_id || '');
-    if (!mdId) continue;
+    if (!mdId || !mdIdSet.has(mdId)) continue;
     const list = txsByMdId.get(mdId) || [];
     list.push(tx);
     txsByMdId.set(mdId, list);
   }
 
-  for (const rep of loanRepayments) {
+  for (const rep of dataset.loan_repayments || []) {
     const lid = String(rep?.loan_id || '');
-    if (!lid) continue;
+    if (!lid || !loanIdSet.has(lid)) continue;
     const list = repaysByLoanId.get(lid) || [];
     list.push(rep);
     repaysByLoanId.set(lid, list);
@@ -1521,25 +1291,15 @@ function extractCycleNameFromBulkText(text?: string | null): string | null {
   return null;
 }
 
-async function fetchLebaranWithdrawalRecipientsFromTransactions(params: {
+function resolveLebaranWithdrawalRecipientsFromDataset(params: {
   dateCandidates: string[];
   cycleName?: string | null;
   fallbackPrefix?: string;
-}): Promise<BulkLebaranRecipientRow[]> {
-  const { dateCandidates, cycleName, fallbackPrefix = 'bulk' } = params;
+  dataset: AuditDatasetPayload;
+}): BulkLebaranRecipientRow[] {
+  const { dateCandidates, cycleName, fallbackPrefix = 'bulk', dataset } = params;
 
-  let txAllRes = await safeFetchAllPaged<any>(
-    'deposit_transactions',
-    'id, member_deposit_id, transaction_type, amount, description, reference_no, payment_method, transaction_date, created_at'
-  );
-  if (txAllRes.error && isPostgrestColumnError(txAllRes.error)) {
-    txAllRes = await safeFetchAllPaged<any>(
-      'deposit_transactions',
-      'id, member_deposit_id, transaction_type, amount, description, created_at'
-    );
-  }
-
-  const allWithdrawalTxs = (txAllRes.data || []).filter(
+  const allWithdrawalTxs = (dataset.deposit_transactions || []).filter(
     (tx: any) => tx?.transaction_type === 'withdrawal'
   );
   if (allWithdrawalTxs.length === 0) return [];
@@ -1565,15 +1325,9 @@ async function fetchLebaranWithdrawalRecipientsFromTransactions(params: {
     return false;
   });
 
-  // Fallback: cari transaksi penarikan pada jenis simpanan LEBARAN pada tanggal yang sama
   if (matchingTxs.length === 0 && dateCandidates.length > 0) {
-    const [dtRes, mdRes] = await Promise.all([
-      safeFetchAllPaged<any>('deposit_types', 'id, code, name'),
-      safeFetchAllPaged<any>('member_deposits', 'id, member_id, deposit_type_id'),
-    ]);
-
     const lebaranTypeIds = new Set(
-      (dtRes.data || [])
+      (dataset.deposit_types || [])
         .filter((dt: any) => isLebaranDepositCodeOrName(dt?.code, dt?.name))
         .map((dt: any) => String(dt?.id || ''))
         .filter(Boolean)
@@ -1581,7 +1335,7 @@ async function fetchLebaranWithdrawalRecipientsFromTransactions(params: {
 
     if (lebaranTypeIds.size > 0) {
       const lebaranMdIds = new Set(
-        (mdRes.data || [])
+        (dataset.member_deposits || [])
           .filter((md: any) => lebaranTypeIds.has(String(md?.deposit_type_id || '')))
           .map((md: any) => String(md?.id || ''))
           .filter(Boolean)
@@ -1603,23 +1357,22 @@ async function fetchLebaranWithdrawalRecipientsFromTransactions(params: {
 
   if (matchingTxs.length === 0) return [];
 
-  const mdIds = matchingTxs
-    .map((tx: any) => String(tx?.member_deposit_id || ''))
-    .filter(Boolean);
-  const mdRows = await safeFetchByIds<any>(
-    'member_deposits',
-    'id, member_id, deposit_type_id',
-    mdIds
-  );
   const mdMap = new Map<string, any>();
-  for (const md of mdRows) {
+  for (const md of dataset.member_deposits || []) {
     if (md?.id) mdMap.set(String(md.id), md);
   }
 
   const memberIds = Array.from(
-    new Set(mdRows.map((md: any) => String(md?.member_id || '')).filter(Boolean))
+    new Set(
+      matchingTxs
+        .map((tx: any) => {
+          const md = tx?.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
+          return String(md?.member_id || '');
+        })
+        .filter(Boolean)
+    )
   );
-  const memberMap = await safeFetchMembersWithBankByIds(memberIds);
+  const memberMap = buildMembersWithBankMap(dataset.anggota || [], memberIds);
 
   return matchingTxs.map((tx: any, idx: number) => {
     const md = tx?.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
@@ -1661,20 +1414,6 @@ const FULL_MONTH_NAMES_ID = [
   'Desember',
 ] as const;
 
-const DEPOSIT_TX_FULL_COLS =
-  'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, transaction_date, created_at';
-const DEPOSIT_TX_NO_DATE_COLS =
-  'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at';
-const DEPOSIT_TX_MIN_COLS =
-  'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, created_at';
-
-const LOAN_REPAY_FULL_COLS =
-  'id, loan_id, schedule_id, amount_paid, payment_method, receipt_number, payment_date, notes, created_at';
-const LOAN_REPAY_NO_DATE_COLS =
-  'id, loan_id, schedule_id, amount_paid, payment_method, receipt_number, notes, created_at';
-const LOAN_REPAY_MIN_COLS =
-  'id, loan_id, amount_paid, notes, created_at';
-
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1701,45 +1440,6 @@ export function isFailedDebitCategory(
   const catLower = catRaw.toLowerCase();
   const descLower = String(description || '').trim().toLowerCase();
   return catLower.includes('gagal debet') || descLower.includes('gagal debet');
-}
-
-async function safeFetchMemberForFailedDebit(by: {
-  id?: string;
-  nrp?: string;
-}): Promise<{
-  id: string;
-  nrp: string;
-  nama: string;
-  pangkat?: string | null;
-  tanggal_lahir?: string | null;
-} | null> {
-  const col = by.id ? 'id' : by.nrp ? 'nrp' : '';
-  const val = by.id || by.nrp || '';
-  if (!col || !val) return null;
-
-  let res = await safeFetchSingleByEq<any>(
-    'anggota',
-    'id, nrp, nama, pangkat, tanggal_lahir',
-    col,
-    val
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleByEq<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir',
-      col,
-      val
-    );
-  }
-  const row = res.data;
-  if (!row?.id) return null;
-  return {
-    id: String(row.id),
-    nrp: String(row.nrp || '-'),
-    nama: String(row.nama || '-'),
-    pangkat: row.pangkat ?? null,
-    tanggal_lahir: row.tanggal_lahir ?? null,
-  };
 }
 
 export function isLoanInstallmentCategory(category?: string | null): boolean {
@@ -1908,80 +1608,6 @@ export function parseLoanCashFlowDescription(
   };
 }
 
-const LOAN_DETAIL_TOPUP_COLS =
-  'id, loan_number, member_id, loan_type_id, amount, principal_amount, item_description, cost_price, markup_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, refinanced_loan_id, topup_settlement_amount, notes';
-const LOAN_DETAIL_FULL_COLS =
-  'id, loan_number, member_id, loan_type_id, amount, principal_amount, item_description, cost_price, markup_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at';
-const LOAN_DETAIL_BASIC_COLS =
-  'id, loan_number, member_id, loan_type_id, amount, principal_amount, tenor, agreed_tenor_months, status, disbursed_at, created_at';
-const LOAN_DETAIL_COLUMN_SETS = [
-  LOAN_DETAIL_TOPUP_COLS,
-  LOAN_DETAIL_FULL_COLS,
-  LOAN_DETAIL_BASIC_COLS,
-  '*',
-] as const;
-
-async function fetchLoanWithColumnFallback<T>(
-  fetcher: (cols: string) => Promise<{ data: T; error: any }>
-): Promise<{ data: T; error: any }> {
-  let res = await fetcher(LOAN_DETAIL_COLUMN_SETS[0]);
-  for (let i = 1; i < LOAN_DETAIL_COLUMN_SETS.length; i += 1) {
-    if (!res.error || !isPostgrestColumnError(res.error)) {
-      break;
-    }
-    res = await fetcher(LOAN_DETAIL_COLUMN_SETS[i]);
-  }
-  return res;
-}
-
-async function safeFetchLoanById(loanId: string): Promise<any | null> {
-  if (!loanId) return null;
-  const res = await fetchLoanWithColumnFallback((cols) =>
-    safeFetchSingleById<any>('loans', cols, loanId)
-  );
-  return res.data ?? null;
-}
-
-async function safeFetchLoanByNumber(loanNumber: string): Promise<any | null> {
-  if (!loanNumber) return null;
-  const res = await fetchLoanWithColumnFallback((cols) =>
-    safeFetchSingleByEq<any>('loans', cols, 'loan_number', loanNumber)
-  );
-  return res.data ?? null;
-}
-
-async function safeFetchLoansByMemberId(memberId: string): Promise<any[]> {
-  if (!memberId) return [];
-  const res = await fetchLoanWithColumnFallback((cols) =>
-    safeFetchListByEq<any>('loans', cols, 'member_id', memberId)
-  );
-  return res.data ?? [];
-}
-
-async function safeFetchMemberByNrp(nrp: string): Promise<any | null> {
-  if (!nrp) return null;
-  const res = await safeFetchSingleByEq<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir',
-    'nrp',
-    nrp
-  );
-  return res.data ?? null;
-}
-
-async function safeFetchLoanTypeById(loanTypeId: string): Promise<any | null> {
-  if (!loanTypeId) return null;
-  let res = await safeFetchSingleById<any>(
-    'loan_types',
-    'id, code, name, financing_scheme',
-    loanTypeId
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>('loan_types', 'id, code, name', loanTypeId);
-  }
-  return res.data ?? null;
-}
-
 export function extractReceiptCodeFromCashFlow(
   referenceId?: string | null,
   description?: string | null
@@ -2127,62 +1753,6 @@ function loanRepaymentMatchesReceipt(rep: any, receiptCodeUpper: string): boolea
   return notes.includes(receiptCodeUpper);
 }
 
-async function fetchDepositTransactionsByRefResilient(
-  receiptCode: string
-): Promise<any[]> {
-  let res = await safeFetchListByEq<any>(
-    'deposit_transactions',
-    DEPOSIT_TX_FULL_COLS,
-    'reference_no',
-    receiptCode
-  );
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchListByEq<any>(
-      'deposit_transactions',
-      DEPOSIT_TX_NO_DATE_COLS,
-      'reference_no',
-      receiptCode
-    );
-  }
-  if (res.error) return [];
-  return (res.data || []).filter(
-    (r: any) => !r?.transaction_type || r.transaction_type === 'deposit'
-  );
-}
-
-async function fetchAllDepositTransactionsResilient(): Promise<any[]> {
-  let res = await safeFetchAllPaged<any>('deposit_transactions', DEPOSIT_TX_FULL_COLS);
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>('deposit_transactions', DEPOSIT_TX_NO_DATE_COLS);
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>('deposit_transactions', DEPOSIT_TX_MIN_COLS);
-  }
-  return res.data || [];
-}
-
-async function fetchAllLoanRepaymentsResilient(): Promise<any[]> {
-  let res = await safeFetchAllPaged<any>('loan_repayments', LOAN_REPAY_FULL_COLS);
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>('loan_repayments', LOAN_REPAY_NO_DATE_COLS);
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchAllPaged<any>('loan_repayments', LOAN_REPAY_MIN_COLS);
-  }
-  return res.data || [];
-}
-
-async function fetchSingleDepositTxResilient(id: string): Promise<any | null> {
-  let res = await safeFetchSingleById<any>('deposit_transactions', DEPOSIT_TX_FULL_COLS, id);
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>('deposit_transactions', DEPOSIT_TX_NO_DATE_COLS, id);
-  }
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await safeFetchSingleById<any>('deposit_transactions', DEPOSIT_TX_MIN_COLS, id);
-  }
-  return res.data ?? null;
-}
-
 function selectBestMatchedDepositRowsForAmount(
   sameDayRows: any[],
   journalAmount: number,
@@ -2197,7 +1767,6 @@ function selectBestMatchedDepositRowsForAmount(
     return sameDayRows;
   }
 
-  // 1. Coba kelompokkan berdasarkan reference_no yang jumlahnya persis sama dengan nominal jurnal
   const byRef = new Map<string, any[]>();
   for (const row of sameDayRows) {
     const key = String(row?.reference_no || '').trim().toUpperCase();
@@ -2216,7 +1785,6 @@ function selectBestMatchedDepositRowsForAmount(
     }
   }
 
-  // 2. Coba filter baris dengan timestamp dalam ±60 detik dari created_at cash_flow
   const journalMs = new Date(journalCreatedAt).getTime();
   if (!Number.isNaN(journalMs)) {
     const withinWindow = sameDayRows.filter((row) => {
@@ -2235,14 +1803,15 @@ function selectBestMatchedDepositRowsForAmount(
   return sameDayRows;
 }
 
-async function resolveMemberDepositBatchData(params: {
+function resolveMemberDepositBatchDataFromDataset(params: {
   cashFlowRow: CashFlowAuditInput;
   journal: JournalMetadata;
   receiptCode: string | null;
   memberNrpHint: string | null;
   memberNameHint: string | null;
   paymentMethodHint: string | null;
-}): Promise<MemberDepositBatchBreakdown> {
+  dataset: AuditDatasetPayload;
+}): MemberDepositBatchBreakdown {
   const {
     cashFlowRow,
     journal,
@@ -2250,113 +1819,73 @@ async function resolveMemberDepositBatchData(params: {
     memberNrpHint,
     memberNameHint,
     paymentMethodHint,
+    dataset,
   } = params;
+
+  const allTxs = dataset.deposit_transactions || [];
+  const depositTxsAll = allTxs.filter(
+    (row: any) => !row?.transaction_type || row.transaction_type === 'deposit'
+  );
+  const allRepayments = dataset.loan_repayments || [];
+  const allMds = dataset.member_deposits || [];
+  const allMembers = dataset.anggota || [];
+  const allDts = dataset.deposit_types || [];
+  const allLoans = dataset.loans || [];
+  const allLoanTypes = dataset.loan_types || [];
 
   let effectiveReceiptCode = initialReceiptCode;
   let matchedTxs: any[] = [];
-  let cachedAllTxs: any[] | null = null;
 
-  const getAllTxs = async (): Promise<any[]> => {
-    if (cachedAllTxs !== null) return cachedAllTxs;
-    cachedAllTxs = await fetchAllDepositTransactionsResilient();
-    return cachedAllTxs;
-  };
-
-  // 1. Pencocokan utama via reference_no (direct eq query, lalu full scan notes/description)
   if (effectiveReceiptCode) {
     const receiptUpper = effectiveReceiptCode.toUpperCase();
-    const directMatches = await fetchDepositTransactionsByRefResilient(effectiveReceiptCode);
-    if (directMatches.length > 0) {
-      matchedTxs = directMatches;
-    }
-
-    const directSum = matchedTxs.reduce(
-      (s, t) => s + Math.round(Number(t?.amount || 0)),
-      0
+    matchedTxs = depositTxsAll.filter((row: any) =>
+      depositTxMatchesReceipt(row, receiptUpper)
     );
-    if (matchedTxs.length === 0 || (journal.amount > 0 && directSum < journal.amount)) {
-      const allTxs = await getAllTxs();
-      const scannedMatches = allTxs.filter(
-        (row: any) =>
-          row?.transaction_type === 'deposit' && depositTxMatchesReceipt(row, receiptUpper)
-      );
-      if (scannedMatches.length > matchedTxs.length) {
-        matchedTxs = scannedMatches;
-      }
-    }
   }
 
-  // 2. Pencocokan via UUID cash_flow.reference_id (dapat berupa deposit_transactions.id atau anggota.id)
   let resolvedMemberFromRef: any | null = null;
   const rawRefId = String(cashFlowRow.reference_id || '').trim();
   if (matchedTxs.length === 0 && rawRefId && UUID_REGEX.test(rawRefId)) {
-    const txById = await fetchSingleDepositTxResilient(rawRefId);
-    if (txById && txById.transaction_type === 'deposit') {
+    const txById = depositTxsAll.find((tx: any) => String(tx?.id || '') === rawRefId);
+    if (txById) {
       const txRef = String(txById.reference_no || '').trim();
       if (txRef && !effectiveReceiptCode) {
         effectiveReceiptCode = txRef.toUpperCase();
       }
       if (effectiveReceiptCode) {
-        const allTxs = await getAllTxs();
-        const batchMatches = allTxs.filter(
-          (row: any) =>
-            row?.transaction_type === 'deposit' &&
-            depositTxMatchesReceipt(row, effectiveReceiptCode!)
+        const batchMatches = depositTxsAll.filter((row: any) =>
+          depositTxMatchesReceipt(row, effectiveReceiptCode!)
         );
         matchedTxs = batchMatches.length > 0 ? batchMatches : [txById];
       } else {
         matchedTxs = [txById];
       }
     } else {
-      const memberByRef = await safeFetchSingleById<any>(
-        'anggota',
-        'id, nrp, nama, tanggal_lahir',
-        rawRefId
-      );
-      if (memberByRef.data?.id) {
-        resolvedMemberFromRef = memberByRef.data;
-      }
+      resolvedMemberFromRef =
+        allMembers.find((m: any) => String(m?.id || '') === rawRefId) ?? null;
     }
   }
 
-  // 3. Fallback historis: cocokkan anggota via NRP + tanggal transaksi + nominal jurnal
   let resolvedMember: any | null = resolvedMemberFromRef;
   if (matchedTxs.length === 0 && (memberNrpHint || resolvedMember)) {
     if (!resolvedMember && memberNrpHint) {
-      const allMembers = await safeFetchAllPaged<any>('anggota', 'id, nrp, nama, tanggal_lahir');
       resolvedMember =
-        (allMembers.data || []).find(
+        allMembers.find(
           (m: any) => stripResignedNrpPrefix(m?.nrp) === stripResignedNrpPrefix(memberNrpHint)
         ) ?? null;
     }
 
     if (resolvedMember?.id) {
-      const memberMdsRes = await safeFetchListByEq<any>(
-        'member_deposits',
-        'id, member_id, deposit_type_id',
-        'member_id',
-        String(resolvedMember.id)
+      const memberMdIds = new Set(
+        allMds
+          .filter((md: any) => String(md?.member_id || '') === String(resolvedMember.id))
+          .map((md: any) => String(md.id))
+          .filter(Boolean)
       );
-      let memberMdIds = new Set(
-        (memberMdsRes.data || []).map((md: any) => String(md.id)).filter(Boolean)
-      );
-      if (memberMdIds.size === 0) {
-        const allMds = await safeFetchAllPaged<any>(
-          'member_deposits',
-          'id, member_id, deposit_type_id'
-        );
-        memberMdIds = new Set(
-          (allMds.data || [])
-            .filter((md: any) => String(md?.member_id || '') === String(resolvedMember.id))
-            .map((md: any) => String(md.id))
-        );
-      }
 
       if (memberMdIds.size > 0) {
-        const allTxs = await getAllTxs();
         const cfDateCandidates = getDateCandidates(cashFlowRow.created_at);
-        const sameDayMemberTxs = allTxs.filter((row: any) => {
-          if (row?.transaction_type !== 'deposit') return false;
+        const sameDayMemberTxs = depositTxsAll.filter((row: any) => {
           if (!memberMdIds.has(String(row?.member_deposit_id || ''))) return false;
           if (isOpeningDepositTransaction(row)) return false;
           const descLower = String(row?.description || '').toLowerCase();
@@ -2378,7 +1907,6 @@ async function resolveMemberDepositBatchData(params: {
     }
   }
 
-  // 4. Cek angsuran pinjaman yang dibayar dalam batch kwitansi yang sama (jika masih ada selisih)
   const matchedTxSum = matchedTxs.reduce(
     (s, t) => s + Math.round(Number(t?.amount || 0)),
     0
@@ -2389,79 +1917,54 @@ async function resolveMemberDepositBatchData(params: {
     (matchedTxs.length === 0 || (journal.amount > 0 && matchedTxSum < journal.amount))
   ) {
     const receiptUpper = effectiveReceiptCode.toUpperCase();
-    const allRepayments = await fetchAllLoanRepaymentsResilient();
     matchedLoanRepayments = allRepayments.filter((rep: any) =>
       loanRepaymentMatchesReceipt(rep, receiptUpper)
     );
   }
 
-  // 5. Enrich member_deposits, deposit_types, loans, dan anggota
-  const mdIds = Array.from(
-    new Set(
-      matchedTxs.map((t: any) => String(t?.member_deposit_id || '')).filter(Boolean)
-    )
-  );
-  const loanIds = Array.from(
-    new Set(
-      matchedLoanRepayments.map((r: any) => String(r?.loan_id || '')).filter(Boolean)
-    )
-  );
-
-  const [mdRows, loanRows] = await Promise.all([
-    mdIds.length > 0
-      ? safeFetchByIds<any>('member_deposits', 'id, member_id, deposit_type_id', mdIds)
-      : Promise.resolve([]),
-    loanIds.length > 0
-      ? safeFetchByIds<any>(
-          'loans',
-          'id, member_id, loan_type_name, jenis_pinjaman',
-          loanIds,
-          'id, member_id'
-        )
-      : Promise.resolve([]),
-  ]);
-
   const mdMap = new Map<string, any>();
-  for (const md of mdRows) {
+  for (const md of allMds) {
     if (md?.id) mdMap.set(String(md.id), md);
   }
   const loanMap = new Map<string, any>();
-  for (const l of loanRows) {
+  for (const l of allLoans) {
     if (l?.id) loanMap.set(String(l.id), l);
   }
-
-  const dtIds = Array.from(
-    new Set(mdRows.map((md: any) => String(md?.deposit_type_id || '')).filter(Boolean))
-  );
-  const memberIds = Array.from(
-    new Set(
-      [
-        ...mdRows.map((md: any) => String(md?.member_id || '')),
-        ...loanRows.map((l: any) => String(l?.member_id || '')),
-        resolvedMember?.id ? String(resolvedMember.id) : '',
-      ].filter(Boolean)
-    )
-  );
-
-  const [dtRows, memberRows] = await Promise.all([
-    dtIds.length > 0
-      ? safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds)
-      : Promise.resolve([]),
-    memberIds.length > 0
-      ? safeFetchByIds<any>('anggota', 'id, nrp, nama, tanggal_lahir', memberIds)
-      : Promise.resolve([]),
-  ]);
-
+  const loanTypeMap = new Map<string, any>();
+  for (const lt of allLoanTypes) {
+    if (lt?.id) loanTypeMap.set(String(lt.id), lt);
+  }
   const dtMap = new Map<string, any>();
-  for (const dt of dtRows) {
+  for (const dt of allDts) {
     if (dt?.id) dtMap.set(String(dt.id), dt);
   }
   const memberMap = new Map<string, any>();
-  for (const m of memberRows) {
+  for (const m of allMembers) {
     if (m?.id) memberMap.set(String(m.id), m);
   }
 
-  const primaryMemberRow = memberRows[0] || resolvedMember || null;
+  const mdIds = new Set(
+    matchedTxs.map((t: any) => String(t?.member_deposit_id || '')).filter(Boolean)
+  );
+  const loanIds = new Set(
+    matchedLoanRepayments.map((r: any) => String(r?.loan_id || '')).filter(Boolean)
+  );
+  const involvedMemberIds: string[] = [];
+  for (const mdId of mdIds) {
+    const md = mdMap.get(mdId);
+    if (md?.member_id) involvedMemberIds.push(String(md.member_id));
+  }
+  for (const lid of loanIds) {
+    const l = loanMap.get(lid);
+    if (l?.member_id) involvedMemberIds.push(String(l.member_id));
+  }
+  if (resolvedMember?.id) involvedMemberIds.push(String(resolvedMember.id));
+
+  const primaryMemberRow =
+    (involvedMemberIds[0] ? memberMap.get(involvedMemberIds[0]) : undefined) ||
+    resolvedMember ||
+    null;
+
   const finalMember = {
     id: String(primaryMemberRow?.id || ''),
     nrp: stripResignedNrpPrefix(primaryMemberRow?.nrp) || memberNrpHint || '-',
@@ -2514,7 +2017,12 @@ async function resolveMemberDepositBatchData(params: {
   for (const rep of matchedLoanRepayments) {
     const loan = rep?.loan_id ? loanMap.get(String(rep.loan_id)) : undefined;
     const repMember = loan?.member_id ? memberMap.get(String(loan.member_id)) : primaryMemberRow;
-    const loanLabel = loan?.loan_type_name || loan?.jenis_pinjaman || 'Pinjaman Anggota';
+    const loanType = loan?.loan_type_id ? loanTypeMap.get(String(loan.loan_type_id)) : undefined;
+    const loanLabel =
+      loan?.loan_type_name ||
+      loanType?.name ||
+      loan?.jenis_pinjaman ||
+      'Pinjaman Anggota';
 
     items.push({
       id: `repay-${String(rep.id || rep.receipt_number || Math.random())}`,
@@ -2565,46 +2073,18 @@ async function resolveMemberDepositBatchData(params: {
   };
 }
 
-async function safeFetchAuditLogsByRecordIds(
-  recordIds: string[]
-): Promise<any[]> {
-  const uniqueIds = Array.from(new Set(recordIds.filter(Boolean)));
-  if (uniqueIds.length === 0) return [];
-  const fullCols =
-    'id, table_name, action, record_id, entity_id, old_data, performer_name, notes, created_at';
-  const fallbackCols =
-    'id, action, record_id, old_data, performer_name, notes, created_at';
-
-  const rows = await safeFetchByColumnIn<any>(
-    'audit_logs',
-    fullCols,
-    'record_id',
-    uniqueIds,
-    fallbackCols
-  );
-  if (rows.length > 0) return rows;
-
-  if (uniqueIds.length === 1) {
-    let singleRes = await safeFetchListByEq<any>(
-      'audit_logs',
-      fullCols,
-      'record_id',
-      uniqueIds[0]
-    );
-    if (singleRes.error && isPostgrestColumnError(singleRes.error)) {
-      singleRes = await safeFetchListByEq<any>(
-        'audit_logs',
-        fallbackCols,
-        'record_id',
-        uniqueIds[0]
-      );
-    }
-    if (!singleRes.error && singleRes.data.length > 0) {
-      return singleRes.data;
+function parseAuditLogOldData(raw: unknown): Record<string, any> | null {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw as Record<string, any>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
     }
   }
-
-  return [];
+  return null;
 }
 
 function isAuditDefaultSystemNote(note?: string | null): boolean {
@@ -2640,8 +2120,9 @@ function pickBestCancellationAuditLog(logs: any[], recordId: string): any | null
   })[0];
 }
 
-export async function getCashFlowReferenceBreakdown(
-  cashFlowRow: CashFlowAuditInput
+async function resolveCashFlowReferenceBreakdown(
+  cashFlowRow: CashFlowAuditInput,
+  prefetchedDataset?: AuditDatasetPayload
 ): Promise<CashFlowReferenceBreakdown> {
   const refCode =
     cashFlowRow.referensi ||
@@ -2661,10 +2142,21 @@ export async function getCashFlowReferenceBreakdown(
 
   const catUpper = String(cashFlowRow.category || '').trim().toUpperCase();
 
+  const getDataset = async (tables: AuditDatasetTable[]): Promise<AuditDatasetPayload> => {
+    if (prefetchedDataset) return prefetchedDataset;
+    return fetchAuditDataset(tables, 'raw_audit_dataset');
+  };
+
   // ── Cabang 0: Gagal Debet (Dana Talangan & Pelunasan) ───────────────────────
   if (isFailedDebitCategory(cashFlowRow.category, cashFlowRow.description)) {
-    const failedDebitCols =
-      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at';
+    const dataset = await getDataset([
+      'failed_debits',
+      'failed_debit_transactions',
+      'anggota',
+    ]);
+    const allFailedDebits = dataset.failed_debits || [];
+    const allMembers = dataset.anggota || [];
+    const allFdTxs = dataset.failed_debit_transactions || [];
 
     let failedDebitRecord: any | null = null;
     let resolvedMember: {
@@ -2675,33 +2167,38 @@ export async function getCashFlowReferenceBreakdown(
       tanggal_lahir?: string | null;
     } | null = null;
 
+    const toFailedDebitMember = (row: any) =>
+      row?.id
+        ? {
+            id: String(row.id),
+            nrp: String(row.nrp || '-'),
+            nama: String(row.nama || '-'),
+            pangkat: row.pangkat ?? null,
+            tanggal_lahir: row.tanggal_lahir ?? null,
+          }
+        : null;
+
     if (cashFlowRow.reference_id) {
-      const fdRes = await safeFetchSingleById<any>(
-        'failed_debits',
-        failedDebitCols,
-        String(cashFlowRow.reference_id)
-      );
-      if (fdRes.data?.id) {
-        failedDebitRecord = fdRes.data;
-      }
+      failedDebitRecord =
+        allFailedDebits.find(
+          (fd: any) => String(fd?.id || '') === String(cashFlowRow.reference_id)
+        ) ?? null;
     }
 
     if (!failedDebitRecord) {
       const descText = String(cashFlowRow.description || '');
       const nrpMatch = descText.match(/(\d{5,})/);
       if (nrpMatch?.[1]) {
-        resolvedMember = await safeFetchMemberForFailedDebit({
-          nrp: nrpMatch[1],
-        });
+        const memberRow = allMembers.find(
+          (m: any) => String(m?.nrp || '').trim() === nrpMatch[1]
+        );
+        resolvedMember = toFailedDebitMember(memberRow);
         if (resolvedMember?.id) {
-          const listRes = await safeFetchListByEq<any>(
-            'failed_debits',
-            failedDebitCols,
-            'member_id',
-            resolvedMember.id
+          const memberFds = allFailedDebits.filter(
+            (fd: any) => String(fd?.member_id || '') === resolvedMember!.id
           );
-          if (listRes.data.length > 0) {
-            const sorted = [...listRes.data].sort((a, b) => {
+          if (memberFds.length > 0) {
+            const sorted = [...memberFds].sort((a, b) => {
               const ua = String(a?.updated_at || a?.created_at || '');
               const ub = String(b?.updated_at || b?.created_at || '');
               return ub.localeCompare(ua);
@@ -2714,27 +2211,17 @@ export async function getCashFlowReferenceBreakdown(
 
     if (failedDebitRecord?.id) {
       if (!resolvedMember && failedDebitRecord.member_id) {
-        resolvedMember = await safeFetchMemberForFailedDebit({
-          id: String(failedDebitRecord.member_id),
-        });
-      }
-
-      let txRes = await safeFetchListByEq<any>(
-        'failed_debit_transactions',
-        'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_at',
-        'failed_debit_id',
-        String(failedDebitRecord.id)
-      );
-      if (txRes.error && isPostgrestColumnError(txRes.error)) {
-        txRes = await safeFetchListByEq<any>(
-          'failed_debit_transactions',
-          'id, failed_debit_id, member_id, tx_type, amount, balance_after, payment_method, receipt_number, tx_date, description, created_at',
-          'failed_debit_id',
-          String(failedDebitRecord.id)
+        const memberRow = allMembers.find(
+          (m: any) => String(m?.id || '') === String(failedDebitRecord.member_id)
         );
+        resolvedMember = toFailedDebitMember(memberRow);
       }
 
-      const transactions: FailedDebitDetailTransaction[] = [...(txRes.data || [])]
+      const fdTxs = allFdTxs.filter(
+        (tx: any) => String(tx?.failed_debit_id || '') === String(failedDebitRecord.id)
+      );
+
+      const transactions: FailedDebitDetailTransaction[] = [...fdTxs]
         .sort((a, b) => {
           const da = String(a?.transaction_date || a?.tx_date || '');
           const db = String(b?.transaction_date || b?.tx_date || '');
@@ -2802,24 +2289,22 @@ export async function getCashFlowReferenceBreakdown(
     const cutOffMatch = rawCreated.match(/^(\d{4}-\d{2}-\d{2})/);
     const cutOffDateStr = cutOffMatch ? cutOffMatch[1] : '2026-03-01';
 
-    const [txRes, mdRes, dtRes, anggotaRes] = await Promise.all([
-      safeFetchAllPaged<any>(
+    let dataset: AuditDatasetPayload;
+    try {
+      dataset = await getDataset([
         'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, for_year, for_month, description, created_at'
-      ),
-      safeFetchAllPaged<any>('member_deposits', 'id, member_id, deposit_type_id'),
-      safeFetchAllPaged<any>('deposit_types', 'id, code, name'),
-      safeFetchAllPaged<any>('anggota', 'id, nrp, nama, tanggal_lahir'),
-    ]);
-
-    if (txRes.error) {
+        'member_deposits',
+        'deposit_types',
+        'anggota',
+      ]);
+    } catch (err: any) {
       throw new Error(
-        `Gagal memuat rincian transaksi simpanan: ${txRes.error?.message || String(txRes.error)}`
+        `Gagal memuat rincian transaksi simpanan: ${err?.message || String(err)}`
       );
     }
 
     const mdMap = new Map<string, { member_id: string; deposit_type_id: string }>();
-    for (const md of mdRes.data) {
+    for (const md of dataset.member_deposits || []) {
       if (md?.id) {
         mdMap.set(md.id, {
           member_id: md.member_id,
@@ -2829,7 +2314,7 @@ export async function getCashFlowReferenceBreakdown(
     }
 
     const dtMap = new Map<string, { id: string; code: string; name: string }>();
-    for (const dt of dtRes.data) {
+    for (const dt of dataset.deposit_types || []) {
       if (dt?.id) {
         dtMap.set(dt.id, {
           id: dt.id,
@@ -2839,8 +2324,11 @@ export async function getCashFlowReferenceBreakdown(
       }
     }
 
-    const memberMap = new Map<string, { id: string; nrp: string; nama: string; tanggal_lahir: string | null }>();
-    for (const m of anggotaRes.data) {
+    const memberMap = new Map<
+      string,
+      { id: string; nrp: string; nama: string; tanggal_lahir: string | null }
+    >();
+    for (const m of dataset.anggota || []) {
       if (m?.id) {
         memberMap.set(m.id, {
           id: m.id,
@@ -2869,7 +2357,7 @@ export async function getCashFlowReferenceBreakdown(
     let calculatedTotal = 0;
     let transactionCount = 0;
 
-    for (const tx of txRes.data) {
+    for (const tx of dataset.deposit_transactions || []) {
       if (!isOpeningDepositTransaction(tx, cutOffDateStr)) continue;
       const amt = Math.round(Number(tx?.amount || 0));
       if (amt <= 0) continue;
@@ -2969,45 +2457,24 @@ export async function getCashFlowReferenceBreakdown(
       cashFlowRow.reference_id || (refCode.startsWith('POS-') ? cashFlowRow.id : null);
 
     if (saleId) {
-      const { data: sale } = await safeFetchSingleById<any>(
-        'sales',
-        'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, created_at',
-        saleId
+      const dataset = await getDataset(['sales', 'sale_items', 'anggota', 'products']);
+      const sale = (dataset.sales || []).find(
+        (s: any) => String(s?.id || '') === String(saleId)
       );
 
       if (sale) {
-        const [itemsRes, memberRes] = await Promise.all([
-          safeFetchListByEq<any>('sale_items', '*', 'sale_id', saleId),
-          sale.member_id
-            ? safeFetchSingleById<any>('anggota', 'id, nrp, nama, tanggal_lahir', sale.member_id)
-            : Promise.resolve({ data: null, error: null }),
-        ]);
-
-        const rawItems = itemsRes.data || [];
-        const missingNameProductIds = Array.from(
-          new Set(
-            rawItems
-              .filter((si) => !si.product_name && si.product_id)
-              .map((si) => String(si.product_id))
-          )
+        const rawItems = (dataset.sale_items || []).filter(
+          (si: any) => String(si?.sale_id || '') === String(saleId)
         );
+        const memberRow = sale.member_id
+          ? (dataset.anggota || []).find(
+              (m: any) => String(m?.id || '') === String(sale.member_id)
+            ) ?? null
+          : null;
 
         const productNameMap = new Map<string, string>();
-        if (missingNameProductIds.length > 0) {
-          try {
-            const pTable: any = supabase?.from?.('products');
-            if (pTable && typeof pTable.select === 'function') {
-              const pQ = pTable.select('id, name');
-              if (pQ && typeof pQ.in === 'function') {
-                const pRes = await pQ.in('id', missingNameProductIds);
-                for (const p of pRes?.data || []) {
-                  if (p?.id && p?.name) productNameMap.set(String(p.id), String(p.name));
-                }
-              }
-            }
-          } catch {
-            // Non-blocking product name lookup
-          }
+        for (const p of dataset.products || []) {
+          if (p?.id && p?.name) productNameMap.set(String(p.id), String(p.name));
         }
 
         const items = rawItems.map((si: any, idx: number) => {
@@ -3030,7 +2497,7 @@ export async function getCashFlowReferenceBreakdown(
         const resolvedSaleNumber = String(
           sale.sale_number || `POS-${String(saleId).slice(0, 8).toUpperCase()}`
         );
-        const memberSummary = formatMemberSummary(memberRes.data);
+        const memberSummary = formatMemberSummary(memberRow);
         const paymentSchemeLabel = formatPosPaymentSchemeLabel({
           paymentScheme: sale.payment_scheme,
           paidCash: Number(sale.paid_cash ?? 0),
@@ -3082,10 +2549,13 @@ export async function getCashFlowReferenceBreakdown(
     (catUpper === 'PELUNASAN_BON_TOKO' || catUpper === 'PELUNASAN BON TOKO') &&
     cashFlowRow.reference_id
   ) {
-    const { data: payment } = await safeFetchSingleById<any>(
-      'store_credit_payments',
-      'id, sale_id, amount, payment_date, receipt_number, notes, created_at',
-      cashFlowRow.reference_id
+    const dataset = await getDataset(['store_credit_payments', 'sales', 'anggota']);
+    const allPayments = dataset.store_credit_payments || [];
+    const allSales = dataset.sales || [];
+    const allMembers = dataset.anggota || [];
+
+    const payment = allPayments.find(
+      (p: any) => String(p?.id || '') === String(cashFlowRow.reference_id)
     );
 
     if (payment) {
@@ -3097,19 +2567,8 @@ export async function getCashFlowReferenceBreakdown(
       let linkedSale: any = null;
 
       if (payment.sale_id) {
-        let saleRes = await safeFetchSingleById<any>(
-          'sales',
-          'id, sale_number, member_id, total_amount, paid_credit, created_at',
-          String(payment.sale_id)
-        );
-        if (saleRes.error && isPostgrestColumnError(saleRes.error)) {
-          saleRes = await safeFetchSingleById<any>(
-            'sales',
-            'id, sale_number, member_id, total_amount',
-            String(payment.sale_id)
-          );
-        }
-        linkedSale = saleRes.data;
+        linkedSale =
+          allSales.find((s: any) => String(s?.id || '') === String(payment.sale_id)) ?? null;
         if (linkedSale) {
           saleNumber = linkedSale.sale_number ? String(linkedSale.sale_number) : null;
           saleTotal = Number(linkedSale.total_amount ?? 0);
@@ -3120,10 +2579,8 @@ export async function getCashFlowReferenceBreakdown(
           saleCreatedAt = linkedSale.created_at ? String(linkedSale.created_at) : null;
 
           if (linkedSale.member_id) {
-            const { data: m } = await safeFetchSingleById<any>(
-              'anggota',
-              'id, nrp, nama, tanggal_lahir',
-              String(linkedSale.member_id)
+            const m = allMembers.find(
+              (row: any) => String(row?.id || '') === String(linkedSale.member_id)
             );
             member = formatMemberSummary(m);
           }
@@ -3141,95 +2598,73 @@ export async function getCashFlowReferenceBreakdown(
       let relatedSales: StoreCreditRelatedSale[] = [];
 
       if (linkedSale?.member_id) {
-        try {
-          const salesTable: any = supabase?.from?.('sales');
-          if (salesTable && typeof salesTable.select === 'function') {
-            let sQ: any = salesTable.select(
-              'id, sale_number, member_id, total_amount, paid_credit, sale_status, created_at'
-            );
-            if (sQ && typeof sQ.eq === 'function') {
-              sQ = sQ.eq('member_id', String(linkedSale.member_id));
+        const rawMemberSales = allSales.filter(
+          (s: any) => String(s?.member_id || '') === String(linkedSale.member_id)
+        );
+        const memberCreditSales = rawMemberSales.filter(
+          (s: any) =>
+            Number(s?.paid_credit ?? 0) > 0 &&
+            (!s?.sale_status ||
+              s.sale_status === 'completed' ||
+              s.sale_status === 'success')
+        );
+
+        if (memberCreditSales.length > 0) {
+          const paymentTs = new Date(
+            payment.created_at || payment.payment_date || journal.createdAt || 0
+          ).getTime();
+
+          const eligibleSales = memberCreditSales.filter((s: any) => {
+            if (String(s.id) === String(payment.sale_id)) return true;
+            const sTs = new Date(s.created_at || 0).getTime();
+            return !isNaN(paymentTs) && !isNaN(sTs) ? sTs <= paymentTs : true;
+          });
+
+          const eligibleSaleIdSet = new Set(
+            eligibleSales.map((s: any) => String(s.id)).filter(Boolean)
+          );
+          const allPaymentsForSales = allPayments.filter((p: any) =>
+            eligibleSaleIdSet.has(String(p?.sale_id || ''))
+          );
+
+          const cumulativeCredit = eligibleSales.reduce(
+            (sum: number, s: any) => sum + Number(s.paid_credit ?? s.total_amount ?? 0),
+            0
+          );
+
+          const priorPaid = allPaymentsForSales.reduce((sum: number, p: any) => {
+            if (String(p.id) === String(payment.id)) return sum;
+            const pTs = new Date(p.created_at || p.payment_date || 0).getTime();
+            if (
+              pTs < paymentTs ||
+              (pTs === paymentTs && String(p.id) < String(payment.id))
+            ) {
+              return sum + Number(p.amount ?? 0);
             }
-            const sRes: any = await sQ;
-            const rawMemberSales = Array.isArray(sRes?.data) ? sRes.data : [];
-            const memberCreditSales = rawMemberSales.filter(
-              (s: any) =>
-                Number(s?.paid_credit ?? 0) > 0 &&
-                (!s?.sale_status ||
-                  s.sale_status === 'completed' ||
-                  s.sale_status === 'success')
-            );
+            return sum;
+          }, 0);
 
-            if (memberCreditSales.length > 0) {
-              const paymentTs = new Date(
-                payment.created_at || payment.payment_date || journal.createdAt || 0
-              ).getTime();
+          beforeBalance = Math.max(paidAmount, Math.round(cumulativeCredit - priorPaid));
+          afterBalance = Math.max(0, beforeBalance - paidAmount);
 
-              const eligibleSales = memberCreditSales.filter((s: any) => {
-                if (String(s.id) === String(payment.sale_id)) return true;
-                const sTs = new Date(s.created_at || 0).getTime();
-                return !isNaN(paymentTs) && !isNaN(sTs) ? sTs <= paymentTs : true;
-              });
-
-              const eligibleSaleIds = eligibleSales.map((s: any) => String(s.id)).filter(Boolean);
-              let allPaymentsForSales: any[] = [];
-
-              if (eligibleSaleIds.length > 0) {
-                const payTable: any = supabase?.from?.('store_credit_payments');
-                if (payTable && typeof payTable.select === 'function') {
-                  let pQ: any = payTable.select('id, sale_id, amount, payment_date, created_at');
-                  if (pQ && typeof pQ.in === 'function') {
-                    pQ = pQ.in('sale_id', eligibleSaleIds);
-                  }
-                  const pRes: any = await pQ;
-                  if (Array.isArray(pRes?.data)) {
-                    allPaymentsForSales = pRes.data;
-                  }
-                }
-              }
-
-              const cumulativeCredit = eligibleSales.reduce(
-                (sum: number, s: any) => sum + Number(s.paid_credit ?? s.total_amount ?? 0),
-                0
+          relatedSales = [...eligibleSales]
+            .sort((a: any, b: any) => {
+              if (String(a.id) === String(payment.sale_id)) return -1;
+              if (String(b.id) === String(payment.sale_id)) return 1;
+              return (
+                new Date(a.created_at || 0).getTime() -
+                new Date(b.created_at || 0).getTime()
               );
-
-              const priorPaid = allPaymentsForSales.reduce((sum: number, p: any) => {
-                if (String(p.id) === String(payment.id)) return sum;
-                const pTs = new Date(p.created_at || p.payment_date || 0).getTime();
-                if (
-                  pTs < paymentTs ||
-                  (pTs === paymentTs && String(p.id) < String(payment.id))
-                ) {
-                  return sum + Number(p.amount ?? 0);
-                }
-                return sum;
-              }, 0);
-
-              beforeBalance = Math.max(paidAmount, Math.round(cumulativeCredit - priorPaid));
-              afterBalance = Math.max(0, beforeBalance - paidAmount);
-
-              relatedSales = [...eligibleSales]
-                .sort((a: any, b: any) => {
-                  if (String(a.id) === String(payment.sale_id)) return -1;
-                  if (String(b.id) === String(payment.sale_id)) return 1;
-                  return (
-                    new Date(a.created_at || 0).getTime() -
-                    new Date(b.created_at || 0).getTime()
-                  );
-                })
-                .map((s: any) => ({
-                  saleId: String(s.id),
-                  saleNumber: String(
-                    s.sale_number || `INV-${String(s.id).slice(0, 8).toUpperCase()}`
-                  ),
-                  totalAmount: Math.round(Number(s.total_amount ?? s.paid_credit ?? 0)),
-                  paidCredit: Math.round(Number(s.paid_credit ?? s.total_amount ?? 0)),
-                  createdAt: String(s.created_at || ''),
-                }));
-            }
-          }
-        } catch {
-          // Fallback ke data nota tunggal di bawah jika kueri agregat gagal
+            })
+            .map((s: any) => ({
+              saleId: String(s.id),
+              saleNumber: String(
+                s.sale_number || `INV-${String(s.id).slice(0, 8).toUpperCase()}`
+              ),
+              totalAmount: Math.round(Number(s.total_amount ?? s.paid_credit ?? 0)),
+              paidCredit: Math.round(Number(s.paid_credit ?? s.total_amount ?? 0)),
+              createdAt: String(s.created_at || ''),
+            }));
         }
       }
 
@@ -3288,6 +2723,15 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang D: Penarikan Simpanan (Perorangan & Massal Lebaran) ──────────────
   if (isSavingsWithdrawalCategory(cashFlowRow.category)) {
+    const dataset = await getDataset([
+      'lebaran_disbursement_cycles',
+      'lebaran_disbursement_items',
+      'deposit_transactions',
+      'member_deposits',
+      'deposit_types',
+      'anggota',
+    ]);
+
     const cashFlowDateOnly = String(cashFlowRow.created_at || '').slice(0, 10);
     const cashFlowDateCandidates = getDateCandidates(cashFlowRow.created_at);
     const descLower = String(cashFlowRow.description || '').toLowerCase();
@@ -3297,36 +2741,17 @@ export async function getCashFlowReferenceBreakdown(
         descLower.includes('massal')) &&
       !descLower.includes('(personal)');
 
-    // Langkah A: Cek apakah merujuk ke siklus Pencairan Massal Simpanan Lebaran
+    const allCycles = dataset.lebaran_disbursement_cycles || [];
     let matchedCycle: any = null;
     if (cashFlowRow.reference_id) {
-      let cycleRes = await safeFetchSingleById<any>(
-        'lebaran_disbursement_cycles',
-        'id, cycle_name, disbursement_date, cut_off_date, source_type, total_members, total_amount, status, notes, approved_at, created_at',
-        cashFlowRow.reference_id
-      );
-      if (cycleRes.error && isPostgrestColumnError(cycleRes.error)) {
-        cycleRes = await safeFetchSingleById<any>(
-          'lebaran_disbursement_cycles',
-          'id, cycle_name, cut_off_date, total_members, total_amount, status, notes, created_at',
-          cashFlowRow.reference_id
-        );
-      }
-      matchedCycle = cycleRes.data;
+      matchedCycle =
+        allCycles.find(
+          (c: any) => String(c?.id || '') === String(cashFlowRow.reference_id)
+        ) ?? null;
     }
 
     if (!matchedCycle && (isBulkDescHint || !cashFlowRow.reference_id)) {
-      let cyclesRes = await safeFetchAllPaged<any>(
-        'lebaran_disbursement_cycles',
-        'id, cycle_name, disbursement_date, cut_off_date, source_type, total_members, total_amount, status, notes, approved_at, created_at'
-      );
-      if (cyclesRes.error && isPostgrestColumnError(cyclesRes.error)) {
-        cyclesRes = await safeFetchAllPaged<any>(
-          'lebaran_disbursement_cycles',
-          'id, cycle_name, cut_off_date, total_members, total_amount, status, notes, created_at'
-        );
-      }
-      const nonManualCycles = (cyclesRes.data || [])
+      const nonManualCycles = allCycles
         .filter(
           (c: any) =>
             String(c?.source_type || '').toUpperCase() !== 'MANUAL' &&
@@ -3375,13 +2800,9 @@ export async function getCashFlowReferenceBreakdown(
       const cycleDateCandidates = Array.from(
         new Set([...getCycleDateCandidates(matchedCycle), ...cashFlowDateCandidates])
       );
-      const itemsRes = await safeFetchListByEq<any>(
-        'lebaran_disbursement_items',
-        'id, cycle_id, member_id, nrp, member_name, bank_account, amount_disbursed, created_at',
-        'cycle_id',
-        String(matchedCycle.id)
+      const rawItems = (dataset.lebaran_disbursement_items || []).filter(
+        (it: any) => String(it?.cycle_id || '') === String(matchedCycle.id)
       );
-      const rawItems = itemsRes.data || [];
 
       let recipients: BulkLebaranRecipientRow[] = [];
 
@@ -3389,7 +2810,7 @@ export async function getCashFlowReferenceBreakdown(
         const memberIds = rawItems
           .map((it: any) => String(it?.member_id || ''))
           .filter(Boolean);
-        const memberMap = await safeFetchMembersWithBankByIds(memberIds);
+        const memberMap = buildMembersWithBankMap(dataset.anggota || [], memberIds);
 
         recipients = rawItems.map((it: any, idx: number) => {
           const mInfo = it?.member_id ? memberMap.get(String(it.member_id)) : undefined;
@@ -3406,11 +2827,11 @@ export async function getCashFlowReferenceBreakdown(
           };
         });
       } else {
-        // Fallback: ambil penerima dari deposit_transactions pencairan massal/LEBARAN pada siklus/tanggal terkait
-        recipients = await fetchLebaranWithdrawalRecipientsFromTransactions({
+        recipients = resolveLebaranWithdrawalRecipientsFromDataset({
           dateCandidates: cycleDateCandidates,
           cycleName: matchedCycle.cycle_name,
           fallbackPrefix: String(matchedCycle.id),
+          dataset,
         });
       }
 
@@ -3451,15 +2872,15 @@ export async function getCashFlowReferenceBreakdown(
       };
     }
 
-    // Fallback tanpa baris siklus di lebaran_disbursement_cycles namun deskripsi menandakan pencairan massal
     if (
       (descLower.includes('pencairan massal') || descLower.includes('(massal)')) &&
       !descLower.includes('(personal)')
     ) {
-      const recipients = await fetchLebaranWithdrawalRecipientsFromTransactions({
+      const recipients = resolveLebaranWithdrawalRecipientsFromDataset({
         dateCandidates: cashFlowDateCandidates,
         cycleName: extractCycleNameFromBulkText(cashFlowRow.description),
         fallbackPrefix: String(cashFlowRow.id || 'bulk'),
+        dataset,
       });
       recipients.sort((a, b) => {
         const nrpCmp = a.nrp.localeCompare(b.nrp, 'id', { numeric: true });
@@ -3487,46 +2908,17 @@ export async function getCashFlowReferenceBreakdown(
       };
     }
 
-    // Langkah B: Cek Pencairan Perorangan pada deposit_transactions
+    const allTxs = dataset.deposit_transactions || [];
     let tx: any = null;
     if (cashFlowRow.reference_id) {
-      let dtTxRes = await safeFetchSingleById<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, description, reference_no, payment_method, notes, transaction_date, created_at',
-        cashFlowRow.reference_id
-      );
-
-      if (dtTxRes.error && isPostgrestColumnError(dtTxRes.error)) {
-        dtTxRes = await safeFetchSingleById<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, description, reference_no, payment_method, notes, created_at',
-          cashFlowRow.reference_id
-        );
-      }
-
-      if (dtTxRes.error && isPostgrestColumnError(dtTxRes.error)) {
-        dtTxRes = await safeFetchSingleById<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, description, created_at',
-          cashFlowRow.reference_id
-        );
-      }
-      tx = dtTxRes.data;
+      tx =
+        allTxs.find((row: any) => String(row?.id || '') === String(cashFlowRow.reference_id)) ??
+        null;
     }
 
     if (!tx && !cashFlowRow.reference_id) {
-      let txAllRes = await safeFetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, description, reference_no, payment_method, notes, transaction_date, created_at'
-      );
-      if (txAllRes.error && isPostgrestColumnError(txAllRes.error)) {
-        txAllRes = await safeFetchAllPaged<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, description, created_at'
-        );
-      }
       const cfMs = new Date(String(cashFlowRow.created_at || '')).getTime();
-      const candidates = (txAllRes.data || []).filter((row: any) => {
+      const candidates = allTxs.filter((row: any) => {
         if (row?.transaction_type !== 'withdrawal') return false;
         const amt = Math.round(Number(row?.amount || 0));
         if (amt !== journal.amount) return false;
@@ -3549,24 +2941,24 @@ export async function getCashFlowReferenceBreakdown(
       let depositTypeCode = '-';
 
       if (tx.member_deposit_id) {
-        const { data: md } = await safeFetchSingleById<any>(
-          'member_deposits',
-          'id, member_id, deposit_type_id',
-          String(tx.member_deposit_id)
+        const md = (dataset.member_deposits || []).find(
+          (row: any) => String(row?.id || '') === String(tx.member_deposit_id)
         );
         if (md) {
-          const [memberData, typeRes] = await Promise.all([
-            md.member_id
-              ? safeFetchMemberWithBankById(String(md.member_id))
-              : Promise.resolve(null),
-            md.deposit_type_id
-              ? safeFetchSingleById<any>('deposit_types', 'id, code, name', String(md.deposit_type_id))
-              : Promise.resolve({ data: null, error: null }),
-          ]);
+          const memberData = md.member_id
+            ? (dataset.anggota || []).find(
+                (m: any) => String(m?.id || '') === String(md.member_id)
+              )
+            : null;
+          const typeData = md.deposit_type_id
+            ? (dataset.deposit_types || []).find(
+                (dt: any) => String(dt?.id || '') === String(md.deposit_type_id)
+              )
+            : null;
           member = formatMemberSummary(memberData);
-          if (typeRes.data) {
-            depositTypeName = String(typeRes.data.name || depositTypeName);
-            depositTypeCode = String(typeRes.data.code || depositTypeCode);
+          if (typeData) {
+            depositTypeName = String(typeData.name || depositTypeName);
+            depositTypeCode = String(typeData.code || depositTypeCode);
           }
         }
       }
@@ -3619,17 +3011,27 @@ export async function getCashFlowReferenceBreakdown(
     (isSavingsDepositCategory(cashFlowRow.category) &&
       Boolean(parsedBatchReceipt && parsedBatchReceipt.startsWith('KW-SETOR-')))
   ) {
+    const dataset = await getDataset([
+      'deposit_transactions',
+      'loan_repayments',
+      'member_deposits',
+      'loans',
+      'loan_types',
+      'deposit_types',
+      'anggota',
+    ]);
     const memberNrpHint = extractMemberNrpFromDepositDescription(cashFlowRow.description);
     const memberNameHint = extractMemberNameFromDepositDescription(cashFlowRow.description);
     const paymentMethodHint = extractPaymentMethodFromDepositDescription(cashFlowRow.description);
 
-    const memberDepositBatch = await resolveMemberDepositBatchData({
+    const memberDepositBatch = resolveMemberDepositBatchDataFromDataset({
       cashFlowRow,
       journal,
       receiptCode: parsedBatchReceipt,
       memberNrpHint,
       memberNameHint,
       paymentMethodHint,
+      dataset,
     });
 
     return {
@@ -3641,17 +3043,21 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang D2c: Jurnal Balik / Pembatalan Setoran Matriks (KOREKSI_PEMBATALAN)
   if (isCancellationReversalCategory(cashFlowRow.category)) {
+    const dataset = await getDataset([
+      'audit_logs',
+      'member_deposits',
+      'deposit_types',
+      'anggota',
+    ]);
     const parsed = parseCancellationReversalDescription(cashFlowRow.description);
     const refTxId = cashFlowRow.reference_id ? String(cashFlowRow.reference_id) : null;
 
     let auditLog: any = null;
     if (refTxId) {
-      const logs = await safeFetchAuditLogsByRecordIds([refTxId]);
-      auditLog = pickBestCancellationAuditLog(logs, refTxId);
+      auditLog = pickBestCancellationAuditLog(dataset.audit_logs || [], refTxId);
     }
 
-    const oldTx =
-      auditLog?.old_data && typeof auditLog.old_data === 'object' ? auditLog.old_data : null;
+    const oldTx = parseAuditLogOldData(auditLog?.old_data);
     const memberDepositId = String(
       oldTx?.member_deposit_id || auditLog?.entity_id || ''
     ).trim();
@@ -3664,30 +3070,30 @@ export async function getCashFlowReferenceBreakdown(
     let depositTypeCode = parsed.depositTypeCode || '-';
 
     if (memberDepositId) {
-      const { data: md } = await safeFetchSingleById<any>(
-        'member_deposits',
-        'id, member_id, deposit_type_id',
-        memberDepositId
+      const md = (dataset.member_deposits || []).find(
+        (row: any) => String(row?.id || '') === memberDepositId
       );
       if (md) {
         if (md.member_id) memberId = String(md.member_id);
-        const [memberRes, typeRes] = await Promise.all([
-          md.member_id
-            ? safeFetchSingleById<any>('anggota', 'id, nrp, nama, tanggal_lahir', String(md.member_id))
-            : Promise.resolve({ data: null, error: null }),
-          md.deposit_type_id
-            ? safeFetchSingleById<any>('deposit_types', 'id, code, name', String(md.deposit_type_id))
-            : Promise.resolve({ data: null, error: null }),
-        ]);
-        if (memberRes.data) {
-          if (memberRes.data.id) memberId = String(memberRes.data.id);
-          if (memberRes.data.nrp) nrp = String(memberRes.data.nrp);
-          if (memberRes.data.nama) nama = String(memberRes.data.nama);
-          tanggal_lahir = memberRes.data.tanggal_lahir ?? null;
+        const memberData = md.member_id
+          ? (dataset.anggota || []).find(
+              (m: any) => String(m?.id || '') === String(md.member_id)
+            )
+          : null;
+        const typeData = md.deposit_type_id
+          ? (dataset.deposit_types || []).find(
+              (dt: any) => String(dt?.id || '') === String(md.deposit_type_id)
+            )
+          : null;
+        if (memberData) {
+          if (memberData.id) memberId = String(memberData.id);
+          if (memberData.nrp) nrp = String(memberData.nrp);
+          if (memberData.nama) nama = String(memberData.nama);
+          tanggal_lahir = memberData.tanggal_lahir ?? null;
         }
-        if (typeRes.data) {
-          if (typeRes.data.name) depositTypeName = String(typeRes.data.name);
-          if (typeRes.data.code) depositTypeCode = String(typeRes.data.code);
+        if (typeData) {
+          if (typeData.name) depositTypeName = String(typeData.name);
+          if (typeData.code) depositTypeCode = String(typeData.code);
         }
       }
     }
@@ -3765,39 +3171,29 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang D3: Setoran Simpanan (Matriks / Individual) ─────────────────────
   if (isSavingsDepositCategory(cashFlowRow.category)) {
+    const dataset = await getDataset([
+      'deposit_transactions',
+      'member_deposits',
+      'deposit_types',
+      'anggota',
+    ]);
+    const allTxs = dataset.deposit_transactions || [];
+
     let tx: any = null;
     if (cashFlowRow.reference_id) {
-      let dtTxRes = await safeFetchSingleById<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at',
-        cashFlowRow.reference_id
-      );
-      if (dtTxRes.error && isPostgrestColumnError(dtTxRes.error)) {
-        dtTxRes = await safeFetchSingleById<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, created_at',
-          cashFlowRow.reference_id
-        );
-      }
-      tx = dtTxRes.data;
+      tx =
+        allTxs.find((row: any) => String(row?.id || '') === String(cashFlowRow.reference_id)) ??
+        null;
     }
 
     if (!tx && !cashFlowRow.reference_id) {
-      let txAllRes = await safeFetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at'
+      const receiptMatch = String(cashFlowRow.description || '').match(
+        /\b(KW-[A-Z0-9/-]+|(?:KW|KS)\d{4}-\d{4,})\b/i
       );
-      if (txAllRes.error && isPostgrestColumnError(txAllRes.error)) {
-        txAllRes = await safeFetchAllPaged<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, created_at'
-        );
-      }
-      const receiptMatch = String(cashFlowRow.description || '').match(/\b(KW-[A-Z0-9\/-]+|(?:KW|KS)\d{4}-\d{4,})\b/i);
       const targetReceipt = receiptMatch?.[1]?.toUpperCase() || null;
       const cfDateCandidates = getDateCandidates(cashFlowRow.created_at);
 
-      const candidates = (txAllRes.data || []).filter((row: any) => {
+      const candidates = allTxs.filter((row: any) => {
         if (row?.transaction_type !== 'deposit') return false;
         if (targetReceipt && String(row?.reference_no || '').toUpperCase() === targetReceipt) {
           return true;
@@ -3823,34 +3219,32 @@ export async function getCashFlowReferenceBreakdown(
       let depositTypeCode = '-';
 
       if (tx.member_deposit_id) {
-        const { data: md } = await safeFetchSingleById<any>(
-          'member_deposits',
-          'id, member_id, deposit_type_id',
-          String(tx.member_deposit_id)
+        const md = (dataset.member_deposits || []).find(
+          (row: any) => String(row?.id || '') === String(tx.member_deposit_id)
         );
         if (md) {
           if (md.member_id) {
             memberId = String(md.member_id);
           }
-          const [memberRes, typeRes] = await Promise.all([
-            md.member_id
-              ? safeFetchSingleById<any>('anggota', 'id, nrp, nama, tanggal_lahir', String(md.member_id))
-              : Promise.resolve({ data: null, error: null }),
-            md.deposit_type_id
-              ? safeFetchSingleById<any>('deposit_types', 'id, code, name', String(md.deposit_type_id))
-              : Promise.resolve({ data: null, error: null }),
-          ]);
-          if (memberRes.data) {
-            if (memberRes.data.id) {
-              memberId = String(memberRes.data.id);
-            }
-            nrp = String(memberRes.data.nrp || '-');
-            nama = String(memberRes.data.nama || 'Anggota');
-            tanggal_lahir = memberRes.data.tanggal_lahir ?? null;
+          const memberData = md.member_id
+            ? (dataset.anggota || []).find(
+                (m: any) => String(m?.id || '') === String(md.member_id)
+              )
+            : null;
+          const typeData = md.deposit_type_id
+            ? (dataset.deposit_types || []).find(
+                (dt: any) => String(dt?.id || '') === String(md.deposit_type_id)
+              )
+            : null;
+          if (memberData) {
+            if (memberData.id) memberId = String(memberData.id);
+            nrp = String(memberData.nrp || '-');
+            nama = String(memberData.nama || 'Anggota');
+            tanggal_lahir = memberData.tanggal_lahir ?? null;
           }
-          if (typeRes.data) {
-            depositTypeName = String(typeRes.data.name || depositTypeName);
-            depositTypeCode = String(typeRes.data.code || depositTypeCode);
+          if (typeData) {
+            depositTypeName = String(typeData.name || depositTypeName);
+            depositTypeCode = String(typeData.code || depositTypeCode);
           }
         }
       }
@@ -3922,21 +3316,20 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang E1: Shift Kasir ───────────────────────────────────────────────────
   if (CASHIER_SHIFT_CATEGORIES.has(catUpper) && cashFlowRow.reference_id) {
-    const { data: shift } = await safeFetchSingleById<any>(
-      'cashier_shifts',
-      'id, shift_number, cashier_id, opened_at, closed_at, initial_cash, cash_sales, expected_cash, actual_cash, difference, status, notes',
-      cashFlowRow.reference_id
+    const dataset = await getDataset(['cashier_shifts', 'users']);
+    const shift = (dataset.cashier_shifts || []).find(
+      (s: any) => String(s?.id || '') === String(cashFlowRow.reference_id)
     );
 
     if (shift) {
       let cashierName: string | null = null;
       if (shift.cashier_id) {
-        const { data: staff } = await safeFetchSingleById<any>(
-          'pengelola',
-          'id, nama',
-          String(shift.cashier_id)
+        const staffList = dataset.users || dataset.pengelola || [];
+        const staff = staffList.find(
+          (u: any) => String(u?.id || '') === String(shift.cashier_id)
         );
-        if (staff?.nama) cashierName = String(staff.nama);
+        const resolvedName = staff?.full_name || staff?.nama;
+        if (resolvedName) cashierName = String(resolvedName);
       }
 
       return {
@@ -3945,7 +3338,8 @@ export async function getCashFlowReferenceBreakdown(
         cashierShift: {
           shiftId: String(shift.id || cashFlowRow.reference_id),
           shiftNumber: String(
-            shift.shift_number || `SHIFT-${String(shift.id || cashFlowRow.reference_id).slice(0, 8).toUpperCase()}`
+            shift.shift_number ||
+              `SHIFT-${String(shift.id || cashFlowRow.reference_id).slice(0, 8).toUpperCase()}`
           ),
           cashierName,
           openedAt: String(shift.opened_at || journal.createdAt),
@@ -3964,6 +3358,23 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang E2: Pencairan Pinjaman, Pembiayaan Barang & Angsuran Pinjaman ──
   if (isLoanRelatedCategory(cashFlowRow.category)) {
+    const dataset = await getDataset([
+      'loans',
+      'loan_types',
+      'loan_schedules',
+      'loan_repayments',
+      'anggota',
+    ]);
+    const allLoans = dataset.loans || [];
+    const allLoanTypes = dataset.loan_types || [];
+    const allSchedules = dataset.loan_schedules || [];
+    const allRepayments = dataset.loan_repayments || [];
+    const allInstallments = dataset.loan_installments || [];
+    const allMembers = dataset.anggota || [];
+
+    const findLoanById = (id: string) =>
+      allLoans.find((l: any) => String(l?.id || '') === String(id)) ?? null;
+
     const parsedDesc = parseLoanCashFlowDescription(cashFlowRow.description);
     const isDisbursementCat = isLoanDisbursementCategory(cashFlowRow.category);
     const isInstallment =
@@ -3983,95 +3394,68 @@ export async function getCashFlowReferenceBreakdown(
     let memberRow: any | null = null;
 
     if (refId) {
-      loan = await safeFetchLoanById(refId);
+      loan = findLoanById(refId);
 
       if (!loan && isInstallment) {
-        const schedRes = await safeFetchSingleById<any>(
-          'loan_schedules',
-          'id, loan_id, period_number, due_date, target_amount, paid_amount, status',
-          refId
-        );
         schedule =
-          schedRes.error && isPostgrestColumnError(schedRes.error)
-            ? (await safeFetchSingleById<any>('loan_schedules', '*', refId)).data
-            : schedRes.data;
-
+          allSchedules.find((s: any) => String(s?.id || '') === refId) ?? null;
         if (schedule?.loan_id) {
-          loan = await safeFetchLoanById(String(schedule.loan_id));
+          loan = findLoanById(String(schedule.loan_id));
         }
 
         if (schedule) {
-          let repayListRes = await safeFetchListByEq<any>(
-            'loan_repayments',
-            'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_method, payment_date, receipt_number, notes, created_at',
-            'schedule_id',
-            refId
+          const repayList = allRepayments.filter(
+            (r: any) => String(r?.schedule_id || '') === refId
           );
-          if (repayListRes.error && isPostgrestColumnError(repayListRes.error)) {
-            repayListRes = await safeFetchListByEq<any>(
-              'loan_repayments',
-              LOAN_REPAY_FULL_COLS,
-              'schedule_id',
-              refId
-            );
-          }
-          if (repayListRes.data.length > 0) {
+          if (repayList.length > 0) {
             repayment =
-              repayListRes.data.find(
+              repayList.find(
                 (r: any) => Math.round(Number(r?.amount_paid || 0)) === journal.amount
-              ) || repayListRes.data[0];
+              ) || repayList[0];
           }
         }
       }
 
       if (!loan && isInstallment) {
-        let repRes = await safeFetchSingleById<any>(
-          'loan_repayments',
-          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_method, payment_date, receipt_number, notes, created_at',
-          refId
-        );
-        if (repRes.error && isPostgrestColumnError(repRes.error)) {
-          repRes = await safeFetchSingleById<any>(
-            'loan_repayments',
-            LOAN_REPAY_FULL_COLS,
-            refId
-          );
-        }
-        repayment = repRes.data ?? null;
+        repayment =
+          allRepayments.find((r: any) => String(r?.id || '') === refId) ?? null;
         if (repayment?.loan_id) {
-          loan = await safeFetchLoanById(String(repayment.loan_id));
+          loan = findLoanById(String(repayment.loan_id));
         }
         if (repayment?.schedule_id && !schedule) {
-          const schedRes = await safeFetchSingleById<any>(
-            'loan_schedules',
-            'id, loan_id, period_number, due_date, target_amount, paid_amount, status',
-            String(repayment.schedule_id)
-          );
-          schedule = schedRes.data ?? null;
+          schedule =
+            allSchedules.find(
+              (s: any) => String(s?.id || '') === String(repayment.schedule_id)
+            ) ?? null;
         }
       }
 
-      if (!loan && isInstallment) {
-        const instRes = await safeFetchSingleById<any>(
-          'loan_installments',
-          '*',
-          refId
-        );
-        installmentRow = instRes.data ?? null;
+      if (!loan && isInstallment && allInstallments.length > 0) {
+        installmentRow =
+          allInstallments.find((inst: any) => String(inst?.id || '') === refId) ?? null;
         if (installmentRow?.loan_id) {
-          loan = await safeFetchLoanById(String(installmentRow.loan_id));
+          loan = findLoanById(String(installmentRow.loan_id));
         }
       }
     }
 
     if (!loan && parsedDesc.loanNumber) {
-      loan = await safeFetchLoanByNumber(parsedDesc.loanNumber);
+      loan =
+        allLoans.find(
+          (l: any) =>
+            String(l?.loan_number || '').trim().toUpperCase() === parsedDesc.loanNumber
+        ) ?? null;
     }
 
     if (!loan && parsedDesc.memberNrp) {
-      memberRow = await safeFetchMemberByNrp(parsedDesc.memberNrp);
+      memberRow =
+        allMembers.find(
+          (m: any) => String(m?.nrp || '').trim() === parsedDesc.memberNrp
+        ) ?? null;
       if (memberRow?.id) {
-        const memberLoans = await safeFetchLoansByMemberId(String(memberRow.id));
+        const memberLoans = allLoans.filter(
+          (l: any) => String(l?.member_id || '') === String(memberRow.id)
+        );
         if (memberLoans.length > 0) {
           const itemHintLower = (parsedDesc.itemHint || '').toLowerCase();
           loan =
@@ -4100,16 +3484,14 @@ export async function getCashFlowReferenceBreakdown(
     }
 
     if (!memberRow && loan?.member_id) {
-      const { data: m } = await safeFetchSingleById<any>(
-        'anggota',
-        'id, nrp, nama, tanggal_lahir',
-        String(loan.member_id)
-      );
-      memberRow = m ?? null;
+      memberRow =
+        allMembers.find((m: any) => String(m?.id || '') === String(loan.member_id)) ??
+        null;
     }
 
     const loanType = loan?.loan_type_id
-      ? await safeFetchLoanTypeById(String(loan.loan_type_id))
+      ? allLoanTypes.find((lt: any) => String(lt?.id || '') === String(loan.loan_type_id)) ??
+        null
       : null;
 
     let member = formatMemberSummary(memberRow);
@@ -4137,6 +3519,7 @@ export async function getCashFlowReferenceBreakdown(
 
     const loanTypeName = String(
       loanType?.name ||
+        loan?.loan_type_name ||
         (isGoodsFinancing ? 'Pembiayaan Barang' : 'Pinjaman Anggota')
     );
 
@@ -4156,17 +3539,12 @@ export async function getCashFlowReferenceBreakdown(
         periodNumber !== null &&
         Number.isFinite(periodNumber)
       ) {
-        const schedListRes = await safeFetchListByEq<any>(
-          'loan_schedules',
-          'id, loan_id, period_number, due_date, target_amount, paid_amount, status',
-          'loan_id',
-          String(loan.id)
+        const schedList = allSchedules.filter(
+          (s: any) => String(s?.loan_id || '') === String(loan.id)
         );
-        if (schedListRes.data.length > 0) {
+        if (schedList.length > 0) {
           schedule =
-            schedListRes.data.find(
-              (s: any) => Number(s?.period_number) === periodNumber
-            ) ?? null;
+            schedList.find((s: any) => Number(s?.period_number) === periodNumber) ?? null;
         }
       }
 
@@ -4337,7 +3715,7 @@ export async function getCashFlowReferenceBreakdown(
         : null;
       let refinancedLoanNumber: string | null = null;
       if (refinancedLoanId) {
-        const refinancedLoan = await safeFetchLoanById(refinancedLoanId);
+        const refinancedLoan = findLoanById(refinancedLoanId);
         if (
           refinancedLoan?.loan_number &&
           String(refinancedLoan.id || '') !== String(loan?.id || '')
@@ -4396,24 +3774,34 @@ export async function getCashFlowReferenceBreakdown(
 
   // ── Cabang E2b: Kliring Anggota Keluar (Member Clearance) ──────────────────
   if (isMemberClearanceCategory(cashFlowRow.category)) {
+    const dataset = await getDataset([
+      'anggota',
+      'member_clearance_logs',
+      'member_deposits',
+      'deposit_types',
+      'loans',
+      'deposit_transactions',
+      'loan_repayments',
+    ]);
+    const allMembers = dataset.anggota || [];
+    const allLogs = dataset.member_clearance_logs || [];
+
     let member: any | null = null;
     let clearanceLogFromRef: any | null = null;
     let resolvedMemberId = '';
 
     if (cashFlowRow.reference_id) {
-      member = await safeFetchMemberFullById(String(cashFlowRow.reference_id));
+      const refStr = String(cashFlowRow.reference_id);
+      member = allMembers.find((m: any) => String(m?.id || '') === refStr) ?? null;
       if (member?.id) {
         resolvedMemberId = String(member.id);
       } else {
-        const logRes = await safeFetchSingleById<any>(
-          'member_clearance_logs',
-          'id, anggota_id, settlement_type, total_savings, total_loans, net_amount, payment_method, notes, created_at',
-          String(cashFlowRow.reference_id)
-        );
-        if (logRes.data?.anggota_id) {
-          clearanceLogFromRef = logRes.data;
-          resolvedMemberId = String(logRes.data.anggota_id);
-          member = await safeFetchMemberFullById(resolvedMemberId);
+        const logRow = allLogs.find((l: any) => String(l?.id || '') === refStr) ?? null;
+        if (logRow?.anggota_id) {
+          clearanceLogFromRef = logRow;
+          resolvedMemberId = String(logRow.anggota_id);
+          member =
+            allMembers.find((m: any) => String(m?.id || '') === resolvedMemberId) ?? null;
         }
       }
     }
@@ -4423,8 +3811,7 @@ export async function getCashFlowReferenceBreakdown(
       const nrpMatch = descText.match(/[—–-]\s*(?:\(lama\s*\d+\)\s*)?([0-9A-Za-z._/-]+)\s*-/);
       const targetNrp = nrpMatch?.[1] ? stripResignedNrpPrefix(nrpMatch[1]) : '';
       if (targetNrp) {
-        const allMembersRes = await safeFetchAllAnggotaForClearance();
-        const found = (allMembersRes.data || []).find(
+        const found = allMembers.find(
           (m: any) => stripResignedNrpPrefix(m?.nrp) === targetNrp
         );
         if (found?.id) {
@@ -4436,7 +3823,7 @@ export async function getCashFlowReferenceBreakdown(
 
     if (resolvedMemberId || clearanceLogFromRef) {
       const ctx = resolvedMemberId
-        ? await fetchMemberClearanceContext([resolvedMemberId])
+        ? buildMemberClearanceContextFromDataset([resolvedMemberId], dataset)
         : {
             logsByMember: new Map<string, any[]>(),
             mdsByMember: new Map<string, any[]>(),
@@ -4508,6 +3895,12 @@ export async function getCashFlowReferenceBreakdown(
   };
 }
 
+export async function getCashFlowReferenceBreakdown(
+  cashFlowRow: CashFlowAuditInput
+): Promise<CashFlowReferenceBreakdown> {
+  return resolveCashFlowReferenceBreakdown(cashFlowRow);
+}
+
 /**
  * Melacak rincian mutasi simpanan & angsuran berdasarkan kode trace-back
  * (`KW-SETOR-...`, `KW-...`, atau kode referensi jurnal `CF-...`).
@@ -4531,26 +3924,39 @@ export async function getTraceBackDepositRows(
   const codeUpper = trimmedCode.toUpperCase();
 
   if (codeUpper.startsWith('CF-')) {
-    const cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, category, amount, direction, description, reference_id, created_at'
+    const dataset = await fetchAuditDataset(
+      [
+        'cash_flow',
+        'deposit_transactions',
+        'loan_repayments',
+        'member_deposits',
+        'loans',
+        'loan_types',
+        'deposit_types',
+        'anggota',
+      ],
+      'trace_back',
+      { trace_code: trimmedCode }
     );
-    const matchedCf = (cfRes.data || []).find(
+    const matchedCf = (dataset.cash_flow || []).find(
       (row: any) =>
         `CF-${String(row?.id || '').slice(0, 8).toUpperCase()}` === codeUpper
     );
 
     if (matchedCf) {
-      const breakdown = await getCashFlowReferenceBreakdown({
-        id: String(matchedCf.id),
-        category: String(matchedCf.category || ''),
-        amount: Math.round(Number(matchedCf.amount || 0)),
-        direction: matchedCf.direction === 'out' ? 'out' : 'in',
-        description: matchedCf.description ?? null,
-        reference_id: matchedCf.reference_id ?? null,
-        referensi: codeUpper,
-        created_at: String(matchedCf.created_at || ''),
-      });
+      const breakdown = await resolveCashFlowReferenceBreakdown(
+        {
+          id: String(matchedCf.id),
+          category: String(matchedCf.category || ''),
+          amount: Math.round(Number(matchedCf.amount || 0)),
+          direction: matchedCf.direction === 'out' ? 'out' : 'in',
+          description: matchedCf.description ?? null,
+          reference_id: matchedCf.reference_id ?? null,
+          referensi: codeUpper,
+          created_at: String(matchedCf.created_at || ''),
+        },
+        dataset
+      );
 
       if (breakdown.kind === 'MEMBER_DEPOSIT_BATCH') {
         const batch = breakdown.memberDepositBatch;
@@ -4615,78 +4021,70 @@ export async function getTraceBackDepositRows(
     };
   }
 
-  // Pencarian langsung berdasarkan nomor kwitansi (`KW-SETOR-...` / `KW-...`)
-  let matchedTxs = await fetchDepositTransactionsByRefResilient(trimmedCode);
-  if (matchedTxs.length === 0) {
-    const allTxs = await fetchAllDepositTransactionsResilient();
-    matchedTxs = allTxs.filter(
-      (row: any) =>
-        (!row?.transaction_type || row.transaction_type === 'deposit') &&
-        depositTxMatchesReceipt(row, codeUpper)
-    );
-  }
+  const dataset = await fetchAuditDataset(
+    [
+      'deposit_transactions',
+      'loan_repayments',
+      'member_deposits',
+      'loans',
+      'loan_types',
+      'deposit_types',
+      'anggota',
+    ],
+    'trace_back',
+    {
+      trace_code: trimmedCode,
+      ...(memberNrpHint ? { member_nrp: String(memberNrpHint) } : {}),
+    }
+  );
 
-  const allRepayments = await fetchAllLoanRepaymentsResilient();
-  const matchedRepayments = allRepayments.filter((rep: any) =>
+  const matchedTxs = (dataset.deposit_transactions || []).filter(
+    (row: any) =>
+      (!row?.transaction_type || row.transaction_type === 'deposit') &&
+      depositTxMatchesReceipt(row, codeUpper)
+  );
+
+  const matchedRepayments = (dataset.loan_repayments || []).filter((rep: any) =>
     loanRepaymentMatchesReceipt(rep, codeUpper)
   );
 
-  const mdIds = Array.from(
-    new Set(matchedTxs.map((t: any) => String(t?.member_deposit_id || '')).filter(Boolean))
-  );
-  const loanIds = Array.from(
-    new Set(matchedRepayments.map((r: any) => String(r?.loan_id || '')).filter(Boolean))
-  );
-
-  const [mdRows, loanRows] = await Promise.all([
-    mdIds.length > 0
-      ? safeFetchByIds<any>('member_deposits', 'id, member_id, deposit_type_id', mdIds)
-      : Promise.resolve([]),
-    loanIds.length > 0
-      ? safeFetchByIds<any>(
-          'loans',
-          'id, member_id, loan_type_name, jenis_pinjaman',
-          loanIds,
-          'id, member_id'
-        )
-      : Promise.resolve([]),
-  ]);
-
   const mdMap = new Map<string, any>();
-  for (const md of mdRows) if (md?.id) mdMap.set(String(md.id), md);
+  for (const md of dataset.member_deposits || []) {
+    if (md?.id) mdMap.set(String(md.id), md);
+  }
   const loanMap = new Map<string, any>();
-  for (const l of loanRows) if (l?.id) loanMap.set(String(l.id), l);
-
-  const dtIds = Array.from(
-    new Set(mdRows.map((md: any) => String(md?.deposit_type_id || '')).filter(Boolean))
-  );
-  const memberIds = Array.from(
-    new Set(
-      [
-        ...mdRows.map((md: any) => String(md?.member_id || '')),
-        ...loanRows.map((l: any) => String(l?.member_id || '')),
-      ].filter(Boolean)
-    )
-  );
-
-  const [dtRows, memberRows] = await Promise.all([
-    dtIds.length > 0
-      ? safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds)
-      : Promise.resolve([]),
-    memberIds.length > 0
-      ? safeFetchByIds<any>('anggota', 'id, nrp, nama, tanggal_lahir', memberIds)
-      : Promise.resolve([]),
-  ]);
-
+  for (const l of dataset.loans || []) {
+    if (l?.id) loanMap.set(String(l.id), l);
+  }
+  const loanTypeMap = new Map<string, any>();
+  for (const lt of dataset.loan_types || []) {
+    if (lt?.id) loanTypeMap.set(String(lt.id), lt);
+  }
   const dtMap = new Map<string, any>();
-  for (const dt of dtRows) if (dt?.id) dtMap.set(String(dt.id), dt);
-  const memberMap = new Map<string, any>();
-  for (const m of memberRows) if (m?.id) memberMap.set(String(m.id), m);
+  for (const dt of dataset.deposit_types || []) {
+    if (dt?.id) dtMap.set(String(dt.id), dt);
+  }
+  const memberMapAll = new Map<string, any>();
+  for (const m of dataset.anggota || []) {
+    if (m?.id) memberMapAll.set(String(m.id), m);
+  }
+
+  const involvedMemberMap = new Map<string, any>();
+  for (const tx of matchedTxs) {
+    const md = tx?.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
+    const m = md?.member_id ? memberMapAll.get(String(md.member_id)) : undefined;
+    if (m?.id) involvedMemberMap.set(String(m.id), m);
+  }
+  for (const rep of matchedRepayments) {
+    const l = rep?.loan_id ? loanMap.get(String(rep.loan_id)) : undefined;
+    const m = l?.member_id ? memberMapAll.get(String(l.member_id)) : undefined;
+    if (m?.id) involvedMemberMap.set(String(m.id), m);
+  }
 
   const normalizedNrpHint = memberNrpHint
     ? stripResignedNrpPrefix(memberNrpHint).toLowerCase()
     : '';
-  const distinctMembers = Array.from(memberMap.values());
+  const distinctMembers = Array.from(involvedMemberMap.values());
   let targetMember = distinctMembers[0] || null;
   if (normalizedNrpHint && distinctMembers.length > 1) {
     targetMember =
@@ -4700,7 +4098,7 @@ export async function getTraceBackDepositRows(
   for (const tx of matchedTxs) {
     const md = tx?.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
     const dt = md?.deposit_type_id ? dtMap.get(String(md.deposit_type_id)) : undefined;
-    const m = md?.member_id ? memberMap.get(String(md.member_id)) : targetMember;
+    const m = md?.member_id ? memberMapAll.get(String(md.member_id)) : targetMember;
     if (
       normalizedNrpHint &&
       distinctMembers.length > 1 &&
@@ -4747,7 +4145,7 @@ export async function getTraceBackDepositRows(
 
   for (const rep of matchedRepayments) {
     const loan = rep?.loan_id ? loanMap.get(String(rep.loan_id)) : undefined;
-    const m = loan?.member_id ? memberMap.get(String(loan.member_id)) : targetMember;
+    const m = loan?.member_id ? memberMapAll.get(String(loan.member_id)) : targetMember;
     if (
       normalizedNrpHint &&
       distinctMembers.length > 1 &&
@@ -4756,7 +4154,12 @@ export async function getTraceBackDepositRows(
     ) {
       continue;
     }
-    const loanLabel = loan?.loan_type_name || loan?.jenis_pinjaman || 'Pinjaman Anggota';
+    const loanType = loan?.loan_type_id ? loanTypeMap.get(String(loan.loan_type_id)) : undefined;
+    const loanLabel =
+      loan?.loan_type_name ||
+      loanType?.name ||
+      loan?.jenis_pinjaman ||
+      'Pinjaman Anggota';
 
     items.push({
       id: `repay-${String(rep.id)}`,
@@ -4829,103 +4232,38 @@ export async function enrichWithdrawalCashFlowDescriptions<
   if (!needsEnrichment) return rows;
 
   try {
-    const targetRows = rows.filter(
-      (r) => isSavingsWithdrawalCategory(r.kategori) && isBlankOrDashDescription(r.deskripsi)
-    );
-    const refIds = Array.from(
-      new Set(targetRows.map((r) => r.reference_id).filter((id): id is string => Boolean(id)))
-    );
-    const hasMissingRef = targetRows.some((r) => !r.reference_id);
+    const dataset = await fetchAuditDataset([
+      'lebaran_disbursement_cycles',
+      'deposit_transactions',
+      'member_deposits',
+      'anggota',
+      'deposit_types',
+    ]);
 
-    // 1. Muat siklus pencairan massal Lebaran terkait
-    let cycleRows: any[] = [];
-    if (hasMissingRef) {
-      let cyclesRes = await safeFetchAllPaged<any>(
-        'lebaran_disbursement_cycles',
-        'id, cycle_name, disbursement_date, cut_off_date, source_type, total_members, total_amount, created_at'
-      );
-      if (cyclesRes.error && isPostgrestColumnError(cyclesRes.error)) {
-        cyclesRes = await safeFetchAllPaged<any>(
-          'lebaran_disbursement_cycles',
-          'id, cycle_name, cut_off_date, total_members, total_amount, created_at'
-        );
-      }
-      cycleRows = cyclesRes.data || [];
-    } else if (refIds.length > 0) {
-      cycleRows = await safeFetchByIds<any>(
-        'lebaran_disbursement_cycles',
-        'id, cycle_name, disbursement_date, cut_off_date, source_type, total_members, total_amount, created_at',
-        refIds,
-        'id, cycle_name, cut_off_date, total_members, total_amount, created_at'
-      );
-    }
-
+    const cycleRows = dataset.lebaran_disbursement_cycles || [];
     const cycleMap = new Map<string, any>();
     for (const c of cycleRows) {
       if (c?.id) cycleMap.set(String(c.id), c);
     }
 
-    // 2. Muat transaksi deposit_transactions terkait (untuk yang tidak cocok ke siklus)
-    const remainingRefIds = refIds.filter((id) => !cycleMap.has(id));
-    let txRows: any[] = [];
-    if (hasMissingRef) {
-      let txAllRes = await safeFetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, description, transaction_date, created_at'
-      );
-      if (txAllRes.error && isPostgrestColumnError(txAllRes.error)) {
-        txAllRes = await safeFetchAllPaged<any>(
-          'deposit_transactions',
-          'id, member_deposit_id, transaction_type, amount, description, created_at'
-        );
-      }
-      txRows = (txAllRes.data || []).filter((t: any) => t?.transaction_type === 'withdrawal');
-    } else if (remainingRefIds.length > 0) {
-      txRows = await safeFetchByIds<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, description, transaction_date, created_at',
-        remainingRefIds,
-        'id, member_deposit_id, transaction_type, amount, description, created_at'
-      );
-    }
-
+    const txRows = (dataset.deposit_transactions || []).filter(
+      (t: any) => !t?.transaction_type || t.transaction_type === 'withdrawal'
+    );
     const txMap = new Map<string, any>();
-    for (const t of txRows) {
+    for (const t of dataset.deposit_transactions || []) {
       if (t?.id) txMap.set(String(t.id), t);
     }
 
-    // 3. Batch fetch member_deposits, anggota, dan deposit_types untuk seluruh transaksi terkait
-    const mdIds = Array.from(
-      new Set(txRows.map((t: any) => String(t?.member_deposit_id || '')).filter(Boolean))
-    );
-    const mdRows = await safeFetchByIds<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id',
-      mdIds
-    );
     const mdMap = new Map<string, any>();
-    for (const md of mdRows) {
+    for (const md of dataset.member_deposits || []) {
       if (md?.id) mdMap.set(String(md.id), md);
     }
-
-    const memberIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.member_id || '')).filter(Boolean))
-    );
-    const dtIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.deposit_type_id || '')).filter(Boolean))
-    );
-
-    const [memberRows, dtRows] = await Promise.all([
-      safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds),
-      safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds),
-    ]);
-
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
     }
     const dtMap = new Map<string, any>();
-    for (const dt of dtRows) {
+    for (const dt of dataset.deposit_types || []) {
       if (dt?.id) dtMap.set(String(dt.id), dt);
     }
 
@@ -4956,7 +4294,6 @@ export async function enrichWithdrawalCashFlowDescriptions<
       return `Pencairan Simpanan (Rp ${formatted})`;
     };
 
-    // 4. Kembalikan baris yang telah diperkaya deskripsinya
     return rows.map((row) => {
       if (!isSavingsWithdrawalCategory(row.kategori) || !isBlankOrDashDescription(row.deskripsi)) {
         return row;
@@ -4986,7 +4323,6 @@ export async function enrichWithdrawalCashFlowDescriptions<
           };
         }
       } else {
-        // Fallback tanpa reference_id: cocokkan siklus massal berdasarkan tanggal & total
         const matchedCycle = cycleRows.find((c: any) => {
           const src = String(c?.source_type || '').toUpperCase();
           if (src === 'MANUAL') return false;
@@ -5006,7 +4342,6 @@ export async function enrichWithdrawalCashFlowDescriptions<
           };
         }
 
-        // Fallback tanpa reference_id: cocokkan withdrawal deposit_transactions berdasarkan tanggal & nominal
         const matchedTx = txRows.find((tx: any) => {
           const txAmt = Math.round(Number(tx?.amount || 0));
           const txDate = getTxDateOnly(tx);
@@ -5074,68 +4409,34 @@ export async function enrichDepositCashFlowDescriptions<
     );
     if (depositRefIds.length === 0 && reversalRefIds.length === 0) return rows;
 
-    const [txRows, auditLogRows] = await Promise.all([
-      depositRefIds.length > 0
-        ? safeFetchByIds<any>(
-            'deposit_transactions',
-            'id, member_deposit_id, amount, for_month, for_year, reference_no, description',
-            depositRefIds,
-            'id, member_deposit_id, amount, for_month, for_year, description'
-          )
-        : Promise.resolve([]),
-      reversalRefIds.length > 0
-        ? safeFetchAuditLogsByRecordIds(reversalRefIds)
-        : Promise.resolve([]),
+    const dataset = await fetchAuditDataset([
+      'deposit_transactions',
+      'audit_logs',
+      'member_deposits',
+      'anggota',
+      'deposit_types',
     ]);
 
     const txMap = new Map<string, any>();
-    for (const tx of txRows) {
+    for (const tx of dataset.deposit_transactions || []) {
       if (tx?.id) txMap.set(String(tx.id), tx);
     }
     const auditByRecordMap = new Map<string, any>();
     for (const refId of reversalRefIds) {
-      const best = pickBestCancellationAuditLog(auditLogRows, refId);
+      const best = pickBestCancellationAuditLog(dataset.audit_logs || [], refId);
       if (best) auditByRecordMap.set(refId, best);
     }
 
-    const mdIds = Array.from(
-      new Set(
-        [
-          ...txRows.map((t: any) => String(t?.member_deposit_id || '')),
-          ...Array.from(auditByRecordMap.values()).map((log: any) =>
-            String(log?.old_data?.member_deposit_id || log?.entity_id || '')
-          ),
-        ].filter(Boolean)
-      )
-    );
-    const mdRows = await safeFetchByIds<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id',
-      mdIds
-    );
     const mdMap = new Map<string, any>();
-    for (const md of mdRows) {
+    for (const md of dataset.member_deposits || []) {
       if (md?.id) mdMap.set(String(md.id), md);
     }
-
-    const memberIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.member_id || '')).filter(Boolean))
-    );
-    const dtIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.deposit_type_id || '')).filter(Boolean))
-    );
-
-    const [memberRows, dtRows] = await Promise.all([
-      safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds),
-      safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds),
-    ]);
-
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
     }
     const dtMap = new Map<string, any>();
-    for (const dt of dtRows) {
+    for (const dt of dataset.deposit_types || []) {
       if (dt?.id) dtMap.set(String(dt.id), dt);
     }
 
@@ -5169,7 +4470,7 @@ export async function enrichDepositCashFlowDescriptions<
         const log = row.reference_id ? auditByRecordMap.get(String(row.reference_id)) : undefined;
         if (!log) return row;
 
-        const oldTx = log?.old_data && typeof log.old_data === 'object' ? log.old_data : {};
+        const oldTx = parseAuditLogOldData(log?.old_data) || {};
         const mdId = String(oldTx?.member_deposit_id || log?.entity_id || '');
         const md = mdId ? mdMap.get(mdId) : undefined;
         const member = md?.member_id ? memberMap.get(String(md.member_id)) : undefined;
@@ -5231,41 +4532,22 @@ export async function enrichStoreCreditCashFlowDescriptions<
   if (targetRows.length === 0) return rows;
 
   try {
-    const refIds = Array.from(
-      new Set(targetRows.map((r) => r.reference_id).filter((id): id is string => Boolean(id)))
-    );
-    if (refIds.length === 0) return rows;
-
-    const paymentRows = await safeFetchByIds<any>(
+    const dataset = await fetchAuditDataset([
       'store_credit_payments',
-      'id, sale_id, amount, payment_date, receipt_number, notes, created_at',
-      refIds
-    );
+      'sales',
+      'anggota',
+    ]);
+
     const paymentMap = new Map<string, any>();
-    for (const p of paymentRows) {
+    for (const p of dataset.store_credit_payments || []) {
       if (p?.id) paymentMap.set(String(p.id), p);
     }
-
-    const saleIds = Array.from(
-      new Set(paymentRows.map((p: any) => String(p?.sale_id || '')).filter(Boolean))
-    );
-    const saleRows = await safeFetchByIds<any>(
-      'sales',
-      'id, sale_number, member_id, total_amount, paid_credit, created_at',
-      saleIds,
-      'id, sale_number, member_id, total_amount'
-    );
     const saleMap = new Map<string, any>();
-    for (const s of saleRows) {
+    for (const s of dataset.sales || []) {
       if (s?.id) saleMap.set(String(s.id), s);
     }
-
-    const memberIds = Array.from(
-      new Set(saleRows.map((s: any) => String(s?.member_id || '')).filter(Boolean))
-    );
-    const memberRows = await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds);
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
     }
 
@@ -5327,11 +4609,9 @@ interface BulkConsolidationEntry {
 }
 
 /**
- * Mengonsolidasikan baris-baris `public.cash_flow` pencairan massal Simpanan Lebaran
- * yang terlanjur tercatat terpisah per anggota (baik baris lama ber-reference_id
- * `deposit_transactions.id` maupun baris ber-deskripsi `(Massal)`) menjadi tepat
+ * Mengonsolidasikan baris-baris `cash_flow` pencairan massal Simpanan Lebaran
+ * yang terlanjur tercatat terpisah per anggota menjadi tepat
  * 1 baris agregat per siklus/tanggal dengan `reference_id = cycle.id`.
- * Pencairan perorangan / personal tidak pernah disentuh.
  */
 export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkLebaranResult> {
   const emptyResult: ConsolidateBulkLebaranResult = {
@@ -5341,26 +4621,13 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    // 1. Ambil seluruh baris cash_flow dengan fallback bila kolom description belum tersedia
-    let cfRes = await safeFetchAllPaged<any>(
+    const dataset = await fetchAuditDataset([
       'cash_flow',
-      'id, created_at, description, category, direction, amount, reference_id'
-    );
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, created_at, category, direction, amount, reference_id'
-      );
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
+      'lebaran_disbursement_cycles',
+      'deposit_transactions',
+    ]);
 
-    const withdrawalRows = (cfRes.data || []).filter((r: any) => {
+    const withdrawalRows = (dataset.cash_flow || []).filter((r: any) => {
       const dir = String(r?.direction ?? r?.type ?? '').toLowerCase();
       return dir === 'out' && isSavingsWithdrawalCategory(r?.category);
     });
@@ -5368,19 +4635,7 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
       return emptyResult;
     }
 
-    // 2. Muat daftar siklus pencairan Lebaran (kecuali MANUAL)
-    let cyclesRes = await safeFetchAllPaged<any>(
-      'lebaran_disbursement_cycles',
-      'id, cycle_name, disbursement_date, cut_off_date, source_type, total_members, total_amount, status, approved_at, created_at'
-    );
-    if (cyclesRes.error && isPostgrestColumnError(cyclesRes.error)) {
-      cyclesRes = await safeFetchAllPaged<any>(
-        'lebaran_disbursement_cycles',
-        'id, cycle_name, cut_off_date, total_members, total_amount, status, created_at'
-      );
-    }
-
-    const nonManualCycles = (cyclesRes.data || [])
+    const nonManualCycles = (dataset.lebaran_disbursement_cycles || [])
       .filter((c: any) => String(c?.source_type || '').toUpperCase() !== 'MANUAL')
       .sort(
         (a: any, b: any) =>
@@ -5395,30 +4650,11 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
       (c: any) => String(c?.status || '').toUpperCase() !== 'REJECTED'
     );
 
-    // 3. Muat deposit_transactions terkait untuk mendeteksi baris cash_flow massal lama
-    const nonCycleRefIds = Array.from(
-      new Set(
-        withdrawalRows
-          .map((r: any) => (r?.reference_id ? String(r.reference_id) : ''))
-          .filter((id: string) => Boolean(id) && !nonManualCycleById.has(id))
-      )
-    );
-
-    const txRows =
-      nonCycleRefIds.length > 0
-        ? await safeFetchByIds<any>(
-            'deposit_transactions',
-            'id, member_deposit_id, transaction_type, amount, description, reference_no, notes, transaction_date, created_at',
-            nonCycleRefIds,
-            'id, member_deposit_id, transaction_type, amount, description, created_at'
-          )
-        : [];
     const txById = new Map<string, any>();
-    for (const tx of txRows) {
+    for (const tx of dataset.deposit_transactions || []) {
       if (tx?.id) txById.set(String(tx.id), tx);
     }
 
-    // 4. Klasifikasikan baris pencairan massal dan kelompokkan per siklus / tanggal
     const groups = new Map<string, BulkConsolidationEntry[]>();
 
     for (const cf of withdrawalRows) {
@@ -5523,11 +4759,6 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
       return emptyResult;
     }
 
-    const cfTable: any = supabase.from('cash_flow');
-    if (!cfTable || typeof cfTable.update !== 'function') {
-      return emptyResult;
-    }
-
     let consolidatedGroups = 0;
     let mergedRows = 0;
     let updatedRows = 0;
@@ -5584,9 +4815,6 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
       }
 
       if (!primaryEntry?.cf?.id) continue;
-      if (extraEntries.length > 0 && typeof cfTable.delete !== 'function') {
-        continue;
-      }
 
       const targetRefId: string | null = matchingCycle?.id
         ? String(matchingCycle.id)
@@ -5636,89 +4864,34 @@ export async function consolidateBulkLebaranCashFlow(): Promise<ConsolidateBulkL
         continue;
       }
 
-      const updatePrimaryRow = async (payload: {
-        amount: number;
-        reference_id: string | null;
-        description?: string | null;
-      }): Promise<{ error: any }> => {
-        const fullPayload: Record<string, any> = {
-          amount: payload.amount,
-          reference_id: payload.reference_id,
-        };
-        if (payload.description !== undefined) {
-          fullPayload.description = payload.description;
-        }
-        const updQ: any = cfTable.update(fullPayload);
-        if (!updQ || typeof updQ.eq !== 'function') {
-          return { error: new Error('Update query builder tidak mendukung .eq()') };
-        }
-        let res: any = await updQ.eq('id', primaryEntry.cf.id);
-        if (
-          res?.error &&
-          isPostgrestColumnError(res.error) &&
-          fullPayload.description !== undefined
-        ) {
-          const fallbackUpdQ: any = cfTable.update({
-            amount: payload.amount,
-            reference_id: payload.reference_id,
-          });
-          if (fallbackUpdQ && typeof fallbackUpdQ.eq === 'function') {
-            res = await fallbackUpdQ.eq('id', primaryEntry.cf.id);
-          }
-        }
-        return { error: res?.error ?? null };
-      };
+      const extraIds = extraEntries.map((e) => String(e.cf?.id || '')).filter(Boolean);
 
-      const { error: updErr } = await updatePrimaryRow({
-        amount: targetAmount,
-        reference_id: targetRefId,
-        description: aggregatedDescription,
-      });
-
-      if (updErr) {
-        continue;
-      }
-
-      if (extraEntries.length > 0) {
-        const extraIds = extraEntries.map((e) => e.cf?.id).filter(Boolean);
-        let deleteError: any = null;
+      try {
+        await applyCashFlowRepairs({
+          source: 'consolidate_bulk_lebaran',
+          groups: [
+            {
+              updates: [
+                {
+                  id: String(primaryEntry.cf.id),
+                  amount: targetAmount,
+                  reference_id: targetRefId,
+                  description: aggregatedDescription,
+                },
+              ],
+              deletes: extraIds,
+            },
+          ],
+        });
 
         if (extraIds.length > 0) {
-          try {
-            const delQ: any = cfTable.delete();
-            if (delQ && typeof delQ.in === 'function') {
-              const delRes: any = await delQ.in('id', extraIds);
-              deleteError = delRes?.error ?? null;
-            } else if (delQ && typeof delQ.eq === 'function') {
-              for (const delId of extraIds) {
-                const delRes: any = await cfTable.delete().eq('id', delId);
-                if (delRes?.error) {
-                  deleteError = delRes.error;
-                  break;
-                }
-              }
-            } else {
-              deleteError = new Error('Delete query builder tidak mendukung .in() atau .eq()');
-            }
-          } catch (delCatchErr) {
-            deleteError = delCatchErr;
-          }
+          consolidatedGroups += 1;
+          mergedRows += extraIds.length;
         }
-
-        if (deleteError) {
-          await updatePrimaryRow({
-            amount: origAmount,
-            reference_id: origRefId,
-            ...(hasDescriptionField ? { description: origDesc ?? null } : {}),
-          }).catch(() => {});
-          continue;
-        }
-
-        consolidatedGroups += 1;
-        mergedRows += extraIds.length;
+        updatedRows += 1;
+      } catch {
+        continue;
       }
-
-      updatedRows += 1;
     }
 
     return {
@@ -5740,8 +4913,7 @@ export interface SyncPosCashSalesResult {
 
 /**
  * Menyinkronkan (backfill idempoten) transaksi penjualan POS tunai (`sales.paid_cash > 0`)
- * ke `public.cash_flow` sekaligus melengkapi baris penjualan POS lama yang kolom `description`-nya
- * masih kosong, `'-'`, `'Penjualan Kasir Tunai'`, atau memakai istilah lama `"Pembelian Tunai"`.
+ * ke `cash_flow` sekaligus melengkapi deskripsi baris penjualan POS lama.
  */
 export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResult> {
   const emptyResult: SyncPosCashSalesResult = {
@@ -5751,53 +4923,9 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    let salesRes = await safeFetchAllPaged<any>(
-      'sales',
-      'id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, transaction_date, created_at'
-    );
-    if (salesRes.error && isPostgrestColumnError(salesRes.error)) {
-      salesRes = await safeFetchAllPaged<any>(
-        'sales',
-        'id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, created_at'
-      );
-    }
-    if (salesRes.error && isPostgrestColumnError(salesRes.error)) {
-      salesRes = await safeFetchAllPaged<any>(
-        'sales',
-        'id, sale_number, member_id, paid_cash, total_amount, created_at'
-      );
-    }
-    if (salesRes.error) {
-      return emptyResult;
-    }
-
-    let hasDescriptionCol = true;
-    let hasTxDateCol = true;
-    let cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, category, direction, amount, reference_id, description, transaction_date, created_at'
-    );
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      hasTxDateCol = false;
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, category, direction, amount, reference_id, description, created_at'
-      );
-    }
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      hasDescriptionCol = false;
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, category, direction, amount, reference_id, created_at'
-      );
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
+    const dataset = await fetchAuditDataset(['sales', 'cash_flow', 'anggota']);
+    const salesRows = dataset.sales || [];
+    const cfRows = dataset.cash_flow || [];
 
     const resolveSaleTxDateYmd = (sale: any): string => {
       const txMatch = String(sale?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
@@ -5816,7 +4944,7 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
       return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     };
 
-    const validSales = (salesRes.data || []).filter((sale: any) => {
+    const validSales = salesRows.filter((sale: any) => {
       if (!sale?.id) return false;
       const st = String(sale?.sale_status || '').trim().toLowerCase();
       return !st || st === 'completed' || st === 'success';
@@ -5827,7 +4955,7 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
     }
 
     const existingRowsByRef = new Map<string, any[]>();
-    for (const r of cfRes.data || []) {
+    for (const r of cfRows) {
       if (!isPosCashSaleCategory(r?.category) || !r?.reference_id) continue;
       const refKey = String(r.reference_id);
       const list = existingRowsByRef.get(refKey) || [];
@@ -5835,14 +4963,21 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
       existingRowsByRef.set(refKey, list);
     }
 
-    const rowsToUpdate: Array<{ cfRow: any; sale: any; updateDesc: boolean; updateTxDate: boolean }> = [];
+    const rowsToUpdate: Array<{
+      cfRow: any;
+      sale: any;
+      updateDesc: boolean;
+      updateTxDate: boolean;
+    }> = [];
     for (const sale of validSales) {
       const existingRows = existingRowsByRef.get(String(sale.id)) || [];
-      const saleTxYmd = String(sale?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
+      const saleTxYmd =
+        String(sale?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
       for (const cfRow of existingRows) {
-        const updateDesc = hasDescriptionCol && needsPosDescriptionEnrichment(cfRow?.description);
-        const cfTxYmd = String(cfRow?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
-        const updateTxDate = hasTxDateCol && Boolean(saleTxYmd) && cfTxYmd !== saleTxYmd;
+        const updateDesc = needsPosDescriptionEnrichment(cfRow?.description);
+        const cfTxYmd =
+          String(cfRow?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
+        const updateTxDate = Boolean(saleTxYmd) && cfTxYmd !== saleTxYmd;
         if (updateDesc || updateTxDate) {
           rowsToUpdate.push({ cfRow, sale, updateDesc, updateTxDate });
         }
@@ -5860,20 +4995,8 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
       return { insertedCount: 0, updatedCount: 0, skippedCount };
     }
 
-    const memberIds = Array.from(
-      new Set(
-        [...rowsToUpdate.map((entry) => entry.sale), ...salesToInsert]
-          .filter((sale: any) => sale?.member_id && !sale?.anggota)
-          .map((sale: any) => String(sale.member_id))
-          .filter(Boolean)
-      )
-    );
-    const memberRows =
-      memberIds.length > 0
-        ? await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds)
-        : [];
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
     }
 
@@ -5884,14 +5007,12 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
       return sale?.member_id ? memberMap.get(String(sale.member_id)) : undefined;
     };
 
-    const cfTable: any = supabase?.from?.('cash_flow');
-    let updatedCount = 0;
-    let insertedCount = 0;
-
-    if (cfTable && typeof cfTable.update === 'function') {
-      for (const { cfRow, sale, updateDesc, updateTxDate } of rowsToUpdate) {
-        if (!cfRow?.id) continue;
-        const patch: Record<string, any> = {};
+    const updates = rowsToUpdate
+      .filter(({ cfRow }) => Boolean(cfRow?.id))
+      .map(({ cfRow, sale, updateDesc, updateTxDate }) => {
+        const patch: { id: string; description?: string; transaction_date?: string } = {
+          id: String(cfRow.id),
+        };
         if (updateDesc) {
           const member = getSaleMember(sale);
           patch.description = formatPosCashFlowDescription({
@@ -5907,21 +5028,14 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
         if (updateTxDate) {
           patch.transaction_date = resolveSaleTxDateYmd(sale);
         }
-        const updQ: any = cfTable.update(patch);
-        if (updQ && typeof updQ.eq === 'function') {
-          const updRes: any = await updQ.eq('id', cfRow.id);
-          if (!updRes?.error) {
-            updatedCount += 1;
-          }
-        }
-      }
-    }
+        return patch;
+      });
 
-    if (cfTable && typeof cfTable.insert === 'function' && salesToInsert.length > 0) {
-      for (const sale of salesToInsert) {
-        const member = getSaleMember(sale);
+    const inserts = salesToInsert
+      .map((sale: any) => {
         const paidCash = Math.round(Number(sale?.paid_cash || 0));
-        if (paidCash <= 0) continue;
+        if (paidCash <= 0) return null;
+        const member = getSaleMember(sale);
         const saleTxDate = resolveSaleTxDateYmd(sale);
         const fullDescription = formatPosCashFlowDescription({
           saleNumber:
@@ -5930,41 +5044,29 @@ export async function syncPosCashSalesToCashFlow(): Promise<SyncPosCashSalesResu
           memberName: member?.nama ?? null,
           amount: paidCash,
         });
-        let insRes: any = await cfTable.insert({
-          direction: 'in',
+        return {
+          direction: 'in' as const,
           category: 'penjualan_tunai',
           amount: paidCash,
-          reference_id: sale.id,
+          reference_id: String(sale.id),
           description: fullDescription,
           transaction_date: saleTxDate,
           created_at: sale?.created_at || new Date().toISOString(),
-        });
-        if (insRes?.error && isPostgrestColumnError(insRes.error)) {
-          insRes = await cfTable.insert({
-            direction: 'in',
-            category: 'penjualan_tunai',
-            amount: paidCash,
-            reference_id: sale.id,
-            description: fullDescription,
-            created_at: sale?.created_at || new Date().toISOString(),
-          });
-        }
-        if (insRes?.error && isPostgrestColumnError(insRes.error)) {
-          insRes = await cfTable.insert({
-            direction: 'in',
-            category: 'penjualan_tunai',
-            amount: paidCash,
-            reference_id: sale.id,
-            created_at: sale?.created_at || new Date().toISOString(),
-          });
-        }
-        if (!insRes?.error) {
-          insertedCount += 1;
-        }
-      }
-    }
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
-    return { insertedCount, updatedCount, skippedCount };
+    const repairRes = await applyCashFlowRepairs({
+      source: 'sync_pos_cash_sales',
+      updates,
+      inserts,
+    });
+
+    return {
+      insertedCount: Number(repairRes?.insertedCount ?? inserts.length),
+      updatedCount: Number(repairRes?.updatedCount ?? updates.length),
+      skippedCount,
+    };
   } catch (err) {
     console.warn('Warning syncPosCashSalesToCashFlow:', err);
     return emptyResult;
@@ -5999,36 +5101,13 @@ export async function enrichPosCashFlowDescriptions<
   if (targetRows.length === 0) return rows;
 
   try {
-    const saleIds = Array.from(
-      new Set(
-        targetRows
-          .map((r) => r.reference_id || r.id)
-          .filter((id): id is string => Boolean(id))
-      )
-    );
-
-    const saleRows =
-      saleIds.length > 0
-        ? await safeFetchByIds<any>(
-            'sales',
-            'id, sale_number, member_id, paid_cash, total_amount',
-            saleIds
-          )
-        : [];
+    const dataset = await fetchAuditDataset(['sales', 'anggota']);
     const saleMap = new Map<string, any>();
-    for (const s of saleRows) {
+    for (const s of dataset.sales || []) {
       if (s?.id) saleMap.set(String(s.id), s);
     }
-
-    const memberIds = Array.from(
-      new Set(saleRows.map((s: any) => String(s?.member_id || '')).filter(Boolean))
-    );
-    const memberRows =
-      memberIds.length > 0
-        ? await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds)
-        : [];
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
     }
 
@@ -6073,47 +5152,6 @@ export async function enrichPosCashFlowDescriptions<
 let activeClearanceDedupePromise: Promise<DeduplicateClearanceCashFlowResult> | null = null;
 let activeClearanceSyncPromise: Promise<SyncResignedMemberClearanceResult> | null = null;
 
-async function deleteCashFlowRowsByIds(ids: string[]): Promise<string[]> {
-  const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  if (uniqueIds.length === 0) return [];
-
-  const cfTable: any = supabase?.from?.('cash_flow');
-  if (!cfTable || typeof cfTable.delete !== 'function') {
-    return [];
-  }
-
-  const deletedIds: string[] = [];
-  for (let i = 0; i < uniqueIds.length; i += 200) {
-    const chunk = uniqueIds.slice(i, i + 200);
-    try {
-      const delQ: any = cfTable.delete();
-      if (delQ && typeof delQ.in === 'function') {
-        const delRes: any = await delQ.in('id', chunk);
-        if (!delRes?.error) {
-          deletedIds.push(...chunk);
-        } else {
-          console.warn('Warning deleteCashFlowRowsByIds (.in):', delRes.error);
-        }
-      } else if (delQ && typeof delQ.eq === 'function') {
-        for (let j = 0; j < chunk.length; j += 1) {
-          const delId = chunk[j];
-          const targetQ: any = j === 0 ? delQ : cfTable.delete();
-          const delRes: any = await targetQ.eq('id', delId);
-          if (!delRes?.error) {
-            deletedIds.push(delId);
-          } else {
-            console.warn('Warning deleteCashFlowRowsByIds (.eq):', delRes.error);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('Warning deleteCashFlowRowsByIds:', err);
-    }
-  }
-
-  return deletedIds;
-}
-
 async function runDeduplicateClearanceCashFlow(
   prefetchedRows?: any[]
 ): Promise<DeduplicateClearanceCashFlowResult> {
@@ -6124,28 +5162,12 @@ async function runDeduplicateClearanceCashFlow(
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
     let rows: any[];
     if (Array.isArray(prefetchedRows)) {
       rows = prefetchedRows;
     } else {
-      let cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, category, direction, amount, reference_id, description, created_at'
-      );
-      if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-        cfRes = await safeFetchAllPaged<any>(
-          'cash_flow',
-          'id, category, direction, amount, reference_id, created_at'
-        );
-      }
-      if (cfRes.error) {
-        return emptyResult;
-      }
-      rows = cfRes.data || [];
+      const dataset = await fetchAuditDataset(['cash_flow']);
+      rows = dataset.cash_flow || [];
     }
 
     const { kept, duplicates } = partitionDuplicateClearanceRows(rows);
@@ -6161,9 +5183,14 @@ async function runDeduplicateClearanceCashFlow(
       };
     }
 
-    const deletedIds = await deleteCashFlowRowsByIds(duplicateIds);
+    const repairRes = await applyCashFlowRepairs({
+      source: 'deduplicate_clearance',
+      deletes: duplicateIds,
+    });
+    const deletedIds = repairRes?.deletedIds ?? duplicateIds;
+
     return {
-      deletedCount: deletedIds.length,
+      deletedCount: Number(repairRes?.deletedCount ?? deletedIds.length),
       keptCount: kept.length,
       deletedIds,
     };
@@ -6174,7 +5201,7 @@ async function runDeduplicateClearanceCashFlow(
 }
 
 /**
- * Menghapus baris duplikat `public.cash_flow` berkategori `KLIRING_ANGGOTA_KELUAR`
+ * Menghapus baris duplikat `cash_flow` berkategori `KLIRING_ANGGOTA_KELUAR`
  * berdasarkan `reference_id` atau NRP anggota, menyisakan tepat 1 baris kanonik
  * paling awal (`created_at ASC, id ASC`). Dilengkapi singleton in-flight lock.
  */
@@ -6218,48 +5245,42 @@ async function runSyncResignedMemberClearanceToCashFlow(): Promise<SyncResignedM
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    let hasDescriptionCol = true;
-    let cfRes = await safeFetchAllPaged<any>(
+    const dataset = await fetchAuditDataset([
       'cash_flow',
-      'id, category, direction, amount, reference_id, description, created_at'
-    );
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      hasDescriptionCol = false;
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, category, direction, amount, reference_id, created_at'
-      );
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
+      'anggota',
+      'member_clearance_logs',
+      'member_deposits',
+      'deposit_types',
+      'loans',
+      'deposit_transactions',
+      'loan_repayments',
+    ]);
 
-    const dedupeRes = await runDeduplicateClearanceCashFlow(cfRes.data || []);
-    const deletedIdSet = new Set(dedupeRes.deletedIds);
-    const survivingCfRows = (cfRes.data || []).filter(
+    const cfRows = dataset.cash_flow || [];
+    const { duplicates } = partitionDuplicateClearanceRows(cfRows);
+    const duplicateIds = duplicates
+      .map((r: any) => String(r?.id || '').trim())
+      .filter(Boolean);
+    const deletedIdSet = new Set(duplicateIds);
+    const survivingCfRows = cfRows.filter(
       (r: any) => !deletedIdSet.has(String(r?.id || '').trim())
     );
 
-    const anggotaRes = await safeFetchAllAnggotaForClearance();
-    if (anggotaRes.error) {
-      return {
-        ...emptyResult,
-        deletedCount: dedupeRes.deletedCount,
-      };
-    }
-
-    const resignedMembers = (anggotaRes.data || []).filter(
+    const resignedMembers = (dataset.anggota || []).filter(
       (m: any) => m?.id && isResignedMemberRecord(m)
     );
     if (resignedMembers.length === 0) {
-      return {
-        ...emptyResult,
-        deletedCount: dedupeRes.deletedCount,
-      };
+      if (duplicateIds.length > 0) {
+        const dedupeRes = await applyCashFlowRepairs({
+          source: 'sync_resigned_clearance_dedupe',
+          deletes: duplicateIds,
+        });
+        return {
+          ...emptyResult,
+          deletedCount: Number(dedupeRes?.deletedCount ?? duplicateIds.length),
+        };
+      }
+      return emptyResult;
     }
 
     const existingClearanceRows = survivingCfRows
@@ -6305,12 +5326,10 @@ async function runSyncResignedMemberClearanceToCashFlow(): Promise<SyncResignedM
     };
 
     const rowsToUpdate: Array<{ cfRow: any; member: any }> = [];
-    if (hasDescriptionCol) {
-      for (const m of resignedMembers) {
-        const cfRow = findExistingClearanceForMember(m);
-        if (cfRow?.id && isBlankOrDashDescription(cfRow?.description)) {
-          rowsToUpdate.push({ cfRow, member: m });
-        }
+    for (const m of resignedMembers) {
+      const cfRow = findExistingClearanceForMember(m);
+      if (cfRow?.id && isBlankOrDashDescription(cfRow?.description)) {
+        rowsToUpdate.push({ cfRow, member: m });
       }
     }
 
@@ -6319,12 +5338,16 @@ async function runSyncResignedMemberClearanceToCashFlow(): Promise<SyncResignedM
     );
 
     const skippedAlreadySynced = resignedMembers.length - missingMembers.length;
-    if (missingMembers.length === 0 && rowsToUpdate.length === 0) {
+    if (
+      missingMembers.length === 0 &&
+      rowsToUpdate.length === 0 &&
+      duplicateIds.length === 0
+    ) {
       return {
         insertedCount: 0,
         updatedCount: 0,
         skippedCount: skippedAlreadySynced,
-        deletedCount: dedupeRes.deletedCount,
+        deletedCount: 0,
       };
     }
 
@@ -6334,109 +5357,104 @@ async function runSyncResignedMemberClearanceToCashFlow(): Promise<SyncResignedM
         ...rowsToUpdate.map((entry) => String(entry.member.id)),
       ])
     );
+    const ctx = buildMemberClearanceContextFromDataset(targetMemberIds, dataset);
 
-    const ctx = await fetchMemberClearanceContext(targetMemberIds);
-    const cfTable: any = supabase.from('cash_flow');
-
-    let insertedCount = 0;
-    let updatedCount = 0;
     let skippedZeroOrDupCount = skippedAlreadySynced;
+    const updates = rowsToUpdate.map(({ cfRow, member }) => {
+      const settlement = computeMemberSettlementFromContext(String(member.id), member, ctx);
+      const fullDesc = formatMemberClearanceCashFlowDescription({
+        memberNrp: member?.nrp ?? null,
+        memberName: member?.nama ?? null,
+        totalSavings: settlement.totalSavings,
+        totalDebtOffset: settlement.totalDebtOffset,
+        netSettlement:
+          settlement.netSettlement !== 0
+            ? settlement.netSettlement
+            : cfRow?.direction === 'out'
+            ? Math.round(Number(cfRow?.amount || 0))
+            : -Math.round(Number(cfRow?.amount || 0)),
+      });
+      return {
+        id: String(cfRow.id),
+        description: fullDesc,
+      };
+    });
 
-    if (cfTable && typeof cfTable.update === 'function') {
-      for (const { cfRow, member } of rowsToUpdate) {
-        const settlement = computeMemberSettlementFromContext(
-          String(member.id),
-          member,
-          ctx
-        );
-        const fullDesc = formatMemberClearanceCashFlowDescription({
-          memberNrp: member?.nrp ?? null,
-          memberName: member?.nama ?? null,
-          totalSavings: settlement.totalSavings,
-          totalDebtOffset: settlement.totalDebtOffset,
-          netSettlement:
-            settlement.netSettlement !== 0
-              ? settlement.netSettlement
-              : cfRow?.direction === 'out'
-              ? Math.round(Number(cfRow?.amount || 0))
-              : -Math.round(Number(cfRow?.amount || 0)),
-        });
+    const inserts: Array<{
+      direction: 'in' | 'out';
+      category: string;
+      amount: number;
+      reference_id: string;
+      description: string;
+      created_at: string;
+    }> = [];
 
-        const updQ: any = cfTable.update({ description: fullDesc });
-        if (updQ && typeof updQ.eq === 'function') {
-          const updRes: any = await updQ.eq('id', cfRow.id);
-          if (!updRes?.error) {
-            updatedCount += 1;
-          }
-        }
+    for (const member of missingMembers) {
+      const memberId = String(member.id);
+      const memberLogs = ctx.logsByMember.get(memberId) || [];
+      const hasLogRefAlready = memberLogs.some(
+        (l: any) => l?.id && existingClearanceByRef.has(String(l.id))
+      );
+      if (hasLogRefAlready || findExistingClearanceForMember(member)) {
+        skippedZeroOrDupCount += 1;
+        continue;
       }
+
+      const settlement = computeMemberSettlementFromContext(memberId, member, ctx);
+      if (settlement.netSettlement === 0) {
+        skippedZeroOrDupCount += 1;
+        continue;
+      }
+
+      const direction: 'in' | 'out' = settlement.netSettlement > 0 ? 'out' : 'in';
+      const amount = Math.round(Math.abs(settlement.netSettlement));
+      const fullDesc = formatMemberClearanceCashFlowDescription({
+        memberNrp: member?.nrp ?? null,
+        memberName: member?.nama ?? null,
+        totalSavings: settlement.totalSavings,
+        totalDebtOffset: settlement.totalDebtOffset,
+        netSettlement: settlement.netSettlement,
+      });
+
+      inserts.push({
+        direction,
+        category: MEMBER_CLEARANCE_CATEGORY,
+        amount,
+        reference_id: memberId,
+        description: fullDesc,
+        created_at: settlement.clearanceTimestamp,
+      });
+
+      const insertedRow = {
+        reference_id: memberId,
+        category: MEMBER_CLEARANCE_CATEGORY,
+        description: fullDesc,
+      };
+      existingClearanceRows.push(insertedRow);
+      registerClearanceRow(insertedRow);
     }
 
-    if (cfTable && typeof cfTable.insert === 'function' && missingMembers.length > 0) {
-      for (const member of missingMembers) {
-        const memberId = String(member.id);
-        const memberLogs = ctx.logsByMember.get(memberId) || [];
-        const hasLogRefAlready = memberLogs.some(
-          (l: any) => l?.id && existingClearanceByRef.has(String(l.id))
-        );
-        if (hasLogRefAlready || findExistingClearanceForMember(member)) {
-          skippedZeroOrDupCount += 1;
-          continue;
-        }
-
-        const settlement = computeMemberSettlementFromContext(memberId, member, ctx);
-        if (settlement.netSettlement === 0) {
-          skippedZeroOrDupCount += 1;
-          continue;
-        }
-
-        const direction = settlement.netSettlement > 0 ? 'out' : 'in';
-        const amount = Math.round(Math.abs(settlement.netSettlement));
-        const fullDesc = formatMemberClearanceCashFlowDescription({
-          memberNrp: member?.nrp ?? null,
-          memberName: member?.nama ?? null,
-          totalSavings: settlement.totalSavings,
-          totalDebtOffset: settlement.totalDebtOffset,
-          netSettlement: settlement.netSettlement,
-        });
-
-        let insRes: any = await cfTable.insert({
-          direction,
-          category: MEMBER_CLEARANCE_CATEGORY,
-          amount,
-          reference_id: memberId,
-          description: fullDesc,
-          created_at: settlement.clearanceTimestamp,
-        });
-
-        if (insRes?.error && isPostgrestColumnError(insRes.error)) {
-          insRes = await cfTable.insert({
-            direction,
-            category: MEMBER_CLEARANCE_CATEGORY,
-            amount,
-            reference_id: memberId,
-            created_at: settlement.clearanceTimestamp,
-          });
-        }
-
-        if (!insRes?.error) {
-          insertedCount += 1;
-          const insertedRow = {
-            reference_id: memberId,
-            category: MEMBER_CLEARANCE_CATEGORY,
-            description: fullDesc,
-          };
-          existingClearanceRows.push(insertedRow);
-          registerClearanceRow(insertedRow);
-        }
-      }
+    if (duplicateIds.length === 0 && updates.length === 0 && inserts.length === 0) {
+      return {
+        insertedCount: 0,
+        updatedCount: 0,
+        skippedCount: skippedZeroOrDupCount,
+        deletedCount: 0,
+      };
     }
+
+    const repairRes = await applyCashFlowRepairs({
+      source: 'sync_resigned_clearance',
+      deletes: duplicateIds,
+      updates,
+      inserts,
+    });
 
     return {
-      insertedCount,
-      updatedCount,
+      insertedCount: Number(repairRes?.insertedCount ?? inserts.length),
+      updatedCount: Number(repairRes?.updatedCount ?? updates.length),
       skippedCount: skippedZeroOrDupCount,
-      deletedCount: dedupeRes.deletedCount,
+      deletedCount: Number(repairRes?.deletedCount ?? duplicateIds.length),
     };
   } catch (err) {
     console.warn('Warning syncResignedMemberClearanceToCashFlow:', err);
@@ -6446,9 +5464,7 @@ async function runSyncResignedMemberClearanceToCashFlow(): Promise<SyncResignedM
 
 /**
  * Menyinkronkan (backfill idempoten) pencairan/kliring simpanan anggota berstatus `RESIGNED`
- * ke `public.cash_flow` (`category = 'KLIRING_ANGGOTA_KELUAR'`) beserta deskripsi rincian
- * hak simpanan, potongan utang, dan kas bersih yang dibayarkan.
- * Menggunakan singleton in-flight mutex lock untuk mencegah eksekusi paralel (misal React StrictMode).
+ * ke `cash_flow` (`category = 'KLIRING_ANGGOTA_KELUAR'`).
  */
 export async function syncResignedMemberClearanceToCashFlow(): Promise<SyncResignedMemberClearanceResult> {
   if (activeClearanceSyncPromise) {
@@ -6498,19 +5514,26 @@ export async function enrichMemberClearanceCashFlowDescriptions<
     );
     if (refIds.length === 0) return rows;
 
-    const memberRows = await safeFetchByIds<any>(
+    const dataset = await fetchAuditDataset([
       'anggota',
-      'id, nrp, nama, tanggal_lahir, status, membership_status, updated_at',
-      refIds,
-      'id, nrp, nama, status'
-    );
+      'member_clearance_logs',
+      'member_deposits',
+      'deposit_types',
+      'loans',
+      'deposit_transactions',
+      'loan_repayments',
+    ]);
+
+    const refIdSet = new Set(refIds);
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
-      if (m?.id) memberMap.set(String(m.id), m);
+    for (const m of dataset.anggota || []) {
+      if (m?.id && refIdSet.has(String(m.id))) {
+        memberMap.set(String(m.id), m);
+      }
     }
 
     const memberIds = Array.from(memberMap.keys());
-    const ctx = await fetchMemberClearanceContext(memberIds);
+    const ctx = buildMemberClearanceContextFromDataset(memberIds, dataset);
 
     return rows.map((row) => {
       if (!needsEnrichment(row)) return row;
@@ -6569,380 +5592,18 @@ async function runEnrichMemberDepositCashFlowDescriptions(): Promise<EnrichMembe
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    const cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, created_at, description, category, direction, amount, reference_id'
+    const res = await apiFetch<EnrichMemberDepositDescriptionsResult>(
+      '/api/cash-flow/audit',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'enrich_member_deposit_descriptions' }),
+      }
     );
-    if (cfRes.error) {
-      return emptyResult;
-    }
-
-    const memberDepositRows = (cfRes.data || []).filter((r: any) =>
-      isMemberDepositBatchCategory(r?.category)
-    );
-    const targetRows = memberDepositRows.filter(
-      (r: any) => r?.id && !hasMemberDepositTypeComponents(r?.description)
-    );
-    let skippedCount = memberDepositRows.length - targetRows.length;
-
-    if (targetRows.length === 0) {
-      return { updatedCount: 0, skippedCount, resolvedDescriptions: {} };
-    }
-
-    const rowMeta = targetRows.map((cfRow: any) => ({
-      cfRow,
-      cfId: String(cfRow.id),
-      receiptCode: extractReceiptCodeFromCashFlow(cfRow?.reference_id, cfRow?.description),
-      rawRefId: String(cfRow?.reference_id || '').trim(),
-      memberNrpHint: extractMemberNrpFromDepositDescription(cfRow?.description),
-      cfAmount: Math.round(Number(cfRow?.amount || 0)),
-      matchedTxs: [] as any[],
-      matchedLoanRepayments: [] as any[],
-      resolvedMember: null as any | null,
-    }));
-
-    const uniqueReceiptCodes = Array.from(
-      new Set(
-        rowMeta
-          .map((entry) => entry.receiptCode)
-          .filter((code): code is string => Boolean(code))
-      )
-    );
-
-    const txByRef =
-      uniqueReceiptCodes.length > 0
-        ? await safeFetchByColumnIn<any>(
-            'deposit_transactions',
-            DEPOSIT_TX_FULL_COLS,
-            'reference_no',
-            uniqueReceiptCodes,
-            DEPOSIT_TX_NO_DATE_COLS
-          )
-        : [];
-    const validDepositTxsByRef = txByRef.filter(
-      (tx: any) => !tx?.transaction_type || tx.transaction_type === 'deposit'
-    );
-
-    for (const entry of rowMeta) {
-      if (entry.receiptCode) {
-        entry.matchedTxs = validDepositTxsByRef.filter((tx: any) =>
-          depositTxMatchesReceipt(tx, entry.receiptCode!)
-        );
-      }
-    }
-
-    const needsFullTxScan = rowMeta.some((entry) => {
-      const sum = entry.matchedTxs.reduce(
-        (s, t) => s + Math.round(Number(t?.amount || 0)),
-        0
-      );
-      return entry.matchedTxs.length === 0 || (entry.cfAmount > 0 && sum < entry.cfAmount);
-    });
-
-    if (needsFullTxScan) {
-      const allTxs = await fetchAllDepositTransactionsResilient();
-      const depositTxsAll = allTxs.filter(
-        (row: any) => !row?.transaction_type || row.transaction_type === 'deposit'
-      );
-
-      for (const entry of rowMeta) {
-        if (!entry.receiptCode) continue;
-        const sum = entry.matchedTxs.reduce(
-          (s, t) => s + Math.round(Number(t?.amount || 0)),
-          0
-        );
-        if (entry.matchedTxs.length === 0 || (entry.cfAmount > 0 && sum < entry.cfAmount)) {
-          const scanned = depositTxsAll.filter((tx: any) =>
-            depositTxMatchesReceipt(tx, entry.receiptCode!)
-          );
-          if (scanned.length > entry.matchedTxs.length) {
-            entry.matchedTxs = scanned;
-          }
-        }
-      }
-
-      for (const entry of rowMeta) {
-        if (entry.matchedTxs.length > 0) continue;
-        if (!entry.rawRefId || !UUID_REGEX.test(entry.rawRefId)) continue;
-        const txById = depositTxsAll.find(
-          (tx: any) => String(tx?.id || '') === entry.rawRefId
-        );
-        if (txById) {
-          const txRef = String(txById?.reference_no || '').trim().toUpperCase();
-          if (txRef) {
-            const batchMatches = depositTxsAll.filter((row: any) =>
-              depositTxMatchesReceipt(row, txRef)
-            );
-            entry.matchedTxs = batchMatches.length > 0 ? batchMatches : [txById];
-          } else {
-            entry.matchedTxs = [txById];
-          }
-        }
-      }
-
-      const entriesNeedingMemberFallback = rowMeta.filter(
-        (entry) =>
-          entry.matchedTxs.length === 0 &&
-          (Boolean(entry.memberNrpHint) ||
-            (Boolean(entry.rawRefId) && UUID_REGEX.test(entry.rawRefId)))
-      );
-
-      if (entriesNeedingMemberFallback.length > 0) {
-        const [allMembersRes, allMdsRes] = await Promise.all([
-          safeFetchAllPaged<any>('anggota', 'id, nrp, nama'),
-          safeFetchAllPaged<any>('member_deposits', 'id, member_id, deposit_type_id'),
-        ]);
-        const allMembers = allMembersRes.data || [];
-        const allMds = allMdsRes.data || [];
-
-        for (const entry of entriesNeedingMemberFallback) {
-          let resolvedMember: any = null;
-          if (entry.rawRefId && UUID_REGEX.test(entry.rawRefId)) {
-            resolvedMember =
-              allMembers.find((m: any) => String(m?.id || '') === entry.rawRefId) ?? null;
-          }
-          if (!resolvedMember && entry.memberNrpHint) {
-            const cleanHint = stripResignedNrpPrefix(entry.memberNrpHint);
-            resolvedMember =
-              allMembers.find(
-                (m: any) => stripResignedNrpPrefix(m?.nrp) === cleanHint
-              ) ?? null;
-          }
-          if (!resolvedMember?.id) continue;
-          entry.resolvedMember = resolvedMember;
-
-          const memberMdIds = new Set(
-            allMds
-              .filter((md: any) => String(md?.member_id || '') === String(resolvedMember.id))
-              .map((md: any) => String(md.id))
-              .filter(Boolean)
-          );
-          if (memberMdIds.size === 0) continue;
-
-          const cfDateCandidates = getDateCandidates(entry.cfRow?.created_at);
-          const sameDayMemberTxs = depositTxsAll.filter((row: any) => {
-            if (!memberMdIds.has(String(row?.member_deposit_id || ''))) return false;
-            if (isOpeningDepositTransaction(row)) return false;
-            const descLower = String(row?.description || '').toLowerCase();
-            if (descLower.includes('saldo awal')) return false;
-
-            if (cfDateCandidates.length === 0) return true;
-            const txDateCandidates = getDateCandidates(
-              row?.transaction_date || row?.created_at
-            );
-            return hasCommonDate(cfDateCandidates, txDateCandidates);
-          });
-
-          entry.matchedTxs = selectBestMatchedDepositRowsForAmount(
-            sameDayMemberTxs,
-            entry.cfAmount,
-            String(entry.cfRow?.created_at || '')
-          );
-        }
-      }
-    }
-
-    const needsLoanRepayments = rowMeta.some((entry) => {
-      if (!entry.receiptCode) return false;
-      const sum = entry.matchedTxs.reduce(
-        (s, t) => s + Math.round(Number(t?.amount || 0)),
-        0
-      );
-      return entry.matchedTxs.length === 0 || (entry.cfAmount > 0 && sum < entry.cfAmount);
-    });
-
-    if (needsLoanRepayments) {
-      const allRepayments = await fetchAllLoanRepaymentsResilient();
-      for (const entry of rowMeta) {
-        if (!entry.receiptCode) continue;
-        const sum = entry.matchedTxs.reduce(
-          (s, t) => s + Math.round(Number(t?.amount || 0)),
-          0
-        );
-        if (entry.matchedTxs.length === 0 || (entry.cfAmount > 0 && sum < entry.cfAmount)) {
-          entry.matchedLoanRepayments = allRepayments.filter((rep: any) =>
-            loanRepaymentMatchesReceipt(rep, entry.receiptCode!)
-          );
-        }
-      }
-    }
-
-    const mdIds = Array.from(
-      new Set(
-        rowMeta
-          .flatMap((entry) => entry.matchedTxs)
-          .map((tx: any) => String(tx?.member_deposit_id || ''))
-          .filter(Boolean)
-      )
-    );
-    const mdRows =
-      mdIds.length > 0
-        ? await safeFetchByIds<any>('member_deposits', 'id, member_id, deposit_type_id', mdIds)
-        : [];
-    const mdMap = new Map<string, any>();
-    for (const md of mdRows) {
-      if (md?.id) mdMap.set(String(md.id), md);
-    }
-
-    const dtIds = Array.from(
-      new Set(
-        [
-          ...mdRows.map((md: any) => String(md?.deposit_type_id || '')),
-          ...rowMeta
-            .flatMap((entry) => entry.matchedTxs)
-            .map((tx: any) => String(tx?.deposit_type_id || '')),
-        ].filter(Boolean)
-      )
-    );
-
-    const blankMemberIds = Array.from(
-      new Set(
-        rowMeta
-          .filter((entry) => isBlankOrDashDescription(entry.cfRow?.description))
-          .flatMap((entry) => {
-            const ids: string[] = [];
-            if (entry.resolvedMember?.id) ids.push(String(entry.resolvedMember.id));
-            for (const tx of entry.matchedTxs) {
-              const md = tx?.member_deposit_id
-                ? mdMap.get(String(tx.member_deposit_id))
-                : undefined;
-              if (md?.member_id) ids.push(String(md.member_id));
-            }
-            return ids;
-          })
-          .filter(Boolean)
-      )
-    );
-
-    const [dtRows, blankMemberRows] = await Promise.all([
-      dtIds.length > 0
-        ? safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds)
-        : Promise.resolve([]),
-      blankMemberIds.length > 0
-        ? safeFetchByIds<any>('anggota', 'id, nrp, nama', blankMemberIds)
-        : Promise.resolve([]),
-    ]);
-
-    const dtMap = new Map<string, any>();
-    for (const dt of dtRows) {
-      if (dt?.id) dtMap.set(String(dt.id), dt);
-    }
-    const blankMemberMap = new Map<string, any>();
-    for (const m of blankMemberRows) {
-      if (m?.id) blankMemberMap.set(String(m.id), m);
-    }
-
-    let updatedCount = 0;
-    const resolvedDescriptions: Record<string, string> = {};
-    const cfTable: any = supabase?.from?.('cash_flow');
-
-    for (const entry of rowMeta) {
-      const componentSources: Array<{
-        code?: string | null;
-        name?: string | null;
-        category?: string | null;
-      }> = [];
-
-      for (const tx of entry.matchedTxs) {
-        const md = tx?.member_deposit_id
-          ? mdMap.get(String(tx.member_deposit_id))
-          : undefined;
-        const dt =
-          tx?.deposit_types ||
-          md?.deposit_types ||
-          (md?.deposit_type_id ? dtMap.get(String(md.deposit_type_id)) : undefined) ||
-          (tx?.deposit_type_id ? dtMap.get(String(tx.deposit_type_id)) : undefined);
-        componentSources.push({
-          code: dt?.code ?? null,
-          name:
-            dt?.name ??
-            (tx?.description && String(tx.description).trim() !== '-'
-              ? String(tx.description)
-              : null),
-        });
-      }
-
-      if (entry.matchedLoanRepayments.length > 0) {
-        componentSources.push({
-          code: 'PINJAMAN',
-          name: 'Angsuran Pinjaman',
-          category: 'loan',
-        });
-      }
-
-      const typeSummary = buildMemberDepositTypeSummary(componentSources);
-      if (!typeSummary) {
-        skippedCount += 1;
-        continue;
-      }
-
-      let fallbackMeta:
-        | {
-            memberName?: string | null;
-            memberNrp?: string | null;
-            paymentMethodLabel?: string | null;
-            receiptNo?: string | null;
-          }
-        | undefined;
-
-      if (isBlankOrDashDescription(entry.cfRow?.description)) {
-        const firstTx = entry.matchedTxs[0];
-        const firstMd = firstTx?.member_deposit_id
-          ? mdMap.get(String(firstTx.member_deposit_id))
-          : undefined;
-        const memberObj =
-          entry.resolvedMember ||
-          (firstMd?.member_id ? blankMemberMap.get(String(firstMd.member_id)) : undefined);
-        const rawPayMethod = String(
-          firstTx?.payment_method ||
-            entry.matchedLoanRepayments[0]?.payment_method ||
-            ''
-        )
-          .trim()
-          .toLowerCase();
-        fallbackMeta = {
-          memberName: memberObj?.nama ?? null,
-          memberNrp: memberObj?.nrp ? stripResignedNrpPrefix(memberObj.nrp) : null,
-          paymentMethodLabel:
-            rawPayMethod === 'transfer_bank'
-              ? 'Transfer Bank'
-              : rawPayMethod === 'tunai'
-              ? 'Tunai'
-              : null,
-          receiptNo: entry.receiptCode,
-        };
-      }
-
-      const origDesc = String(entry.cfRow?.description || '').trim();
-      const newDescription = injectDepositTypesIntoMemberDepositDescription(
-        entry.cfRow?.description,
-        typeSummary,
-        fallbackMeta
-      );
-
-      if (!newDescription || newDescription === origDesc) {
-        skippedCount += 1;
-        continue;
-      }
-
-      resolvedDescriptions[entry.cfId] = newDescription;
-
-      if (cfTable && typeof cfTable.update === 'function') {
-        const updQ: any = cfTable.update({ description: newDescription });
-        if (updQ && typeof updQ.eq === 'function') {
-          const updRes: any = await updQ.eq('id', entry.cfRow.id);
-          if (!updRes?.error) {
-            updatedCount += 1;
-          }
-        }
-      }
-    }
-
-    return { updatedCount, skippedCount, resolvedDescriptions };
+    return {
+      updatedCount: Number(res?.updatedCount ?? 0),
+      skippedCount: Number(res?.skippedCount ?? 0),
+      resolvedDescriptions: res?.resolvedDescriptions ?? {},
+    };
   } catch (err) {
     console.warn('Warning enrichMemberDepositCashFlowDescriptions:', err);
     return emptyResult;
@@ -6950,7 +5611,7 @@ async function runEnrichMemberDepositCashFlowDescriptions(): Promise<EnrichMembe
 }
 
 /**
- * Memperbarui kolom `description` pada baris `public.cash_flow` berkategori `SETORAN_ANGGOTA`
+ * Memperbarui kolom `description` pada baris `cash_flow` berkategori `SETORAN_ANGGOTA`
  * yang belum mencantumkan komponen jenis simpanan berdasarkan rincian `deposit_transactions`
  * dan `loan_repayments` terkait nomor kwitansi (`KW-SETOR-...`). Idempoten & aman dijalankan berulang.
  */
@@ -6973,40 +5634,25 @@ let activeMatrixDepositSyncPromise: Promise<SyncMatrixDepositsToCashFlowResult> 
 
 async function resolveRawSavingsCutOffDateForMatrixSync(): Promise<string> {
   try {
-    const ssTable: any = supabase?.from?.('system_settings');
-    if (!ssTable || typeof ssTable.select !== 'function') {
-      return DEFAULT_MATRIX_SYNC_CUTOFF_DATE;
-    }
-
     const extractCutOff = (raw: unknown): string | null => {
       if (typeof raw !== 'string') return null;
       const trimmed = raw.trim().slice(0, 10);
       return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
     };
 
-    const query: any = ssTable.select('key, value');
-    if (query && typeof query.eq === 'function') {
-      const eqQ = query.eq('key', 'initial_savings_effective_date');
-      const res =
-        typeof eqQ?.maybeSingle === 'function'
-          ? await eqQ.maybeSingle()
-          : typeof eqQ?.single === 'function'
-          ? await eqQ.single()
-          : await eqQ;
-      const rowData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-      return extractCutOff(rowData?.value ? String(rowData.value) : null) || DEFAULT_MATRIX_SYNC_CUTOFF_DATE;
-    }
+    const res = await apiFetch<{
+      key?: string;
+      value?: string | null;
+      setting?: { key?: string; value?: string | null } | null;
+    }>('/api/system-settings?key=initial_savings_effective_date');
 
-    if (query && typeof query.then === 'function') {
-      const res = await query;
-      const rows = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
-      const found = rows.find((r: any) => r?.key === 'initial_savings_effective_date');
-      return extractCutOff(found?.value ? String(found.value) : null) || DEFAULT_MATRIX_SYNC_CUTOFF_DATE;
-    }
+    return (
+      extractCutOff(res?.value ?? res?.setting?.value ?? null) ||
+      DEFAULT_MATRIX_SYNC_CUTOFF_DATE
+    );
   } catch {
-    // Non-blocking fallback
+    return DEFAULT_MATRIX_SYNC_CUTOFF_DATE;
   }
-  return DEFAULT_MATRIX_SYNC_CUTOFF_DATE;
 }
 
 async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCashFlowResult> {
@@ -7016,209 +5662,18 @@ async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCa
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    const actualCutOffDate = await resolveRawSavingsCutOffDateForMatrixSync();
-
-    let txRes = await safeFetchAllPaged<any>(
-      'deposit_transactions',
-      'id, member_deposit_id, transaction_type, amount, for_month, for_year, transaction_date, description, reference_no, payment_method, notes, created_at'
-    );
-    if (txRes.error && isPostgrestColumnError(txRes.error)) {
-      txRes = await safeFetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, reference_no, payment_method, notes, created_at'
-      );
-    }
-    if (txRes.error && isPostgrestColumnError(txRes.error)) {
-      txRes = await safeFetchAllPaged<any>(
-        'deposit_transactions',
-        'id, member_deposit_id, transaction_type, amount, for_month, for_year, description, created_at'
-      );
-    }
-    if (txRes.error) {
-      return emptyResult;
-    }
-
-    const candidateTxs = (txRes.data || []).filter((tx: any) => {
-      if (!tx?.id) return false;
-      if (tx?.transaction_type !== 'deposit') return false;
-      const amt = Math.round(Number(tx?.amount || 0));
-      if (amt <= 0) return false;
-
-      const fy =
-        tx?.for_year !== null && tx?.for_year !== undefined && tx?.for_year !== ''
-          ? Number(tx.for_year)
-          : NaN;
-      const fm =
-        tx?.for_month !== null && tx?.for_month !== undefined && tx?.for_month !== ''
-          ? Number(tx.for_month)
-          : NaN;
-
-      if (!Number.isInteger(fy) || fy <= 0 || !Number.isInteger(fm) || fm < 1 || fm > 12) {
-        return false;
-      }
-      if (isOpeningOrMigrationDepositDescription(tx?.description)) {
-        return false;
-      }
-      if (isOpeningDepositTransaction(tx, actualCutOffDate)) {
-        return false;
-      }
-
-      const refNoUpper = String(tx?.reference_no || '').trim().toUpperCase();
-      const notesUpper = String(tx?.notes || '').toUpperCase();
-      const descUpper = String(tx?.description || '').toUpperCase();
-      if (
-        refNoUpper.startsWith('KW-SETOR-') ||
-        notesUpper.includes('KW-SETOR-') ||
-        descUpper.includes('KW-SETOR-')
-      ) {
-        return false;
-      }
-
-      return true;
+    const cutOffDateStr = await resolveRawSavingsCutOffDateForMatrixSync();
+    const res = await apiFetch<SyncMatrixDepositsToCashFlowResult>('/api/cash-flow/audit', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'sync_matrix_deposits',
+        cutOffDateStr,
+      }),
     });
-
-    if (candidateTxs.length === 0) {
-      return emptyResult;
-    }
-
-    let cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, category, direction, reference_id, description'
-    );
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, category, direction, reference_id'
-      );
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
-
-    const existingRefIds = new Set<string>();
-    const existingBatchSetoranReceipts = new Set<string>();
-    for (const cf of cfRes.data || []) {
-      if (cf?.reference_id) {
-        existingRefIds.add(String(cf.reference_id));
-      }
-      const catNorm = String(cf?.category || '').trim().toUpperCase().replace(/\s+/g, '_');
-      if (catNorm === 'SETORAN_ANGGOTA' && typeof cf?.description === 'string') {
-        const matches = cf.description.match(/\b(?:KW-SETOR-[A-Z0-9\/-]+|KS\d{4}-\d{4,})\b/gi) || [];
-        for (const code of matches) {
-          existingBatchSetoranReceipts.add(code.toUpperCase());
-        }
-      }
-    }
-
-    const missingTxs = candidateTxs.filter((tx: any) => {
-      if (existingRefIds.has(String(tx.id))) return false;
-      const refNoUpper = String(tx?.reference_no || '').trim().toUpperCase();
-      if (refNoUpper && existingBatchSetoranReceipts.has(refNoUpper)) return false;
-      return true;
-    });
-
-    const skippedCount = candidateTxs.length - missingTxs.length;
-    if (missingTxs.length === 0) {
-      return { syncedCount: 0, skippedCount };
-    }
-
-    const mdIds = Array.from(
-      new Set(missingTxs.map((tx: any) => String(tx?.member_deposit_id || '')).filter(Boolean))
-    );
-    const mdRows = await safeFetchByIds<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id',
-      mdIds
-    );
-    const mdMap = new Map<string, any>();
-    for (const md of mdRows) {
-      if (md?.id) mdMap.set(String(md.id), md);
-    }
-
-    const memberIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.member_id || '')).filter(Boolean))
-    );
-    const dtIds = Array.from(
-      new Set(mdRows.map((md: any) => String(md?.deposit_type_id || '')).filter(Boolean))
-    );
-
-    const [memberRows, dtRows] = await Promise.all([
-      safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds),
-      safeFetchByIds<any>('deposit_types', 'id, code, name', dtIds),
-    ]);
-
-    const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
-      if (m?.id) memberMap.set(String(m.id), m);
-    }
-    const dtMap = new Map<string, any>();
-    for (const dt of dtRows) {
-      if (dt?.id) dtMap.set(String(dt.id), dt);
-    }
-
-    const cfTable: any = supabase?.from?.('cash_flow');
-    if (!cfTable || typeof cfTable.insert !== 'function') {
-      return { syncedCount: 0, skippedCount };
-    }
-
-    const cashFlowPayloads = missingTxs.map((tx: any) => {
-      const md = tx?.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
-      const member = md?.member_id ? memberMap.get(String(md.member_id)) : undefined;
-      const dt = md?.deposit_type_id ? dtMap.get(String(md.deposit_type_id)) : undefined;
-
-      const description = formatMatrixDepositCashFlowDescription({
-        depositTypeName: dt?.name || null,
-        month: Number(tx.for_month),
-        year: Number(tx.for_year),
-        memberNrp: member?.nrp || null,
-        memberName: member?.nama || null,
-        referenceNo: tx?.reference_no || null,
-      });
-
-      const transactionDate = tx?.transaction_date
-        ? String(tx.transaction_date).slice(0, 10)
-        : getEffectivePeriodDateIso(
-            Number(tx.for_year),
-            Number(tx.for_month),
-            tx?.created_at
-          );
-
-      return {
-        direction: 'in',
-        category: 'Setoran Simpanan',
-        amount: Math.round(Number(tx.amount)),
-        reference_id: tx.id,
-        description,
-        transaction_date: transactionDate,
-        created_at: tx?.created_at || new Date().toISOString(),
-      };
-    });
-
-    let syncedCount = 0;
-    const CHUNK_SIZE = 100;
-    for (let i = 0; i < cashFlowPayloads.length; i += CHUNK_SIZE) {
-      const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
-      let res: any = await cfTable.insert(chunk);
-      if (res?.error && isPostgrestColumnError(res.error)) {
-        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
-        res = await cfTable.insert(noTxDateChunk);
-        if (res?.error && isPostgrestColumnError(res.error)) {
-          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
-          res = await cfTable.insert(fallbackChunk);
-        }
-      }
-      if (res?.error) {
-        console.error('[syncMatrixDepositsToCashFlow] Insert gagal:', res.error);
-      } else {
-        syncedCount += chunk.length;
-      }
-    }
-
-    return { syncedCount, skippedCount };
+    return {
+      syncedCount: Number(res?.syncedCount ?? 0),
+      skippedCount: Number(res?.skippedCount ?? 0),
+    };
   } catch (err) {
     console.warn('Warning syncMatrixDepositsToCashFlow:', err);
     return emptyResult;
@@ -7226,9 +5681,9 @@ async function runSyncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCa
 }
 
 /**
- * Menyinkronkan (backfill idempoten) mutasi setoran matriks pada `public.deposit_transactions`
- * yang belum tercatat di `public.cash_flow`, dengan in-flight promise lock agar bebas duplikasi
- * akibat eksekusi paralel. Mengecualikan saldo awal/cut-off serta transaksi batch kasir (`KW-SETOR-...`).
+ * Menyinkronkan (backfill idempoten) mutasi setoran matriks pada `deposit_transactions`
+ * yang belum tercatat di `cash_flow`, dengan in-flight promise lock agar bebas duplikasi
+ * akibat eksekusi paralel.
  */
 export async function syncMatrixDepositsToCashFlow(): Promise<SyncMatrixDepositsToCashFlowResult> {
   if (activeMatrixDepositSyncPromise) {
@@ -7276,41 +5731,15 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
   };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    let loanRes = await safeFetchAllPaged<any>(
+    const dataset = await fetchAuditDataset([
       'loans',
-      'id, loan_number, member_id, loan_type_id, refinanced_loan_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
-    );
-    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
-      loanRes = await safeFetchAllPaged<any>(
-        'loans',
-        'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, transaction_date, created_at, notes'
-      );
-    }
-    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
-      loanRes = await safeFetchAllPaged<any>(
-        'loans',
-        'id, loan_number, member_id, loan_type_id, principal_amount, amount, cost_price, markup_amount, item_description, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, notes'
-      );
-    }
-    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
-      loanRes = await safeFetchAllPaged<any>(
-        'loans',
-        'id, loan_number, member_id, loan_type_id, principal_amount, amount, topup_settlement_amount, tenor, agreed_tenor_months, status, disbursed_at, approved_at, created_at, notes'
-      );
-    }
-    if (loanRes.error && isPostgrestColumnError(loanRes.error)) {
-      loanRes = await safeFetchAllPaged<any>('loans', '*');
-    }
-    if (loanRes.error) {
-      console.error('[syncApprovedLoansToCashFlow] Query loans gagal:', loanRes.error);
-      return emptyResult;
-    }
+      'loan_types',
+      'cash_flow',
+      'anggota',
+    ]);
 
-    const candidateLoans = (loanRes.data || []).filter((loan: any) => {
+    const allLoans = dataset.loans || [];
+    const candidateLoans = allLoans.filter((loan: any) => {
       if (!loan?.id) return false;
       const statusNorm = String(loan?.status || '').trim().toLowerCase();
       if (!ACTIVE_OR_SETTLED_LOAN_STATUSES.has(statusNorm)) return false;
@@ -7340,28 +5769,14 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
       return emptyResult;
     }
 
-    let [ltRes, cfRes] = await Promise.all([
-      safeFetchAllPaged<any>('loan_types', 'id, code, name, financing_scheme'),
-      safeFetchAllPaged<any>('cash_flow', 'id, category, direction, reference_id, description'),
-    ]);
-    if (ltRes.error && isPostgrestColumnError(ltRes.error)) {
-      ltRes = await safeFetchAllPaged<any>('loan_types', 'id, code, name');
-    }
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      cfRes = await safeFetchAllPaged<any>('cash_flow', 'id, category, direction, reference_id');
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
-
     const loanTypeMap = new Map<string, any>();
-    for (const lt of ltRes.data || []) {
+    for (const lt of dataset.loan_types || []) {
       if (lt?.id) loanTypeMap.set(String(lt.id), lt);
     }
 
     const existingOutRefIds = new Set<string>();
     const existingOutLoanNumbers = new Set<string>();
-    for (const cf of cfRes.data || []) {
+    for (const cf of dataset.cash_flow || []) {
       const dir = String(cf?.direction ?? cf?.type ?? '').trim().toLowerCase();
       if (dir !== 'out') continue;
       if (cf?.reference_id) {
@@ -7433,94 +5848,81 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
       return { syncedCount: 0, skippedCount };
     }
 
-    const memberIds = Array.from(
-      new Set(pendingToInsert.map((item) => String(item.loan?.member_id || '')).filter(Boolean))
-    );
-    const memberRows = await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds);
     const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
+    for (const m of dataset.anggota || []) {
       if (m?.id) memberMap.set(String(m.id), m);
-    }
-
-    const cfTable: any = supabase?.from?.('cash_flow');
-    if (!cfTable || typeof cfTable.insert !== 'function') {
-      return { syncedCount: 0, skippedCount };
     }
 
     const fmtRp = (val: number) => Math.round(Number(val) || 0).toLocaleString('id-ID');
     const loanNumberById = new Map<string, string>();
-    for (const l of loanRes.data || []) {
+    for (const l of allLoans) {
       if (l?.id && l?.loan_number) {
         loanNumberById.set(String(l.id), String(l.loan_number).trim());
       }
     }
 
-    const cashFlowPayloads = pendingToInsert.map(({ loan, isGoodsMarkup, finalPrincipal, outflowAmount }) => {
-      const member = loan?.member_id ? memberMap.get(String(loan.member_id)) : undefined;
-      const nrpStr = String(member?.nrp || '').trim();
-      const namaStr = String(member?.nama || '').trim();
-      const memberSegment = [nrpStr, namaStr].filter(Boolean).join(' - ') || 'Anggota';
-      const loanNumberStr = String(loan?.loan_number || '').trim();
-      const loanNumberSeg = loanNumberStr ? ` [${loanNumberStr}]` : '';
-      const tenor = Math.max(1, Math.floor(Number(loan?.agreed_tenor_months ?? loan?.tenor ?? 1)));
-      const itemDesc = String(loan?.item_description || loan?.notes || 'Barang').trim();
-      const settlementAmt = Math.max(0, Math.round(Number(loan?.topup_settlement_amount ?? 0)));
+    const cashFlowPayloads = pendingToInsert.map(
+      ({ loan, isGoodsMarkup, finalPrincipal, outflowAmount }) => {
+        const member = loan?.member_id ? memberMap.get(String(loan.member_id)) : undefined;
+        const nrpStr = String(member?.nrp || '').trim();
+        const namaStr = String(member?.nama || '').trim();
+        const memberSegment = [nrpStr, namaStr].filter(Boolean).join(' - ') || 'Anggota';
+        const loanNumberStr = String(loan?.loan_number || '').trim();
+        const loanNumberSeg = loanNumberStr ? ` [${loanNumberStr}]` : '';
+        const tenor = Math.max(
+          1,
+          Math.floor(Number(loan?.agreed_tenor_months ?? loan?.tenor ?? 1))
+        );
+        const itemDesc = String(loan?.item_description || loan?.notes || 'Barang').trim();
+        const settlementAmt = Math.max(0, Math.round(Number(loan?.topup_settlement_amount ?? 0)));
 
-      let oldLoanNumber = loan?.refinanced_loan_id
-        ? loanNumberById.get(String(loan.refinanced_loan_id)) || ''
-        : '';
-      if (!oldLoanNumber && settlementAmt > 0 && typeof loan?.notes === 'string') {
-        const noteMatch = loan.notes.match(/dipotong\s+pelunasan\s+([A-Z0-9-]+(?:\s*,\s*[A-Z0-9-]+)*)\s+sebesar/i);
-        if (noteMatch?.[1]) {
-          oldLoanNumber = noteMatch[1].trim();
-        }
-      }
-      const topupCutSegment =
-        settlementAmt > 0
-          ? oldLoanNumber
-            ? `Potong Pelunasan ${oldLoanNumber} Rp ${fmtRp(settlementAmt)}`
-            : `Potong Top-Up: Rp ${fmtRp(settlementAmt)}`
+        let oldLoanNumber = loan?.refinanced_loan_id
+          ? loanNumberById.get(String(loan.refinanced_loan_id)) || ''
           : '';
+        if (!oldLoanNumber && settlementAmt > 0 && typeof loan?.notes === 'string') {
+          const noteMatch = loan.notes.match(
+            /dipotong\s+pelunasan\s+([A-Z0-9-]+(?:\s*,\s*[A-Z0-9-]+)*)\s+sebesar/i
+          );
+          if (noteMatch?.[1]) {
+            oldLoanNumber = noteMatch[1].trim();
+          }
+        }
+        const topupCutSegment =
+          settlementAmt > 0
+            ? oldLoanNumber
+              ? `Potong Pelunasan ${oldLoanNumber} Rp ${fmtRp(settlementAmt)}`
+              : `Potong Top-Up: Rp ${fmtRp(settlementAmt)}`
+            : '';
 
-      const description = isGoodsMarkup
-        ? `Pencairan Pembiayaan Barang (${itemDesc})${loanNumberSeg} — ${memberSegment} (Modal: Rp ${fmtRp(outflowAmount)}, Akad: Rp ${fmtRp(finalPrincipal)})${topupCutSegment ? ` • ${topupCutSegment}` : ''}`
-        : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
+        const description = isGoodsMarkup
+          ? `Pencairan Pembiayaan Barang (${itemDesc})${loanNumberSeg} — ${memberSegment} (Modal: Rp ${fmtRp(outflowAmount)}, Akad: Rp ${fmtRp(finalPrincipal)})${topupCutSegment ? ` • ${topupCutSegment}` : ''}`
+          : `Pencairan Pinjaman${loanNumberSeg} — ${memberSegment} (Tenor ${tenor} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
 
-      const createdAt = resolveApprovedLoanCashFlowTimestamp(loan);
-      const txYmdMatch = String(loan?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
-      const effectiveTxDate = txYmdMatch ? txYmdMatch[1] : createdAt.slice(0, 10);
-      return {
-        direction: 'out' as const,
-        category: isGoodsMarkup ? 'pembiayaan_barang' : 'pencairan_pinjaman',
-        amount: outflowAmount,
-        reference_id: loan.id,
-        description,
-        transaction_date: effectiveTxDate,
-        created_at: createdAt,
-      };
+        const createdAt = resolveApprovedLoanCashFlowTimestamp(loan);
+        const txYmdMatch = String(loan?.transaction_date || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+        const effectiveTxDate = txYmdMatch ? txYmdMatch[1] : createdAt.slice(0, 10);
+
+        return {
+          direction: 'out' as const,
+          category: isGoodsMarkup ? 'pembiayaan_barang' : 'pencairan_pinjaman',
+          amount: outflowAmount,
+          reference_id: String(loan.id),
+          description,
+          transaction_date: effectiveTxDate,
+          created_at: createdAt,
+        };
+      }
+    );
+
+    const repairRes = await applyCashFlowRepairs({
+      source: 'sync_approved_loans',
+      inserts: cashFlowPayloads,
     });
 
-    let syncedCount = 0;
-    const CHUNK_SIZE = 100;
-    for (let i = 0; i < cashFlowPayloads.length; i += CHUNK_SIZE) {
-      const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
-      let res: any = await cfTable.insert(chunk);
-      if (res?.error && isPostgrestColumnError(res.error)) {
-        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
-        res = await cfTable.insert(noTxDateChunk);
-        if (res?.error && isPostgrestColumnError(res.error)) {
-          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
-          res = await cfTable.insert(fallbackChunk);
-        }
-      }
-      if (res?.error) {
-        console.error('[syncApprovedLoansToCashFlow] Insert gagal:', res.error);
-      } else {
-        syncedCount += chunk.length;
-      }
-    }
-
-    return { syncedCount, skippedCount };
+    return {
+      syncedCount: Number(repairRes?.insertedCount ?? cashFlowPayloads.length),
+      skippedCount,
+    };
   } catch (err) {
     console.warn('Warning syncApprovedLoansToCashFlow:', err);
     return emptyResult;
@@ -7530,7 +5932,7 @@ async function runSyncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCash
 /**
  * Menyinkronkan (backfill idempoten) pencairan pinjaman dan pembiayaan barang berstatus
  * berjalan/disetujui/lunas (pasca-cut-off, non saldo awal) yang belum memiliki entri
- * Kas Keluar di `public.cash_flow`, dengan in-flight promise lock anti-duplikasi.
+ * Kas Keluar di `cash_flow`, dengan in-flight promise lock anti-duplikasi.
  */
 export async function syncApprovedLoansToCashFlow(): Promise<SyncApprovedLoansToCashFlowResult> {
   if (activeApprovedLoanSyncPromise) {
@@ -7552,437 +5954,14 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
   const emptyResult: SyncFailedDebitsToCashFlowResult = { syncedCount: 0, skippedCount: 0 };
 
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return emptyResult;
-    }
-
-    let fdRes = await safeFetchAllPaged<any>(
-      'failed_debits',
-      'id, member_id, total_principal, total_paid, remaining_balance, status, notes, transaction_date, period_year, period_month, created_at, updated_at'
-    );
-    if (fdRes.error && isPostgrestColumnError(fdRes.error)) {
-      fdRes = await safeFetchAllPaged<any>(
-        'failed_debits',
-        'id, member_id, total_principal, total_paid, remaining_balance, status, notes, created_at, updated_at'
-      );
-    }
-    if (fdRes.error && isPostgrestColumnError(fdRes.error)) {
-      fdRes = await safeFetchAllPaged<any>(
-        'failed_debits',
-        'id, member_id, total_principal, total_paid, remaining_balance, notes, created_at'
-      );
-    }
-    if (fdRes.error) {
-      console.warn('[syncFailedDebitsToCashFlow] Query failed_debits gagal:', fdRes.error);
-      return emptyResult;
-    }
-
-    const allFailedDebits = fdRes.data || [];
-    const candidateFailedDebits = allFailedDebits.filter(
-      (fd: any) =>
-        fd?.id &&
-        (Math.round(Number(fd.total_principal || 0)) > 0 ||
-          Math.round(Number(fd.total_paid || 0)) > 0)
-    );
-    if (candidateFailedDebits.length === 0) {
-      return emptyResult;
-    }
-
-    let hasTxDateCol = true;
-    let cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, direction, category, amount, reference_id, description, transaction_date, created_at'
-    );
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      hasTxDateCol = false;
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, direction, category, amount, reference_id, description, created_at'
-      );
-    }
-    if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-      cfRes = await safeFetchAllPaged<any>(
-        'cash_flow',
-        'id, direction, category, amount, reference_id, created_at'
-      );
-    }
-    if (cfRes.error) {
-      return emptyResult;
-    }
-
-    let txRes = await safeFetchAllPaged<any>(
-      'failed_debit_transactions',
-      'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, transaction_date, period_year, period_month, description, created_at'
-    );
-    if (txRes.error && isPostgrestColumnError(txRes.error)) {
-      txRes = await safeFetchAllPaged<any>(
-        'failed_debit_transactions',
-        'id, failed_debit_id, tx_type, amount, receipt_number, tx_date, description, created_at'
-      );
-    }
-    if (txRes.error && isPostgrestColumnError(txRes.error)) {
-      txRes = await safeFetchAllPaged<any>(
-        'failed_debit_transactions',
-        'id, failed_debit_id, tx_type, amount, tx_date, description, created_at'
-      );
-    }
-
-    const extractYmd = (raw?: string | null): string => {
-      const m = String(raw || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
-      return m ? m[1] : '';
-    };
-
-    const resolveEffectiveYmd = (
-      tx: any,
-      fd: any,
-      fallbackTimestamp?: string
-    ): string => {
-      const txDirect = extractYmd(tx?.transaction_date);
-      if (txDirect) return txDirect;
-      const py = Number(tx?.period_year);
-      const pm = Number(tx?.period_month);
-      if (
-        Number.isInteger(py) &&
-        py >= 1900 &&
-        py <= 2100 &&
-        Number.isInteger(pm) &&
-        pm >= 1 &&
-        pm <= 12
-      ) {
-        return getEffectivePeriodDateIso(py, pm);
-      }
-      const txLegacy = extractYmd(tx?.tx_date);
-      if (txLegacy) return txLegacy;
-      const fdDirect = extractYmd(fd?.transaction_date);
-      if (fdDirect) return fdDirect;
-      const fdy = Number(fd?.period_year);
-      const fdm = Number(fd?.period_month);
-      if (
-        Number.isInteger(fdy) &&
-        fdy >= 1900 &&
-        fdy <= 2100 &&
-        Number.isInteger(fdm) &&
-        fdm >= 1 &&
-        fdm <= 12
-      ) {
-        return getEffectivePeriodDateIso(fdy, fdm);
-      }
-      const fb = extractYmd(fallbackTimestamp);
-      if (fb) return fb;
-      const now = new Date();
-      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    };
-
-    const outflowTxByFdId = new Map<string, any[]>();
-    const paymentTxByFdId = new Map<string, any[]>();
-    if (!txRes.error) {
-      const sortByTxDateAsc = (a: any, b: any) => {
-        const da = String(a?.transaction_date || a?.tx_date || '');
-        const db = String(b?.transaction_date || b?.tx_date || '');
-        if (da !== db) return da.localeCompare(db);
-        return String(a?.created_at || '').localeCompare(String(b?.created_at || ''));
-      };
-
-      for (const tx of txRes.data || []) {
-        const txType = String(tx?.tx_type || '').trim().toLowerCase();
-        const fdId = String(tx?.failed_debit_id || '').trim();
-        if (!fdId) continue;
-
-        if (txType === 'disbursement' || txType === 'topup') {
-          const list = outflowTxByFdId.get(fdId) || [];
-          list.push(tx);
-          outflowTxByFdId.set(fdId, list);
-        } else if (txType === 'payment') {
-          const list = paymentTxByFdId.get(fdId) || [];
-          list.push(tx);
-          paymentTxByFdId.set(fdId, list);
-        }
-      }
-      for (const [, list] of outflowTxByFdId) {
-        list.sort(sortByTxDateAsc);
-      }
-      for (const [, list] of paymentTxByFdId) {
-        list.sort(sortByTxDateAsc);
-      }
-    }
-
-    const talanganCashFlowRows = (cfRes.data || []).filter((row: any) => {
-      const catUpper = String(row?.category || '').trim().toUpperCase();
-      if (catUpper !== 'TALANGAN_GAGAL_DEBET') return false;
-      const dir = String(row?.direction ?? row?.type ?? 'out').trim().toLowerCase();
-      return dir === 'out';
+    const res = await apiFetch<SyncFailedDebitsToCashFlowResult>('/api/cash-flow/audit', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'sync_failed_debits' }),
     });
-
-    const pelunasanCashFlowRows = (cfRes.data || []).filter((row: any) => {
-      const catUpper = String(row?.category || '').trim().toUpperCase();
-      if (catUpper !== 'PELUNASAN_GAGAL_DEBET') return false;
-      const dir = String(row?.direction ?? row?.type ?? 'in').trim().toLowerCase();
-      return dir === 'in';
-    });
-
-    const memberIds = Array.from(
-      new Set(
-        candidateFailedDebits
-          .map((fd: any) => String(fd?.member_id || '').trim())
-          .filter(Boolean)
-      )
-    );
-    const memberRows = await safeFetchByIds<any>('anggota', 'id, nrp, nama', memberIds);
-    const memberMap = new Map<string, any>();
-    for (const m of memberRows) {
-      if (m?.id) memberMap.set(String(m.id), m);
-    }
-
-    const allFailedDebitIdSet = new Set(
-      allFailedDebits.map((r: any) => String(r?.id || '')).filter(Boolean)
-    );
-
-    type FailedDebitCashFlowPayload = {
-      direction: 'in' | 'out';
-      category: string;
-      amount: number;
-      reference_id: string;
-      description: string;
-      transaction_date: string;
-      created_at: string;
+    return {
+      syncedCount: Number(res?.syncedCount ?? 0),
+      skippedCount: Number(res?.skippedCount ?? 0),
     };
-
-    const cashFlowPayloads: FailedDebitCashFlowPayload[] = [];
-    const inflowReconciliations: Array<{
-      idsToDelete: string[];
-      replacementPayload: FailedDebitCashFlowPayload | null;
-    }> = [];
-    const txDateUpdates: Array<{ id: string; transaction_date: string }> = [];
-    let skippedCount = 0;
-
-    for (const fd of candidateFailedDebits) {
-      const fdId = String(fd.id);
-      const totalPrincipal = Math.round(Number(fd.total_principal || 0));
-      const expectedPaid = Math.max(0, Math.round(Number(fd.total_paid || 0)));
-      const member = fd?.member_id ? memberMap.get(String(fd.member_id)) : undefined;
-      const nrpStr = String(member?.nrp || '').trim();
-      const namaStr = String(member?.nama || '').trim();
-      const memberLabel =
-        [nrpStr, namaStr].filter(Boolean).join(' - ') ||
-        (fd?.member_id ? `Anggota (${String(fd.member_id).slice(0, 8)})` : 'Anggota');
-
-      const matchesFailedDebitRow = (row: any): boolean => {
-        const refId = String(row?.reference_id || '').trim();
-        const matchesByRef = refId === fdId;
-        const matchesByNrpFallback =
-          (!refId || !allFailedDebitIdSet.has(refId)) &&
-          Boolean(nrpStr) &&
-          String(row?.description || '').includes(nrpStr);
-        return matchesByRef || matchesByNrpFallback;
-      };
-
-      const outflowTxs = outflowTxByFdId.get(fdId) || [];
-      const paymentTxs = paymentTxByFdId.get(fdId) || [];
-      const matchedOutflows = talanganCashFlowRows.filter(matchesFailedDebitRow);
-
-      let recordedOutflowSum = 0;
-      for (const row of matchedOutflows) {
-        recordedOutflowSum += Math.round(Math.abs(Number(row?.amount || 0)));
-      }
-
-      const missingOutflow = totalPrincipal - recordedOutflowSum;
-      const needsOutflowSync = missingOutflow > 0;
-      if (needsOutflowSync) {
-        const txNote =
-          outflowTxs.map((t) => String(t?.description || '').trim()).find(Boolean) || '';
-        const noteText = String(fd?.notes || '').trim() || txNote || 'Talangan Angsuran';
-        const description = `Dana Talangan Gagal Debet — ${memberLabel} (${noteText})`;
-
-        const createdAt =
-          String(fd?.created_at || '').trim() ||
-          (outflowTxs[0]?.tx_date
-            ? `${String(outflowTxs[0].tx_date).trim()}T12:00:00.000Z`
-            : new Date().toISOString());
-        const targetOutflowTx = outflowTxs[outflowTxs.length - 1] ?? outflowTxs[0];
-        const effectiveTxDate = resolveEffectiveYmd(targetOutflowTx, fd, createdAt);
-
-        cashFlowPayloads.push({
-          direction: 'out',
-          category: 'TALANGAN_GAGAL_DEBET',
-          amount: missingOutflow,
-          reference_id: fdId,
-          description,
-          transaction_date: effectiveTxDate,
-          created_at: createdAt,
-        });
-      } else if (hasTxDateCol && matchedOutflows.length === 1 && outflowTxs.length <= 1) {
-        const cfOutRow = matchedOutflows[0];
-        const targetTxDate = resolveEffectiveYmd(outflowTxs[0], fd, cfOutRow?.created_at);
-        const existingTxDate = extractYmd(cfOutRow?.transaction_date);
-        if (cfOutRow?.id && targetTxDate && existingTxDate !== targetTxDate) {
-          txDateUpdates.push({ id: String(cfOutRow.id), transaction_date: targetTxDate });
-        }
-      }
-
-      const matchedInflows = pelunasanCashFlowRows.filter(matchesFailedDebitRow);
-      const recordedInflowSum = matchedInflows.reduce(
-        (sum, row) => sum + Math.round(Math.abs(Number(row?.amount || 0))),
-        0
-      );
-      const needsInflowReconcile = recordedInflowSum !== expectedPaid;
-
-      if (needsInflowReconcile) {
-        const idsToDelete = matchedInflows
-          .map((r: any) => String(r?.id || '').trim())
-          .filter(Boolean);
-
-        let replacementPayload: FailedDebitCashFlowPayload | null = null;
-        if (expectedPaid > 0) {
-          const latestPaymentTx =
-            paymentTxs.length > 0 ? paymentTxs[paymentTxs.length - 1] : undefined;
-          let receiptNo = 'KW-GD-SYNC';
-          for (let i = paymentTxs.length - 1; i >= 0; i -= 1) {
-            const candidateReceipt = String(paymentTxs[i]?.receipt_number || '').trim();
-            if (candidateReceipt) {
-              receiptNo = candidateReceipt;
-              break;
-            }
-          }
-
-          const remainingBalance = Math.max(
-            0,
-            Math.round(
-              Number(fd.remaining_balance ?? Math.max(0, totalPrincipal - expectedPaid))
-            )
-          );
-          const inflowCreatedAt =
-            String(fd?.updated_at || '').trim() ||
-            String(latestPaymentTx?.created_at || '').trim() ||
-            (latestPaymentTx?.tx_date
-              ? `${String(latestPaymentTx.tx_date).trim()}T12:00:00.000Z`
-              : '') ||
-            String(fd?.created_at || '').trim() ||
-            new Date().toISOString();
-          const effectiveInflowDate = resolveEffectiveYmd(
-            latestPaymentTx,
-            fd,
-            inflowCreatedAt
-          );
-
-          replacementPayload = {
-            direction: 'in',
-            category: 'PELUNASAN_GAGAL_DEBET',
-            amount: expectedPaid,
-            reference_id: fdId,
-            description: `Pelunasan Gagal Debet (${receiptNo}) — ${memberLabel} (Sisa: Rp ${remainingBalance.toLocaleString('id-ID')})`,
-            transaction_date: effectiveInflowDate,
-            created_at: inflowCreatedAt,
-          };
-        }
-
-        inflowReconciliations.push({
-          idsToDelete,
-          replacementPayload,
-        });
-      } else if (hasTxDateCol && matchedInflows.length === 1 && paymentTxs.length <= 1) {
-        const cfInRow = matchedInflows[0];
-        const targetTxDate = resolveEffectiveYmd(paymentTxs[0], fd, cfInRow?.created_at);
-        const existingTxDate = extractYmd(cfInRow?.transaction_date);
-        if (cfInRow?.id && targetTxDate && existingTxDate !== targetTxDate) {
-          txDateUpdates.push({ id: String(cfInRow.id), transaction_date: targetTxDate });
-        }
-      }
-
-      if (!needsOutflowSync && !needsInflowReconcile) {
-        skippedCount += 1;
-      }
-    }
-
-    if (
-      cashFlowPayloads.length === 0 &&
-      inflowReconciliations.length === 0 &&
-      txDateUpdates.length === 0
-    ) {
-      return { syncedCount: 0, skippedCount };
-    }
-
-    let syncedCount = 0;
-    const CHUNK_SIZE = 100;
-    const cfTable: any = supabase?.from?.('cash_flow');
-
-    if (txDateUpdates.length > 0 && cfTable && typeof cfTable.update === 'function') {
-      for (const upd of txDateUpdates) {
-        const updQ: any = cfTable.update({ transaction_date: upd.transaction_date });
-        if (updQ && typeof updQ.eq === 'function') {
-          const updRes: any = await updQ.eq('id', upd.id);
-          if (!updRes?.error) {
-            syncedCount += 1;
-          }
-        }
-      }
-    }
-
-    for (const reconciliation of inflowReconciliations) {
-      let deleteSucceeded = true;
-
-      if (reconciliation.idsToDelete.length > 0) {
-        for (let i = 0; i < reconciliation.idsToDelete.length; i += CHUNK_SIZE) {
-          const chunk = reconciliation.idsToDelete.slice(i, i + CHUNK_SIZE);
-          const delTable: any = supabase?.from?.('cash_flow');
-          if (!delTable || typeof delTable.delete !== 'function') {
-            deleteSucceeded = false;
-            break;
-          }
-          const delQuery: any = delTable.delete();
-          if (!delQuery || typeof delQuery.in !== 'function') {
-            deleteSucceeded = false;
-            break;
-          }
-          const delRes: any = await delQuery.in('id', chunk);
-          if (delRes?.error) {
-            console.error(
-              '[syncFailedDebitsToCashFlow] Delete PELUNASAN_GAGAL_DEBET gagal:',
-              delRes.error
-            );
-            deleteSucceeded = false;
-            break;
-          }
-        }
-      }
-
-      if (!deleteSucceeded) {
-        continue;
-      }
-
-      if (reconciliation.replacementPayload) {
-        cashFlowPayloads.push(reconciliation.replacementPayload);
-      } else if (reconciliation.idsToDelete.length > 0) {
-        syncedCount += 1;
-      }
-    }
-
-    if (cashFlowPayloads.length === 0) {
-      return { syncedCount, skippedCount };
-    }
-
-    if (!cfTable || typeof cfTable.insert !== 'function') {
-      return { syncedCount, skippedCount };
-    }
-
-    for (let i = 0; i < cashFlowPayloads.length; i += CHUNK_SIZE) {
-      const chunk = cashFlowPayloads.slice(i, i + CHUNK_SIZE);
-      let res: any = await cfTable.insert(chunk);
-      if (res?.error && isPostgrestColumnError(res.error)) {
-        const noTxDateChunk = chunk.map(({ transaction_date: _td, ...rest }) => rest);
-        res = await cfTable.insert(noTxDateChunk);
-        if (res?.error && isPostgrestColumnError(res.error)) {
-          const fallbackChunk = noTxDateChunk.map(({ description: _desc, ...rest }) => rest);
-          res = await cfTable.insert(fallbackChunk);
-        }
-      }
-      if (res?.error) {
-        console.error('[syncFailedDebitsToCashFlow] Insert gagal:', res.error);
-      } else {
-        syncedCount += chunk.length;
-      }
-    }
-
-    return { syncedCount, skippedCount };
   } catch (err) {
     console.warn('Warning syncFailedDebitsToCashFlow:', err);
     return emptyResult;
@@ -7991,7 +5970,7 @@ async function runSyncFailedDebitsToCashFlow(): Promise<SyncFailedDebitsToCashFl
 
 /**
  * Menyinkronkan (backfill & rekonsiliasi idempoten) transaksi Dana Talangan Gagal Debet
- * terhadap `public.cash_flow`, baik Kas Keluar `TALANGAN_GAGAL_DEBET` (`total_principal`)
+ * terhadap `cash_flow`, baik Kas Keluar `TALANGAN_GAGAL_DEBET` (`total_principal`)
  * maupun Kas Masuk `PELUNASAN_GAGAL_DEBET` (`total_paid`),
  * dengan in-flight promise lock anti-duplikasi.
  */
@@ -8068,37 +6047,27 @@ function extractInstallmentPeriodFromText(text?: string | null): number | null {
   return null;
 }
 
-async function fetchCashFlowRowsSafe(): Promise<any[]> {
-  let cfRes = await safeFetchAllPaged<any>(
-    'cash_flow',
-    'id, direction, category, amount, reference_id, description, created_at'
-  );
-  if (cfRes.error && isPostgrestColumnError(cfRes.error)) {
-    cfRes = await safeFetchAllPaged<any>(
-      'cash_flow',
-      'id, direction, category, amount, reference_id, created_at'
-    );
-  }
-  return cfRes.data || [];
-}
-
-async function fetchLoanScheduleAndRepaymentLinks(loanId?: string | null): Promise<{
+async function fetchLoanCashFlowBundle(params: {
+  loanId?: string | null;
+  loanNumber?: string | null;
+  scheduleId?: string | null;
+  memberNrp?: string | null;
+}): Promise<{
+  cfRows: any[];
   schedules: any[];
   repayments: any[];
 }> {
-  const cleanLoanId = String(loanId || '').trim();
-  if (!cleanLoanId) {
-    return { schedules: [], repayments: [] };
-  }
+  const qs = new URLSearchParams({ mode: 'loan_cash_flows' });
+  if (params.loanId) qs.set('loan_id', String(params.loanId).trim());
+  if (params.loanNumber) qs.set('loan_number', String(params.loanNumber).trim());
+  if (params.scheduleId) qs.set('schedule_id', String(params.scheduleId).trim());
+  if (params.memberNrp) qs.set('member_nrp', String(params.memberNrp).trim());
 
-  const [schedRes, repayRes] = await Promise.all([
-    safeFetchListByEq<any>('loan_schedules', 'id, period_number', 'loan_id', cleanLoanId),
-    safeFetchListByEq<any>('loan_repayments', 'id, schedule_id', 'loan_id', cleanLoanId),
-  ]);
-
+  const res = await apiFetch<LoanCashFlowsResponse>(`/api/cash-flow/audit?${qs.toString()}`);
   return {
-    schedules: schedRes.data || [],
-    repayments: repayRes.data || [],
+    cfRows: res?.cash_flow || [],
+    schedules: res?.loan_schedules || [],
+    repayments: res?.loan_repayments || [],
   };
 }
 
@@ -8135,26 +6104,23 @@ export async function findAllCashFlowsByLoan(params: {
   memberNrp?: string | null;
 }): Promise<CashFlowModalRecord[]> {
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return [];
-    }
-
     const loanId = String(params.loanId || '').trim();
     const loanNumberUpper = String(params.loanNumber || '').trim().toUpperCase();
     if (!loanId && !loanNumberUpper) {
       return [];
     }
 
-    const [cfRows, links] = await Promise.all([
-      fetchCashFlowRowsSafe(),
-      fetchLoanScheduleAndRepaymentLinks(loanId),
-    ]);
+    const { cfRows, schedules, repayments } = await fetchLoanCashFlowBundle({
+      loanId,
+      loanNumber: params.loanNumber,
+      memberNrp: params.memberNrp,
+    });
 
     const scheduleIdSet = new Set(
-      links.schedules.map((s: any) => String(s?.id || '')).filter(Boolean)
+      schedules.map((s: any) => String(s?.id || '')).filter(Boolean)
     );
     const repaymentIdSet = new Set(
-      links.repayments.map((r: any) => String(r?.id || '')).filter(Boolean)
+      repayments.map((r: any) => String(r?.id || '')).filter(Boolean)
     );
 
     const uniqueMap = new Map<string, any>();
@@ -8211,10 +6177,6 @@ export async function findCashFlowByLoanInstallment(params: {
   memberNrp?: string | null;
 }): Promise<CashFlowModalRecord | null> {
   try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return null;
-    }
-
     const loanId = String(params.loanId || '').trim();
     const loanNumberUpper = String(params.loanNumber || '').trim().toUpperCase();
     const scheduleId = String(params.scheduleId || '').trim();
@@ -8224,15 +6186,17 @@ export async function findCashFlowByLoanInstallment(params: {
         ? Number(params.installmentNo)
         : null;
 
-    const [cfRows, links] = await Promise.all([
-      fetchCashFlowRowsSafe(),
-      fetchLoanScheduleAndRepaymentLinks(loanId),
-    ]);
+    const { cfRows, schedules, repayments } = await fetchLoanCashFlowBundle({
+      loanId,
+      loanNumber: params.loanNumber,
+      scheduleId,
+      memberNrp,
+    });
 
     const targetScheduleIdSet = new Set<string>();
     if (scheduleId) targetScheduleIdSet.add(scheduleId);
     if (installmentNo !== null && Number.isFinite(installmentNo)) {
-      for (const s of links.schedules) {
+      for (const s of schedules) {
         if (Number(s?.period_number) === installmentNo && s?.id) {
           targetScheduleIdSet.add(String(s.id));
         }
@@ -8240,7 +6204,7 @@ export async function findCashFlowByLoanInstallment(params: {
     }
 
     const targetRepaymentIdSet = new Set<string>();
-    for (const r of links.repayments) {
+    for (const r of repayments) {
       const rSchedId = String(r?.schedule_id || '').trim();
       if (r?.id && rSchedId && targetScheduleIdSet.has(rSchedId)) {
         targetRepaymentIdSet.add(String(r.id));
@@ -8255,7 +6219,6 @@ export async function findCashFlowByLoanInstallment(params: {
       return dir !== 'out' && !isLoanDisbursementCategory(cat) && isLoanRelatedCategory(cat);
     });
 
-    // 1. Exact reference_id match against scheduleId or repaymentId for this period
     if (targetScheduleIdSet.size > 0 || targetRepaymentIdSet.size > 0) {
       const exactRefMatch = installmentCandidates.find((row: any) => {
         const refId = String(row?.reference_id || '').trim();
@@ -8269,7 +6232,6 @@ export async function findCashFlowByLoanInstallment(params: {
       }
     }
 
-    // 2. Match loanNumber + Bln ke-{installmentNo} in description
     if (loanNumberUpper && installmentNo !== null && Number.isFinite(installmentNo)) {
       const descLoanAndPeriodMatch = installmentCandidates.find((row: any) => {
         const desc = String(row?.description || '');
@@ -8282,7 +6244,6 @@ export async function findCashFlowByLoanInstallment(params: {
       }
     }
 
-    // 3. Match reference_id === loanId + period in description
     if (loanId && installmentNo !== null && Number.isFinite(installmentNo)) {
       const loanIdAndPeriodMatch = installmentCandidates.find((row: any) => {
         const refId = String(row?.reference_id || '').trim();
@@ -8295,7 +6256,6 @@ export async function findCashFlowByLoanInstallment(params: {
       }
     }
 
-    // 4. Fallback when loanNumber absent: memberNrp + Bln ke-{installmentNo} + installment category
     if (
       !loanNumberUpper &&
       memberNrp &&
