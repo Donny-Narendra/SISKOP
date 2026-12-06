@@ -10,19 +10,8 @@ import SavingsLedgerMatrixModal from '../compliance/SavingsLedgerMatrixModal';
 import { MemberLebaranRate, SavingsRateTier } from '../../services/savingsRateService';
 import { Anggota } from '../../services/koperasiService';
 
-vi.mock('../../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(() => ({
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      order: vi.fn().mockReturnThis(),
-      single: vi.fn().mockResolvedValue({ data: null, error: null }),
-      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-    })),
-    auth: {
-      getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'admin-1' } } }),
-    },
-  },
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
 }));
 
 describe('MemberLebaranRateModal & UI Integration', () => {
