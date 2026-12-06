@@ -2409,7 +2409,6 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
               reference_id: 'KW-SETOR-20261121-1837',
               direction: 'in',
               created_at: '2026-11-21T08:00:05.000Z',
-              depositComponents: ['Wajib', 'Belanja', 'Lebaran'],
             },
           ],
         },
