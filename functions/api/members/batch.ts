@@ -109,54 +109,71 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         take_home_pay?: unknown;
         thp?: unknown;
         angsuran_lain_lain?: unknown;
+        bank_account_number?: unknown;
+        rekening_baru?: unknown;
+        final_account_number?: unknown;
       };
       const id = typeof item.id === 'string' ? item.id.trim() : '';
       const nrp = typeof item.nrp === 'string' ? item.nrp.trim() : '';
+      const hasThp =
+        (item.master_thp !== undefined && item.master_thp !== null && String(item.master_thp).trim() !== '') ||
+        (item.take_home_pay !== undefined && item.take_home_pay !== null && String(item.take_home_pay).trim() !== '') ||
+        (item.thp !== undefined && item.thp !== null && String(item.thp).trim() !== '');
       const thpValue = toIntRupiah(item.master_thp ?? item.take_home_pay ?? item.thp, 0);
-      const hasAngsuran = item.angsuran_lain_lain !== undefined;
+      const hasAngsuran =
+        item.angsuran_lain_lain !== undefined &&
+        item.angsuran_lain_lain !== null &&
+        String(item.angsuran_lain_lain).trim() !== '';
       const angsuranValue = toIntRupiah(item.angsuran_lain_lain, 0);
+      const rawBankAccount =
+        item.bank_account_number ?? item.rekening_baru ?? item.final_account_number;
+      const bankAccountNumber =
+        typeof rawBankAccount === 'string' && rawBankAccount.trim()
+          ? rawBankAccount.trim()
+          : '';
 
       if (!id && !nrp) {
         errors.push('Baris gaji tanpa id atau nrp dilewati.');
         continue;
       }
 
+      const setClauses: string[] = [];
+      const bindings: unknown[] = [];
+
+      if (hasThp) {
+        setClauses.push('master_thp = ?', 'take_home_pay = ?');
+        bindings.push(thpValue, thpValue);
+      }
+      if (hasAngsuran) {
+        setClauses.push('angsuran_lain_lain = ?');
+        bindings.push(angsuranValue);
+      }
+      if (bankAccountNumber) {
+        setClauses.push('bank_account_number = ?');
+        bindings.push(bankAccountNumber);
+      }
+
+      if (setClauses.length === 0) {
+        continue;
+      }
+
+      setClauses.push('updated_at = ?');
+      bindings.push(nowIso);
+
       if (id) {
-        if (hasAngsuran) {
-          statements.push(
-            env.DB.prepare(
-              `UPDATE anggota
-               SET master_thp = ?, take_home_pay = ?, angsuran_lain_lain = ?, updated_at = ?
-               WHERE id = ?`
-            ).bind(thpValue, thpValue, angsuranValue, nowIso, id)
-          );
-        } else {
-          statements.push(
-            env.DB.prepare(
-              `UPDATE anggota
-               SET master_thp = ?, take_home_pay = ?, updated_at = ?
-               WHERE id = ?`
-            ).bind(thpValue, thpValue, nowIso, id)
-          );
-        }
+        bindings.push(id);
+        statements.push(
+          env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`).bind(
+            ...bindings
+          )
+        );
       } else {
-        if (hasAngsuran) {
-          statements.push(
-            env.DB.prepare(
-              `UPDATE anggota
-               SET master_thp = ?, take_home_pay = ?, angsuran_lain_lain = ?, updated_at = ?
-               WHERE nrp = ?`
-            ).bind(thpValue, thpValue, angsuranValue, nowIso, nrp)
-          );
-        } else {
-          statements.push(
-            env.DB.prepare(
-              `UPDATE anggota
-               SET master_thp = ?, take_home_pay = ?, updated_at = ?
-               WHERE nrp = ?`
-            ).bind(thpValue, thpValue, nowIso, nrp)
-          );
-        }
+        bindings.push(nrp);
+        statements.push(
+          env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE nrp = ?`).bind(
+            ...bindings
+          )
+        );
       }
     }
 

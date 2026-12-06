@@ -20,8 +20,8 @@ import {
   FileSpreadsheet,
   RotateCcw,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
-import { fetchAllPaginatedSafe } from '../../utils/supabasePagination';
+import { getAnggota } from '../../services/koperasiService';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
 import MemberSearchAutocomplete, {
   type MemberAutocompleteItem,
@@ -82,11 +82,12 @@ function parseStatusParam(raw: string | null): FailedDebitStatusTab | null {
 export default function GagalDebet() {
   const { showToast } = useFeedback();
   const [searchParams] = useSearchParams();
+  const auth = useOptionalAuth();
+  const currentUserId = auth?.user?.id;
 
   // Core data states
   const [allRecords, setAllRecords] = useState<FailedDebitRecord[]>([]);
   const [members, setMembers] = useState<MemberAutocompleteItem[]>([]);
-  const [currentUserId, setCurrentUserId] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
 
@@ -155,31 +156,25 @@ export default function GagalDebet() {
         setLoading(true);
       }
       try {
-        const [recordsRes, membersRes] = await Promise.all([
+        const [recordsRes, membersList] = await Promise.all([
           getAllFailedDebits('all'),
-          fetchAllPaginatedSafe<any>(() =>
-            supabase
-              .from('anggota')
-              .select('id, nrp, nama, tanggal_lahir')
-              .order('nama', { ascending: true })
-          ),
+          getAnggota().catch((err) => {
+            console.warn('Gagal memuat daftar anggota:', err);
+            return [];
+          }),
         ]);
 
         setAllRecords(recordsRes);
 
-        if (membersRes.error) {
-          console.warn('Gagal memuat daftar anggota:', membersRes.error);
-        } else {
-          const mappedMembers: MemberAutocompleteItem[] = (membersRes.data || []).map(
-            (m: any) => ({
-              id: String(m.id),
-              nrp: String(m.nrp || ''),
-              nama: String(m.nama || ''),
-              tanggal_lahir: m.tanggal_lahir ?? null,
-            })
-          );
-          setMembers(mappedMembers);
-        }
+        const mappedMembers: MemberAutocompleteItem[] = (membersList || []).map(
+          (m: any) => ({
+            id: String(m.id),
+            nrp: String(m.nrp || ''),
+            nama: String(m.nama || ''),
+            tanggal_lahir: m.tanggal_lahir ?? null,
+          })
+        );
+        setMembers(mappedMembers);
       } catch (err: any) {
         console.error('Error loading Gagal Debet data:', err);
         showToast(err?.message || 'Gagal memuat data Gagal Debet.', 'error');
@@ -193,14 +188,6 @@ export default function GagalDebet() {
 
   useEffect(() => {
     loadData(false);
-    supabase.auth
-      .getUser()
-      .then(({ data }) => {
-        if (data?.user?.id) {
-          setCurrentUserId(data.user.id);
-        }
-      })
-      .catch(() => {});
   }, [loadData]);
 
   // Derived KPI summary across all records

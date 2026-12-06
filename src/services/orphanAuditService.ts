@@ -1,7 +1,5 @@
-import { supabase } from '../lib/supabaseClient';
-import { fetchAllPaginated } from '../utils/supabasePagination';
+import { apiFetch } from '../lib/apiClient';
 import { stripResignedNrpPrefix } from '../utils/clearanceCashFlowFormat';
-import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
 
 export const ORPHAN_AUDIT_UPDATED_EVENT = 'simkop:orphan-audit-updated';
 
@@ -115,20 +113,6 @@ const ALLOWED_DELETE_TABLES = new Set<OrphanSourceTable>([
   'deposit_transactions',
 ]);
 
-function isPostgrestColumnOrMissingTableError(err: any): boolean {
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    code === 'PGRST204' ||
-    code === '42703' ||
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    msg.includes('column') ||
-    msg.includes('schema cache') ||
-    msg.includes('does not exist')
-  );
-}
-
 function normalizeCategoryKey(category?: string | null): string {
   return String(category || '')
     .trim()
@@ -183,54 +167,6 @@ function extractCandidateNrps(description: string): string[] {
   }
 
   return Array.from(new Set(candidates));
-}
-
-async function fetchAllPaginatedRows<T = any>(
-  table: string,
-  columns: string,
-  fallbackColumns: string[] = []
-): Promise<T[]> {
-  const columnVariants = [columns, ...fallbackColumns];
-
-  for (const cols of columnVariants) {
-    try {
-      const rows = await fetchAllPaginated<T>(async (from, to) => {
-        const tableRef: any = supabase?.from?.(table);
-        if (!tableRef || typeof tableRef.select !== 'function') {
-          return { data: [], error: null };
-        }
-
-        let query: any = tableRef.select(cols);
-        if (query && typeof query.order === 'function') {
-          query = query.order('id', { ascending: true });
-        }
-
-        if (query && typeof query.range === 'function') {
-          const res = await query.range(from, to);
-          return res ?? { data: [], error: null };
-        }
-
-        if (query && typeof query.then === 'function') {
-          if (from > 0) {
-            return { data: [], error: null };
-          }
-          const res = await query;
-          return res ?? { data: [], error: null };
-        }
-
-        return { data: [], error: null };
-      }, 1000);
-
-      return rows;
-    } catch (err) {
-      if (isPostgrestColumnOrMissingTableError(err)) {
-        continue;
-      }
-      return [];
-    }
-  }
-
-  return [];
 }
 
 function normalizeDateYmd(value?: string | null): string {
@@ -1381,187 +1317,72 @@ export function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordIt
 }
 
 /**
- * Memindai seluruh tabel transaksi utama secara paralel (tanpa N+1 query)
- * menggunakan paginasi penuh untuk menemukan data yatim (orphan) lintas modul.
+ * Memindai seluruh tabel transaksi utama pada Cloudflare D1 melalui `/api/audit-orphan/scan`
+ * untuk menemukan data yatim (orphan) lintas modul.
  */
 export async function scanAllOrphanRecords(): Promise<OrphanScanResult> {
-  const [
-    cashFlows,
-    loans,
-    loanSchedules,
-    loanRepayments,
-    loanInstallments,
-    members,
-    memberDeposits,
-    depositTransactions,
-    lebaranCycles,
-    sales,
-    storeCreditPayments,
-  ] = await Promise.all([
-    fetchAllPaginatedRows<any>(
-      'cash_flow',
-      'id, direction, amount, category, reference_id, description, transaction_date, created_at',
-      [
-        'id, direction, amount, category, reference_id, description, created_at',
-        'id, direction, amount, category, reference_id, created_at',
-        'id, direction, amount, category, reference_id',
-      ]
-    ),
-    fetchAllPaginatedRows<any>(
-      'loans',
-      'id, loan_number, member_id, refinanced_loan_id, topup_settlement_amount, principal_amount, amount, cost_price, item_description, notes, status, transaction_date, disbursed_at, created_at',
-      [
-        'id, loan_number, member_id, refinanced_loan_id, principal_amount, amount, item_description, notes, status, disbursed_at, created_at',
-        'id, loan_number, member_id, refinanced_loan_id, principal_amount, amount, item_description, notes, status, created_at',
-        'id, loan_number, member_id, refinanced_loan_id, amount, status, created_at',
-        'id, loan_number, member_id, amount, status, created_at',
-        'id, loan_number, member_id, purpose, amount, status, applied_at, created_at',
-        'id, member_id, amount, status',
-        'id, member_id',
-      ]
-    ),
-    fetchAllPaginatedRows<any>(
-      'loan_schedules',
-      'id, loan_id, period_number, due_date, target_amount, paid_amount, status',
-      [
-        'id, loan_id, period_number, due_date, target_amount, status',
-        'id, loan_id, period_number, due_date, target_amount',
-        'id, loan_id',
-      ]
-    ),
-    fetchAllPaginatedRows<any>(
-      'loan_repayments',
-      'id, loan_id, schedule_id, amount_paid, transaction_date, payment_date, receipt_number, notes, payment_method, created_at',
-      [
-        'id, loan_id, schedule_id, amount_paid, payment_date, receipt_number, notes, payment_method, created_at',
-        'id, loan_id, schedule_id, amount_paid, payment_date, receipt_number, notes',
-        'id, loan_id, schedule_id, amount_paid, payment_date, created_at',
-        'id, loan_id, schedule_id, amount_paid, payment_date',
-        'id, loan_id, schedule_id',
-        'id, loan_id',
-      ]
-    ),
-    fetchAllPaginatedRows<any>('loan_installments', 'id, loan_id', ['id']),
-    fetchAllPaginatedRows<any>('anggota', 'id, nrp, nama, status', ['id, nrp', 'id']),
-    fetchAllPaginatedRows<any>(
-      'member_deposits',
-      'id, member_id, deposit_type_id, balance, created_at',
-      ['id, member_id, balance', 'id, member_id']
-    ),
-    fetchAllPaginatedRows<any>(
-      'deposit_transactions',
-      'id, member_deposit_id, reference_no, amount, transaction_type, notes, description, created_at',
-      [
-        'id, member_deposit_id, reference_no, amount, description, created_at',
-        'id, member_deposit_id, reference_no, description',
-        'id, member_deposit_id, reference_no',
-        'id, member_deposit_id',
-      ]
-    ),
-    fetchAllPaginatedRows<any>('lebaran_disbursement_cycles', 'id, cycle_name', ['id']),
-    fetchAllPaginatedRows<any>('sales', 'id, sale_number, total_amount', [
-      'id, sale_number',
-      'id',
-    ]),
-    fetchAllPaginatedRows<any>(
-      'store_credit_payments',
-      'id, sale_id, receipt_number, amount',
-      ['id, sale_id', 'id']
-    ),
-  ]);
+  const res = await apiFetch<{
+    dataset?: OrphanScanDataset;
+    items?: OrphanRecordItem[];
+    scannedAt?: string;
+  }>('/api/audit-orphan/scan', { method: 'GET' });
 
-  const items = analyzeOrphanRecords({
-    cashFlows,
-    loans,
-    loanSchedules,
-    loanRepayments,
-    loanInstallments,
-    members,
-    memberDeposits,
-    depositTransactions,
-    lebaranCycles,
-    sales,
-    storeCreditPayments,
-  });
+  const items = res?.dataset ? analyzeOrphanRecords(res.dataset) : (res?.items ?? []);
 
   return {
     items,
-    scannedAt: new Date().toISOString(),
+    scannedAt: res?.scannedAt || new Date().toISOString(),
     summary: buildOrphanScanSummary(items),
   };
 }
 
 /**
- * Menghapus record orphan terpilih yang dikelompokkan berdasarkan `sourceTable`.
+ * Menghapus record orphan terpilih yang dikelompokkan berdasarkan `sourceTable`
+ * melalui `/api/audit-orphan/sync` (`action: 'delete_orphans'`).
  */
 export async function deleteOrphanRecords(
   items: OrphanRecordItem[]
 ): Promise<{ deletedCount: number; errors: string[] }> {
-  const grouped = new Map<OrphanSourceTable, string[]>();
+  const validItems = (items || []).filter(
+    (item) =>
+      Boolean(item?.id) &&
+      item.anomalyType !== 'missing_receipt_and_cashflow' &&
+      ALLOWED_DELETE_TABLES.has(item.sourceTable)
+  );
 
-  for (const item of items) {
-    if (
-      !item?.id ||
-      item.anomalyType === 'missing_receipt_and_cashflow' ||
-      !ALLOWED_DELETE_TABLES.has(item.sourceTable)
-    ) {
-      continue;
-    }
-    const list = grouped.get(item.sourceTable) ?? [];
-    if (!list.includes(item.id)) {
-      list.push(item.id);
-    }
-    grouped.set(item.sourceTable, list);
+  if (validItems.length === 0) {
+    return { deletedCount: 0, errors: [] };
   }
 
-  let deletedCount = 0;
-  const errors: string[] = [];
-
-  for (const [table, ids] of grouped.entries()) {
-    if (ids.length === 0) continue;
-    const tableRef: any = supabase?.from?.(table);
-    if (!tableRef || typeof tableRef.delete !== 'function') {
-      errors.push(`Tabel ${table} tidak mendukung operasi hapus.`);
-      continue;
+  const res = await apiFetch<{ deletedCount?: number; errors?: string[] }>(
+    '/api/audit-orphan/sync',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'delete_orphans',
+        items: validItems.map((item) => ({
+          id: item.id,
+          sourceTable: item.sourceTable,
+          anomalyType: item.anomalyType,
+        })),
+      }),
     }
+  );
 
-    for (let i = 0; i < ids.length; i += 100) {
-      const chunk = ids.slice(i, i + 100);
-      const delQuery: any = tableRef.delete();
-
-      if (delQuery && typeof delQuery.in === 'function') {
-        const res = await delQuery.in('id', chunk);
-        if (res?.error) {
-          errors.push(`${table}: ${res.error.message || 'Gagal menghapus data.'}`);
-        } else {
-          deletedCount += chunk.length;
-        }
-      } else if (delQuery && typeof delQuery.eq === 'function') {
-        for (const id of chunk) {
-          const res = await tableRef.delete().eq('id', id);
-          if (res?.error) {
-            errors.push(`${table} (${id}): ${res.error.message || 'Gagal menghapus data.'}`);
-          } else {
-            deletedCount += 1;
-          }
-        }
-      } else {
-        errors.push(`Query delete pada ${table} tidak tersedia.`);
-      }
-    }
-  }
-
+  const deletedCount = Number(res?.deletedCount ?? 0);
   if (deletedCount > 0) {
     notifyOrphanAuditUpdated();
   }
 
-  return { deletedCount, errors };
+  return {
+    deletedCount,
+    errors: Array.isArray(res?.errors) ? res.errors : [],
+  };
 }
 
 /**
  * Menghapus rekaman gelondongan SALDO_AWAL lama pada tabel `loan_repayments`
- * untuk kontrak yang sudah memiliki kwitansi migrasi per periode (`SALDO_AWAL_MIGRASI`),
- * secara idempoten agar tidak terjadi perhitungan ganda (double counting).
+ * untuk kontrak yang sudah memiliki kwitansi migrasi per periode (`SALDO_AWAL_MIGRASI`).
  */
 export async function cleanupRedundantLegacySaldoAwalRepayments(
   loanIds: string[]
@@ -1573,71 +1394,21 @@ export async function cleanupRedundantLegacySaldoAwalRepayments(
     return { deletedCount: 0, errors: [] };
   }
 
-  const repayTable: any = supabase?.from?.('loan_repayments');
-  if (!repayTable || typeof repayTable.select !== 'function') {
-    return { deletedCount: 0, errors: [] };
-  }
-
-  const redundantIdsToDelete: string[] = [];
-  const errors: string[] = [];
-
-  for (const loanId of uniqueLoanIds) {
-    try {
-      const selQ: any = repayTable.select(
-        'id, loan_id, schedule_id, payment_method, receipt_number, notes'
-      );
-      if (!selQ || typeof selQ.eq !== 'function') continue;
-
-      const { data: existingReps, error: selErr } = await selQ.eq('loan_id', loanId);
-      if (selErr || !Array.isArray(existingReps)) continue;
-
-      const { redundant } = filterRedundantLegacySaldoAwalRepayments(existingReps);
-      for (const rep of redundant) {
-        if (rep?.id) {
-          redundantIdsToDelete.push(String(rep.id));
-        }
-      }
-    } catch {
-      // Non-blocking per-loan inspection
+  const res = await apiFetch<{ deletedCount?: number; errors?: string[] }>(
+    '/api/audit-orphan/sync',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'cleanup_saldo_awal',
+        loanIds: uniqueLoanIds,
+      }),
     }
-  }
+  );
 
-  const uniqueIdsToDelete = Array.from(new Set(redundantIdsToDelete));
-  if (uniqueIdsToDelete.length === 0 || typeof repayTable.delete !== 'function') {
-    return { deletedCount: 0, errors };
-  }
-
-  let deletedCount = 0;
-  for (let i = 0; i < uniqueIdsToDelete.length; i += 80) {
-    const chunk = uniqueIdsToDelete.slice(i, i + 80);
-    try {
-      const delQ: any = repayTable.delete();
-      if (delQ && typeof delQ.in === 'function') {
-        const res = await delQ.in('id', chunk);
-        if (res?.error) {
-          errors.push(`loan_repayments: ${res.error.message || 'Gagal menghapus duplikasi SALDO_AWAL.'}`);
-        } else {
-          deletedCount += chunk.length;
-        }
-      } else {
-        for (const id of chunk) {
-          const singleDelQ: any = repayTable.delete();
-          if (singleDelQ && typeof singleDelQ.eq === 'function') {
-            const res = await singleDelQ.eq('id', id);
-            if (res?.error) {
-              errors.push(`loan_repayments (${id}): ${res.error.message || 'Gagal menghapus duplikasi SALDO_AWAL.'}`);
-            } else {
-              deletedCount += 1;
-            }
-          }
-        }
-      }
-    } catch (err: any) {
-      errors.push(`loan_repayments: ${err?.message || 'Gagal membersihkan duplikasi SALDO_AWAL.'}`);
-    }
-  }
-
-  return { deletedCount, errors };
+  return {
+    deletedCount: Number(res?.deletedCount ?? 0),
+    errors: Array.isArray(res?.errors) ? res.errors : [],
+  };
 }
 
 /**
@@ -1654,113 +1425,21 @@ export async function cleanupRedundantLegacyTopupRepayments(
     return { deletedCount: 0, errors: [] };
   }
 
-  const repayTable: any = supabase?.from?.('loan_repayments');
-  if (!repayTable || typeof repayTable.select !== 'function') {
-    return { deletedCount: 0, errors: [] };
-  }
-
-  const schedTable: any = supabase?.from?.('loan_schedules');
-  const redundantIdsToDelete: string[] = [];
-  const errors: string[] = [];
-
-  for (const loanId of uniqueLoanIds) {
-    try {
-      const selQ: any = repayTable.select(
-        'id, loan_id, schedule_id, amount_paid, payment_method, receipt_number, notes'
-      );
-      if (!selQ || typeof selQ.eq !== 'function') continue;
-
-      const { data: existingReps, error: selErr } = await selQ.eq('loan_id', loanId);
-      if (selErr || !Array.isArray(existingReps)) continue;
-
-      const { redundant } = filterRedundantLegacyTopupRepayments(existingReps);
-      if (redundant.length === 0) continue;
-
-      let canDelete = true;
-      if (schedTable && typeof schedTable.select === 'function') {
-        try {
-          const schedQ: any = schedTable.select('id, paid_amount, status');
-          if (schedQ && typeof schedQ.eq === 'function') {
-            const { data: schedRows, error: schedErr } = await schedQ.eq('loan_id', loanId);
-            if (!schedErr && Array.isArray(schedRows) && schedRows.length > 0) {
-              const repScheduleIds = new Set(
-                existingReps
-                  .map((r: any) => (r?.schedule_id ? String(r.schedule_id) : ''))
-                  .filter(Boolean)
-              );
-              const paidSchedules = schedRows.filter(
-                (s: any) =>
-                  Number(s?.paid_amount || 0) > 0 ||
-                  String(s?.status || '').trim().toLowerCase() === 'paid'
-              );
-              const allPaidSchedulesCovered = paidSchedules.every((s: any) =>
-                repScheduleIds.has(String(s.id))
-              );
-              const perPeriodTopupSum = existingReps
-                .filter((r: any) => isPerPeriodTopupRepayment(r))
-                .reduce((sum: number, r: any) => sum + Math.round(Number(r?.amount_paid || 0)), 0);
-              const lumpSumTopupSum = redundant.reduce(
-                (sum: number, r: any) => sum + Math.round(Number(r?.amount_paid || 0)),
-                0
-              );
-              if (!allPaidSchedulesCovered && perPeriodTopupSum + 5 < lumpSumTopupSum) {
-                canDelete = false;
-              }
-            }
-          }
-        } catch {
-          // Proceed with cleanup when loan_schedules pre-check is unavailable
-        }
-      }
-
-      if (canDelete) {
-        for (const rep of redundant) {
-          if (rep?.id) {
-            redundantIdsToDelete.push(String(rep.id));
-          }
-        }
-      }
-    } catch {
-      // Non-blocking per-loan inspection
+  const res = await apiFetch<{ deletedCount?: number; errors?: string[] }>(
+    '/api/audit-orphan/sync',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'cleanup_topup',
+        loanIds: uniqueLoanIds,
+      }),
     }
-  }
+  );
 
-  const uniqueIdsToDelete = Array.from(new Set(redundantIdsToDelete));
-  if (uniqueIdsToDelete.length === 0 || typeof repayTable.delete !== 'function') {
-    return { deletedCount: 0, errors };
-  }
-
-  let deletedCount = 0;
-  for (let i = 0; i < uniqueIdsToDelete.length; i += 80) {
-    const chunk = uniqueIdsToDelete.slice(i, i + 80);
-    try {
-      const delQ: any = repayTable.delete();
-      if (delQ && typeof delQ.in === 'function') {
-        const res = await delQ.in('id', chunk);
-        if (res?.error) {
-          errors.push(`loan_repayments: ${res.error.message || 'Gagal menghapus duplikasi TOPUP_COMPENSATION.'}`);
-        } else {
-          deletedCount += chunk.length;
-        }
-      } else {
-        for (const id of chunk) {
-          const singleDelQ: any = repayTable.delete();
-          if (singleDelQ && typeof singleDelQ.eq === 'function') {
-            const res = await singleDelQ.eq('id', id);
-            if (res?.error) {
-              errors.push(`loan_repayments (${id}): ${res.error.message || 'Gagal menghapus duplikasi TOPUP_COMPENSATION.'}`);
-            } else {
-              deletedCount += 1;
-            }
-          }
-        }
-      }
-    } catch (err: any) {
-      errors.push(`loan_repayments: ${err?.message || 'Gagal membersihkan duplikasi TOPUP_COMPENSATION.'}`);
-    }
-  }
-
-  return { deletedCount, errors };
+  return {
+    deletedCount: Number(res?.deletedCount ?? 0),
+    errors: Array.isArray(res?.errors) ? res.errors : [],
+  };
 }
 
 /**
@@ -1774,292 +1453,31 @@ export async function syncUnreceiptedInstallments(
     (item) => item?.anomalyType === 'missing_receipt_and_cashflow'
   );
 
-  let syncedCount = 0;
-  let createdReceiptsCount = 0;
-  let createdCashFlowsCount = 0;
-  let skippedCount = 0;
-  const errors: string[] = [];
-  const syncedLoanIds = new Set<string>();
-  const syncedTopupLoanIds = new Set<string>();
-
-  for (const item of targetItems) {
-    const sch = item.rawRecord?.schedule;
-    const loan = item.rawRecord?.loan;
-    const member = item.rawRecord?.member;
-
-    if (!sch?.id || !loan?.id) {
-      errors.push(`${item.referenceCode}: Data jadwal atau kontrak pinjaman tidak lengkap.`);
-      continue;
-    }
-
-    const schId = String(sch.id);
-    const loanId = String(loan.id);
-    const amount = Math.round(Number(sch.paid_amount || item.amount || 0));
-    if (amount <= 0) {
-      skippedCount += 1;
-      continue;
-    }
-
-    const loanNumber = String(
-      loan.loan_number || `LOAN-${loanId.slice(0, 8).toUpperCase()}`
-    ).trim();
-    const periodNumber = Number(sch.period_number || 0);
-    const isTopupRollover = item.rawRecord?.isTopupRollover === true;
-    const topupNewLoanNumber = String(item.rawRecord?.topupNewLoanNumber || '').trim();
-    const receiptNo =
-      String(item.rawRecord?.previewReceiptNumber || '').trim() ||
-      (isTopupRollover
-        ? `KW-TOPUP/${loanNumber}/B${periodNumber}`
-        : `KW-MIGRASI/${loanNumber}/B${periodNumber}`);
-    const dueDateYmd =
-      String(item.rawRecord?.previewCashFlowDate || '').trim() ||
-      normalizeDateYmd(sch.due_date) ||
-      normalizeDateYmd(loan.disbursed_at) ||
-      normalizeDateYmd(loan.created_at) ||
-      '2026-01-01';
-    const isoTimestamp = `${dueDateYmd}T08:00:00.000Z`;
-    const memberSeg = [member?.nrp, member?.nama].filter(Boolean).join(' - ');
-
-    let itemInserted = false;
-    let itemHasError = false;
-    let insertedRepaymentId: string | null = null;
-
-    // 1. Idempotent insert ke public.loan_repayments
-    let needReceipt = item.rawRecord?.hasReceipt !== true;
-    const repayTable: any = supabase?.from?.('loan_repayments');
-    if (needReceipt && repayTable && typeof repayTable.select === 'function') {
-      try {
-        const selQ: any = repayTable.select('id, schedule_id, receipt_number');
-        if (selQ && typeof selQ.eq === 'function') {
-          const { data: existingReps, error: selErr } = await selQ.eq('loan_id', loanId);
-          if (!selErr && Array.isArray(existingReps)) {
-            const matchedExisting = existingReps.find(
-              (r: any) =>
-                String(r?.schedule_id || '') === schId ||
-                String(r?.receipt_number || '').trim().toUpperCase() === receiptNo.toUpperCase()
-            );
-            if (matchedExisting) {
-              needReceipt = false;
-              if (matchedExisting?.id) insertedRepaymentId = String(matchedExisting.id);
-            }
-          }
-        }
-      } catch {
-        // Proceed with insert if pre-check is unavailable
-      }
-    }
-
-    if (needReceipt) {
-      if (!repayTable || typeof repayTable.insert !== 'function') {
-        errors.push(`${item.referenceCode}: Tabel loan_repayments tidak mendukung insert.`);
-        itemHasError = true;
-      } else if (isTopupRollover) {
-        const ym = extractYearMonthFromDate(dueDateYmd);
-        const topupRepayPayload: Record<string, any> = {
-          loan_id: loanId,
-          schedule_id: schId,
-          amount_paid: amount,
-          payment_date: isoTimestamp,
-          transaction_date: dueDateYmd,
-          payment_method: 'Kompensasi Top-Up',
-          receipt_number: receiptNo,
-          notes: `Pelunasan Pinjaman (${loanNumber})${
-            topupNewLoanNumber ? ` Potong Hutang Terbaru ${topupNewLoanNumber}` : ''
-          } (Bln ke-${periodNumber}) — Kompensasi Top-Up`,
-        };
-        if (ym) {
-          topupRepayPayload.period_year = ym.year;
-          topupRepayPayload.period_month = ym.month;
-        }
-
-        const runRepayInsert = async (payload: Record<string, any>) => {
-          const call: any = repayTable.insert(payload);
-          if (call && typeof call.select === 'function') {
-            const sel = call.select('id');
-            if (sel && typeof sel.single === 'function') {
-              return await sel.single();
-            }
-            return await sel;
-          }
-          return await call;
-        };
-
-        let insRes = await runRepayInsert(topupRepayPayload);
-        if (insRes?.error && isPostgrestColumnOrMissingTableError(insRes.error)) {
-          const {
-            period_year: _py,
-            period_month: _pm,
-            transaction_date: _td,
-            ...withoutPeriodPayload
-          } = topupRepayPayload;
-          insRes = await runRepayInsert(withoutPeriodPayload);
-          if (insRes?.error && isPostgrestColumnOrMissingTableError(insRes.error)) {
-            const { receipt_number: _omitted, ...legacyTopupPayload } = withoutPeriodPayload;
-            insRes = await runRepayInsert(legacyTopupPayload);
-          }
-        }
-
-        if (insRes?.error) {
-          errors.push(
-            `${item.referenceCode} (kwitansi): ${insRes.error.message || 'Gagal menyimpan kwitansi.'}`
-          );
-          itemHasError = true;
-        } else {
-          const insData = Array.isArray(insRes?.data) ? insRes.data[0] : insRes?.data;
-          if (insData?.id) insertedRepaymentId = String(insData.id);
-          createdReceiptsCount += 1;
-          itemInserted = true;
-        }
-      } else {
-        const repayPayload = {
-          loan_id: loanId,
-          schedule_id: schId,
-          amount_paid: amount,
-          payment_date: isoTimestamp,
-          payment_method: 'SALDO_AWAL_MIGRASI',
-          receipt_number: receiptNo,
-          notes: `Angsuran Saldo Awal Migrasi (${loanNumber}) Bln ke-${periodNumber}`,
-        };
-
-        let insRes = await repayTable.insert(repayPayload);
-        if (insRes?.error && isPostgrestColumnOrMissingTableError(insRes.error)) {
-          const { receipt_number: _omitted, ...fallbackPayload } = repayPayload;
-          insRes = await repayTable.insert(fallbackPayload);
-        }
-
-        if (insRes?.error) {
-          errors.push(
-            `${item.referenceCode} (kwitansi): ${insRes.error.message || 'Gagal menyimpan kwitansi.'}`
-          );
-          itemHasError = true;
-        } else {
-          createdReceiptsCount += 1;
-          itemInserted = true;
-        }
-      }
-    }
-
-    // 2. Idempotent insert ke public.cash_flow
-    let needCashFlow = item.rawRecord?.hasCashFlow !== true;
-    const cfTable: any = supabase?.from?.('cash_flow');
-    if (needCashFlow && cfTable && typeof cfTable.select === 'function') {
-      try {
-        const selQ: any = cfTable.select('id, direction, reference_id');
-        if (selQ && typeof selQ.eq === 'function') {
-          const { data: existingCfs, error: cfSelErr } = await selQ.eq('reference_id', schId);
-          if (!cfSelErr && Array.isArray(existingCfs)) {
-            const exists = existingCfs.some(
-              (cf: any) => String(cf?.direction || 'in').toLowerCase() !== 'out'
-            );
-            if (exists) needCashFlow = false;
-          }
-        }
-      } catch {
-        // Proceed with insert if pre-check is unavailable
-      }
-    }
-
-    if (needCashFlow) {
-      if (!cfTable || typeof cfTable.insert !== 'function') {
-        errors.push(`${item.referenceCode}: Tabel cash_flow tidak mendukung insert.`);
-        itemHasError = true;
-      } else if (isTopupRollover) {
-        const cfTopupPayload = {
-          direction: 'in',
-          amount,
-          category: 'angsuran_pinjaman',
-          reference_id: insertedRepaymentId || schId,
-          description: `Pelunasan Pinjaman (${loanNumber})${
-            topupNewLoanNumber ? ` Potong Hutang Terbaru ${topupNewLoanNumber}` : ''
-          } (Bln ke-${periodNumber})${memberSeg ? ` — ${memberSeg}` : ''} [${receiptNo}]`,
-          transaction_date: dueDateYmd,
-          created_at: isoTimestamp,
-        };
-
-        let cfRes = await cfTable.insert(cfTopupPayload);
-        if (cfRes?.error && isPostgrestColumnOrMissingTableError(cfRes.error)) {
-          const { transaction_date: _td, ...noTxDatePayload } = cfTopupPayload;
-          cfRes = await cfTable.insert(noTxDatePayload);
-          if (cfRes?.error && isPostgrestColumnOrMissingTableError(cfRes.error)) {
-            const { description: _omitted, ...fallbackCfPayload } = noTxDatePayload;
-            cfRes = await cfTable.insert(fallbackCfPayload);
-          }
-        }
-
-        if (cfRes?.error) {
-          errors.push(
-            `${item.referenceCode} (arus kas): ${cfRes.error.message || 'Gagal mencatat arus kas.'}`
-          );
-          itemHasError = true;
-        } else {
-          createdCashFlowsCount += 1;
-          itemInserted = true;
-        }
-      } else {
-        const cfPayload = {
-          direction: 'in',
-          amount,
-          category: 'angsuran_pinjaman',
-          reference_id: schId,
-          description: `Angsuran Pinjaman (${loanNumber}) Bln ke-${periodNumber}${
-            memberSeg ? ` — ${memberSeg}` : ''
-          } [${receiptNo}]`,
-          created_at: isoTimestamp,
-        };
-
-        let cfRes = await cfTable.insert(cfPayload);
-        if (cfRes?.error && isPostgrestColumnOrMissingTableError(cfRes.error)) {
-          const { description: _omitted, ...fallbackCfPayload } = cfPayload;
-          cfRes = await cfTable.insert(fallbackCfPayload);
-        }
-
-        if (cfRes?.error) {
-          errors.push(
-            `${item.referenceCode} (arus kas): ${cfRes.error.message || 'Gagal mencatat arus kas.'}`
-          );
-          itemHasError = true;
-        } else {
-          createdCashFlowsCount += 1;
-          itemInserted = true;
-        }
-      }
-    }
-
-    if (!itemHasError) {
-      if (isTopupRollover) {
-        syncedTopupLoanIds.add(loanId);
-      } else {
-        syncedLoanIds.add(loanId);
-      }
-    }
-
-    if (itemInserted && !itemHasError) {
-      syncedCount += 1;
-    } else if (!itemInserted && !itemHasError) {
-      skippedCount += 1;
-    }
+  if (targetItems.length === 0) {
+    return {
+      syncedCount: 0,
+      createdReceiptsCount: 0,
+      createdCashFlowsCount: 0,
+      skippedCount: 0,
+      errors: [],
+    };
   }
 
-  let cleanedLegacyCount = 0;
-  if (syncedLoanIds.size > 0) {
-    const cleanupRes = await cleanupRedundantLegacySaldoAwalRepayments(
-      Array.from(syncedLoanIds)
-    );
-    cleanedLegacyCount += cleanupRes.deletedCount;
-    if (cleanupRes.errors.length > 0) {
-      errors.push(...cleanupRes.errors);
-    }
-  }
+  const res = await apiFetch<
+    SyncUnreceiptedInstallmentsResult & { cleanedLegacyCount?: number }
+  >('/api/audit-orphan/sync', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'sync_installments',
+      items: targetItems,
+    }),
+  });
 
-  if (syncedTopupLoanIds.size > 0) {
-    const topupCleanupRes = await cleanupRedundantLegacyTopupRepayments(
-      Array.from(syncedTopupLoanIds)
-    );
-    cleanedLegacyCount += topupCleanupRes.deletedCount;
-    if (topupCleanupRes.errors.length > 0) {
-      errors.push(...topupCleanupRes.errors);
-    }
-  }
+  const syncedCount = Number(res?.syncedCount ?? 0);
+  const createdReceiptsCount = Number(res?.createdReceiptsCount ?? 0);
+  const createdCashFlowsCount = Number(res?.createdCashFlowsCount ?? 0);
+  const skippedCount = Number(res?.skippedCount ?? 0);
+  const cleanedLegacyCount = Number(res?.cleanedLegacyCount ?? 0);
 
   if (createdReceiptsCount > 0 || createdCashFlowsCount > 0 || cleanedLegacyCount > 0) {
     notifyOrphanAuditUpdated();
@@ -2070,6 +1488,6 @@ export async function syncUnreceiptedInstallments(
     createdReceiptsCount,
     createdCashFlowsCount,
     skippedCount,
-    errors,
+    errors: Array.isArray(res?.errors) ? res.errors : [],
   };
 }

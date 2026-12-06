@@ -1,5 +1,4 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
 import { apiFetch } from '../lib/apiClient';
 import {
   matchesSatkerFilter,
@@ -124,40 +123,11 @@ const normalizeHeader = (raw: any): string =>
     .toLowerCase()
     .replace(/[\s_-]+/g, ' ');
 
-const queryActiveMembersForTemplate = async (fields: string) => {
-  const PAGE_SIZE = 1000;
-  let from = 0;
-  let allData: any[] = [];
-  let hasMore = true;
-
-  while (hasMore) {
-    let query: any = supabase
-      .from('anggota')
-      .select(fields)
-      .eq('status', 'aktif');
-    if (query && typeof query.order === 'function') {
-      query = query.order('nama', { ascending: true });
-    }
-    if (query && typeof query.range === 'function') {
-      const { data, error } = await query.range(from, from + PAGE_SIZE - 1);
-      if (error) {
-        return { data: null, error };
-      }
-      if (data && data.length > 0) {
-        allData = allData.concat(data);
-        from += PAGE_SIZE;
-        if (data.length < PAGE_SIZE) {
-          hasMore = false;
-        }
-      } else {
-        hasMore = false;
-      }
-    } else {
-      return await query;
-    }
-  }
-
-  return { data: allData, error: null };
+const queryActiveMembersForTemplate = async (): Promise<any[]> => {
+  const res = await apiFetch<{ members?: any[] }>('/api/members?status=aktif', {
+    method: 'GET',
+  });
+  return Array.isArray(res?.members) ? res.members : [];
 };
 
 /**
@@ -227,49 +197,8 @@ export const downloadSalaryReconciliationTemplate = async (
   selectedSatker?: string
 ): Promise<boolean> => {
   try {
-    const needsSatkerFilter = Boolean(selectedSatker && selectedSatker !== SATKER_ALL);
-    const templateFields = needsSatkerFilter
-      ? 'id, nomor_referensi, nrp, nama, satker, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain'
-      : 'id, nomor_referensi, nrp, nama, bank_account_number, master_thp, take_home_pay, angsuran_lain_lain';
-
-    // 1. Ambil data anggota aktif dari public.anggota urut nama ASC dengan paginasi & fallback kolom
-    let { data, error }: { data: any; error: any } = await queryActiveMembersForTemplate(
-      templateFields
-    );
-
-    if (error && error.message) {
-      const msg = error.message.toLowerCase();
-      if (
-        msg.includes('satker') ||
-        msg.includes('nomor_referensi') ||
-        msg.includes('angsuran_lain_lain') ||
-        msg.includes('master_thp') ||
-        msg.includes('take_home_pay') ||
-        msg.includes('schema cache') ||
-        msg.includes('does not exist')
-      ) {
-        const retry = await queryActiveMembersForTemplate(
-          'id, nrp, nama, bank_account_number, master_thp, take_home_pay'
-        );
-
-        if (retry.error) {
-          const minimalRetry = await queryActiveMembersForTemplate(
-            'id, nrp, nama, bank_account_number'
-          );
-          data = minimalRetry.data;
-          error = minimalRetry.error;
-        } else {
-          data = retry.data;
-          error = retry.error;
-        }
-      }
-    }
-
-    if (error) {
-      throw error;
-    }
-
-    const rawMembers = Array.isArray(data) ? data : [];
+    // 1. Ambil data anggota aktif dari D1 (/api/members?status=aktif)
+    const rawMembers = await queryActiveMembersForTemplate();
     const filteredMembers =
       selectedSatker && selectedSatker !== SATKER_ALL
         ? rawMembers.filter((m: any) => matchesSatkerFilter(m.satker, selectedSatker))
@@ -421,75 +350,37 @@ export const parseSalaryReconciliationFile = async (
       }
     });
 
-    // Fetch members from DB (chunked .in + fallback untuk nol di depan / spasi NRP)
+    // Fetch members from D1 (/api/members) & match exact or leading-zero-stripped NRP
     const uniqueNrps = Array.from(new Set(nrpList));
     const dbDataMap = new Map<string, any>();
 
     if (uniqueNrps.length > 0) {
-      const CHUNK_SIZE = 500;
-      for (let i = 0; i < uniqueNrps.length; i += CHUNK_SIZE) {
-        const chunk = uniqueNrps.slice(i, i + CHUNK_SIZE);
-        let { data, error }: { data: any; error: any } = await supabase
-          .from('anggota')
-          .select('nrp, nama, satker, bank_account_number')
-          .in('nrp', chunk);
+      const membersRes = await apiFetch<{ members?: any[] }>('/api/members', {
+        method: 'GET',
+      });
+      const allMembers = Array.isArray(membersRes?.members) ? membersRes.members : [];
+      const byExact = new Map<string, any>();
+      const byStripped = new Map<string, any>();
 
-        if (error && error.message && error.message.toLowerCase().includes('satker')) {
-          const retry = await supabase
-            .from('anggota')
-            .select('nrp, nama, bank_account_number')
-            .in('nrp', chunk);
-          data = retry.data;
-          error = retry.error;
+      for (const a of allMembers) {
+        const cleanDbNrp = normalizeNrpValue(a.nrp);
+        if (!cleanDbNrp) continue;
+        if (!byExact.has(cleanDbNrp)) {
+          byExact.set(cleanDbNrp, a);
         }
-
-        if (error) {
-          throw error;
+        const stripped = stripLeadingZeros(cleanDbNrp);
+        if (stripped && !byStripped.has(stripped)) {
+          byStripped.set(stripped, a);
         }
-
-        (data || []).forEach((a: any) => {
-          const cleanDbNrp = normalizeNrpValue(a.nrp);
-          if (cleanDbNrp) {
-            dbDataMap.set(cleanDbNrp, a);
-          }
-        });
       }
 
-      if (dbDataMap.size < uniqueNrps.length) {
-        try {
-          const missingNrps = uniqueNrps.filter((n) => !dbDataMap.has(n));
-          if (missingNrps.length > 0) {
-            const membersRes = await apiFetch<{ members?: any[] }>('/api/members', {
-              method: 'GET',
-            });
-            const fallbackMembers = membersRes?.members ?? [];
-
-            if (fallbackMembers.length > 0) {
-              const byStripped = new Map<string, any>();
-              fallbackMembers.forEach((a: any) => {
-                const cleanDbNrp = normalizeNrpValue(a.nrp);
-                if (cleanDbNrp) {
-                  if (!byStripped.has(cleanDbNrp)) {
-                    byStripped.set(cleanDbNrp, a);
-                  }
-                  const stripped = stripLeadingZeros(cleanDbNrp);
-                  if (stripped && !byStripped.has(stripped)) {
-                    byStripped.set(stripped, a);
-                  }
-                }
-              });
-
-              missingNrps.forEach((excelNrp) => {
-                const match =
-                  byStripped.get(excelNrp) || byStripped.get(stripLeadingZeros(excelNrp));
-                if (match) {
-                  dbDataMap.set(excelNrp, match);
-                }
-              });
-            }
-          }
-        } catch {
-          // Abaikan jika environment/mock tidak mendukung query fallback
+      for (const excelNrp of uniqueNrps) {
+        const match =
+          byExact.get(excelNrp) ||
+          byExact.get(stripLeadingZeros(excelNrp)) ||
+          byStripped.get(stripLeadingZeros(excelNrp));
+        if (match) {
+          dbDataMap.set(excelNrp, match);
         }
       }
     }
@@ -589,7 +480,8 @@ export type FinalReconciliationPayload = {
 };
 
 /**
- * Update data Gaji Pokok (master_thp, take_home_pay, salary), Angsuran Lain-lain, dan nomor rekening per baris ke tabel public.anggota.
+ * Update data Gaji Pokok (master_thp, take_home_pay), Angsuran Lain-lain, dan nomor rekening
+ * secara batch per chunk ke D1 melalui `/api/members/batch` (`action: 'update_salary'`).
  */
 export const applySalaryReconciliation = async (
   previewRows: (ReconciliationItemPayload | ReconciliationResult | FinalReconciliationPayload)[],
@@ -612,11 +504,15 @@ export const applySalaryReconciliation = async (
 
   for (let i = 0; i < total; i += CHUNK_SIZE) {
     const chunk = previewRows.slice(i, i + CHUNK_SIZE);
+    const batchItems: Array<Record<string, any>> = [];
+    let lastLabel = '';
 
     for (const item of chunk) {
       const cleanNrp = normalizeNrpValue(item.nrp);
+      const memberId = String((item as any).member_id ?? (item as any).id ?? '').trim();
       const rowName = String((item as any).nama ?? '').trim();
       const rowLabel = rowName ? `${rowName} (NRP: ${cleanNrp || '-'})` : `NRP: ${cleanNrp || '-'}`;
+      lastLabel = rowLabel;
 
       const rawGajiPokok = (item as any).gaji_pokok ?? (item as any).thp ?? item.take_home_pay;
       const hasGajiPokok =
@@ -644,7 +540,6 @@ export const applySalaryReconciliation = async (
       if (hasGajiPokok && gajiPokok >= 0) {
         updatePayload.master_thp = gajiPokok;
         updatePayload.take_home_pay = gajiPokok;
-        updatePayload.salary = gajiPokok;
       }
 
       if (hasAngsuranLain && angsuranLainLain >= 0) {
@@ -655,63 +550,50 @@ export const applySalaryReconciliation = async (
         updatePayload.bank_account_number = bankAcc;
       }
 
-      if ((item as any).status === 'NOT_FOUND' || !cleanNrp || Object.keys(updatePayload).length === 0) {
+      if ((item as any).status === 'NOT_FOUND' || (!memberId && !cleanNrp) || Object.keys(updatePayload).length === 0) {
         skippedCount += 1;
         processed += 1;
-        onProgress?.({
-          processed,
-          total,
-          currentLabel: rowLabel,
-          updatedCount,
-          skippedCount,
-        });
         continue;
       }
 
-      let { error } = await supabase
-        .from('anggota')
-        .update(updatePayload)
-        .eq('nrp', cleanNrp);
-
-      // Defensive multi-retry jika kolom opsional belum ada di skema database / schema cache
-      let retryCount = 0;
-      const optionalCols = ['salary', 'angsuran_lain_lain', 'take_home_pay', 'updated_at'] as const;
-      while (error && error.message && retryCount < 4) {
-        const errMsg = error.message.toLowerCase();
-        let removedAny = false;
-        for (const col of optionalCols) {
-          if (errMsg.includes(col) && col in updatePayload) {
-            delete updatePayload[col];
-            removedAny = true;
-          }
-        }
-        if (!removedAny || Object.keys(updatePayload).length === 0) {
-          break;
-        }
-        retryCount += 1;
-        const retryResult = await supabase
-          .from('anggota')
-          .update(updatePayload)
-          .eq('nrp', cleanNrp);
-        error = retryResult.error;
-      }
-
-      if (error) {
-        console.error(`Gagal update anggota NRP ${item.nrp}:`, error);
-        errors.push(`Gagal update NRP ${item.nrp}: ${error.message}`);
-      } else {
-        updatedCount += 1;
-      }
-
-      processed += 1;
-      onProgress?.({
-        processed,
-        total,
-        currentLabel: rowLabel,
-        updatedCount,
-        skippedCount,
+      batchItems.push({
+        ...(memberId ? { id: memberId } : {}),
+        ...(cleanNrp ? { nrp: cleanNrp } : {}),
+        ...updatePayload,
       });
     }
+
+    if (batchItems.length > 0) {
+      try {
+        const res = await apiFetch<{
+          success?: boolean;
+          updatedCount?: number;
+          errors?: string[];
+        }>('/api/members/batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'update_salary',
+            items: batchItems,
+          }),
+        });
+        updatedCount += Number(res?.updatedCount ?? batchItems.length);
+        if (Array.isArray(res?.errors) && res.errors.length > 0) {
+          errors.push(...res.errors);
+        }
+      } catch (err: any) {
+        console.error('Gagal update batch gaji:', err);
+        errors.push(err?.message || 'Gagal memperbarui data gaji anggota.');
+      }
+      processed += batchItems.length;
+    }
+
+    onProgress?.({
+      processed,
+      total,
+      currentLabel: lastLabel || 'Memproses...',
+      updatedCount,
+      skippedCount,
+    });
 
     if (onProgress && i + CHUNK_SIZE < total) {
       await new Promise((resolve) => setTimeout(resolve, 16));
@@ -720,36 +602,6 @@ export const applySalaryReconciliation = async (
 
   if (errors.length > 0) {
     throw new Error(errors.join('; '));
-  }
-
-  if (updatedCount > 0) {
-    try {
-      const authRes =
-        supabase.auth && typeof supabase.auth.getUser === 'function'
-          ? await supabase.auth.getUser()
-          : null;
-      const user = authRes?.data?.user || null;
-      const auditTable: any = supabase.from('audit_logs');
-      if (auditTable && typeof auditTable.insert === 'function') {
-        const auditRes = await auditTable.insert({
-          table_name: 'anggota',
-          action: 'IMPORT_GAJI_BULANAN',
-          record_id: 'BATCH',
-          performed_by: user?.id || null,
-          new_data: {
-            updated_count: updatedCount,
-            total_rows: previewRows.length,
-            timestamp: new Date().toISOString(),
-          },
-          notes: `Import Gaji Bulanan berhasil memperbarui ${updatedCount} data anggota`,
-        });
-        if (auditRes?.error) {
-          console.warn('Gagal mencatat IMPORT_GAJI_BULANAN ke audit_logs:', auditRes.error);
-        }
-      }
-    } catch (auditErr) {
-      console.warn('Gagal mencatat IMPORT_GAJI_BULANAN ke audit_logs:', auditErr);
-    }
   }
 
   return true;
@@ -761,13 +613,19 @@ export const confirmSalaryReconciliation = async (payload: FinalReconciliationPa
       method: 'POST',
       body: JSON.stringify({
         action: 'update_salary',
-        items: payload.map((item: any) => ({
-          id: item.member_id ?? item.id,
-          nrp: item.nrp,
-          master_thp: item.master_thp ?? item.take_home_pay ?? item.thp ?? item.gaji_bersih ?? 0,
-          take_home_pay: item.take_home_pay ?? item.master_thp ?? item.thp ?? item.gaji_bersih ?? 0,
-          angsuran_lain_lain: item.angsuran_lain_lain,
-        })),
+        items: payload.map((item: any) => {
+          const bankAcc = String(
+            item.bank_account_number ?? item.rekening_baru ?? item.final_account_number ?? ''
+          ).trim();
+          return {
+            id: item.member_id ?? item.id,
+            nrp: item.nrp,
+            master_thp: item.master_thp ?? item.take_home_pay ?? item.thp ?? item.gaji_bersih ?? 0,
+            take_home_pay: item.take_home_pay ?? item.master_thp ?? item.thp ?? item.gaji_bersih ?? 0,
+            angsuran_lain_lain: item.angsuran_lain_lain,
+            ...(bankAcc ? { bank_account_number: bankAcc } : {}),
+          };
+        }),
       }),
     });
 
@@ -824,43 +682,14 @@ export function isFallbackError(error: any): boolean {
 }
 
 /**
- * Mengambil data gaji, angsuran lain-lain, dan rekening anggota untuk refresh instan.
+ * Mengambil data gaji, angsuran lain-lain, dan rekening anggota dari D1 (`/api/members`) untuk refresh instan.
  */
 export async function fetchMemberSalaryData(): Promise<MemberSalaryAccountItem[]> {
   try {
-    const baseFields = ['id', 'nomor_referensi', 'nrp', 'nama', 'satker', 'tanggal_lahir', 'bank_account_number', 'take_home_pay', 'master_thp'];
-    let selectFields = [...baseFields, 'salary', 'angsuran_lain_lain'];
-
-    let { data, error }: { data: any; error: any } = await supabase
-      .from('anggota')
-      .select(selectFields.join(', '))
-      .order('nama', { ascending: true });
-
-    let retryCount = 0;
-    while (error && error.message && retryCount < 4) {
-      const errMsg = error.message.toLowerCase();
-      const toRemove = OPTIONAL_MEMBER_SALARY_SELECT_COLS.filter(
-        (col) => errMsg.includes(col) && selectFields.includes(col)
-      );
-      if (toRemove.length === 0) break;
-      selectFields = selectFields.filter((f) => !toRemove.includes(f));
-      retryCount += 1;
-      const retry = await supabase
-        .from('anggota')
-        .select(selectFields.join(', '))
-        .order('nama', { ascending: true });
-      data = retry.data;
-      error = retry.error;
-    }
-
-    if (error) {
-      if (isFallbackError(error)) {
-        return [];
-      }
-      throw error;
-    }
-
-    return (data as MemberSalaryAccountItem[]) || [];
+    const res = await apiFetch<{ members?: MemberSalaryAccountItem[] }>('/api/members', {
+      method: 'GET',
+    });
+    return Array.isArray(res?.members) ? res.members : [];
   } catch (err: any) {
     if (isFallbackError(err)) {
       return [];
@@ -870,79 +699,15 @@ export async function fetchMemberSalaryData(): Promise<MemberSalaryAccountItem[]
 }
 
 /**
- * Mengambil seluruh data anggota beserta gaji (take_home_pay/master_thp/salary),
- * angsuran_lain_lain, dan nomor rekening dengan paginasi loop ber-batch 1000 item.
+ * Mengambil seluruh data anggota beserta gaji (`take_home_pay`/`master_thp`),
+ * `angsuran_lain_lain`, dan nomor rekening dari Cloudflare D1 (`/api/members`).
  */
 export async function fetchMembersSalaryAndAccounts(): Promise<MemberSalaryAccountItem[]> {
-  const PAGE_SIZE = 1000;
-  let from = 0;
-  let hasMore = true;
-  let allData: MemberSalaryAccountItem[] = [];
-
   try {
-    while (hasMore) {
-      let selectFields = [
-        'id',
-        'nomor_referensi',
-        'nrp',
-        'nama',
-        'satker',
-        'tanggal_lahir',
-        'bank_account_number',
-        'take_home_pay',
-        'master_thp',
-        'salary',
-        'angsuran_lain_lain',
-        'status',
-        'membership_status',
-        'created_at',
-      ];
-
-      let { data, error }: { data: any; error: any } = await supabase
-        .from('anggota')
-        .select(selectFields.join(', '))
-        .order('nama', { ascending: true })
-        .range(from, from + PAGE_SIZE - 1);
-
-      let retryCount = 0;
-      while (error && error.message && retryCount < 4) {
-        const errMsg = error.message.toLowerCase();
-        const toRemove = OPTIONAL_MEMBER_SALARY_SELECT_COLS.filter(
-          (col) => errMsg.includes(col) && selectFields.includes(col)
-        );
-        if (toRemove.length === 0) break;
-        selectFields = selectFields.filter((f) => !toRemove.includes(f));
-        retryCount += 1;
-        const retry = await supabase
-          .from('anggota')
-          .select(selectFields.join(', '))
-          .order('nama', { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
-        data = retry.data;
-        error = retry.error;
-      }
-
-      if (error) {
-        if (isFallbackError(error)) {
-          console.warn('Fallback error fetching anggota salary data:', error.message);
-          return [];
-        }
-        console.error('Error fetching paged member salary and accounts:', error.message);
-        throw new Error(`Gagal mengambil data gaji dan rekening anggota: ${error.message}`);
-      }
-
-      if (data && data.length > 0) {
-        allData = allData.concat(data as MemberSalaryAccountItem[]);
-        from += PAGE_SIZE;
-        if (data.length < PAGE_SIZE) {
-          hasMore = false;
-        }
-      } else {
-        hasMore = false;
-      }
-    }
-
-    return allData;
+    const res = await apiFetch<{ members?: MemberSalaryAccountItem[] }>('/api/members', {
+      method: 'GET',
+    });
+    return Array.isArray(res?.members) ? res.members : [];
   } catch (err: any) {
     if (isFallbackError(err)) {
       console.warn('Graceful fallback for fetchMembersSalaryAndAccounts:', err?.message);
@@ -966,43 +731,6 @@ const PAYROLL_FULL_MONTH_NAMES = [
   'November',
   'Desember',
 ];
-
-async function fetchAllRowsSafe<T = any>(
-  tableName: string,
-  selectCols: string,
-  filterFn?: (q: any) => any
-): Promise<T[]> {
-  try {
-    const PAGE_SIZE = 1000;
-    let from = 0;
-    let all: T[] = [];
-    let hasMore = true;
-
-    while (hasMore) {
-      const table: any = supabase.from(tableName);
-      if (!table || typeof table.select !== 'function') return [];
-      let q: any = table.select(selectCols);
-      if (filterFn) q = filterFn(q);
-      if (q && typeof q.range === 'function') {
-        const { data, error } = await q.range(from, from + PAGE_SIZE - 1);
-        if (error || !data || data.length === 0) {
-          hasMore = false;
-        } else {
-          all = all.concat(data);
-          from += PAGE_SIZE;
-          if (data.length < PAGE_SIZE) hasMore = false;
-        }
-      } else {
-        const { data, error } = await q;
-        if (!error && Array.isArray(data)) all = data;
-        hasMore = false;
-      }
-    }
-    return all;
-  } catch {
-    return [];
-  }
-}
 
 /**
  * Mengekspor daftar tagihan kolektif potong gaji per Satker (.xlsx) untuk periode bulan & tahun terpilih,
@@ -1041,14 +769,20 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     storeCreditRes,
     activeFailedDebits,
   ] = await Promise.all([
-    fetchAllRowsSafe<any>('deposit_types', 'id, code, name, default_amount'),
+    apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' })
+      .then((r) => (Array.isArray(r?.types) ? r.types : []))
+      .catch(() => []),
     getRateTiers(undefined, false).catch(() => []),
     getMemberLebaranRates().catch(() => []),
-    fetchAllRowsSafe<any>(
-      'deposit_transactions',
-      'amount, transaction_type, for_year, for_month, member_deposits!inner(member_id, deposit_type_id)',
-      (q) => q.eq('for_year', year).eq('for_month', month).eq('transaction_type', 'deposit')
-    ),
+    apiFetch<{ transactions?: any[] }>(
+      '/api/deposits?view=transactions&period_year=' +
+        encodeURIComponent(String(year)) +
+        '&period_month=' +
+        encodeURIComponent(String(month)),
+      { method: 'GET' }
+    )
+      .then((r) => (Array.isArray(r?.transactions) ? r.transactions : []))
+      .catch(() => []),
     apiFetch<{ loans?: any[]; schedules?: any[] }>(
       `/api/loans/matrix?year=${encodeURIComponent(String(year))}`,
       { method: 'GET' }
@@ -1057,9 +791,9 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       '/api/store-credit?plan_status=active',
       { method: 'GET' }
     ).catch(() => ({ plans: [], schedules: [] })),
-    fetchAllRowsSafe<any>('failed_debits', 'member_id, remaining_balance, status', (q) =>
-      q.eq('status', 'active')
-    ),
+    apiFetch<{ records?: any[] }>('/api/failed-debits?status=active', { method: 'GET' })
+      .then((r) => (Array.isArray(r?.records) ? r.records : []))
+      .catch(() => []),
   ]);
 
   const unpaidStoreCreditSchedules = (storeCreditRes?.schedules || []).filter(
@@ -1088,9 +822,10 @@ export async function exportPayrollBillingBySatkerExcel(params: {
   const paidSavingsMap = new Map<string, { wajib: number; belanja: number; lebaran: number }>();
 
   for (const tx of periodDepositTxs) {
+    if (String(tx?.transaction_type || '').toLowerCase() !== 'deposit') continue;
     const md = Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits;
-    const mId = md?.member_id;
-    const tCode = typeCodeById.get(md?.deposit_type_id);
+    const mId = tx?.member_id ?? md?.member_id;
+    const tCode = typeCodeById.get(tx?.deposit_type_id ?? md?.deposit_type_id);
     if (!mId || !tCode) continue;
     const cur = paidSavingsMap.get(mId) || { wajib: 0, belanja: 0, lebaran: 0 };
     const amt = Number(tx.amount || 0);

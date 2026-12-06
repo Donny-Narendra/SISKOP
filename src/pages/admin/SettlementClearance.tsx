@@ -3,6 +3,7 @@ import { Search, Printer, CheckCircle, AlertTriangle, Info } from 'lucide-react'
 import { Anggota, getAnggotaWithSimpanan } from '../../services/koperasiService';
 import { settlementService, SettlementSummary } from '../../services/settlementService';
 import { formatCurrency } from '../../utils/formatCurrency';
+import { isResignedMemberRecord } from '../../utils/clearanceCashFlowFormat';
 import { ClearancePrintTemplate } from '../../components/settlement/ClearancePrintTemplate';
 import { ClearanceActionModal } from '../../components/settlement/ClearanceActionModal';
 import AdminLayout from '../../components/layout/AdminLayout';
@@ -29,8 +30,8 @@ export default function SettlementClearance() {
   const fetchMembers = async () => {
     try {
       const data = await getAnggotaWithSimpanan();
-      // Only active members can be cleared
-      setMembers(data.filter(a => a.status !== 'keluar'));
+      // Only non-resigned members can be cleared (retains PENDING_RESIGNED / READY_TO_RESIGN)
+      setMembers(data.filter((a) => !isResignedMemberRecord(a)));
     } catch (err: any) {
       setError(err.message);
     }
