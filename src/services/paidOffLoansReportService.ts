@@ -1,15 +1,11 @@
 import ExcelJS from 'exceljs';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { calculateRepaymentPortions } from './loanService';
-import {
-  filterRedundantLegacySaldoAwalRepayments,
-  isLegacyLumpSumSaldoAwalRepayment,
-} from './orphanAuditService';
+import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
 import type { KoperasiProfile } from './settingsService';
 import { formatTanggalLahirWithAge } from '../utils/dateUtils';
-import { fetchAllPaginatedSafe } from '../utils/supabasePagination';
 
 export interface LoanTypeOption {
   id: string;
@@ -224,598 +220,51 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 
 export async function getLoanTypesForFilter(): Promise<LoanTypeOption[]> {
   try {
-    let query: any = supabase
-      .from('loan_types')
-      .select('id, code, name');
-
-    if (query && typeof query.order === 'function') {
-      query = query.order('name', { ascending: true });
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      console.warn('Gagal memuat daftar loan_types:', error.message);
-      return [];
-    }
-    return (data || []) as LoanTypeOption[];
+    const res = await apiFetch<{
+      products?: LoanTypeOption[];
+      loan_types?: LoanTypeOption[];
+    }>('/api/loans/products');
+    const list = Array.isArray(res?.loan_types)
+      ? res.loan_types
+      : Array.isArray(res?.products)
+        ? res.products
+        : [];
+    return list
+      .map((lt) => ({
+        id: lt.id,
+        code: lt.code,
+        name: lt.name,
+      }))
+      .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'id'));
   } catch (err) {
     console.warn('Exception saat memuat loan_types:', err);
     return [];
   }
 }
 
-async function fetchCandidateLoansFromDb(candidateLoanIds?: string[]): Promise<any[]> {
-  const idChunks: Array<string[] | null> = candidateLoanIds
-    ? chunkArray(candidateLoanIds, 80)
-    : [null];
-
-  const allLoans: any[] = [];
-  const seenLoanIds = new Set<string>();
-  const pushLoans = (rows: any[]) => {
-    for (const row of rows) {
-      if (row?.id) {
-        if (seenLoanIds.has(row.id)) continue;
-        seenLoanIds.add(row.id);
-      }
-      allLoans.push(row);
-    }
-  };
-
-  for (const idChunk of idChunks) {
-    const { data: joinedLoans, error: joinErr } = await fetchAllPaginatedSafe(() => {
-      let q: any = supabase
-        .from('loans')
-        .select(`
-          *,
-          loan_types ( id, code, name, financing_scheme ),
-          member:anggota ( id, nrp, nama, tanggal_lahir )
-        `);
-      if (idChunk) {
-        q = q.in('id', idChunk);
-      }
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-    if (!joinErr && Array.isArray(joinedLoans)) {
-      pushLoans(joinedLoans);
-      continue;
-    }
-
-    console.warn('Fallback query loans tanpa kolom financing_scheme:', joinErr?.message);
-    const { data: fallbackJoinedLoans, error: fallbackJoinErr } = await fetchAllPaginatedSafe(() => {
-      let q: any = supabase
-        .from('loans')
-        .select(`
-          *,
-          loan_types ( id, code, name ),
-          member:anggota ( id, nrp, nama, tanggal_lahir )
-        `);
-      if (idChunk) {
-        q = q.in('id', idChunk);
-      }
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-    if (!fallbackJoinErr && Array.isArray(fallbackJoinedLoans)) {
-      pushLoans(fallbackJoinedLoans);
-      continue;
-    }
-
-    console.warn('Fallback query loans tanpa relasi bersarang:', fallbackJoinErr?.message);
-    const { data: plainLoans, error: plainErr } = await fetchAllPaginatedSafe(() => {
-      let q: any = supabase.from('loans').select('*');
-      if (idChunk) {
-        q = q.in('id', idChunk);
-      }
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-    if (plainErr) {
-      console.error('Gagal mengambil data loans:', plainErr.message);
-      throw plainErr;
-    }
-    if (Array.isArray(plainLoans)) {
-      pushLoans(plainLoans);
-    }
-  }
-
-  return allLoans;
-}
-
-async function discoverCandidateLoanIdsForFiscalYear(fiscalYear: number): Promise<string[]> {
-  const yearStart = `${fiscalYear}-01-01T00:00:00.000Z`;
-  const yearEnd = `${fiscalYear}-12-31T23:59:59.999Z`;
-  const yearStartDate = `${fiscalYear}-01-01`;
-  const yearEndDate = `${fiscalYear}-12-31`;
-
-  const fetchRepaymentIds = async (): Promise<string[]> => {
-    try {
-      const { data, error } = await fetchAllPaginatedSafe(() => {
-        let q: any = supabase
-          .from('loan_repayments')
-          .select('loan_id')
-          .gte('payment_date', yearStart)
-          .lte('payment_date', yearEnd);
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-      if (error || !Array.isArray(data)) return [];
-      return data.map((r: any) => r?.loan_id).filter(Boolean);
-    } catch {
-      return [];
-    }
-  };
-
-  const fetchScheduleIds = async (): Promise<string[]> => {
-    try {
-      const { data, error } = await fetchAllPaginatedSafe(() => {
-        let q: any = supabase
-          .from('loan_schedules')
-          .select('loan_id')
-          .eq('status', 'paid')
-          .gte('due_date', yearStartDate)
-          .lte('due_date', yearEndDate);
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-      if (error || !Array.isArray(data)) return [];
-      return data.map((s: any) => s?.loan_id).filter(Boolean);
-    } catch {
-      return [];
-    }
-  };
-
-  const fetchCompletedLoanIds = async (): Promise<string[]> => {
-    try {
-      const { data, error } = await fetchAllPaginatedSafe(() => {
-        let q: any = supabase
-          .from('loans')
-          .select('id')
-          .in('status', ['completed', 'paid_off'])
-          .gte('updated_at', yearStart)
-          .lte('updated_at', yearEnd);
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-
-      if (!error && Array.isArray(data)) {
-        return data.map((l: any) => l?.id).filter(Boolean);
-      }
-
-      const { data: fallbackData, error: fallbackErr } = await fetchAllPaginatedSafe(() => {
-        let q: any = supabase
-          .from('loans')
-          .select('id')
-          .in('status', ['completed', 'paid_off'])
-          .gte('disbursed_at', yearStartDate)
-          .lte('disbursed_at', yearEndDate);
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-
-      if (!fallbackErr && Array.isArray(fallbackData)) {
-        return fallbackData.map((l: any) => l?.id).filter(Boolean);
-      }
-      return [];
-    } catch {
-      return [];
-    }
-  };
-
-  const [repayIds, schedIds, completedIds] = await Promise.all([
-    fetchRepaymentIds(),
-    fetchScheduleIds(),
-    fetchCompletedLoanIds(),
-  ]);
-
-  return Array.from(new Set([...repayIds, ...schedIds, ...completedIds]));
-}
-
-function isPostgrestColumnError(err: any): boolean {
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    code === 'PGRST204' ||
-    code === '42703' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
-}
-
-let migrationRepaymentBackfillLock: Promise<void> | null = null;
-
-async function fetchExistingRepaymentsChunkSafe(
-  repayTable: any,
-  loanIdChunk: string[]
-): Promise<{ rows: any[]; failed: boolean }> {
-  const columnVariants = [
-    'id, loan_id, schedule_id, amount_paid, payment_method, receipt_number, notes',
-    'id, loan_id, schedule_id, amount_paid, payment_method, notes',
-    'id, loan_id, schedule_id, amount_paid',
-  ];
-
-  for (let i = 0; i < columnVariants.length; i++) {
-    const cols = columnVariants[i];
-    const { data, error } = await fetchAllPaginatedSafe<any>(() => {
-      let q: any = repayTable.select(cols);
-      if (!q) return null;
-      if (typeof q.in === 'function') {
-        q = q.in('loan_id', loanIdChunk);
-      }
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-
-    if (!error) {
-      return { rows: Array.isArray(data) ? data : [], failed: false };
-    }
-    if (isPostgrestColumnError(error) && i < columnVariants.length - 1) {
-      continue;
-    }
-    return { rows: [], failed: true };
-  }
-
-  return { rows: [], failed: true };
-}
-
-async function runSyncMissingMigrationRepaymentsForSettledSchedules(): Promise<void> {
-  try {
-    if (!supabase || typeof supabase.from !== 'function') {
-      return;
-    }
-
-    const schedTable: any = supabase.from('loan_schedules');
-    if (!schedTable || typeof schedTable.select !== 'function') {
-      return;
-    }
-
-    const { data: rawPaidSchedules, error: schedErr } = await fetchAllPaginatedSafe<any>(() => {
-      let q: any = schedTable.select(
-        'id, loan_id, period_number, due_date, target_amount, paid_amount, status'
-      );
-      if (!q || typeof q.or !== 'function') {
-        return null;
-      }
-      q = q.or('paid_amount.gt.0,status.eq.paid');
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-
-    if (schedErr || !Array.isArray(rawPaidSchedules) || rawPaidSchedules.length === 0) {
-      return;
-    }
-
-    const seenSchedIds = new Set<string>();
-    const candidateSchedules: any[] = [];
-    for (const sch of rawPaidSchedules) {
-      if (!sch?.id || !sch?.loan_id) continue;
-      const schId = String(sch.id);
-      if (seenSchedIds.has(schId)) continue;
-      seenSchedIds.add(schId);
-
-      const paidAmt = Number(sch.paid_amount || 0);
-      const statusLower = String(sch.status || '').trim().toLowerCase();
-      if (paidAmt > 0 || statusLower === 'paid') {
-        candidateSchedules.push(sch);
-      }
-    }
-
-    if (candidateSchedules.length === 0) {
-      return;
-    }
-
-    candidateSchedules.sort((a, b) => {
-      const loanCmp = String(a.loan_id).localeCompare(String(b.loan_id));
-      if (loanCmp !== 0) return loanCmp;
-      return Number(a.period_number || 0) - Number(b.period_number || 0);
-    });
-
-    const targetLoanIds = Array.from(
-      new Set(candidateSchedules.map((s) => String(s.loan_id)).filter(Boolean))
-    );
-
-    const loansTable: any = supabase.from('loans');
-    if (!loansTable || typeof loansTable.select !== 'function') {
-      return;
-    }
-    const loanMetaById = new Map<string, any>();
-    let loansMetaFailed = false;
-    for (const idChunk of chunkArray(targetLoanIds, 80)) {
-      const { data: loansMeta, error: loansMetaErr } = await fetchAllPaginatedSafe<any>(() => {
-        let q: any = loansTable.select('id, loan_number, disbursed_at, created_at');
-        if (!q) return null;
-        if (typeof q.in === 'function') {
-          q = q.in('id', idChunk);
-        }
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-      if (loansMetaErr) {
-        loansMetaFailed = true;
-        break;
-      }
-      if (Array.isArray(loansMeta)) {
-        for (const l of loansMeta) {
-          if (l?.id) loanMetaById.set(String(l.id), l);
-        }
-      }
-    }
-    if (loansMetaFailed) {
-      return;
-    }
-
-    const repayTable: any = supabase.from('loan_repayments');
-    if (!repayTable || typeof repayTable.select !== 'function') {
-      return;
-    }
-    const existingRepsByLoan = new Map<string, any[]>();
-    const seenRepayIds = new Set<string>();
-    for (const idChunk of chunkArray(targetLoanIds, 80)) {
-      const { rows: repsData, failed } = await fetchExistingRepaymentsChunkSafe(
-        repayTable,
-        idChunk
-      );
-      if (failed) {
-        return;
-      }
-      for (const r of repsData) {
-        if (!r) continue;
-        if (r.id) {
-          const rId = String(r.id);
-          if (seenRepayIds.has(rId)) continue;
-          seenRepayIds.add(rId);
-        }
-        const lId = String(r.loan_id || '');
-        if (!lId) continue;
-        const list = existingRepsByLoan.get(lId) || [];
-        list.push(r);
-        existingRepsByLoan.set(lId, list);
-      }
-    }
-
-    const schedulesByLoan = new Map<string, any[]>();
-    for (const sch of candidateSchedules) {
-      const lId = String(sch.loan_id);
-      const list = schedulesByLoan.get(lId) || [];
-      list.push(sch);
-      schedulesByLoan.set(lId, list);
-    }
-
-    const todayYmd = getLocalTodayYmd();
-    type BackfillPayload = {
-      loan_id: string;
-      schedule_id: string;
-      amount_paid: number;
-      payment_date: string;
-      payment_method: string;
-      receipt_number: string;
-      notes: string;
-    };
-    const payloadsToInsert: BackfillPayload[] = [];
-    const plannedReceiptNos = new Set<string>();
-
-    for (const loanId of targetLoanIds) {
-      const loan = loanMetaById.get(loanId);
-      if (!loan) continue;
-
-      const loanNumber = String(
-        loan.loan_number || `LOAN-${loanId.slice(0, 8).toUpperCase()}`
-      ).trim();
-      const loanSchedules = schedulesByLoan.get(loanId) || [];
-      const existingReps = existingRepsByLoan.get(loanId) || [];
-
-      const existingScheduleIds = new Set<string>();
-      const existingReceiptNos = new Set<string>();
-      let nonLegacyUnscheduledTotal = 0;
-
-      for (const rep of existingReps) {
-        if (rep?.schedule_id) {
-          existingScheduleIds.add(String(rep.schedule_id));
-        }
-        if (rep?.receipt_number) {
-          existingReceiptNos.add(String(rep.receipt_number).trim().toUpperCase());
-        }
-        const hasPeriodTagInReceipt = /\/B\d+/i.test(String(rep?.receipt_number || ''));
-        const hasPeriodTagInNotes = /(?:bln|bulan)\s*ke[-\s]*\d+/i.test(String(rep?.notes || ''));
-        if (
-          !rep?.schedule_id &&
-          !hasPeriodTagInReceipt &&
-          !hasPeriodTagInNotes &&
-          !isLegacyLumpSumSaldoAwalRepayment(rep)
-        ) {
-          nonLegacyUnscheduledTotal += Math.round(Number(rep?.amount_paid || 0));
-        }
-      }
-
-      const missingPayloadsForLoan: BackfillPayload[] = [];
-      let totalMissingScheduleAmount = 0;
-
-      for (const sch of loanSchedules) {
-        const schId = String(sch.id);
-        const periodNumber = Number(sch.period_number || 0);
-        const receiptNo = `KW-MIGRASI/${loanNumber}/B${periodNumber}`;
-        const receiptNoUpper = receiptNo.toUpperCase();
-
-        if (
-          existingScheduleIds.has(schId) ||
-          existingReceiptNos.has(receiptNoUpper) ||
-          plannedReceiptNos.has(receiptNoUpper)
-        ) {
-          continue;
-        }
-
-        const amountPaid = Math.round(Number(sch.paid_amount || sch.target_amount || 0));
-        if (amountPaid <= 0) {
-          continue;
-        }
-
-        const rawDateCandidate =
-          normalizeDateYmd(sch.due_date) ||
-          normalizeDateYmd(loan.disbursed_at) ||
-          normalizeDateYmd(loan.created_at) ||
-          todayYmd;
-        const safeYmd = clampIsoOrYmdToToday(rawDateCandidate, todayYmd) || todayYmd;
-
-        missingPayloadsForLoan.push({
-          loan_id: loanId,
-          schedule_id: schId,
-          amount_paid: amountPaid,
-          payment_date: `${safeYmd}T08:00:00.000Z`,
-          payment_method: 'SALDO_AWAL_MIGRASI',
-          receipt_number: receiptNo,
-          notes: `Angsuran Saldo Awal Migrasi (${loanNumber}) Bln ke-${periodNumber}`,
-        });
-        totalMissingScheduleAmount += amountPaid;
-      }
-
-      if (
-        missingPayloadsForLoan.length > 0 &&
-        nonLegacyUnscheduledTotal > 0 &&
-        totalMissingScheduleAmount > 0 &&
-        nonLegacyUnscheduledTotal >= totalMissingScheduleAmount - 5
-      ) {
-        continue;
-      }
-
-      for (const payload of missingPayloadsForLoan) {
-        plannedReceiptNos.add(payload.receipt_number.toUpperCase());
-        payloadsToInsert.push(payload);
-      }
-    }
-
-    // Batch insert ke public.loan_repayments tanpa menulis ke public.cash_flow
-    const insertedByLoan = new Map<string, BackfillPayload[]>();
-    if (payloadsToInsert.length > 0 && typeof repayTable.insert === 'function') {
-      for (const batch of chunkArray(payloadsToInsert, 80)) {
-        try {
-          let insRes = await repayTable.insert(batch);
-          if (insRes?.error && isPostgrestColumnError(insRes.error)) {
-            const fallbackBatch = batch.map(
-              ({ receipt_number: _omitted, ...fallbackPayload }) => fallbackPayload
-            );
-            insRes = await repayTable.insert(fallbackBatch);
-          }
-          if (!insRes?.error) {
-            for (const item of batch) {
-              const list = insertedByLoan.get(item.loan_id) || [];
-              list.push(item);
-              insertedByLoan.set(item.loan_id, list);
-            }
-          }
-        } catch {
-          // Non-blocking per-batch insert
-        }
-      }
-    }
-
-    // Bersihkan baris gelondongan SALDO_AWAL / migrasi_awal untuk kontrak yang memiliki SALDO_AWAL_MIGRASI
-    const redundantIdsToDelete: string[] = [];
-    for (const loanId of targetLoanIds) {
-      const existingReps = existingRepsByLoan.get(loanId) || [];
-      const newlyInsertedReps = insertedByLoan.get(loanId) || [];
-      if (existingReps.length === 0) continue;
-
-      const { redundant } = filterRedundantLegacySaldoAwalRepayments([
-        ...existingReps,
-        ...newlyInsertedReps,
-      ]);
-      for (const rep of redundant) {
-        if (rep?.id) {
-          redundantIdsToDelete.push(String(rep.id));
-        }
-      }
-    }
-
-    const uniqueRedundantIds = Array.from(new Set(redundantIdsToDelete));
-    if (uniqueRedundantIds.length > 0 && typeof repayTable.delete === 'function') {
-      for (const idChunk of chunkArray(uniqueRedundantIds, 80)) {
-        try {
-          const delQ: any = repayTable.delete();
-          if (delQ && typeof delQ.in === 'function') {
-            await delQ.in('id', idChunk);
-          } else {
-            for (let idx = 0; idx < idChunk.length; idx++) {
-              const singleDelQ: any = idx === 0 ? delQ : repayTable.delete();
-              if (singleDelQ && typeof singleDelQ.eq === 'function') {
-                await singleDelQ.eq('id', idChunk[idx]);
-              }
-            }
-          }
-        } catch {
-          // Non-blocking legacy SALDO_AWAL cleanup
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Non-blocking migration repayment backfill error:', err);
-  }
-}
-
 /**
- * Menyinkronkan kwitansi migrasi per periode (`SALDO_AWAL_MIGRASI`) secara idempoten
- * dengan in-flight lock untuk jadwal yang sudah terbayar namun belum memiliki baris di `loan_repayments`,
- * tanpa menyisipkan mutasi ke `cash_flow`.
+ * Dipertahankan demi kompatibilitas signature API; sinkronisasi kwitansi migrasi
+ * kini dijalankan secara server-side di endpoint D1 saat impor dan audit orphan.
  */
 export async function syncMissingMigrationRepaymentsForSettledSchedules(): Promise<void> {
-  if (migrationRepaymentBackfillLock) {
-    return migrationRepaymentBackfillLock;
-  }
-
-  const runPromise = runSyncMissingMigrationRepaymentsForSettledSchedules().finally(() => {
-    if (migrationRepaymentBackfillLock === runPromise) {
-      migrationRepaymentBackfillLock = null;
-    }
-  });
-  migrationRepaymentBackfillLock = runPromise;
-  return runPromise;
+  return;
 }
 
 export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOffLoansSummary> {
-  await syncMissingMigrationRepaymentsForSettledSchedules();
   const hasFiscalYear = typeof fiscalYear === 'number' && Number.isFinite(fiscalYear);
-  let rawLoans: any[] = [];
+  const endpoint = hasFiscalYear
+    ? `/api/reports/paid-off-loans?fiscal_year=${encodeURIComponent(String(fiscalYear))}`
+    : '/api/reports/paid-off-loans';
 
+  let apiRes: { loans?: any[]; loanTypes?: LoanTypeOption[] };
   try {
-    if (hasFiscalYear) {
-      const candidateIds = await discoverCandidateLoanIdsForFiscalYear(fiscalYear as number);
-      if (candidateIds.length === 0) {
-        return {
-          totalPaidOffLoans: 0,
-          uniqueMembersCount: 0,
-          totalPrincipalAmount: 0,
-          totalPaidAmount: 0,
-          rows: [],
-        };
-      }
-      rawLoans = await fetchCandidateLoansFromDb(candidateIds);
-    } else {
-      rawLoans = await fetchCandidateLoansFromDb();
-    }
+    apiRes = await apiFetch<{ loans?: any[]; loanTypes?: LoanTypeOption[] }>(endpoint);
   } catch (err) {
     console.error('Error fetching loans for paid-off report:', err);
     throw err;
   }
 
+  const rawLoans = Array.isArray(apiRes?.loans) ? apiRes.loans : [];
   if (rawLoans.length === 0) {
     return {
       totalPaidOffLoans: 0,
@@ -826,7 +275,7 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     };
   }
 
-  // Filter awal agar tidak memuat jadwal untuk pinjaman yang jelas ditolak / masih draft
+  // Filter awal agar tidak memproses pinjaman yang jelas ditolak / masih draft
   const candidateLoans = rawLoans.filter((loan) => {
     const st = String(loan?.status || '').toLowerCase();
     return st !== 'rejected' && st !== 'draft' && st !== 'cancelled';
@@ -842,101 +291,54 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     };
   }
 
-  // Siapkan lookup anggota dan loan_types bila relasi pada baris tertentu tidak lengkap
-  const needsMemberLookup = candidateLoans.some((l) => !unwrapRelation(l.member) && !unwrapRelation(l.anggota));
-  const needsLoanTypeLookup = candidateLoans.some((l) => !unwrapRelation(l.loan_types) && !unwrapRelation(l.loanType));
-
-  const memberMap = new Map<string, any>();
-  if (needsMemberLookup) {
-    try {
-      const { data: membersData } = await supabase
-        .from('anggota')
-        .select('id, nrp, nama, tanggal_lahir');
-      (membersData || []).forEach((m: any) => {
-        if (m?.id) memberMap.set(m.id, m);
-      });
-    } catch {
-      // Non-fatal fallback
-    }
-  }
-
   const loanTypeMap = new Map<string, LoanTypeOption>();
-  if (needsLoanTypeLookup) {
+  if (Array.isArray(apiRes?.loanTypes)) {
+    apiRes.loanTypes.forEach((lt) => {
+      if (lt?.id) loanTypeMap.set(lt.id, lt);
+    });
+  } else if (
+    candidateLoans.some(
+      (l) => !unwrapRelation(l.loan_types) && !unwrapRelation(l.loanType) && !unwrapRelation(l.loan_type)
+    )
+  ) {
     const types = await getLoanTypesForFilter();
     types.forEach((lt) => {
       if (lt?.id) loanTypeMap.set(lt.id, lt);
     });
   }
 
-  const loanIds = Array.from(new Set(candidateLoans.map((l) => l.id).filter(Boolean)));
   const schedulesByLoan = new Map<string, any[]>();
   const repaymentsByLoan = new Map<string, any[]>();
   const seenScheduleIds = new Set<string>();
   const seenRepaymentIds = new Set<string>();
 
-  for (const idChunk of chunkArray(loanIds, 80)) {
-    try {
-      const { data: schedData, error: schedErr } = await fetchAllPaginatedSafe(() => {
-        let schedQ: any = supabase
-          .from('loan_schedules')
-          .select('*')
-          .in('loan_id', idChunk);
-        if (schedQ && typeof schedQ.order === 'function') {
-          schedQ = schedQ.order('period_number', { ascending: true });
-          if (typeof schedQ.range === 'function') {
-            schedQ = schedQ.order('id', { ascending: true });
-          }
-        }
-        return schedQ;
-      });
-      if (!schedErr && Array.isArray(schedData)) {
-        schedData.forEach((s: any) => {
-          if (s?.id) {
-            if (seenScheduleIds.has(s.id)) return;
-            seenScheduleIds.add(s.id);
-          }
-          const list = schedulesByLoan.get(s.loan_id) || [];
-          list.push(s);
-          schedulesByLoan.set(s.loan_id, list);
-        });
+  for (const loan of candidateLoans) {
+    if (!loan?.id) continue;
+    const rawScheds = Array.isArray(loan.loan_schedules) ? loan.loan_schedules : [];
+    for (const s of rawScheds) {
+      if (s?.id) {
+        if (seenScheduleIds.has(s.id)) continue;
+        seenScheduleIds.add(s.id);
       }
-    } catch (err) {
-      console.warn('Gagal memuat loan_schedules untuk laporan lunas:', err);
+      const list = schedulesByLoan.get(loan.id) || [];
+      list.push(s);
+      schedulesByLoan.set(loan.id, list);
     }
 
-    try {
-      const { data: repayData, error: repayErr } = await fetchAllPaginatedSafe(() => {
-        let repayQ: any = supabase
-          .from('loan_repayments')
-          .select('*')
-          .in('loan_id', idChunk);
-        if (repayQ && typeof repayQ.order === 'function') {
-          repayQ = repayQ.order('payment_date', { ascending: true });
-          if (typeof repayQ.range === 'function') {
-            repayQ = repayQ.order('id', { ascending: true });
-          }
-        }
-        return repayQ;
-      });
-      if (!repayErr && Array.isArray(repayData)) {
-        repayData.forEach((r: any) => {
-          if (r?.id) {
-            if (seenRepaymentIds.has(r.id)) return;
-            seenRepaymentIds.add(r.id);
-          }
-          const list = repaymentsByLoan.get(r.loan_id) || [];
-          list.push(r);
-          repaymentsByLoan.set(r.loan_id, list);
-        });
+    const rawRepays = Array.isArray(loan.loan_repayments) ? loan.loan_repayments : [];
+    for (const r of rawRepays) {
+      if (r?.id) {
+        if (seenRepaymentIds.has(r.id)) continue;
+        seenRepaymentIds.add(r.id);
       }
-    } catch (err) {
-      console.warn('Gagal memuat loan_repayments untuk laporan lunas:', err);
+      const list = repaymentsByLoan.get(loan.id) || [];
+      list.push(r);
+      repaymentsByLoan.set(loan.id, list);
     }
   }
 
   const rows: PaidOffLoanReportRow[] = [];
   const mismarkedLoansToRepair: Array<{ id: string; actualRemaining: number }> = [];
-  const redundantLegacyRepaymentIdsToDelete: string[] = [];
 
   for (const loan of candidateLoans) {
     const loanSchedules = (schedulesByLoan.get(loan.id) || []).slice().sort(
@@ -945,13 +347,8 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     const rawLoanRepayments = (repaymentsByLoan.get(loan.id) || []).slice().sort(
       (a, b) => toTimestamp(a.payment_date) - toTimestamp(b.payment_date)
     );
-    const { cleaned: loanRepayments, redundant: redundantLegacyReps } =
+    const { cleaned: loanRepayments } =
       filterRedundantLegacySaldoAwalRepayments(rawLoanRepayments);
-    for (const rep of redundantLegacyReps) {
-      if (rep?.id) {
-        redundantLegacyRepaymentIdsToDelete.push(String(rep.id));
-      }
-    }
 
     const statusLower = String(loan.status || '').toLowerCase();
     const totalAkad = Number(loan.principal_amount || loan.amount || 0);
@@ -968,7 +365,8 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     const totalPaidComputed = Math.max(totalPaidFromRepayments, totalPaidFromSchedules);
     const unpaidCount = loanSchedules.filter((s) => !isScheduleSettled(s)).length;
 
-    const isExplicitCompleted = statusLower === 'completed' || statusLower === 'paid_off';
+    const isExplicitCompleted =
+      statusLower === 'completed' || statusLower === 'paid_off' || statusLower === 'paid';
     const hasZeroOrNegativeSisa =
       loan.sisa_pinjaman !== undefined &&
       loan.sisa_pinjaman !== null &&
@@ -994,9 +392,18 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     }
 
     // Sinkronkan status pinjaman yang masih 'active'/'approved' namun sudah 100% lunas
-    if ((statusLower === 'active' || statusLower === 'approved') && isTrulyPaidOff) {
+    if (
+      (statusLower === 'active' ||
+        statusLower === 'approved' ||
+        statusLower === 'berjalan' ||
+        statusLower === 'disbursed') &&
+      isTrulyPaidOff
+    ) {
       try {
-        await supabase.from('loans').update({ status: 'completed' }).eq('id', loan.id);
+        await apiFetch(`/api/loans/${encodeURIComponent(loan.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'completed', sisa_pinjaman: 0 }),
+        });
       } catch {
         // Non-blocking synchronization
       }
@@ -1005,7 +412,6 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     const relMember =
       unwrapRelation(loan.member) ||
       unwrapRelation(loan.anggota) ||
-      memberMap.get(loan.member_id) ||
       null;
 
     const relLoanType =
@@ -1204,59 +610,26 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
 
   // Kembalikan kontrak yang keliru ditandai lunas menjadi 'active' dengan sisa_pinjaman aktual
   if (mismarkedLoansToRepair.length > 0) {
-    const nowIso = new Date().toISOString();
     try {
-      const loansTable: any = supabase.from('loans');
-      if (loansTable && typeof loansTable.update === 'function') {
-        for (const repairBatch of chunkArray(mismarkedLoansToRepair, 10)) {
-          await Promise.all(
-            repairBatch.map(async (item) => {
-              try {
-                const res: any = await supabase
-                  .from('loans')
-                  .update({
-                    status: 'active',
-                    sisa_pinjaman: item.actualRemaining,
-                    updated_at: nowIso,
-                  })
-                  .eq('id', item.id);
-                if (res?.error && String(res.error.message || '').toLowerCase().includes('sisa_pinjaman')) {
-                  await supabase
-                    .from('loans')
-                    .update({ status: 'active', updated_at: nowIso })
-                    .eq('id', item.id);
-                }
-              } catch {
-                // Non-blocking per-loan repair
-              }
-            })
-          );
-        }
+      for (const repairBatch of chunkArray(mismarkedLoansToRepair, 10)) {
+        await Promise.all(
+          repairBatch.map(async (item) => {
+            try {
+              await apiFetch(`/api/loans/${encodeURIComponent(item.id)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  status: 'active',
+                  sisa_pinjaman: item.actualRemaining,
+                }),
+              });
+            } catch {
+              // Non-blocking per-loan repair
+            }
+          })
+        );
       }
     } catch {
       // Non-blocking auto-repair fallback
-    }
-  }
-
-  // Bersihkan rekaman gelondongan SALDO_AWAL lama yang sudah dipecah menjadi SALDO_AWAL_MIGRASI
-  const uniqueRedundantRepayIds = Array.from(new Set(redundantLegacyRepaymentIdsToDelete));
-  if (uniqueRedundantRepayIds.length > 0) {
-    try {
-      const repayTable: any = supabase.from('loan_repayments');
-      if (repayTable && typeof repayTable.delete === 'function') {
-        for (const idChunk of chunkArray(uniqueRedundantRepayIds, 80)) {
-          try {
-            const delQ: any = repayTable.delete();
-            if (delQ && typeof delQ.in === 'function') {
-              await delQ.in('id', idChunk);
-            }
-          } catch {
-            // Non-blocking legacy SALDO_AWAL cleanup
-          }
-        }
-      }
-    } catch {
-      // Non-blocking legacy SALDO_AWAL cleanup fallback
     }
   }
 
