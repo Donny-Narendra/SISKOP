@@ -11,7 +11,7 @@ import CashFlowReferenceModal, {
   type CashFlowReferenceModalItem,
 } from '../../components/finance/CashFlowReferenceModal';
 import { findAllCashFlowsByLoan } from '../../services/cashFlowAuditService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 
 const defaultFormatRupiah = (amount: number) =>
   new Intl.NumberFormat('id-ID', {
@@ -308,16 +308,15 @@ function ApprovalPinjamanContent({
 
     try {
       setResettingLoans(true);
-      const hasSupabaseEnv = Boolean((import.meta as any).env?.VITE_SUPABASE_URL);
-      if (!hasSupabaseEnv) {
-        throw new Error('Fitur Reset ke Pending membutuhkan endpoint D1 atau koneksi database yang aktif.');
-      }
-      const { data, error: rpcError } = await (supabase as any).rpc(
-        'revert_active_loans_to_pending',
-        { p_confirmation_phrase: resetConfirmText.trim() }
+      const data = await apiFetch<{ success: boolean; message?: string }>(
+        '/api/loans/revert-pending',
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirmation_phrase: resetConfirmText.trim() }),
+        }
       );
-      if (rpcError) {
-        throw new Error(rpcError.message || 'Gagal mengembalikan pinjaman ke status Pending.');
+      if (data && data.success === false) {
+        throw new Error(data.message || 'Gagal mengembalikan pinjaman ke status Pending.');
       }
 
       setIsResetModalOpen(false);

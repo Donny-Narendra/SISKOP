@@ -1,13 +1,13 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
 export const RESET_CONFIRMATION_PHRASE = 'RESET DATA TRANSAKSI' as const;
 
 export const PRESERVED_MASTER_TABLES = [
   { name: 'anggota', label: 'Data Master Anggota' },
   { name: 'deposit_types', label: 'Jenis & Aturan Simpanan' },
-  { name: 'koperasi_profile', label: 'Profil & Identitas Koperasi' },
+  { name: 'cooperative_settings', label: 'Profil & Identitas Koperasi' },
   { name: 'loan_types', label: 'Jenis Produk Pinjaman & Pembiayaan' },
-  { name: 'pengelola', label: 'Akun Admin & Pengelola Sistem' },
+  { name: 'users', label: 'Akun Admin & Pengelola Sistem' },
   { name: 'pos_settings', label: 'Pengaturan Kasir & POS' },
   { name: 'product_categories', label: 'Kategori Produk Toko' },
   { name: 'products', label: 'Katalog Produk & Harga Toko' },
@@ -73,38 +73,40 @@ export function clearTransactionalLocalCaches(): void {
  * untuk ditampilkan sebagai pratinjau sebelum eksekusi reset.
  */
 export async function getTransactionalResetPreview(): Promise<TransactionalResetPreview> {
-  const settled = await Promise.allSettled(
-    TRANSACTIONAL_PREVIEW_TABLES.map(async ({ table, label }) => {
-      try {
-        const { count, error } = await supabase
-          .from(table)
-          .select('*', { count: 'exact', head: true });
+  try {
+    const data = await apiFetch<Partial<TransactionalResetPreview>>('/api/system/reset');
+    const countsMap = new Map<string, number>();
 
-        if (error) {
-          return { table, label, count: 0 };
+    if (Array.isArray(data?.tables)) {
+      for (const item of data.tables) {
+        if (item && typeof item.table === 'string') {
+          const parsedCount = Number(item.count);
+          countsMap.set(item.table, Number.isFinite(parsedCount) && parsedCount >= 0 ? parsedCount : 0);
         }
-        return { table, label, count: typeof count === 'number' ? count : 0 };
-      } catch {
-        return { table, label, count: 0 };
       }
-    })
-  );
-
-  const tables: TransactionalTableStat[] = settled.map((entry, idx) => {
-    if (entry.status === 'fulfilled') {
-      return entry.value;
     }
-    const meta = TRANSACTIONAL_PREVIEW_TABLES[idx];
-    return { table: meta.table, label: meta.label, count: 0 };
-  });
 
-  const totalRows = tables.reduce((sum, item) => sum + item.count, 0);
-  return { totalRows, tables };
+    const tables: TransactionalTableStat[] = TRANSACTIONAL_PREVIEW_TABLES.map(({ table, label }) => ({
+      table,
+      label,
+      count: countsMap.get(table) ?? 0,
+    }));
+
+    const totalRows = tables.reduce((sum, item) => sum + item.count, 0);
+    return { totalRows, tables };
+  } catch {
+    const tables: TransactionalTableStat[] = TRANSACTIONAL_PREVIEW_TABLES.map(({ table, label }) => ({
+      table,
+      label,
+      count: 0,
+    }));
+    return { totalRows: 0, tables };
+  }
 }
 
 /**
- * Mengeksekusi reset seluruh data transaksional pada skema public melalui RPC atomik
- * `reset_transactional_data_keep_masters` sambil mempertahankan 9 tabel master inti.
+ * Mengeksekusi reset seluruh data transaksional melalui endpoint atomik Cloudflare D1
+ * `/api/system/reset` sambil mempertahankan 9 tabel master inti.
  */
 export async function executeSystemTransactionalReset(
   confirmationPhrase: string
@@ -114,44 +116,34 @@ export async function executeSystemTransactionalReset(
     throw new Error(`Frasa konfirmasi tidak valid. Ketik tepat: ${RESET_CONFIRMATION_PHRASE}`);
   }
 
-  const { data, error } = await supabase.rpc('reset_transactional_data_keep_masters', {
-    p_confirmation_phrase: trimmedPhrase,
+  const data = await apiFetch<Record<string, unknown>>('/api/system/reset', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'reset_transactional',
+      confirmation_phrase: trimmedPhrase,
+    }),
   });
-
-  if (error) {
-    const rawMsg = String(error.message || '');
-    if (
-      error.code === 'PGRST202' ||
-      rawMsg.includes('schema cache') ||
-      rawMsg.includes('Could not find the function')
-    ) {
-      throw new Error(
-        'Fungsi database reset_transactional_data_keep_masters belum terpasang di Supabase. Jalankan migrasi supabase/migrations/20261120_add_reset_transactional_data_rpc.sql di SQL Editor Supabase terlebih dahulu.'
-      );
-    }
-    throw new Error(rawMsg || 'Gagal mereset data transaksional sistem.');
-  }
 
   clearTransactionalLocalCaches();
 
   const payload = data && typeof data === 'object' ? data : {};
-  const truncatedTables = Array.isArray((payload as any).truncated_tables)
-    ? (payload as any).truncated_tables.map((t: unknown) => String(t))
+  const truncatedTables = Array.isArray(payload.truncated_tables)
+    ? payload.truncated_tables.map((t: unknown) => String(t))
     : [];
-  const preservedTables = Array.isArray((payload as any).preserved_tables)
-    ? (payload as any).preserved_tables.map((t: unknown) => String(t))
+  const preservedTables = Array.isArray(payload.preserved_tables)
+    ? payload.preserved_tables.map((t: unknown) => String(t))
     : PRESERVED_MASTER_TABLES.map((t) => t.name);
   const truncatedCount =
-    typeof (payload as any).truncated_count === 'number'
-      ? (payload as any).truncated_count
+    typeof payload.truncated_count === 'number'
+      ? payload.truncated_count
       : truncatedTables.length;
   const restoredMembersCount =
-    typeof (payload as any).restored_members_count === 'number'
-      ? (payload as any).restored_members_count
+    typeof payload.restored_members_count === 'number'
+      ? payload.restored_members_count
       : 0;
 
   return {
-    success: (payload as any).success ?? true,
+    success: typeof payload.success === 'boolean' ? payload.success : true,
     truncatedCount,
     truncatedTables,
     preservedTables,
