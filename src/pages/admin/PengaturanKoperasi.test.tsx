@@ -75,7 +75,6 @@ vi.mock('../../services/settingsService', () => ({
       min_thp_rat_notes: payload.ratNotes
     }
   })),
-  isTableMigratedInSupabase: vi.fn().mockResolvedValue(true),
   DEFAULT_KOPERASI_PROFILE: {
     nama_koperasi: 'KOPERASI PEGAWAI REPUBLIK INDONESIA',
     alamat: 'Jl. Raya Utama No. 1',
@@ -172,7 +171,7 @@ vi.mock('../../services/systemResetService', async (importOriginal) => {
     executeSystemTransactionalReset: vi.fn().mockResolvedValue({
       success: true,
       truncatedCount: 10,
-      truncatedTables: ['public.cash_flow', 'public.sales'],
+      truncatedTables: ['cash_flow', 'sales'],
       preservedTables: actual.PRESERVED_MASTER_TABLES.map((t) => t.name),
       restoredMembersCount: 0
     })

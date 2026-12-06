@@ -5,7 +5,6 @@ import {
   getPosSettings,
   updatePosSettings,
   cleanupExpiredParkedSales,
-  isPosSettingsMigratedInSupabase,
   resetPosTransactionsHistory,
   POSSettings,
   DEFAULT_POS_SETTINGS
@@ -16,8 +15,6 @@ import {
   PackageCheck,
   Save,
   RotateCcw,
-  Sparkles,
-  Database,
   AlertTriangle,
   RefreshCw,
   Keyboard,
@@ -38,7 +35,6 @@ export default function PengaturanKasir() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
-  const [isLocalOnly, setIsLocalOnly] = useState(false);
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [isResetting, setIsResetting] = useState(false);
@@ -50,9 +46,6 @@ export default function PengaturanKasir() {
   const loadSettings = async () => {
     setIsLoading(true);
     try {
-      const isMigrated = await isPosSettingsMigratedInSupabase();
-      setIsLocalOnly(!isMigrated);
-
       const data = await getPosSettings(true);
       const normalizedData: POSSettings = {
         ...data,
@@ -119,10 +112,8 @@ export default function PengaturanKasir() {
         setInitialData(res.data);
 
         if (res.isLocalFallback) {
-          setIsLocalOnly(true);
           showToast('Pengaturan tersimpan di penyimpanan lokal browser. Database belum termigrasi.', 'warning');
         } else {
-          setIsLocalOnly(false);
           showToast('Pengaturan transaksi kasir POS berhasil diperbarui!', 'success');
         }
       } else {
@@ -215,24 +206,6 @@ export default function PengaturanKasir() {
             </button>
           </div>
         </div>
-
-        {/* Database Migration Alert Banner */}
-        {isLocalOnly && (
-          <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-900 dark:text-amber-200 flex items-start gap-3 shadow-sm animate-in fade-in duration-300">
-            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div className="text-xs sm:text-sm space-y-1">
-              <div className="font-semibold flex items-center gap-2">
-                <span>Mode Penyimpanan Lokal Aktif (Tabel `pos_settings` Belum Terdeteksi di Database)</span>
-              </div>
-              <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                Pengaturan kasir saat ini disimpan di browser lokal (localStorage). Agar pengaturan tersinkronisasi lintas perangkat dan fungsi auto-expire database berjalan otomatis, jalankan berkas migrasi SQL berikut di Supabase SQL Editor:
-              </p>
-              <code className="inline-block mt-1 px-2.5 py-1 rounded bg-amber-500/20 text-amber-950 dark:text-amber-100 font-mono text-[11px] font-medium border border-amber-500/30">
-                supabase/migrations/018_pos_settings_and_parked_auto_expire.sql
-              </code>
-            </div>
-          </div>
-        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           {/* Main Form */}
