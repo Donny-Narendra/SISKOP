@@ -308,6 +308,10 @@ function ApprovalPinjamanContent({
 
     try {
       setResettingLoans(true);
+      const hasSupabaseEnv = Boolean((import.meta as any).env?.VITE_SUPABASE_URL);
+      if (!hasSupabaseEnv) {
+        throw new Error('Fitur Reset ke Pending membutuhkan endpoint D1 atau koneksi database yang aktif.');
+      }
       const { data, error: rpcError } = await (supabase as any).rpc(
         'revert_active_loans_to_pending',
         { p_confirmation_phrase: resetConfirmText.trim() }

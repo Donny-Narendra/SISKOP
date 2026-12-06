@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import {
   matchesSatkerFilter,
   getSatkerFileSlug,
@@ -458,23 +459,10 @@ export const parseSalaryReconciliationFile = async (
         try {
           const missingNrps = uniqueNrps.filter((n) => !dbDataMap.has(n));
           if (missingNrps.length > 0) {
-            const PAGE_SIZE = 1000;
-            let from = 0;
-            let hasMore = true;
-            const fallbackMembers: any[] = [];
-            while (hasMore) {
-              const table: any = supabase.from('anggota');
-              const selQuery = table?.select?.('nrp, nama, satker, bank_account_number');
-              if (!selQuery || typeof selQuery.range !== 'function') break;
-              const { data: pageData, error: pageErr } = await selQuery.range(from, from + PAGE_SIZE - 1);
-              if (pageErr || !pageData || pageData.length === 0) {
-                hasMore = false;
-              } else {
-                fallbackMembers.push(...pageData);
-                from += PAGE_SIZE;
-                if (pageData.length < PAGE_SIZE) hasMore = false;
-              }
-            }
+            const membersRes = await apiFetch<{ members?: any[] }>('/api/members', {
+              method: 'GET',
+            });
+            const fallbackMembers = membersRes?.members ?? [];
 
             if (fallbackMembers.length > 0) {
               const byStripped = new Map<string, any>();
@@ -501,7 +489,7 @@ export const parseSalaryReconciliationFile = async (
             }
           }
         } catch {
-          // Abaikan jika environment/mock tidak mendukung query fallback paged
+          // Abaikan jika environment/mock tidak mendukung query fallback
         }
       }
     }
@@ -769,16 +757,19 @@ export const applySalaryReconciliation = async (
 
 export const confirmSalaryReconciliation = async (payload: FinalReconciliationPayload[]): Promise<boolean> => {
   try {
-    const { data: { user } } = await supabase.auth.getUser();
-
-    const { error } = await supabase.rpc('batch_update_salary_reconciliation', {
-      payload: payload,
-      admin_id: user?.id || null
+    await apiFetch<{ success?: boolean; updatedCount?: number }>('/api/members/batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'update_salary',
+        items: payload.map((item: any) => ({
+          id: item.member_id ?? item.id,
+          nrp: item.nrp,
+          master_thp: item.master_thp ?? item.take_home_pay ?? item.thp ?? item.gaji_bersih ?? 0,
+          take_home_pay: item.take_home_pay ?? item.master_thp ?? item.thp ?? item.gaji_bersih ?? 0,
+          angsuran_lain_lain: item.angsuran_lain_lain,
+        })),
+      }),
     });
-
-    if (error) {
-      throw error;
-    }
 
     return true;
   } catch (error) {
@@ -1046,8 +1037,7 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     rateTiers,
     memberLebaranRates,
     periodDepositTxs,
-    activeLoans,
-    unpaidLoanSchedules,
+    loanMatrixRes,
     unpaidStoreCreditSchedules,
     activeStoreCreditPlans,
     activeFailedDebits,
@@ -1060,14 +1050,10 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       'amount, transaction_type, for_year, for_month, member_deposits!inner(member_id, deposit_type_id)',
       (q) => q.eq('for_year', year).eq('for_month', month).eq('transaction_type', 'deposit')
     ),
-    fetchAllRowsSafe<any>('loans', 'id, member_id, monthly_installment, angsuran_per_bulan, status', (q) =>
-      q.in('status', ['active', 'approved'])
-    ),
-    fetchAllRowsSafe<any>(
-      'loan_schedules',
-      'loan_id, member_id, due_year, due_month, due_date, total_amount, amount, installment_amount, principal_amount, interest_amount, paid_amount, status',
-      (q) => q.in('status', ['unpaid', 'partial'])
-    ),
+    apiFetch<{ loans?: any[]; schedules?: any[] }>(
+      `/api/loans/matrix?year=${encodeURIComponent(String(year))}`,
+      { method: 'GET' }
+    ).catch(() => ({ loans: [], schedules: [] })),
     fetchAllRowsSafe<any>(
       'store_credit_schedules',
       'member_id, due_year, due_month, target_amount, paid_amount, status',
@@ -1082,6 +1068,13 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       q.eq('status', 'active')
     ),
   ]);
+
+  const activeLoans = (loanMatrixRes?.loans || []).filter((l: any) =>
+    ['active', 'approved', 'berjalan', 'disbursed'].includes(String(l?.status || '').toLowerCase())
+  );
+  const unpaidLoanSchedules = (loanMatrixRes?.schedules || []).filter((s: any) =>
+    ['unpaid', 'partial'].includes(String(s?.status || '').toLowerCase())
+  );
 
   // 1. Paid savings for (year, month) per member & deposit code
   const typeCodeById = new Map<string, string>();
@@ -1124,7 +1117,8 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       (!sYear && !sMonth && String(sched.due_date || '').startsWith(ymPrefix));
     if (!matchesPeriod) continue;
     const expected = Number(
-      sched.total_amount ??
+      sched.target_amount ??
+        sched.total_amount ??
         sched.amount ??
         sched.installment_amount ??
         Number(sched.principal_amount || 0) + Number(sched.interest_amount || 0)
@@ -1136,7 +1130,13 @@ export async function exportPayrollBillingBySatkerExcel(params: {
   }
   for (const l of activeLoans) {
     if (!l.member_id || loansWithSchedules.has(l.id)) continue;
-    const fallbackInst = Number(l.monthly_installment ?? l.angsuran_per_bulan ?? 0);
+    const fallbackInst = Number(
+      l.monthly_target ??
+        l.planned_installment_amount ??
+        l.monthly_installment ??
+        l.angsuran_per_bulan ??
+        0
+    );
     if (fallbackInst > 0) {
       loanDueByMember.set(l.member_id, (loanDueByMember.get(l.member_id) || 0) + fallbackInst);
     }

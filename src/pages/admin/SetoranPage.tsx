@@ -19,7 +19,8 @@ import {
 import AdminLayout from '../../components/layout/AdminLayout';
 import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
+import { apiFetch } from '../../lib/apiClient';
 import { Anggota, getAnggota } from '../../services/koperasiService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
@@ -130,6 +131,8 @@ export const SetoranPage: React.FC = () => {
     return years;
   }, []);
 
+  const auth = useOptionalAuth();
+
   // Load current operator profile & members list on mount
   useEffect(() => {
     let active = true;
@@ -137,9 +140,14 @@ export const SetoranPage: React.FC = () => {
     const init = async () => {
       try {
         setLoadingMembers(true);
-        const [anggotaList, authRes] = await Promise.all([
+        const [anggotaList, meRes] = await Promise.all([
           getAnggota(),
-          supabase.auth.getUser(),
+          auth?.user
+            ? Promise.resolve({ user: auth.user })
+            : apiFetch<{ user?: { id: string; email?: string; full_name?: string } }>(
+                '/api/auth/me',
+                { method: 'GET' }
+              ).catch(() => null),
         ]);
 
         if (!active) return;
@@ -150,24 +158,12 @@ export const SetoranPage: React.FC = () => {
         });
         setMembers(activeMembers);
 
-        const user = authRes?.data?.user;
-        if (user) {
-          const { data: profile } = await supabase
-            .from('pengelola')
-            .select('nama')
-            .eq('id', user.id)
-            .maybeSingle();
-
-          if (active) {
-            setCashierInfo({
-              id: user.id,
-              name:
-                profile?.nama ||
-                user.user_metadata?.nama ||
-                user.email ||
-                'Admin SIMKOP',
-            });
-          }
+        const user = meRes?.user;
+        if (user && active) {
+          setCashierInfo({
+            id: user.id,
+            name: user.full_name || user.email || 'Admin SIMKOP',
+          });
         }
       } catch (err: any) {
         if (active) {

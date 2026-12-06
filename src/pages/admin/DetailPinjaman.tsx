@@ -668,7 +668,7 @@ export default function DetailPinjaman({
       );
     }
 
-    // Reload latest state from Supabase
+    // Reload latest state from API
     await loadData(id);
   };
 

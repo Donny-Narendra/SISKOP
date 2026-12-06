@@ -8,24 +8,20 @@ import {
   getLoanSettings,
   isGoodsMarkupLoanType,
   calculateGoodsMarkupScheduleSplit,
-  ACTIVE_RUNNING_LOAN_STATUSES,
-  ACTIVE_RUNNING_LOAN_STATUSES_ENUM_SAFE,
   isRunningLoanStatus,
   computeRealRemainingPrincipal,
   computeEarliestUnpaidScheduleInfo
 } from '../../services/loanService';
 import { LoanType, FinancingScheme } from '../../services/koperasiService';
-import { extractMemberTHP } from '../../services/memberService';
+import { extractMemberTHP, getAnggota } from '../../services/memberService';
 import {
   getMemberLebaranRates,
   loadSavingsRateConfig,
   resolveMemberSavingsRate
 } from '../../services/savingsRateService';
-import { supabase } from '../../lib/supabaseClient';
 import { Loader2, Plus, Calculator, AlertCircle, CheckCircle } from 'lucide-react';
 import MemberSelectAutosuggest from '../../components/common/MemberSelectAutosuggest';
 import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loanEligibility';
-import { fetchAllPaginatedSafe } from '../../utils/supabasePagination';
 
 export const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val);
@@ -854,28 +850,14 @@ export default function PengajuanPinjaman({
   }, [selectedAnggota]);
 
   async function loadAnggota() {
-    let { data, error } = await fetchAllPaginatedSafe<any>(() =>
-      supabase
-        .from('anggota')
-        .select(
-          'id, nomor_referensi, nrp, nama, satker, tanggal_lahir, take_home_pay, master_thp, salary, angsuran_lain_lain, bank_account_number, status, membership_status'
-        )
-        .order('nama', { ascending: true })
-    );
-
-    if (error) {
-      const fallback = await fetchAllPaginatedSafe<any>(() =>
-        supabase
-          .from('anggota')
-          .select('*')
-          .order('nama', { ascending: true })
-      );
-      data = fallback.data;
-    }
-
-    if (data && data.length > 0) {
-      const activeOnly = data.filter((m: any) => isActiveApplicantMember(m));
-      setAnggotaList(activeOnly);
+    try {
+      const data = await getAnggota();
+      if (data && data.length > 0) {
+        const activeOnly = data.filter((m: any) => isActiveApplicantMember(m));
+        setAnggotaList(activeOnly);
+      }
+    } catch (err) {
+      console.error('Gagal memuat daftar anggota:', err);
     }
   }
 
@@ -911,61 +893,16 @@ export default function PengajuanPinjaman({
       const now = new Date();
       const currentYear = now.getFullYear();
       const currentMonth = now.getMonth() + 1;
-      // Refresh ketentuan Simpanan Lebaran personal sebelum menghitung potongan rutin THP
-      // Sekaligus ambil rincian pinjaman aktif beserta nama jenis pinjamannya
-      const fetchRunningMemberLoans = async (statuses: string[]) =>
-        await supabase
-          .from('loans')
-          .select(`
-            id,
-            loan_number,
-            loan_type_id,
-            principal_amount,
-            amount,
-            agreed_tenor_months,
-            tenor,
-            planned_installment_amount,
-            monthly_target,
-            sisa_pinjaman,
-            status,
-            loan_types:loan_type_id (
-              id,
-              code,
-              name
-            ),
-            loan_schedules (
-              id,
-              period_number,
-              due_date,
-              target_amount,
-              paid_amount,
-              status
-            )
-          `)
-          .eq('member_id', memberId)
-          .in('status', statuses)
-          .order('created_at', { ascending: true });
-
-      const [rateConfig, personalLebaranRates, initialActiveLoansRes] = await Promise.all([
+      const [rateConfig, personalLebaranRates, runningLoans] = await Promise.all([
         loadSavingsRateConfig().catch(() => null),
         getMemberLebaranRates(undefined, true).catch(() => []),
-        fetchRunningMemberLoans(ACTIVE_RUNNING_LOAN_STATUSES),
+        loanService.getActiveLoansWithSchedulesByMember(memberId).catch((err) => {
+          console.error('Gagal memuat rincian pinjaman aktif:', err);
+          return [];
+        }),
       ]);
 
-      let activeLoansRes = initialActiveLoansRes;
-      if (
-        activeLoansRes?.error &&
-        (String(activeLoansRes.error.code || '') === '22P02' ||
-          String(activeLoansRes.error.message || '').toLowerCase().includes('invalid input value for enum'))
-      ) {
-        activeLoansRes = await fetchRunningMemberLoans(ACTIVE_RUNNING_LOAN_STATUSES_ENUM_SAFE);
-      }
-
-      if (activeLoansRes.error) {
-        console.error('Gagal memuat rincian pinjaman aktif:', activeLoansRes.error);
-      }
-
-      const breakdown: ActiveLoanBreakdownItem[] = (activeLoansRes.data || [])
+      const breakdown: ActiveLoanBreakdownItem[] = (runningLoans || [])
         .filter((loan: any) => !loan?.status || isRunningLoanStatus(loan.status))
         .map((loan: any) => {
           const principal = Number(loan.principal_amount ?? loan.amount ?? 0);
