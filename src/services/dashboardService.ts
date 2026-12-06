@@ -1,4 +1,5 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
+import type { CommitmentStats } from './koperasiService';
 
 export interface DashboardStats {
   totalPenjualanHariIni: number;
@@ -7,103 +8,79 @@ export interface DashboardStats {
   transaksiTersimpan: number;
 }
 
+export interface DashboardSavingsBreakdown {
+  totalAll: number;
+  pokok: number;
+  wajib: number;
+  belanja: number;
+  lebaran: number;
+}
+
+export interface DashboardMonthlyMutationPoint {
+  month: number;
+  label: string;
+  cashIn: number;
+  cashOut: number;
+  net: number;
+  salesTotal: number;
+}
+
+export interface DashboardOverview {
+  generatedAt?: string;
+  year?: number;
+  month?: number;
+  today?: string;
+  activeMembersCount: number;
+  stats: DashboardStats;
+  savingsBreakdown: DashboardSavingsBreakdown;
+  totalActiveLoanReceivable: number;
+  totalStoreCreditReceivable: number;
+  cashVaultBalance: number;
+  monthlyMutationChart: DashboardMonthlyMutationPoint[];
+  recentPendingLoans: Array<Record<string, unknown>>;
+  commitmentStats: CommitmentStats;
+  paidOffLoansCount: number;
+}
+
 /**
- * Mengambil metrik operasional dashboard admin murni dari database Supabase
- * tanpa fallback mock data statis (mengeliminasi orphan records).
+ * Mengambil seluruh ringkasan KPI dashboard admin dalam satu request ke Cloudflare D1.
+ */
+export async function getDashboardOverview(
+  month?: number,
+  year?: number
+): Promise<DashboardOverview> {
+  const params = new URLSearchParams();
+  if (typeof year === 'number' && Number.isFinite(year)) {
+    params.set('year', String(Math.trunc(year)));
+  }
+  if (typeof month === 'number' && Number.isFinite(month)) {
+    params.set('month', String(Math.trunc(month)));
+  }
+  const qs = params.toString();
+  return apiFetch<DashboardOverview>(qs ? `/api/dashboard?${qs}` : '/api/dashboard');
+}
+
+/**
+ * Mengambil metrik operasional dashboard admin dari Cloudflare D1 (/api/dashboard).
  */
 export async function getDashboardStats(): Promise<DashboardStats> {
-  let totalPenjualanHariIni = 0;
-  let totalPinjamanAktif = 0;
-  let stokKritis = 0;
-
-  // 1. Total Penjualan Hari Ini (murni dari database tabel sales POS)
   try {
-    const today = new Date().toISOString().split('T')[0];
-    const { data: sales, error: salesError } = await supabase
-      .from('sales')
-      .select('total_amount')
-      .gte('created_at', `${today}T00:00:00.000Z`);
-
-    if (!salesError && sales) {
-      totalPenjualanHariIni = sales.reduce((acc, curr) => acc + (Number(curr.total_amount) || 0), 0);
-    } else if (salesError) {
-      // Fallback kueri jika masih menggunakan skema legacy tabel 'transaksi'
-      const { data: legacySales, error: legacyError } = await supabase
-        .from('transaksi')
-        .select('total')
-        .gte('created_at', `${today}T00:00:00.000Z`);
-
-      if (!legacyError && legacySales) {
-        totalPenjualanHariIni = legacySales.reduce((acc, curr) => acc + (Number(curr.total) || 0), 0);
-      } else {
-        totalPenjualanHariIni = 0;
-      }
-    }
+    const res = await apiFetch<{ stats?: Partial<DashboardStats> }>('/api/dashboard');
+    return {
+      totalPenjualanHariIni: Number(res?.stats?.totalPenjualanHariIni ?? 0),
+      totalPinjamanAktif: Number(res?.stats?.totalPinjamanAktif ?? 0),
+      stokKritis: Number(res?.stats?.stokKritis ?? 0),
+      transaksiTersimpan: Number(res?.stats?.transaksiTersimpan ?? 0),
+    };
   } catch (err) {
-    console.error('Error fetching today sales:', err);
-    totalPenjualanHariIni = 0;
+    console.error('Error fetching dashboard stats:', err);
+    return {
+      totalPenjualanHariIni: 0,
+      totalPinjamanAktif: 0,
+      stokKritis: 0,
+      transaksiTersimpan: 0,
+    };
   }
-
-  // 2. Pinjaman Aktif: Hubungkan kueri loans dengan tabel master anggota
-  // Dengan klausul anggota!inner, jika tabel anggota kosong atau berstatus non-aktif,
-  // maka jumlah pinjaman aktif dijamin pasti bernilai 0 dan mengeliminasi orphan loans.
-  try {
-    const { count, error: loanError } = await supabase
-      .from('loans')
-      .select('id, anggota!inner(id, status)', { count: 'exact', head: true })
-      .in('status', ['active', 'approved'])
-      .eq('anggota.status', 'aktif');
-
-    if (!loanError && count !== null) {
-      totalPinjamanAktif = count;
-    } else {
-      if (loanError) {
-        console.warn('Query active loans with inner join returned error, evaluating to 0:', loanError.message);
-      }
-      totalPinjamanAktif = 0;
-    }
-  } catch (err) {
-    console.error('Error fetching active loans count:', err);
-    totalPinjamanAktif = 0;
-  }
-
-  // 3. Stok Kritis: Ambil murni dari tabel public.products di mana stok <= 5
-  try {
-    const { count: criticalStockCount, error: stockError } = await supabase
-      .from('products')
-      .select('id', { count: 'exact', head: true })
-      .eq('is_active', true)
-      .lte('stock', 5);
-
-    if (!stockError && criticalStockCount !== null) {
-      stokKritis = criticalStockCount;
-    } else {
-      // Fallback kueri jika kolom is_active belum ada pada tabel products
-      const { count: fallbackCount, error: fallbackError } = await supabase
-        .from('products')
-        .select('id', { count: 'exact', head: true })
-        .lte('stock', 5);
-
-      if (!fallbackError && fallbackCount !== null) {
-        stokKritis = fallbackCount;
-      } else {
-        if (stockError || fallbackError) {
-          console.warn('Query critical stock returned error, evaluating to 0:', (stockError || fallbackError)?.message);
-        }
-        stokKritis = 0;
-      }
-    }
-  } catch (err) {
-    console.error('Error fetching critical stock count:', err);
-    stokKritis = 0;
-  }
-
-  return {
-    totalPenjualanHariIni,
-    totalPinjamanAktif,
-    stokKritis,
-    transaksiTersimpan: 0 // Dihandle oleh UI via cartStore
-  };
 }
 
 /**

@@ -9,27 +9,9 @@ import ShuReferenceDetailModal, {
   type ShuReferenceLineItem,
   type ShuSourceType,
 } from '../../../components/finance/ShuReferenceDetailModal';
-import { supabase } from '../../../lib/supabaseClient';
+import { apiFetch } from '../../../lib/apiClient';
 import { useFeedback } from '../../../context/FeedbackContext';
 import {
-  syncOpeningSavingsBalanceToCashFlow,
-} from '../../../services/cashFlowService';
-import {
-  consolidateBulkLebaranCashFlow,
-  enrichDepositCashFlowDescriptions,
-  enrichMemberClearanceCashFlowDescriptions,
-  enrichMemberDepositCashFlowDescriptions,
-  enrichPosCashFlowDescriptions,
-  enrichStoreCreditCashFlowDescriptions,
-  enrichWithdrawalCashFlowDescriptions,
-  syncApprovedLoansToCashFlow,
-  syncFailedDebitsToCashFlow,
-  syncMatrixDepositsToCashFlow,
-  syncPosCashSalesToCashFlow,
-  syncResignedMemberClearanceToCashFlow,
-} from '../../../services/cashFlowAuditService';
-import {
-  formatPosCashFlowDescription,
   isPosCashSaleCategory,
 } from '../../../utils/posCashFlowFormat';
 import {
@@ -38,11 +20,8 @@ import {
 } from '../../../utils/depositCashFlowFormat';
 import { deduplicateClearanceRowsInMemory } from '../../../utils/clearanceCashFlowFormat';
 import {
-  getOutstandingStoreCreditSummary,
-  syncStoreCreditPaymentsToCashFlow,
   type OutstandingStoreCreditSummary,
 } from '../../../services/storeCreditLedgerService';
-import { calculateRepaymentPortions } from '../../../services/loanService';
 import {
   getFiscalYearClosing,
   type FiscalYearClosingRecord,
@@ -54,7 +33,6 @@ import {
   filterRedundantLegacyTopupRepayments,
   isTopupCompensationPaymentMethod,
 } from '../../../services/orphanAuditService';
-import { fetchAllPaginatedSafe } from '../../../utils/supabasePagination';
 import { getMonthNameId } from '../../../services/monthlyClosingService';
 import {
   exportFinancialReportExcel,
@@ -63,8 +41,6 @@ import {
 import { exportFinancialReportPdf } from '../../../utils/financialReportPdfExporter';
 import {
   consolidateTopupCashFlowTransactions,
-  extractTopupRelationsFromLoans,
-  type TopupLoanRelationMeta,
 } from '../../../utils/topupCashFlowGrouping';
 import {
   getJournalCounterpartInfo,
@@ -877,357 +853,52 @@ export const KategoriBadge = ({ kategori }: { kategori: string }) => {
   );
 };
 
-// ─── Service Layer (Wave 2) ───────────────────────────────────────────────────
+// ─── Service Layer (Cloudflare D1 /api/reports/financial) ─────────────────────
 
-const isMissingColumnErr = (err: any): boolean => {
-  if (!err) return false;
-  const msg = String(err.message || '').toLowerCase();
-  return (
-    err.code === '42703' ||
-    err.code === 'PGRST204' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
-};
+export interface FinancialReportApiResponse {
+  startDate: string;
+  endDate: string;
+  unit: string;
+  openingBalance: number;
+  prePeriodOpeningBalance: number;
+  openingBalanceSource: 'monthly_closing' | 'live_scan';
+  openingBalanceArchive: {
+    fiscalYear: number;
+    periodMonth: number;
+    cutoffDate: string;
+  } | null;
+  totalCashIn: number;
+  totalCashOut: number;
+  inflowTotal: number;
+  outflowTotal: number;
+  netCashflow: number;
+  closingBalance: number;
+  cashFlow: CashFlowData;
+  shu: ShuEstimationData;
+  loanReceivableSummary: OutstandingLoanReceivableSummary;
+  memberSavingsSummary: MemberSavingsLiabilitySummary;
+  inventoryAssetSummary: InventoryAssetSummary;
+  storeCreditSummary: OutstandingStoreCreditSummary;
+  unpaidSupplierDebt: number;
+  totalFailedDebitReceivable: number;
+  balanceSheet: CompactBalanceSheetSummary & {
+    totalFailedDebitReceivable?: number;
+    totalAssets?: number;
+  };
+  closedFiscalYear: FiscalYearClosingRecord | null;
+}
 
-async function fetchPriorCashFlowRows(
+export async function fetchFinancialReport(
   startDate: string,
-  startBoundaryIso: string
-): Promise<any[]> {
-  if (!startDate && !startBoundaryIso) return [];
-  const pageSize = 1000;
-
-  const queryWithColumns = async (
-    cols: string,
-    filterCol: 'transaction_date' | 'created_at',
-    boundaryVal: string
-  ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
-    const allRows: any[] = [];
-    let offset = 0;
-
-    while (true) {
-      const tableRef: any = supabase?.from?.('cash_flow');
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-      const selectQ: any = tableRef.select(cols);
-      if (!selectQ || typeof selectQ.lt !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-
-      let q: any = selectQ.lt(filterCol, boundaryVal);
-      if (q && typeof q.order === 'function') {
-        q = q.order(filterCol, { ascending: true });
-      }
-
-      if (q && typeof q.range === 'function') {
-        const res = await q.range(offset, offset + pageSize - 1);
-        if (res?.error) {
-          return { data: allRows, error: res.error };
-        }
-        const batch = Array.isArray(res?.data) ? res.data : [];
-        allRows.push(...batch);
-        if (batch.length < pageSize) break;
-        offset += pageSize;
-      } else {
-        const res = await q;
-        if (res?.error) {
-          return { data: [], error: res.error };
-        }
-        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
-      }
-    }
-
-    return { data: allRows, error: null };
-  };
-
-  const txDateBoundary = extractValidYmd(startDate) || startBoundaryIso.slice(0, 10);
-  const primary = await queryWithColumns(
-    'id, transaction_date, created_at, description, category, direction, amount, reference_id',
-    'transaction_date',
-    txDateBoundary
-  );
-  if (primary.unsupported) return [];
-  if (!primary.error) return primary.data;
-
-  if (isMissingColumnErr(primary.error)) {
-    const fallbackWithDesc = await queryWithColumns(
-      'id, created_at, description, category, direction, amount, reference_id',
-      'created_at',
-      startBoundaryIso
-    );
-    if (fallbackWithDesc.unsupported) return [];
-    if (!fallbackWithDesc.error) return fallbackWithDesc.data;
-
-    const fallback = await queryWithColumns(
-      'id, created_at, category, direction, amount, reference_id',
-      'created_at',
-      startBoundaryIso
-    );
-    if (fallback.unsupported) return [];
-    if (!fallback.error) return fallback.data;
-  }
-
-  console.error('prior cash_flow query error:', primary.error);
-  return [];
-}
-
-async function fetchPeriodCashFlowRows(startDate: string, endDate: string): Promise<any[]> {
-  const pageSize = 1000;
-  const endBoundary = `${endDate}T23:59:59`;
-
-  const queryWithColumns = async (
-    cols: string,
-    filterCol: 'transaction_date' | 'created_at',
-    startVal: string,
-    endVal: string
-  ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
-    const allRows: any[] = [];
-    let offset = 0;
-
-    while (true) {
-      const tableRef: any = supabase?.from?.('cash_flow');
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-      const selectQ: any = tableRef.select(cols);
-      if (!selectQ || typeof selectQ.gte !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-
-      let q: any = selectQ.gte(filterCol, startVal);
-      if (q && typeof q.lte === 'function') {
-        q = q.lte(filterCol, endVal);
-      }
-      if (q && typeof q.order === 'function') {
-        q = q.order(filterCol, { ascending: true });
-      }
-
-      if (q && typeof q.range === 'function') {
-        const res = await q.range(offset, offset + pageSize - 1);
-        if (res?.error) {
-          return { data: allRows, error: res.error };
-        }
-        const batch = Array.isArray(res?.data) ? res.data : [];
-        allRows.push(...batch);
-        if (batch.length < pageSize) break;
-        offset += pageSize;
-      } else {
-        const res = await q;
-        if (res?.error) {
-          return { data: [], error: res.error };
-        }
-        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
-      }
-    }
-
-    return { data: allRows, error: null };
-  };
-
-  const primary = await queryWithColumns(
-    'id, transaction_date, created_at, description, category, direction, amount, reference_id',
-    'transaction_date',
+  endDate: string,
+  unit = 'all'
+): Promise<FinancialReportApiResponse> {
+  const params = new URLSearchParams({
     startDate,
-    endDate
-  );
-  if (primary.unsupported) return [];
-  if (!primary.error) return primary.data;
-
-  if (isMissingColumnErr(primary.error)) {
-    const fallbackWithDesc = await queryWithColumns(
-      'id, created_at, description, category, direction, amount, reference_id',
-      'created_at',
-      startDate,
-      endBoundary
-    );
-    if (fallbackWithDesc.unsupported) return [];
-    if (!fallbackWithDesc.error) return fallbackWithDesc.data;
-
-    const fallback = await queryWithColumns(
-      'id, created_at, category, direction, amount, reference_id',
-      'created_at',
-      startDate,
-      endBoundary
-    );
-    if (fallback.unsupported) return [];
-    if (!fallback.error) return fallback.data;
-  }
-
-  console.error('cash_flow query error:', primary.error);
-  return [];
-}
-
-async function fetchPeriodSalesRows(startDate: string, endDate: string): Promise<any[]> {
-  const pageSize = 1000;
-  const endBoundary = `${endDate}T23:59:59`;
-
-  const queryWithColumns = async (
-    cols: string,
-    filterCol: 'transaction_date' | 'created_at',
-    endVal: string
-  ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
-    const allRows: any[] = [];
-    let offset = 0;
-
-    while (true) {
-      const tableRef: any = supabase?.from?.('sales');
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-      const selectQ: any = tableRef.select(cols);
-      if (!selectQ || typeof selectQ.gte !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-
-      let q: any = selectQ.gte(filterCol, startDate);
-      if (q && typeof q.lte === 'function') {
-        q = q.lte(filterCol, endVal);
-      }
-      if (q && typeof q.eq === 'function') {
-        q = q.eq('sale_status', 'completed');
-      }
-      if (q && typeof q.gt === 'function') {
-        q = q.gt('paid_cash', 0);
-      }
-      if (q && typeof q.order === 'function') {
-        q = q.order(filterCol, { ascending: true });
-      }
-
-      if (q && typeof q.range === 'function') {
-        const res = await q.range(offset, offset + pageSize - 1);
-        if (res?.error) {
-          return { data: allRows, error: res.error };
-        }
-        const batch = Array.isArray(res?.data) ? res.data : [];
-        allRows.push(...batch);
-        if (batch.length < pageSize) break;
-        offset += pageSize;
-      } else {
-        const res = await q;
-        if (res?.error) {
-          return { data: [], error: res.error };
-        }
-        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
-      }
-    }
-
-    return { data: allRows, error: null };
-  };
-
-  const primary = await queryWithColumns(
-    'id, sale_number, member_id, transaction_date, period_year, period_month, created_at, paid_cash, total_amount',
-    'transaction_date',
-    endDate
-  );
-  if (primary.unsupported) return [];
-  if (!primary.error) return primary.data;
-
-  if (isMissingColumnErr(primary.error)) {
-    const fallbackWithMember = await queryWithColumns(
-      'id, sale_number, member_id, created_at, paid_cash, total_amount',
-      'created_at',
-      endBoundary
-    );
-    if (fallbackWithMember.unsupported) return [];
-    if (!fallbackWithMember.error) return fallbackWithMember.data;
-
-    if (isMissingColumnErr(fallbackWithMember.error)) {
-      const fallback = await queryWithColumns(
-        'id, created_at, paid_cash, total_amount',
-        'created_at',
-        endBoundary
-      );
-      if (fallback.unsupported) return [];
-      if (!fallback.error) return fallback.data;
-      console.error('sales query error:', fallback.error);
-      return [];
-    }
-
-    console.error('sales query error:', fallbackWithMember.error);
-    return [];
-  }
-
-  console.error('sales query error:', primary.error);
-  return [];
-}
-
-async function fetchPriorSalesRows(startDate: string, startBoundaryIso: string): Promise<any[]> {
-  if (!startDate && !startBoundaryIso) return [];
-  const pageSize = 1000;
-
-  const queryWithColumns = async (
-    cols: string,
-    filterCol: 'transaction_date' | 'created_at',
-    boundaryVal: string
-  ): Promise<{ data: any[]; error: any; unsupported?: boolean }> => {
-    const allRows: any[] = [];
-    let offset = 0;
-
-    while (true) {
-      const tableRef: any = supabase?.from?.('sales');
-      if (!tableRef || typeof tableRef.select !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-      const selectQ: any = tableRef.select(cols);
-      if (!selectQ || typeof selectQ.lt !== 'function') {
-        return { data: [], error: null, unsupported: true };
-      }
-
-      let q: any = selectQ.lt(filterCol, boundaryVal);
-      if (q && typeof q.eq === 'function') {
-        q = q.eq('sale_status', 'completed');
-      }
-      if (q && typeof q.gt === 'function') {
-        q = q.gt('paid_cash', 0);
-      }
-      if (q && typeof q.order === 'function') {
-        q = q.order(filterCol, { ascending: true });
-      }
-
-      if (q && typeof q.range === 'function') {
-        const res = await q.range(offset, offset + pageSize - 1);
-        if (res?.error) {
-          return { data: allRows, error: res.error };
-        }
-        const batch = Array.isArray(res?.data) ? res.data : [];
-        allRows.push(...batch);
-        if (batch.length < pageSize) break;
-        offset += pageSize;
-      } else {
-        const res = await q;
-        if (res?.error) {
-          return { data: [], error: res.error };
-        }
-        return { data: Array.isArray(res?.data) ? res.data : [], error: null };
-      }
-    }
-
-    return { data: allRows, error: null };
-  };
-
-  const txDateBoundary = extractValidYmd(startDate) || startBoundaryIso.slice(0, 10);
-  const primary = await queryWithColumns(
-    'id, transaction_date, created_at, paid_cash',
-    'transaction_date',
-    txDateBoundary
-  );
-  if (primary.unsupported) return [];
-  if (!primary.error) return primary.data;
-
-  if (isMissingColumnErr(primary.error)) {
-    const fallback = await queryWithColumns(
-      'id, created_at, paid_cash',
-      'created_at',
-      startBoundaryIso
-    );
-    if (fallback.unsupported) return [];
-    if (!fallback.error) return fallback.data;
-    console.error('prior sales query error:', fallback.error);
-    return [];
-  }
-
-  console.error('prior sales query error:', primary.error);
-  return [];
+    endDate,
+    unit: unit || 'all',
+  });
+  return apiFetch<FinancialReportApiResponse>(`/api/reports/financial?${params.toString()}`);
 }
 
 export interface PriorMonthlyClosingArchive {
@@ -1260,9 +931,8 @@ export function resolvePriorMonthlyClosingPeriod(
 }
 
 /**
- * Defensively fetches the approved `monthly_closings` archive for month `M-1`
- * when `startDate` starts on day 1 (`YYYY-MM-01`). Guards against partial test
- * mocks that omit `.eq()` or `.maybeSingle()` and falls back cleanly to `null`.
+ * Fetches the approved `monthly_closings` archive for month `M-1`
+ * when `startDate` starts on day 1 (`YYYY-MM-01`) via `/api/reports/financial`.
  */
 export async function fetchApprovedMonthlyClosingForPriorMonth(
   startDate: string
@@ -1270,74 +940,22 @@ export async function fetchApprovedMonthlyClosingForPriorMonth(
   const period = resolvePriorMonthlyClosingPeriod(startDate);
   if (!period) return null;
 
-  const { fiscalYear: prevYear, periodMonth: prevMonth } = period;
-  const defaultCutoffDate = `${prevYear}-${String(prevMonth).padStart(2, '0')}-${String(
-    new Date(prevYear, prevMonth, 0).getDate()
-  ).padStart(2, '0')}`;
-
   try {
-    const t: any = supabase?.from?.('monthly_closings');
-    if (!t || typeof t.select !== 'function') return null;
-
-    let q: any = t.select('fiscal_year, period_month, cutoff_date, closing_cash_balance');
-    if (!q) return null;
-
-    let usedEqFilter = false;
-    if (typeof q?.eq === 'function') {
-      q = q.eq('fiscal_year', prevYear);
-      usedEqFilter = true;
-      if (typeof q?.eq === 'function') {
-        q = q.eq('period_month', prevMonth);
-      }
-    }
-
-    let matchedRow: any = null;
-    if (typeof q?.maybeSingle === 'function') {
-      const res = await q.maybeSingle();
-      if (res?.error) return null;
-      const rows = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
-      matchedRow =
-        rows.find((r: any) => {
-          if (!r || typeof r !== 'object') return false;
-          if (r.fiscal_year !== undefined && Number(r.fiscal_year) !== prevYear) return false;
-          if (r.period_month !== undefined && Number(r.period_month) !== prevMonth) return false;
-          if (!usedEqFilter && (r.fiscal_year === undefined || r.period_month === undefined)) {
-            return false;
-          }
-          return true;
-        }) ?? null;
-    } else {
-      const res = await fetchAllPaginatedSafe(() => q);
-      if (res?.error) return null;
-      matchedRow =
-        (res?.data ?? []).find(
-          (r: any) =>
-            r &&
-            Number(r.fiscal_year) === prevYear &&
-            Number(r.period_month) === prevMonth
-        ) ?? null;
-    }
-
+    const report = await fetchFinancialReport(startDate, startDate, 'all');
     if (
-      !matchedRow ||
-      matchedRow.closing_cash_balance === undefined ||
-      matchedRow.closing_cash_balance === null ||
-      matchedRow.closing_cash_balance === ''
+      report?.openingBalanceSource === 'monthly_closing' &&
+      report?.openingBalanceArchive
     ) {
-      return null;
+      const closingBalance = Number(report.prePeriodOpeningBalance);
+      if (!Number.isFinite(closingBalance)) return null;
+      return {
+        fiscal_year: Number(report.openingBalanceArchive.fiscalYear ?? period.fiscalYear),
+        period_month: Number(report.openingBalanceArchive.periodMonth ?? period.periodMonth),
+        cutoff_date: String(report.openingBalanceArchive.cutoffDate || ''),
+        closing_cash_balance: closingBalance,
+      };
     }
-
-    const closingBalance = Number(matchedRow.closing_cash_balance);
-    if (!Number.isFinite(closingBalance)) {
-      return null;
-    }
-
-    return {
-      fiscal_year: Number(matchedRow.fiscal_year ?? prevYear),
-      period_month: Number(matchedRow.period_month ?? prevMonth),
-      cutoff_date: matchedRow.cutoff_date ? String(matchedRow.cutoff_date) : defaultCutoffDate,
-      closing_cash_balance: closingBalance,
-    };
+    return null;
   } catch {
     return null;
   }
@@ -1455,68 +1073,8 @@ export function computeOutstandingLoanReceivableAsOf(
 export async function getOutstandingLoanReceivableSummary(
   endDate: string
 ): Promise<OutstandingLoanReceivableSummary> {
-  const [loansRes, repaymentsRes] = await Promise.all([
-    (async () => {
-      const primary = await fetchAllPaginatedSafe<any>(() => {
-        const t: any = supabase?.from?.('loans');
-        if (!t || typeof t.select !== 'function') return null;
-        return t.select(
-          'id, loan_number, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, transaction_date, created_at, notes'
-        );
-      });
-      if (primary.error && isMissingColumnErr(primary.error)) {
-        const fbNoTxDate = await fetchAllPaginatedSafe<any>(() => {
-          const t: any = supabase?.from?.('loans');
-          if (!t || typeof t.select !== 'function') return null;
-          return t.select(
-            'id, member_id, amount, principal_amount, sisa_pinjaman, status, disbursed_at, start_date, created_at'
-          );
-        });
-        if (fbNoTxDate.error && isMissingColumnErr(fbNoTxDate.error)) {
-          return fetchAllPaginatedSafe<any>(() => {
-            const t: any = supabase?.from?.('loans');
-            if (!t || typeof t.select !== 'function') return null;
-            return t.select('id, member_id, amount, principal_amount, sisa_pinjaman, status, created_at');
-          });
-        }
-        return fbNoTxDate;
-      }
-      return primary;
-    })(),
-    (async () => {
-      const primary = await fetchAllPaginatedSafe<any>(() => {
-        const t: any = supabase?.from?.('loan_repayments');
-        if (!t || typeof t.select !== 'function') return null;
-        return t.select(
-          'id, loan_id, schedule_id, amount_paid, period_year, period_month, transaction_date, payment_date, payment_method, receipt_number, notes, created_at'
-        );
-      });
-      if (primary.error && isMissingColumnErr(primary.error)) {
-        const fbNoPeriod = await fetchAllPaginatedSafe<any>(() => {
-          const t: any = supabase?.from?.('loan_repayments');
-          if (!t || typeof t.select !== 'function') return null;
-          return t.select(
-            'id, loan_id, schedule_id, amount_paid, payment_date, payment_method, receipt_number, notes, created_at'
-          );
-        });
-        if (fbNoPeriod.error && isMissingColumnErr(fbNoPeriod.error)) {
-          return fetchAllPaginatedSafe<any>(() => {
-            const t: any = supabase?.from?.('loan_repayments');
-            if (!t || typeof t.select !== 'function') return null;
-            return t.select('id, loan_id, schedule_id, amount_paid, payment_date, payment_method');
-          });
-        }
-        return fbNoPeriod;
-      }
-      return primary;
-    })(),
-  ]);
-
-  return computeOutstandingLoanReceivableAsOf(
-    loansRes.data || [],
-    repaymentsRes.data || [],
-    endDate
-  );
+  const report = await fetchFinancialReport(endDate, endDate, 'all');
+  return report.loanReceivableSummary;
 }
 
 export function computeMemberSavingsLiabilityAsOf(
@@ -1612,48 +1170,8 @@ export function computeMemberSavingsLiabilityAsOf(
 export async function getMemberSavingsLiabilitySummary(
   endDate: string
 ): Promise<MemberSavingsLiabilitySummary> {
-  const [txRes, mdRes] = await Promise.all([
-    (async () => {
-      const primary = await fetchAllPaginatedSafe<any>(() => {
-        const t: any = supabase?.from?.('deposit_transactions');
-        if (!t || typeof t.select !== 'function') return null;
-        return t.select(
-          'id, member_deposit_id, transaction_type, amount, for_year, for_month, transaction_date, created_at'
-        );
-      });
-      if (primary.error && isMissingColumnErr(primary.error)) {
-        return fetchAllPaginatedSafe<any>(() => {
-          const t: any = supabase?.from?.('deposit_transactions');
-          if (!t || typeof t.select !== 'function') return null;
-          return t.select(
-            'id, member_deposit_id, transaction_type, amount, for_year, for_month, created_at'
-          );
-        });
-      }
-      return primary;
-    })(),
-    (async () => {
-      const primary = await fetchAllPaginatedSafe<any>(() => {
-        const t: any = supabase?.from?.('member_deposits');
-        if (!t || typeof t.select !== 'function') return null;
-        return t.select('id, member_id, balance, created_at');
-      });
-      if (primary.error && isMissingColumnErr(primary.error)) {
-        return fetchAllPaginatedSafe<any>(() => {
-          const t: any = supabase?.from?.('member_deposits');
-          if (!t || typeof t.select !== 'function') return null;
-          return t.select('id, member_id, balance');
-        });
-      }
-      return primary;
-    })(),
-  ]);
-
-  return computeMemberSavingsLiabilityAsOf(
-    txRes.data || [],
-    endDate,
-    mdRes.data || []
-  );
+  const report = await fetchFinancialReport(endDate, endDate, 'all');
+  return report.memberSavingsSummary;
 }
 
 export function computeInventoryAssetSummary(
@@ -1690,22 +1208,8 @@ export function computeInventoryAssetSummary(
 }
 
 export async function getInventoryAssetSummary(): Promise<InventoryAssetSummary> {
-  const primary = await fetchAllPaginatedSafe<any>(() => {
-    const t: any = supabase?.from?.('products');
-    if (!t || typeof t.select !== 'function') return null;
-    return t.select('id, stock, buy_price, is_active');
-  });
-
-  if (primary.error && isMissingColumnErr(primary.error)) {
-    const fallback = await fetchAllPaginatedSafe<any>(() => {
-      const t: any = supabase?.from?.('products');
-      if (!t || typeof t.select !== 'function') return null;
-      return t.select('id, stock, buy_price');
-    });
-    return computeInventoryAssetSummary(fallback.data || []);
-  }
-
-  return computeInventoryAssetSummary(primary.data || []);
+  const report = await fetchFinancialReport(todayStr, todayStr, 'all');
+  return report.inventoryAssetSummary;
 }
 
 export function computeCompactBalanceSummary(params: {
@@ -1761,279 +1265,11 @@ export function computeCompactBalanceSummary(params: {
 export async function getCashFlowReport(
   startDate: string,
   endDate: string,
-  _unit: string
+  unit: string
 ): Promise<CashFlowData> {
-  // Sinkronkan pelunasan bon toko historis, saldo awal cut-off, konsolidasi pencairan massal Lebaran, setoran matriks, penjualan tunai POS, dan kliring anggota keluar (idempoten)
-  await syncStoreCreditPaymentsToCashFlow().catch(() => { });
-  await syncOpeningSavingsBalanceToCashFlow().catch(() => { });
-  await consolidateBulkLebaranCashFlow().catch(() => { });
-  await syncMatrixDepositsToCashFlow().catch((err) => {
-    console.error('[LaporanKeuangan] syncMatrixDepositsToCashFlow gagal:', err);
-  });
-  await syncPosCashSalesToCashFlow().catch(() => { });
-  await syncResignedMemberClearanceToCashFlow().catch(() => { });
-  await syncApprovedLoansToCashFlow().catch((err) => {
-    console.error('[LaporanKeuangan] syncApprovedLoansToCashFlow gagal:', err);
-  });
-  await syncFailedDebitsToCashFlow().catch((err) => {
-    console.error('[LaporanKeuangan] syncFailedDebitsToCashFlow gagal:', err);
-  });
-  const memberDepositEnrichRes = await enrichMemberDepositCashFlowDescriptions().catch(() => ({
-    updatedCount: 0,
-    skippedCount: 0,
-    resolvedDescriptions: {} as Record<string, string>,
-  }));
-
-  const startBoundaryIso = buildStartDateBoundaryIso(startDate);
-  const startDateYmd = extractValidYmd(startDate);
-  const priorMonthlyArchive = await fetchApprovedMonthlyClosingForPriorMonth(startDate);
-  let prePeriodOpeningBalance: number;
-  let openingBalanceSource: 'monthly_closing' | 'live_scan';
-  let openingBalanceArchive: CashFlowData['openingBalanceArchive'] = null;
-
-  if (priorMonthlyArchive !== null) {
-    prePeriodOpeningBalance = Math.round(Number(priorMonthlyArchive.closing_cash_balance));
-    openingBalanceSource = 'monthly_closing';
-    openingBalanceArchive = {
-      fiscalYear: priorMonthlyArchive.fiscal_year,
-      periodMonth: priorMonthlyArchive.period_month,
-      cutoffDate: priorMonthlyArchive.cutoff_date,
-    };
-  } else {
-    const [priorCfRows, priorSalesRows] = await Promise.all([
-      fetchPriorCashFlowRows(startDate, startBoundaryIso),
-      fetchPriorSalesRows(startDate, startBoundaryIso),
-    ]);
-    prePeriodOpeningBalance = computeOpeningBalanceFromRows(priorCfRows, priorSalesRows);
-    openingBalanceSource = 'live_scan';
-  }
-
-  // Fetch cash_flow dan sales secara bertahap (range pagination) agar tidak terpotong batas 1.000 baris Supabase/PostgREST
-  // NOTE: cash_flow table has no 'unit' column — filter unit usaha tidak tersedia di level DB
-  const [cfRows, salesRows] = await Promise.all([
-    fetchPeriodCashFlowRows(startDate, endDate),
-    fetchPeriodSalesRows(startDate, endDate),
-  ]);
-  const deduplicatedCfRows = deduplicateClearanceRowsInMemory<any>(cfRows ?? []);
-
-  const parseTimestamp = (raw?: string | null): number => {
-    if (!raw) return 0;
-    const ms = new Date(raw).getTime();
-    return isNaN(ms) ? 0 : ms;
-  };
-
-  const taggedRows: Array<{ row: CashFlowTransaction; ts: number }> = [];
-  let periodStartOpeningDelta = 0;
-
-  // Build from cash_flow
-  for (const r of deduplicatedCfRows) {
-    const dir = r.direction ?? r.type;
-    const rawAmt = Number(r.amount || 0);
-    const masuk = dir === 'in' ? Number(r.amount) : 0;
-    const keluar = dir === 'out' ? Number(r.amount) : 0;
-    const isOpeningSavings =
-      r.category === 'SALDO_AWAL_SIMPANAN' || r.category === 'saldo_awal_simpanan';
-    const isModalKasirAwal =
-      String(r.category || '').trim().toUpperCase() === 'MODAL_KASIR_AWAL';
-    const rawDescription = typeof r.description === 'string' ? r.description.trim() : '';
-    const enrichedMemberDesc =
-      memberDepositEnrichRes?.resolvedDescriptions?.[String(r.id)] || '';
-    const effectiveDescription = enrichedMemberDesc || rawDescription;
-    const effectiveTxDate = extractValidYmd(r.transaction_date);
-    const rowYmd = effectiveTxDate || extractValidYmd(r.created_at);
-    const isPeriodStartOpeningRow =
-      Boolean(startDateYmd && rowYmd === startDateYmd) &&
-      isOpeningCashFlowCategory(r.category);
-    if (isPeriodStartOpeningRow && Number.isFinite(rawAmt)) {
-      periodStartOpeningDelta += dir === 'out' ? -rawAmt : rawAmt;
-    }
-    const displayTanggal = effectiveTxDate
-      ? formatIsoDateToLocaleId(effectiveTxDate)
-      : new Date(r.created_at).toLocaleDateString('id-ID');
-    taggedRows.push({
-      ts: parseCashFlowTransactionTime({
-        transaction_date: effectiveTxDate,
-        created_at: r.created_at,
-        tanggal: displayTanggal,
-      }),
-      row: {
-        id: r.id,
-        tanggal: displayTanggal,
-        transaction_date: effectiveTxDate,
-        referensi: `CF-${r.id.slice(0, 8).toUpperCase()}`,
-        deskripsi:
-          effectiveDescription !== ''
-            ? effectiveDescription
-            : isOpeningSavings
-              ? 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)'
-              : isModalKasirAwal
-                ? 'Penyerahan Modal Kas Kecil Awal Shift Kasir'
-                : '-',
-        kategori: r.category ?? 'lainnya',
-        unit_usaha: 'Umum', // cash_flow table has no 'unit' column
-        kas_masuk: isPeriodStartOpeningRow ? 0 : masuk,
-        kas_keluar: isPeriodStartOpeningRow ? 0 : keluar,
-        saldo_berjalan: 0,
-        reference_id: r.reference_id ?? null,
-        direction: dir === 'out' ? 'out' : 'in',
-        created_at: r.created_at,
-        ...(isPeriodStartOpeningRow
-          ? { isOpeningRow: true, opening_amount: rawAmt }
-          : {}),
-      },
-    });
-  }
-
-  const openingBalance = prePeriodOpeningBalance + periodStartOpeningDelta;
-
-  // Add sales paid_cash if not already in cash_flow
-  // (some systems record via POS directly into sales, not cash_flow)
-  const posCfRows = deduplicatedCfRows.filter((r: any) => isPosCashSaleCategory(r.category));
-  const hasPosCfWithoutRef = posCfRows.some((r: any) => !r.reference_id);
-  const existingPosRefIds = new Set(
-    posCfRows.map((r: any) => r.reference_id).filter(Boolean).map(String)
-  );
-  if (!hasPosCfWithoutRef) {
-    for (const s of (salesRows ?? [])) {
-      const masuk = Number(s.paid_cash ?? 0);
-      if (masuk > 0 && !existingPosRefIds.has(String(s.id))) {
-        const effectiveSaleYmd = extractValidYmd(s.transaction_date);
-        const displaySaleTanggal = effectiveSaleYmd
-          ? formatIsoDateToLocaleId(effectiveSaleYmd)
-          : new Date(s.created_at).toLocaleDateString('id-ID');
-        taggedRows.push({
-          ts: parseCashFlowTransactionTime({
-            transaction_date: effectiveSaleYmd,
-            created_at: s.created_at,
-            tanggal: displaySaleTanggal,
-          }),
-          row: {
-            id: s.id,
-            tanggal: displaySaleTanggal,
-            transaction_date: effectiveSaleYmd,
-            referensi: `POS-${s.id.slice(0, 8).toUpperCase()}`,
-            deskripsi:
-              !s.member_id && s.sale_number
-                ? formatPosCashFlowDescription({
-                  saleNumber: s.sale_number,
-                  amount: masuk,
-                })
-                : '-',
-            kategori: 'penjualan_tunai',
-            unit_usaha: 'Retail Toko',
-            kas_masuk: masuk,
-            kas_keluar: 0,
-            saldo_berjalan: 0,
-            reference_id: s.id,
-            direction: 'in',
-            created_at: s.created_at,
-          },
-        });
-      }
-    }
-  }
-
-  // Sort chronologically by raw created_at timestamp
-  taggedRows.sort((a, b) => a.ts - b.ts);
-  const rows = taggedRows.map((item) => item.row);
-
-  // Recalculate running saldo after sort starting from cumulative pre-period openingBalance
-  let saldo = openingBalance;
-  for (const r of rows) {
-    saldo += r.kas_masuk - r.kas_keluar;
-    r.saldo_berjalan = saldo;
-  }
-
-  const enrichedWithdrawals = await enrichWithdrawalCashFlowDescriptions(rows).catch(() => rows);
-  const enrichedDeposits = await enrichDepositCashFlowDescriptions(enrichedWithdrawals).catch(
-    () => enrichedWithdrawals
-  );
-  const enrichedStoreCredits = await enrichStoreCreditCashFlowDescriptions(enrichedDeposits).catch(
-    () => enrichedDeposits
-  );
-  const enrichedPos = await enrichPosCashFlowDescriptions(enrichedStoreCredits).catch(
-    () => enrichedStoreCredits
-  );
-  const enrichedRows = await enrichMemberClearanceCashFlowDescriptions(enrichedPos).catch(
-    () => enrichedPos
-  );
-  const dedupedEnrichedRows = deduplicateClearanceRowsInMemory(enrichedRows);
-
-  let topupRelations: TopupLoanRelationMeta[] = [];
-  try {
-    const loansTable: any = supabase?.from?.('loans');
-    if (loansTable && typeof loansTable.select === 'function') {
-      const colsVariants = [
-        'id, loan_number, refinanced_loan_id, topup_settlement_amount, transaction_date, disbursed_at, created_at, notes',
-        'id, loan_number, refinanced_loan_id, transaction_date, disbursed_at, created_at, notes',
-        'id, loan_number, disbursed_at, created_at, notes',
-      ];
-      for (const cols of colsVariants) {
-        const res = await fetchAllPaginatedSafe<any>(
-          () => supabase.from('loans').select(cols),
-          1000
-        );
-        if (!res.error) {
-          topupRelations = extractTopupRelationsFromLoans(res.data || []);
-          break;
-        }
-        if (!isMissingColumnErr(res.error)) {
-          break;
-        }
-      }
-    }
-  } catch {
-    topupRelations = [];
-  }
-
-  const consolidatedEnrichedRows = consolidateTopupCashFlowTransactions(
-    dedupedEnrichedRows,
-    topupRelations
-  );
-  const sortedEnrichedRows = [...consolidatedEnrichedRows].sort(compareCashFlowChronological);
-  let running = openingBalance;
-  const finalTransactions = sortedEnrichedRows.map((tx) => {
-    running += tx.kas_masuk - tx.kas_keluar;
-    return { ...tx, saldo_berjalan: running };
-  });
-
-  const inflowTotal = finalTransactions.reduce((s, r) => s + r.kas_masuk, 0);
-  const outflowTotal = finalTransactions.reduce((s, r) => s + r.kas_keluar, 0);
-  const netCashflow = inflowTotal - outflowTotal;
-  const closingBalance = openingBalance + netCashflow;
-
-  return {
-    openingBalance,
-    prePeriodOpeningBalance,
-    openingBalanceSource,
-    openingBalanceArchive,
-    inflowTotal,
-    outflowTotal,
-    netCashflow,
-    closingBalance,
-    transactions: finalTransactions,
-  };
+  const report = await fetchFinancialReport(startDate, endDate, unit);
+  return report.cashFlow;
 }
-
-const classifyPosPaymentSource = (
-  sale: any
-): { sourceType: ShuSourceType; paymentMethodLabel: string } => {
-  const paidCash = Number(sale?.paid_cash ?? 0);
-  const paidDeposit = Number(sale?.paid_deposit ?? 0);
-  const paidCredit = Number(sale?.paid_credit ?? 0);
-  const positiveChannels = [paidCash > 0, paidDeposit > 0, paidCredit > 0].filter(Boolean).length;
-
-  if (positiveChannels > 1) {
-    return { sourceType: 'pos_split', paymentMethodLabel: 'POS • Campuran' };
-  }
-  if (paidCredit > 0 || sale?.payment_scheme === 'store_credit') {
-    return { sourceType: 'pos_credit', paymentMethodLabel: 'POS • Bon Toko' };
-  }
-  if (paidDeposit > 0) {
-    return { sourceType: 'pos_deposit', paymentMethodLabel: 'POS • Potong Simpanan' };
-  }
-  return { sourceType: 'pos_cash', paymentMethodLabel: 'POS • Tunai' };
-};
 
 const SHU_SOURCE_BADGE: Record<ShuSourceType, { bg: string; text: string }> = {
   pos_cash: { bg: 'bg-emerald-50 border border-emerald-200/80', text: 'text-emerald-700' },
@@ -2045,871 +1281,12 @@ const SHU_SOURCE_BADGE: Record<ShuSourceType, { bg: string; text: string }> = {
   stock_opname: { bg: 'bg-purple-50 border border-purple-200/80', text: 'text-purple-800' },
 };
 
-const formatDisplayDateId = (raw?: string | null): string => {
-  if (!raw) return '-';
-  const d = new Date(raw);
-  return isNaN(d.getTime()) ? String(raw) : d.toLocaleDateString('id-ID');
-};
-
-const chunkIds = (ids: string[], size = 80): string[][] => {
-  if (!Array.isArray(ids) || ids.length === 0) return [];
-  const safeSize = Math.max(1, size);
-  const chunks: string[][] = [];
-  for (let i = 0; i < ids.length; i += safeSize) {
-    chunks.push(ids.slice(i, i + safeSize));
-  }
-  return chunks;
-};
-
-const fetchInChunksPaginated = async (
-  table: string,
-  columnVariants: string[],
-  filterColumn: string,
-  ids: string[]
-): Promise<{ data: any[]; error: any }> => {
-  const uniqueIds = Array.from(new Set(ids.filter(Boolean).map(String)));
-  if (uniqueIds.length === 0) return { data: [], error: null };
-
-  const idChunks = chunkIds(uniqueIds, 80);
-  const allRows: any[] = [];
-  let lastError: any = null;
-
-  for (const idChunk of idChunks) {
-    let chunkRows: any[] = [];
-    let chunkError: any = null;
-    let usedInFilter = false;
-
-    for (let i = 0; i < columnVariants.length; i++) {
-      const cols = columnVariants[i];
-      const res = await fetchAllPaginatedSafe(() => {
-        const tableRef: any = supabase.from(table);
-        if (!tableRef || typeof tableRef.select !== 'function') return null;
-        let q: any = tableRef.select(cols);
-        if (!q) return null;
-        if (typeof q.in === 'function') {
-          usedInFilter = true;
-          q = q.in(filterColumn, idChunk);
-        } else if (typeof q.then === 'function') {
-          return q;
-        } else {
-          return null;
-        }
-        if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-          q = q.order('id', { ascending: true });
-        }
-        return q;
-      });
-
-      if (!res.error) {
-        chunkRows = Array.isArray(res.data) ? res.data : [];
-        chunkError = null;
-        break;
-      }
-
-      chunkError = res.error;
-      if (isMissingColumnErr(res.error) && i < columnVariants.length - 1) {
-        continue;
-      }
-      break;
-    }
-
-    if (chunkError) {
-      lastError = chunkError;
-    }
-    if (chunkRows.length > 0) {
-      allRows.push(...chunkRows);
-    }
-    if (!usedInFilter) {
-      break;
-    }
-  }
-
-  return { data: allRows, error: lastError };
-};
-
 export async function getShuEstimation(
   startDate: string,
   endDate: string
 ): Promise<ShuEstimationData> {
-  // 1. Total Omzet dari sales.total_amount (completed) berbasis transaction_date
-  // NOTE: actual column is 'sale_status' (enum), not 'status'
-  const runSalesQuery = async (
-    cols: string,
-    filterCol: 'transaction_date' | 'created_at'
-  ): Promise<any> => {
-    return await fetchAllPaginatedSafe(() => {
-      const salesTable: any = supabase.from('sales');
-      if (!salesTable || typeof salesTable.select !== 'function') return null;
-      let q: any = salesTable.select(cols);
-      if (!q) return null;
-      const endVal = filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
-      if (typeof q.gte === 'function') q = q.gte(filterCol, startDate);
-      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
-      if (q && typeof q.eq === 'function') q = q.eq('sale_status', 'completed');
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-  };
-
-  let salesRes: any = await runSalesQuery(
-    'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, transaction_date, period_year, period_month, created_at',
-    'transaction_date'
-  );
-  if (salesRes?.error && isMissingColumnErr(salesRes.error)) {
-    salesRes = await runSalesQuery(
-      'id, sale_number, member_id, subtotal, discount, total_amount, paid_cash, paid_deposit, paid_credit, payment_scheme, created_at',
-      'created_at'
-    );
-  }
-  if (salesRes?.error && isMissingColumnErr(salesRes.error)) {
-    salesRes = await runSalesQuery('id, total_amount, created_at', 'created_at');
-  }
-  if (salesRes?.error) console.error('shu sales error:', salesRes.error);
-
-  const rawSalesData: any[] = Array.isArray(salesRes?.data) ? salesRes.data : [];
-  const salesData: any[] = rawSalesData.filter((s: any) => {
-    const effYmd = extractValidYmd(s?.transaction_date) || extractValidYmd(s?.created_at);
-    if (!effYmd) return true;
-    return effYmd >= startDate && effYmd <= endDate;
-  });
-  const grossSales = salesData.reduce((s: number, r: any) => s + Number(r.total_amount ?? 0), 0);
-  const saleIds = Array.from(new Set(salesData.map((r: any) => r.id).filter(Boolean).map(String)));
-
-  // 2. HPP = SUM(sale_items.quantity * products.buy_price) & Rincian per Referensi
-  let cogs = 0;
-  const marginMap: Record<string, { omzet: number; hpp: number; kategori: string }> = {};
-  const memberMap: Record<string, { nrp: string; nama: string }> = {};
-  const shuReferenceRows: ShuReferenceRow[] = [];
-
-  if (saleIds.length > 0) {
-    // NOTE: sale_items has both (quantity/unit_price) and (qty/price) columns.
-    // 'quantity' is NOT NULL so it's the canonical column for HPP calculation.
-    const siRes = await fetchInChunksPaginated(
-      'sale_items',
-      [
-        'sale_id, product_id, product_name, quantity, qty, unit_price, price, subtotal',
-        'quantity, unit_price, product_id, sale_id',
-      ],
-      'sale_id',
-      saleIds
-    );
-    if (siRes?.error) console.error('sale_items error:', siRes.error);
-    const saleItems: any[] = Array.isArray(siRes?.data) ? siRes.data : [];
-
-    const productIds = [
-      ...new Set(saleItems.map((si: any) => si.product_id).filter(Boolean).map(String)),
-    ];
-
-    const productMap: Record<string, { name?: string; buy_price: number; category_id: string }> = {};
-    if (productIds.length > 0) {
-      const prodRes = await fetchInChunksPaginated(
-        'products',
-        ['id, name, buy_price, category_id', 'id, buy_price, category_id'],
-        'id',
-        productIds
-      );
-      if (prodRes?.error) console.error('products error:', prodRes.error);
-      for (const p of (Array.isArray(prodRes?.data) ? prodRes.data : [])) {
-        productMap[p.id] = {
-          name: p.name,
-          buy_price: Number(p.buy_price ?? 0),
-          category_id: p.category_id,
-        };
-      }
-    }
-
-    // Get categories
-    const catIds = [
-      ...new Set(Object.values(productMap).map(p => p.category_id).filter(Boolean).map(String)),
-    ];
-    const catMap: Record<string, string> = {};
-    if (catIds.length > 0) {
-      try {
-        const catRes = await fetchInChunksPaginated(
-          'product_categories',
-          ['id, name'],
-          'id',
-          catIds
-        );
-        for (const c of (catRes?.data ?? [])) catMap[c.id] = c.name;
-      } catch {
-        // Non-blocking fallback
-      }
-    }
-
-    // Fetch member identities for POS sales
-    const saleMemberIds = [
-      ...new Set(salesData.map((s: any) => s.member_id).filter(Boolean).map(String)),
-    ];
-    if (saleMemberIds.length > 0) {
-      try {
-        const mRes = await fetchInChunksPaginated(
-          'anggota',
-          ['id, nrp, nama'],
-          'id',
-          saleMemberIds
-        );
-        for (const m of mRes?.data || []) {
-          if (m?.id) {
-            memberMap[String(m.id)] = {
-              nrp: String(m.nrp ?? ''),
-              nama: String(m.nama ?? ''),
-            };
-          }
-        }
-      } catch {
-        // Non-blocking fallback
-      }
-    }
-
-    const itemsBySaleId: Record<string, ShuReferenceLineItem[]> = {};
-
-    for (const si of saleItems) {
-      const prod = productMap[si.product_id];
-      const qty = Number(si.quantity ?? si.qty ?? 0);
-      const sellPrice = Number(si.unit_price ?? si.price ?? 0);
-      const buyPrice = prod ? prod.buy_price : Number(si.buy_price ?? 0);
-      const subtotalOmzet = qty * sellPrice;
-      const subtotalHpp = qty * buyPrice;
-      const subtotalProfit = subtotalOmzet - subtotalHpp;
-      const productName = String(si.product_name || prod?.name || 'Produk');
-      const categoryName = prod?.category_id ? (catMap[prod.category_id] ?? 'Lainnya') : 'Lainnya';
-
-      cogs += subtotalHpp;
-
-      if (!marginMap[categoryName]) {
-        marginMap[categoryName] = { omzet: 0, hpp: 0, kategori: categoryName };
-      }
-      marginMap[categoryName].omzet += subtotalOmzet;
-      marginMap[categoryName].hpp += subtotalHpp;
-
-      const saleKey = String(si.sale_id);
-      if (!itemsBySaleId[saleKey]) itemsBySaleId[saleKey] = [];
-      itemsBySaleId[saleKey].push({
-        productName,
-        categoryName,
-        qty,
-        sellPrice,
-        buyPrice,
-        subtotalOmzet,
-        subtotalHpp,
-        subtotalProfit,
-      });
-    }
-
-    for (const sale of salesData) {
-      const sid = String(sale.id);
-      const lineItems = itemsBySaleId[sid] ?? [];
-      const itemsOmzet = lineItems.reduce((sum, it) => sum + it.subtotalOmzet, 0);
-      const itemsHpp = lineItems.reduce((sum, it) => sum + it.subtotalHpp, 0);
-      const omzet =
-        sale.total_amount !== undefined && sale.total_amount !== null
-          ? Number(sale.total_amount)
-          : itemsOmzet;
-      const hpp = itemsHpp;
-      const grossProfit = omzet - hpp;
-      const marginPercent = omzet > 0 ? (grossProfit / omzet) * 100 : 0;
-      const { sourceType, paymentMethodLabel } = classifyPosPaymentSource(sale);
-      const member = sale.member_id ? memberMap[String(sale.member_id)] : undefined;
-      const effectiveSaleYmd = extractValidYmd(sale.transaction_date);
-      const createdYmd = extractValidYmd(sale.created_at);
-      const rawDate =
-        effectiveSaleYmd && effectiveSaleYmd !== createdYmd
-          ? effectiveSaleYmd
-          : String(sale.created_at || effectiveSaleYmd || '');
-      const displayTxDate = effectiveSaleYmd
-        ? formatIsoDateToLocaleId(effectiveSaleYmd)
-        : formatDisplayDateId(rawDate);
-
-      shuReferenceRows.push({
-        id: `pos-${sid}`,
-        referenceNumber: String(
-          sale.sale_number || `INV-${sid.slice(0, 8).toUpperCase()}`
-        ),
-        sourceType,
-        transactionDate: displayTxDate,
-        rawDate,
-        memberName: member?.nama || 'Pelanggan Umum',
-        memberNrp: member?.nrp ?? '',
-        paymentMethodLabel,
-        omzet,
-        hpp,
-        grossProfit,
-        marginPercent,
-        discount: Number(sale.discount ?? 0),
-        items: lineItems,
-      });
-    }
-  }
-
-  // 3. Beban Operasional (secara eksplisit hanya mengambil beban operasional, mengecualikan saldo awal/simpanan)
-  const runOpexQuery = (filterCol: 'transaction_date' | 'created_at') =>
-    fetchAllPaginatedSafe(() => {
-      const cfTable: any = supabase.from('cash_flow');
-      if (!cfTable || typeof cfTable.select !== 'function') return null;
-      let q: any = cfTable.select('amount, category, direction');
-      if (!q) return null;
-      const endVal = filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
-      if (typeof q.gte === 'function') q = q.gte(filterCol, startDate);
-      if (q && typeof q.lte === 'function') q = q.lte(filterCol, endVal);
-      if (q && typeof q.eq === 'function') q = q.eq('direction', 'out');
-      if (q && typeof q.eq === 'function') q = q.eq('category', 'beban_operasional');
-      if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-        q = q.order('id', { ascending: true });
-      }
-      return q;
-    });
-
-  let { data: opexData, error: opexErr } = await runOpexQuery('transaction_date');
-  if (opexErr && isMissingColumnErr(opexErr)) {
-    const fbOpex = await runOpexQuery('created_at');
-    opexData = fbOpex.data;
-    opexErr = fbOpex.error;
-  }
-  if (opexErr) console.error('opex error:', opexErr);
-
-  const NON_SHU_CATEGORIES = new Set([
-    'SALDO_AWAL_SIMPANAN',
-    'saldo_awal_simpanan',
-    'SALDO_AWAL_PINJAMAN',
-    'saldo_awal_pinjaman',
-    'SETORAN_ANGGOTA',
-    'setoran_anggota',
-    'Setoran Simpanan',
-    'SETORAN_SIMPANAN',
-    'setoran_simpanan',
-    'simpanan',
-    'KLIRING_ANGGOTA_KELUAR',
-    'kliring_anggota_keluar',
-    'Kliring Anggota Keluar',
-    'KOREKSI_PEMBATALAN',
-    'koreksi_pembatalan',
-    'Koreksi / Pembatalan',
-    'PEMBAGIAN_SHU_RAT',
-    'pembagian_shu_rat',
-    'KOREKSI_TAHUN_LALU',
-    'koreksi_tahun_lalu',
-    'Koreksi Tahun Lalu (Pasca-RAT)',
-    'OPENING_BALANCE_NEW_YEAR',
-  ]);
-
-  const opex = (opexData ?? [])
-    .filter((r: any) => {
-      const dir = r?.direction ?? r?.type;
-      const cat = r?.category;
-      if (dir !== undefined && dir !== 'out') return false;
-      if (cat !== undefined && (NON_SHU_CATEGORIES.has(cat) || cat !== 'beban_operasional')) {
-        return false;
-      }
-      return true;
-    })
-    .reduce((s: number, r: any) => s + Number(r?.amount ?? 0), 0);
-
-  // 3b. Pendapatan Margin Pembiayaan Barang (berbasis transaction_date / periode terbayar)
-  let goodsFinancingMargin = 0;
-  try {
-    const repayTable: any = supabase.from('loan_repayments');
-    if (repayTable && typeof repayTable.select === 'function') {
-      const resolveRepaymentEffectiveDateYmd = (r: any): string | null => {
-        const method = String(r?.payment_method || '').trim().toUpperCase();
-        if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
-          const py = Number(r?.period_year);
-          const pm = Number(r?.period_month);
-          if (
-            Number.isInteger(py) &&
-            py >= 1900 &&
-            py <= 2100 &&
-            Number.isInteger(pm) &&
-            pm >= 1 &&
-            pm <= 12
-          ) {
-            return getEffectivePeriodDateIso(py, pm);
-          }
-        }
-        return extractValidYmd(r?.transaction_date) || extractValidYmd(r?.payment_date);
-      };
-
-      const runRepayQuery = async (
-        cols: string,
-        filterCol: 'transaction_date' | 'payment_date'
-      ) => {
-        return await fetchAllPaginatedSafe(() => {
-          let q: any = repayTable.select(cols);
-          if (!q) return null;
-          if (typeof q.gte === 'function') {
-            const endVal =
-              filterCol === 'transaction_date' ? endDate : endDate + 'T23:59:59';
-            q = q.gte(filterCol, startDate);
-            if (q && typeof q.lte === 'function') {
-              q = q.lte(filterCol, endVal);
-            }
-            if (q && typeof q.range === 'function' && typeof q.order === 'function') {
-              q = q.order('id', { ascending: true });
-            }
-            return q;
-          }
-          if (typeof q.then === 'function') {
-            return q;
-          }
-          return null;
-        });
-      };
-
-      let repayRes = await runRepayQuery(
-        'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, period_year, period_month, transaction_date, payment_date, payment_method, receipt_number, notes',
-        'transaction_date'
-      );
-      if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
-        repayRes = await runRepayQuery(
-          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method, receipt_number, notes',
-          'payment_date'
-        );
-      }
-      if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
-        repayRes = await runRepayQuery(
-          'id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion, payment_date, payment_method',
-          'payment_date'
-        );
-      }
-      if (repayRes?.error && isMissingColumnErr(repayRes.error)) {
-        repayRes = await runRepayQuery(
-          'id, loan_id, schedule_id, amount_paid, payment_date, payment_method',
-          'payment_date'
-        );
-      }
-
-      const rawRepayments = Array.isArray(repayRes?.data) ? repayRes.data : [];
-      const redundantLegacySet = new Set<any>();
-      const repaymentsByLoan = new Map<string, any[]>();
-      for (const r of rawRepayments) {
-        if (!r?.loan_id) continue;
-        const lid = String(r.loan_id);
-        const bucket = repaymentsByLoan.get(lid);
-        if (bucket) bucket.push(r);
-        else repaymentsByLoan.set(lid, [r]);
-      }
-      for (const bucket of repaymentsByLoan.values()) {
-        const { redundant } = filterRedundantLegacySaldoAwalRepayments(bucket);
-        for (const red of redundant) redundantLegacySet.add(red);
-        const { redundant: redundantTopup } = filterRedundantLegacyTopupRepayments(bucket);
-        for (const red of redundantTopup) redundantLegacySet.add(red);
-      }
-
-      const validRepayments = rawRepayments.filter((r: any) => {
-        if (redundantLegacySet.has(r)) return false;
-        const method = String(r?.payment_method || '').toUpperCase();
-        if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) return false;
-        const pDate = resolveRepaymentEffectiveDateYmd(r);
-        if (pDate && (pDate < startDate || pDate > endDate)) {
-          return false;
-        }
-        return Number(r?.amount_paid || 0) > 0;
-      });
-
-      const scheduleLookup = new Map<string, any>();
-      const loanLookup = new Map<string, any>();
-
-      const allSchedIds = Array.from(
-        new Set(validRepayments.map((r: any) => r.schedule_id).filter(Boolean).map(String))
-      );
-      if (allSchedIds.length > 0) {
-        try {
-          const sRes = await fetchInChunksPaginated(
-            'loan_schedules',
-            [
-              'id, period_number, target_amount, paid_amount, status, principal_portion, margin_portion',
-              'id, target_amount, paid_amount, status, principal_portion, margin_portion',
-              'id, target_amount, paid_amount, status',
-            ],
-            'id',
-            allSchedIds
-          );
-          for (const s of sRes?.data || []) {
-            if (s?.id) scheduleLookup.set(String(s.id), s);
-          }
-        } catch {
-          // Non-blocking fallback
-        }
-      }
-
-      const allLoanIds = Array.from(
-        new Set(validRepayments.map((r: any) => r.loan_id).filter(Boolean).map(String))
-      );
-      if (allLoanIds.length > 0) {
-        try {
-          const lRes = await fetchInChunksPaginated(
-            'loans',
-            [
-              'id, loan_number, member_id, amount, principal_amount, cost_price, markup_amount, item_description, status',
-              'id, loan_number, member_id, amount, principal_amount, cost_price, markup_amount, item_description',
-              'id, amount, principal_amount, member_id',
-            ],
-            'id',
-            allLoanIds
-          );
-          for (const l of lRes?.data || []) {
-            if (l?.id) loanLookup.set(String(l.id), l);
-          }
-        } catch {
-          // Non-blocking fallback
-        }
-      }
-
-      const loanMemberIds = Array.from(
-        new Set(
-          Array.from(loanLookup.values())
-            .map((l: any) => l?.member_id)
-            .filter((id: any) => id && !memberMap[String(id)])
-            .map(String)
-        )
-      );
-      if (loanMemberIds.length > 0) {
-        try {
-          const mRes = await fetchInChunksPaginated(
-            'anggota',
-            ['id, nrp, nama'],
-            'id',
-            loanMemberIds
-          );
-          for (const m of mRes?.data || []) {
-            if (m?.id) {
-              memberMap[String(m.id)] = {
-                nrp: String(m.nrp ?? ''),
-                nama: String(m.nama ?? ''),
-              };
-            }
-          }
-        } catch {
-          // Non-blocking fallback
-        }
-      }
-
-      const getSafeTimeLocal = (raw: string): number => {
-        if (!raw) return 0;
-        const ms = new Date(raw).getTime();
-        return Number.isNaN(ms) ? 0 : ms;
-      };
-
-      interface GroupedLoanShuRow {
-        loan: any;
-        totalRealizedMargin: number;
-        totalPaidInPeriod: number;
-        totalPrincipalInPeriod: number;
-        installmentCount: number;
-        latestRawDate: string;
-        items: ShuReferenceLineItem[];
-      }
-
-      const groupedLoanMap = new Map<string, GroupedLoanShuRow>();
-
-      for (const r of validRepayments) {
-        const sched = r?.schedule_id ? scheduleLookup.get(String(r.schedule_id)) : null;
-        if (sched) {
-          const schedStatus = String(sched.status || '').trim().toLowerCase();
-          if (Number(sched.paid_amount || 0) <= 0 || schedStatus === 'unpaid') {
-            continue;
-          }
-        }
-
-        const explicitMargin = Math.round(Number(r?.margin_portion || 0));
-        let marginPortion = 0;
-        let principalPortion = 0;
-
-        const loan = r?.loan_id ? loanLookup.get(String(r.loan_id)) : null;
-        const paidAmt = Math.round(Number(r?.amount_paid || 0));
-        const totalAkad = Math.round(Number(loan?.principal_amount ?? loan?.amount ?? 0));
-        const totalMargin = Math.round(Number(loan?.markup_amount || 0));
-
-        if (totalAkad > 0 && totalMargin > 0) {
-          marginPortion = Math.min(paidAmt, Math.round((paidAmt / totalAkad) * totalMargin));
-          principalPortion = Math.max(0, paidAmt - marginPortion);
-        } else if (explicitMargin > 0) {
-          marginPortion = explicitMargin;
-          principalPortion =
-            r?.principal_portion !== undefined && r?.principal_portion !== null
-              ? Math.round(Number(r.principal_portion))
-              : Math.max(0, paidAmt - marginPortion);
-        } else {
-          const portions = calculateRepaymentPortions({
-            amountPaid: paidAmt,
-            targetAmount: Number(sched?.target_amount || paidAmt || 0),
-            schedulePrincipalPortion: sched?.principal_portion,
-            scheduleMarginPortion: sched?.margin_portion,
-            loanCostPrice: loan?.cost_price,
-            loanMarkupAmount: loan?.markup_amount,
-            loanTotalAmount: loan?.principal_amount ?? loan?.amount,
-          });
-          marginPortion = portions.marginPortion;
-          principalPortion = portions.principalPortion;
-        }
-
-        goodsFinancingMargin += marginPortion;
-
-        const groupKey = r?.loan_id
-          ? String(r.loan_id)
-          : loan?.loan_number
-            ? String(loan.loan_number)
-            : String(r?.receipt_number || r?.id);
-
-        const receiptNumber = String(
-          r?.receipt_number || `PAY-${String(r?.id || '').slice(0, 8).toUpperCase()}`
-        );
-        const methodUpper = String(r?.payment_method || '').trim().toUpperCase();
-        const hasValidPaidPeriod =
-          methodUpper !== 'POTONG_SIMPANAN_KLIRING' &&
-          !isTopupCompensationPaymentMethod(methodUpper) &&
-          Number.isInteger(Number(r?.period_year)) &&
-          Number(r?.period_year) >= 1900 &&
-          Number(r?.period_year) <= 2100 &&
-          Number.isInteger(Number(r?.period_month)) &&
-          Number(r?.period_month) >= 1 &&
-          Number(r?.period_month) <= 12;
-        const rawDate = hasValidPaidPeriod
-          ? getEffectivePeriodDateIso(Number(r.period_year), Number(r.period_month))
-          : String(extractValidYmd(r?.transaction_date) || r?.payment_date || '');
-
-        let periodNumber: number | null = null;
-        if (sched?.period_number != null && !Number.isNaN(Number(sched.period_number))) {
-          periodNumber = Number(sched.period_number);
-        } else {
-          const receiptPeriod = extractReceiptPeriodNumber(receiptNumber);
-          if (receiptPeriod) {
-            periodNumber = Number(receiptPeriod);
-          } else {
-            const notesMatch = String(r?.notes || '').match(/(?:bln\s*)?ke-?(\d+)/i);
-            if (notesMatch) {
-              periodNumber = Number(notesMatch[1]);
-            }
-          }
-        }
-
-        const existingGroup = groupedLoanMap.get(groupKey);
-        const lineItem: ShuReferenceLineItem = {
-          productName: loan?.item_description
-            ? `${receiptNumber} — ${String(loan.item_description)}`
-            : receiptNumber,
-          categoryName: marginPortion > 0 ? 'Pembiayaan Barang' : 'Pinjaman Reguler (0% Jasa)',
-          qty: 1,
-          sellPrice: marginPortion,
-          buyPrice: 0,
-          subtotalOmzet: marginPortion,
-          subtotalHpp: 0,
-          subtotalProfit: marginPortion,
-          receiptNumber,
-          periodNumber,
-          paymentDate: formatDisplayDateId(rawDate),
-          rawPaymentDate: rawDate,
-          paidAmt,
-          principalPortion,
-          realizedMargin: marginPortion,
-        };
-
-        if (existingGroup) {
-          if (!existingGroup.loan && loan) {
-            existingGroup.loan = loan;
-          }
-          existingGroup.totalRealizedMargin += marginPortion;
-          existingGroup.totalPaidInPeriod += paidAmt;
-          existingGroup.totalPrincipalInPeriod += principalPortion;
-          existingGroup.installmentCount += 1;
-          const currentTime = getSafeTimeLocal(existingGroup.latestRawDate);
-          const candidateTime = getSafeTimeLocal(rawDate);
-          if (
-            !existingGroup.latestRawDate ||
-            candidateTime > currentTime ||
-            (candidateTime === currentTime && rawDate > existingGroup.latestRawDate)
-          ) {
-            existingGroup.latestRawDate = rawDate;
-          }
-          existingGroup.items.push(lineItem);
-        } else {
-          groupedLoanMap.set(groupKey, {
-            loan,
-            totalRealizedMargin: marginPortion,
-            totalPaidInPeriod: paidAmt,
-            totalPrincipalInPeriod: principalPortion,
-            installmentCount: 1,
-            latestRawDate: rawDate,
-            items: [lineItem],
-          });
-        }
-      }
-
-      for (const [groupKey, group] of groupedLoanMap.entries()) {
-        group.items.sort((a, b) => {
-          if (a.periodNumber != null && b.periodNumber != null && a.periodNumber !== b.periodNumber) {
-            return a.periodNumber - b.periodNumber;
-          }
-          const timeDiff =
-            getSafeTimeLocal(a.rawPaymentDate || '') - getSafeTimeLocal(b.rawPaymentDate || '');
-          if (timeDiff !== 0) return timeDiff;
-          return String(a.receiptNumber || '').localeCompare(String(b.receiptNumber || ''));
-        });
-
-        const loan = group.loan;
-        const member = loan?.member_id ? memberMap[String(loan.member_id)] : undefined;
-        const hasMargin = group.totalRealizedMargin > 0;
-        const isPaidOff = ['paid_off', 'lunas', 'completed', 'settled'].includes(
-          String(loan?.status || '').trim().toLowerCase()
-        );
-        const subLabel = `${group.installmentCount} Angsuran${isPaidOff ? ' • Lunas Penuh' : ''}`;
-        const referenceNumber = String(
-          loan?.loan_number ||
-          group.items[0]?.receiptNumber ||
-          `LOAN-${groupKey.slice(0, 8).toUpperCase()}`
-        );
-
-        shuReferenceRows.push({
-          id: `loan-contract-${groupKey}`,
-          referenceNumber,
-          subLabel,
-          sourceType: 'LOAN_CONTRACT',
-          transactionDate: formatDisplayDateId(group.latestRawDate),
-          rawDate: group.latestRawDate,
-          memberName: member?.nama || 'Pelanggan Umum',
-          memberNrp: member?.nrp ?? '',
-          paymentMethodLabel: hasMargin ? 'Margin Pembiayaan' : 'Pinjaman Reguler (0% Jasa)',
-          omzet: group.totalRealizedMargin,
-          hpp: 0,
-          grossProfit: group.totalRealizedMargin,
-          marginPercent: hasMargin ? 100 : 0,
-          repaymentAmount: group.totalPaidInPeriod,
-          principalPortion: group.totalPrincipalInPeriod,
-          loanNumber: loan?.loan_number ?? null,
-          installmentCount: group.installmentCount,
-          isPaidOff,
-          items: group.items,
-        });
-      }
-    }
-  } catch (goodsMarginErr) {
-    console.warn('Gagal menghitung pendapatan margin pembiayaan barang:', goodsMarginErr);
-  }
-
-  // 4b. Dampak Penyesuaian Stock Opname Harian (Surplus / Susut Nilai HPP)
-  let opnameShrinkageLoss = 0;
-  let opnameSurplusGain = 0;
-  try {
-    const opnameAdjRes = await fetchAllPaginatedSafe<any>(() => {
-      const tbl: any = supabase.from('stock_opname_adjustments');
-      if (!tbl || typeof tbl.select !== 'function') return null;
-      let q: any = tbl.select('id, task_id, product_id, reference_no, qty_in, qty_out, unit_cost, total_value, notes, created_at');
-      if (!q) return null;
-      if (typeof q.gte === 'function') q = q.gte('created_at', startDate);
-      if (q && typeof q.lte === 'function') q = q.lte('created_at', endDate + 'T23:59:59');
-      return q;
-    });
-
-    const adjRows: any[] = !opnameAdjRes?.error && Array.isArray(opnameAdjRes?.data)
-      ? opnameAdjRes.data
-      : [];
-
-    if (adjRows.length > 0) {
-      const adjProdIds = Array.from(
-        new Set(adjRows.map((a: any) => a.product_id).filter(Boolean).map(String))
-      );
-      const adjProdMap: Record<string, { name: string; category_id?: string | null }> = {};
-      if (adjProdIds.length > 0) {
-        const prodRes = await fetchInChunksPaginated(
-          'products',
-          ['id, name, category_id'],
-          'id',
-          adjProdIds
-        );
-        for (const p of prodRes?.data || []) {
-          adjProdMap[String(p.id)] = { name: String(p.name || 'Produk'), category_id: p.category_id };
-        }
-      }
-
-      for (const adj of adjRows) {
-        const qtyIn = Number(adj.qty_in || 0);
-        const qtyOut = Number(adj.qty_out || 0);
-        const unitCost = Number(adj.unit_cost || 0);
-        const surplusVal = qtyIn * unitCost;
-        const shrinkageVal = qtyOut * unitCost;
-        const netVal = surplusVal - shrinkageVal;
-
-        opnameSurplusGain += surplusVal;
-        opnameShrinkageLoss += shrinkageVal;
-
-        const prod = adjProdMap[String(adj.product_id)];
-        const rawDate = String(adj.created_at || '');
-        const qtyDisplay = qtyIn > 0 ? qtyIn : qtyOut;
-
-        shuReferenceRows.push({
-          id: `opname-${String(adj.id)}`,
-          referenceNumber: String(adj.reference_no || `OPN-${String(adj.id).slice(0, 8).toUpperCase()}`),
-          sourceType: 'stock_opname',
-          transactionDate: formatDisplayDateId(rawDate),
-          rawDate,
-          memberName: 'Audit Inventori Gudang',
-          memberNrp: '',
-          paymentMethodLabel: qtyIn > 0 ? 'Surplus Stock Opname' : 'Selisih Kurang Opname',
-          omzet: surplusVal,
-          hpp: shrinkageVal,
-          grossProfit: netVal,
-          marginPercent: 0,
-          items: [
-            {
-              productName: prod?.name || adj.notes || 'Penyesuaian Opname',
-              categoryName: 'Stock Opname',
-              qty: qtyDisplay,
-              sellPrice: qtyIn > 0 ? unitCost : 0,
-              buyPrice: unitCost,
-              subtotalOmzet: surplusVal,
-              subtotalHpp: shrinkageVal,
-              subtotalProfit: netVal,
-            },
-          ],
-        });
-      }
-    }
-  } catch (opnameErr) {
-    console.warn('Gagal menghitung dampak selisih stock opname ke SHU:', opnameErr);
-  }
-
-  const opnameNetImpact = opnameSurplusGain - opnameShrinkageLoss;
-
-  const getSafeTime = (raw: string): number => {
-    if (!raw) return 0;
-    const ms = new Date(raw).getTime();
-    return Number.isNaN(ms) ? 0 : ms;
-  };
-  shuReferenceRows.sort((a, b) => getSafeTime(b.rawDate) - getSafeTime(a.rawDate));
-
-  const grossProfit = grossSales - cogs;
-  const estimatedShu = grossProfit + goodsFinancingMargin + opnameNetImpact - opex;
-  const totalRevenue = grossSales + goodsFinancingMargin;
-  const marginPct = totalRevenue > 0 ? (estimatedShu / totalRevenue) * 100 : 0;
-
-  const marginPerKategori: MarginKategori[] = Object.values(marginMap).map(m => ({
-    kategori: m.kategori,
-    omzet: m.omzet,
-    hpp: m.hpp,
-    laba_kotor: m.omzet - m.hpp,
-    gross_margin_pct: m.omzet > 0 ? ((m.omzet - m.hpp) / m.omzet) * 100 : 0,
-  }));
-
-  return {
-    grossSales,
-    cogs,
-    grossProfit,
-    goodsFinancingMargin,
-    ...(opnameShrinkageLoss !== 0 || opnameSurplusGain !== 0
-      ? {
-          opnameShrinkageLoss,
-          opnameSurplusGain,
-          opnameNetImpact,
-        }
-      : {}),
-    opex,
-    estimatedShu,
-    marginPercentage: marginPct,
-    marginPerKategori,
-    shuReferenceRows,
-  };
+  const report = await fetchFinancialReport(startDate, endDate, 'all');
+  return report.shu;
 }
 
 // ─── Deep-Link Highlight Helpers ─────────────────────────────────────────────
@@ -3159,6 +1536,7 @@ function LaporanKeuanganContent({
         totalStockUnits: 0,
       }
     );
+  const [unpaidSupplierDebt, setUnpaidSupplierDebt] = useState<number>(initialUnpaidSupplierDebt);
   const [cashFlowSearchQuery, setCashFlowSearchQuery] = useState<string>(
     (urlTab === 'cashflow' || (!urlTab && initialSearchValue)) && initialSearchValue
       ? initialSearchValue
@@ -3291,43 +1669,49 @@ function LaporanKeuanganContent({
     };
   }, [isCategoryDropdownOpen, isCounterpartDropdownOpen]);
 
-  // Fetch data
+  // Fetch data via unified D1 report endpoint
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [cf, shu, creditSummary, loanSummary, savingsSummary, inventorySummary, fiscalClosing] = await Promise.all([
-        getCashFlowReport(startDate, endDate, unit),
-        getShuEstimation(startDate, endDate),
-        getOutstandingStoreCreditSummary().catch(() => ({
+      const [report, fiscalClosing] = await Promise.all([
+        fetchFinancialReport(startDate, endDate, unit),
+        getFiscalYearClosing(filteredFiscalYear).catch(() => null),
+      ]);
+      setCashFlowData(report.cashFlow);
+      setShuData(report.shu);
+      setStoreCreditSummary(
+        report.storeCreditSummary ?? {
           totalOutstandingReceivable: 0,
           activeDebtorsCount: 0,
           totalCreditSales: 0,
           totalRepaid: 0,
-        })),
-        getOutstandingLoanReceivableSummary(endDate).catch(() => ({
+        }
+      );
+      setLoanReceivableSummary(
+        report.loanReceivableSummary ?? {
           totalLoanReceivable: 0,
           activeBorrowersCount: 0,
           activeLoanCount: 0,
-        })),
-        getMemberSavingsLiabilitySummary(endDate).catch(() => ({
+        }
+      );
+      setMemberSavingsSummary(
+        report.memberSavingsSummary ?? {
           totalMemberSavings: 0,
           totalDepositsIn: 0,
           totalWithdrawalsOut: 0,
-        })),
-        getInventoryAssetSummary().catch(() => ({
+        }
+      );
+      setInventoryAssetSummary(
+        report.inventoryAssetSummary ?? {
           totalInventoryAssetValue: 0,
           activeSkuCount: 0,
           totalStockUnits: 0,
-        })),
-        getFiscalYearClosing(filteredFiscalYear).catch(() => null),
-      ]);
-      setCashFlowData(cf);
-      setShuData(shu);
-      setStoreCreditSummary(creditSummary);
-      setLoanReceivableSummary(loanSummary);
-      setMemberSavingsSummary(savingsSummary);
-      setInventoryAssetSummary(inventorySummary);
-      setClosedFiscalYear(fiscalClosing);
+        }
+      );
+      if (typeof report.unpaidSupplierDebt === 'number') {
+        setUnpaidSupplierDebt(report.unpaidSupplierDebt);
+      }
+      setClosedFiscalYear(fiscalClosing ?? report.closedFiscalYear ?? null);
     } catch (e) {
       console.error('fetchData error:', e);
     } finally {
@@ -3520,14 +1904,13 @@ function LaporanKeuanganContent({
   const endingVaultBalance = hadInMemoryTransform
     ? openingCashBalance + effectiveInflowTotal - effectiveOutflowTotal
     : (cashFlowData?.closingBalance ?? (openingCashBalance + effectiveNetCashflow));
-  // public.purchases currently records cash/paid-in-full transactions only (no tempo/debt columns)
   const compactBalanceSummary = computeCompactBalanceSummary({
     netCashBalance: endingVaultBalance,
     totalLoanReceivable: loanReceivableSummary.totalLoanReceivable,
     totalStoreCreditReceivable: storeCreditSummary.totalOutstandingReceivable,
     totalInventoryAssetValue: inventoryAssetSummary.totalInventoryAssetValue,
     totalMemberSavings: memberSavingsSummary.totalMemberSavings,
-    unpaidSupplierDebt: initialUnpaidSupplierDebt,
+    unpaidSupplierDebt,
     currentPeriodNetShu: shuData?.estimatedShu ?? 0,
   });
   const formattedEndDate = formatDateDdMmYyyy(endDate);

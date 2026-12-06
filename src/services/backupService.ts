@@ -1,4 +1,4 @@
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
 export const BACKUP_TABLES = [
   'anggota',
@@ -20,53 +20,19 @@ export const BACKUP_TABLES = [
   'cash_flow'
 ];
 
-async function fetchAllRows(tableName: string) {
-  let allData: any[] = [];
-  let from = 0;
-  const limit = 1000;
-  let fetchMore = true;
-
-  while (fetchMore) {
-    const to = from + limit - 1;
-    const { data, error } = await supabase
-      .from(tableName)
-      .select('*')
-      .range(from, to);
-
-    if (error) {
-      console.error(`Error fetching data for ${tableName}:`, error);
-      throw error;
-    }
-    
-    if (data && data.length > 0) {
-      allData = [...allData, ...data];
-      from += limit;
-      if (data.length < limit) {
-        fetchMore = false;
-      }
-    } else {
-      fetchMore = false;
-    }
-  }
-
-  return allData;
+interface DashboardBackupResponse {
+  timestamp?: string;
+  version?: string;
+  data?: Record<string, unknown[]>;
 }
 
 export async function generateDatabaseBackup(): Promise<string> {
-  const backupData: Record<string, any[]> = {};
-
-  for (const table of BACKUP_TABLES) {
-    try {
-      backupData[table] = await fetchAllRows(table);
-    } catch (error: any) {
-      throw new Error(`Gagal membackup tabel ${table}: ${error.message}`);
-    }
-  }
+  const res = await apiFetch<DashboardBackupResponse>('/api/dashboard?action=backup');
 
   const backupObject = {
-    timestamp: new Date().toISOString(),
-    version: '1.0',
-    data: backupData
+    timestamp: res?.timestamp ?? new Date().toISOString(),
+    version: res?.version ?? '2.0-d1',
+    data: res?.data ?? {},
   };
 
   const jsonString = JSON.stringify(backupObject, null, 2);
