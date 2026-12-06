@@ -1,0 +1,9 @@
+name = "siskop"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "siskop-db"
+database_id = "ece005c6-efee-4921-b6fd-24eb596c1a5b"
+migrations_dir = "migrations"
