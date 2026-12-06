@@ -1,6 +1,5 @@
-import { supabase } from '../lib/supabaseClient';
-import { fetchAllPaged, resolveCutoffDateInfo } from './complianceService';
-import { ensureMandatoryDepositsAndEnroll } from './depositManagementService';
+import { apiFetch } from '../lib/apiClient';
+import { CutoffDateInfo, parseCutoffDateInfo } from './complianceService';
 import {
   getActivePokokTariff,
   getMemberLebaranRates,
@@ -11,14 +10,10 @@ import {
   SavingsRateTier,
 } from './savingsRateService';
 import {
-  formatMatrixDepositCashFlowDescription,
   isOpeningOrMigrationDepositDescription,
   SHORT_MONTH_NAMES_ID,
 } from '../utils/depositCashFlowFormat';
-import {
-  generateCompactRegisterSync,
-  generateNextCompactRegister,
-} from '../utils/receiptGenerator';
+import { generateNextCompactRegister } from '../utils/receiptGenerator';
 
 export const BILLING_CUTOFF_YEAR = 2026;
 export const BILLING_CUTOFF_MONTH = 1; // Default fallback: Januari (awal tahun fiskal)
@@ -114,18 +109,6 @@ export interface PaySavingsBillResult {
     label: string;
     amount: number;
   }>;
-}
-
-function isPostgrestColumnError(error: any): boolean {
-  if (!error) return false;
-  const code = String(error.code || '');
-  const msg = String(error.message || '').toLowerCase();
-  return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
 }
 
 function parseYearMonth(raw?: string | null): { year: number; month: number } | null {
@@ -232,10 +215,6 @@ export function formatUnpaidMonthsSummary(unpaidMonths: SavingsBillingUnpaidMont
   };
 }
 
-function generateBillingReferenceNo(now: Date = new Date()): string {
-  return generateCompactRegisterSync('KS', now);
-}
-
 function getLocalIsoDate(date: Date = new Date()): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -244,60 +223,55 @@ function getLocalIsoDate(date: Date = new Date()): string {
 }
 
 async function fetchActiveMembersResilient(): Promise<any[]> {
-  const buildFilter = (q: any) => {
-    let next = q;
-    if (next && typeof next.eq === 'function') {
-      next = next.eq('status', 'aktif');
-    }
-    if (next && typeof next.order === 'function') {
-      next = next.order('nama', { ascending: true });
-    }
-    return next;
-  };
-
-  let res = await fetchAllPaged<any>(
-    'anggota',
-    'id, nrp, nama, tanggal_lahir, status, membership_status, created_at, joined_at',
-    buildFilter
-  );
-
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await fetchAllPaged<any>(
-      'anggota',
-      'id, nrp, nama, tanggal_lahir, status, membership_status, created_at',
-      buildFilter
-    );
-  }
-
-  if (res.error) {
-    throw new Error(`Gagal memuat data anggota aktif: ${res.error.message || res.error}`);
-  }
-
-  return (res.data || []).filter((m: any) => {
-    const rowStatus = String(m?.status || 'aktif').trim().toLowerCase();
-    const memStatus = String(m?.membership_status || 'ACTIVE').trim().toUpperCase();
-    return rowStatus === 'aktif' && memStatus === 'ACTIVE';
+  const resp = await apiFetch<{ members?: any[] }>('/api/members?status=ACTIVE', {
+    method: 'GET',
   });
+  const rows = Array.isArray(resp?.members) ? resp.members : [];
+  return rows
+    .filter((m: any) => {
+      const rowStatus = String(m?.status || 'aktif').trim().toLowerCase();
+      const memStatus = String(m?.membership_status || 'ACTIVE').trim().toUpperCase();
+      return rowStatus === 'aktif' && memStatus === 'ACTIVE';
+    })
+    .sort((a: any, b: any) => String(a?.nama || '').localeCompare(String(b?.nama || ''), 'id'));
 }
 
-async function fetchAllDepositTransactionsResilient(): Promise<any[]> {
-  let res = await fetchAllPaged<any>(
-    'deposit_transactions',
-    'id, member_deposit_id, amount, transaction_type, for_year, for_month, description, reference_no, created_at'
-  );
-
-  if (res.error && isPostgrestColumnError(res.error)) {
-    res = await fetchAllPaged<any>(
-      'deposit_transactions',
-      'id, member_deposit_id, amount, transaction_type, for_year, for_month, description, created_at'
-    );
+function resolveBillingCutoffDateInfo(
+  settingRes: { value?: string | null; setting?: { value?: string | null } | null } | null,
+  transactions: any[]
+): CutoffDateInfo | null {
+  let rawCutoffDateStr: string | null = null;
+  const settingValue = settingRes?.value ?? settingRes?.setting?.value ?? null;
+  if (settingValue && String(settingValue).trim()) {
+    rawCutoffDateStr = String(settingValue).trim();
   }
 
-  if (res.error) {
-    throw new Error(`Gagal memuat mutasi simpanan: ${res.error.message || res.error}`);
+  if (!rawCutoffDateStr && Array.isArray(transactions) && transactions.length > 0) {
+    let latestExtractedDate = '';
+    for (const tx of transactions) {
+      const desc = String(tx?.description || '');
+      const lower = desc.toLowerCase();
+      if (
+        lower.includes('saldo awal simpanan') ||
+        lower.includes('saldo awal cut-off')
+      ) {
+        const descMatch = desc.match(/(\d{4}-\d{2}-\d{2})/);
+        let candidate = descMatch ? descMatch[1] : '';
+        if (!candidate && tx?.created_at) {
+          const parsed = parseCutoffDateInfo(String(tx.created_at));
+          if (parsed) candidate = parsed.dateStr;
+        }
+        if (candidate && (!latestExtractedDate || candidate > latestExtractedDate)) {
+          latestExtractedDate = candidate;
+        }
+      }
+    }
+    if (latestExtractedDate) {
+      rawCutoffDateStr = latestExtractedDate;
+    }
   }
 
-  return res.data || [];
+  return parseCutoffDateInfo(rawCutoffDateStr);
 }
 
 /**
@@ -315,44 +289,34 @@ export async function getAggregateSavingsBills(
 
   const [
     activeMembers,
-    depositTypesRes,
-    memberDepositsRes,
-    allTransactions,
-    tiersRes,
+    depositRes,
+    rateTiers,
     memberLebaranRates,
     activePokokRate,
+    cutoffSettingRes,
   ] = await Promise.all([
     fetchActiveMembersResilient(),
-    supabase.from('deposit_types').select('*'),
-    fetchAllPaged<any>('member_deposits', 'id, member_id, deposit_type_id'),
-    fetchAllDepositTransactionsResilient(),
-    supabase.from('savings_rate_tiers').select('*'),
+    apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>('/api/deposits?view=all', {
+      method: 'GET',
+    }),
+    getRateTiers(undefined, true).catch(() => [] as SavingsRateTier[]),
     getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
     getActivePokokTariff().catch(() => 0),
+    apiFetch<{ key?: string; value?: string | null; setting?: { value?: string | null } | null }>(
+      '/api/system-settings?key=initial_savings_effective_date',
+      { method: 'GET' }
+    ).catch(() => null),
   ]);
 
-  if (depositTypesRes.error) {
-    throw new Error(`Gagal memuat jenis simpanan: ${depositTypesRes.error.message}`);
-  }
-  if (memberDepositsRes.error) {
-    throw new Error(
-      `Gagal memuat rekening simpanan anggota: ${memberDepositsRes.error.message || memberDepositsRes.error}`
-    );
-  }
-
-  const depositTypes = (depositTypesRes.data || []).filter((dt: any) => dt?.is_active !== false);
-  const memberDeposits = memberDepositsRes.data || [];
-
-  let rateTiers: SavingsRateTier[] = [];
-  if (!tiersRes.error && Array.isArray(tiersRes.data)) {
-    rateTiers = tiersRes.data as SavingsRateTier[];
-  } else {
-    rateTiers = await getRateTiers(undefined, false).catch(() => []);
-  }
+  const depositTypes = (Array.isArray(depositRes?.types) ? depositRes.types : []).filter(
+    (dt: any) => dt?.is_active !== false
+  );
+  const memberDeposits = Array.isArray(depositRes?.accounts) ? depositRes.accounts : [];
+  const allTransactions = Array.isArray(depositRes?.transactions) ? depositRes.transactions : [];
 
   // Tentukan tanggal cut-off aktual selaras dengan /admin/compliance-matrix & /admin/setoran
   // Prioritas: system_settings (initial_savings_effective_date) -> transaksi Saldo Awal -> fallback 1 Januari tahun terpilih
-  const cutoffInfo = await resolveCutoffDateInfo(allTransactions).catch(() => null);
+  const cutoffInfo = resolveBillingCutoffDateInfo(cutoffSettingRes, allTransactions);
   const cutoffYear = cutoffInfo ? cutoffInfo.year : safeYear;
   const cutoffMonth = cutoffInfo ? cutoffInfo.month : BILLING_CUTOFF_MONTH;
   const resolvedCutoffIndex = cutoffYear * 12 + cutoffMonth;
@@ -383,7 +347,11 @@ export async function getAggregateSavingsBills(
   const hasOpeningOrEarlyTxByMember = new Set<string>();
 
   for (const tx of allTransactions) {
-    const mdInfo = tx?.member_deposit_id ? mdById.get(String(tx.member_deposit_id)) : undefined;
+    const mdInfo = tx?.member_deposit_id
+      ? mdById.get(String(tx.member_deposit_id))
+      : tx?.member_id && tx?.deposit_type_id
+        ? { member_id: String(tx.member_id), deposit_type_id: String(tx.deposit_type_id) }
+        : undefined;
     if (!mdInfo) continue;
 
     const { member_id: memberId, deposit_type_id: dtId } = mdInfo;
@@ -392,13 +360,15 @@ export async function getAggregateSavingsBills(
     const amount = Number(tx?.amount || 0);
     const txType = String(tx?.transaction_type || 'deposit').toLowerCase();
 
+    const rawFy = tx?.for_year ?? tx?.period_year;
+    const rawFm = tx?.for_month ?? tx?.period_month;
     const fy =
-      tx?.for_year !== null && tx?.for_year !== undefined && tx?.for_year !== ''
-        ? Number(tx.for_year)
+      rawFy !== null && rawFy !== undefined && rawFy !== ''
+        ? Number(rawFy)
         : NaN;
     const fm =
-      tx?.for_month !== null && tx?.for_month !== undefined && tx?.for_month !== ''
-        ? Number(tx.for_month)
+      rawFm !== null && rawFm !== undefined && rawFm !== ''
+        ? Number(rawFm)
         : NaN;
 
     if (isOpeningOrMigrationDepositDescription(tx?.description)) {
@@ -711,164 +681,9 @@ export async function getAggregateSavingsBills(
   };
 }
 
-async function resolveOrCreateMemberDepositId(bill: SavingsAggregateBillRow): Promise<string> {
-  if (bill.member_deposit_id) return bill.member_deposit_id;
-
-  try {
-    await ensureMandatoryDepositsAndEnroll(bill.member_id);
-  } catch {
-    // non-blocking
-  }
-
-  try {
-    const mdTable: any = supabase.from('member_deposits');
-    if (mdTable && typeof mdTable.select === 'function') {
-      const q1 = mdTable.select('id');
-      const q2 = q1 && typeof q1.eq === 'function' ? q1.eq('member_id', bill.member_id) : q1;
-      const q3 = q2 && typeof q2.eq === 'function' ? q2.eq('deposit_type_id', bill.deposit_type_id) : q2;
-      const existingRes =
-        q3 && typeof q3.maybeSingle === 'function' ? await q3.maybeSingle() : await q3;
-      const existingRow = Array.isArray(existingRes?.data) ? existingRes.data[0] : existingRes?.data;
-      if (existingRow?.id) {
-        return String(existingRow.id);
-      }
-
-      if (typeof mdTable.insert === 'function') {
-        const insQ = mdTable.insert({
-          member_id: bill.member_id,
-          deposit_type_id: bill.deposit_type_id,
-          balance: 0,
-        });
-        const selQ = insQ && typeof insQ.select === 'function' ? insQ.select('id') : insQ;
-        const createdRes =
-          selQ && typeof selQ.single === 'function' ? await selQ.single() : await selQ;
-        if (createdRes?.error) {
-          throw new Error(createdRes.error.message || 'Gagal membuat rekening simpanan');
-        }
-        const createdRow = Array.isArray(createdRes?.data) ? createdRes.data[0] : createdRes?.data;
-        if (createdRow?.id) {
-          return String(createdRow.id);
-        }
-      }
-    }
-  } catch (err: any) {
-    throw new Error(
-      `Gagal menemukan atau membuat rekening simpanan anggota: ${err?.message || 'Unknown error'}`
-    );
-  }
-
-  throw new Error('Rekening simpanan anggota tidak dapat ditemukan atau dibuat.');
-}
-
-async function insertDepositTransactionAndCashFlow(params: {
-  memberDepositId: string;
-  amount: number;
-  month: number | null;
-  year: number | null;
-  description: string;
-  referenceNo: string;
-  paymentMethod: 'tunai' | 'transfer_bank';
-  notes?: string;
-  cashierId: string | null;
-  todayIsoDate: string;
-  bill: SavingsAggregateBillRow;
-}): Promise<{ txId: string | null; createdAt: string }> {
-  const nowIso = new Date().toISOString();
-  const paymentMethodLabel = params.paymentMethod === 'transfer_bank' ? 'Transfer Bank' : 'Tunai';
-  const notesText = params.notes?.trim()
-    ? `${params.notes.trim()} | Metode: ${paymentMethodLabel} | Ref: ${params.referenceNo}`
-    : `Metode: ${paymentMethodLabel} | Ref: ${params.referenceNo}`;
-
-  const fullPayload: Record<string, any> = {
-    member_deposit_id: params.memberDepositId,
-    transaction_type: 'deposit',
-    amount: params.amount,
-    for_month: params.month,
-    for_year: params.year,
-    reference_no: params.referenceNo,
-    payment_method: params.paymentMethod,
-    transaction_date: params.todayIsoDate,
-    description: params.description,
-    notes: notesText,
-    created_by: params.cashierId,
-  };
-
-  const dtTable: any = supabase.from('deposit_transactions');
-  const tryInsert = async (payload: Record<string, any>) => {
-    const insQ = dtTable.insert(payload);
-    if (insQ && typeof insQ.select === 'function') {
-      const selQ = insQ.select('id, created_at');
-      return typeof selQ?.single === 'function' ? await selQ.single() : await selQ;
-    }
-    return await insQ;
-  };
-
-  let txRes = await tryInsert(fullPayload);
-  if (txRes?.error && isPostgrestColumnError(txRes.error)) {
-    const { transaction_date: _td, ...fallback1 } = fullPayload;
-    txRes = await tryInsert(fallback1);
-  }
-  if (txRes?.error && isPostgrestColumnError(txRes.error)) {
-    txRes = await tryInsert({
-      member_deposit_id: params.memberDepositId,
-      transaction_type: 'deposit',
-      amount: params.amount,
-      for_month: params.month,
-      for_year: params.year,
-      description: params.description,
-    });
-  }
-  if (txRes?.error) {
-    throw new Error(`Gagal menyimpan transaksi simpanan: ${txRes.error.message}`);
-  }
-
-  const insertedRow = Array.isArray(txRes?.data) ? txRes.data[0] : txRes?.data;
-  const txId = insertedRow?.id ? String(insertedRow.id) : null;
-  const createdAt = insertedRow?.created_at ? String(insertedRow.created_at) : nowIso;
-
-  // Catat kas masuk ke public.cash_flow (dengan reference_id agar tidak duplikat dengan syncMatrixDepositsToCashFlow)
-  const cfTable: any = supabase?.from?.('cash_flow');
-  if (cfTable && typeof cfTable.insert === 'function') {
-    const cashFlowDesc = formatMatrixDepositCashFlowDescription({
-      depositTypeName: params.bill.deposit_name,
-      month: params.bill.isPokok ? null : params.month,
-      year: params.bill.isPokok ? null : params.year,
-      memberNrp: params.bill.anggota.nrp,
-      memberName: params.bill.anggota.nama,
-      referenceNo: params.referenceNo,
-    });
-
-    const cfRes: any = await cfTable.insert({
-      direction: 'in',
-      category: 'Setoran Simpanan',
-      amount: params.amount,
-      reference_id: txId,
-      description: cashFlowDesc,
-      created_at: createdAt,
-    });
-
-    if (cfRes?.error && isPostgrestColumnError(cfRes.error)) {
-      const cfFallback = await cfTable.insert({
-        direction: 'in',
-        category: 'Setoran Simpanan',
-        amount: params.amount,
-        reference_id: txId,
-        created_at: createdAt,
-      });
-      if (cfFallback?.error) {
-        throw new Error(`Gagal mencatat arus kas setoran: ${cfFallback.error.message}`);
-      }
-    } else if (cfRes?.error) {
-      throw new Error(`Gagal mencatat arus kas setoran: ${cfRes.error.message}`);
-    }
-  }
-
-  return { txId, createdAt };
-}
-
 /**
  * Mencatat pelunasan tagihan & tunggakan simpanan (1 bulan, beberapa bulan, seluruh tunggakan, atau parsial)
- * ke `public.deposit_transactions` dan `public.cash_flow` secara kronologis (FIFO).
+ * ke Cloudflare D1 melalui `POST /api/deposits/transactions` secara kronologis (FIFO).
  */
 export async function paySavingsBillArrears(
   input: PaySavingsBillInput
@@ -883,57 +698,43 @@ export async function paySavingsBillArrears(
     throw new Error('Tagihan simpanan ini sudah lunas.');
   }
 
-  const memberDepositId = await resolveOrCreateMemberDepositId(bill);
-
-  let cashierId: string | null = null;
-  try {
-    const authApi = (supabase as any)?.auth;
-    if (authApi && typeof authApi.getUser === 'function') {
-      const { data: authData } = await authApi.getUser();
-      cashierId = authData?.user?.id || null;
-    }
-  } catch {
-    // abaikan jika tidak dalam sesi auth aktif
-  }
-
   const now = new Date();
   const todayIsoDate = getLocalIsoDate(now);
   const effectiveRefNo =
     input.referenceNo?.trim() ||
-    (await generateNextCompactRegister(supabase, {
+    (await generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
       date: now,
     }));
 
-  const allocations: PaySavingsBillResult['allocations'] = [];
+  const paymentMethodLabel = input.paymentMethod === 'transfer_bank' ? 'Transfer Bank' : 'Tunai';
+  const notesText = input.notes?.trim()
+    ? `${input.notes.trim()} | Metode: ${paymentMethodLabel} | Ref: ${effectiveRefNo}`
+    : `Metode: ${paymentMethodLabel} | Ref: ${effectiveRefNo}`;
+
+  const plannedAllocations: Array<{
+    amount: number;
+    month: number | null;
+    year: number | null;
+    label: string;
+    description: string;
+  }> = [];
   let totalAllocated = 0;
 
   if (bill.isPokok) {
     const alloc = Math.min(payAmount, bill.remainingArrears);
-    const { txId } = await insertDepositTransactionAndCashFlow({
-      memberDepositId,
-      amount: alloc,
-      month: null,
-      year: null,
-      description: `Setoran ${bill.deposit_name}`,
-      referenceNo: effectiveRefNo,
-      paymentMethod: input.paymentMethod,
-      notes: input.notes,
-      cashierId,
-      todayIsoDate,
-      bill,
-    });
-
-    allocations.push({
-      txId,
-      year: null,
-      month: null,
-      label: 'Kewajiban Awal Keanggotaan',
-      amount: alloc,
-    });
-    totalAllocated = alloc;
+    if (alloc > 0) {
+      plannedAllocations.push({
+        amount: alloc,
+        month: null,
+        year: null,
+        label: 'Kewajiban Awal Keanggotaan',
+        description: `Setoran ${bill.deposit_name}`,
+      });
+      totalAllocated = alloc;
+    }
   } else {
     let targetMonths = [...bill.unpaidMonths].sort((a, b) => a.periodIndex - b.periodIndex);
 
@@ -951,26 +752,12 @@ export async function paySavingsBillArrears(
       const alloc = Math.min(remainingPay, m.remaining);
       if (alloc <= 0) continue;
 
-      const { txId } = await insertDepositTransactionAndCashFlow({
-        memberDepositId,
+      plannedAllocations.push({
         amount: alloc,
         month: m.month,
         year: m.year,
-        description: `Setoran ${bill.deposit_name} (${m.label})`,
-        referenceNo: effectiveRefNo,
-        paymentMethod: input.paymentMethod,
-        notes: input.notes,
-        cashierId,
-        todayIsoDate,
-        bill,
-      });
-
-      allocations.push({
-        txId,
-        year: m.year,
-        month: m.month,
         label: m.label,
-        amount: alloc,
+        description: `Setoran ${bill.deposit_name} (${m.label})`,
       });
       remainingPay -= alloc;
       totalAllocated += alloc;
@@ -978,7 +765,7 @@ export async function paySavingsBillArrears(
 
     // Jika nominal melebihi bulan terpilih tetapi masih ada sisa tagihan pada bulan belum lunas lainnya
     if (remainingPay > 0 && input.selectedMonths && input.selectedMonths.length > 0) {
-      const alreadyHandled = new Set(allocations.map((a) => `${a.year}-${a.month}`));
+      const alreadyHandled = new Set(plannedAllocations.map((a) => `${a.year}-${a.month}`));
       const fallbackMonths = [...bill.unpaidMonths]
         .filter((m) => !alreadyHandled.has(`${m.year}-${m.month}`))
         .sort((a, b) => a.periodIndex - b.periodIndex);
@@ -988,26 +775,12 @@ export async function paySavingsBillArrears(
         const alloc = Math.min(remainingPay, m.remaining);
         if (alloc <= 0) continue;
 
-        const { txId } = await insertDepositTransactionAndCashFlow({
-          memberDepositId,
+        plannedAllocations.push({
           amount: alloc,
           month: m.month,
           year: m.year,
-          description: `Setoran ${bill.deposit_name} (${m.label})`,
-          referenceNo: effectiveRefNo,
-          paymentMethod: input.paymentMethod,
-          notes: input.notes,
-          cashierId,
-          todayIsoDate,
-          bill,
-        });
-
-        allocations.push({
-          txId,
-          year: m.year,
-          month: m.month,
           label: m.label,
-          amount: alloc,
+          description: `Setoran ${bill.deposit_name} (${m.label})`,
         });
         remainingPay -= alloc;
         totalAllocated += alloc;
@@ -1015,9 +788,55 @@ export async function paySavingsBillArrears(
     }
   }
 
-  if (totalAllocated <= 0) {
+  if (totalAllocated <= 0 || plannedAllocations.length === 0) {
     throw new Error('Tidak ada nominal pembayaran yang dapat dialokasikan ke tagihan.');
   }
+
+  const accountRef = bill.member_deposit_id
+    ? { member_deposit_id: bill.member_deposit_id }
+    : { member_id: bill.member_id, deposit_type_id: bill.deposit_type_id };
+
+  const items = plannedAllocations.map((plan) => ({
+    ...accountRef,
+    transaction_type: 'deposit',
+    amount: plan.amount,
+    for_month: plan.month,
+    for_year: plan.year,
+    period_month: plan.month,
+    period_year: plan.year,
+    transaction_date: todayIsoDate,
+    payment_method: input.paymentMethod,
+    reference_no: effectiveRefNo,
+    description: plan.description,
+    notes: notesText,
+    category: 'Setoran Simpanan',
+  }));
+
+  const res = await apiFetch<{
+    success?: boolean;
+    transaction?: { id?: string } | null;
+    transactions?: Array<{ id?: string }>;
+  }>('/api/deposits/transactions', {
+    method: 'POST',
+    body: JSON.stringify({
+      transaction_type: 'deposit',
+      items,
+    }),
+  });
+
+  const createdTxs = Array.isArray(res?.transactions)
+    ? res.transactions
+    : res?.transaction
+      ? [res.transaction]
+      : [];
+
+  const allocations: PaySavingsBillResult['allocations'] = plannedAllocations.map((plan, idx) => ({
+    txId: createdTxs[idx]?.id ? String(createdTxs[idx].id) : null,
+    year: plan.year,
+    month: plan.month,
+    label: plan.label,
+    amount: plan.amount,
+  }));
 
   return {
     success: true,

@@ -1,7 +1,6 @@
 // File: src/services/depositManagementService.ts
 // Domain service untuk konfigurasi jenis simpanan, tagihan komitmen bulanan, dan mutasi setoran simpanan
 
-import { supabase } from '../lib/supabaseClient';
 import { apiFetch } from '../lib/apiClient';
 import {
   getRateTiers,
@@ -13,12 +12,6 @@ import {
   resolveMemberSavingsRate
 } from './savingsRateService';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
-
-function shouldFallback(e: any): boolean {
-  if (!e) return false;
-  const msg = String(e.message || "").toLowerCase();
-  return e.code === "42P01" || msg.includes("schema cache") || msg.includes("fetch") || msg.includes("network") || msg.includes("failed to fetch");
-}
 
 export interface Simpanan {
   id: string;
@@ -245,151 +238,155 @@ export async function addDepositTransaction(
   return res.transaction;
 }
 
-export async function getMonthlyDepositCommitments(month?: number, year?: number): Promise<MonthlyDepositCommitment[]> {
-  let query = supabase.from('monthly_deposit_commitments').select(`
-    *,
-    anggota!member_id (nama, nrp, created_at, status, membership_status)
-  `);
-  
-  if (month) query = query.eq('for_month', month);
-  if (year) query = query.eq('for_year', year);
-
-  const { data, error } = await query;
-  
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('View "monthly_deposit_commitments" does not exist yet. Returning empty array.');
-      return [];
+function parseMemberJoinYearMonth(raw?: string | null): { year: number; month: number } | null {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  const match = str.match(/^(\d{4})-(\d{1,2})/);
+  if (match) {
+    const year = parseInt(match[1], 10);
+    const month = parseInt(match[2], 10);
+    if (year > 1900 && month >= 1 && month <= 12) {
+      return { year, month };
     }
-    throw new Error(`Failed to fetch monthly deposit commitments: ${error.message}`);
   }
-  
-  // Filter out suspended/inactive members and commitments that are prior to the member's join date
-  const filteredData = (data || []).filter((c: any) => {
-    const rowStatus = (c.anggota?.status || 'aktif').toLowerCase();
-    const memStatus = (c.anggota?.membership_status || 'ACTIVE').toUpperCase();
+  const d = new Date(str);
+  if (!Number.isNaN(d.getTime())) {
+    return { year: d.getFullYear(), month: d.getMonth() + 1 };
+  }
+  return null;
+}
+
+export async function getMonthlyDepositCommitments(month?: number, year?: number): Promise<MonthlyDepositCommitment[]> {
+  const today = new Date();
+  const targetYear = year ? Math.trunc(Number(year)) : today.getFullYear();
+  const targetMonth = month ? Math.trunc(Number(month)) : today.getMonth() + 1;
+
+  const [membersRes, depositRes, resolver] = await Promise.all([
+    apiFetch<{ members?: any[] }>('/api/members?status=ACTIVE', { method: 'GET' }),
+    apiFetch<{ accounts?: any[]; transactions?: any[]; types?: DepositType[] }>('/api/deposits?view=all', {
+      method: 'GET',
+    }),
+    loadSavingsRateConfig(true).catch(() => buildSavingsRateResolver([], [], [])),
+  ]);
+
+  const rawMembers = Array.isArray(membersRes?.members) ? membersRes.members : [];
+  const activeMembers = rawMembers.filter((m: any) => {
+    const rowStatus = String(m?.status || 'aktif').trim().toLowerCase();
+    const memStatus = String(m?.membership_status || 'ACTIVE').trim().toUpperCase();
     if (rowStatus !== 'aktif' || memStatus !== 'ACTIVE') return false;
 
-    if (!c.anggota?.created_at) return true; // If no created_at, assume valid
-    
-    const joinDate = new Date(c.anggota.created_at);
-    const joinMonth = joinDate.getMonth() + 1; // 1-12
-    const joinYear = joinDate.getFullYear();
-    
-    const commitMonth = c.for_month;
-    const commitYear = c.for_year;
-    
-    // If commitment year is before join year, exclude
-    if (commitYear < joinYear) return false;
-    // If commitment year is same as join year, but month is before join month, exclude
-    if (commitYear === joinYear && commitMonth < joinMonth) return false;
-    
+    if (!m?.created_at) return true;
+    const joinYm = parseMemberJoinYearMonth(m.created_at);
+    if (!joinYm) return true;
+    if (targetYear < joinYm.year) return false;
+    if (targetYear === joinYm.year && targetMonth < joinYm.month) return false;
     return true;
   });
-  
-  try {
-    const resolver = await loadSavingsRateConfig(true);
-    const fallbackToday = new Date();
 
-    // Cek transaksi pelunasan dari Buku Besar Matriks untuk mencegah penagihan ulang saat tarif berubah
-    const matrixSettledKeys = new Set<string>();
-    try {
-      const hasAnyPaid = filteredData.some(
-        (r: any) => Number(r.total_paid ?? r.paid_amount ?? 0) > 0
-      );
-      if (hasAnyPaid) {
-        let txQuery: any = supabase
-          .from('deposit_transactions')
-          .select('for_year, for_month, description, transaction_type, member_deposits!inner(member_id, deposit_type_id)');
-        if (txQuery && typeof txQuery.eq === 'function') {
-          txQuery = txQuery.eq('transaction_type', 'deposit');
-          if (month) txQuery = txQuery.eq('for_month', month);
-          if (year) txQuery = txQuery.eq('for_year', year);
-          const txRes = await txQuery;
-          if (txRes && !txRes.error && Array.isArray(txRes.data)) {
-            for (const tx of txRes.data) {
-              const desc = String(tx.description || '').toLowerCase();
-              if (
-                desc.includes('buku besar') ||
-                desc.includes('setoran rutin') ||
-                desc.includes('matriks')
-              ) {
-                const md = Array.isArray(tx.member_deposits) ? tx.member_deposits[0] : tx.member_deposits;
-                const mId = md?.member_id;
-                const dtId = md?.deposit_type_id;
-                const y = Number(tx.for_year || 0);
-                const m = Number(tx.for_month || 0);
-                if (mId && dtId && y > 0 && m > 0) {
-                  matrixSettledKeys.add(`${mId}_${dtId}_${y}_${m}`);
-                }
-              }
-            }
-          }
-        }
-      }
-    } catch {
-      // Abaikan jika tabel/mock tidak mendukung query tambahan
-    }
+  const accounts = Array.isArray(depositRes?.accounts) ? depositRes.accounts : [];
+  const transactions = Array.isArray(depositRes?.transactions) ? depositRes.transactions : [];
+  const depositTypesSource =
+    Array.isArray(depositRes?.types) && depositRes.types.length > 0
+      ? depositRes.types
+      : (resolver.depositTypes as DepositType[]);
 
-    return filteredData.map((row: any) => {
-      const targetYear = Number(row.for_year ?? year ?? fallbackToday.getFullYear());
-      const targetMonth = Number(row.for_month ?? month ?? fallbackToday.getMonth() + 1);
-      const matchedType = resolver.depositTypes.find(
-        (dt) =>
-          (row.deposit_type_id && dt.id === row.deposit_type_id) ||
-          (row.deposit_type_code &&
-            dt.code &&
-            normalizeDepositTypeCode(dt.code) === normalizeDepositTypeCode(row.deposit_type_code)) ||
-          (row.deposit_name &&
-            dt.name &&
-            dt.name.toLowerCase() === String(row.deposit_name).toLowerCase())
-      );
-      const lookupCode = normalizeDepositTypeCode(
-        matchedType?.code ||
-          row.deposit_type_code ||
-          matchedType?.name ||
-          row.deposit_name ||
-          ''
-      );
-      if (!lookupCode || !targetYear || !targetMonth) {
-        return row;
-      }
-      const dynamicRate = resolver.resolveMemberRate(
-        row.member_id,
-        lookupCode,
-        targetYear,
-        targetMonth
-      );
-      if (!dynamicRate || dynamicRate <= 0) {
-        return row;
-      }
-      const totalPaid = Number(row.total_paid ?? row.paid_amount ?? 0);
-      const dtIdForKey = row.deposit_type_id || matchedType?.id || '';
-      const isMatrixSettled =
-        totalPaid > 0 &&
-        Boolean(dtIdForKey) &&
-        matrixSettledKeys.has(`${row.member_id}_${dtIdForKey}_${targetYear}_${targetMonth}`);
-      const remaining = isMatrixSettled ? 0 : Math.max(0, dynamicRate - totalPaid);
-      const existingStatus = String(row.status || '');
-      const usesCapitalized =
-        existingStatus === 'Lunas' || existingStatus === 'Belum Lunas';
-      const nextStatus =
-        remaining <= 0
-          ? usesCapitalized
-            ? 'Lunas'
-            : 'lunas'
-          : usesCapitalized
-          ? 'Belum Lunas'
-          : 'belum_lunas';
-      return {
-        ...row,
-        commitment_amount: dynamicRate,
-        remaining_balance: remaining,
-        status: nextStatus,
-      };
-    }) as MonthlyDepositCommitment[];
-  } catch (err) {
-    console.warn('Gagal menyinkronkan komitmen simpanan dengan resolver tarif:', err);
-    return filteredData as MonthlyDepositCommitment[];
+  const routineTypes = (depositTypesSource || []).filter((dt: any) => {
+    if (!dt || dt.is_active === false) return false;
+    const freq = String(dt.frequency_type || 'monthly').trim().toLowerCase();
+    return freq !== 'voluntary' && freq !== 'one_time' && freq !== 'once';
+  });
+
+  const mdById = new Map<string, { member_id: string; deposit_type_id: string; is_terminated?: boolean }>();
+  const mdByMemberType = new Map<string, any>();
+  for (const acc of accounts) {
+    if (!acc?.id || !acc?.member_id || !acc?.deposit_type_id) continue;
+    mdById.set(String(acc.id), acc);
+    mdByMemberType.set(`${acc.member_id}::${acc.deposit_type_id}`, acc);
   }
+
+  const paidByMemberType = new Map<string, number>();
+  const matrixSettledKeys = new Set<string>();
+
+  for (const tx of transactions) {
+    const txType = String(tx?.transaction_type || 'deposit').trim().toLowerCase();
+    if (txType !== 'deposit') continue;
+
+    const txYear = Number(tx?.for_year ?? tx?.period_year ?? 0);
+    const txMonth = Number(tx?.for_month ?? tx?.period_month ?? 0);
+    if (txYear !== targetYear || txMonth !== targetMonth) continue;
+
+    const mdInfo = tx?.member_deposit_id ? mdById.get(String(tx.member_deposit_id)) : undefined;
+    const memberId = String(
+      tx?.member_id ?? mdInfo?.member_id ?? tx?.member_deposits?.member_id ?? ''
+    );
+    const depositTypeId = String(
+      tx?.deposit_type_id ?? mdInfo?.deposit_type_id ?? tx?.member_deposits?.deposit_type_id ?? ''
+    );
+    if (!memberId || !depositTypeId) continue;
+
+    const key = `${memberId}::${depositTypeId}`;
+    paidByMemberType.set(key, (paidByMemberType.get(key) || 0) + Number(tx?.amount || 0));
+
+    const desc = String(tx?.description || '').toLowerCase();
+    if (
+      desc.includes('buku besar') ||
+      desc.includes('setoran rutin') ||
+      desc.includes('matriks')
+    ) {
+      matrixSettledKeys.add(`${memberId}_${depositTypeId}_${targetYear}_${targetMonth}`);
+    }
+  }
+
+  const commitments: MonthlyDepositCommitment[] = [];
+
+  for (const member of activeMembers) {
+    const memberId = String(member.id);
+    for (const dt of routineTypes) {
+      const dtId = String(dt.id);
+      const account = mdByMemberType.get(`${memberId}::${dtId}`);
+      if (account?.is_terminated) continue;
+
+      const lookupCode =
+        normalizeDepositTypeCode(dt.code || dt.name || '') ||
+        String(dt.code || dt.name || '').trim().toUpperCase();
+      if (!lookupCode) continue;
+
+      const resolvedRate = resolver.resolveMemberRate(memberId, lookupCode, targetYear, targetMonth);
+      const dynamicRate = resolvedRate > 0 ? resolvedRate : Number(dt.default_amount || 0);
+      if (dynamicRate <= 0) continue;
+
+      const totalPaid = paidByMemberType.get(`${memberId}::${dtId}`) || 0;
+      const isMatrixSettled =
+        totalPaid > 0 && matrixSettledKeys.has(`${memberId}_${dtId}_${targetYear}_${targetMonth}`);
+      const remaining = isMatrixSettled ? 0 : Math.max(0, dynamicRate - totalPaid);
+      const status = remaining <= 0 ? 'lunas' : 'belum_lunas';
+
+      commitments.push({
+        id: account
+          ? `${account.id}-${targetYear}-${targetMonth}`
+          : `${memberId}-${dtId}-${targetYear}-${targetMonth}`,
+        member_deposit_id: account ? String(account.id) : '',
+        member_id: memberId,
+        deposit_type_id: dtId,
+        deposit_name: String(dt.name || lookupCode),
+        commitment_amount: dynamicRate,
+        expected_amount: dynamicRate,
+        for_month: targetMonth,
+        for_year: targetYear,
+        total_paid: totalPaid,
+        paid_amount: totalPaid,
+        remaining_balance: remaining,
+        status,
+        anggota: {
+          nama: String(member.nama || '-'),
+          nrp: String(member.nrp || '-'),
+          created_at: member.created_at,
+          status: member.status,
+          membership_status: member.membership_status,
+        },
+      });
+    }
+  }
+
+  return commitments;
 }

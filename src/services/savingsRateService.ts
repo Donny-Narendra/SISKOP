@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
 
 export type DepositTypeCode = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN';
@@ -256,47 +256,13 @@ export async function getRateTiers(depositTypeCode?: string, forceRefresh = fals
   }
 
   try {
-    const tableObj: any = supabase.from('savings_rate_tiers');
-    if (!tableObj || typeof tableObj.select !== 'function') {
-      const stored = getStoredLocalRateTiers();
-      if (stored !== null) {
-        const filtered = normalizedCode
-          ? stored.filter(t => t.deposit_type_code.toUpperCase() === normalizedCode)
-          : stored;
-        return sortRateTiers(filtered);
-      }
-      return [];
-    }
+    const url = normalizedCode
+      ? `/api/deposits/rates?scope=tiers&deposit_type_code=${encodeURIComponent(normalizedCode)}`
+      : '/api/deposits/rates?scope=tiers';
+    const resp = await apiFetch<{ tiers?: SavingsRateTier[] }>(url, { method: 'GET' });
+    const data = Array.isArray(resp?.tiers) ? resp.tiers : [];
 
-    let query: any = tableObj.select('*');
-    if (query && typeof query.order === 'function') {
-      query = query.order('start_year', { ascending: true });
-      if (query && typeof query.order === 'function') {
-        query = query.order('start_month', { ascending: true });
-      }
-    }
-
-    if (normalizedCode && query && typeof query.eq === 'function') {
-      query = query.eq('deposit_type_code', normalizedCode);
-    }
-
-    const resp = await query;
-    const data = Array.isArray(resp?.data) ? resp.data : null;
-    const error = resp?.error ?? null;
-    if (error) {
-      console.error('Gagal mengambil data tarif dari database:', error);
-      // Fallback ke penyimpanan lokal jika kueri database gagal/offline
-      const stored = getStoredLocalRateTiers();
-      if (stored !== null) {
-        const filtered = normalizedCode
-          ? stored.filter(t => t.deposit_type_code.toUpperCase() === normalizedCode)
-          : stored;
-        return sortRateTiers(filtered);
-      }
-      return [];
-    }
-
-    const rawResult = (data || []).filter(
+    const rawResult = data.filter(
       (row: any) =>
         row &&
         typeof row === 'object' &&
@@ -359,17 +325,19 @@ export async function addRateTier(payload: AddRateTierPayload): Promise<SavingsR
           updated_at: new Date().toISOString()
         };
 
-        // Update di Supabase
+        // Update tier lama di Cloudflare D1
         try {
-          await supabase.from('savings_rate_tiers')
-            .update({
+          await apiFetch<{ success?: boolean; tier?: SavingsRateTier }>('/api/deposits/rates', {
+            method: 'PUT',
+            body: JSON.stringify({
+              target: 'tier',
+              id: cutTier.id,
               end_year: cutTier.end_year,
               end_month: cutTier.end_month,
-              updated_at: cutTier.updated_at
-            })
-            .eq('id', cutTier.id);
+            }),
+          });
         } catch (err) {
-          console.warn('Failed to update cut tier in Supabase:', err);
+          console.warn('Failed to update cut tier via /api/deposits/rates:', err);
         }
 
         updatedTiers.push(cutTier);
@@ -394,17 +362,27 @@ export async function addRateTier(payload: AddRateTierPayload): Promise<SavingsR
     updated_at: new Date().toISOString()
   };
 
-  // Simpan tier baru ke Supabase
+  // Simpan tier baru ke Cloudflare D1
   try {
-    const { data, error } = await supabase.from('savings_rate_tiers')
-      .insert([newTier])
-      .select()
-      .single();
-    if (!error && data) {
-      newTier.id = data.id;
+    const resp = await apiFetch<{ success?: boolean; tier?: SavingsRateTier }>('/api/deposits/rates', {
+      method: 'POST',
+      body: JSON.stringify({
+        target: 'tier',
+        id: newTier.id,
+        deposit_type_code: newTier.deposit_type_code,
+        start_year: newTier.start_year,
+        start_month: newTier.start_month,
+        end_year: newTier.end_year,
+        end_month: newTier.end_month,
+        monthly_rate: newTier.monthly_rate,
+        notes: newTier.notes,
+      }),
+    });
+    if (resp?.tier?.id) {
+      newTier.id = resp.tier.id;
     }
   } catch (err) {
-    console.warn('Failed to insert new tier into Supabase, saving locally:', err);
+    console.warn('Failed to insert new tier via /api/deposits/rates, saving locally:', err);
   }
 
   updatedTiers.push(newTier);
@@ -414,18 +392,39 @@ export async function addRateTier(payload: AddRateTierPayload): Promise<SavingsR
 }
 
 /**
+ * Memperbarui tier tarif berdasarkan ID
+ */
+export async function updateRateTier(
+  id: string,
+  updates: Partial<Omit<AddRateTierPayload, 'id'>>
+): Promise<SavingsRateTier> {
+  const resp = await apiFetch<{ success?: boolean; tier: SavingsRateTier }>('/api/deposits/rates', {
+    method: 'PUT',
+    body: JSON.stringify({
+      target: 'tier',
+      id,
+      ...updates,
+    }),
+  });
+
+  const updatedTier = resp.tier;
+  const current = (cachedRateTiers !== null ? cachedRateTiers : getStoredLocalRateTiers()) || [];
+  const nextList = current.map((t) => (t.id === id ? updatedTier : t));
+  if (!nextList.some((t) => t.id === id)) {
+    nextList.push(updatedTier);
+  }
+  saveStoredLocalRateTiers(sortRateTiers(nextList));
+  return updatedTier;
+}
+
+/**
  * Menghapus tier tarif berdasarkan ID
  */
 export async function deleteRateTier(id: string): Promise<boolean> {
-  const { error } = await supabase
-    .from('savings_rate_tiers')
-    .delete()
-    .eq('id', id);
-
-  if (error) {
-    console.error('Gagal menghapus tarif dari database:', error);
-    throw error;
-  }
+  await apiFetch<{ success?: boolean }>(
+    `/api/deposits/rates?id=${encodeURIComponent(id)}&target=tier`,
+    { method: 'DELETE' }
+  );
 
   const current = (cachedRateTiers !== null ? cachedRateTiers : getStoredLocalRateTiers()) || [];
   const updated = current.filter(t => t.id !== id);
@@ -559,113 +558,36 @@ export interface ActiveMemberRateTarget {
 }
 
 /**
- * Mengambil seluruh baris dari public.member_lebaran_rates menggunakan paginasi 1.000 baris
- * agar tidak terpotong batas default PostgREST (1.000 rows).
+ * Mengambil seluruh baris dari member_lebaran_rates via endpoint D1 `/api/deposits/rates`.
  */
 export async function fetchAllMemberLebaranRatesPaged(): Promise<MemberLebaranRate[]> {
-  const PAGE_SIZE = 1000;
-  const tableObj: any = supabase.from('member_lebaran_rates');
-  if (!tableObj || typeof tableObj.select !== 'function') {
-    return [];
-  }
-
-  const allRows: any[] = [];
-  let page = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    let query: any = tableObj.select('*');
-    if (query && typeof query.order === 'function') {
-      query = query.order('effective_year', { ascending: true });
-      if (query && typeof query.order === 'function') {
-        query = query.order('effective_month', { ascending: true });
-      }
-    }
-
-    if (query && typeof query.range === 'function') {
-      const resp = await query.range(from, to);
-      if (resp?.error) {
-        throw resp.error;
-      }
-      const batch = Array.isArray(resp?.data) ? resp.data : [];
-      allRows.push(...batch);
-      if (batch.length < PAGE_SIZE) {
-        hasMore = false;
-      } else {
-        page++;
-      }
-    } else {
-      const resp = await query;
-      if (resp?.error) {
-        throw resp.error;
-      }
-      const batch = Array.isArray(resp?.data) ? resp.data : [];
-      allRows.push(...batch);
-      hasMore = false;
-    }
-  }
-
+  const resp = await apiFetch<{ memberRates?: MemberLebaranRate[] }>(
+    '/api/deposits/rates?scope=member_lebaran',
+    { method: 'GET' }
+  );
+  const allRows = Array.isArray(resp?.memberRates) ? resp.memberRates : [];
   return sortMemberLebaranRates(allRows.filter(isValidMemberLebaranRateRow));
 }
 
 /**
- * Mengambil seluruh anggota aktif (status = 'aktif') dari public.anggota
- * menggunakan paginasi 1.000 baris urut nama ASC agar tidak terpotong di baris ke-1.000.
+ * Mengambil seluruh anggota aktif via endpoint D1 `/api/members?status=ACTIVE`.
  */
 export async function fetchAllActiveMembersPaged(): Promise<ActiveMemberRateTarget[]> {
-  const PAGE_SIZE = 1000;
-  const tableObj: any = supabase.from('anggota');
-  if (!tableObj || typeof tableObj.select !== 'function') {
-    return [];
-  }
-
-  const allRows: ActiveMemberRateTarget[] = [];
-  let page = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    let query: any = tableObj.select('id, nomor_referensi, nrp, nama, tanggal_lahir, status, membership_status');
-    if (query && typeof query.eq === 'function') {
-      query = query.eq('status', 'aktif');
-    }
-    if (query && typeof query.order === 'function') {
-      query = query.order('nama', { ascending: true });
-    }
-
-    if (query && typeof query.range === 'function') {
-      const resp = await query.range(from, to);
-      if (resp?.error) {
-        throw resp.error;
-      }
-      const batch = Array.isArray(resp?.data) ? resp.data : [];
-      allRows.push(...batch);
-      if (batch.length < PAGE_SIZE) {
-        hasMore = false;
-      } else {
-        page++;
-      }
-    } else {
-      const resp = await query;
-      if (resp?.error) {
-        throw resp.error;
-      }
-      const batch = Array.isArray(resp?.data) ? resp.data : [];
-      allRows.push(...batch);
-      hasMore = false;
-    }
-  }
-
-  return allRows;
+  const resp = await apiFetch<{ members?: ActiveMemberRateTarget[] }>(
+    '/api/members?status=ACTIVE',
+    { method: 'GET' }
+  );
+  const allRows = Array.isArray(resp?.members) ? resp.members : [];
+  return allRows.filter((m) => {
+    const rowStatus = String(m?.status || 'aktif').trim().toLowerCase();
+    const memStatus = String(m?.membership_status || 'ACTIVE').trim().toUpperCase();
+    return rowStatus === 'aktif' && memStatus === 'ACTIVE';
+  });
 }
 
 /**
- * Mengambil daftar komitmen Simpanan Lebaran personal dari public.member_lebaran_rates
+ * Mengambil daftar komitmen Simpanan Lebaran personal dari member_lebaran_rates
  * terurut effective_year ASC, effective_month ASC.
- * Jika memberId tidak diisi, seluruh baris diambil menggunakan paginasi 1.000 baris.
  */
 export async function getMemberLebaranRates(
   memberId?: string,
@@ -680,50 +602,17 @@ export async function getMemberLebaranRates(
 
   try {
     if (!memberId) {
-      const tableObj: any = supabase.from('member_lebaran_rates');
-      if (!tableObj || typeof tableObj.select !== 'function') {
-        const stored = getStoredLocalMemberLebaranRates();
-        return stored !== null ? sortMemberLebaranRates(stored) : [];
-      }
-
       const pagedRows = await fetchAllMemberLebaranRatesPaged();
       cachedMemberLebaranRates = pagedRows;
       saveStoredLocalMemberLebaranRates(pagedRows);
       return pagedRows;
     }
 
-    const tableObj: any = supabase.from('member_lebaran_rates');
-    if (!tableObj || typeof tableObj.select !== 'function') {
-      const stored = getStoredLocalMemberLebaranRates();
-      if (stored !== null) {
-        return sortMemberLebaranRates(stored.filter((r) => r.member_id === memberId));
-      }
-      return [];
-    }
-
-    let query: any = tableObj.select('*');
-    if (query && typeof query.order === 'function') {
-      query = query.order('effective_year', { ascending: true });
-      if (query && typeof query.order === 'function') {
-        query = query.order('effective_month', { ascending: true });
-      }
-    }
-
-    if (query && typeof query.eq === 'function') {
-      query = query.eq('member_id', memberId);
-    }
-
-    const resp = await query;
-    if (resp?.error) {
-      console.warn('Gagal memuat member_lebaran_rates dari database:', resp.error);
-      const stored = getStoredLocalMemberLebaranRates();
-      if (stored !== null) {
-        return sortMemberLebaranRates(stored.filter((r) => r.member_id === memberId));
-      }
-      return [];
-    }
-
-    const rawRows = Array.isArray(resp?.data) ? resp.data : [];
+    const resp = await apiFetch<{ memberRates?: MemberLebaranRate[] }>(
+      `/api/deposits/rates?scope=member_lebaran&member_id=${encodeURIComponent(memberId)}`,
+      { method: 'GET' }
+    );
+    const rawRows = Array.isArray(resp?.memberRates) ? resp.memberRates : [];
     const validRows = rawRows.filter(isValidMemberLebaranRateRow);
     const result = validRows.filter((r) => r.member_id === memberId);
     return sortMemberLebaranRates(result);
@@ -740,7 +629,7 @@ export async function getMemberLebaranRates(
 
 /**
  * Menyimpan atau memperbarui ketentuan Simpanan Lebaran personal per anggota
- * beserta pencatatan riwayat audit ke public.audit_logs.
+ * beserta pencatatan riwayat audit di Cloudflare D1.
  */
 export async function upsertMemberLebaranRate(
   payload: UpsertMemberLebaranRatePayload
@@ -762,99 +651,40 @@ export async function upsertMemberLebaranRate(
     throw new Error('Nominal Simpanan Lebaran harus lebih dari Rp 0');
   }
 
-  let resolvedUserId = payload.userId || null;
-  if (!resolvedUserId) {
-    try {
-      const authApi = (supabase as any)?.auth;
-      if (authApi && typeof authApi.getUser === 'function') {
-        const { data: authData } = await authApi.getUser();
-        resolvedUserId = authData?.user?.id || null;
-      }
-    } catch {
-      // Abaikan jika auth context tidak tersedia
-    }
-  }
-
   const nowIso = new Date().toISOString();
-  const recordPayload = {
-    member_id: payload.memberId,
-    effective_year: effectiveYear,
-    effective_month: effectiveMonth,
-    monthly_rate: monthlyRate,
-    cycle_label: payload.cycleLabel?.trim() || null,
-    notes: payload.notes?.trim() || null,
-    created_by: resolvedUserId,
-    updated_at: nowIso,
-  };
+  const resp = await apiFetch<{ success?: boolean; memberRate?: MemberLebaranRate }>(
+    '/api/deposits/rates',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        target: 'member_lebaran',
+        member_id: payload.memberId,
+        effective_year: effectiveYear,
+        effective_month: effectiveMonth,
+        monthly_rate: monthlyRate,
+        cycle_label: payload.cycleLabel?.trim() || null,
+        notes: payload.notes?.trim() || null,
+      }),
+    }
+  );
 
-  let savedRow: MemberLebaranRate | null = null;
-  const tableObj: any = supabase.from('member_lebaran_rates');
-
-  if (tableObj && typeof tableObj.upsert === 'function') {
-    const upsertQ = tableObj.upsert(recordPayload, {
-      onConflict: 'member_id,effective_year,effective_month',
-    });
-    let resp: any;
-    if (upsertQ && typeof upsertQ.select === 'function') {
-      const selQ = upsertQ.select();
-      resp = typeof selQ?.single === 'function' ? await selQ.single() : await selQ;
-    } else {
-      resp = await upsertQ;
-    }
-    if (resp?.error) {
-      throw resp.error;
-    }
-    if (resp?.data) {
-      savedRow = Array.isArray(resp.data) ? resp.data[0] : resp.data;
-    }
-  } else if (tableObj && typeof tableObj.insert === 'function') {
-    const insQ = tableObj.insert([recordPayload]);
-    let resp: any;
-    if (insQ && typeof insQ.select === 'function') {
-      const selQ = insQ.select();
-      resp = typeof selQ?.single === 'function' ? await selQ.single() : await selQ;
-    } else {
-      resp = await insQ;
-    }
-    if (resp?.error) {
-      throw resp.error;
-    }
-    if (resp?.data) {
-      savedRow = Array.isArray(resp.data) ? resp.data[0] : resp.data;
-    }
-  }
-
+  let savedRow = resp?.memberRate ?? null;
   if (!savedRow || !isValidMemberLebaranRateRow(savedRow)) {
     savedRow = {
       id:
         typeof crypto !== 'undefined' && crypto.randomUUID
           ? crypto.randomUUID()
           : `mlr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      ...recordPayload,
+      member_id: payload.memberId,
+      effective_year: effectiveYear,
+      effective_month: effectiveMonth,
+      monthly_rate: monthlyRate,
+      cycle_label: payload.cycleLabel?.trim() || null,
+      notes: payload.notes?.trim() || null,
+      created_by: payload.userId || null,
       created_at: nowIso,
+      updated_at: nowIso,
     };
-  }
-
-  try {
-    const auditTable: any = supabase.from('audit_logs');
-    if (auditTable && typeof auditTable.insert === 'function') {
-      await auditTable.insert({
-        table_name: 'member_lebaran_rates',
-        action: 'SET_MEMBER_LEBARAN_RATE',
-        record_id: payload.memberId,
-        entity_name: 'member_lebaran_rates',
-        entity_id: savedRow.id,
-        performed_by: resolvedUserId,
-        new_data: savedRow,
-        notes:
-          payload.notes?.trim() ||
-          payload.cycleLabel?.trim() ||
-          `Penetapan Simpanan Lebaran pribadi Rp ${monthlyRate.toLocaleString('id-ID')} mulai ${effectiveMonth}/${effectiveYear}`,
-        created_at: nowIso,
-      });
-    }
-  } catch (auditErr) {
-    console.warn('Gagal mencatat audit log penetapan tarif Lebaran anggota:', auditErr);
   }
 
   const current =
@@ -883,17 +713,10 @@ export async function deleteMemberLebaranRate(id: string): Promise<boolean> {
     throw new Error('ID ketentuan tarif Lebaran wajib diisi');
   }
 
-  const tableObj: any = supabase.from('member_lebaran_rates');
-  if (tableObj && typeof tableObj.delete === 'function') {
-    const delQ = tableObj.delete();
-    if (delQ && typeof delQ.eq === 'function') {
-      const { error } = await delQ.eq('id', id);
-      if (error) {
-        console.error('Gagal menghapus member_lebaran_rates dari database:', error);
-        throw error;
-      }
-    }
-  }
+  await apiFetch<{ success?: boolean }>(
+    `/api/deposits/rates?id=${encodeURIComponent(id)}&target=member_lebaran`,
+    { method: 'DELETE' }
+  );
 
   const current =
     (cachedMemberLebaranRates !== null
@@ -1050,19 +873,18 @@ export async function loadSavingsRateConfig(
     depositTypes = cachedDepositTypes;
   } else {
     try {
-      const dtTable: any = supabase.from('deposit_types');
-      if (dtTable && typeof dtTable.select === 'function') {
-        const resp = await dtTable.select('id, code, name, default_amount, is_active');
-        if (!resp?.error && Array.isArray(resp?.data)) {
-          depositTypes = resp.data.filter(
-            (row: any) =>
-              row &&
-              typeof row === 'object' &&
-              ('code' in row || 'name' in row) &&
-              !('commitment_amount' in row)
-          );
-          cachedDepositTypes = depositTypes;
-        }
+      const resp = await apiFetch<{ types?: DepositTypeRateRef[] }>('/api/deposits/types', {
+        method: 'GET',
+      });
+      if (Array.isArray(resp?.types)) {
+        depositTypes = resp.types.filter(
+          (row: any) =>
+            row &&
+            typeof row === 'object' &&
+            ('code' in row || 'name' in row) &&
+            !('commitment_amount' in row)
+        );
+        cachedDepositTypes = depositTypes;
       }
     } catch (err) {
       console.warn('Gagal memuat deposit_types di loadSavingsRateConfig:', err);
@@ -1179,38 +1001,22 @@ export async function getActiveSavingsRateTiers(
  */
 export async function getActivePokokTariff(): Promise<number> {
   try {
-    // 1. Coba kueri langsung tabel savings_rate_tiers untuk tier aktif (end_year IS NULL)
-    try {
-      const q: any = supabase.from('savings_rate_tiers');
-      if (q && typeof q.select === 'function') {
-        const res = await q.select('*');
-        const rows = res?.data;
-        if (rows && Array.isArray(rows)) {
-          const active = rows.find((t: any) => {
-            const code = (t.deposit_type_code || '').toUpperCase();
-            return (code === 'POKOK' || code === 'SP') && (t.end_year === null || t.end_year === undefined);
-          });
-          if (active && Number(active.monthly_rate) > 0) {
-            return Number(active.monthly_rate);
-          }
-        }
-      }
-    } catch {}
-
-    const tiers = await getRateTiers('POKOK').catch(() => []);
-    const activeTier = tiers.find(t => 
-      (t.deposit_type_code.toUpperCase() === 'POKOK' || t.deposit_type_code.toUpperCase() === 'SP') &&
-      (t.end_year === null || t.end_year === undefined)
+    const tiers = await getRateTiers(undefined, false).catch(() => [] as SavingsRateTier[]);
+    const activeTier = tiers.find(
+      (t) =>
+        (t.deposit_type_code.toUpperCase() === 'POKOK' ||
+          t.deposit_type_code.toUpperCase() === 'SP') &&
+        (t.end_year === null || t.end_year === undefined)
     );
     if (activeTier && Number(activeTier.monthly_rate) > 0) {
       return Number(activeTier.monthly_rate);
     }
 
-    const { data: dTypes } = await supabase
-      .from('deposit_types')
-      .select('id, code, name, default_amount');
-
-    if (dTypes && dTypes.length > 0) {
+    const resp = await apiFetch<{ types?: DepositTypeRateRef[] }>('/api/deposits/types', {
+      method: 'GET',
+    });
+    const dTypes = Array.isArray(resp?.types) ? resp.types : [];
+    if (dTypes.length > 0) {
       const match = dTypes.find((dt: any) => {
         const c = (dt.code || '').toUpperCase();
         const n = (dt.name || '').toLowerCase();
@@ -1659,7 +1465,7 @@ export async function parseMemberLebaranRateExcel(
  */
 export async function bulkUpsertMemberLebaranRatesChunked(
   rows: ParsedMemberLebaranRateRow[],
-  userId?: string | null,
+  _userId?: string | null,
   onProgress?: (processed: number, total: number) => void
 ): Promise<BulkUpsertMemberLebaranResult> {
   const activeMembers = await fetchAllActiveMembersPaged();
@@ -1671,20 +1477,6 @@ export async function bulkUpsertMemberLebaranRatesChunked(
     }
   }
 
-  let resolvedUserId = userId || null;
-  if (!resolvedUserId) {
-    try {
-      const authApi = (supabase as any)?.auth;
-      if (authApi && typeof authApi.getUser === 'function') {
-        const { data: authData } = await authApi.getUser();
-        resolvedUserId = authData?.user?.id || null;
-      }
-    } catch {
-      // Abaikan jika auth context tidak tersedia
-    }
-  }
-
-  const nowIso = new Date().toISOString();
   const notFoundNrps: string[] = [];
   const dedupedPayloads = new Map<string, Record<string, any>>();
 
@@ -1699,13 +1491,12 @@ export async function bulkUpsertMemberLebaranRatesChunked(
     const dedupKey = `${member.id}__${row.mulai_tahun}__${row.mulai_bulan}`;
     dedupedPayloads.set(dedupKey, {
       member_id: member.id,
+      nrp: nrpKey,
       effective_year: row.mulai_tahun,
       effective_month: row.mulai_bulan,
       monthly_rate: row.tarif_lebaran_baru,
       cycle_label: row.keterangan_siklus || null,
       notes: row.keterangan_siklus || 'Impor Massal Tarif Lebaran',
-      created_by: resolvedUserId,
-      updated_at: nowIso,
     });
   }
 
@@ -1716,36 +1507,19 @@ export async function bulkUpsertMemberLebaranRatesChunked(
   if (payloads.length > 0) {
     for (let i = 0; i < payloads.length; i += CHUNK_SIZE) {
       const batch = payloads.slice(i, i + CHUNK_SIZE);
-      const { error } = await supabase
-        .from('member_lebaran_rates')
-        .upsert(batch, { onConflict: 'member_id,effective_year,effective_month' });
-
-      if (error) {
-        throw new Error(
-          `Gagal menyimpan batch baris ${i + 1} - ${i + batch.length}: ${error.message}`
-        );
-      }
+      await apiFetch<{ success?: boolean; updatedCount?: number; errors?: string[] }>(
+        '/api/members/batch',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'update_lebaran_rate',
+            items: batch,
+          }),
+        }
+      );
 
       processed += batch.length;
       onProgress?.(processed, payloads.length);
-    }
-
-    try {
-      const auditTable: any = supabase.from('audit_logs');
-      if (auditTable && typeof auditTable.insert === 'function') {
-        await auditTable.insert({
-          table_name: 'member_lebaran_rates',
-          action: 'BULK_IMPORT_LEBARAN_RATES',
-          record_id: 'BATCH',
-          entity_name: 'member_lebaran_rates',
-          entity_id: 'BATCH',
-          performed_by: resolvedUserId,
-          notes: `Impor massal tarif Simpanan Lebaran untuk ${payloads.length} anggota (${notFoundNrps.length} NRP tidak ditemukan)`,
-          created_at: nowIso,
-        });
-      }
-    } catch (auditErr) {
-      console.warn('Gagal mencatat audit log impor massal tarif Lebaran:', auditErr);
     }
 
     // Segarkan cache member_lebaran_rates agar seluruh resolver langsung memakai data terbaru
