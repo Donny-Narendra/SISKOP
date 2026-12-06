@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
-import { supabase } from '../../../lib/supabaseClient';
+import { useAuth } from '../../../contexts/AuthContext';
 import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
 import { bulkWithdrawalService } from '../../../services/bulkWithdrawalService';
@@ -28,6 +28,7 @@ interface Anggota {
 }
 
 export default function PenarikanSimpanan() {
+  const { user } = useAuth();
   const [activeTab, setActiveTab] = useState<'regular' | 'bulk_lebaran' | 'lebaran_dates'>('regular');
   const [cyclesCount, setCyclesCount] = useState<number>(0);
   const [members, setMembers] = useState<Anggota[]>([]);
@@ -164,13 +165,9 @@ export default function PenarikanSimpanan() {
     setError('');
     
     try {
-      let currentUserId: string | null = null;
-      try {
-        const { data: userData } = await supabase.auth.getUser();
-        currentUserId = userData?.user?.id || null;
-      } catch (_) {}
+      const currentUserId = user?.id || null;
 
-      const receiptNumber = await generateNextCompactRegister(supabase, {
+      const receiptNumber = await generateNextCompactRegister({
         table: 'deposit_transactions',
         column: 'reference_no',
         prefix: 'KS',

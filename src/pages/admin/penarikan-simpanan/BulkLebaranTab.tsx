@@ -14,7 +14,7 @@ import {
   ShieldAlert, 
   Info
 } from 'lucide-react';
-import { supabase } from '../../../lib/supabaseClient';
+import { useAuth } from '../../../contexts/AuthContext';
 import { exportToExcel } from '../../../lib/exportUtils';
 import { formatTanggalLahirWithAge } from '../../../utils/dateUtils';
 import { 
@@ -40,6 +40,7 @@ function getLocalTodayDateString(): string {
 }
 
 export default function BulkLebaranTab({ onCyclesUpdated }: BulkLebaranTabProps) {
+  const { user } = useAuth();
   const [simulation, setSimulation] = useState<LebaranSimulationSummary | null>(null);
   const [lastCycle, setLastCycle] = useState<LebaranDisbursementCycle | null>(null);
   const [massCutoffDate, setMassCutoffDate] = useState<string>(() => getLocalTodayDateString());
@@ -174,11 +175,7 @@ export default function BulkLebaranTab({ onCyclesUpdated }: BulkLebaranTabProps)
     setSuccessMessage(null);
 
     try {
-      let currentUserId: string | null = null;
-      try {
-        const { data: userData } = await supabase.auth.getUser();
-        currentUserId = userData?.user?.id || null;
-      } catch (_) {}
+      const currentUserId = user?.id || null;
 
       let cycleId = targetCycleForExecution?.id;
 
