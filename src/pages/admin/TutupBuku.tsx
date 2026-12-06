@@ -32,7 +32,7 @@ import {
 import AdminLayout from '../../components/layout/AdminLayout';
 import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { getAnggota } from '../../services/memberService';
 import { getKoperasiProfile, type KoperasiProfile } from '../../services/settingsService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
@@ -824,20 +824,18 @@ export default function TutupBuku({
 
     if (memberOptions.length === 0) {
       try {
-        const tbl: any = supabase?.from?.('anggota');
-        if (tbl && typeof tbl.select === 'function') {
-          let q = tbl.select('id, nrp, nama').order('nama', { ascending: true });
-          const { data } = await q;
-          if (Array.isArray(data) && data.length > 0) {
-            setMemberOptions(
-              data.map((m: any) => ({
+        const members = await getAnggota();
+        if (Array.isArray(members) && members.length > 0) {
+          setMemberOptions(
+            members
+              .map((m) => ({
                 id: String(m.id),
                 nrp: String(m.nrp || ''),
                 nama: String(m.nama || ''),
               }))
-            );
-            return;
-          }
+              .sort((a, b) => a.nama.localeCompare(b.nama, 'id'))
+          );
+          return;
         }
       } catch {
         // fallback ke preview.memberRows
