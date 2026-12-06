@@ -1,0 +1,261 @@
+import { requireAdmin, writeAuditLog } from '../lib/audit';
+import { jsonResponse } from '../lib/auth';
+import type { AppPagesFunction } from '../lib/types';
+
+export interface CooperativeSettingsRow {
+  id: number;
+  nama_koperasi: string;
+  alamat: string;
+  telepon: string | null;
+  terminal_name: string | null;
+  footer_notes: string | null;
+  logo_url: string | null;
+  min_remaining_thp: number;
+  max_loan_age_years: number;
+  min_thp_rat_notes: string | null;
+  audit_logging_enabled: number;
+  updated_at: string;
+}
+
+const DEFAULT_SETTINGS: Omit<CooperativeSettingsRow, 'updated_at'> = {
+  id: 1,
+  nama_koperasi: 'KOPERASI PRIMKOPPOL',
+  alamat: 'Jl. Jaksa Agung Suprapto No. 10, Ngawi',
+  telepon: '(0354)7654321',
+  terminal_name: 'POS Terminal #01',
+  footer_notes: 'Barang yang sudah dibeli tidak dapat ditukar/dikembalikan',
+  logo_url: null,
+  min_remaining_thp: 1500000,
+  max_loan_age_years: 58,
+  min_thp_rat_notes: 'Keputusan RAT Batas Minimum Sisa THP Rp 1.500.000',
+  audit_logging_enabled: 1,
+};
+
+function normalizeAuditFlag(value: unknown, fallback: 0 | 1): 0 | 1 {
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number') return value === 0 ? 0 : 1;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === '0' || lower === 'false') return 0;
+    if (lower === '1' || lower === 'true') return 1;
+  }
+  return fallback;
+}
+
+async function readSettings(db: D1Database): Promise<CooperativeSettingsRow> {
+  const row = await db
+    .prepare(
+      `SELECT
+         id,
+         nama_koperasi,
+         alamat,
+         telepon,
+         terminal_name,
+         footer_notes,
+         logo_url,
+         min_remaining_thp,
+         max_loan_age_years,
+         min_thp_rat_notes,
+         audit_logging_enabled,
+         updated_at
+       FROM cooperative_settings
+       WHERE id = 1
+       LIMIT 1`
+    )
+    .first<CooperativeSettingsRow>();
+
+  if (!row) {
+    return {
+      ...DEFAULT_SETTINGS,
+      updated_at: new Date().toISOString(),
+    };
+  }
+
+  return {
+    id: 1,
+    nama_koperasi: row.nama_koperasi || DEFAULT_SETTINGS.nama_koperasi,
+    alamat: row.alamat || DEFAULT_SETTINGS.alamat,
+    telepon: row.telepon ?? DEFAULT_SETTINGS.telepon,
+    terminal_name: row.terminal_name ?? DEFAULT_SETTINGS.terminal_name,
+    footer_notes: row.footer_notes ?? DEFAULT_SETTINGS.footer_notes,
+    logo_url: row.logo_url ?? null,
+    min_remaining_thp: Number(row.min_remaining_thp ?? DEFAULT_SETTINGS.min_remaining_thp),
+    max_loan_age_years: Number(row.max_loan_age_years ?? DEFAULT_SETTINGS.max_loan_age_years),
+    min_thp_rat_notes: row.min_thp_rat_notes ?? DEFAULT_SETTINGS.min_thp_rat_notes,
+    audit_logging_enabled: Number(row.audit_logging_enabled) === 0 ? 0 : 1,
+    updated_at: row.updated_at,
+  };
+}
+
+export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const settings = await readSettings(env.DB);
+  return jsonResponse({ settings }, 200);
+};
+
+async function handleUpsertSettings(
+  context: Parameters<AppPagesFunction>[0]
+): Promise<Response> {
+  const denied = requireAdmin(context);
+  if (denied) return denied;
+
+  const actor = context.data.user!;
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await context.request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const current = await readSettings(context.env.DB);
+
+  const namaKoperasi =
+    typeof body.nama_koperasi === 'string' && body.nama_koperasi.trim()
+      ? body.nama_koperasi.trim()
+      : current.nama_koperasi;
+
+  const alamat =
+    typeof body.alamat === 'string' && body.alamat.trim()
+      ? body.alamat.trim()
+      : current.alamat;
+
+  const telepon =
+    body.telepon === null
+      ? null
+      : typeof body.telepon === 'string'
+        ? body.telepon.trim()
+        : current.telepon;
+
+  const terminalName =
+    body.terminal_name === null
+      ? null
+      : typeof body.terminal_name === 'string'
+        ? body.terminal_name.trim()
+        : current.terminal_name;
+
+  const footerNotes =
+    body.footer_notes === null
+      ? null
+      : typeof body.footer_notes === 'string'
+        ? body.footer_notes.trim()
+        : current.footer_notes;
+
+  const logoUrl =
+    body.logo_url === null
+      ? null
+      : typeof body.logo_url === 'string'
+        ? body.logo_url.trim() || null
+        : current.logo_url;
+
+  let minRemainingThp = current.min_remaining_thp;
+  if (body.min_remaining_thp !== undefined && body.min_remaining_thp !== null) {
+    const parsed = Number(body.min_remaining_thp);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return jsonResponse({ error: 'Nilai min_remaining_thp tidak valid.' }, 400);
+    }
+    minRemainingThp = parsed;
+  }
+
+  let maxLoanAgeYears = current.max_loan_age_years;
+  if (body.max_loan_age_years !== undefined && body.max_loan_age_years !== null) {
+    const parsed = Number(body.max_loan_age_years);
+    if (!Number.isInteger(parsed) || parsed < 18 || parsed > 100) {
+      return jsonResponse({ error: 'Nilai max_loan_age_years harus antara 18 hingga 100.' }, 400);
+    }
+    maxLoanAgeYears = parsed;
+  }
+
+  const minThpRatNotes =
+    body.min_thp_rat_notes === null
+      ? null
+      : typeof body.min_thp_rat_notes === 'string'
+        ? body.min_thp_rat_notes.trim()
+        : current.min_thp_rat_notes;
+
+  const auditLoggingEnabled =
+    body.audit_logging_enabled !== undefined
+      ? normalizeAuditFlag(body.audit_logging_enabled, current.audit_logging_enabled === 0 ? 0 : 1)
+      : current.audit_logging_enabled === 0
+        ? 0
+        : 1;
+
+  const nowIso = new Date().toISOString();
+
+  await context.env.DB.prepare(
+    `INSERT INTO cooperative_settings (
+       id,
+       nama_koperasi,
+       alamat,
+       telepon,
+       terminal_name,
+       footer_notes,
+       logo_url,
+       min_remaining_thp,
+       max_loan_age_years,
+       min_thp_rat_notes,
+       audit_logging_enabled,
+       updated_at
+     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       nama_koperasi = excluded.nama_koperasi,
+       alamat = excluded.alamat,
+       telepon = excluded.telepon,
+       terminal_name = excluded.terminal_name,
+       footer_notes = excluded.footer_notes,
+       logo_url = excluded.logo_url,
+       min_remaining_thp = excluded.min_remaining_thp,
+       max_loan_age_years = excluded.max_loan_age_years,
+       min_thp_rat_notes = excluded.min_thp_rat_notes,
+       audit_logging_enabled = excluded.audit_logging_enabled,
+       updated_at = excluded.updated_at`
+  )
+    .bind(
+      namaKoperasi,
+      alamat,
+      telepon,
+      terminalName,
+      footerNotes,
+      logoUrl,
+      minRemainingThp,
+      maxLoanAgeYears,
+      minThpRatNotes,
+      auditLoggingEnabled,
+      nowIso
+    )
+    .run();
+
+  const updated = await readSettings(context.env.DB);
+
+  // Skip audit write if audit logging is currently disabled (0)
+  if (auditLoggingEnabled === 1) {
+    await writeAuditLog(context.env.DB, {
+      userId: actor.id,
+      userEmail: actor.email,
+      performerName: actor.full_name,
+      tableName: 'cooperative_settings',
+      recordId: '1',
+      action: 'UPDATE',
+      oldData: current,
+      newData: updated,
+      notes: 'Pembaruan pengaturan koperasi',
+    });
+  }
+
+  return jsonResponse({ success: true, settings: updated }, 200);
+}
+
+export const onRequestPut: AppPagesFunction = async (context) => {
+  return handleUpsertSettings(context);
+};
+
+export const onRequestPatch: AppPagesFunction = async (context) => {
+  return handleUpsertSettings(context);
+};

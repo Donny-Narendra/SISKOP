@@ -1,0 +1,228 @@
+import { writeAuditLog } from '../../lib/audit';
+import { jsonResponse } from '../../lib/auth';
+import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import type { AppPagesFunction } from '../../lib/types';
+
+export interface MemberRow {
+  id: string;
+  nomor_referensi: string | null;
+  nrp: string;
+  nama: string;
+  satker: string | null;
+  tanggal_lahir: string | null;
+  status: string;
+  membership_status: string;
+  tgl_awal_anggota: string | null;
+  tgl_keluar_anggota: string | null;
+  joined_at: string | null;
+  suspended_at: string | null;
+  suspension_reason: string | null;
+  master_thp: number;
+  take_home_pay: number;
+  angsuran_lain_lain: number;
+  bank_account_number: string | null;
+  bank_name: string | null;
+  user_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const VALID_MEMBERSHIP_STATUSES = new Set([
+  'ACTIVE',
+  'SUSPENDED',
+  'PENDING_RESIGNED',
+  'READY_TO_RESIGN',
+  'RESIGNED',
+  'BLOCKED',
+]);
+
+function normalizeMembershipStatus(raw: unknown, fallback = 'ACTIVE'): string {
+  if (typeof raw !== 'string') return fallback;
+  const upper = raw.trim().toUpperCase();
+  return VALID_MEMBERSHIP_STATUSES.has(upper) ? upper : fallback;
+}
+
+function normalizeLegacyStatus(raw: unknown, membershipStatus: string): 'aktif' | 'nonaktif' {
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'aktif' || lower === 'active') return 'aktif';
+    if (lower === 'nonaktif' || lower === 'inactive') return 'nonaktif';
+  }
+  return membershipStatus === 'ACTIVE' ? 'aktif' : 'nonaktif';
+}
+
+export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const url = new URL(request.url);
+  const statusFilter = (url.searchParams.get('status') || '').trim();
+  const satkerFilter = (url.searchParams.get('satker') || '').trim();
+  const searchFilter = (url.searchParams.get('search') || '').trim();
+
+  const whereClauses: string[] = [];
+  const bindings: unknown[] = [];
+
+  if (statusFilter) {
+    const upper = statusFilter.toUpperCase();
+    if (VALID_MEMBERSHIP_STATUSES.has(upper)) {
+      whereClauses.push('membership_status = ?');
+      bindings.push(upper);
+    } else {
+      whereClauses.push('LOWER(status) = LOWER(?)');
+      bindings.push(statusFilter);
+    }
+  }
+
+  if (satkerFilter) {
+    whereClauses.push('UPPER(TRIM(satker)) = UPPER(TRIM(?))');
+    bindings.push(satkerFilter);
+  }
+
+  if (searchFilter) {
+    const likePattern = `%${searchFilter.toLowerCase()}%`;
+    whereClauses.push(
+      `(LOWER(COALESCE(nomor_referensi, '')) LIKE ? OR LOWER(nrp) LIKE ? OR LOWER(nama) LIKE ? OR LOWER(COALESCE(satker, '')) LIKE ?)`
+    );
+    bindings.push(likePattern, likePattern, likePattern, likePattern);
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+  const res = await env.DB.prepare(
+    `SELECT
+       id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
+       status, membership_status, tgl_awal_anggota, tgl_keluar_anggota,
+       joined_at, suspended_at, suspension_reason,
+       master_thp, take_home_pay, angsuran_lain_lain,
+       bank_account_number, bank_name, user_id, created_at, updated_at
+     FROM anggota
+     ${whereSql}
+     ORDER BY nama ASC, created_at ASC`
+  )
+    .bind(...bindings)
+    .all<MemberRow>();
+
+  const members = res.results ?? [];
+  return jsonResponse({ members, total: members.length }, 200);
+};
+
+export const onRequestPost: AppPagesFunction = async ({ request, env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const body = await parseJsonBody(request);
+  if (!body) {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const nrp = typeof body.nrp === 'string' ? body.nrp.trim() : '';
+  const nama = typeof body.nama === 'string' ? body.nama.trim() : '';
+
+  if (!nrp) {
+    return jsonResponse({ error: 'NRP anggota wajib diisi.' }, 400);
+  }
+  if (!nama) {
+    return jsonResponse({ error: 'Nama anggota wajib diisi.' }, 400);
+  }
+
+  const existing = await env.DB.prepare('SELECT id FROM anggota WHERE nrp = ? LIMIT 1')
+    .bind(nrp)
+    .first<{ id: string }>();
+  if (existing) {
+    return jsonResponse({ error: `Anggota dengan NRP '${nrp}' sudah terdaftar.` }, 409);
+  }
+
+  const id = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const membershipStatus = normalizeMembershipStatus(body.membership_status, 'ACTIVE');
+  const status = normalizeLegacyStatus(body.status, membershipStatus);
+  const nomorReferensi =
+    typeof body.nomor_referensi === 'string' && body.nomor_referensi.trim()
+      ? body.nomor_referensi.trim()
+      : null;
+  const satker = normalizeSatker(body.satker);
+  const tanggalLahir =
+    typeof body.tanggal_lahir === 'string' && body.tanggal_lahir.trim()
+      ? body.tanggal_lahir.trim()
+      : null;
+  const tglAwalAnggota =
+    typeof body.tgl_awal_anggota === 'string' && body.tgl_awal_anggota.trim()
+      ? body.tgl_awal_anggota.trim()
+      : null;
+  const createdAt =
+    typeof body.created_at === 'string' && body.created_at.trim()
+      ? body.created_at.trim()
+      : tglAwalAnggota || nowIso;
+
+  const masterThp = toIntRupiah(body.master_thp ?? body.thp, 0);
+  const takeHomePay = toIntRupiah(body.take_home_pay ?? body.thp ?? body.master_thp, masterThp);
+  const angsuranLainLain = toIntRupiah(body.angsuran_lain_lain, 0);
+  const bankAccountNumber =
+    typeof body.bank_account_number === 'string' && body.bank_account_number.trim()
+      ? body.bank_account_number.trim()
+      : null;
+  const bankName =
+    typeof body.bank_name === 'string' && body.bank_name.trim() ? body.bank_name.trim() : null;
+  const suspendedAt =
+    membershipStatus === 'SUSPENDED'
+      ? typeof body.suspended_at === 'string' && body.suspended_at.trim()
+        ? body.suspended_at.trim()
+        : nowIso
+      : null;
+  const suspensionReason =
+    typeof body.suspension_reason === 'string' && body.suspension_reason.trim()
+      ? body.suspension_reason.trim()
+      : null;
+
+  await env.DB.prepare(
+    `INSERT INTO anggota (
+       id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
+       status, membership_status, tgl_awal_anggota, joined_at,
+       suspended_at, suspension_reason,
+       master_thp, take_home_pay, angsuran_lain_lain,
+       bank_account_number, bank_name, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      nomorReferensi,
+      nrp,
+      nama,
+      satker,
+      tanggalLahir,
+      status,
+      membershipStatus,
+      tglAwalAnggota,
+      createdAt,
+      suspendedAt,
+      suspensionReason,
+      masterThp,
+      takeHomePay,
+      angsuranLainLain,
+      bankAccountNumber,
+      bankName,
+      createdAt,
+      nowIso
+    )
+    .run();
+
+  const created = await env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<MemberRow>();
+
+  await writeAuditLog(env.DB, {
+    userId: data.user.id,
+    userEmail: data.user.email,
+    performerName: data.user.full_name,
+    tableName: 'anggota',
+    recordId: id,
+    action: 'INSERT',
+    newData: created,
+    notes: `Penambahan anggota baru ${nama} (NRP: ${nrp})`,
+  });
+
+  return jsonResponse({ success: true, member: created }, 201);
+};

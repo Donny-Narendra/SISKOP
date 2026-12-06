@@ -13,7 +13,7 @@ import {
 } from '../../services/userService';
 import { type Pengelola } from '../../services/koperasiService';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import {
   AlertTriangle,
   Check,
@@ -36,6 +36,7 @@ const DEACTIVATION_REASON_PRESETS = [
 
 export default function UserManagement() {
   const { showToast, showConfirm } = useFeedback();
+  const auth = useOptionalAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [nama, setNama] = useState('');
@@ -85,11 +86,12 @@ export default function UserManagement() {
   };
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
-      if (data?.user?.id) {
-        setCurrentUserId(data.user.id);
-      }
-    });
+    if (auth?.user?.id) {
+      setCurrentUserId(auth.user.id);
+    }
+  }, [auth?.user?.id]);
+
+  useEffect(() => {
     fetchUsers();
   }, []);
 

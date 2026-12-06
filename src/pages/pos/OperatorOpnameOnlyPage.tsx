@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import CameraScannerModal from '../../components/pos/CameraScannerModal';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import {
   ensureDailyOpnameAssignments,
   getMyOperatorAccess,
@@ -35,6 +35,7 @@ type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 export default function OperatorOpnameOnlyPage() {
   const navigate = useNavigate();
   const { showToast } = useFeedback();
+  const auth = useOptionalAuth();
 
   const [access, setAccess] = useState<CurrentOperatorAccess | null>(null);
   const [tasks, setTasks] = useState<OperatorBlindTask[]>([]);
@@ -77,9 +78,8 @@ export default function OperatorOpnameOnlyPage() {
 
     async function init() {
       try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
+        if (auth?.loading) return;
+        const user = auth?.user;
 
         if (!user?.id) {
           navigate('/login', { replace: true });
@@ -88,7 +88,7 @@ export default function OperatorOpnameOnlyPage() {
 
         const opAccess = await getMyOperatorAccess(
           user.id,
-          user.app_metadata?.role || 'operator'
+          user.role || 'operator'
         );
         if (!active) return;
 
@@ -115,7 +115,7 @@ export default function OperatorOpnameOnlyPage() {
     return () => {
       active = false;
     };
-  }, [loadTasksForOperator, navigate, showToast]);
+  }, [auth?.loading, auth?.user, loadTasksForOperator, navigate, showToast]);
 
   useEffect(() => {
     setQtyDrafts((prev) => {
@@ -172,8 +172,10 @@ export default function OperatorOpnameOnlyPage() {
   };
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
-    window.location.href = '/login';
+    if (auth) {
+      await auth.logout();
+    }
+    navigate('/login', { replace: true });
   };
 
   const categories = useMemo(() => {

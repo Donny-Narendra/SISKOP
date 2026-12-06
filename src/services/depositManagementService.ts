@@ -2,6 +2,7 @@
 // Domain service untuk konfigurasi jenis simpanan, tagihan komitmen bulanan, dan mutasi setoran simpanan
 
 import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import {
   getRateTiers,
   buildSavingsRateResolver,
@@ -83,13 +84,11 @@ export interface MonthlyDepositCommitment {
 }
 
 export async function getDepositTypes(): Promise<DepositType[]> {
-  const { data, error } = await supabase.from('deposit_types').select('*').order('name');
-  if (error) {
-    if (shouldFallback(error)) return [];
-    throw new Error(`Failed to fetch deposit types: ${error.message}`);
-  }
+  const res = await apiFetch<{ types?: DepositType[] }>('/api/deposits/types', {
+    method: 'GET',
+  });
 
-  const depositTypes = (data || []) as DepositType[];
+  const depositTypes = (res?.types || []) as DepositType[];
 
   try {
     const today = new Date();
@@ -121,99 +120,55 @@ export async function getDepositTypes(): Promise<DepositType[]> {
 
 export async function addDepositType(depositType: Omit<DepositType, 'id'>): Promise<DepositType> {
   const { effective_amount: _ea, rate_source: _rs, ...dbPayload } = depositType as any;
-  const { data, error } = await supabase.from('deposit_types').insert([dbPayload]).select().single();
-  if (error) {
-    throw new Error(`Failed to add deposit type: ${error.message}`);
-  }
+  const res = await apiFetch<{ success?: boolean; type: DepositType }>('/api/deposits/types', {
+    method: 'POST',
+    body: JSON.stringify(dbPayload),
+  });
   clearTierCache();
-  return data as DepositType;
+  return res.type;
 }
 
 export async function updateDepositType(id: string, updates: Partial<Omit<DepositType, 'id'>>): Promise<DepositType> {
   const { effective_amount: _ea, rate_source: _rs, ...dbUpdates } = updates as any;
-  const { data, error } = await supabase.from('deposit_types').update(dbUpdates).eq('id', id).select().single();
-  if (error) {
-    throw new Error(`Failed to update deposit type: ${error.message}`);
-  }
+  const res = await apiFetch<{ success?: boolean; type: DepositType }>('/api/deposits/types', {
+    method: 'PUT',
+    body: JSON.stringify({ id, ...dbUpdates }),
+  });
   clearTierCache();
-  return data as DepositType;
+  return res.type;
 }
 
 export async function deleteDepositType(id: string): Promise<void> {
-  const { error } = await supabase.from('deposit_types').delete().eq('id', id);
-  if (error) {
-    throw new Error(`Failed to delete deposit type: ${error.message}`);
-  }
+  await apiFetch<{ success?: boolean }>(`/api/deposits/types?id=${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function getMemberDeposits(memberId: string): Promise<MemberDeposit[]> {
-  const { data, error } = await supabase.from('member_deposits').select('*').eq('member_id', memberId);
-  if (error) {
-    if (shouldFallback(error)) return [];
-    throw new Error(`Failed to fetch member deposits: ${error.message}`);
-  }
-  return data as MemberDeposit[];
+  const res = await apiFetch<{ accounts?: MemberDeposit[] }>(
+    `/api/deposits?view=accounts&member_id=${encodeURIComponent(memberId)}`,
+    { method: 'GET' }
+  );
+  return (res?.accounts || []) as MemberDeposit[];
 }
 
-export async function ensureMandatoryDepositsAndEnroll(memberId: string) {
-  // 1. Fetch deposit_types
-  let { data: dTypes, error: dtError } = await supabase.from('deposit_types').select('*');
-  if (dtError) {
-    throw new Error(`Gagal memuat deposit_types: ${dtError.message}. Pastikan tabel deposit_types sudah dibuat di Supabase.`);
-  }
-  
-  if (!dTypes || dTypes.length === 0) {
-    const seeds = [
-      { code: 'SP', name: 'Simpanan Pokok', frequency_type: 'one_time', default_amount: 100000, can_be_withdrawn: false, is_active: true },
-      { code: 'SW', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 50000, can_be_withdrawn: false, is_active: true },
-      { code: 'SB', name: 'Simpanan Belanja', frequency_type: 'monthly', default_amount: 25000, can_be_withdrawn: true, is_active: true },
-      { code: 'SL', name: 'Simpanan Lebaran', frequency_type: 'monthly', default_amount: 30000, can_be_withdrawn: true, is_active: true }
-    ];
-    const { error: seedErr } = await supabase.from('deposit_types').insert(seeds);
-    if (seedErr) {
-      throw new Error(`Gagal membuat data awal deposit_types: ${seedErr.message}`);
-    }
-    const { data: refreshed } = await supabase.from('deposit_types').select('*');
-    dTypes = refreshed;
-  }
-
-  // 2. Fetch member_deposits for this member
-  const { data: mDeposits, error: mdFetchErr } = await supabase.from('member_deposits').select('*').eq('member_id', memberId);
-  if (mdFetchErr) {
-    throw new Error(`Gagal memuat member_deposits: ${mdFetchErr.message}. Pastikan tabel member_deposits sudah dibuat.`);
-  }
-  
-  const enrolledTypeIds = mDeposits?.map(md => md.deposit_type_id) || [];
-
-  // 3. Enroll missing
-  const toEnroll = dTypes?.filter(dt => !enrolledTypeIds.includes(dt.id) && dt.is_active) || [];
-  if (toEnroll.length > 0) {
-    const inserts = toEnroll.map(dt => ({
-      member_id: memberId,
-      deposit_type_id: dt.id
-    }));
-    const { error: insertErr } = await supabase.from('member_deposits').insert(inserts);
-    if (insertErr) {
-      console.error(`Gagal mendaftarkan anggota ke simpanan otomatis (member_deposits): ${insertErr.message}`);
-    }
-  }
+export async function ensureMandatoryDepositsAndEnroll(_memberId: string) {
+  // Pada Cloudflare D1, akun member_deposits dibuat otomatis saat setoran pertama pada /api/deposits/transactions.
+  return;
 }
 
 export async function getMemberDepositBills(memberId: string, month: number, year: number) {
-  await ensureMandatoryDepositsAndEnroll(memberId);
   const dTypes = await getDepositTypes();
-  const [tiers, memberLebaranRates] = await Promise.all([
+  const [tiers, memberLebaranRates, depositData] = await Promise.all([
     getRateTiers(undefined, true).catch(() => []),
     getMemberLebaranRates(memberId, true).catch(() => []),
+    apiFetch<{ accounts?: MemberDeposit[]; transactions?: DepositTransaction[] }>(
+      `/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`,
+      { method: 'GET' }
+    ).catch(() => ({ accounts: [], transactions: [] })),
   ]);
-  const mDeposits = await getMemberDeposits(memberId);
-
-  const mdIds = mDeposits.map(md => md.id);
-  let txs: any[] = [];
-  if (mdIds.length > 0) {
-    const { data } = await supabase.from('deposit_transactions').select('*').in('member_deposit_id', mdIds);
-    if (data) txs = data;
-  }
+  const mDeposits = depositData.accounts || [];
+  const txs = depositData.transactions || [];
   
   const bills = [];
   for (const dt of dTypes) {
@@ -270,24 +225,24 @@ export async function addDepositTransaction(
   transaction_type: string = 'deposit',
   description: string = 'Pembayaran cicilan simpanan'
 ) {
-  const { data, error } = await supabase
-    .from('deposit_transactions')
-    .insert([{
-      member_deposit_id,
-      amount,
-      for_month,
-      for_year,
-      transaction_date: getEffectivePeriodDateIso(for_year, for_month),
-      transaction_type,
-      description
-    }])
-    .select()
-    .single();
-
-  if (error) {
-    throw new Error(`Gagal menyimpan transaksi simpanan ke Supabase: ${error.message}`);
-  }
-  return data;
+  const res = await apiFetch<{ success?: boolean; transaction: DepositTransaction }>(
+    '/api/deposits/transactions',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        member_deposit_id,
+        amount,
+        for_month,
+        for_year,
+        period_month: for_month,
+        period_year: for_year,
+        transaction_date: getEffectivePeriodDateIso(for_year, for_month),
+        transaction_type,
+        description,
+      }),
+    }
+  );
+  return res.transaction;
 }
 
 export async function getMonthlyDepositCommitments(month?: number, year?: number): Promise<MonthlyDepositCommitment[]> {

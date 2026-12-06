@@ -39,6 +39,7 @@ import PengaturanKoperasi from './pages/admin/PengaturanKoperasi';
 import PengaturanKasir from './pages/admin/PengaturanKasir';
 import GagalDebet from './pages/admin/GagalDebet';
 import { FeedbackProvider } from './context/FeedbackContext';
+import { AuthProvider } from './contexts/AuthContext';
 
 function RedirectToKasir() {
   const location = useLocation();
@@ -48,8 +49,9 @@ function RedirectToKasir() {
 export default function App() {
   return (
     <Router>
-      <FeedbackProvider>
-        <Routes>
+      <AuthProvider>
+        <FeedbackProvider>
+          <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/dashboard" element={<Navigate to="/admin" replace />} />
         <Route path="/pos" element={<RedirectToKasir />} />
@@ -398,8 +400,9 @@ export default function App() {
             </ProtectedRoute>
           } 
         />
-      </Routes>
-      </FeedbackProvider>
+        </Routes>
+        </FeedbackProvider>
+      </AuthProvider>
     </Router>
   );
 }

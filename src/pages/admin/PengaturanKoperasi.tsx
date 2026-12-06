@@ -74,7 +74,7 @@ import {
   exportAuditLogsToExcel,
   formatAuditTimestampWib,
 } from '../../utils/auditLogsExcelExporter';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRateImportModal';
 
 export const MONTH_NAMES = [
@@ -179,6 +179,7 @@ export default function PengaturanKoperasi({
   initialClearAuditPhraseInput = ''
 }: PengaturanKoperasiProps = {}) {
   const { showToast } = useFeedback();
+  const auth = useOptionalAuth();
 
   const [form, setForm] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
   const [isLoading, setIsLoading] = useState(initialLoading);
@@ -365,13 +366,8 @@ export default function PengaturanKoperasi({
         await exportAuditLogsToExcel(backupRows);
       }
 
-      const authRes = await supabase?.auth?.getUser?.();
-      const authUser = authRes?.data?.user;
-      const performerName =
-        (authUser?.user_metadata?.nama as string | undefined) ||
-        (authUser?.user_metadata?.full_name as string | undefined) ||
-        authUser?.email ||
-        null;
+      const authUser = auth?.user;
+      const performerName = authUser?.full_name || authUser?.email || null;
 
       const clearRes = await clearAllAuditLogs(
         clearAuditPhraseInput.trim(),

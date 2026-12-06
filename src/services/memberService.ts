@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import type { Simpanan } from './depositManagementService';
 import { getActiveSavingsRateTiers } from './savingsRateService';
 import { normalizeName, type InitialSavingsRow } from '../utils/initialSavingsParser';
@@ -143,199 +144,60 @@ export async function createMember(input: CreateMemberInput): Promise<Anggota> {
     anggotaPayload.suspension_reason = input.suspension_reason ?? null;
   }
 
-  let { data: member, error: memberErr } = await supabase
-    .from('anggota')
-    .insert([anggotaPayload])
-    .select()
-    .single();
+  const res = await apiFetch<{ success?: boolean; member: Anggota }>('/api/members', {
+    method: 'POST',
+    body: JSON.stringify(anggotaPayload),
+  });
 
-  if (
-    memberErr &&
-    'take_home_pay' in anggotaPayload &&
-    String(memberErr.message || '').toLowerCase().includes('take_home_pay')
-  ) {
-    const fallbackPayload = { ...anggotaPayload };
-    delete fallbackPayload.take_home_pay;
-    const retryRes = await supabase
-      .from('anggota')
-      .insert([fallbackPayload])
-      .select()
-      .single();
-    member = retryRes.data;
-    memberErr = retryRes.error;
-  }
-
-  if (
-    memberErr &&
-    'satker' in anggotaPayload &&
-    anggotaPayload.satker === null &&
-    (
-      memberErr.code === '42703' ||
-      memberErr.code === 'PGRST204' ||
-      String(memberErr.message || '').toLowerCase().includes('satker')
-    )
-  ) {
-    const fallbackPayload = { ...anggotaPayload };
-    delete fallbackPayload.satker;
-    const retryRes = await supabase
-      .from('anggota')
-      .insert([fallbackPayload])
-      .select()
-      .single();
-    member = retryRes.data;
-    memberErr = retryRes.error;
-  }
-
-  if (memberErr) {
-    throw new Error(`Gagal mendaftarkan anggota baru: ${memberErr.message}`);
-  }
-
-  let { data: dTypes, error: dtErr } = await supabase.from('deposit_types').select('*');
-  if (dtErr) {
-    console.warn('Gagal memuat deposit_types:', dtErr.message);
-  }
-
-  if (!dTypes || dTypes.length === 0) {
-    let activeRates: Record<string, number> = {};
-    try {
-      activeRates = await getActiveSavingsRateTiers();
-    } catch (e) {
-      console.warn('Gagal memuat tarif bertingkat saat seeding deposit_types:', e);
-    }
-
-    const seeds = [
-      { code: 'SP', name: 'Simpanan Pokok', frequency_type: 'one_time', default_amount: activeRates['POKOK'] || activeRates['SP'] || 100000, can_be_withdrawn: false, is_active: true },
-      { code: 'SW', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: activeRates['WAJIB'] || activeRates['SW'] || 50000, can_be_withdrawn: false, is_active: true },
-      { code: 'SB', name: 'Simpanan Belanja', frequency_type: 'monthly', default_amount: activeRates['BELANJA'] || activeRates['SB'] || 25000, can_be_withdrawn: true, is_active: true },
-      { code: 'SL', name: 'Simpanan Lebaran', frequency_type: 'monthly', default_amount: activeRates['LEBARAN'] || activeRates['SL'] || 30000, can_be_withdrawn: true, is_active: true }
-    ];
-    const { error: seedErr } = await supabase.from('deposit_types').insert(seeds);
-    if (seedErr) {
-      console.warn('Gagal membuat data awal deposit_types:', seedErr.message);
-    } else {
-      const { data: refreshed } = await supabase.from('deposit_types').select('*');
-      dTypes = refreshed;
-    }
-  }
-
-  const toEnroll = (dTypes || []).filter((dt: any) => dt.is_active !== false);
-  if (toEnroll.length > 0) {
-    const inserts = toEnroll.map((dt: any) => ({
-      member_id: member.id,
-      deposit_type_id: dt.id,
-      is_terminated: false,
-    }));
-    const { error: insErr } = await supabase.from('member_deposits').insert(inserts);
-    if (insErr) {
-      console.warn('Gagal menginisialisasi akun simpanan anggota:', insErr.message);
-    }
-  }
-
-  return member as Anggota;
+  return res.member;
 }
 
 export async function getAnggotaWithSimpanan(): Promise<AnggotaWithSimpanan[]> {
-  const { data: anggotaData, error: anggotaError } = await supabase
-    .from('anggota')
-    .select('*')
-    .order('created_at', { ascending: false });
+  const [membersRes, depositsRes] = await Promise.all([
+    apiFetch<{ members?: Anggota[] }>('/api/members', { method: 'GET' }),
+    apiFetch<{ accounts?: Array<{ member_id: string; balance?: number; deposit_types?: { code?: string; name?: string } }> }>(
+      '/api/deposits?view=accounts',
+      { method: 'GET' }
+    ).catch(() => ({ accounts: [] })),
+  ]);
 
-  if (anggotaError) {
-    if (shouldFallback(anggotaError)) {
-      console.warn('Table "anggota" does not exist yet. Returning dummy data.');
-      return [
-        {
-          id: 'dummy-anggota-1',
-          nama: 'Budi Santoso',
-          nrp: '123456',
-          tanggal_lahir: '1985-05-20',
-          status: 'aktif',
-          created_at: new Date().toISOString(),
-          simpanan_pokok: 100000,
-          simpanan_wajib: 50000,
-          total_saldo: 150000
-        },
-        {
-          id: 'dummy-anggota-2',
-          nama: 'Siti Aminah',
-          nrp: '654321',
-          tanggal_lahir: '1988-11-10',
-          status: 'aktif',
-          created_at: new Date().toISOString(),
-          simpanan_pokok: 100000,
-          simpanan_wajib: 200000,
-          total_saldo: 300000
-        }
-      ];
-    }
-    console.error('Error fetching anggota:', anggotaError.message);
-    throw new Error(`Failed to fetch anggota: ${anggotaError.message}`);
-  }
+  const anggotaData = membersRes.members ?? [];
+  const accounts = depositsRes.accounts ?? [];
 
-  const { data: simpananData, error: simpananError } = await supabase
-    .from('simpanan')
-    .select('*');
-
-  let simpananList: Simpanan[] = [];
-  if (!simpananError && simpananData) {
-    simpananList = simpananData as Simpanan[];
-  }
-
-  const result = (anggotaData as Anggota[]).map(a => {
-    const s = simpananList.filter(sim => sim.anggota_id === a.id);
-    const pokok = s.filter(sim => sim.jenis_simpanan === 'pokok').reduce((sum, sim) => sum + sim.jumlah, 0);
-    const wajib = s.filter(sim => sim.jenis_simpanan === 'wajib').reduce((sum, sim) => sum + sim.jumlah, 0);
+  return anggotaData.map((a) => {
+    const memberAccounts = accounts.filter((acc) => acc.member_id === a.id);
+    const pokok = memberAccounts
+      .filter((acc) => {
+        const code = String(acc.deposit_types?.code || '').toUpperCase();
+        const name = String(acc.deposit_types?.name || '').toLowerCase();
+        return code === 'POKOK' || code === 'SP' || name.includes('pokok');
+      })
+      .reduce((sum, acc) => sum + Number(acc.balance ?? 0), 0);
+    const wajib = memberAccounts
+      .filter((acc) => {
+        const code = String(acc.deposit_types?.code || '').toUpperCase();
+        const name = String(acc.deposit_types?.name || '').toLowerCase();
+        return code === 'WAJIB' || code === 'SW' || name.includes('wajib');
+      })
+      .reduce((sum, acc) => sum + Number(acc.balance ?? 0), 0);
+    const totalSaldo = memberAccounts.reduce((sum, acc) => sum + Number(acc.balance ?? 0), 0);
     return {
       ...a,
       simpanan_pokok: pokok,
       simpanan_wajib: wajib,
-      total_saldo: pokok + wajib
+      total_saldo: totalSaldo || pokok + wajib,
     };
   });
-
-  return result;
 }
 
 // --- Anggota CRUD ---
 
 /**
- * Paged query untuk memuat seluruh anggota koperasi (>1.000 anggota)
- * tanpa terpotong batas default PostgREST (1.000 baris).
+ * Memuat seluruh anggota koperasi dari Cloudflare D1 `/api/members` tanpa batas 1.000 baris.
  */
 export async function fetchAllAnggotaPaged(): Promise<Anggota[]> {
-  const PAGE_SIZE = 1000;
-  let from = 0;
-  let hasMore = true;
-  let allData: Anggota[] = [];
-
-  while (hasMore) {
-    const { data, error } = await supabase
-      .from('anggota')
-      .select('*')
-      .order('nama', { ascending: true })
-      .range(from, from + PAGE_SIZE - 1);
-
-    if (error) {
-      if (shouldFallback(error)) {
-        console.warn('Table "anggota" does not exist yet. Returning empty array.');
-        return [];
-      }
-      console.error('Error fetching paged anggota:', error.message);
-      throw new Error(`Gagal mengambil data anggota: ${error.message}`);
-    }
-
-    if (data && data.length > 0) {
-      allData = allData.concat(data as Anggota[]);
-      from += PAGE_SIZE;
-      if (data.length < PAGE_SIZE) {
-        hasMore = false;
-      }
-    } else {
-      hasMore = false;
-    }
-  }
-
-  return allData;
+  const res = await apiFetch<{ members?: Anggota[] }>('/api/members', { method: 'GET' });
+  return Array.isArray(res?.members) ? res.members : [];
 }
 
 export const fetchAnggota = fetchAllAnggotaPaged;
@@ -346,18 +208,11 @@ export async function getAnggota(): Promise<Anggota[]> {
 
 export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Promise<Anggota> {
   const insertPayload = 'satker' in data ? { ...data, satker: normalizeSatker(data.satker) } : data;
-  const { data: result, error } = await supabase
-    .from('anggota')
-    .insert([insertPayload])
-    .select()
-    .single();
-
-  if (error) {
-    console.error('Error inserting anggota:', error.message);
-    throw new Error(`Gagal menambah anggota: ${error.message}`);
-  }
-
-  return result as Anggota;
+  const res = await apiFetch<{ success?: boolean; member: Anggota }>('/api/members', {
+    method: 'POST',
+    body: JSON.stringify(insertPayload),
+  });
+  return res.member;
 }
 
 export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, 'id' | 'created_at'>>): Promise<Anggota> {
@@ -382,86 +237,14 @@ export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, '
     }
   }
 
-  let { data, error } = await supabase
-    .from('anggota')
-    .update(payload)
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (
-    error &&
-    'take_home_pay' in payload &&
-    String(error.message || '').toLowerCase().includes('take_home_pay')
-  ) {
-    const fallbackPayload = { ...payload };
-    delete fallbackPayload.take_home_pay;
-    const retryRes = await supabase
-      .from('anggota')
-      .update(fallbackPayload)
-      .eq('id', id)
-      .select()
-      .single();
-    data = retryRes.data;
-    error = retryRes.error;
-  }
-
-  if (
-    error &&
-    'satker' in payload &&
-    payload.satker === null &&
-    (
-      error.code === '42703' ||
-      error.code === 'PGRST204' ||
-      String(error.message || '').toLowerCase().includes('satker')
-    )
-  ) {
-    const fallbackPayload = { ...payload };
-    delete fallbackPayload.satker;
-    const retryRes = await supabase
-      .from('anggota')
-      .update(fallbackPayload)
-      .eq('id', id)
-      .select()
-      .single();
-    data = retryRes.data;
-    error = retryRes.error;
-  }
-
-  if (error) {
-    console.error(`Error updating anggota ${id}:`, error.message);
-    throw new Error(`Gagal mengupdate anggota: ${error.message}`);
-  }
-
-  if (updates.membership_status) {
-    try {
-      const auditTable: any = supabase.from('audit_logs');
-      if (auditTable && typeof auditTable.insert === 'function') {
-        await auditTable.insert([{
-          table_name: 'anggota',
-          action:
-            updates.membership_status === 'SUSPENDED'
-              ? 'SUSPEND_MEMBER'
-              : updates.membership_status === 'ACTIVE'
-              ? 'ACTIVATE_MEMBER'
-              : 'UPDATE_STATUS',
-          record_id: id,
-          entity_name: 'anggota',
-          entity_id: id,
-          new_data: payload,
-          notes:
-            updates.suspension_reason ||
-            (updates.membership_status === 'ACTIVE'
-              ? 'Aktivasi kembali anggota'
-              : `Perubahan status ke ${updates.membership_status}`),
-        }]);
-      }
-    } catch (auditErr) {
-      console.warn('Gagal mencatat audit log perubahan status anggota:', auditErr);
+  const res = await apiFetch<{ success?: boolean; member: Anggota }>(
+    `/api/members/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }
-  }
-
-  return data as Anggota;
+  );
+  return res.member;
 }
 
 export interface UpdateMemberSuspensionPayload {
@@ -483,53 +266,24 @@ export async function updateMemberSuspensionStatus(
   }
 
   const isSuspending = payload.newStatus === 'SUSPENDED';
-  const updateData: Record<string, any> = {
-    membership_status: payload.newStatus,
-    status: isSuspending ? 'nonaktif' : 'aktif',
-    suspended_at: isSuspending ? new Date().toISOString() : null,
-    suspension_reason: isSuspending ? trimmedReason : null,
-    updated_at: new Date().toISOString(),
-  };
-
-  const { error } = await supabase
-    .from('anggota')
-    .update(updateData)
-    .eq('id', payload.memberId);
-
-  if (error) {
-    throw new Error(`Gagal memperbarui status keanggotaan: ${error.message}`);
-  }
-
-  try {
-    const auditTable: any = supabase.from('audit_logs');
-    if (auditTable && typeof auditTable.insert === 'function') {
-      await auditTable.insert({
-        table_name: 'anggota',
-        action: isSuspending ? 'SUSPEND_MEMBER' : 'REACTIVATE_MEMBER',
-        record_id: payload.memberId,
-        entity_name: 'anggota',
-        entity_id: payload.memberId,
-        old_data: { membership_status: payload.oldStatus },
-        new_data: { membership_status: payload.newStatus, reason: trimmedReason },
-        performed_by: payload.userId || null,
-        notes: `${isSuspending ? 'Pembekuan Sementara' : 'Aktivasi Kembali'} Anggota ${payload.memberName} (${payload.memberNrp}) - Alasan: ${trimmedReason}`,
-      });
+  await apiFetch<{ success?: boolean }>(
+    `/api/members/${encodeURIComponent(payload.memberId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        membership_status: payload.newStatus,
+        status: isSuspending ? 'nonaktif' : 'aktif',
+        suspended_at: isSuspending ? new Date().toISOString() : null,
+        suspension_reason: isSuspending ? trimmedReason : null,
+      }),
     }
-  } catch (auditErr) {
-    console.warn('Gagal mencatat audit log perubahan status anggota:', auditErr);
-  }
+  );
 }
 
 export async function deleteAnggota(id: string): Promise<void> {
-  const { error } = await supabase
-    .from('anggota')
-    .delete()
-    .eq('id', id);
-
-  if (error) {
-    console.error(`Error deleting anggota ${id}:`, error.message);
-    throw new Error(`Gagal menghapus anggota: ${error.message}`);
-  }
+  await apiFetch<{ success?: boolean }>(`/api/members/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 // --- Mass Member Chunked Import & Auto-Provisioning Engine ---

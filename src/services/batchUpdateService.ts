@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import {
   getActivePokokTariff,
@@ -623,132 +624,35 @@ export const executeBatchUpdate = async (
         throw new Error("Tidak ada data dengan nominal pembayaran > 0 yang valid untuk diproses.");
     }
 
-    // Fast client-side bulk operations
+    // Fast client-side bulk operations via Cloudflare D1 /api/deposits/import
     if (type === 'savings') {
         const pokokRows = validRows.filter(r => isPokokTag(r.jenis_tagihan));
         const recurringRows = validRows.filter(r => !isPokokTag(r.jenis_tagihan));
+        const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
 
-        // 1. Tangani Simpanan Rutin Bulanan (WAJIB, LEBARAN, BELANJA, dll)
-        const recurringRefIds = recurringRows.map(r => r.ref_id).filter(Boolean);
-        if (recurringRefIds.length > 0) {
-            // Hapus mutasi lama pada bulan/tahun tersebut (idempotensi bulanan)
-            const { error: delError } = await supabase
-                .from('deposit_transactions')
-                .delete()
-                .in('member_deposit_id', recurringRefIds)
-                .eq('for_month', month)
-                .eq('for_year', year);
+        const importRows = validRows.map(r => ({
+            member_id: r.member_id,
+            nrp: r.nrp,
+            deposit_type_code: r.jenis_tagihan,
+            amount: r.nominal_baru,
+            period_month: month,
+            period_year: year,
+            for_month: month,
+            for_year: year,
+            transaction_date: effectivePeriodDate,
+            payment_method: 'potong_gaji',
+            description: isPokokTag(r.jenis_tagihan)
+                ? 'Setoran Simpanan Pokok via Update Massal Bulanan'
+                : `Batch Update ${month}/${year}`,
+        }));
 
-            if (delError) throw delError;
-
-            // Masukkan transaksi baru
-            const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
-            const recurringTxs = recurringRows
-                .filter(r => r.ref_id)
-                .map(r => ({
-                    member_deposit_id: r.ref_id,
-                    amount: r.nominal_baru,
-                    for_month: month,
-                    for_year: year,
-                    transaction_date: effectivePeriodDate,
-                    transaction_type: 'deposit',
-                    description: `Batch Update ${month}/${year}`
-                }));
-
-            if (recurringTxs.length > 0) {
-                const { error: insError } = await supabase.from('deposit_transactions').insert(recurringTxs);
-                if (insError) throw insError;
-            }
-        }
-
-        // 2. Tangani Simpanan Pokok (POKOK)
-        if (pokokRows.length > 0) {
-            // Ambil master deposit_types untuk mencari ID tipe simpanan POKOK
-            const { data: depTypes } = await supabase
-                .from('deposit_types')
-                .select('id, code, name, default_amount, frequency_type');
-
-            const pokokType = (depTypes || []).find(dt => isPokokDepositType(dt));
-            const pokokTypeId = pokokType?.id;
-
-            // Cari member_id jika ada baris pokok yang belum memilikinya
-            const missingMemberNrps = pokokRows.filter(r => !r.member_id && !r.ref_id).map(r => r.nrp);
-            const memberLookup = new Map<string, string>();
-            if (missingMemberNrps.length > 0) {
-                const { data: memberData } = await supabase
-                    .from('anggota')
-                    .select('id, nrp')
-                    .in('nrp', missingMemberNrps);
-                (memberData || []).forEach(m => memberLookup.set(m.nrp, m.id));
-            }
-
-            const pokokTxs: any[] = [];
-
-            for (const r of pokokRows) {
-                let targetDepositId = r.ref_id;
-                const memberId = r.member_id || memberLookup.get(r.nrp);
-
-                // Jika belum memiliki member_deposit_id, pastikan akun member_deposits tersedia
-                if (!targetDepositId && memberId && pokokTypeId) {
-                    const { data: existingDep } = await supabase
-                        .from('member_deposits')
-                        .select('id')
-                        .eq('member_id', memberId)
-                        .eq('deposit_type_id', pokokTypeId)
-                        .maybeSingle();
-
-                    if (existingDep?.id) {
-                        targetDepositId = existingDep.id;
-                    } else {
-                        const tableDeposits: any = supabase.from('member_deposits');
-                        const insQuery = tableDeposits.insert({
-                            member_id: memberId,
-                            deposit_type_id: pokokTypeId,
-                            is_terminated: false
-                        });
-
-                        let insRes: any = null;
-                        if (typeof insQuery?.select === 'function') {
-                            const selQuery = insQuery.select('id');
-                            insRes = typeof selQuery.maybeSingle === 'function'
-                                ? await selQuery.maybeSingle()
-                                : (typeof selQuery.single === 'function' ? await selQuery.single() : await selQuery);
-                        } else if (typeof insQuery?.then === 'function') {
-                            insRes = await insQuery;
-                        }
-
-                        targetDepositId = insRes?.data?.id || (Array.isArray(insRes?.data) ? insRes?.data[0]?.id : null);
-
-                        if (!targetDepositId) {
-                            const { data: fallbackDep } = await supabase
-                                .from('member_deposits')
-                                .select('id')
-                                .eq('member_id', memberId)
-                                .eq('deposit_type_id', pokokTypeId)
-                                .maybeSingle();
-                            targetDepositId = fallbackDep?.id;
-                        }
-                    }
-                }
-
-                if (targetDepositId) {
-                    pokokTxs.push({
-                        member_deposit_id: targetDepositId,
-                        transaction_type: 'deposit',
-                        amount: r.nominal_baru,
-                        for_month: month,
-                        for_year: year,
-                        transaction_date: getEffectivePeriodDateIso(year, month),
-                        description: 'Setoran Simpanan Pokok via Update Massal Bulanan'
-                    });
-                }
-            }
-
-            if (pokokTxs.length > 0) {
-                const { error: pInsError } = await supabase.from('deposit_transactions').insert(pokokTxs);
-                if (pInsError) throw pInsError;
-            }
-        }
+        await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
+            method: 'POST',
+            body: JSON.stringify({
+                mode: 'salary_deduction',
+                rows: importRows,
+            }),
+        });
 
         return {
             success: true,

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ClipboardCheck, LayoutDashboard } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import { CashierShift } from '../../services/cashierShiftService';
 
 interface POSHeaderProps {
@@ -34,47 +34,15 @@ export default function POSHeader({
   opnameProgress = null,
 }: POSHeaderProps) {
   const [time, setTime] = useState(new Date());
-  const [isAdmin, setIsAdmin] = useState(false);
-  const [loadingRole, setLoadingRole] = useState(true);
-  const [kasirName, setKasirName] = useState('Kasir POS');
+  const auth = useOptionalAuth();
+  const isAdmin = auth?.user?.role === 'admin';
+  const loadingRole = Boolean(auth?.loading);
+  const kasirName = auth?.user?.full_name || 'Kasir POS';
   const navigate = useNavigate();
 
   useEffect(() => {
     const timer = setInterval(() => setTime(new Date()), 1000);
     return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    async function checkAdminRole() {
-      try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-
-        if (user) {
-          const { data: pengelola, error } = await supabase
-            .from('pengelola')
-            .select('nama, role')
-            .eq('id', user.id)
-            .single();
-
-          if (!error && pengelola) {
-            if (pengelola.nama) {
-              setKasirName(pengelola.nama);
-            }
-            if (pengelola.role === 'admin') {
-              setIsAdmin(true);
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Gagal memverifikasi role pengelola:', err);
-      } finally {
-        setLoadingRole(false);
-      }
-    }
-
-    checkAdminRole();
   }, []);
 
   const timeString =
@@ -256,8 +224,10 @@ export default function POSHeader({
               className="px-3 py-1.5 rounded-xl bg-surface-container text-secondary hover:text-error hover:bg-error-container/40 border border-outline-variant/40 hover:border-error/30 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition active:scale-95 ml-1"
               title="Keluar / Logout"
               onClick={async () => {
-                await supabase.auth.signOut();
-                window.location.href = '/login';
+                if (auth) {
+                  await auth.logout();
+                }
+                navigate('/login', { replace: true });
               }}
             >
               <span className="material-symbols-outlined text-[16px]">

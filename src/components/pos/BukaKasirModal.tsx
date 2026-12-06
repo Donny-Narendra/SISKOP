@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, LogOut } from 'lucide-react';
 import { openShift, CashierShift } from '../../services/cashierShiftService';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 
 interface BukaKasirModalProps {
   isOpen: boolean;
@@ -30,11 +30,11 @@ export default function BukaKasirModal({
 }: BukaKasirModalProps) {
   const navigate = useNavigate();
   const { showToast } = useFeedback();
+  const auth = useOptionalAuth();
   const [initialCash, setInitialCash] = useState<number>(100000);
   const [notes, setNotes] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [internalIsAdmin, setInternalIsAdmin] = useState<boolean>(false);
   const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
 
   const handleOperatorLogout = async () => {
@@ -43,54 +43,24 @@ export default function BukaKasirModal({
       localStorage.removeItem('simkop_active_shift_id');
       localStorage.removeItem('simkop_active_shift_data');
       localStorage.removeItem('simkop_pos_cart');
-      await supabase.auth.signOut();
-      navigate('/login');
+      if (auth) {
+        await auth.logout();
+      }
+      navigate('/login', { replace: true });
     } catch (error) {
       console.error('Gagal logout kasir:', error);
-      navigate('/login');
+      navigate('/login', { replace: true });
     } finally {
       setIsLoggingOut(false);
     }
   };
 
-  useEffect(() => {
-    if (propIsAdmin !== undefined) {
-      setInternalIsAdmin(propIsAdmin);
-      return;
-    }
-    if (userRole) {
-      setInternalIsAdmin(userRole === 'admin');
-      return;
-    }
-
-    let isMounted = true;
-    async function checkAdminRole() {
-      try {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (!user) return;
-        if (user.app_metadata?.role === 'admin') {
-          if (isMounted) setInternalIsAdmin(true);
-          return;
-        }
-        const { data: pengelola } = await supabase
-          .from('pengelola')
-          .select('role')
-          .eq('id', user.id)
-          .single();
-        if (isMounted && pengelola?.role === 'admin') {
-          setInternalIsAdmin(true);
-        }
-      } catch {
-        // ignore
-      }
-    }
-    checkAdminRole();
-    return () => {
-      isMounted = false;
-    };
-  }, [propIsAdmin, userRole, cashierId]);
-
-  const effectiveIsAdmin = propIsAdmin !== undefined ? propIsAdmin : (userRole ? userRole === 'admin' : internalIsAdmin);
+  const effectiveIsAdmin =
+    propIsAdmin !== undefined
+      ? propIsAdmin
+      : userRole
+        ? userRole === 'admin'
+        : auth?.user?.role === 'admin';
 
   if (!isOpen) return null;
 

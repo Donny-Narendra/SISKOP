@@ -23,6 +23,7 @@ node_modules/
 .vitest/
 
 .wrangler/
+.dev.vars
 
 # Local IDE / Gemini configuration
 .gemini/

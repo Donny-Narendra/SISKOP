@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { PanelLeftClose, PanelLeftOpen, X, LogOut, Menu } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import AdminProfileModal from '../admin/AdminProfileModal';
 import Sidebar, {
   saveSidebarScrollTop,
@@ -10,12 +10,20 @@ import Sidebar, {
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const [isProfileModalOpen, setProfileModalOpen] = useState(false);
-  const [user, setUser] = useState<{ email: string; name: string; role: string } | null>(null);
+  const auth = useOptionalAuth();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const navContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const user = auth?.user
+    ? {
+        email: auth.user.email,
+        name: auth.user.full_name || 'Admin SIMKOP',
+        role: auth.user.role,
+      }
+    : null;
 
   const handleNavScroll = (e: React.UIEvent<HTMLDivElement>) => {
     saveSidebarScrollTop(e.currentTarget.scrollTop);
@@ -46,29 +54,11 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  useEffect(() => {
-    const fetchUser = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
-        const { data: profile } = await supabase
-          .from('pengelola')
-          .select('nama, role')
-          .eq('id', user.id)
-          .single();
-        
-        setUser({
-          email: user.email || '',
-          name: profile?.nama || user.user_metadata?.nama || 'Admin SIMKOP',
-          role: profile?.role || 'operator'
-        });
-      }
-    };
-    fetchUser();
-  }, []);
-
   const handleLogout = async () => {
-    await supabase.auth.signOut();
-    navigate('/login');
+    if (auth) {
+      await auth.logout();
+    }
+    navigate('/login', { replace: true });
   };
 
   const initials = user?.name?.split(' ').map((n: string) => n[0]).join('').substring(0, 2).toUpperCase() || 'AD';

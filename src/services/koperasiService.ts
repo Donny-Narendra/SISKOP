@@ -5,6 +5,7 @@ function shouldFallback(e: any): boolean {
 }
 
 import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { fetchAllPaginated } from '../utils/supabasePagination';
 import { normalizeSatker } from '../utils/memberMigrationParser';
 import { insertAuditLog } from './auditService';
@@ -113,82 +114,37 @@ export async function batchUpdateMemberSatker(
     return { updatedCount: 0, errors: [] };
   }
 
-  // Kelompokkan berdasarkan nilai satker ternormalisasi agar jumlah request minimal
-  const grouped = new Map<string, { satker: string | null; ids: string[]; nrps: string[] }>();
-  for (const item of uniqueItems) {
-    const groupKey = item.satker ?? SATKER_NULL_SENTINEL;
-    let bucket = grouped.get(groupKey);
-    if (!bucket) {
-      bucket = { satker: item.satker, ids: [], nrps: [] };
-      grouped.set(groupKey, bucket);
-    }
-    if (item.id) {
-      bucket.ids.push(item.id);
-    } else if (item.nrp) {
-      bucket.nrps.push(item.nrp);
-    }
-  }
-
   const total = uniqueItems.length;
   let processed = 0;
   let updatedCount = 0;
   const errors: string[] = [];
-  const groupSummary: Array<{ satker: string | null; count: number }> = [];
 
-  for (const group of grouped.values()) {
-    let groupSuccessCount = 0;
-
-    const processChunks = async (keys: string[], column: 'id' | 'nrp') => {
-      for (let i = 0; i < keys.length; i += SATKER_CHUNK_SIZE) {
-        const chunk = keys.slice(i, i + SATKER_CHUNK_SIZE);
-        const { data, error } = await supabase
-          .from('anggota')
-          .update({ satker: group.satker })
-          .in(column, chunk)
-          .select('id');
-
-        if (error) {
-          errors.push(
-            `Gagal memperbarui satker "${group.satker ?? '-'}" (${chunk.length} data via ${column}): ${error.message}`
-          );
-        } else {
-          const affected = Array.isArray(data) ? data.length : chunk.length;
-          updatedCount += affected;
-          groupSuccessCount += affected;
-        }
-
-        processed += chunk.length;
-        onProgress?.(Math.min(processed, total), total);
-      }
-    };
-
-    if (group.ids.length > 0) {
-      await processChunks(group.ids, 'id');
-    }
-    if (group.nrps.length > 0) {
-      await processChunks(group.nrps, 'nrp');
-    }
-
-    if (groupSuccessCount > 0) {
-      groupSummary.push({ satker: group.satker, count: groupSuccessCount });
-    }
-  }
-
-  if (updatedCount > 0) {
+  for (let i = 0; i < uniqueItems.length; i += SATKER_CHUNK_SIZE) {
+    const chunk = uniqueItems.slice(i, i + SATKER_CHUNK_SIZE);
     try {
-      await insertAuditLog({
-        table_name: 'anggota',
-        action: 'BATCH_UPDATE_SATKER',
-        record_id: 'batch-satker',
-        new_data: {
-          updatedCount,
-          groups: groupSummary,
-        },
-        notes: `Update massal satker untuk ${updatedCount} anggota`,
+      const res = await apiFetch<{
+        success?: boolean;
+        updatedCount?: number;
+        errors?: string[];
+      }>('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_satker',
+          items: chunk,
+        }),
       });
-    } catch (auditErr) {
-      console.warn('Gagal mencatat audit log update massal satker:', auditErr);
+      updatedCount += Number(res?.updatedCount ?? 0);
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        errors.push(...res.errors);
+      }
+    } catch (err: any) {
+      errors.push(
+        `Gagal memperbarui satker (${chunk.length} data): ${err?.message || 'Kesalahan server'}`
+      );
     }
+
+    processed += chunk.length;
+    onProgress?.(Math.min(processed, total), total);
   }
 
   return { updatedCount, errors };

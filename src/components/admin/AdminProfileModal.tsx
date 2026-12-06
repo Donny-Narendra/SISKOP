@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { supabase } from '../../lib/supabaseClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
+import { resetSystemUserPassword } from '../../services/userService';
 
 interface AdminProfileModalProps {
   isOpen: boolean;
@@ -9,6 +10,7 @@ interface AdminProfileModalProps {
 }
 
 export default function AdminProfileModal({ isOpen, onClose, userEmail, userName }: AdminProfileModalProps) {
+  const auth = useOptionalAuth();
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -41,21 +43,25 @@ export default function AdminProfileModal({ isOpen, onClose, userEmail, userName
     }
 
     setIsLoading(true);
-    // Direct password update
-    const { error } = await supabase.auth.updateUser({
-      password: newPassword
-    });
-
-    if (error) {
-      setMessage({ type: 'error', text: error.message });
-    } else {
-      setMessage({ type: 'success', text: 'Kata sandi berhasil diperbarui.' });
-      setNewPassword('');
-      setConfirmPassword('');
-      // Auto close after 2s
-      setTimeout(() => onClose(), 2000);
+    try {
+      if (!auth?.user?.id) {
+        setMessage({ type: 'error', text: 'Sesi admin tidak ditemukan. Silakan login ulang.' });
+        return;
+      }
+      const res = await resetSystemUserPassword(auth.user.id, newPassword);
+      if (!res.success) {
+        setMessage({ type: 'error', text: res.error || 'Gagal memperbarui kata sandi.' });
+      } else {
+        setMessage({ type: 'success', text: res.message || 'Kata sandi berhasil diperbarui.' });
+        setNewPassword('');
+        setConfirmPassword('');
+        setTimeout(() => onClose(), 2000);
+      }
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'Gagal memperbarui kata sandi.' });
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   const initials = userName.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || 'AD';

@@ -1,0 +1,245 @@
+import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { jsonResponse } from '../../lib/auth';
+import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import type { AppPagesFunction } from '../../lib/types';
+
+interface DepositTypeDbRow {
+  id: string;
+  code: string;
+  name: string;
+  frequency_type: string;
+  default_amount: number;
+  can_be_withdrawn: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function formatDepositType(row: DepositTypeDbRow) {
+  return {
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    frequency_type: row.frequency_type,
+    default_amount: Number(row.default_amount ?? 0),
+    can_be_withdrawn: Number(row.can_be_withdrawn) === 1,
+    is_active: Number(row.is_active) === 1,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+const VALID_FREQUENCIES = new Set(['one_time', 'once', 'monthly', 'yearly', 'voluntary']);
+
+function toFlag(val: unknown, fallback: 0 | 1): 0 | 1 {
+  if (typeof val === 'boolean') return val ? 1 : 0;
+  if (typeof val === 'number') return val === 0 ? 0 : 1;
+  return fallback;
+}
+
+export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+
+  const res = await env.DB.prepare(
+    `SELECT id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
+     FROM deposit_types
+     ORDER BY name ASC`
+  ).all<DepositTypeDbRow>();
+
+  return jsonResponse({ types: (res.results ?? []).map(formatDepositType) }, 200);
+};
+
+export const onRequestPost: AppPagesFunction = async (context) => {
+  const denied = requireAdmin(context);
+  if (denied) return denied;
+
+  const body = await parseJsonBody(context.request);
+  if (!body) {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const rawFreq =
+    typeof body.frequency_type === 'string' ? body.frequency_type.trim().toLowerCase() : 'monthly';
+
+  if (!code || !name) {
+    return jsonResponse({ error: 'Kode dan nama jenis simpanan wajib diisi.' }, 400);
+  }
+  if (!VALID_FREQUENCIES.has(rawFreq)) {
+    return jsonResponse({ error: `frequency_type '${rawFreq}' tidak valid.` }, 400);
+  }
+
+  const existing = await context.env.DB.prepare(
+    'SELECT * FROM deposit_types WHERE UPPER(code) = ? LIMIT 1'
+  )
+    .bind(code)
+    .first<DepositTypeDbRow>();
+
+  if (existing) {
+    return jsonResponse(
+      { success: true, type: formatDepositType(existing), alreadyExists: true },
+      200
+    );
+  }
+
+  const id = crypto.randomUUID();
+  const defaultAmount = toIntRupiah(body.default_amount, 0);
+  const canBeWithdrawn = toFlag(body.can_be_withdrawn, 0);
+  const isActive = toFlag(body.is_active, 1);
+  const nowIso = new Date().toISOString();
+
+  await context.env.DB.prepare(
+    `INSERT INTO deposit_types (
+       id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(id, code, name, rawFreq, defaultAmount, canBeWithdrawn, isActive, nowIso, nowIso)
+    .run();
+
+  const created = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<DepositTypeDbRow>();
+
+  const formatted = created ? formatDepositType(created) : null;
+
+  await writeAuditLog(context.env.DB, {
+    userId: context.data.user!.id,
+    userEmail: context.data.user!.email,
+    performerName: context.data.user!.full_name,
+    tableName: 'deposit_types',
+    recordId: id,
+    action: 'INSERT',
+    newData: formatted,
+    notes: `Penambahan jenis simpanan ${name} (${code})`,
+  });
+
+  return jsonResponse({ success: true, type: formatted }, 201);
+};
+
+async function handleUpdateDepositType(
+  context: Parameters<AppPagesFunction>[0]
+): Promise<Response> {
+  const denied = requireAdmin(context);
+  if (denied) return denied;
+
+  const body = await parseJsonBody(context.request);
+  if (!body) {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const url = new URL(context.request.url);
+  const rawId = body.id ?? url.searchParams.get('id');
+  const id = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!id) {
+    return jsonResponse({ error: 'Parameter id jenis simpanan wajib diisi.' }, 400);
+  }
+
+  const existing = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<DepositTypeDbRow>();
+  if (!existing) {
+    return jsonResponse({ error: 'Jenis simpanan tidak ditemukan.' }, 404);
+  }
+
+  const nextCode =
+    typeof body.code === 'string' && body.code.trim()
+      ? body.code.trim().toUpperCase()
+      : existing.code;
+  const nextName =
+    typeof body.name === 'string' && body.name.trim() ? body.name.trim() : existing.name;
+  const nextFreq =
+    typeof body.frequency_type === 'string' && VALID_FREQUENCIES.has(body.frequency_type.trim().toLowerCase())
+      ? body.frequency_type.trim().toLowerCase()
+      : existing.frequency_type;
+  const nextDefault =
+    body.default_amount !== undefined
+      ? toIntRupiah(body.default_amount, existing.default_amount)
+      : existing.default_amount;
+  const nextCanWithdraw =
+    body.can_be_withdrawn !== undefined
+      ? toFlag(body.can_be_withdrawn, existing.can_be_withdrawn === 1 ? 1 : 0)
+      : existing.can_be_withdrawn;
+  const nextIsActive =
+    body.is_active !== undefined
+      ? toFlag(body.is_active, existing.is_active === 1 ? 1 : 0)
+      : existing.is_active;
+  const nowIso = new Date().toISOString();
+
+  await context.env.DB.prepare(
+    `UPDATE deposit_types
+     SET code = ?, name = ?, frequency_type = ?, default_amount = ?,
+         can_be_withdrawn = ?, is_active = ?, updated_at = ?
+     WHERE id = ?`
+  )
+    .bind(nextCode, nextName, nextFreq, nextDefault, nextCanWithdraw, nextIsActive, nowIso, id)
+    .run();
+
+  const updated = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<DepositTypeDbRow>();
+  const formatted = updated ? formatDepositType(updated) : null;
+
+  await writeAuditLog(context.env.DB, {
+    userId: context.data.user!.id,
+    userEmail: context.data.user!.email,
+    performerName: context.data.user!.full_name,
+    tableName: 'deposit_types',
+    recordId: id,
+    action: 'UPDATE',
+    oldData: formatDepositType(existing),
+    newData: formatted,
+    notes: `Pembaruan jenis simpanan ${nextName} (${nextCode})`,
+  });
+
+  return jsonResponse({ success: true, type: formatted }, 200);
+}
+
+export const onRequestPut: AppPagesFunction = async (context) => {
+  return handleUpdateDepositType(context);
+};
+
+export const onRequestPatch: AppPagesFunction = async (context) => {
+  return handleUpdateDepositType(context);
+};
+
+export const onRequestDelete: AppPagesFunction = async (context) => {
+  const denied = requireAdmin(context);
+  if (denied) return denied;
+
+  const url = new URL(context.request.url);
+  let id = (url.searchParams.get('id') || '').trim();
+  if (!id) {
+    const body = await parseJsonBody(context.request);
+    if (body && typeof body.id === 'string') {
+      id = body.id.trim();
+    }
+  }
+  if (!id) {
+    return jsonResponse({ error: 'Parameter id jenis simpanan wajib diisi.' }, 400);
+  }
+
+  const existing = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
+    .bind(id)
+    .first<DepositTypeDbRow>();
+  if (!existing) {
+    return jsonResponse({ error: 'Jenis simpanan tidak ditemukan.' }, 404);
+  }
+
+  await context.env.DB.prepare('DELETE FROM deposit_types WHERE id = ?').bind(id).run();
+
+  await writeAuditLog(context.env.DB, {
+    userId: context.data.user!.id,
+    userEmail: context.data.user!.email,
+    performerName: context.data.user!.full_name,
+    tableName: 'deposit_types',
+    recordId: id,
+    action: 'DELETE',
+    oldData: formatDepositType(existing),
+    notes: `Penghapusan jenis simpanan ${existing.name} (${existing.code})`,
+  });
+
+  return jsonResponse({ success: true }, 200);
+};
