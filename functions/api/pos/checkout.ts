@@ -1,0 +1,820 @@
+import { writeAuditLog } from '../../lib/audit';
+import { jsonResponse } from '../../lib/auth';
+import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import type { AppPagesFunction } from '../../lib/types';
+
+interface CheckoutItemInput {
+  product_id: string;
+  product_name: string;
+  qty: number;
+  price: number;
+}
+
+interface ProductRow {
+  id: string;
+  sku: string;
+  name: string;
+  buy_price: number;
+  sell_price: number;
+  stock: number;
+  is_active: number;
+}
+
+interface MemberRow {
+  id: string;
+  nrp: string;
+  nama: string;
+  take_home_pay: number;
+  membership_status: string;
+}
+
+const THP_SAFETY_THRESHOLD = 1_500_000;
+
+function isValidYmd(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function formatPosCashFlowDescription(params: {
+  saleNumber: string;
+  memberNrp?: string | null;
+  memberName?: string | null;
+  amount: number;
+}): string {
+  const nrp = String(params.memberNrp || '').trim();
+  const nama = String(params.memberName || '').trim();
+  const hasNrp = nrp !== '' && nrp !== '-';
+  const hasNama = nama !== '' && nama !== '-';
+  const buyerInfo =
+    hasNrp && hasNama
+      ? `${nrp} - ${nama}`
+      : hasNama
+      ? nama
+      : hasNrp
+      ? nrp
+      : 'Pelanggan Umum';
+  const fmtCash = Math.round(params.amount).toLocaleString('id-ID');
+  return `Penjualan Tunai (${params.saleNumber}) — ${buyerInfo} (Rp ${fmtCash})`;
+}
+
+async function generateNextSaleNumber(db: D1Database, txDate: string): Promise<string> {
+  const [yyyy, mm] = txDate.split('-');
+  const prefix = `POS${yyyy.slice(-2)}${mm}-`;
+  const res = await db
+    .prepare('SELECT sale_number FROM sales WHERE sale_number LIKE ?')
+    .bind(`${prefix}%`)
+    .all<{ sale_number: string | null }>();
+
+  let maxSeq = 0;
+  for (const row of res.results ?? []) {
+    const clean = String(row.sale_number || '').trim().toUpperCase();
+    if (clean.startsWith(prefix)) {
+      const tail = clean.slice(prefix.length);
+      if (/^\d+$/.test(tail)) {
+        const num = Number.parseInt(tail, 10);
+        if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+      }
+    }
+  }
+
+  return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+}
+
+function incrementSaleNumber(saleNumber: string, offset = 1): string {
+  const idx = saleNumber.lastIndexOf('-');
+  if (idx === -1) return `${saleNumber}-${offset}`;
+  const prefix = saleNumber.slice(0, idx + 1);
+  const tail = saleNumber.slice(idx + 1);
+  const num = Number.parseInt(tail, 10);
+  if (!Number.isFinite(num)) return `${saleNumber}-${offset}`;
+  return `${prefix}${String(num + offset).padStart(tail.length, '0')}`;
+}
+
+export const onRequestPost: AppPagesFunction = async ({ request, env, data }) => {
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+  if (data.user.role !== 'admin' && !data.user.can_access_pos) {
+    return jsonResponse(
+      { error: 'Forbidden: Anda tidak memiliki akses kasir POS.' },
+      403
+    );
+  }
+
+  const body = await parseJsonBody(request);
+  if (!body) {
+    return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
+  }
+
+  const rawItems = Array.isArray(body.items)
+    ? body.items
+    : Array.isArray(body.cart)
+    ? body.cart
+    : [];
+
+  if (rawItems.length === 0) {
+    return jsonResponse({ error: 'Keranjang belanja tidak boleh kosong.' }, 400);
+  }
+
+  const items: CheckoutItemInput[] = [];
+  const qtyByProduct = new Map<string, number>();
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== 'object') {
+      return jsonResponse({ error: 'Format item keranjang tidak valid.' }, 400);
+    }
+    const obj = raw as Record<string, unknown>;
+    const productId = String(obj.product_id ?? obj.id ?? '').trim();
+    const qty = toIntRupiah(obj.qty ?? obj.quantity, 0);
+    const price = toIntRupiah(obj.price ?? obj.unit_price, -1);
+    const productName = String(obj.product_name ?? obj.name ?? '').trim();
+
+    if (!productId || qty <= 0) {
+      return jsonResponse(
+        { error: 'Setiap item wajib memiliki product_id valid dan qty > 0.' },
+        400
+      );
+    }
+    if (price < 0) {
+      return jsonResponse({ error: 'Harga item tidak boleh negatif.' }, 400);
+    }
+
+    items.push({
+      product_id: productId,
+      product_name: productName,
+      qty,
+      price,
+    });
+    qtyByProduct.set(productId, (qtyByProduct.get(productId) || 0) + qty);
+  }
+
+  const memberId =
+    typeof body.member_id === 'string' && body.member_id.trim()
+      ? body.member_id.trim()
+      : typeof body.memberId === 'string' && body.memberId.trim()
+      ? body.memberId.trim()
+      : null;
+
+  const computedSubtotal = items.reduce((sum, it) => sum + it.qty * it.price, 0);
+  const subtotal =
+    body.subtotal !== undefined
+      ? Math.max(0, toIntRupiah(body.subtotal, computedSubtotal))
+      : computedSubtotal;
+  const discount = Math.max(0, toIntRupiah(body.discount, 0));
+  const totalAmount =
+    body.total_amount !== undefined || body.totalAmount !== undefined
+      ? Math.max(0, toIntRupiah(body.total_amount ?? body.totalAmount, Math.max(0, subtotal - discount)))
+      : Math.max(0, subtotal - discount);
+
+  const paidCash = Math.max(0, toIntRupiah(body.paid_cash ?? body.paidCash, 0));
+  const paidDeposit = Math.max(0, toIntRupiah(body.paid_deposit ?? body.paidDeposit, 0));
+  const paidCredit = Math.max(0, toIntRupiah(body.paid_credit ?? body.paidCredit, 0));
+
+  if (!memberId && (paidDeposit > 0 || paidCredit > 0)) {
+    return jsonResponse(
+      { error: 'Non-anggota hanya diperbolehkan menggunakan metode pembayaran tunai.' },
+      400
+    );
+  }
+
+  if (paidDeposit + paidCredit > totalAmount) {
+    return jsonResponse(
+      { error: 'Pembayaran Simpanan Belanja + Bon Toko melebihi total belanja.' },
+      400
+    );
+  }
+
+  const totalTendered = paidCash + paidDeposit + paidCredit;
+  if (totalTendered < totalAmount) {
+    return jsonResponse(
+      {
+        error: `Nominal pembayaran (Rp ${totalTendered.toLocaleString('id-ID')}) kurang dari total belanja (Rp ${totalAmount.toLocaleString('id-ID')}).`,
+      },
+      400
+    );
+  }
+
+  const change = Math.max(0, totalTendered - totalAmount);
+  const effectivePaidCash = Math.max(0, paidCash - change);
+
+  // Normalize payment_scheme strictly to CHECK ('cash', 'split', 'store_credit')
+  const activeChannelCount = [
+    effectivePaidCash > 0,
+    paidDeposit > 0,
+    paidCredit > 0,
+  ].filter(Boolean).length;
+  const paymentScheme: 'cash' | 'split' | 'store_credit' =
+    paidDeposit > 0 || activeChannelCount > 1
+      ? 'split'
+      : paidCredit > 0
+      ? 'store_credit'
+      : 'cash';
+
+  const rawTxDate = body.transaction_date ?? body.transactionDate;
+  const txDate = isValidYmd(rawTxDate) ? rawTxDate.trim() : getTodayJakartaIso();
+  const [periodYear, periodMonth] = txDate.split('-').map(Number);
+
+  // 1. Pre-validate all products & stock availability
+  const distinctProductIds = Array.from(qtyByProduct.keys());
+  const productMap = new Map<string, ProductRow>();
+  const CHUNK_SIZE = 80;
+  for (let i = 0; i < distinctProductIds.length; i += CHUNK_SIZE) {
+    const slice = distinctProductIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = slice.map(() => '?').join(', ');
+    const prodRes = await env.DB.prepare(
+      `SELECT id, sku, name, buy_price, sell_price, stock, is_active
+       FROM products
+       WHERE id IN (${placeholders})`
+    )
+      .bind(...slice)
+      .all<ProductRow>();
+
+    for (const row of prodRes.results ?? []) {
+      productMap.set(row.id, row);
+    }
+  }
+
+  for (const [productId, neededQty] of qtyByProduct.entries()) {
+    const product = productMap.get(productId);
+    if (!product) {
+      return jsonResponse({ error: `Produk dengan ID ${productId} tidak ditemukan.` }, 404);
+    }
+    const availableStock = Number(product.stock ?? 0);
+    if (availableStock < neededQty) {
+      return jsonResponse(
+        {
+          error: `Stok produk "${product.name}" tidak mencukupi. Tersedia: ${availableStock}, diminta: ${neededQty}.`,
+        },
+        409
+      );
+    }
+  }
+
+  // 2. Pre-validate member if specified
+  let member: MemberRow | null = null;
+  if (memberId) {
+    member = await env.DB.prepare(
+      `SELECT id, nrp, nama, take_home_pay, membership_status
+       FROM anggota
+       WHERE id = ?
+       LIMIT 1`
+    )
+      .bind(memberId)
+      .first<MemberRow>();
+    if (!member) {
+      return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
+    }
+  }
+
+  // 3. Pre-validate Simpanan Belanja balance if paidDeposit > 0
+  let memberDepositAccountId: string | null = null;
+  if (paidDeposit > 0 && memberId) {
+    const belanjaType = await env.DB.prepare(
+      `SELECT id
+       FROM deposit_types
+       WHERE UPPER(code) = 'BELANJA' OR LOWER(name) LIKE '%belanja%'
+       ORDER BY CASE WHEN UPPER(code) = 'BELANJA' THEN 0 ELSE 1 END
+       LIMIT 1`
+    ).first<{ id: string }>();
+
+    if (!belanjaType) {
+      return jsonResponse(
+        { error: 'Jenis Simpanan Belanja belum dikonfigurasi pada sistem.' },
+        409
+      );
+    }
+
+    const depAcc = await env.DB.prepare(
+      `SELECT id, balance
+       FROM member_deposits
+       WHERE member_id = ? AND deposit_type_id = ?
+       LIMIT 1`
+    )
+      .bind(memberId, belanjaType.id)
+      .first<{ id: string; balance: number }>();
+
+    const currentBalance = Number(depAcc?.balance ?? 0);
+    if (!depAcc || currentBalance < paidDeposit) {
+      return jsonResponse(
+        {
+          error: `Saldo Simpanan Belanja tidak mencukupi. Saldo tersedia: Rp ${currentBalance.toLocaleString('id-ID')}, dibutuhkan: Rp ${paidDeposit.toLocaleString('id-ID')}.`,
+        },
+        409
+      );
+    }
+    memberDepositAccountId = depAcc.id;
+  }
+
+  // 4. Pre-validate Store Credit limit & gather active plan takeover data
+  let previousUnpaidBalance = 0;
+  let existingTenor = 1;
+  let hasActivePlanToSupersede = false;
+
+  if (paidCredit > 0 && memberId && member) {
+    const ymPrefix = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
+    const [cicilanRow, rutinRow, activePlanRow, salesCreditRow, paymentsRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT COALESCE(SUM(MAX(0, ls.target_amount - ls.paid_amount)), 0) AS total_due
+         FROM loan_schedules ls
+         JOIN loans l ON l.id = ls.loan_id
+         WHERE l.member_id = ?
+           AND LOWER(l.status) IN ('active', 'approved', 'berjalan', 'disbursed')
+           AND ls.status != 'paid'
+           AND ls.due_date >= ?
+           AND ls.due_date <= ?`
+      )
+        .bind(memberId, `${ymPrefix}-01`, `${ymPrefix}-31`)
+        .first<{ total_due: number }>(),
+      env.DB.prepare(
+        `SELECT COALESCE(SUM(dt.default_amount), 0) AS total_rutin
+         FROM member_deposits md
+         JOIN deposit_types dt ON dt.id = md.deposit_type_id
+         WHERE md.member_id = ? AND md.is_terminated = 0 AND dt.is_active = 1`
+      )
+        .bind(memberId)
+        .first<{ total_rutin: number }>(),
+      env.DB.prepare(
+        `SELECT id, tenor_months
+         FROM store_credit_installment_plans
+         WHERE member_id = ? AND status = 'active'
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+        .bind(memberId)
+        .first<{ id: string; tenor_months: number }>(),
+      env.DB.prepare(
+        `SELECT COALESCE(SUM(paid_credit), 0) AS total_credit
+         FROM sales
+         WHERE member_id = ?
+           AND paid_credit > 0
+           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')`
+      )
+        .bind(memberId)
+        .first<{ total_credit: number }>(),
+      env.DB.prepare(
+        `SELECT COALESCE(SUM(scp.amount), 0) AS total_paid
+         FROM store_credit_payments scp
+         LEFT JOIN sales s ON s.id = scp.sale_id
+         WHERE scp.member_id = ? OR s.member_id = ?`
+      )
+        .bind(memberId, memberId)
+        .first<{ total_paid: number }>(),
+    ]);
+
+    if (activePlanRow) {
+      hasActivePlanToSupersede = true;
+      existingTenor = Math.max(1, Number(activePlanRow.tenor_months ?? 1));
+      const schedUnpaidRow = await env.DB.prepare(
+        `SELECT COALESCE(SUM(MAX(0, target_amount - paid_amount)), 0) AS unpaid_balance
+         FROM store_credit_schedules
+         WHERE plan_id = ?`
+      )
+        .bind(activePlanRow.id)
+        .first<{ unpaid_balance: number }>();
+      previousUnpaidBalance = Math.max(0, Number(schedUnpaidRow?.unpaid_balance ?? 0));
+    } else {
+      const totalCredit = Number(salesCreditRow?.total_credit ?? 0);
+      const totalPaid = Number(paymentsRow?.total_paid ?? 0);
+      previousUnpaidBalance = Math.max(0, totalCredit - totalPaid);
+    }
+
+    const thp = Math.max(0, Number(member.take_home_pay ?? 0));
+    const cicilanBulanIni = Math.max(0, Number(cicilanRow?.total_due ?? 0));
+    const simpananRutin = Math.max(0, Number(rutinRow?.total_rutin ?? 0));
+    const remainingCreditLimit = Math.max(
+      0,
+      thp - (cicilanBulanIni + simpananRutin) - THP_SAFETY_THRESHOLD - previousUnpaidBalance
+    );
+
+    const allowAdminBypass =
+      body.bypass_credit_limit === true && data.user.role === 'admin';
+    if (!allowAdminBypass && paidCredit > remainingCreditLimit) {
+      return jsonResponse(
+        {
+          error: `Nominal bon toko (Rp ${paidCredit.toLocaleString('id-ID')}) melebihi sisa limit kredit THP aman anggota (Rp ${remainingCreditLimit.toLocaleString('id-ID')}).`,
+        },
+        400
+      );
+    }
+  }
+
+  // 5. Resolve active shift
+  const effectiveCashierId =
+    typeof body.cashier_id === 'string' && body.cashier_id.trim() && data.user.role === 'admin'
+      ? body.cashier_id.trim()
+      : data.user.id;
+
+  const requestedShiftId =
+    typeof body.shift_id === 'string' && body.shift_id.trim()
+      ? body.shift_id.trim()
+      : typeof body.shiftId === 'string' && body.shiftId.trim()
+      ? body.shiftId.trim()
+      : null;
+
+  let activeShiftId: string | null = null;
+  if (requestedShiftId) {
+    const shiftRow = await env.DB.prepare(
+      'SELECT id, status FROM cashier_shifts WHERE id = ? LIMIT 1'
+    )
+      .bind(requestedShiftId)
+      .first<{ id: string; status: string }>();
+
+    if (!shiftRow) {
+      return jsonResponse({ error: 'Shift kasir yang dipilih tidak ditemukan.' }, 404);
+    }
+    if (shiftRow.status !== 'open') {
+      return jsonResponse(
+        { error: 'Shift kasir yang dipilih sudah ditutup. Harap buka shift baru.' },
+        409
+      );
+    }
+    activeShiftId = shiftRow.id;
+  } else {
+    const openShift = await env.DB.prepare(
+      `SELECT id
+       FROM cashier_shifts
+       WHERE cashier_id = ? AND status = 'open'
+       ORDER BY opened_at DESC
+       LIMIT 1`
+    )
+      .bind(effectiveCashierId)
+      .first<{ id: string }>();
+    activeShiftId = openShift?.id ?? null;
+  }
+
+  const notes =
+    typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim() : null;
+  const nowIso = new Date().toISOString();
+  const saleId = crypto.randomUUID();
+  let saleNumber = await generateNextSaleNumber(env.DB, txDate);
+
+  const buildBatchStatements = (currentSaleNumber: string): D1PreparedStatement[] => {
+    const stmts: D1PreparedStatement[] = [];
+
+    // A. Optimistic atomic stock deduction (NOT NULL constraint enforces rollback on race)
+    for (const [productId, neededQty] of qtyByProduct.entries()) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE products
+           SET stock = CASE WHEN stock >= ? THEN stock - ? ELSE NULL END,
+               updated_at = ?
+           WHERE id = ?`
+        ).bind(neededQty, neededQty, nowIso, productId)
+      );
+    }
+
+    // B. Optimistic atomic Simpanan Belanja balance deduction
+    if (paidDeposit > 0 && memberDepositAccountId) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE member_deposits
+           SET balance = CASE WHEN balance >= ? THEN balance - ? ELSE NULL END,
+               updated_at = ?
+           WHERE id = ?`
+        ).bind(paidDeposit, paidDeposit, nowIso, memberDepositAccountId)
+      );
+    }
+
+    // C. Insert sales header
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO sales (
+           id, sale_number, member_id, cashier_id, shift_id,
+           subtotal, discount, total_amount,
+           paid_cash, paid_deposit, paid_credit,
+           payment_scheme, sale_status,
+           transaction_date, period_year, period_month, notes, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`
+      ).bind(
+        saleId,
+        currentSaleNumber,
+        memberId,
+        effectiveCashierId,
+        activeShiftId,
+        subtotal,
+        discount,
+        totalAmount,
+        effectivePaidCash,
+        paidDeposit,
+        paidCredit,
+        paymentScheme,
+        txDate,
+        periodYear,
+        periodMonth,
+        notes,
+        nowIso
+      )
+    );
+
+    // D. Insert sale_items & stock_movements
+    for (const item of items) {
+      const prod = productMap.get(item.product_id)!;
+      const officialBuyPrice = Math.max(0, Number(prod.buy_price ?? 0));
+      const itemName = item.product_name || prod.name;
+      const itemSubtotal = item.qty * item.price;
+
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO sale_items (
+             id, sale_id, product_id, product_name, qty, price, buy_price, subtotal, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          saleId,
+          item.product_id,
+          itemName,
+          item.qty,
+          item.price,
+          officialBuyPrice,
+          itemSubtotal,
+          nowIso
+        )
+      );
+
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO stock_movements (
+             id, product_id, movement_type, qty_in, qty_out, unit_cost,
+             reference_id, reference_no, transaction_date, notes, created_by, created_at
+           ) VALUES (?, ?, 'sale', 0, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          item.product_id,
+          item.qty,
+          officialBuyPrice,
+          saleId,
+          currentSaleNumber,
+          txDate,
+          `Penjualan Kasir POS (${currentSaleNumber})`,
+          effectiveCashierId,
+          nowIso
+        )
+      );
+    }
+
+    // E. Cash flow & shift accumulator when effectivePaidCash > 0
+    if (effectivePaidCash > 0) {
+      const cfDesc = formatPosCashFlowDescription({
+        saleNumber: currentSaleNumber,
+        memberNrp: member?.nrp ?? null,
+        memberName: member?.nama ?? null,
+        amount: effectivePaidCash,
+      });
+
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO cash_flow (
+             id, direction, amount, category, reference_id, description,
+             transaction_date, created_by, created_at
+           ) VALUES (?, 'in', ?, 'Penjualan POS', ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          effectivePaidCash,
+          saleId,
+          cfDesc,
+          txDate,
+          effectiveCashierId,
+          nowIso
+        )
+      );
+
+      if (activeShiftId) {
+        stmts.push(
+          env.DB.prepare(
+            `UPDATE cashier_shifts
+             SET cash_sales = cash_sales + ?,
+                 expected_cash = initial_cash + cash_sales + ?
+             WHERE id = ? AND status = 'open'`
+          ).bind(effectivePaidCash, effectivePaidCash, activeShiftId)
+        );
+      }
+    }
+
+    // F. Deposit withdrawal transaction when paidDeposit > 0
+    if (paidDeposit > 0 && memberDepositAccountId) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO deposit_transactions (
+             id, member_deposit_id, amount, transaction_type,
+             for_month, for_year, period_month, period_year,
+             transaction_date, payment_method, reference_no, reference_id,
+             description, notes, created_by, created_at
+           ) VALUES (?, ?, ?, 'withdrawal', ?, ?, ?, ?, ?, 'potong_simpanan_belanja', ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          memberDepositAccountId,
+          paidDeposit,
+          periodMonth,
+          periodYear,
+          periodMonth,
+          periodYear,
+          txDate,
+          currentSaleNumber,
+          saleId,
+          `Belanja Kasir POS (${currentSaleNumber})`,
+          'Transaksi belanja toko kasir',
+          effectiveCashierId,
+          nowIso
+        )
+      );
+    }
+
+    // G. Store credit installment plan & monthly schedules when paidCredit > 0
+    if (paidCredit > 0 && memberId) {
+      if (hasActivePlanToSupersede) {
+        stmts.push(
+          env.DB.prepare(
+            `UPDATE store_credit_installment_plans
+             SET status = 'superseded', updated_at = ?
+             WHERE member_id = ? AND status = 'active'`
+          ).bind(nowIso, memberId)
+        );
+      }
+
+      const tenorMonths = Math.max(
+        1,
+        toIntRupiah(
+          body.store_credit_tenor ?? body.storeCreditTenor,
+          existingTenor || 1
+        )
+      );
+      const totalConsolidatedDebt = previousUnpaidBalance + paidCredit;
+      const monthlyInstallment = Math.round(totalConsolidatedDebt / tenorMonths);
+      const planId = crypto.randomUUID();
+
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO store_credit_installment_plans (
+             id, member_id, latest_sale_id, previous_unpaid_balance,
+             new_credit_amount, total_consolidated_debt, tenor_months,
+             monthly_installment, status, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
+        ).bind(
+          planId,
+          memberId,
+          saleId,
+          previousUnpaidBalance,
+          paidCredit,
+          totalConsolidatedDebt,
+          tenorMonths,
+          monthlyInstallment,
+          effectiveCashierId,
+          nowIso,
+          nowIso
+        )
+      );
+
+      const [, , baseDay] = txDate.split('-').map(Number);
+      const baseMonth0 = periodMonth - 1;
+      for (let period = 1; period <= tenorMonths; period++) {
+        const isLast = period === tenorMonths;
+        const targetAmount = isLast
+          ? totalConsolidatedDebt - monthlyInstallment * (tenorMonths - 1)
+          : monthlyInstallment;
+
+        const targetMonthOffset = baseMonth0 + period;
+        const dueYear = periodYear + Math.floor(targetMonthOffset / 12);
+        const dueMonth0 = ((targetMonthOffset % 12) + 12) % 12;
+        const dueMonth = dueMonth0 + 1;
+        const maxDayInMonth = new Date(Date.UTC(dueYear, dueMonth, 0)).getUTCDate();
+        const clampedDay = Math.min(baseDay || 1, maxDayInMonth);
+        const dueDate = `${dueYear}-${String(dueMonth).padStart(2, '0')}-${String(
+          clampedDay
+        ).padStart(2, '0')}`;
+
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO store_credit_schedules (
+               id, plan_id, member_id, period_number,
+               due_year, due_month, due_date,
+               target_amount, paid_amount, status, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'unpaid', ?)`
+          ).bind(
+            crypto.randomUUID(),
+            planId,
+            memberId,
+            period,
+            dueYear,
+            dueMonth,
+            dueDate,
+            targetAmount,
+            nowIso
+          )
+        );
+      }
+    }
+
+    return stmts;
+  };
+
+  let executed = false;
+  let lastErrorMsg = '';
+  const stockCheckCount = qtyByProduct.size;
+  const hasDepositUpdate = paidDeposit > 0 && Boolean(memberDepositAccountId);
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const statements = buildBatchStatements(saleNumber);
+    try {
+      const results = await env.DB.batch(statements);
+
+      for (let i = 0; i < stockCheckCount; i++) {
+        if (Number(results[i]?.meta?.changes ?? 0) === 0) {
+          return jsonResponse(
+            { error: 'Salah satu produk tidak ditemukan saat checkout.' },
+            404
+          );
+        }
+      }
+      if (hasDepositUpdate && Number(results[stockCheckCount]?.meta?.changes ?? 0) === 0) {
+        return jsonResponse(
+          { error: 'Rekening Simpanan Belanja anggota tidak ditemukan saat checkout.' },
+          404
+        );
+      }
+
+      executed = true;
+      break;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastErrorMsg = msg;
+
+      if (msg.includes('NOT NULL constraint failed: products.stock')) {
+        return jsonResponse(
+          { error: 'Stok produk tidak mencukupi (konflik transaksi bersamaan).' },
+          409
+        );
+      }
+      if (msg.includes('NOT NULL constraint failed: member_deposits.balance')) {
+        return jsonResponse(
+          { error: 'Saldo Simpanan Belanja tidak mencukupi (konflik transaksi bersamaan).' },
+          409
+        );
+      }
+      if (msg.includes('UNIQUE constraint failed: sales.sale_number') && attempt < 3) {
+        saleNumber = incrementSaleNumber(saleNumber, 1);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!executed) {
+    return jsonResponse(
+      { error: lastErrorMsg || 'Gagal memproses transaksi kasir.' },
+      409
+    );
+  }
+
+  await writeAuditLog(env.DB, {
+    userId: data.user.id,
+    userEmail: data.user.email,
+    performerName: data.user.full_name,
+    tableName: 'sales',
+    recordId: saleId,
+    action: 'POS_CHECKOUT',
+    newData: {
+      sale_number: saleNumber,
+      member_id: memberId,
+      shift_id: activeShiftId,
+      total_amount: totalAmount,
+      paid_cash: effectivePaidCash,
+      paid_deposit: paidDeposit,
+      paid_credit: paidCredit,
+      payment_scheme: paymentScheme,
+      transaction_date: txDate,
+    },
+    notes: `Checkout POS ${saleNumber}: Total Rp ${totalAmount.toLocaleString('id-ID')} (${paymentScheme})`,
+  });
+
+  return jsonResponse(
+    {
+      success: true,
+      sale_id: saleId,
+      saleId,
+      sale_number: saleNumber,
+      saleNumber,
+      transaction_date: txDate,
+      period_year: periodYear,
+      period_month: periodMonth,
+      subtotal,
+      discount,
+      total_amount: totalAmount,
+      paid_cash: effectivePaidCash,
+      paid_deposit: paidDeposit,
+      paid_credit: paidCredit,
+      change,
+      payment_scheme: paymentScheme,
+      shift_id: activeShiftId,
+    },
+    201
+  );
+};
