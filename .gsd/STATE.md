@@ -1,10 +1,13 @@
 ## Current Position
-- **Phase**: 104 (Fase 4 Wave 5: Dashboard, Laporan Keuangan Terpadu, Tutup Bulan Berjenjang, & Tutup Buku RAT ke Cloudflare D1)
-- **Task**: Wave 2 (`104-2-PLAN.md`) complete (3/3 tasks verified & committed)
-- **Status**: Phase 104 complete — ready for Phase 5 domain cutover
+- **Phase**: 104 (completed)
+- **Task**: All tasks complete
+- **Status**: Verified
 
 ## Last Session Summary
-Phase 104 Wave 2 (`104-2-PLAN.md`) executed and empirically verified:
+Phase 104 (*Fase 4 Wave 5: Migrasi Dashboard, Laporan Keuangan Terpadu, Tutup Bulan Berjenjang (Roll-Forward & Cascade Refresh), dan Tutup Buku RAT ke Cloudflare Pages Functions + D1*) executed and independently verified (`PASS`, `10/10` must-haves, `0` failures — `.gsd/phases/104/VERIFICATION.md`):
+- **Wave 1 (`104-1-PLAN.md`, commits `e5c7a2b1`, `2a3659ca`, `6491d365`)**:
+  - Migrasi `migrations/0005_year_end_schema_alignment.sql` + 8 endpoint D1 (`functions/api/dashboard.ts`, `functions/api/reports/financial.ts`, `functions/api/monthly-closing/{index,preview,save}.ts`, `functions/api/year-end/{index,preview,close}.ts`).
+- **Wave 2 (`104-2-PLAN.md`, commits `e34d9bd8`, `c0937a3e`, `c3b75296`)**:
 - **Wave 5 Frontend Migration (`apiFetch` -> D1)**:
   - `src/services/dashboardService.ts` (`getDashboardOverview`, `getDashboardStats`, `fetchDashboardMetrics`)
   - `src/services/backupService.ts` (`GET /api/dashboard?action=backup`)
