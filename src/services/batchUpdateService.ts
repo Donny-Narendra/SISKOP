@@ -1,5 +1,4 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
 import { apiFetch } from '../lib/apiClient';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import {
@@ -279,6 +278,27 @@ export function buildSavingsTemplateRows(
   return rows;
 }
 
+function matchesDueDatePeriod(dueDate: unknown, month: number, year: number): boolean {
+  if (!dueDate) return false;
+  const raw = String(dueDate).trim();
+  const match = raw.match(/^(\d{4})-(\d{1,2})/);
+  if (match) {
+    return Number(match[1]) === year && Number(match[2]) === month;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return false;
+  return d.getMonth() + 1 === month && d.getFullYear() === year;
+}
+
+function normalizeCanonicalDepositAlias(code?: string | null): string {
+  const upper = String(code || '').trim().toUpperCase();
+  if (upper === 'SP' || upper === 'POKOK') return 'POKOK';
+  if (upper === 'SW' || upper === 'WAJIB') return 'WAJIB';
+  if (upper === 'SB' || upper === 'BELANJA') return 'BELANJA';
+  if (upper === 'SL' || upper === 'SHR' || upper === 'LEBARAN') return 'LEBARAN';
+  return upper;
+}
+
 /**
  * Menghasilkan workbook template batch update simpanan bulanan lengkap dengan baris pokok kondisional.
  */
@@ -300,47 +320,37 @@ export const generateSavingsBatchTemplate = async (
     { header: 'Jumlah Bayar', key: 'jumlah_bayar', width: 20 },
   ];
 
-  let members: MemberBatchItem[] = [];
-  const { data: membersData, error: mErr } = await supabase
-    .from('anggota')
-    .select('id, nrp, nama, bank_account_number, jumlah_simpanan_pokok')
-    .eq('status', 'aktif');
-
-  if (mErr) {
-    const { data: fallbackMembers, error: fbErr } = await supabase
-      .from('anggota')
-      .select('id, nrp, nama, bank_account_number')
-      .eq('status', 'aktif');
-    if (fbErr) {
-      console.error("Error fetching anggota:", fbErr);
-    }
-    members = (fallbackMembers || []) as MemberBatchItem[];
-  } else {
-    members = (membersData || []) as MemberBatchItem[];
-  }
-
-  const { data: deposits, error: dErr } = await supabase
-    .from('member_deposits')
-    .select('id, member_id, deposit_type_id, deposit_types(id, code, name, default_amount, frequency_type)');
-
-  const { data: depositTypes, error: dtErr } = await supabase
-    .from('deposit_types')
-    .select('id, code, name, default_amount, frequency_type');
-
-  const { data: txs, error: tErr } = await supabase
-    .from('deposit_transactions')
-    .select('id, member_deposit_id, amount, transaction_type, for_month, for_year')
-    .eq('for_month', month)
-    .eq('for_year', year);
-
-  if (dErr || tErr || dtErr) {
-    console.error("Error fetching savings batch template data:", { dErr, tErr, dtErr });
-  }
-
-  const [rateTiers, memberLebaranRates] = await Promise.all([
+  const [membersRes, depositsRes, rateTiers, memberLebaranRates] = await Promise.all([
+    apiFetch<{ members?: MemberBatchItem[] }>('/api/members?status=aktif', { method: 'GET' }).catch(
+      (err) => {
+        console.error('Error fetching anggota:', err);
+        return { members: [] as MemberBatchItem[] };
+      }
+    ),
+    apiFetch<{
+      accounts?: MemberDepositItem[];
+      transactions?: Array<DepositTransactionItem & { period_month?: number | null; period_year?: number | null }>;
+      types?: DepositTypeItem[];
+    }>('/api/deposits?view=all', { method: 'GET' }).catch((err) => {
+      console.error('Error fetching savings batch template data:', err);
+      return { accounts: [], transactions: [], types: [] };
+    }),
     getRateTiers(undefined, false).catch(() => []),
     getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
   ]);
+
+  const members: MemberBatchItem[] = Array.isArray(membersRes?.members) ? membersRes.members : [];
+  const deposits: MemberDepositItem[] = Array.isArray(depositsRes?.accounts)
+    ? depositsRes.accounts
+    : [];
+  const depositTypes: DepositTypeItem[] = Array.isArray(depositsRes?.types) ? depositsRes.types : [];
+  const allTxs = Array.isArray(depositsRes?.transactions) ? depositsRes.transactions : [];
+
+  const txs = allTxs.filter((tx) => {
+    const txMonth = Number(tx.for_month ?? tx.period_month ?? 0);
+    const txYear = Number(tx.for_year ?? tx.period_year ?? 0);
+    return txMonth === month && txYear === year;
+  });
 
   const { getRateForPeriod } = buildSavingsRateResolver(rateTiers, depositTypes || [], memberLebaranRates);
 
@@ -357,32 +367,21 @@ export const generateSavingsBatchTemplate = async (
   }
 
   // Ambil riwayat setoran pokok dari semua rekening simpanan pokok anggota
-  const pokokDepositIds = (deposits || [])
-    .filter(d => {
-      const dt = Array.isArray(d.deposit_types) ? d.deposit_types[0] : d.deposit_types;
-      if (isPokokDepositType(dt)) return true;
-      if (d.deposit_type_id && depositTypes) {
-        const match = depositTypes.find(t => t.id === d.deposit_type_id);
-        return isPokokDepositType(match);
-      }
-      return false;
-    })
-    .map(d => d.id);
+  const pokokDepositIdSet = new Set(
+    (deposits || [])
+      .filter((d) => {
+        const dt = Array.isArray(d.deposit_types) ? d.deposit_types[0] : d.deposit_types;
+        if (isPokokDepositType(dt)) return true;
+        if (d.deposit_type_id && depositTypes) {
+          const match = depositTypes.find((t) => t.id === d.deposit_type_id);
+          return isPokokDepositType(match);
+        }
+        return false;
+      })
+      .map((d) => d.id)
+  );
 
-  const allPokokTxs: any[] = [];
-  if (pokokDepositIds.length > 0) {
-    const chunkSize = 200;
-    for (let i = 0; i < pokokDepositIds.length; i += chunkSize) {
-      const chunk = pokokDepositIds.slice(i, i + chunkSize);
-      const { data: pData } = await supabase
-        .from('deposit_transactions')
-        .select('id, member_deposit_id, amount, transaction_type')
-        .in('member_deposit_id', chunk);
-      if (pData) {
-        allPokokTxs.push(...pData);
-      }
-    }
-  }
+  const allPokokTxs = allTxs.filter((tx) => pokokDepositIdSet.has(tx.member_deposit_id));
 
   const rows = buildSavingsTemplateRows(
     members || [],
@@ -424,41 +423,61 @@ export const downloadBatchTemplate = async (type: 'savings' | 'loans', month: nu
       { header: 'Jumlah Bayar', key: 'jumlah_bayar', width: 20 },
     ];
 
-    const { data: activeLoans, error: lErr } = await supabase
-      .from('loans')
-      .select('id, amount, status, anggota(nrp, nama, bank_account_number), loan_schedules(*)')
-      .in('status', ['approved', 'active']);
-    
-    if (activeLoans) {
-        activeLoans.forEach(loan => {
-            const member = (loan.anggota as any);
-            if (member) {
-              const schedules = loan.loan_schedules || [];
-              // Find the schedule for the requested month/year
-              const currentSchedule = schedules.find((s: any) => {
-                  if (!s.due_date) return false;
-                  const d = new Date(s.due_date);
-                  return (d.getMonth() + 1) === month && d.getFullYear() === year;
-              });
-              
-              const target = currentSchedule ? currentSchedule.target_amount : 0;
-              const paid = currentSchedule ? currentSchedule.paid_amount : 0;
-              
-              worksheet.addRow({
-                  nrp: member.nrp,
-                  nama: member.nama,
-                  nomor_rekening: member.bank_account_number || '-',
-                  loan_number: loan.id,
-                  bulan: month,
-                  tahun: year,
-                  target_angsuran: target,
-                  telah_dibayar: paid,
-                  jumlah_bayar: target > paid ? target - paid : 0
-              });
+    try {
+      const loansRes = await apiFetch<{ loans?: any[] }>('/api/loans?status=ACTIVE', {
+        method: 'GET',
+      });
+      const activeLoans = Array.isArray(loansRes?.loans) ? loansRes.loans : [];
+
+      const loanDetails: Array<{ loan: any; schedules: any[] }> = [];
+      for (let i = 0; i < activeLoans.length; i += 10) {
+        const chunk = activeLoans.slice(i, i + 10);
+        const fetched = await Promise.all(
+          chunk.map(async (loan) => {
+            try {
+              const detailRes = await apiFetch<{ loan?: any; schedules?: any[] }>(
+                `/api/loans/${encodeURIComponent(loan.id)}`,
+                { method: 'GET' }
+              );
+              const detailLoan = detailRes?.loan ?? loan;
+              const schedules = Array.isArray(detailRes?.schedules)
+                ? detailRes.schedules
+                : Array.isArray(detailLoan?.loan_schedules)
+                  ? detailLoan.loan_schedules
+                  : [];
+              return { loan: detailLoan, schedules };
+            } catch {
+              return { loan, schedules: [] as any[] };
             }
+          })
+        );
+        loanDetails.push(...fetched);
+      }
+
+      for (const { loan, schedules } of loanDetails) {
+        const member = loan.anggota;
+        if (!member) continue;
+
+        const currentSchedule = schedules.find((s: any) =>
+          matchesDueDatePeriod(s?.due_date, month, year)
+        );
+        const target = currentSchedule ? Number(currentSchedule.target_amount ?? 0) : 0;
+        const paid = currentSchedule ? Number(currentSchedule.paid_amount ?? 0) : 0;
+
+        worksheet.addRow({
+          nrp: member.nrp,
+          nama: member.nama,
+          nomor_rekening: member.bank_account_number || '-',
+          loan_number: loan.id,
+          bulan: month,
+          tahun: year,
+          target_angsuran: target,
+          telah_dibayar: paid,
+          jumlah_bayar: target > paid ? target - paid : 0,
         });
-    } else {
-        console.error("Error fetching loans data:", lErr);
+      }
+    } catch (lErr) {
+      console.error('Error fetching loans data:', lErr);
     }
   }
 
@@ -497,21 +516,28 @@ export const parseBatchUpdateFile = async (file: File, type: 'savings' | 'loans'
     };
 
     if (type === 'savings') {
-        const nrpList: string[] = [];
-        worksheet.eachRow((row, rowNumber) => {
-            if (rowNumber === 1) return; // skip header
-            const nrp = getVal(row, 1);
-            if (nrp) nrpList.push(nrp);
-        });
+        const [membersRes, accountsRes] = await Promise.all([
+            apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' }),
+            apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', { method: 'GET' }),
+        ]);
 
-        // Pre-fetch member deposits for matching
-        const { data: members } = await supabase
-            .from('anggota')
-            .select('id, nrp, nama, member_deposits(id, deposit_type_id, deposit_types(id, code, name))')
-            .in('nrp', nrpList);
-        const memberMap = new Map();
-        if (members) {
-            members.forEach(m => memberMap.set(m.nrp, m));
+        const accountsByMemberId = new Map<string, any[]>();
+        for (const acc of accountsRes?.accounts || []) {
+            if (!acc?.member_id) continue;
+            const list = accountsByMemberId.get(acc.member_id) || [];
+            list.push(acc);
+            accountsByMemberId.set(acc.member_id, list);
+        }
+
+        const memberMap = new Map<string, any>();
+        for (const m of membersRes?.members || []) {
+            if (!m?.nrp) continue;
+            const existingDeps = Array.isArray(m.member_deposits) ? m.member_deposits : [];
+            const fetchedDeps = accountsByMemberId.get(m.id) || [];
+            memberMap.set(String(m.nrp).trim(), {
+                ...m,
+                member_deposits: fetchedDeps.length > 0 ? fetchedDeps : existingDeps,
+            });
         }
 
         worksheet.eachRow((row, rowNumber) => {
@@ -525,6 +551,7 @@ export const parseBatchUpdateFile = async (file: File, type: 'savings' | 'loans'
             const nominal_baru = parseFloat(nominalBaruStr.replace(/[^0-9.-]+/g, '')) || 0;
             const nominal_lama = parseFloat(nominalLamaStr.replace(/[^0-9.-]+/g, '')) || 0;
             const kode_simpanan = getVal(row, 6).trim().toUpperCase();
+            const canonicalKode = normalizeCanonicalDepositAlias(kode_simpanan);
 
             const m = memberMap.get(nrp);
             let status: 'READY' | 'MISMATCH' | 'ERROR' = 'READY';
@@ -540,7 +567,8 @@ export const parseBatchUpdateFile = async (file: File, type: 'savings' | 'loans'
                     if (isPokok) {
                         return isPokokDepositType(dt);
                     }
-                    return (dt?.code || '').toUpperCase() === kode_simpanan;
+                    const dtCode = (dt?.code || '').toUpperCase();
+                    return dtCode === kode_simpanan || normalizeCanonicalDepositAlias(dtCode) === canonicalKode;
                 });
 
                 if (dep) {
@@ -662,55 +690,84 @@ export const executeBatchUpdate = async (
             message: `Update massal simpanan berhasil diproses (${recurringRows.length} simpanan rutin, ${pokokRows.length} simpanan pokok).`
         };
     } else {
-        // Loans
-        const loanIds = validRows.map(r => r.ref_id).filter(Boolean);
-        const { data: schedules } = await supabase.from('loan_schedules').select('*').in('loan_id', loanIds);
-        
-        let processedLoans = 0;
-        if (schedules) {
-            for (const r of validRows) {
-                const sched = schedules.find(s => {
-                    if (s.loan_id !== r.ref_id) return false;
-                    if (!s.due_date) return false;
-                    const d = new Date(s.due_date);
-                    return (d.getMonth() + 1) === month && d.getFullYear() === year;
-                });
-                
-                if (sched) {
-                    const delta = r.nominal_baru - sched.paid_amount;
-                    if (delta === 0) continue;
+        // Loans via Cloudflare D1 /api/loans/:id + /api/loans/repayments
+        const uniqueLoanIds = Array.from(
+            new Set(validRows.map((r) => String(r.ref_id || '').trim()).filter(Boolean))
+        );
 
-                    const newPaid = r.nominal_baru;
-                    const newStatus = newPaid >= sched.target_amount ? 'paid' : 'partial';
-                    
-                    // Update schedule
-                    await supabase.from('loan_schedules').update({ paid_amount: newPaid, status: newStatus }).eq('id', sched.id);
-                    
-                    // Insert repayment
-                    const batchRepayPayload: Record<string, any> = {
-                        loan_id: sched.loan_id,
+        const schedulesByLoanId = new Map<string, any[]>();
+        for (let i = 0; i < uniqueLoanIds.length; i += 10) {
+            const chunk = uniqueLoanIds.slice(i, i + 10);
+            await Promise.all(
+                chunk.map(async (loanId) => {
+                    const detailRes = await apiFetch<{ loan?: any; schedules?: any[] }>(
+                        `/api/loans/${encodeURIComponent(loanId)}`,
+                        { method: 'GET' }
+                    );
+                    const schedules = Array.isArray(detailRes?.schedules)
+                        ? detailRes.schedules
+                        : Array.isArray(detailRes?.loan?.loan_schedules)
+                          ? detailRes.loan.loan_schedules
+                          : [];
+                    schedulesByLoanId.set(loanId, schedules);
+                })
+            );
+        }
+
+        const effectiveTxDate = getEffectivePeriodDateIso(year, month);
+        let processedLoans = 0;
+
+        for (const r of validRows) {
+            const loanId = String(r.ref_id || '').trim();
+            if (!loanId) continue;
+
+            const schedules = schedulesByLoanId.get(loanId) || [];
+            const sched = schedules.find((s) => matchesDueDatePeriod(s?.due_date, month, year));
+            if (!sched) continue;
+
+            const currentPaid = Number(sched.paid_amount ?? 0);
+            const delta = r.nominal_baru - currentPaid;
+            if (delta === 0) continue;
+
+            if (delta > 0) {
+                await apiFetch('/api/loans/repayments', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        action: 'pay',
+                        loan_id: sched.loan_id || loanId,
                         schedule_id: sched.id,
                         amount_paid: delta,
                         payment_method: 'batch_transfer',
-                        period_year: year,
-                        period_month: month,
-                        transaction_date: getEffectivePeriodDateIso(year, month),
-                        notes: `Batch Update Correction ${month}/${year}`
-                    };
-                    const { error: batchRepayErr } = await supabase.from('loan_repayments').insert(batchRepayPayload);
-                    if (batchRepayErr) {
-                        const {
-                            period_year: _py,
-                            period_month: _pm,
-                            transaction_date: _td,
-                            ...legacyBatchRepay
-                        } = batchRepayPayload;
-                        await supabase.from('loan_repayments').insert(legacyBatchRepay);
-                    }
-                    processedLoans++;
+                        transaction_date: effectiveTxDate,
+                        notes: `Batch Update Correction ${month}/${year}`,
+                    }),
+                });
+            } else {
+                await apiFetch('/api/loans/repayments', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        action: 'cancel_payment',
+                        schedule_id: sched.id,
+                    }),
+                });
+                if (r.nominal_baru > 0) {
+                    await apiFetch('/api/loans/repayments', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            action: 'pay',
+                            loan_id: sched.loan_id || loanId,
+                            schedule_id: sched.id,
+                            amount_paid: r.nominal_baru,
+                            payment_method: 'batch_transfer',
+                            transaction_date: effectiveTxDate,
+                            notes: `Batch Update Correction ${month}/${year}`,
+                        }),
+                    });
                 }
             }
+            processedLoans++;
         }
+
         return {
             success: true,
             totalProcessed: processedLoans,

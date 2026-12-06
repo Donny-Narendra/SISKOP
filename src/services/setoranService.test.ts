@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
+import { getNextCompactRegister } from '../utils/receiptGenerator';
 
 interface MockTables {
   anggota: any[];
@@ -10,8 +11,6 @@ interface MockTables {
   loans: any[];
   loan_schedules: any[];
   loan_repayments: any[];
-  loan_installments: any[];
-  monthly_loan_commitments: any[];
   cash_flow: any[];
   system_settings: any[];
   koperasi_profile: any[];
@@ -19,12 +18,18 @@ interface MockTables {
 
 const insertedLog: { table: string; payload: any }[] = [];
 const updatedLog: { table: string; payload: any; filters: Record<string, any> }[] = [];
+const depositBatchCalls: any[] = [];
+const loanRepaymentCalls: any[] = [];
+let directCashFlowPostCount = 0;
 
 let tables: MockTables;
 
 function resetTables(overrides: Partial<MockTables> = {}) {
   insertedLog.length = 0;
   updatedLog.length = 0;
+  depositBatchCalls.length = 0;
+  loanRepaymentCalls.length = 0;
+  directCashFlowPostCount = 0;
   tables = {
     anggota: [
       {
@@ -163,8 +168,6 @@ function resetTables(overrides: Partial<MockTables> = {}) {
       },
     ],
     loan_repayments: [],
-    loan_installments: [],
-    monthly_loan_commitments: [],
     cash_flow: [],
     system_settings: [
       { setting_key: 'initial_savings_effective_date', setting_value: '2026-10-01' },
@@ -184,146 +187,226 @@ function resetTables(overrides: Partial<MockTables> = {}) {
   };
 }
 
-function createQueryBuilder(tableName: keyof MockTables) {
-  let op: 'select' | 'insert' | 'update' = 'select';
-  let writePayload: any = null;
-  const eqFilters: Record<string, any> = {};
-  const neqFilters: Record<string, any> = {};
-  const inFilters: Record<string, any[]> = {};
-  let orderByCol: string | null = null;
-  let orderAsc = true;
-  let rangeStart: number | null = null;
-  let rangeEnd: number | null = null;
-  let singleMode: 'none' | 'single' | 'maybeSingle' = 'none';
+function installApiFetchRouter() {
+  vi.mocked(apiFetch).mockImplementation(async (rawUrl: string, options?: RequestInit) => {
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const pathname = parsedUrl.pathname;
+    const method = (options?.method || 'GET').toUpperCase();
+    const body =
+      typeof options?.body === 'string' && options.body ? JSON.parse(options.body) : null;
 
-  const applyFilters = (rows: any[]) => {
-    let filtered = rows.filter((row) => {
-      for (const [k, v] of Object.entries(eqFilters)) {
-        if (row[k] !== v) return false;
+    if (pathname.startsWith('/api/members/') && method === 'GET') {
+      const memberId = decodeURIComponent(pathname.slice('/api/members/'.length));
+      const member = tables.anggota.find((m) => m.id === memberId) || null;
+      if (!member) {
+        throw new Error('Data anggota tidak ditemukan');
       }
-      for (const [k, v] of Object.entries(neqFilters)) {
-        if (row[k] === v) return false;
-      }
-      for (const [k, arr] of Object.entries(inFilters)) {
-        if (!arr.includes(row[k])) return false;
-      }
-      return true;
-    });
-
-    if (orderByCol) {
-      const col = orderByCol;
-      filtered = [...filtered].sort((a, b) => {
-        if (a[col] < b[col]) return orderAsc ? -1 : 1;
-        if (a[col] > b[col]) return orderAsc ? 1 : -1;
-        return 0;
-      });
+      return { member, deposits: tables.member_deposits.filter((d) => d.member_id === memberId) };
     }
 
-    if (rangeStart !== null && rangeEnd !== null) {
-      filtered = filtered.slice(rangeStart, rangeEnd + 1);
+    if (pathname === '/api/members' && method === 'GET') {
+      return { members: tables.anggota };
     }
 
-    return filtered;
-  };
+    if (pathname === '/api/deposits/types' && method === 'GET') {
+      return { types: tables.deposit_types };
+    }
 
-  const execute = async () => {
-    const tableRows = tables[tableName] as any[];
+    if (pathname === '/api/deposits' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const accounts = memberId
+        ? tables.member_deposits.filter((a) => a.member_id === memberId)
+        : tables.member_deposits;
+      const accountIds = new Set(accounts.map((a) => a.id));
+      const transactions = memberId
+        ? tables.deposit_transactions.filter((t) => accountIds.has(t.member_deposit_id))
+        : tables.deposit_transactions;
+      return {
+        accounts,
+        transactions,
+        types: tables.deposit_types,
+      };
+    }
 
-    if (op === 'insert') {
-      const rowsToInsert = Array.isArray(writePayload) ? writePayload : [writePayload];
-      const inserted = rowsToInsert.map((r, i) => ({
-        id: r.id || `${tableName}-${tableRows.length + i + 1}`,
-        ...r,
-      }));
-      tableRows.push(...inserted);
-      for (const item of inserted) {
-        insertedLog.push({ table: tableName, payload: item });
+    if (pathname === '/api/deposits/rates' && method === 'GET') {
+      return {
+        tiers: tables.savings_rate_tiers,
+        memberRates: [],
+      };
+    }
+
+    if (pathname === '/api/system-settings' && method === 'GET') {
+      const key = parsedUrl.searchParams.get('key') || '';
+      const matched = tables.system_settings.find(
+        (s) => (s.key ?? s.setting_key) === key
+      );
+      const val = matched ? (matched.value ?? matched.setting_value ?? null) : null;
+      return { key, value: val, setting: matched ? { key, value: val } : null };
+    }
+
+    if (pathname === '/api/loans' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const statusParam = (parsedUrl.searchParams.get('status') || '').toUpperCase();
+      let loans = [...tables.loans];
+      if (memberId) {
+        loans = loans.filter((l) => l.member_id === memberId);
       }
-      if (singleMode === 'single' || singleMode === 'maybeSingle') {
-        return { data: inserted[0] || null, error: null };
+      if (statusParam === 'ACTIVE') {
+        loans = loans.filter((l) =>
+          ['active', 'approved', 'berjalan', 'disbursed'].includes(
+            String(l.status || '').toLowerCase()
+          )
+        );
       }
-      return { data: inserted, error: null };
+      return { loans };
     }
 
-    if (op === 'update') {
-      const matched = applyFilters(tableRows);
-      for (const row of matched) {
-        Object.assign(row, writePayload);
+    if (pathname.startsWith('/api/loans/') && pathname !== '/api/loans/repayments' && method === 'GET') {
+      const loanId = decodeURIComponent(pathname.slice('/api/loans/'.length));
+      const loan = tables.loans.find((l) => l.id === loanId) || null;
+      const schedules = tables.loan_schedules
+        .filter((s) => s.loan_id === loanId)
+        .sort((a, b) => Number(a.period_number || 0) - Number(b.period_number || 0));
+      const repayments = tables.loan_repayments.filter((r) => r.loan_id === loanId);
+      return { loan, schedules, repayments };
+    }
+
+    if (pathname === '/api/registers/next' && method === 'GET') {
+      const prefix = (parsedUrl.searchParams.get('prefix') || 'KS') as any;
+      const dateParam = parsedUrl.searchParams.get('date') || undefined;
+      const existing = tables.deposit_transactions.map((t) => t.reference_no);
+      return { code: getNextCompactRegister(prefix, existing, dateParam) };
+    }
+
+    if (pathname === '/api/deposits/transactions' && method === 'POST') {
+      depositBatchCalls.push(body);
+      const entries: any[] = Array.isArray(body?.items) ? body.items : [body];
+      const createdTxs: any[] = [];
+      for (const entry of entries) {
+        let accountId = entry.member_deposit_id;
+        if (!accountId && entry.member_id && entry.deposit_type_id) {
+          let acc = tables.member_deposits.find(
+            (a) => a.member_id === entry.member_id && a.deposit_type_id === entry.deposit_type_id
+          );
+          if (!acc) {
+            acc = {
+              id: `md-auto-${tables.member_deposits.length + 1}`,
+              member_id: entry.member_id,
+              deposit_type_id: entry.deposit_type_id,
+              balance: 0,
+            };
+            tables.member_deposits.push(acc);
+          }
+          accountId = acc.id;
+        }
+
+        const txId = `deposit_transactions-${tables.deposit_transactions.length + 1}`;
+        const txRow = {
+          id: txId,
+          ...entry,
+          member_deposit_id: accountId,
+          created_by: entry.created_by ?? 'cashier-1',
+        };
+        tables.deposit_transactions.push(txRow);
+        createdTxs.push(txRow);
+        insertedLog.push({ table: 'deposit_transactions', payload: txRow });
+
+        const acc = tables.member_deposits.find((a) => a.id === accountId);
+        if (acc) {
+          acc.balance = Number(acc.balance || 0) + Number(entry.amount || 0);
+        }
+
+        if (body?.record_cash_flow !== false && entry.record_cash_flow !== false) {
+          const cfRow = {
+            id: `cf-${tables.cash_flow.length + 1}`,
+            direction: 'in',
+            amount: Number(entry.amount || 0),
+            category: entry.category || 'SIMPANAN',
+            reference_id: txId,
+            description: entry.cash_flow_description || entry.description,
+            transaction_date: entry.transaction_date,
+          };
+          tables.cash_flow.push(cfRow);
+          insertedLog.push({ table: 'cash_flow', payload: cfRow });
+        }
       }
-      updatedLog.push({ table: tableName, payload: writePayload, filters: { ...eqFilters } });
-      return { data: matched, error: null };
+      return { success: true, transactions: createdTxs };
     }
 
-    const result = applyFilters(tableRows);
-    if (singleMode === 'single') {
-      if (result.length === 0) {
-        return { data: null, error: { message: 'Row not found' } };
+    if (pathname === '/api/loans/repayments' && method === 'POST') {
+      loanRepaymentCalls.push(body);
+      const loan = tables.loans.find((l) => l.id === body.loan_id);
+      const sched = tables.loan_schedules.find((s) => s.id === body.schedule_id);
+      const amountPaid = Number(body.amount_paid || 0);
+
+      if (sched) {
+        const targetAmt = Number(sched.target_amount ?? sched.total_amount ?? 0);
+        sched.paid_amount = Number(sched.paid_amount || 0) + amountPaid;
+        sched.status = sched.paid_amount >= targetAmt ? 'paid' : 'partial';
+        updatedLog.push({
+          table: 'loan_schedules',
+          payload: { paid_amount: sched.paid_amount, status: sched.status },
+          filters: { id: sched.id },
+        });
       }
-      return { data: result[0], error: null };
-    }
-    if (singleMode === 'maybeSingle') {
-      return { data: result[0] || null, error: null };
-    }
-    return { data: result, error: null };
-  };
 
-  const builder: any = {
-    select: () => builder,
-    insert: (payload: any) => {
-      op = 'insert';
-      writePayload = payload;
-      return builder;
-    },
-    update: (payload: any) => {
-      op = 'update';
-      writePayload = payload;
-      return builder;
-    },
-    eq: (col: string, val: any) => {
-      eqFilters[col] = val;
-      return builder;
-    },
-    neq: (col: string, val: any) => {
-      neqFilters[col] = val;
-      return builder;
-    },
-    in: (col: string, vals: any[]) => {
-      inFilters[col] = vals;
-      return builder;
-    },
-    order: (col: string, opts?: { ascending?: boolean }) => {
-      orderByCol = col;
-      orderAsc = opts?.ascending !== false;
-      return builder;
-    },
-    range: (start: number, end: number) => {
-      rangeStart = start;
-      rangeEnd = end;
-      return builder;
-    },
-    single: () => {
-      singleMode = 'single';
-      return builder;
-    },
-    maybeSingle: () => {
-      singleMode = 'maybeSingle';
-      return builder;
-    },
-    then: (resolve: any, reject: any) => execute().then(resolve, reject),
-  };
+      const dueDateStr = String(sched?.due_date || body.transaction_date || '');
+      const ymMatch = dueDateStr.match(/^(\d{4})-(\d{1,2})/);
+      const periodYear = ymMatch ? Number(ymMatch[1]) : null;
+      const periodMonth = ymMatch ? Number(ymMatch[2]) : null;
+      const repId = `loan_repayments-${tables.loan_repayments.length + 1}`;
+      const repRow = {
+        id: repId,
+        loan_id: body.loan_id,
+        schedule_id: body.schedule_id,
+        amount_paid: amountPaid,
+        payment_method: body.payment_method || 'tunai',
+        receipt_number: body.receipt_number || null,
+        period_year: periodYear,
+        period_month: periodMonth,
+        transaction_date: body.transaction_date,
+        notes: body.notes || null,
+      };
+      tables.loan_repayments.push(repRow);
+      insertedLog.push({ table: 'loan_repayments', payload: repRow });
 
-  return builder;
+      if (loan) {
+        const allScheds = tables.loan_schedules.filter((s) => s.loan_id === loan.id);
+        const allPaid = allScheds.length > 0 && allScheds.every((s) => s.status === 'paid');
+        loan.sisa_pinjaman = allPaid
+          ? 0
+          : Math.max(0, Number(loan.sisa_pinjaman || 0) - amountPaid);
+        loan.status = allPaid ? 'paid' : 'active';
+      }
+
+      if (body.record_cash_flow !== false) {
+        const cfRow = {
+          id: `cf-${tables.cash_flow.length + 1}`,
+          direction: 'in',
+          amount: amountPaid,
+          category: 'loan_repayment',
+          reference_id: repId,
+          description: `Angsuran Pinjaman — ${body.notes || ''}`,
+          transaction_date: body.transaction_date,
+        };
+        tables.cash_flow.push(cfRow);
+        insertedLog.push({ table: 'cash_flow', payload: cfRow });
+      }
+
+      return { success: true, repaymentId: repId };
+    }
+
+    if (pathname === '/api/cash-flow' && method === 'POST') {
+      directCashFlowPostCount += 1;
+      return { success: true };
+    }
+
+    throw new Error(`Unhandled mocked apiFetch: ${method} ${rawUrl}`);
+  });
 }
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: (tableName: keyof MockTables) => createQueryBuilder(tableName),
-    auth: {
-      getUser: vi.fn(async () => ({
-        data: { user: { id: 'cashier-1', email: 'kasir@simkop.id' } },
-      })),
-    },
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 vi.mock('./depositManagementService', () => ({
@@ -364,6 +447,8 @@ import {
 describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
   beforeEach(() => {
     resetTables();
+    vi.clearAllMocks();
+    installApiFetchRouter();
   });
 
   it('aggregates post-cut-off arrears (Oct 2026) and current period (Nov 2026) accurately despite Nov created_at', async () => {
@@ -439,7 +524,8 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     expect(receipt.totalPaid).toBe(250000);
     expect(receipt.koperasiProfile.nama_koperasi).toBe('PRIMKOPPOL RESOR KUPANG');
 
-    // Should split across 2 rows: Oct 2026 (150k) first, then Nov 2026 (100k)
+    // Should split across 2 rows: Oct 2026 (150k) first, then Nov 2026 (100k) via POST /api/deposits/transactions
+    expect(depositBatchCalls).toHaveLength(1);
     const txInserts = insertedLog.filter((l) => l.table === 'deposit_transactions');
     expect(txInserts).toHaveLength(2);
 
@@ -479,13 +565,13 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       remainingAfter: 100000,
     });
 
+    expect(directCashFlowPostCount).toBe(0);
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
     expect(cashFlowInserts).toHaveLength(2);
     expect(cashFlowInserts[0].payload).toMatchObject({
       direction: 'in',
       amount: 150000,
       category: 'SETORAN_ANGGOTA',
-      reference_id: receipt.receiptNo,
       transaction_date: '2026-10-31',
     });
     expect(cashFlowInserts[0].payload.description).toBe(
@@ -495,7 +581,6 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       direction: 'in',
       amount: 100000,
       category: 'SETORAN_ANGGOTA',
-      reference_id: receipt.receiptNo,
       transaction_date: '2026-11-30',
     });
     expect(cashFlowInserts[1].payload.description).toBe(
@@ -564,23 +649,23 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     expect(cashFlowInserts[0].payload).toMatchObject({
       amount: 1000000,
       transaction_date: '2026-10-31',
-      description: `Setoran Anggota (Angsuran Pinjaman) — Budi Santoso (88010023) - Tunai [${receipt.receiptNo}]`,
+      category: 'loan_repayment',
     });
     expect(cashFlowInserts[1].payload).toMatchObject({
       amount: 300000,
       transaction_date: '2026-11-30',
-      description: `Setoran Anggota (Angsuran Pinjaman) — Budi Santoso (88010023) - Tunai [${receipt.receiptNo}]`,
+      category: 'loan_repayment',
     });
+    expect(directCashFlowPostCount).toBe(0);
   });
 
-  it('orders unique paid deposit type components canonically (Pokok, Wajib, Belanja, Lebaran) in cash_flow.description', async () => {
+  it('embeds canonical Setoran Anggota cash_flow_description per paid deposit type and omits zero-amount items without duplicate cash_flow POSTs', async () => {
     const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
     const pokok = summary.items.find((i) => i.code === 'POKOK')!;
     const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
     const belanja = summary.items.find((i) => i.code === 'BELANJA')!;
     const lebaran = summary.items.find((i) => i.code === 'LEBARAN')!;
 
-    // Submit out of order (Lebaran, Belanja, Wajib) to verify canonical ordering
     const receipt1 = await processMemberPayment({
       member: summary.member,
       items: [
@@ -595,15 +680,17 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       selectedMonth: 11,
     });
 
-    const cf1Nov = insertedLog.filter((l) => l.table === 'cash_flow').find(
-      (l) => l.payload.transaction_date === '2026-11-30'
-    )!;
-    expect(cf1Nov.payload.description).toBe(
-      `Setoran Anggota (Wajib, Belanja, Lebaran) — Budi Santoso (88010023) - Tunai [${receipt1.receiptNo}]`
-    );
+    expect(directCashFlowPostCount).toBe(0);
+    const cf1Nov = insertedLog.filter((l) => l.table === 'cash_flow' && l.payload.transaction_date === '2026-11-30');
+    expect(cf1Nov.map((c) => c.payload.description)).toEqual([
+      `Setoran Anggota (Lebaran) — Budi Santoso (88010023) - Tunai [${receipt1.receiptNo}]`,
+      `Setoran Anggota (Belanja) — Budi Santoso (88010023) - Tunai [${receipt1.receiptNo}]`,
+      `Setoran Anggota (Wajib) — Budi Santoso (88010023) - Tunai [${receipt1.receiptNo}]`,
+    ]);
 
-    // Reset and submit all four types in reverse order
+    // Reset and submit all four types plus a zero payAmount Pokok duplicate
     resetTables();
+    installApiFetchRouter();
     const summary2 = await calculateMemberCumulativeBills('mem-1', 2026, 11);
     const receipt2 = await processMemberPayment({
       member: summary2.member,
@@ -621,12 +708,18 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       selectedMonth: 11,
     });
 
-    const cf2Nov = insertedLog.filter((l) => l.table === 'cash_flow').find(
-      (l) => l.payload.transaction_date === '2026-11-30'
-    )!;
-    expect(cf2Nov.payload.description).toBe(
-      `Setoran Anggota (Pokok, Wajib, Belanja, Lebaran) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`
-    );
+    expect(directCashFlowPostCount).toBe(0);
+    const txInserts2 = insertedLog.filter((l) => l.table === 'deposit_transactions');
+    expect(txInserts2).toHaveLength(5); // Lebaran Nov + Belanja Nov + Wajib (Okt arrears + Nov partial) + Pokok
+    expect(txInserts2.filter((t) => t.payload.transaction_date === '2026-11-30')).toHaveLength(4);
+    expect(txInserts2.filter((t) => t.payload.deposit_type_code === 'POKOK')).toHaveLength(1);
+    const cf2Nov = insertedLog.filter((l) => l.table === 'cash_flow' && l.payload.transaction_date === '2026-11-30');
+    expect(cf2Nov.map((c) => c.payload.description)).toEqual([
+      `Setoran Anggota (Lebaran) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`,
+      `Setoran Anggota (Belanja) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`,
+      `Setoran Anggota (Wajib) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`,
+      `Setoran Anggota (Pokok) — Budi Santoso (88010023) - Transfer Bank [${receipt2.receiptNo}]`,
+    ]);
   });
 
   it('rejects empty/zero payment amounts cleanly', async () => {
@@ -657,56 +750,36 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     expect(wajibItem!.unpaidMonths.some((m) => m.year === 2026 && m.month === 12)).toBe(false);
   });
 
-  it('falls back cleanly to UUID reference_id when Postgres cash_flow.reference_id rejects non-UUID receipt string (22P02)', async () => {
+  it('sends atomic batch deposit payload with SETORAN_ANGGOTA category to /api/deposits/transactions without duplicate /api/cash-flow POSTs', async () => {
     const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
     const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
 
-    const spy = vi.spyOn(supabase, 'from').mockImplementation((table: any) => {
-      if (table === 'cash_flow') {
-        const baseBuilder = createQueryBuilder('cash_flow');
-        const origInsert = baseBuilder.insert;
-        baseBuilder.insert = (payload: any) => {
-          if (
-            payload &&
-            typeof payload.reference_id === 'string' &&
-            /^(?:KW-|KS\d{4}-)/.test(payload.reference_id)
-          ) {
-            return {
-              then: (resolve: any, reject: any) =>
-                Promise.resolve({
-                  data: null,
-                  error: {
-                    code: '22P02',
-                    message: `invalid input syntax for type uuid: "${payload.reference_id}"`,
-                  },
-                }).then(resolve, reject),
-            };
-          }
-          return origInsert(payload);
-        };
-        return baseBuilder;
-      }
-      return createQueryBuilder(table as keyof MockTables);
+    const receipt = await processMemberPayment({
+      member: summary.member,
+      items: [{ item: wajib, payAmount: 150000 }],
+      paymentMethod: 'tunai',
+      cashierId: 'cashier-1',
+      cashierName: 'Siti Kasir',
+      selectedYear: 2026,
+      selectedMonth: 11,
     });
 
-    try {
-      const receipt = await processMemberPayment({
-        member: summary.member,
-        items: [{ item: wajib, payAmount: 150000 }],
-        paymentMethod: 'tunai',
-        cashierId: 'cashier-1',
-        cashierName: 'Siti Kasir',
-        selectedYear: 2026,
-        selectedMonth: 11,
-      });
+    expect(directCashFlowPostCount).toBe(0);
+    expect(depositBatchCalls).toHaveLength(1);
+    expect(depositBatchCalls[0].items[0]).toMatchObject({
+      member_deposit_id: 'md-wajib',
+      member_id: 'mem-1',
+      deposit_type_code: 'WAJIB',
+      amount: 150000,
+      category: 'SETORAN_ANGGOTA',
+      reference_no: receipt.receiptNo,
+    });
+    expect(depositBatchCalls[0].items[0].cash_flow_description).toContain(`[${receipt.receiptNo}]`);
 
-      const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
-      expect(cashFlowInserts).toHaveLength(1);
-      expect(cashFlowInserts[0].payload.reference_id).toBe('deposit_transactions-5');
-      expect(cashFlowInserts[0].payload.description).toContain(`[${receipt.receiptNo}]`);
-    } finally {
-      spy.mockRestore();
-    }
+    const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
+    expect(cashFlowInserts).toHaveLength(1);
+    expect(cashFlowInserts[0].payload.reference_id).toBe('deposit_transactions-5');
+    expect(cashFlowInserts[0].payload.description).toContain(`[${receipt.receiptNo}]`);
   });
 
   it('resolves 2026-01-01 fiscal cut-off from system_settings without clamping to 2026-03-01 and surfaces Jan & Feb 2026 arrears', async () => {
@@ -884,8 +957,10 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     }
 
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
-    expect(cashFlowInserts).toHaveLength(1);
+    expect(cashFlowInserts).toHaveLength(2);
     expect(cashFlowInserts[0].payload.description).toContain('Potong Gaji');
+    expect(cashFlowInserts[0].payload.category).toBe('SETORAN_ANGGOTA');
+    expect(cashFlowInserts[1].payload.category).toBe('loan_repayment');
   });
 
   it('stamps Jan 2026 effective transaction_date (2026-01-31) on deposit_transactions and cash_flow for single-period Jan 2026 payment', async () => {
@@ -931,12 +1006,12 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
     }
 
     const cashFlowInserts = insertedLog.filter((l) => l.table === 'cash_flow');
-    expect(cashFlowInserts).toHaveLength(1);
-    expect(cashFlowInserts[0].payload).toMatchObject({
-      direction: 'in',
-      amount: 450000,
-      transaction_date: '2026-01-31',
-    });
+    expect(cashFlowInserts).toHaveLength(3);
+    expect(cashFlowInserts.reduce((s, c) => s + c.payload.amount, 0)).toBe(450000);
+    for (const cf of cashFlowInserts) {
+      expect(cf.payload.direction).toBe('in');
+      expect(cf.payload.transaction_date).toBe('2026-01-31');
+    }
   });
 
   it('splits multi-month Jan 2026 + Feb 2026 savings payment into 2026-01-31 and 2026-02-28 cash_flow entries', async () => {
