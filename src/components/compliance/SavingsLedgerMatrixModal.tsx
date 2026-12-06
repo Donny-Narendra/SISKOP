@@ -14,7 +14,7 @@ import {
   Loader2,
   Sparkles
 } from 'lucide-react';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   getRateTiers,
@@ -499,15 +499,14 @@ export default function SavingsLedgerMatrixModal({
           setMemberLebaranRates(personalRates);
         }
 
-        // 2. Jika joinDate belum ada, ambil dari tabel anggota
+        // 2. Jika joinDate belum ada, ambil dari /api/members/:id
         let effectiveJoin = joinDate;
         if (!effectiveJoin && memberId) {
           try {
-            const { data: memberRecord } = await supabase
-              .from('anggota')
-              .select('created_at, tgl_awal_anggota')
-              .eq('id', memberId)
-              .single();
+            const memResp = await apiFetch<{
+              member?: { created_at?: string | null; tgl_awal_anggota?: string | null } | null;
+            }>(`/api/members/${encodeURIComponent(memberId)}`, { method: 'GET' });
+            const memberRecord = memResp?.member;
             if (memberRecord) {
               effectiveJoin = memberRecord.tgl_awal_anggota || memberRecord.created_at;
               if (isMounted) setResolvedJoinDate(effectiveJoin);
@@ -517,46 +516,52 @@ export default function SavingsLedgerMatrixModal({
           }
         }
 
-        // 3. Ambil data deposit types untuk mapping id
-        const { data: dTypes } = await supabase
-          .from('deposit_types')
-          .select('id, name, code, default_amount, is_active');
-        setDepositTypes(dTypes || []);
-        const dtList = dTypes || [];
-        const findDtId = (keywords: string[], fallbackCode: string) => {
-          const match = dtList.find((dt: any) => {
-            const c = (dt.code || '').toUpperCase();
-            const n = (dt.name || '').toLowerCase();
-            return keywords.some(k => c === k.toUpperCase() || n.includes(k.toLowerCase()));
+        // 3. Ambil data deposit types dari /api/deposits/types
+        let dTypes: DepositTypeRateRef[] = [];
+        try {
+          const typesResp = await apiFetch<{ types?: DepositTypeRateRef[] }>(
+            '/api/deposits/types',
+            { method: 'GET' }
+          );
+          dTypes = Array.isArray(typesResp?.types) ? typesResp.types : [];
+        } catch (err) {
+          console.warn('Gagal memuat deposit_types:', err);
+        }
+
+        // 4. Ambil member_deposits beserta deposit_transactions dari D1 (/api/deposits?view=all&member_id=...)
+        let memberDepositsData: any[] = [];
+        try {
+          const depResp = await apiFetch<{
+            accounts?: any[];
+            transactions?: any[];
+            types?: DepositTypeRateRef[];
+          }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`, {
+            method: 'GET',
           });
-          return match?.id || fallbackCode;
-        };
-
-        const wajibTypeId = findDtId(['WAJIB', 'SW'], 'wajib');
-        const belanjaTypeId = findDtId(['BELANJA', 'SB'], 'belanja');
-        const lebaranTypeId = findDtId(['LEBARAN', 'SL', 'HARI RAYA'], 'lebaran');
-
-        // 4. Ambil member_deposits beserta deposit_transactions
-        const { data: memberDepositsData, error: mdError } = await supabase
-          .from('member_deposits')
-          .select(`
-            id,
-            deposit_type_id,
-            deposit_types ( id, name, code ),
-            deposit_transactions (
-              id,
-              amount,
-              for_month,
-              for_year,
-              transaction_type,
-              description,
-              created_at
-            )
-          `)
-          .eq('member_id', memberId);
-
-        if (mdError) {
+          if (dTypes.length === 0 && Array.isArray(depResp?.types) && depResp.types.length > 0) {
+            dTypes = depResp.types;
+          }
+          const accounts = Array.isArray(depResp?.accounts) ? depResp.accounts : [];
+          const transactions = Array.isArray(depResp?.transactions) ? depResp.transactions : [];
+          const txByAccountId = new Map<string, any[]>();
+          for (const tx of transactions) {
+            if (!tx?.member_deposit_id) continue;
+            const list = txByAccountId.get(tx.member_deposit_id) || [];
+            list.push(tx);
+            txByAccountId.set(tx.member_deposit_id, list);
+          }
+          memberDepositsData = accounts.map((acc: any) => ({
+            ...acc,
+            deposit_transactions: Array.isArray(acc.deposit_transactions)
+              ? acc.deposit_transactions
+              : txByAccountId.get(acc.id) || [],
+          }));
+        } catch (mdError) {
           console.warn('Gagal memuat member_deposits:', mdError);
+        }
+
+        if (isMounted) {
+          setDepositTypes(dTypes);
         }
 
         const map: Record<string, string> = {};

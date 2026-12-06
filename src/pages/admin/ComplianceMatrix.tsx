@@ -50,7 +50,7 @@ import SavingsLedgerMatrixModal from '../../components/compliance/SavingsLedgerM
 import SavingsMatrixImportModal from '../../components/compliance/SavingsMatrixImportModal';
 import PelunasanPokokModal from '../../components/compliance/PelunasanPokokModal';
 import { exportSavingsMatrixExcel, DepositTypeKey } from '../../utils/savingsMatrixExporter';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { formatCurrency } from '../../utils/formatCurrency';
 import {
   bulkCheckAllUpToCurrentMonth,
@@ -59,6 +59,7 @@ import {
 } from '../../services/savingsMatrixService';
 import {
   formatMatrixDepositCashFlowDescription,
+  getEffectivePeriodDateIso,
   isOpeningOrMigrationDepositDescription
 } from '../../utils/depositCashFlowFormat';
 import {
@@ -661,16 +662,6 @@ export function buildBulkCheckPlan(params: {
   };
 }
 
-function isBulkPostgrestColumnError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    err?.code === 'PGRST204' ||
-    err?.code === '42703' ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
-  );
-}
-
 export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
   plan: BulkCheckPlanSummary;
   selectedYear: number;
@@ -713,19 +704,24 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       return emptyRes;
     }
 
-    // 1. Ambil master jenis simpanan (WAJIB, BELANJA, LEBARAN)
-    const { data: depTypesData, error: depTypesErr } = await supabase
-      .from('deposit_types')
-      .select('id, code, name, default_amount');
-    if (depTypesErr) {
-      throw new Error(depTypesErr.message || 'Gagal memuat daftar jenis simpanan');
-    }
+    // 1. Ambil master jenis simpanan, rekening member_deposits, dan mutasi eksisting dari D1
+    const depositsResp = await apiFetch<{
+      types?: any[];
+      accounts?: any[];
+      transactions?: any[];
+    }>('/api/deposits?view=all', { method: 'GET' });
+
+    const depTypesData = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
+    const allAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+    const allTransactions = Array.isArray(depositsResp?.transactions)
+      ? depositsResp.transactions
+      : [];
 
     const depositTypeByCode = new Map<
       'WAJIB' | 'BELANJA' | 'LEBARAN',
       { id: string; name: string }
     >();
-    for (const dt of depTypesData || []) {
+    for (const dt of depTypesData) {
       const code = resolveDepositTypeCode(dt);
       if (code && dt?.id && !depositTypeByCode.has(code)) {
         depositTypeByCode.set(code, {
@@ -735,106 +731,56 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       }
     }
 
-    // 2. Ambil rekening member_deposits yang sudah ada
-    const uniqueMemberIds = Array.from(new Set(plan.items.map((i) => i.memberId)));
+    // 2. Petakan rekening member_deposits yang sudah ada untuk anggota terdampak
+    const uniqueMemberIds = new Set(plan.items.map((i) => i.memberId));
     const memberDepositMap = new Map<string, string>();
-    const QUERY_CHUNK = 200;
+    const involvedMemberDepositIds = new Set<string>();
 
-    for (let i = 0; i < uniqueMemberIds.length; i += QUERY_CHUNK) {
-      const memberChunk = uniqueMemberIds.slice(i, i + QUERY_CHUNK);
-      const { data: mdRows, error: mdErr } = await supabase
-        .from('member_deposits')
-        .select('id, member_id, deposit_type_id')
-        .in('member_id', memberChunk);
-      if (mdErr) {
-        throw new Error(mdErr.message || 'Gagal memuat rekening simpanan anggota');
-      }
-      for (const md of mdRows || []) {
-        if (md?.id && md?.member_id && md?.deposit_type_id) {
-          memberDepositMap.set(`${md.member_id}|${md.deposit_type_id}`, String(md.id));
-        }
+    for (const md of allAccounts) {
+      if (md?.id && md?.member_id && md?.deposit_type_id && uniqueMemberIds.has(md.member_id)) {
+        memberDepositMap.set(`${md.member_id}|${md.deposit_type_id}`, String(md.id));
+        involvedMemberDepositIds.add(String(md.id));
       }
     }
 
-    // 3. Buat rekening member_deposits yang belum ada secara batch
-    const missingAccountKeys = new Set<string>();
-    const missingAccountsPayload: Array<{
-      member_id: string;
-      deposit_type_id: string;
-      is_terminated: boolean;
-    }> = [];
-
-    for (const item of plan.items) {
-      const dtInfo = depositTypeByCode.get(item.depositTypeCode);
-      if (!dtInfo) continue;
-      const key = `${item.memberId}|${dtInfo.id}`;
-      if (!memberDepositMap.has(key) && !missingAccountKeys.has(key)) {
-        missingAccountKeys.add(key);
-        missingAccountsPayload.push({
-          member_id: item.memberId,
-          deposit_type_id: dtInfo.id,
-          is_terminated: false,
-        });
-      }
-    }
-
-    const INSERT_CHUNK = 100;
-    for (let i = 0; i < missingAccountsPayload.length; i += INSERT_CHUNK) {
-      const chunk = missingAccountsPayload.slice(i, i + INSERT_CHUNK);
-      const { data: createdMds, error: createMdErr } = await supabase
-        .from('member_deposits')
-        .insert(chunk)
-        .select('id, member_id, deposit_type_id');
-      if (createMdErr) {
-        throw new Error(createMdErr.message || 'Gagal membuat rekening simpanan baru');
-      }
-      for (const md of createdMds || []) {
-        if (md?.id && md?.member_id && md?.deposit_type_id) {
-          memberDepositMap.set(`${md.member_id}|${md.deposit_type_id}`, String(md.id));
-        }
-      }
-    }
-
-    // 4. Guard idempotensi sisi server — jangan pernah menyentuh Saldo Awal Cut-Off
-    const involvedMemberDepositIds = Array.from(new Set(memberDepositMap.values()));
+    // 3. Guard idempotensi sisi server — jangan pernah menyentuh Saldo Awal Cut-Off
+    const targetMonthSet = new Set(targetMonths);
     const existingPeriodSums = new Map<string, number>();
 
-    for (let i = 0; i < involvedMemberDepositIds.length; i += QUERY_CHUNK) {
-      const mdChunk = involvedMemberDepositIds.slice(i, i + QUERY_CHUNK);
-      const { data: existingTxs, error: existingTxErr } = await supabase
-        .from('deposit_transactions')
-        .select('id, member_deposit_id, for_year, for_month, amount, transaction_type, description')
-        .in('member_deposit_id', mdChunk)
-        .eq('for_year', selectedYear)
-        .in('for_month', targetMonths)
-        .eq('transaction_type', 'deposit');
-      if (existingTxErr) {
-        throw new Error(existingTxErr.message || 'Gagal memverifikasi mutasi simpanan eksisting');
+    for (const tx of allTransactions) {
+      if (!tx?.member_deposit_id || !involvedMemberDepositIds.has(String(tx.member_deposit_id))) {
+        continue;
       }
-
-      for (const tx of existingTxs || []) {
-        if (isOpeningOrMigrationDepositDescription(tx.description)) continue;
-        const fy = Number(tx.for_year || 0);
-        const fm = Number(tx.for_month || 0);
-        if (!tx.member_deposit_id || fy <= 0 || fm <= 0) continue;
-        const periodKey = `${tx.member_deposit_id}|${fy}|${fm}`;
-        existingPeriodSums.set(
-          periodKey,
-          (existingPeriodSums.get(periodKey) || 0) + Number(tx.amount || 0)
-        );
+      if (String(tx.transaction_type || '').trim().toLowerCase() !== 'deposit') {
+        continue;
       }
+      if (isOpeningOrMigrationDepositDescription(tx.description)) {
+        continue;
+      }
+      const fy = Number(tx.for_year ?? tx.period_year ?? 0);
+      const fm = Number(tx.for_month ?? tx.period_month ?? 0);
+      if (fy !== selectedYear || !targetMonthSet.has(fm)) {
+        continue;
+      }
+      const periodKey = `${tx.member_deposit_id}|${fy}|${fm}`;
+      existingPeriodSums.set(
+        periodKey,
+        (existingPeriodSums.get(periodKey) || 0) + Number(tx.amount || 0)
+      );
     }
 
     interface ResolvedInsertItem {
       memberId: string;
       memberNrp: string;
       memberName: string;
-      memberDepositId: string;
+      memberDepositId?: string;
+      depositTypeId: string;
       depositTypeCode: 'WAJIB' | 'BELANJA' | 'LEBARAN';
       depositTypeName: string;
       month: number;
       year: number;
       amount: number;
+      createdAtIso?: string;
     }
 
     const rowsToInsert: ResolvedInsertItem[] = [];
@@ -847,12 +793,10 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
         continue;
       }
       const memberDepositId = memberDepositMap.get(`${item.memberId}|${dtInfo.id}`);
-      if (!memberDepositId) {
-        failedMemberIds.add(item.memberId);
-        continue;
-      }
 
-      const periodKey = `${memberDepositId}|${item.year}|${item.month}`;
+      const periodKey = memberDepositId
+        ? `${memberDepositId}|${item.year}|${item.month}`
+        : `${item.memberId}|${dtInfo.id}|${item.year}|${item.month}`;
       const alreadyPaid = existingPeriodSums.get(periodKey) || 0;
       if (alreadyPaid >= item.targetAmount) {
         continue;
@@ -866,7 +810,8 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
         memberId: item.memberId,
         memberNrp: item.memberNrp,
         memberName: item.memberName,
-        memberDepositId,
+        ...(memberDepositId ? { memberDepositId } : {}),
+        depositTypeId: dtInfo.id,
         depositTypeCode: item.depositTypeCode,
         depositTypeName: dtInfo.name,
         month: item.month,
@@ -889,7 +834,7 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       return noOpSummary;
     }
 
-    // 5. Batch insert ke public.deposit_transactions & public.cash_flow
+    // 4. Batch insert atomik ke deposit_transactions & cash_flow via POST /api/deposits/transactions
     const DEPOSIT_TYPE_SORT_ORDER: Record<string, number> = {
       POKOK: 1,
       WAJIB: 2,
@@ -913,6 +858,11 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
     });
 
     const baseTimestamp = Date.now();
+    rowsToInsert.forEach((r, idx) => {
+      r.createdAtIso = new Date(baseTimestamp + idx * 10).toISOString();
+    });
+
+    const INSERT_CHUNK = 100;
     const totalMembersToProcess = new Set(rowsToInsert.map((r) => r.memberId)).size;
     const processedMemberIds = new Set<string>();
     const succeededMemberIds = new Set<string>();
@@ -925,73 +875,70 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       currentMemberName: rowsToInsert[0]?.memberName || '',
     });
 
-    for (let i = 0; i < rowsToInsert.length; i += INSERT_CHUNK) {
-      const chunk = rowsToInsert.slice(i, i + INSERT_CHUNK);
-      const chunkMetaByKey = new Map<string, ResolvedInsertItem & { createdAtIso: string }>();
-      const txPayload = chunk.map((r, idx) => {
-        const itemCreatedAtIso = new Date(baseTimestamp + (i + idx) * 10).toISOString();
-        chunkMetaByKey.set(`${r.memberDepositId}|${r.year}|${r.month}`, {
-          ...r,
-          createdAtIso: itemCreatedAtIso,
+    const flushBatch = async (batch: ResolvedInsertItem[]) => {
+      if (batch.length === 0) return;
+
+      const itemsPayload = batch.map((r) => {
+        const resolvedMdId =
+          r.memberDepositId || memberDepositMap.get(`${r.memberId}|${r.depositTypeId}`);
+        const cashFlowDesc = formatMatrixDepositCashFlowDescription({
+          depositTypeName: r.depositTypeName || null,
+          month: r.month,
+          year: r.year,
+          memberNrp: r.memberNrp || null,
+          memberName: r.memberName || null,
+          referenceNo: null,
         });
         return {
-          member_deposit_id: r.memberDepositId,
+          ...(resolvedMdId ? { member_deposit_id: resolvedMdId } : {}),
+          member_id: r.memberId,
+          deposit_type_id: r.depositTypeId,
+          deposit_type_code: r.depositTypeCode,
           transaction_type: 'deposit',
           amount: r.amount,
           for_month: r.month,
           for_year: r.year,
+          period_month: r.month,
+          period_year: r.year,
+          transaction_date: getEffectivePeriodDateIso(r.year, r.month),
           description: `Centang Setoran Rutin Matriks (${r.depositTypeCode})`,
-          created_at: itemCreatedAtIso,
+          category: 'Setoran Simpanan',
+          cash_flow_description: cashFlowDesc,
+          record_cash_flow: true,
+          created_at: r.createdAtIso,
         };
       });
 
-      const { data: insertedTxs, error: insertTxErr } = await supabase
-        .from('deposit_transactions')
-        .insert(txPayload)
-        .select('id, member_deposit_id, amount, for_month, for_year, reference_no, created_at');
+      const postResp = await apiFetch<{
+        success?: boolean;
+        transactions?: Array<{
+          id?: string;
+          member_deposit_id?: string;
+          amount?: number;
+          for_month?: number;
+          for_year?: number;
+          created_at?: string;
+        }>;
+      }>('/api/deposits/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          items: itemsPayload,
+          record_cash_flow: true,
+        }),
+      });
 
-      if (insertTxErr) {
-        throw insertTxErr;
-      }
-
-      const insertedList = Array.isArray(insertedTxs) ? insertedTxs : [];
-      const cashFlowPayload: Array<{
-        direction: 'in';
-        category: string;
-        amount: number;
-        reference_id: string;
-        description: string;
-        created_at: string;
-      }> = [];
-
-      for (let cfIdx = 0; cfIdx < insertedList.length; cfIdx += 1) {
-        const txRow = insertedList[cfIdx];
+      const insertedList = Array.isArray(postResp?.transactions) ? postResp.transactions : [];
+      for (let idx = 0; idx < insertedList.length; idx += 1) {
+        const txRow = insertedList[idx];
+        const meta = batch[idx];
+        if (txRow?.member_deposit_id && meta) {
+          memberDepositMap.set(
+            `${meta.memberId}|${meta.depositTypeId}`,
+            String(txRow.member_deposit_id)
+          );
+        }
         const roundedAmt = Math.round(Number(txRow?.amount || 0));
         if (!txRow?.id || roundedAmt <= 0) continue;
-        const fy = Number(txRow.for_year || 0);
-        const fm = Number(txRow.for_month || 0);
-        const meta = chunkMetaByKey.get(`${txRow.member_deposit_id}|${fy}|${fm}`);
-
-        const description = formatMatrixDepositCashFlowDescription({
-          depositTypeName: meta?.depositTypeName || null,
-          month: fm,
-          year: fy,
-          memberNrp: meta?.memberNrp || null,
-          memberName: meta?.memberName || null,
-          referenceNo: txRow.reference_no || null,
-        });
-
-        cashFlowPayload.push({
-          direction: 'in',
-          category: 'Setoran Simpanan',
-          amount: roundedAmt,
-          reference_id: String(txRow.id),
-          description,
-          created_at:
-            meta?.createdAtIso ||
-            txRow.created_at ||
-            new Date(baseTimestamp + (i + cfIdx) * 10).toISOString(),
-        });
 
         insertedCount += 1;
         insertedTotalAmount += roundedAmt;
@@ -1000,33 +947,38 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
         }
       }
 
-      if (cashFlowPayload.length > 0) {
-        const cfRes: any = await supabase.from('cash_flow').insert(cashFlowPayload);
-        if (cfRes?.error) {
-          if (isBulkPostgrestColumnError(cfRes.error)) {
-            const fallbackPayload = cashFlowPayload.map(({ description: _d, ...rest }) => rest);
-            const fallbackRes: any = await supabase.from('cash_flow').insert(fallbackPayload);
-            if (fallbackRes?.error) {
-              throw new Error(
-                `Gagal mencatat ke Arus Kas: ${fallbackRes.error.message || String(fallbackRes.error)}`
-              );
-            }
-          } else {
-            throw new Error(
-              `Gagal mencatat ke Arus Kas: ${cfRes.error.message || String(cfRes.error)}`
-            );
-          }
-        }
-      }
-
-      for (const r of chunk) {
+      for (const r of batch) {
         processedMemberIds.add(r.memberId);
       }
       setBulkCheckProgress({
         current: processedMemberIds.size,
         total: totalMembersToProcess,
-        currentMemberName: chunk[chunk.length - 1]?.memberName || '',
+        currentMemberName: batch[batch.length - 1]?.memberName || '',
       });
+    };
+
+    let currentBatch: ResolvedInsertItem[] = [];
+    let unprovisionedPairsInBatch = new Set<string>();
+
+    for (const r of rowsToInsert) {
+      const pairKey = `${r.memberId}|${r.depositTypeId}`;
+      const hasMdId = Boolean(r.memberDepositId || memberDepositMap.get(pairKey));
+      const needsFlushForMissingPair = !hasMdId && unprovisionedPairsInBatch.has(pairKey);
+
+      if (currentBatch.length >= INSERT_CHUNK || needsFlushForMissingPair) {
+        await flushBatch(currentBatch);
+        currentBatch = [];
+        unprovisionedPairsInBatch = new Set<string>();
+      }
+
+      if (!hasMdId && !memberDepositMap.get(pairKey)) {
+        unprovisionedPairsInBatch.add(pairKey);
+      }
+      currentBatch.push(r);
+    }
+
+    if (currentBatch.length > 0) {
+      await flushBatch(currentBatch);
     }
 
     const summary: BulkCheckExecutionSummary = {
@@ -1119,18 +1071,18 @@ export const fetchComplianceMatrixData = async (
     }
     
     // Fetch total setoran
-    const { data: txs } = await supabase
-      .from('deposit_transactions')
-      .select('amount, transaction_type')
-      .eq('for_year', yearNum);
-      
+    const txResp = await apiFetch<{
+      transactions?: Array<{ amount: number; transaction_type: string }>;
+    }>(`/api/deposits?view=transactions&period_year=${yearNum}`, {
+      method: 'GET',
+    });
+    const txs = Array.isArray(txResp?.transactions) ? txResp.transactions : [];
+
     let sum = 0;
-    if (txs) {
-      txs.forEach((tx: any) => {
-        if (tx.transaction_type === 'deposit') sum += Number(tx.amount);
-        else if (tx.transaction_type === 'withdrawal') sum -= Number(tx.amount);
-      });
-    }
+    txs.forEach((tx: any) => {
+      if (tx.transaction_type === 'deposit') sum += Number(tx.amount);
+      else if (tx.transaction_type === 'withdrawal') sum -= Number(tx.amount);
+    });
     setTotalSetoran(sum);
     return { rows: matrixData.rows || [], targets: matrixData.targets, totalSetoran: sum, rateTiers: matrixData.rateTiers };
   } catch (err) {
