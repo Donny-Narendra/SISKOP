@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { parseAmount } from './memberMigrationParser';
 
 export const INITIAL_SAVINGS_TEMPLATE_FILENAME = 'template_saldo_awal_simpanan.xlsx';
@@ -48,11 +48,11 @@ export const normalizeName = (val: unknown): string =>
 
 async function fetchRegisteredMembersFallback(): Promise<InitialSavingsTemplateMember[] | null> {
   try {
-    const query: any = supabase.from('anggota')?.select('nomor_referensi, nrp, nama');
-    if (!query || typeof query.then !== 'function') return null;
-    const { data, error } = await query;
-    if (!error && Array.isArray(data)) {
-      return data as InitialSavingsTemplateMember[];
+    const res = await apiFetch<{ members?: InitialSavingsTemplateMember[] }>('/api/members', {
+      method: 'GET',
+    });
+    if (res && Array.isArray(res.members)) {
+      return res.members;
     }
   } catch (err) {
     console.warn('Gagal mengambil daftar anggota untuk validasi saldo awal simpanan:', err);
@@ -62,7 +62,7 @@ async function fetchRegisteredMembersFallback(): Promise<InitialSavingsTemplateM
 
 /**
  * Membangun workbook Excel template 7 kolom Saldo Awal Simpanan.
- * Jika daftar anggota tidak disediakan, mencoba mengambil anggota aktif dari database.
+ * Jika daftar anggota tidak disediakan, mencoba mengambil anggota aktif dari database D1.
  */
 export async function buildInitialSavingsTemplateWorkbook(
   members?: InitialSavingsTemplateMember[]
@@ -70,17 +70,9 @@ export async function buildInitialSavingsTemplateWorkbook(
   let targetMembers: InitialSavingsTemplateMember[] = Array.isArray(members) ? [...members] : [];
 
   if (targetMembers.length === 0) {
-    try {
-      const { data, error } = await supabase
-        .from('anggota')
-        .select('nomor_referensi, nrp, nama, status, membership_status')
-        .order('nama', { ascending: true });
-
-      if (!error && Array.isArray(data) && data.length > 0) {
-        targetMembers = data;
-      }
-    } catch (err) {
-      console.warn('Gagal mengambil daftar anggota untuk template saldo awal:', err);
+    const fetched = await fetchRegisteredMembersFallback();
+    if (fetched && fetched.length > 0) {
+      targetMembers = fetched;
     }
   }
 

@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 import { parseAmount, sanitizeDateString } from './memberMigrationParser';
 
 export const INITIAL_LOANS_TEMPLATE_FILENAME = 'template_saldo_awal_pinjaman.xlsx';
@@ -65,11 +65,11 @@ export const normalizeName = (val: unknown): string =>
 
 async function fetchRegisteredMembersFallback(): Promise<InitialLoansTemplateMember[] | null> {
   try {
-    const query: any = supabase.from('anggota')?.select('nomor_referensi, nrp, nama');
-    if (!query || typeof query.then !== 'function') return null;
-    const { data, error } = await query;
-    if (!error && Array.isArray(data)) {
-      return data as InitialLoansTemplateMember[];
+    const res = await apiFetch<{ members?: InitialLoansTemplateMember[] }>('/api/members', {
+      method: 'GET',
+    });
+    if (res && Array.isArray(res.members)) {
+      return res.members;
     }
   } catch (err) {
     console.warn('Gagal mengambil daftar anggota untuk validasi saldo awal pinjaman:', err);
@@ -78,18 +78,17 @@ async function fetchRegisteredMembersFallback(): Promise<InitialLoansTemplateMem
 }
 
 /**
- * Mengambil daftar jenis pinjaman aktif dari public.loan_types.
+ * Mengambil daftar jenis pinjaman aktif dari `/api/loans/products?active_only=true`.
  */
 async function fetchActiveLoanTypesFallback(): Promise<InitialLoansTemplateLoanType[]> {
   try {
-    const { data, error } = await supabase
-      .from('loan_types')
-      .select('id, code, name, max_duration_months, is_active')
-      .eq('is_active', true)
-      .order('code', { ascending: true });
-
-    if (!error && Array.isArray(data)) {
-      return data as InitialLoansTemplateLoanType[];
+    const res = await apiFetch<{
+      products?: InitialLoansTemplateLoanType[];
+      loan_types?: InitialLoansTemplateLoanType[];
+    }>('/api/loans/products?active_only=true', { method: 'GET' });
+    const list = res?.products ?? res?.loan_types;
+    if (Array.isArray(list)) {
+      return list;
     }
   } catch (err) {
     console.warn('Gagal mengambil daftar loan_types aktif:', err);
@@ -117,17 +116,9 @@ export async function buildInitialLoansTemplateWorkbook(
   let targetMembers: InitialLoansTemplateMember[] = Array.isArray(members) ? [...members] : [];
 
   if (targetMembers.length === 0) {
-    try {
-      const { data, error } = await supabase
-        .from('anggota')
-        .select('nomor_referensi, nrp, nama, status, membership_status')
-        .order('nama', { ascending: true });
-
-      if (!error && Array.isArray(data) && data.length > 0) {
-        targetMembers = data;
-      }
-    } catch (err) {
-      console.warn('Gagal mengambil daftar anggota untuk template saldo awal pinjaman:', err);
+    const fetched = await fetchRegisteredMembersFallback();
+    if (fetched && fetched.length > 0) {
+      targetMembers = fetched;
     }
   }
 
