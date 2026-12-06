@@ -1,21 +1,12 @@
 ## Current Position
-- **Phase**: 100 (completed)
-- **Task**: All tasks complete
-- **Status**: Verified
+- **Phase**: 101 (Fase 4 Wave 2: Migrasi Modul Pinjaman ke Cloudflare Pages Functions + D1)
+- **Task**: Planning complete
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 100 (*Penyelarasan Tampilan Pasangan Ayat Jurnal (Debet & Kredit) pada Modal "Buka Bukti Jurnal & Buku Pembantu" di Detail Pinjaman serta Kwitansi Setoran*) executed and verified (`PASS`, `8/8` must-haves):
-- **Wave 1 (`100-1-PLAN.md`, commits `2bedb35f`, `8eaf4893`, `8fa4d515`)**:
-  - Mengekstrak utilitas tunggal pemetaan akun Debet/Kredit `src/utils/journalAccountMapper.ts` (`resolveCounterpartAccount`, `getJournalCounterpartInfo`, `resolveDoubleEntryJournal`, `buildCashFlowJournalEntry`, `buildLoanVoucherJournal`, `buildReceiptVoucherJournal`) serta menjaga `src/utils/cashFlowJournalMapping.ts` sebagai re-export kompatibel.
-  - Menghubungkan `src/pages/admin/laporan-keuangan/index.tsx` langsung ke `src/utils/journalAccountMapper.ts`, memperkaya metadata Top-Up (`LOAN_DETAIL_TOPUP_COLS` + fallback kolom PostgREST) di `src/services/cashFlowAuditService.ts`, dan menambahkan 16 unit test di `src/utils/journalAccountMapper.test.ts`.
-- **Wave 2 (`100-2-PLAN.md`, commits `d5dd8118`, `b3edeb38`, `9b650e3a`, `44526ae5`)**:
-  - Merender tabel **Ayat Jurnal Umum (Double-Entry)** yang seimbang (`BALANCE`) beserta baris `KREDIT` menjorok (`↳`) dan ekspor PDF (`Unduh Bukti Jurnal (.pdf)`) di `src/components/finance/CashFlowReferenceModal.tsx`.
-  - Menambahkan tombol **"Buka Bukti Jurnal & Buku Pembantu"** dan modal terkait pada `src/pages/admin/DetailPinjaman.tsx` (`/admin/pinjaman/:id`).
-  - Merender blok **Pasangan Ayat Jurnal (Debet & Kredit)** di `src/components/setoran/SetoranReceiptModal.tsx` (pratinjau layar, cetak `window.print()`, dan PDF A5), beserta unit tests (`CashFlowReferenceModal.test.tsx`, `SetoranReceiptModal.test.tsx`, `DetailPinjaman.test.tsx`).
-- **Wave 3 Gap Closure (`100-3-PLAN.md`, commits `0a3e9615`, `47a34a05`)**:
-  - Menyelaraskan assertion KPI grid 5 kolom (`xl:grid-cols-5` + `SISA PIUTANG PINJAMAN`) di `src/pages/admin/laporan-keuangan/index.test.tsx`.
-- **Verifikasi Independen (`.gsd/phases/100/VERIFICATION.md`)**: `PASS` (`8/8` must-haves; 7 berkas Vitest `202/202` passed, `npx tsc --noEmit` exit code 0, `npm run build` exit code 0).
+Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) planned across 2 waves:
+- **Wave 1 (`.gsd/phases/101/101-1-PLAN.md`)**: 9 endpoint Cloudflare Pages Functions di `functions/api/loans/` (`products.ts`, `index.ts`, `active-same-type.ts`, `[id].ts`, `[id]/approve.ts`, `[id]/reject.ts`, `repayments.ts`, `matrix.ts`, `import.ts`) selaras dengan skema aktual `migrations/0002_members_savings_loans.sql` (`loan_types`, `loans`, `loan_schedules`, `loan_repayments`) dan `migrations/0003_pos_cashflow_closing.sql` (`cash_flow.direction`).
+- **Wave 2 (`.gsd/phases/101/101-2-PLAN.md`)**: Migrasi `loanService.ts`, `loanMatrixService.ts`, bagian pinjaman `salaryImportService.ts`, dan pembersihan query langsung Supabase pada halaman pinjaman/setoran + uji empiris 6 skenario E2E pada `wrangler pages dev`.
 
 ## Next Steps
-1. Uji visual singkat di browser pada `/admin/laporan-keuangan`, `/admin/pinjaman/:id` (atau `/admin/approval`), dan `/admin/setoran` sesuai daftar human verification di `.gsd/phases/100/VERIFICATION.md`.
-2. Lanjutkan ke kebutuhan fitur berikutnya.
+1. `/execute 101` — eksekusi Wave 1 & Wave 2 migrasi modul pinjaman ke Cloudflare D1.
