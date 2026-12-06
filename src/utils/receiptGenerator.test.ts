@@ -1,4 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
+
+import { apiFetch } from '../lib/apiClient';
 import {
   formatCompactRegister,
   getNextCompactRegister,
@@ -85,55 +91,51 @@ describe('receiptGenerator', () => {
   });
 
   describe('generateNextCompactRegister', () => {
-    it('membaca nomor urut tertinggi dari tabel Supabase via .ilike()', async () => {
-      const ilikeMock = vi.fn().mockResolvedValue({
-        data: [{ loan_number: 'LN2611-0001' }, { loan_number: 'LN2611-0003' }],
-        error: null,
-      });
-      const mockClient = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({ ilike: ilikeMock }),
-        }),
-      };
+    beforeEach(() => {
+      vi.clearAllMocks();
+    });
 
-      const next = await generateNextCompactRegister(mockClient, {
+    it('memanggil endpoint Cloudflare D1 /api/registers/next dan mengembalikan kode dari API', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockResolvedValueOnce({
+        code: 'LN2611-0004',
+        prefix: 'LN2611-',
+        sequence: 4,
+      });
+
+      const next = await generateNextCompactRegister({
         table: 'loans',
         column: 'loan_number',
         prefix: 'LN',
         date: novDate,
       });
 
-      expect(mockClient.from).toHaveBeenCalledWith('loans');
-      expect(ilikeMock).toHaveBeenCalledWith('loan_number', 'LN2611-%');
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      const calledUrl = mockedApiFetch.mock.calls[0][0];
+      expect(calledUrl).toContain('/api/registers/next?');
+      expect(calledUrl).toContain('table=loans');
+      expect(calledUrl).toContain('column=loan_number');
+      expect(calledUrl).toContain('prefix=LN');
+      expect(calledUrl).toContain('date=2026-11-24');
       expect(next).toBe('LN2611-0004');
     });
 
-    it('mendukung fallback .like() dan tetap aman pada mock parsial tanpa .ilike()/.like()', async () => {
-      const likeClient = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            like: vi.fn().mockResolvedValue({
-              data: [{ sale_number: 'POS2611-0002' }],
-              error: null,
-            }),
-          }),
-        }),
-      };
+    it('mengirimkan extra_codes ke /api/registers/next dan mendukung fallback lokal saat apiFetch gagal', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockResolvedValueOnce({ code: 'POS2611-0003' });
 
-      const nextLike = await generateNextCompactRegister(likeClient, {
+      const nextFromApi = await generateNextCompactRegister({
         table: 'sales',
         column: 'sale_number',
         prefix: 'POS',
         date: novDate,
+        extraCodes: ['POS2611-0002'],
       });
-      expect(nextLike).toBe('POS2611-0003');
+      expect(mockedApiFetch.mock.calls[0][0]).toContain('extra_codes=POS2611-0002');
+      expect(nextFromApi).toBe('POS2611-0003');
 
-      const partialClient = {
-        from: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({}),
-        }),
-      };
-      const nextFallback = await generateNextCompactRegister(partialClient, {
+      mockedApiFetch.mockRejectedValueOnce(new Error('Network error'));
+      const nextFallback = await generateNextCompactRegister({
         table: 'sales',
         column: 'sale_number',
         prefix: 'POS',
@@ -141,6 +143,21 @@ describe('receiptGenerator', () => {
         extraCodes: ['POS2611-0004'],
       });
       expect(nextFallback).toBe('POS2611-0005');
+    });
+
+    it('tetap mendukung overload 2-argumen sementara untuk caller yang belum bermigrasi', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockResolvedValueOnce({ code: 'KS2611-0007' });
+
+      const nextLegacy = await generateNextCompactRegister(null, {
+        table: 'deposit_transactions',
+        column: 'reference_no',
+        prefix: 'KS',
+        date: novDate,
+      });
+
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(nextLegacy).toBe('KS2611-0007');
     });
   });
 

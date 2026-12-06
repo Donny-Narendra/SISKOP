@@ -1,4 +1,14 @@
+import { apiFetch } from '../lib/apiClient';
+
 export type RegisterPrefix = 'LN' | 'KW' | 'KS' | 'POS' | 'PB' | 'KB' | 'RB';
+
+export interface GenerateNextRegisterOptions {
+  table: string;
+  column: string;
+  prefix: RegisterPrefix;
+  date?: Date | string;
+  extraCodes?: Array<string | null | undefined>;
+}
 
 export const COMPACT_REGISTER_REGEX = /\b(?:LN|KW|KS|POS|PB|KB|RB)\d{4}-\d{4,}\b/i;
 
@@ -126,46 +136,55 @@ export function isUniqueConstraintError(error: any): boolean {
   );
 }
 
+function formatLocalYmd(date: Date): string {
+  const yyyy = String(date.getFullYear());
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 /**
- * Mengambil nomor urut ringkas berikutnya langsung dari tabel Supabase terkait
- * dengan fallback aman jika mock/tabel tidak mendukung filter ilike/like.
+ * Mengambil nomor urut ringkas berikutnya langsung dari endpoint Cloudflare D1 (`/api/registers/next`)
+ * dengan fallback aman ke kalkulasi lokal `extraCodes` apabila offline atau mock unit test.
  */
 export async function generateNextCompactRegister(
-  supabaseClient: any,
-  options: {
-    table: string;
-    column: string;
-    prefix: RegisterPrefix;
-    date?: Date | string;
-    extraCodes?: Array<string | null | undefined>;
-  }
+  options: GenerateNextRegisterOptions
+): Promise<string>;
+export async function generateNextCompactRegister(
+  ignoredClient: unknown,
+  options: GenerateNextRegisterOptions
+): Promise<string>;
+export async function generateNextCompactRegister(
+  optionsOrIgnoredClient: GenerateNextRegisterOptions | unknown,
+  maybeOptions?: GenerateNextRegisterOptions
 ): Promise<string> {
+  const options = (maybeOptions ?? optionsOrIgnoredClient) as GenerateNextRegisterOptions;
   const targetDate = resolveValidDate(options.date);
-  const periodPrefix = getCompactPeriodPrefix(options.prefix, targetDate);
-  const existingCodes: Array<string | null | undefined> = [...(options.extraCodes || [])];
+  const cleanedExtras = (options.extraCodes || [])
+    .map((code) => String(code || '').trim())
+    .filter(Boolean);
 
   try {
-    const tableRef = supabaseClient?.from?.(options.table);
-    if (tableRef && typeof tableRef.select === 'function') {
-      const sel = tableRef.select(options.column);
-      let res: any = null;
-      if (sel && typeof sel.ilike === 'function') {
-        res = await sel.ilike(options.column, `${periodPrefix}%`);
-      } else if (sel && typeof sel.like === 'function') {
-        res = await sel.like(options.column, `${periodPrefix}%`);
-      }
+    const params = new URLSearchParams({
+      table: options.table,
+      column: options.column,
+      prefix: options.prefix,
+      date: formatLocalYmd(targetDate),
+    });
+    if (cleanedExtras.length > 0) {
+      params.set('extra_codes', cleanedExtras.join(','));
+    }
 
-      if (res && !res.error && Array.isArray(res.data)) {
-        for (const row of res.data) {
-          existingCodes.push(row?.[options.column]);
-        }
-      }
+    const res = await apiFetch<{ code?: string }>(`/api/registers/next?${params.toString()}`);
+    const code = typeof res?.code === 'string' ? res.code.trim() : '';
+    if (code && COMPACT_REGISTER_REGEX.test(code)) {
+      return code;
     }
   } catch {
-    // Non-blocking fallback when mock/offline client lacks ilike/like
+    // Non-blocking fallback when offline or in unit tests without mocked fetch
   }
 
-  return getNextCompactRegister(options.prefix, existingCodes, targetDate);
+  return getNextCompactRegister(options.prefix, options.extraCodes || [], targetDate);
 }
 
 /**
