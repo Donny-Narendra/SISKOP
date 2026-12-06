@@ -1800,6 +1800,35 @@ updated: 2026-10-30T20:50:00+07:00
 
 ---
 
+### Phase 105: Fase 5 — Pencabutan Total Dependensi Supabase, Sinkronisasi Migrasi D1 Cloud, dan Verifikasi Build Produksi SISKOP
+**Status:** 📋 Planned
+**Objective:** Menyelesaikan transisi penuh SISKOP menjadi aplikasi 100% mandiri di ekosistem Cloudflare (Pages + Pages Functions + D1) dengan memigrasikan 41 file produksi tersisa (beserta ~16 endpoint D1 baru & migrasi `0006_remaining_tables_and_views.sql`), membersihkan 64 file test dari mock `supabaseClient`, menghapus `src/lib/supabaseClient.ts` dan `@supabase/supabase-js`, merapikan `.env.example`/`.gitignore`, menyinkronkan seluruh migrasi ke `siskop-db --local` dan `--remote`, serta meluluskan penuh `tsc`, `vitest`, dan `npm run build`.
+**Depends on:** Phase 104
+
+**Plans:**
+- [ ] Plan 105.1: (Wave 1) D1 migration 0006, `/api/system-settings`, `/api/registers/next`, audit-logs `entity_id` filter, and `receiptGenerator` D1 refactor
+- [ ] Plan 105.2: (Wave 1) `/api/system/reset` and `/api/loans/revert-pending` endpoints plus `systemResetService`, `ApprovalPinjaman`, and `savingsWithdrawalService` migration
+- [ ] Plan 105.3: (Wave 2) `/api/deposits/rates` endpoint and `savingsRateService`, `depositManagementService`, and `savingsBillingService` migration
+- [ ] Plan 105.4: (Wave 2) `/api/deposits/lebaran-cycles` (+execute, +replay) endpoints and `bulkWithdrawalService`, `BulkLebaranTab`, and `penarikan-simpanan` migration
+- [ ] Plan 105.5: (Wave 2) `voluntarySavingsService`, `VoluntaryWithdrawalModal`, and `RekeningKoranSimpanan` migration plus `CycleRecipients`/`LebaranDates` test cleanup
+- [ ] Plan 105.6: (Wave 2) `DELETE /api/deposits/transactions` and clean-overwrite import modes plus `complianceService` and `savingsMatrixService` migration
+- [ ] Plan 105.7: (Wave 3) `savingsMatrixExporter`, `ComplianceMatrix` page, and `SavingsLedgerMatrixModal` migration with paired tests
+- [ ] Plan 105.8: (Wave 3) `/api/reports/members-export` endpoint and `memberService`, `initialSavingsParser`, `initialLoansParser`, `MemberLedgerModal`, and `MemberMigrationDetailModal` migration
+- [ ] Plan 105.9: (Wave 3) `/api/members/migrate` endpoint and `memberExcelService`, `batchUpdateService`, `setoranService`, and `savingsRateParity` migration
+- [ ] Plan 105.10: (Wave 3) `PATCH /api/loans/:id` and `/api/reports/paid-off-loans` endpoints plus `paidOffLoansReportService`, `koperasiService`, and `LoanDetailModal` migration
+- [ ] Plan 105.11: (Wave 4) `/api/cash-flow/audit` endpoint and `cashFlowAuditService` migration with paired test suite
+- [ ] Plan 105.12: (Wave 4) `/api/reports/withdrawals` and `/api/reports/shopping-savings-ledger` endpoints plus `withdrawalReportService`, `shoppingSavingsLedgerService`, and `BukuBesarBelanja` migration
+- [ ] Plan 105.13: (Wave 4) `/api/pos/settings` endpoint, `posSettingsService`/`BayarBonModal`/`StoreCreditScheduleModal` migration, and legacy Supabase banner/helper cleanup
+- [ ] Plan 105.14: (Wave 4) `/api/suppliers` and `/api/purchase-returns/*` endpoints plus `purchaseReturnService`, `InputReturPembelian`, and `ManajemenReturPembelian` migration
+- [ ] Plan 105.15: (Wave 4) `/api/products/mutations` and `/api/stock-opname/*` endpoints plus `inventoryMutationService`, `stockOpnameService`, and `StockOpnameAudit` migration
+- [ ] Plan 105.16: (Wave 5) Remove stale `supabaseClient` mocks in 8 auth, UI, POS, and retail test files
+- [ ] Plan 105.17: (Wave 5) Remove stale `supabaseClient` mocks in 8 procurement, loan, store-credit, and settlement test files
+- [ ] Plan 105.18: (Wave 5) Remove stale `supabaseClient` mocks in 8 audit, cash-flow, closing, salary, and user test files
+- [ ] Plan 105.19: (Wave 5) Scrub legacy Supabase/PostgREST comments across 6 remaining `src/` and `functions/` files
+- [ ] Plan 105.20: (Wave 6) Delete `supabaseClient`/`supabasePagination`/scratch scripts, uninstall `@supabase/supabase-js`, clean `.env.example`/`.gitignore`, apply/verify D1 local & remote migrations, and verify full typecheck/vitest/build
+
+---
+
 ## Wave Execution Plan
 
 | Wave | Phases | Rationale |
