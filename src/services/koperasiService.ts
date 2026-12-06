@@ -1,19 +1,6 @@
-function shouldFallback(e: any): boolean {
-  if (!e) return false;
-  const msg = String(e.message || "").toLowerCase();
-  return e.code === "42P01" || msg.includes("schema cache") || msg.includes("fetch") || msg.includes("network") || msg.includes("failed to fetch");
-}
-
-import { supabase } from '../lib/supabaseClient';
 import { apiFetch } from '../lib/apiClient';
-import { fetchAllPaginated } from '../utils/supabasePagination';
 import { normalizeSatker } from '../utils/memberMigrationParser';
-import { insertAuditLog } from './auditService';
-import {
-  generateNextCompactRegister,
-  incrementCompactRegister,
-  isUniqueConstraintError,
-} from '../utils/receiptGenerator';
+import { generateNextCompactRegister } from '../utils/receiptGenerator';
 
 // ==========================================
 // Domain Re-exports (Backward-Compatibility Facade)
@@ -78,7 +65,6 @@ export interface BatchSatkerUpdateResult {
   errors: string[];
 }
 
-const SATKER_NULL_SENTINEL = '__NULL__';
 const SATKER_CHUNK_SIZE = 100;
 
 /**
@@ -168,47 +154,57 @@ export interface Pengelola {
   [key: string]: any;
 }
 
+function mapApiUserToPengelola(u: any): Pengelola {
+  const nama = String(u?.nama ?? u?.full_name ?? u?.email ?? '').trim();
+  return {
+    ...u,
+    id: String(u?.id ?? ''),
+    nama,
+    full_name: String(u?.full_name ?? nama),
+    email: u?.email ?? null,
+    role: u?.role === 'admin' ? 'admin' : 'operator',
+    is_active: u?.is_active !== undefined ? Boolean(u.is_active) : true,
+    can_access_pos: u?.can_access_pos !== undefined ? Boolean(u.can_access_pos) : true,
+    can_access_opname: u?.can_access_opname !== undefined ? Boolean(u.can_access_opname) : true,
+    opname_only_login: Boolean(u?.opname_only_login ?? u?.opname_only),
+    created_at: u?.created_at,
+  };
+}
+
 /**
  * Fetch list of pengelola (staff/admin) with optional pagination
  */
 export async function getPengelolaList(limit: number = 50, offset: number = 0) {
-  const { data, error, count } = await supabase
-    .from('pengelola')
-    .select('*', { count: 'exact' })
-    .range(offset, offset + limit - 1)
-    .order('created_at', { ascending: false });
+  const res = await apiFetch<{ users?: any[] }>('/api/manage-users', {
+    method: 'GET',
+  });
+  const mapped = (Array.isArray(res?.users) ? res.users : [])
+    .map(mapApiUserToPengelola)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
 
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "pengelola" does not exist yet. Returning empty array.');
-      return { data: [], count: 0 };
-    }
-    console.error('Error fetching pengelola list:', error.message);
-    throw new Error(`Failed to fetch pengelola: ${error.message}`);
-  }
-
-  return { data: data as Pengelola[], count };
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const safeLimit = Math.max(1, Math.floor(limit));
+  return {
+    data: mapped.slice(safeOffset, safeOffset + safeLimit),
+    count: mapped.length,
+  };
 }
 
 /**
  * Fetch user restrictions (dynamic roles limit)
  */
 export async function getUserRestrictions(userId: string) {
-  const { data, error } = await supabase
-    .from('user_restrictions')
-    .select('*')
-    .eq('user_id', userId);
-
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "user_restrictions" does not exist yet. Returning empty array.');
-      return [];
-    }
-    console.error(`Error fetching restrictions for user ${userId}:`, error.message);
-    throw new Error(`Failed to fetch user restrictions: ${error.message}`);
-  }
-
-  return data;
+  if (!userId) return [];
+  const res = await apiFetch<{ users?: any[] }>('/api/manage-users', {
+    method: 'GET',
+  });
+  const user = (Array.isArray(res?.users) ? res.users : []).find((u) => u?.id === userId);
+  const restrictions = Array.isArray(user?.restrictions) ? user.restrictions : [];
+  return restrictions.map((featureKey: string) => ({
+    user_id: userId,
+    feature_key: featureKey,
+    is_allowed: false,
+  }));
 }
 
 /**
@@ -219,22 +215,16 @@ export async function insertPengelola(pengelolaData: Omit<Pengelola, 'id'>) {
     throw new Error('Validation failed: nama and role are required.');
   }
 
-  const { data, error } = await supabase
-    .from('pengelola')
-    .insert([pengelolaData])
-    .select()
-    .single();
+  const res = await apiFetch<{ success?: boolean; user?: any }>('/api/manage-users', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...pengelolaData,
+      full_name: pengelolaData.full_name || pengelolaData.nama,
+      nama: pengelolaData.nama,
+    }),
+  });
 
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "pengelola" does not exist yet. Simulating success.');
-      return { id: 'dummy-id', ...pengelolaData } as Pengelola;
-    }
-    console.error('Error inserting pengelola:', error.message);
-    throw new Error(`Failed to insert pengelola: ${error.message}`);
-  }
-
-  return data as Pengelola;
+  return mapApiUserToPengelola(res?.user ?? pengelolaData);
 }
 
 /**
@@ -245,23 +235,23 @@ export async function updatePengelola(id: string, updates: Partial<Omit<Pengelol
     throw new Error('Validation failed: id is required for update.');
   }
 
-  const { data, error } = await supabase
-    .from('pengelola')
-    .update(updates)
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "pengelola" does not exist yet. Simulating success.');
-      return { id, ...updates } as Pengelola;
-    }
-    console.error(`Error updating pengelola ${id}:`, error.message);
-    throw new Error(`Failed to update pengelola ${id}: ${error.message}`);
+  const payload: Record<string, unknown> = {
+    userId: id,
+    ...updates,
+  };
+  if (updates.nama !== undefined && updates.full_name === undefined) {
+    payload.full_name = updates.nama;
+  }
+  if (updates.full_name !== undefined && updates.nama === undefined) {
+    payload.nama = updates.full_name;
   }
 
-  return data as Pengelola;
+  const res = await apiFetch<{ success?: boolean; user?: any }>('/api/manage-users', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+
+  return mapApiUserToPengelola(res?.user ?? { id, ...updates });
 }
 
 // ==========================================
@@ -449,244 +439,170 @@ export interface MonthlyLoanCommitment {
  * Mengajukan pinjaman baru (0% bunga)
  */
 export async function ajukanPinjaman(data: Omit<Loan, 'id' | 'created_at' | 'status' | 'loan_number'>) {
-  let loanNumber = await generateNextCompactRegister(supabase, {
+  const loanNumber = await generateNextCompactRegister({
     table: 'loans',
     column: 'loan_number',
     prefix: 'LN',
   });
 
-  let result: any = null;
-  let error: any = null;
-  const maxAttempts = 5;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const loanData = {
+  const res = await apiFetch<{ success?: boolean; loan: Loan }>('/api/loans', {
+    method: 'POST',
+    body: JSON.stringify({
       ...data,
       loan_number: loanNumber,
-      status: 'draft',
-    };
+    }),
+  });
 
-    const res = await supabase
-      .from('loans')
-      .insert([loanData])
-      .select()
-      .single();
-    result = res.data;
-    error = res.error;
-
-    if (!error) {
-      return result as Loan;
-    }
-
-    if (isUniqueConstraintError(error) && attempt < maxAttempts) {
-      loanNumber = incrementCompactRegister(loanNumber, 1);
-      continue;
-    }
-
-    if (shouldFallback(error)) {
-      console.warn('Table "loans" does not exist yet. Simulating success.');
-      return {
-        id: `dummy-loan-${Date.now()}`,
-        ...loanData,
-        created_at: new Date().toISOString(),
-      } as Loan;
-    }
-
-    break;
-  }
-
-  console.error('Error inserting loan:', error?.message);
-  throw new Error(`Gagal mengajukan pinjaman: ${error?.message}`);
+  return res.loan;
 }
 
 /**
  * Mengambil daftar pinjaman dengan status pending
  */
 export async function getPendingPinjaman() {
-  const { data, error } = await supabase
-    .from('loans')
-    .select(`
-      *,
-      anggota!member_id (
-        nama,
-        nrp
-      )
-    `)
-    .eq('status', 'draft')
-    .order('created_at', { ascending: true });
-
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "loans" does not exist yet. Returning dummy pending data.');
-      return [];
-    }
-    console.error('Error fetching pending loans:', error.message);
-    throw new Error(`Gagal memuat daftar pinjaman pending: ${error.message}`);
-  }
-
-  return data;
+  const res = await apiFetch<{ loans?: any[] }>('/api/loans?status=PENDING', {
+    method: 'GET',
+  });
+  return Array.isArray(res?.loans) ? res.loans : [];
 }
 
 /**
  * Update status pinjaman (approved / rejected)
  */
 export async function updateStatusPinjaman(id: string, status: 'approved' | 'rejected') {
-  const { data, error } = await supabase
-    .from('loans')
-    .update({ status })
-    .eq('id', id)
-    .select()
-    .single();
-
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "loans" does not exist yet. Simulating update success.');
-      return { id, status } as Partial<Loan>;
+  const actionSegment = status === 'approved' ? 'approve' : 'reject';
+  const res = await apiFetch<{ success?: boolean; loan: Loan }>(
+    `/api/loans/${encodeURIComponent(id)}/${actionSegment}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
     }
-    console.error(`Error updating loan status to ${status}:`, error.message);
-    throw new Error(`Gagal memperbarui status pinjaman: ${error.message}`);
-  }
-
-  return data as Loan;
+  );
+  return res.loan;
 }
 
 /**
  * Mengambil detail pinjaman beserta anggotanya
  */
 export async function getPinjamanById(id: string) {
-  const { data, error } = await supabase
-    .from('loans')
-    .select(`
-      *,
-      anggota!member_id (
-        nama,
-        nrp
-      ),
-      loan_types!loan_type_id (
-        name
-      )
-    `)
-    .eq('id', id)
-    .single();
-
-  if (error) {
-    if (shouldFallback(error)) {
-      console.warn('Table "loans" does not exist yet. Returning dummy data.');
-      throw new Error('Pinjaman tidak ditemukan (dummy)');
-    }
-    console.error(`Error fetching loan ${id}:`, error.message);
-    throw new Error(`Gagal memuat detail pinjaman: ${error.message}`);
-  }
-
-  return data;
+  const res = await apiFetch<{ loan: any }>(`/api/loans/${encodeURIComponent(id)}`, {
+    method: 'GET',
+  });
+  return res.loan;
 }
 
 export async function getLoanTypes(): Promise<LoanType[]> {
-  const { data, error } = await supabase.from('loan_types').select('*').order('name');
-  if (error) {
-    if (shouldFallback(error)) return [];
-    throw new Error(`Failed to fetch loan types: ${error.message}`);
-  }
-  return data as LoanType[];
-}
-
-function isMissingLoanTypeColumnError(error: any): boolean {
-  if (!error) return false;
-  const code = String(error.code || '');
-  const msg = String(error.message || '').toLowerCase();
-  return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    msg.includes('financing_scheme') ||
-    msg.includes('default_markup_percent') ||
-    msg.includes('interest_rate') ||
-    msg.includes('schema cache') ||
-    msg.includes('column')
+  const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
+    '/api/loans/products',
+    { method: 'GET' }
   );
+  const raw = Array.isArray(res?.loan_types)
+    ? res.loan_types
+    : Array.isArray(res?.products)
+      ? res.products
+      : [];
+  return raw
+    .map((lt) => ({
+      ...lt,
+      max_duration_months: Number(lt.max_duration_months ?? 24),
+      default_markup_percent: Number(lt.default_markup_percent ?? 0),
+      is_active: Boolean(lt.is_active),
+    }))
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'id'));
 }
 
 export async function addLoanType(loanType: Omit<LoanType, 'id'>): Promise<LoanType> {
-  const { data, error } = await supabase.from('loan_types').insert([loanType]).select().single();
-  if (error && isMissingLoanTypeColumnError(error)) {
-    const {
-      financing_scheme: _fs,
-      default_markup_percent: _dmp,
-      interest_rate: _ir,
-      ...legacyPayload
-    } = loanType as any;
-    const retry = await supabase.from('loan_types').insert([legacyPayload]).select().single();
-    if (!retry.error) {
-      return retry.data as LoanType;
+  const res = await apiFetch<{ product?: LoanType; loan_type?: LoanType }>(
+    '/api/loans/products',
+    {
+      method: 'POST',
+      body: JSON.stringify(loanType),
     }
-    throw new Error(`Failed to add loan type: ${retry.error.message}`);
-  }
-  if (error) {
-    throw new Error(`Failed to add loan type: ${error.message}`);
-  }
-  return data as LoanType;
+  );
+  return (res.loan_type ?? res.product) as LoanType;
 }
 
 export async function updateLoanType(id: string, updates: Partial<Omit<LoanType, 'id'>>): Promise<LoanType> {
-  const { data, error } = await supabase.from('loan_types').update(updates).eq('id', id).select().single();
-  if (error && isMissingLoanTypeColumnError(error)) {
-    const {
-      financing_scheme: _fs,
-      default_markup_percent: _dmp,
-      interest_rate: _ir,
-      ...legacyUpdates
-    } = updates as any;
-    const retry = await supabase.from('loan_types').update(legacyUpdates).eq('id', id).select().single();
-    if (!retry.error) {
-      return retry.data as LoanType;
+  const res = await apiFetch<{ product?: LoanType; loan_type?: LoanType }>(
+    '/api/loans/products',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ id, ...updates }),
     }
-    throw new Error(`Failed to update loan type: ${retry.error.message}`);
-  }
-  if (error) {
-    throw new Error(`Failed to update loan type: ${error.message}`);
-  }
-  return data as LoanType;
+  );
+  return (res.loan_type ?? res.product) as LoanType;
 }
 
 export async function deleteLoanType(id: string): Promise<void> {
-  const { error } = await supabase.from('loan_types').delete().eq('id', id);
-  if (error) {
-    throw new Error(`Failed to delete loan type: ${error.message}`);
-  }
+  await apiFetch(`/api/loans/products?id=${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function getLoans(memberId: string): Promise<Loan[]> {
-  const { data, error } = await supabase.from('loans').select('*').eq('member_id', memberId).order('created_at', { ascending: false });
-  if (error) {
-    if (shouldFallback(error)) return [];
-    throw new Error(`Failed to fetch loans: ${error.message}`);
-  }
-  return data as Loan[];
+  const res = await apiFetch<{ loans?: Loan[] }>(
+    `/api/loans?member_id=${encodeURIComponent(memberId)}`,
+    { method: 'GET' }
+  );
+  return Array.isArray(res?.loans) ? res.loans : [];
 }
 
 export async function addLoanInstallment(installment: Omit<LoanInstallment, 'id' | 'created_at'>): Promise<LoanInstallment> {
-  const { data, error } = await supabase.from('loan_installments').insert([installment]).select().single();
-  if (error) {
-    throw new Error(`Failed to insert loan installment: ${error.message}`);
-  }
-  return data as LoanInstallment;
+  const res = await apiFetch<{
+    success?: boolean;
+    repaymentId?: string;
+    repayments?: Array<{ id?: string }>;
+  }>('/api/loans/repayments', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'pay',
+      loan_id: installment.loan_id,
+      amount_paid: installment.amount,
+      effective_date: installment.payment_date?.slice(0, 10),
+      notes: installment.notes,
+    }),
+  });
+
+  return {
+    id: res?.repaymentId || res?.repayments?.[0]?.id || `repay-${Date.now()}`,
+    loan_id: installment.loan_id,
+    amount: installment.amount,
+    payment_date: installment.payment_date,
+    for_month: installment.for_month ?? null,
+    for_year: installment.for_year ?? null,
+    notes: installment.notes,
+    created_at: new Date().toISOString(),
+  };
 }
 
 export async function getMonthlyLoanCommitments(options?: { memberId?: string, loanId?: string }): Promise<MonthlyLoanCommitment[]> {
-  let query = supabase.from('monthly_loan_commitments').select('*');
-  if (options?.memberId) {
-    query = query.eq('member_id', options.memberId);
-  }
+  const url = options?.memberId
+    ? `/api/loans?status=ACTIVE&member_id=${encodeURIComponent(options.memberId)}`
+    : '/api/loans?status=ACTIVE';
+
+  const res = await apiFetch<{ loans?: any[] }>(url, { method: 'GET' });
+  let loans = Array.isArray(res?.loans) ? res.loans : [];
   if (options?.loanId) {
-    query = query.eq('loan_id', options.loanId);
+    loans = loans.filter((l) => l.id === options.loanId);
   }
-  query = query.order('for_year', { ascending: true }).order('for_month', { ascending: true });
-  
-  const { data, error } = await query;
-  if (error) {
-    if (shouldFallback(error)) return [];
-    throw new Error(`Failed to fetch monthly loan commitments: ${error.message}`);
-  }
-  return data as MonthlyLoanCommitment[];
+
+  return loans.map((l) => {
+    const totalPrincipal = Number(l.principal_amount ?? l.amount ?? 0);
+    const remaining = Number(l.sisa_pinjaman ?? totalPrincipal);
+    const totalPaid = Math.max(0, totalPrincipal - remaining);
+    const refDate = String(l.transaction_date || l.start_date || '');
+    const ymMatch = refDate.match(/^(\d{4})-(\d{2})/);
+    return {
+      loan_id: l.id,
+      member_id: l.member_id,
+      commitment_amount: Number(l.monthly_target ?? l.planned_installment_amount ?? 0),
+      for_month: ymMatch ? Number(ymMatch[2]) : null,
+      for_year: ymMatch ? Number(ymMatch[1]) : null,
+      total_paid: totalPaid,
+      remaining_balance: remaining,
+      status: remaining <= 0 ? 'lunas' : 'belum_lunas',
+    };
+  });
 }
 
 // ==========================================

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { loanService, isGoodsMarkupLoan } from '../../services/loanService';
-import { supabase } from '../../lib/supabaseClient';
+import { apiFetch } from '../../lib/apiClient';
 import { X, Loader2, DollarSign, BookOpen } from 'lucide-react';
 import StatusBadge, { StatusType } from '../ui/StatusBadge';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -368,12 +368,10 @@ export default function LoanDetailModal({
             sisa_pinjaman: computedSisa,
           };
           try {
-            const loansTable: any = supabase.from('loans');
-            if (loansTable && typeof loansTable.update === 'function') {
-              await loansTable
-                .update({ status: 'active', sisa_pinjaman: computedSisa })
-                .eq('id', targetId);
-            }
+            await apiFetch(`/api/loans/${encodeURIComponent(targetId)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ status: 'active', sisa_pinjaman: computedSisa }),
+            });
           } catch {
             // Non-blocking auto-repair fallback
           }
