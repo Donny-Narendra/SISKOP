@@ -3,28 +3,47 @@ import {
   calculateOperatorOpnameKpis,
   calculatePostCountMutations,
   deferMissedOperatorTasksToNextDay,
+  ensureDailyOpnameAssignments,
+  getActiveCycleProgress,
+  getCurrentOperatorAccess,
   getOperatorAccessConfigs,
+  getOperatorBlindTasks,
+  getOperatorOpnameKpis,
+  getOpnameComparisonList,
+  getOpnameOperators,
+  getOrCreateActiveCycle,
   normalizeOperatorAccessUpdate,
   reassignPendingTasksFromOperator,
   reassignTasksFromInactiveOperators,
+  requestTaskRecount,
+  resolveBulkZeroVarianceTasks,
   resolveOperatorIndexForSlot,
   resolveOpnameTask,
   sortProductsForCycleCount,
   submitOperatorBlindCount,
+  submitRecountObservation,
   UNCATEGORIZED_GROUP,
+  updateOperatorAccessConfig,
   type CashierShiftLite,
   type MutationRowLite,
   type OpnameOperator,
   type OpnameProductSource,
   type OpnameTaskRecord,
 } from './stockOpnameService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-    rpc: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
+}));
+
+vi.mock('./posSettingsService', () => ({
+  getPosSettings: vi.fn().mockResolvedValue({
+    max_hold_duration_minutes: 120,
+    allow_negative_stock: false,
+    member_discount_percentage: 5,
+    receipt_paper_size: '80mm',
+    daily_opname_quota: 15,
+  }),
 }));
 
 describe('stockOpnameService', () => {
@@ -61,84 +80,27 @@ describe('stockOpnameService', () => {
   });
 
   it('rotates operator assignments across cycles so every operator covers different blocks', () => {
-    // 3 operators: A (0), B (1), C (2)
-    // Slot 0 belongs to A in Cycle 1, B in Cycle 2, C in Cycle 3, and wraps back to A in Cycle 4
     expect(resolveOperatorIndexForSlot(0, 1, 3)).toBe(0);
     expect(resolveOperatorIndexForSlot(0, 2, 3)).toBe(1);
     expect(resolveOperatorIndexForSlot(0, 3, 3)).toBe(2);
     expect(resolveOperatorIndexForSlot(0, 4, 3)).toBe(0);
 
-    // Slot 1 belongs to B in Cycle 1, C in Cycle 2, A in Cycle 3
     expect(resolveOperatorIndexForSlot(1, 1, 3)).toBe(1);
     expect(resolveOperatorIndexForSlot(1, 2, 3)).toBe(2);
     expect(resolveOperatorIndexForSlot(1, 3, 3)).toBe(0);
   });
 
-  it('defers unfinished tasks of off-duty operators to active operators on the next working day within quota', async () => {
+  it('defers unfinished tasks of off-duty operators via /api/stock-opname/tasks within quota', async () => {
     const operators: OpnameOperator[] = [
       { id: 'op-a', nama: 'Kasir A', role: 'operator' },
       { id: 'op-b', nama: 'Kasir B', role: 'operator' },
     ];
 
-    const pastPending = [
-      { id: 't1', assigned_operator_id: 'op-a', reassigned_from_operator_id: null, scheduled_date: '2026-11-24', slot_index: 0 },
-      { id: 't2', assigned_operator_id: 'op-a', reassigned_from_operator_id: null, scheduled_date: '2026-11-24', slot_index: 2 },
-      { id: 't3', assigned_operator_id: 'op-a', reassigned_from_operator_id: null, scheduled_date: '2026-11-24', slot_index: 4 },
-    ];
-
-    const updatedPayloads: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (cols.includes('assigned_operator_id') && !cols.includes('slot_index')) {
-              // Today's load: op-b already has 1 task scheduled today
-              return {
-                eq: vi.fn().mockResolvedValue({
-                  data: [{ id: 'today-1', assigned_operator_id: 'op-b' }],
-                  error: null,
-                }),
-              };
-            }
-            // Past pending tasks
-            return {
-              eq: vi.fn().mockReturnValue({
-                lt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({ data: pastPending, error: null }),
-                  }),
-                }),
-              }),
-            };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updatedPayloads.push(payload);
-            return {
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'cashier_shifts') {
-        return {
-          select: vi.fn().mockReturnValue({
-            gte: vi.fn().mockReturnValue({
-              lte: vi.fn().mockResolvedValue({
-                // op-a did NOT open a shift on 2026-11-24 (libur)
-                data: [{ cashier_id: 'op-b', opened_at: '2026-11-24T08:00:00Z' }],
-                error: null,
-              }),
-            }),
-          }),
-        };
-      }
-      return {};
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      deferredCount: 1,
+      todayLoad: { 'op-a': 0, 'op-b': 2 },
     });
 
-    // Quota is 2/day, op-b already has 1 task today -> only 1 deferred task should move to op-b today
     const res = await deferMissedOperatorTasksToNextDay({
       todayStr: '2026-11-25',
       quota: 2,
@@ -146,27 +108,27 @@ describe('stockOpnameService', () => {
       allOperators: operators,
     });
 
-    expect(res.deferredCount).toBe(1);
-    expect(updatedPayloads).toHaveLength(1);
-    expect(updatedPayloads[0]).toEqual({
-      assigned_operator_id: 'op-b',
-      reassigned_from_operator_id: 'op-a',
-      scheduled_date: '2026-11-25',
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'defer_missed_tasks',
+        today_str: '2026-11-25',
+        quota: 2,
+        active_operator_ids_today: ['op-b'],
+      }),
     });
+    expect(res.deferredCount).toBe(1);
     expect(res.todayLoadMap.get('op-b')).toBe(2);
   });
 
   it('computes post-count mutation breakdown strictly after counted_at', () => {
     const countedAt = '2026-11-25T10:00:00.000Z';
     const mutations: MutationRowLite[] = [
-      // Before countedAt (ignored)
       { product_id: 'p1', mutation_date: '2026-11-25T09:59:00.000Z', mutation_type: 'KELUAR_PENJUALAN', qty_in: 0, qty_out: 4 },
-      // After countedAt
       { product_id: 'p1', mutation_date: '2026-11-25T10:05:00.000Z', mutation_type: 'MASUK_PEMBELIAN', qty_in: 10, qty_out: 0 },
       { product_id: 'p1', mutation_date: '2026-11-25T10:15:00.000Z', mutation_type: 'MASUK_KLAIM_PENGGANTI', qty_in: 2, qty_out: 0 },
       { product_id: 'p1', mutation_date: '2026-11-25T10:30:00.000Z', mutation_type: 'KELUAR_PENJUALAN', qty_in: 0, qty_out: 3 },
       { product_id: 'p1', mutation_date: '2026-11-25T11:00:00.000Z', mutation_type: 'KELUAR_RETUR', qty_in: 0, qty_out: 1 },
-      // Different product (ignored)
       { product_id: 'p2', mutation_date: '2026-11-25T11:05:00.000Z', mutation_type: 'MASUK_PEMBELIAN', qty_in: 50, qty_out: 0 },
     ];
 
@@ -178,144 +140,69 @@ describe('stockOpnameService', () => {
     expect(breakdown.netDeltaSinceCount).toBe(8); // +10 + 2 - 3 - 1
   });
 
-  it('locks system_stock_snapshot when operator submits blind count', async () => {
-    let capturedTaskUpdate: any = null;
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: { id: 'task-1', product_id: 'prod-1', status: 'pending' },
-                error: null,
-              }),
-            }),
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            capturedTaskUpdate = payload;
-            return {
-              eq: vi.fn().mockReturnValue({
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: 'task-1', product_id: 'prod-1', ...payload },
-                    error: null,
-                  }),
-                }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'products') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: { id: 'prod-1', stock: 25, buy_price: 12000 },
-                error: null,
-              }),
-            }),
-          }),
-        };
-      }
-      return {};
+  it('submits blind count via /api/stock-opname/tasks and validates non-negative integer qty', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      task: {
+        id: 'task-1',
+        product_id: 'prod-1',
+        observed_qty: 22,
+        system_stock_snapshot: 25,
+        unit_cost_snapshot: 12000,
+        status: 'counted',
+        notes: 'Kurang 3 pcs di rak',
+      },
     });
 
     const result = await submitOperatorBlindCount('task-1', 22, 'Kurang 3 pcs di rak');
-    expect(capturedTaskUpdate.observed_qty).toBe(22);
-    expect(capturedTaskUpdate.system_stock_snapshot).toBe(25);
-    expect(capturedTaskUpdate.unit_cost_snapshot).toBe(12000);
-    expect(capturedTaskUpdate.status).toBe('counted');
-    expect(result.system_stock_snapshot).toBe(25);
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'submit_blind_count',
+        task_id: 'task-1',
+        observed_qty: 22,
+        notes: 'Kurang 3 pcs di rak',
+      }),
+    });
+    expect(result.observed_qty).toBe(22);
+    expect(result.status).toBe('counted');
+
+    await expect(submitOperatorBlindCount('task-1', -1)).rejects.toThrow(
+      /bilangan bulat >= 0/
+    );
   });
 
-  it('reconciles use_observed by preserving post-count transactions and inserting PENYESUAIAN_OPNAME adjustment', async () => {
-    // Scenario:
-    // At count time: system snapshot = 25, operator observed = 22 (delta = -3).
-    // After count: 2 pcs sold via POS -> live stock is now 23.
-    // Approving observed should update live stock to 23 + (-3) = 20, and insert qty_out = 3.
-    let updatedProductStock: number | null = null;
-    let insertedAdjustment: any = null;
-    let updatedTaskResolution: any = null;
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: {
-                  id: 'task-10',
-                  product_id: 'prod-1',
-                  status: 'counted',
-                  observed_qty: 22,
-                  system_stock_snapshot: 25,
-                  unit_cost_snapshot: 10000,
-                  notes: null,
-                },
-                error: null,
-              }),
-            }),
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updatedTaskResolution = payload;
-            return {
-              eq: vi.fn().mockReturnValue({
-                select: vi.fn().mockReturnValue({
-                  single: vi.fn().mockResolvedValue({
-                    data: { id: 'task-10', ...payload },
-                    error: null,
-                  }),
-                }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'products') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: { id: 'prod-1', name: 'Minyak 2L', stock: 23, buy_price: 10000 },
-                error: null,
-              }),
-            }),
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updatedProductStock = payload.stock;
-            return {
-              eq: vi.fn().mockResolvedValue({ error: null }),
-            };
-          }),
-        };
-      }
-      if (table === 'stock_opname_adjustments') {
-        return {
-          insert: vi.fn().mockImplementation((payload: any) => {
-            insertedAdjustment = payload;
-            return Promise.resolve({ error: null });
-          }),
-        };
-      }
-      return {};
+  it('reconciles use_observed via /api/stock-opname/tasks preserving post-count delta', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      task: {
+        id: 'task-10',
+        product_id: 'prod-1',
+        status: 'resolved',
+        resolution_choice: 'use_observed',
+        final_approved_qty: 22,
+        applied_delta: -3,
+        variance_value: -30000,
+      },
     });
 
-    await resolveOpnameTask({
+    const resolved = await resolveOpnameTask({
       taskId: 'task-10',
       choice: 'use_observed',
       resolvedBy: 'admin-1',
     });
 
-    expect(updatedProductStock).toBe(20);
-    expect(insertedAdjustment.qty_in).toBe(0);
-    expect(insertedAdjustment.qty_out).toBe(3);
-    expect(insertedAdjustment.total_value).toBe(-30000);
-    expect(insertedAdjustment.reference_no).toMatch(/^OPN-/);
-    expect(updatedTaskResolution.applied_delta).toBe(-3);
-    expect(updatedTaskResolution.final_approved_qty).toBe(22);
-    expect(updatedTaskResolution.status).toBe('resolved');
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'resolve_task',
+        task_id: 'task-10',
+        choice: 'use_observed',
+        resolved_by: 'admin-1',
+      }),
+    });
+    expect(resolved.applied_delta).toBe(-3);
+    expect(resolved.final_approved_qty).toBe(22);
+    expect(resolved.status).toBe('resolved');
   });
 
   it('calculates automatic Operator KPI with 60% accuracy, 25% discipline, and 15% verified discrepancy findings', () => {
@@ -330,7 +217,6 @@ describe('stockOpnameService', () => {
     ];
 
     const tasks: OpnameTaskRecord[] = [
-      // op-a: observed 18 vs snapshot 20 -> approved observed (-2), counted on scheduled date
       {
         id: 'ta-1',
         cycle_id: 'c1',
@@ -358,7 +244,6 @@ describe('stockOpnameService', () => {
         notes: null,
         created_at: '2026-11-25T08:00:00Z',
       },
-      // op-b: observed 10 vs snapshot 20, admin recounted and proved system was 20 (false alarm!)
       {
         id: 'tb-1',
         cycle_id: 'c1',
@@ -386,7 +271,6 @@ describe('stockOpnameService', () => {
         notes: null,
         created_at: '2026-11-25T08:00:00Z',
       },
-      // op-b: second task still pending on active shift day (reduces discipline to 50%)
       {
         id: 'tb-2',
         cycle_id: 'c1',
@@ -433,11 +317,10 @@ describe('stockOpnameService', () => {
     expect(kpiB.discipline_score).toBe(50);
     expect(kpiB.discovery_score).toBe(0);
     expect(kpiB.false_alarm_count).toBe(1);
-    expect(kpiB.total_kpi_score).toBe(42.5); // 50*0.6 + 50*0.25 + 0*0.15
+    expect(kpiB.total_kpi_score).toBe(42.5);
   });
 
   it('enforces operator feature access consistency rules and rejects disabling both POS and Opname', () => {
-    // Turning on opname_only_login automatically enables can_access_opname
     expect(
       normalizeOperatorAccessUpdate(
         { can_access_pos: true, can_access_opname: false, opname_only_login: false },
@@ -449,7 +332,6 @@ describe('stockOpnameService', () => {
       opname_only_login: true,
     });
 
-    // Turning off can_access_pos when opname is enabled automatically enables opname_only_login
     expect(
       normalizeOperatorAccessUpdate(
         { can_access_pos: true, can_access_opname: true, opname_only_login: false },
@@ -461,7 +343,6 @@ describe('stockOpnameService', () => {
       opname_only_login: true,
     });
 
-    // Turning off can_access_opname when POS is enabled disables opname_only_login
     expect(
       normalizeOperatorAccessUpdate(
         { can_access_pos: true, can_access_opname: true, opname_only_login: true },
@@ -473,7 +354,6 @@ describe('stockOpnameService', () => {
       opname_only_login: false,
     });
 
-    // Disabling both POS and Opname throws an error
     expect(() =>
       normalizeOperatorAccessUpdate(
         { can_access_pos: false, can_access_opname: true, opname_only_login: true },
@@ -482,330 +362,49 @@ describe('stockOpnameService', () => {
     ).toThrow(/Minimal satu izin fitur/);
   });
 
-  it('excludes operators with can_access_opname = false from receiving deferred tasks', async () => {
-    const operators: OpnameOperator[] = [
-      { id: 'op-disabled', nama: 'Kasir Saja', role: 'operator', can_access_opname: false },
-      { id: 'op-enabled', nama: 'Petugas Opname', role: 'operator', can_access_opname: true },
-    ];
-
-    const pastPending = [
-      { id: 't1', assigned_operator_id: 'op-disabled', reassigned_from_operator_id: null, scheduled_date: '2026-11-24', slot_index: 0 },
-    ];
-
-    const updatedPayloads: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (cols.includes('assigned_operator_id') && !cols.includes('slot_index')) {
-              return {
-                eq: vi.fn().mockResolvedValue({ data: [], error: null }),
-              };
-            }
-            return {
-              eq: vi.fn().mockReturnValue({
-                lt: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({ data: pastPending, error: null }),
-                  }),
-                }),
-              }),
-            };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updatedPayloads.push(payload);
-            return {
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              }),
-            };
-          }),
-        };
-      }
-      if (table === 'cashier_shifts') {
-        return {
-          select: vi.fn().mockReturnValue({
-            gte: vi.fn().mockReturnValue({
-              lte: vi.fn().mockResolvedValue({ data: [], error: null }),
-            }),
-          }),
-        };
-      }
-      return {};
-    });
-
-    const res = await deferMissedOperatorTasksToNextDay({
-      todayStr: '2026-11-25',
-      quota: 5,
-      activeOperatorIdsToday: ['op-disabled', 'op-enabled'],
-      allOperators: operators,
-    });
-
-    expect(res.deferredCount).toBe(1);
-    expect(updatedPayloads[0]).toEqual({
-      assigned_operator_id: 'op-enabled',
-      reassigned_from_operator_id: 'op-disabled',
-      scheduled_date: '2026-11-25',
-    });
-  });
-
-  it('reassigns pending tasks of an opname-disabled operator to active opname-enabled operators', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: [
-        { id: 'op-disabled', nama: 'Kasir A', role: 'operator', can_access_opname: false },
-        { id: 'op-1', nama: 'Opname 1', role: 'operator', can_access_opname: true },
-        { id: 'op-2', nama: 'Opname 2', role: 'operator', can_access_opname: true },
-      ],
-      error: null,
-    });
-
-    const updates: any[] = [];
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (cols.includes('slot_index')) {
-              return {
-                eq: vi.fn().mockReturnValue({
-                  eq: vi.fn().mockReturnValue({
-                    order: vi.fn().mockReturnValue({
-                      order: vi.fn().mockResolvedValue({
-                        data: [
-                          {
-                            id: 'task-p1',
-                            assigned_operator_id: 'op-disabled',
-                            reassigned_from_operator_id: null,
-                            scheduled_date: '2026-11-25',
-                            slot_index: 1,
-                          },
-                          {
-                            id: 'task-p2',
-                            assigned_operator_id: 'op-disabled',
-                            reassigned_from_operator_id: null,
-                            scheduled_date: '2026-11-25',
-                            slot_index: 2,
-                          },
-                        ],
-                        error: null,
-                      }),
-                    }),
-                  }),
-                }),
-              };
-            }
-            return {
-              eq: vi.fn().mockResolvedValue({
-                data: [{ id: 'existing-1', assigned_operator_id: 'op-1' }],
-                error: null,
-              }),
-            };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updates.push(payload);
-            return {
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              }),
-            };
-          }),
-        };
-      }
-      return {};
-    });
+  it('reassigns pending tasks of an opname-disabled operator via /api/stock-opname/tasks', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({ reassignedCount: 2 });
 
     const count = await reassignPendingTasksFromOperator('op-disabled', '2026-11-26');
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reassign_tasks',
+        disabled_operator_id: 'op-disabled',
+        today_str: '2026-11-26',
+      }),
+    });
     expect(count).toBe(2);
-    expect(updates).toEqual([
-      {
-        assigned_operator_id: 'op-2',
-        reassigned_from_operator_id: 'op-disabled',
-        scheduled_date: '2026-11-26',
-      },
-      {
-        assigned_operator_id: 'op-1',
-        reassigned_from_operator_id: 'op-disabled',
-        scheduled_date: '2026-11-26',
-      },
-    ]);
   });
 
-  it('reassigns both pending and recount_requested tasks from inactive operators to active opname-enabled operators', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: [
-        { id: 'op-resigned', nama: 'Mantan Kasir', role: 'operator', is_active: false, can_access_opname: false },
-        { id: 'op-active-1', nama: 'Kasir Aktif 1', role: 'operator', is_active: true, can_access_opname: true },
-        { id: 'op-active-2', nama: 'Kasir Aktif 2', role: 'operator', is_active: true, can_access_opname: true },
-      ],
-      error: null,
-    });
-
-    const updates: any[] = [];
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'pengelola') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'op-resigned', is_active: false, can_access_opname: false }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockImplementation((cols: string) => {
-            if (cols.includes('recount_operator_id')) {
-              return {
-                in: vi.fn().mockReturnValue({
-                  order: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({
-                      data: [
-                        {
-                          id: 't-pend-1',
-                          status: 'pending',
-                          assigned_operator_id: 'op-resigned',
-                          reassigned_from_operator_id: null,
-                          recount_operator_id: null,
-                          scheduled_date: '2026-11-25',
-                          slot_index: 1,
-                        },
-                        {
-                          id: 't-rec-1',
-                          status: 'recount_requested',
-                          assigned_operator_id: 'op-active-1',
-                          reassigned_from_operator_id: null,
-                          recount_operator_id: 'op-resigned',
-                          scheduled_date: '2026-11-25',
-                          slot_index: 2,
-                        },
-                      ],
-                      error: null,
-                    }),
-                  }),
-                }),
-              };
-            }
-            return {
-              eq: vi.fn().mockResolvedValue({
-                data: [{ id: 'today-1', assigned_operator_id: 'op-active-1' }],
-                error: null,
-              }),
-            };
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            updates.push(payload);
-            return {
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              }),
-            };
-          }),
-        };
-      }
-      return {};
+  it('reassigns or returns tasks from inactive operators via /api/stock-opname/tasks', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      reassignedCount: 2,
+      returnedToQueueCount: 0,
     });
 
     const res = await reassignTasksFromInactiveOperators('2026-11-26');
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'reassign_tasks',
+        today_str: '2026-11-26',
+      }),
+    });
     expect(res).toEqual({ reassignedCount: 2, returnedToQueueCount: 0 });
-    expect(updates).toEqual([
-      {
-        assigned_operator_id: 'op-active-2',
-        reassigned_from_operator_id: 'op-resigned',
-        scheduled_date: '2026-11-26',
-      },
-      {
-        recount_operator_id: 'op-active-2',
-      },
-    ]);
-  });
-
-  it('returns pending tasks to cycle queue and reverts recount_requested when no active opname operator exists', async () => {
-    (supabase.rpc as any).mockResolvedValue({
-      data: [
-        { id: 'op-resigned', nama: 'Mantan Kasir', role: 'operator', is_active: false, can_access_opname: false },
-      ],
-      error: null,
-    });
-
-    const deletedIds: string[] = [];
-    const revertedPayloads: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'pengelola') {
-        return {
-          select: vi.fn().mockResolvedValue({
-            data: [{ id: 'op-resigned', is_active: false, can_access_opname: false }],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'stock_opname_tasks') {
-        return {
-          select: vi.fn().mockReturnValue({
-            in: vi.fn().mockReturnValue({
-              order: vi.fn().mockReturnValue({
-                order: vi.fn().mockResolvedValue({
-                  data: [
-                    {
-                      id: 't-pend-only',
-                      status: 'pending',
-                      assigned_operator_id: 'op-resigned',
-                      reassigned_from_operator_id: null,
-                      recount_operator_id: null,
-                      scheduled_date: '2026-11-25',
-                      slot_index: 1,
-                    },
-                    {
-                      id: 't-rec-only',
-                      status: 'recount_requested',
-                      assigned_operator_id: 'op-resigned',
-                      reassigned_from_operator_id: null,
-                      recount_operator_id: 'op-resigned',
-                      scheduled_date: '2026-11-25',
-                      slot_index: 2,
-                    },
-                  ],
-                  error: null,
-                }),
-              }),
-            }),
-          }),
-          delete: vi.fn().mockReturnValue({
-            eq: vi.fn().mockImplementation((_col: string, id: string) => {
-              deletedIds.push(id);
-              return {
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              };
-            }),
-          }),
-          update: vi.fn().mockImplementation((payload: any) => {
-            revertedPayloads.push(payload);
-            return {
-              eq: vi.fn().mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null }),
-              }),
-            };
-          }),
-        };
-      }
-      return {};
-    });
-
-    const res = await reassignTasksFromInactiveOperators('2026-11-26');
-    expect(res).toEqual({ reassignedCount: 0, returnedToQueueCount: 2 });
-    expect(deletedIds).toEqual(['t-pend-only']);
-    expect(revertedPayloads).toEqual([{ status: 'counted', recount_operator_id: null }]);
   });
 
   it('excludes inactive operators in getOperatorAccessConfigs and sets isActive flag in calculateOperatorOpnameKpis', async () => {
-    (supabase.rpc as any).mockResolvedValueOnce({
-      data: [
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      configs: [
         { id: 'op-1', nama: 'Aktif', email: 'a@k.id', role: 'operator', is_active: true, can_access_pos: true, can_access_opname: true, opname_only_login: false },
         { id: 'op-2', nama: 'Keluar', email: 'k@k.id', role: 'operator', is_active: false, can_access_pos: false, can_access_opname: false, opname_only_login: false },
       ],
-      error: null,
     });
 
     const configs = await getOperatorAccessConfigs();
+    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/operators?mode=access_configs');
     expect(configs).toHaveLength(1);
     expect(configs[0].id).toBe('op-1');
 
@@ -818,5 +417,165 @@ describe('stockOpnameService', () => {
     );
     expect(kpis.find((k) => k.operator_id === 'op-1')?.isActive).toBe(true);
     expect(kpis.find((k) => k.operator_id === 'op-2')?.isActive).toBe(false);
+  });
+
+  it('routes cycle, blind-count, recount, comparison, KPI, and operator access operations to /api/stock-opname/*', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({
+        cycle: { id: 'cyc-1', cycle_number: 2, status: 'active', started_at: '2026-11-25T00:00:00Z' },
+        progress: { cycleNumber: 2, totalActiveProducts: 50, assignedInCycle: 15, countedOrResolvedInCycle: 10, resolvedInCycle: 5 },
+      })
+      .mockResolvedValueOnce({
+        progress: { cycleNumber: 2, totalActiveProducts: 50, assignedInCycle: 15, countedOrResolvedInCycle: 10, resolvedInCycle: 5 },
+      })
+      .mockResolvedValueOnce({
+        tasks: [
+          {
+            id: 't-blind-1',
+            cycle_id: 'cyc-1',
+            cycle_number: 2,
+            slot_index: 0,
+            product_id: 'p1',
+            sku: 'SKU-1',
+            product_name: 'Beras',
+            unit: 'kg',
+            category_group: 'Sembako',
+            scheduled_date: '2026-11-25',
+            status: 'pending',
+            is_reassigned: false,
+            is_recount_task: false,
+            observed_qty: null,
+            counted_at: null,
+            recount_qty: null,
+            recounted_at: null,
+            notes: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ operators: [{ id: 'op-1', nama: 'Op 1', role: 'operator' }] })
+      .mockResolvedValueOnce({ access: { id: 'op-1', nama: 'Op 1', role: 'operator', can_access_pos: true, can_access_opname: true, opname_only_login: false } })
+      .mockResolvedValueOnce({ config: { can_access_pos: true, can_access_opname: false, opname_only_login: false }, reassignedCount: 3 })
+      .mockResolvedValueOnce({ cycleNumber: 2, cycleId: 'cyc-1', quota: 15, deferredCount: 0, assignedCount: 5, totalActiveProducts: 50, cycleAssignedCount: 20, operatorsCount: 2 })
+      .mockResolvedValueOnce({ task: { id: 't-1', status: 'recount_requested', recount_operator_id: 'op-2' } })
+      .mockResolvedValueOnce({ task: { id: 't-1', status: 'recounted', recount_qty: 19 } })
+      .mockResolvedValueOnce({ rows: [{ id: 't-1', sku: 'SKU-1', product_name: 'Beras' }] })
+      .mockResolvedValueOnce({ approvedCount: 4 })
+      .mockResolvedValueOnce({ kpis: [{ operator_id: 'op-1', total_kpi_score: 95 }] });
+
+    const cycle = await getOrCreateActiveCycle();
+    expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/stock-opname?action=active_cycle');
+    expect(cycle.cycle_number).toBe(2);
+
+    const progress = await getActiveCycleProgress();
+    expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/stock-opname?action=active_cycle');
+    expect(progress.totalActiveProducts).toBe(50);
+
+    const blindTasks = await getOperatorBlindTasks('op-1', '2026-11-25');
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      3,
+      '/api/stock-opname?action=operator_blind_tasks&scheduled_date=2026-11-25&operator_id=op-1'
+    );
+    expect(blindTasks).toHaveLength(1);
+    expect((blindTasks[0] as any).system_stock_snapshot).toBeUndefined();
+
+    const ops = await getOpnameOperators({ includeDisabled: true });
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      4,
+      '/api/stock-opname/operators?mode=operators&include_disabled=true'
+    );
+    expect(ops[0].nama).toBe('Op 1');
+
+    const myAccess = await getCurrentOperatorAccess('op-1');
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      5,
+      '/api/stock-opname/operators?mode=current_access'
+    );
+    expect(myAccess.can_access_opname).toBe(true);
+
+    const updRes = await updateOperatorAccessConfig('op-1', {
+      can_access_pos: true,
+      can_access_opname: false,
+      opname_only_login: false,
+    });
+    expect(apiFetch).toHaveBeenNthCalledWith(6, '/api/stock-opname/operators', {
+      method: 'PUT',
+      body: JSON.stringify({
+        operator_id: 'op-1',
+        can_access_pos: true,
+        can_access_opname: false,
+        opname_only_login: false,
+      }),
+    });
+    expect(updRes.reassignedCount).toBe(3);
+
+    const assignRes = await ensureDailyOpnameAssignments({
+      operatorId: 'op-1',
+      todayStr: '2026-11-25',
+    });
+    expect(apiFetch).toHaveBeenNthCalledWith(7, '/api/stock-opname', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'ensure_daily_tasks',
+        today_str: '2026-11-25',
+        operator_id: 'op-1',
+      }),
+    });
+    expect(assignRes.assignedCount).toBe(5);
+
+    const reqRecount = await requestTaskRecount('t-1', 'op-2', 'Cek ulang rak A');
+    expect(apiFetch).toHaveBeenNthCalledWith(8, '/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'request_recount',
+        task_id: 't-1',
+        recount_operator_id: 'op-2',
+        notes: 'Cek ulang rak A',
+      }),
+    });
+    expect(reqRecount.status).toBe('recount_requested');
+
+    const subRecount = await submitRecountObservation('t-1', 19, 'op-2', 'Sesuai');
+    expect(apiFetch).toHaveBeenNthCalledWith(9, '/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'submit_recount',
+        task_id: 't-1',
+        recount_qty: 19,
+        recount_operator_id: 'op-2',
+        notes: 'Sesuai',
+      }),
+    });
+    expect(subRecount.recount_qty).toBe(19);
+
+    const compRows = await getOpnameComparisonList({
+      mode: 'custom',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+      status: 'counted',
+      operatorId: 'op-1',
+    });
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      10,
+      '/api/stock-opname?action=comparison_list&mode=custom&start_date=2026-11-01&end_date=2026-11-30&status=counted&operator_id=op-1'
+    );
+    expect(compRows).toHaveLength(1);
+
+    const bulkCount = await resolveBulkZeroVarianceTasks(['t-2', 't-3'], 'admin-1');
+    expect(apiFetch).toHaveBeenNthCalledWith(11, '/api/stock-opname/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'resolve_bulk_zero',
+        task_ids: ['t-2', 't-3'],
+        resolved_by: 'admin-1',
+      }),
+    });
+    expect(bulkCount).toBe(4);
+
+    const kpiRows = await getOperatorOpnameKpis('2026-11-01', '2026-11-30');
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      12,
+      '/api/stock-opname?action=operator_kpis&start_date=2026-11-01&end_date=2026-11-30'
+    );
+    expect(kpiRows[0].total_kpi_score).toBe(95);
   });
 });
