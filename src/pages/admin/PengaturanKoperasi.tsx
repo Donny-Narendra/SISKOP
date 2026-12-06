@@ -4,7 +4,6 @@ import { useFeedback } from '../../context/FeedbackContext';
 import {
   getKoperasiProfile,
   updateKoperasiProfile,
-  isTableMigratedInSupabase,
   KoperasiProfile,
   DEFAULT_KOPERASI_PROFILE,
   getLoanSettings,
@@ -184,7 +183,6 @@ export default function PengaturanKoperasi({
   const [form, setForm] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
   const [isLoading, setIsLoading] = useState(initialLoading);
   const [isSaving, setIsSaving] = useState(false);
-  const [isLocalOnly, setIsLocalOnly] = useState(false);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -216,7 +214,6 @@ export default function PengaturanKoperasi({
   const [auditLogsCount, setAuditLogsCount] = useState<number>(initialAuditLogsCount);
   const [auditLogsOldestDate, setAuditLogsOldestDate] = useState<string | null>(null);
   const [auditLogsNewestDate, setAuditLogsNewestDate] = useState<string | null>(null);
-  const [auditSchemaMigrated, setAuditSchemaMigrated] = useState<boolean>(true);
   const [isLoadingAuditOverview, setIsLoadingAuditOverview] = useState<boolean>(false);
   const [isTogglingAuditLogging, setIsTogglingAuditLogging] = useState<boolean>(false);
   const [isExportingAuditExcel, setIsExportingAuditExcel] = useState<boolean>(false);
@@ -267,7 +264,6 @@ export default function PengaturanKoperasi({
       setAuditLogsCount(overview.totalRows);
       setAuditLogsOldestDate(overview.oldestDate);
       setAuditLogsNewestDate(overview.newestDate);
-      setAuditSchemaMigrated(overview.schemaMigrated);
     } catch {
       // Abaikan jika tabel belum tersedia di environment uji
     } finally {
@@ -646,9 +642,6 @@ export default function PengaturanKoperasi({
   const loadProfile = async () => {
     setIsLoading(true);
     try {
-      const isMigrated = await isTableMigratedInSupabase();
-      setIsLocalOnly(!isMigrated);
-
       const data = await getKoperasiProfile(true);
       setForm(data);
     } catch (err: any) {
@@ -733,10 +726,8 @@ export default function PengaturanKoperasi({
         setForm(res.data);
 
         if (res.isLocalFallback) {
-          setIsLocalOnly(true);
           showToast('Profil tersimpan di penyimpanan lokal browser. Database belum termigrasi.', 'warning');
         } else {
-          setIsLocalOnly(false);
           showToast('Profil koperasi & header struk berhasil diperbarui ke database!', 'success');
         }
       } else {
@@ -764,31 +755,6 @@ export default function PengaturanKoperasi({
             </p>
           </div>
         </div>
-
-        {/* Database Migration Notice Banner */}
-        {isLocalOnly && (
-          <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3.5 text-amber-900 shadow-xs transition-all">
-            <div className="p-2 bg-amber-100 rounded-lg text-amber-700 shrink-0">
-              <Database className="w-5 h-5" />
-            </div>
-            <div className="text-sm space-y-1">
-              <div className="font-semibold text-amber-900 flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 text-amber-600" />
-                Mode Penyimpanan Lokal Aktif (Tabel Database Belum Dibuat)
-              </div>
-              <p className="text-amber-800 text-xs leading-relaxed">
-                Tabel <code className="bg-amber-200/60 px-1 py-0.5 rounded text-[11px] font-mono font-semibold">public.koperasi_profile</code> belum ditemukan di skema Supabase aktif.
-                Perubahan yang Anda simpan tetap berfungsi normal melalui penyimpanan lokal browser (localStorage) pada perangkat ini.
-              </p>
-              <p className="text-amber-700 text-xs">
-                Untuk menyinkronkan profil ke database cloud Supabase, jalankan migrasi SQL:{' '}
-                <code className="bg-amber-200/80 px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold text-amber-950">
-                  supabase/migrations/017_create_koperasi_profile.sql
-                </code>
-              </p>
-            </div>
-          </div>
-        )}
 
         {isLoading ? (
           <div className="bg-white p-12 rounded-xl shadow-xs border border-slate-200 text-center">
@@ -1516,22 +1482,12 @@ export default function PengaturanKoperasi({
             </div>
 
             <div className="p-6 space-y-5">
-              {!auditSchemaMigrated && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div>
-                    Kolom kontrol <code className="font-mono font-semibold">audit_logging_enabled</code> belum terdeteksi di database. Jalankan migrasi{' '}
-                    <code className="font-mono font-semibold">supabase/migrations/20261201_audit_logs_controls.sql</code> di SQL Editor Supabase agar kontrol suspend &amp; clear aktif sepenuhnya.
-                  </div>
-                </div>
-              )}
-
               {!auditLoggingEnabled && (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
                   <PauseCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div className="leading-relaxed">
-                    <strong className="font-bold">Mode Suspend Aktif:</strong> Trigger database dan pencatatan aplikasi ke{' '}
-                    <code className="font-mono font-semibold">public.audit_logs</code> sedang dilewati sementara. Jangan lupa mengaktifkan kembali saklar di atas setelah proses impor massal selesai.
+                    <strong className="font-bold">Mode Suspend Aktif:</strong> Pencatatan aplikasi ke{' '}
+                    <code className="font-mono font-semibold">audit_logs</code> D1 sedang dilewati sementara. Jangan lupa mengaktifkan kembali saklar di atas setelah proses impor massal selesai.
                   </div>
                 </div>
               )}
@@ -2025,7 +1981,7 @@ export default function PengaturanKoperasi({
                     Konfirmasi Bersihkan Audit Logs
                   </h3>
                   <p className="text-xs text-rose-700 font-medium">
-                    Tindakan Permanen • Tabel public.audit_logs
+                    Tindakan Permanen • Tabel audit_logs D1
                   </p>
                 </div>
               </div>
@@ -2049,7 +2005,7 @@ export default function PengaturanKoperasi({
                     Peringatan Penghapusan Permanen:
                   </span>
                   Sebanyak <strong>{auditLogsCount.toLocaleString('id-ID')} baris log</strong> di{' '}
-                  <code className="font-mono font-semibold">public.audit_logs</code> akan dihapus secara permanen. Setelah dibersihkan, sistem akan menyisakan 1 baris penanda akuntabilitas bahwa riwayat audit telah dibersihkan.
+                  <code className="font-mono font-semibold">audit_logs</code> D1 akan dihapus secara permanen. Setelah dibersihkan, sistem akan menyisakan 1 baris penanda akuntabilitas bahwa riwayat audit telah dibersihkan.
                 </div>
               </div>
 

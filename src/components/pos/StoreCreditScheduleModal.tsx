@@ -17,7 +17,6 @@ import {
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
 import {
   generateCompactRegisterSync,
   generateNextCompactRegister,
@@ -55,7 +54,7 @@ export default function StoreCreditScheduleModal({
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
-    generateNextCompactRegister(supabase, {
+    generateNextCompactRegister({
       table: 'store_credit_payments',
       column: 'receipt_number',
       prefix: 'KB',

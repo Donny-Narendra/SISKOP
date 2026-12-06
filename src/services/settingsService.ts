@@ -144,20 +144,6 @@ function normalizeServerSettings(
 }
 
 /**
- * Mengecek apakah endpoint `/api/settings` (Cloudflare D1 `cooperative_settings`) aktif.
- */
-export async function isTableMigratedInSupabase(): Promise<boolean> {
-  try {
-    const res = await apiFetch<{ settings?: Record<string, any> }>('/api/settings', {
-      method: 'GET',
-    });
-    return Boolean(res?.settings);
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Mengambil profil & pengaturan koperasi dari `GET /api/settings` (Cloudflare D1)
  * dengan fallback aman ke localStorage dan nilai default.
  */

@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
 import {
   formatCompactRegister,
   generateNextCompactRegister,
@@ -87,7 +86,7 @@ export default function BayarBonModal({
       }
       const syncFallback = formatCompactRegister('KB', 1);
       setReferenceNo(syncFallback);
-      generateNextCompactRegister(supabase, {
+      generateNextCompactRegister({
         table: 'store_credit_payments',
         column: 'receipt_number',
         prefix: 'KB',
