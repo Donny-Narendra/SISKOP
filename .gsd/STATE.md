@@ -1,17 +1,14 @@
 ## Current Position
-- **Phase**: 101 (completed)
-- **Task**: All tasks complete
-- **Status**: Verified
+- **Phase**: 102 (Fase 4 Wave 3: Migrasi Toko Retail, Kasir POS Atomik, Shift Kasir, Bon Toko, & Laporan Retail ke Cloudflare D1)
+- **Task**: Planning complete
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 101 (*Fase 4 Wave 2: Migrasi Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, dan Matriks Pinjaman ke Cloudflare Pages Functions + D1*) executed and verified (`PASS`, `7/7` must-haves):
-- **Wave 1 (`101-1-PLAN.md`, commits `fe0ef65b`, `c0c22f91`)**:
-  - 9 endpoint Cloudflare Pages Functions di `functions/api/loans/` (`products.ts`, `index.ts`, `active-same-type.ts`, `[id].ts`, `[id]/approve.ts`, `[id]/reject.ts`, `repayments.ts`, `matrix.ts`, `import.ts`) menggunakan `env.DB` (D1), `executeChunkedBatch`, `toIntRupiah`, `getEffectivePeriodDateIso`, `requireAdmin`, dan `writeAuditLog`.
-  - Validasi server-side Top-Up sejenis, approval rollover atomik bebas orphan (`payment_method = 'Kompensasi Top-Up'`), keseimbangan `cash_flow` (`direction = 'in' | 'out'`), serta pelunasan/pembatalan angsuran berbasis tanggal efektif periode.
-- **Wave 2 (`101-2-PLAN.md`, commits `13326d84`, `f7763abc`)**:
-  - Migrasi `src/services/loanService.ts`, `src/services/loanMatrixService.ts`, bagian angsuran pinjaman `src/services/salaryImportService.ts`, dan pembersihan query langsung Supabase pada halaman pinjaman admin (`PengajuanPinjaman.tsx`, `ApprovalPinjaman.tsx`, `DetailPinjaman.tsx`, `LoanMatrix.tsx`, `TerimaSetoran.tsx`, `SetoranPage.tsx`) ke `apiFetch('/api/loans...')`.
-  - Verifikasi `npx tsc -p functions/tsconfig.json --noEmit`, `npm run build`, dan 6 skenario uji empiris E2E pada `wrangler pages dev` + D1 lokal.
-- **Verifikasi Independen (`.gsd/phases/101/VERIFICATION.md`)**: `PASS` (`7/7` must-haves, `0` failures).
+Phase 102 planned across 2 waves (`.gsd/phases/102/`):
+- **Wave 1 (`102-1-PLAN.md`)**: 11 Cloudflare Pages Functions di `functions/api/products/`, `functions/api/pos/`, `functions/api/store-credit/`, dan `functions/api/reports/retail.ts` berbasis `env.DB` (D1), `env.DB.batch()` + optimistic guard stok/saldo, `cashier_shifts` real-time, dan `cash_flow` (`direction = 'in' | 'out'`) berbasis tanggal efektif periode.
+- **Wave 2 (`102-2-PLAN.md`)**: Migrasi seluruh service & halaman frontend Retail/POS/Bon Toko/Laporan Retail ke `apiFetch` + verifikasi `tsc`, `npm run build`, dan 5 skenario uji empiris E2E pada `wrangler pages dev` + D1 lokal.
+
+Previous completed phase: Phase 101 (*Fase 4 Wave 2: Modul Pinjaman 0% Bunga, Top-Up Kompensasi, Pelunasan Massal, & Matriks Pinjaman*) — Verified `PASS` (`7/7` must-haves).
 
 ## Next Steps
-1. Lanjutkan ke gelombang migrasi Cloudflare D1 berikutnya (misalnya Modul POS / Inventori / Arus Kas / Laporan Keuangan / Tutup Bulan).
+1. `/execute 102` — Jalankan Wave 1 (`102-1-PLAN.md`) dan Wave 2 (`102-2-PLAN.md`).
