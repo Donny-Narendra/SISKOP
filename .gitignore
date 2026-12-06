@@ -22,6 +22,9 @@ node_modules/
 .vite/
 .vitest/
 
+# Environment & Wrangler secrets
+.env
+.env.local
 .wrangler/
 .dev.vars
 
