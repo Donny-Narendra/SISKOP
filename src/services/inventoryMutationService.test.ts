@@ -14,20 +14,18 @@ import {
   InventoryMutation,
   ProductOption,
 } from './inventoryMutationService';
-import { supabase } from '../lib/supabaseClient';
+import { apiFetch } from '../lib/apiClient';
 
-vi.mock('../lib/supabaseClient', () => ({
-  supabase: {
-    from: vi.fn(),
-  },
+vi.mock('../lib/apiClient', () => ({
+  apiFetch: vi.fn(),
 }));
 
 describe('inventoryMutationService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetInventoryMutationMockState();
-    // Default mock supabase.from returns null to trigger safe in-memory fallback
-    (supabase.from as any).mockReturnValue(undefined);
+    // Default mock apiFetch returns undefined to trigger safe in-memory fallback
+    vi.mocked(apiFetch).mockResolvedValue(undefined as any);
   });
 
   describe('Utility & Helper Functions', () => {
@@ -94,10 +92,10 @@ describe('inventoryMutationService', () => {
       expect(kpi.totalTransaksi).toBe(3);
     });
 
-    it('shouldFallback correctly recognizes database errors and schema cache faults', () => {
+    it('shouldFallback correctly recognizes database, HTTP, and network errors', () => {
       expect(shouldFallback({ code: '42P01' })).toBe(true);
-      expect(shouldFallback({ code: 'PGRST202' })).toBe(true);
-      expect(shouldFallback({ message: 'relation "public.v_inventory_mutations" does not exist' })).toBe(true);
+      expect(shouldFallback({ status: 503, message: 'Service Unavailable' })).toBe(true);
+      expect(shouldFallback({ message: 'no such table: v_inventory_mutations' })).toBe(true);
       expect(shouldFallback({ message: 'Failed to fetch' })).toBe(true);
       expect(shouldFallback(null)).toBe(false);
       expect(shouldFallback(undefined)).toBe(false);
@@ -231,13 +229,6 @@ describe('inventoryMutationService', () => {
 
   describe('getProductStockLedger', () => {
     it('should calculate initialBalance and sequential balance_after with mathematical rigor', async () => {
-      // Siapkan mutasi uji teratur untuk prod-test:
-      // Saldo awal sebelum periode (2026-09-15): Masuk 100
-      // Periode uji: 2026-10-01 s/d 2026-10-31
-      // Transaksi 1: 2026-10-05, Keluar 20 -> Saldo: 100 - 20 = 80
-      // Transaksi 2: 2026-10-10, Masuk 50  -> Saldo: 80 + 50 = 130
-      // Transaksi 3: 2026-10-15, Keluar 10 -> Saldo: 130 - 10 = 120
-      // Transaksi 4: 2026-10-20, Masuk 5   -> Saldo: 120 + 5 = 125
       const testProduct: ProductOption = {
         id: 'prod-test-ledger',
         name: 'Gula Aren Kristal 1kg',
@@ -314,41 +305,37 @@ describe('inventoryMutationService', () => {
 
       const ledger = await getProductStockLedger('prod-test-ledger', '2026-10-01', '2026-10-31');
 
-      // Verifikasi identitas produk
       expect(ledger.productId).toBe('prod-test-ledger');
       expect(ledger.productName).toBe('Gula Aren Kristal 1kg');
       expect(ledger.sku).toBe('GLA-AREN');
       expect(ledger.unit).toBe('pouch');
 
-      // Verifikasi Saldo Awal (sebelum 1 Okt = mutasi September = 100)
       expect(ledger.initialBalance).toBe(100);
-
-      // Verifikasi Jumlah Baris Mutasi Periode Oktober (4 transaksi)
       expect(ledger.mutations).toHaveLength(4);
-
-      // Verifikasi Setiap Baris Running Balance (balance_after)
-      expect(ledger.mutations[0].balance_after).toBe(80);   // 100 - 20
-      expect(ledger.mutations[1].balance_after).toBe(130);  // 80 + 50
-      expect(ledger.mutations[2].balance_after).toBe(120);  // 130 - 10
-      expect(ledger.mutations[3].balance_after).toBe(125);  // 120 + 5
-
-      // Verifikasi Saldo Akhir
+      expect(ledger.mutations[0].balance_after).toBe(80);
+      expect(ledger.mutations[1].balance_after).toBe(130);
+      expect(ledger.mutations[2].balance_after).toBe(120);
+      expect(ledger.mutations[3].balance_after).toBe(125);
       expect(ledger.finalBalance).toBe(125);
 
-      // Verifikasi Hukum Konsistensi Akuntansi:
-      // finalBalance === initialBalance + totalMasuk - totalKeluar
-      expect(ledger.kpi.totalMasuk).toBe(55); // 50 + 5
-      expect(ledger.kpi.totalKeluar).toBe(30); // 20 + 10
-      expect(ledger.kpi.netPerubahan).toBe(25); // 55 - 30
-      expect(ledger.finalBalance).toBe(ledger.initialBalance + ledger.kpi.totalMasuk - ledger.kpi.totalKeluar);
+      expect(ledger.kpi.totalMasuk).toBe(55);
+      expect(ledger.kpi.totalKeluar).toBe(30);
+      expect(ledger.kpi.netPerubahan).toBe(25);
+      expect(ledger.finalBalance).toBe(
+        ledger.initialBalance + ledger.kpi.totalMasuk - ledger.kpi.totalKeluar
+      );
     });
 
     it('should respect initialBalanceOverride parameter if provided', async () => {
       const ledger = await getProductStockLedger('prod-1', '2026-10-01', '2026-10-31', 200);
 
       expect(ledger.initialBalance).toBe(200);
-      expect(ledger.mutations[0].balance_after).toBe(200 + ledger.mutations[0].qty_in - ledger.mutations[0].qty_out);
-      expect(ledger.finalBalance).toBe(ledger.initialBalance + ledger.kpi.totalMasuk - ledger.kpi.totalKeluar);
+      expect(ledger.mutations[0].balance_after).toBe(
+        200 + ledger.mutations[0].qty_in - ledger.mutations[0].qty_out
+      );
+      expect(ledger.finalBalance).toBe(
+        ledger.initialBalance + ledger.kpi.totalMasuk - ledger.kpi.totalKeluar
+      );
     });
 
     it('should handle product with no mutations in date range gracefully', async () => {
@@ -371,8 +358,23 @@ describe('inventoryMutationService', () => {
     });
   });
 
-  describe('Supabase Database Integration & Fallback Handling', () => {
-    it('should fetch from supabase v_inventory_mutations when database is online', async () => {
+  describe('D1 API Integration (/api/products/mutations) & Fallback Handling', () => {
+    it('should fetch products via /api/products/mutations?mode=products when online', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        products: [
+          { id: 'p-d1', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 },
+        ],
+      });
+
+      const products = await getAllProductsForFilter();
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/products/mutations?mode=products');
+      expect(products).toEqual([
+        { id: 'p-d1', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 },
+      ]);
+    });
+
+    it('should fetch unified mutations from /api/products/mutations with query params', async () => {
       const mockDbMutations = [
         {
           mutation_id: 'db-1',
@@ -384,57 +386,80 @@ describe('inventoryMutationService', () => {
           qty_in: 25,
           qty_out: 0,
           unit_price: 50000,
-          notes: 'Restock dari database Supabase',
+          notes: 'Restock dari D1',
+          product_name: 'Kopi Arabika 1kg',
+          sku: 'KOP-ARB',
+          unit: 'kg',
+          balance_after: 25,
         },
       ];
 
-      const mockDbProducts = [
-        { id: 'p-online', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 },
-      ];
-
-      (supabase.from as any).mockImplementation((tableName: string) => {
-        if (tableName === 'v_inventory_mutations') {
-          const query: any = {
-            select: vi.fn(() => query),
-            gte: vi.fn(() => query),
-            lte: vi.fn(() => query),
-            order: vi.fn(() => query),
-            then: (resolve: any) => resolve({ data: mockDbMutations, error: null }),
-          };
-          return query;
-        }
-        if (tableName === 'products') {
-          const query: any = {
-            select: vi.fn(() => query),
-            in: vi.fn().mockResolvedValue({ data: mockDbProducts, error: null }),
-          };
-          return query;
-        }
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null }),
-        };
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        mutations: mockDbMutations,
+        kpi: {
+          totalMasuk: 25,
+          totalKeluar: 0,
+          netPerubahan: 25,
+          totalNilaiMasuk: 1250000,
+          totalNilaiKeluar: 0,
+          totalTransaksi: 1,
+        },
       });
 
       const res = await getInventoryMutations({
         startDate: '2026-10-01',
         endDate: '2026-10-31',
+        productId: 'p-online',
+        mutationType: 'MASUK_PEMBELIAN',
+        search: 'PO-DB',
       });
 
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/products/mutations?mode=mutations&start_date=2026-10-01&end_date=2026-10-31&product_id=p-online&mutation_type=MASUK_PEMBELIAN&search=PO-DB'
+      );
       expect(res.mutations).toHaveLength(1);
       expect(res.mutations[0].reference_number).toBe('PO-DB-001');
       expect(res.mutations[0].product_name).toBe('Kopi Arabika 1kg');
       expect(res.kpi.totalMasuk).toBe(25);
     });
 
-    it('should smoothly fallback to mock data when supabase returns schema cache error', async () => {
-      (supabase.from as any).mockReturnValue({
-        select: vi.fn().mockReturnThis(),
-        gte: vi.fn().mockReturnThis(),
-        lte: vi.fn().mockReturnThis(),
-        order: vi.fn().mockResolvedValue({
-          data: null,
-          error: { code: '42P01', message: 'relation "public.v_inventory_mutations" does not exist' },
-        }),
+    it('should fetch product stock ledger from /api/products/mutations?mode=ledger', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        product: { id: 'p-online', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 35 },
+        initialBalance: 10,
+        finalBalance: 35,
+        mutations: [
+          {
+            mutation_id: 'db-1',
+            mutation_date: '2026-10-02T10:00:00.000Z',
+            product_id: 'p-online',
+            mutation_type: 'MASUK_PEMBELIAN',
+            type_label: 'Restock Pembelian',
+            reference_number: 'PO-DB-001',
+            qty_in: 25,
+            qty_out: 0,
+            unit_price: 50000,
+            notes: 'Restock dari D1',
+            balance_after: 35,
+          },
+        ],
+      });
+
+      const ledger = await getProductStockLedger('p-online', '2026-10-01', '2026-10-31');
+
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/products/mutations?mode=ledger&product_id=p-online&start_date=2026-10-01&end_date=2026-10-31'
+      );
+      expect(ledger.initialBalance).toBe(10);
+      expect(ledger.finalBalance).toBe(35);
+      expect(ledger.mutations[0].balance_after).toBe(35);
+      expect(ledger.kpi.totalMasuk).toBe(25);
+    });
+
+    it('should smoothly fallback to mock data when apiFetch rejects with network/D1 error', async () => {
+      vi.mocked(apiFetch).mockRejectedValueOnce({
+        status: 503,
+        message: 'no such table: v_inventory_mutations',
       });
 
       const res = await getInventoryMutations({
@@ -444,95 +469,6 @@ describe('inventoryMutationService', () => {
 
       expect(res.mutations.length).toBeGreaterThan(0);
       expect(res.kpi.totalTransaksi).toBe(res.mutations.length);
-    });
-
-    it('should paginate beyond 1,000 rows and chunk product lookups by max 100 IDs', async () => {
-      const totalRows = 2350;
-      const uniqueProductsCount = 250;
-      const allDbMutations = Array.from({ length: totalRows }, (_, i) => ({
-        mutation_id: `mut-${i + 1}`,
-        mutation_date: `2026-10-15T${String(Math.floor(i / 3600) % 24).padStart(2, '0')}:00:00.000Z`,
-        product_id: `prod-${(i % uniqueProductsCount) + 1}`,
-        mutation_type: i % 5 === 0 ? 'MASUK_PEMBELIAN' : 'KELUAR_PENJUALAN',
-        type_label: i % 5 === 0 ? 'Restock Pembelian' : 'Penjualan Kasir',
-        reference_number: `REF-${i + 1}`,
-        qty_in: i % 5 === 0 ? 10 : 0,
-        qty_out: i % 5 === 0 ? 0 : 2,
-        unit_price: 1000,
-        notes: 'Paged test',
-      }));
-
-      const mutationRanges: Array<[number, number]> = [];
-      const productChunkSizes: number[] = [];
-
-      (supabase.from as any).mockImplementation((tableName: string) => {
-        if (tableName === 'v_inventory_mutations') {
-          const q: any = {
-            select: vi.fn(() => q),
-            gte: vi.fn(() => q),
-            lte: vi.fn(() => q),
-            order: vi.fn(() => q),
-            range: vi.fn((from: number, to: number) => {
-              mutationRanges.push([from, to]);
-              return Promise.resolve({
-                data: allDbMutations.slice(from, to + 1),
-                error: null,
-              });
-            }),
-          };
-          return q;
-        }
-        if (tableName === 'products') {
-          const q: any = {
-            select: vi.fn(() => q),
-            in: vi.fn((_col: string, chunk: string[]) => {
-              return {
-                range: vi.fn((from: number, to: number) => {
-                  productChunkSizes.push(chunk.length);
-                  return Promise.resolve({
-                    data: chunk
-                      .map((id) => ({
-                        id,
-                        name: `Produk ${id}`,
-                        sku: `SKU-${id}`,
-                        unit: 'pcs',
-                        stock: 10,
-                      }))
-                      .slice(from, to + 1),
-                    error: null,
-                  });
-                }),
-              };
-            }),
-          };
-          return q;
-        }
-        return {
-          select: vi.fn().mockResolvedValue({ data: [], error: null }),
-        };
-      });
-
-      const res = await getInventoryMutations({
-        startDate: '2026-10-01',
-        endDate: '2026-10-31',
-      });
-
-      // 2350 rows -> 3 pages: [0,999], [1000,1999], [2000,2999]
-      expect(mutationRanges).toEqual([
-        [0, 999],
-        [1000, 1999],
-        [2000, 2999],
-      ]);
-      // 250 unique products -> 3 chunks: 100, 100, 50
-      expect(productChunkSizes).toEqual([100, 100, 50]);
-
-      expect(res.mutations).toHaveLength(totalRows);
-      expect(res.kpi.totalTransaksi).toBe(totalRows);
-      // 470 rows with qty_in = 10 -> 4700; 1880 rows with qty_out = 2 -> 3760
-      expect(res.kpi.totalMasuk).toBe(4700);
-      expect(res.kpi.totalKeluar).toBe(3760);
-      expect(res.kpi.netPerubahan).toBe(4700 - 3760);
-      expect(res.mutations[0].product_name).toBe('Produk prod-1');
     });
   });
 });

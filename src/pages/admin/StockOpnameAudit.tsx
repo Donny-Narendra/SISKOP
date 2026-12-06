@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
-import { supabase } from '../../lib/supabaseClient';
+import { useAuth } from '../../contexts/AuthContext';
 import {
   AlertTriangle,
   Award,
@@ -116,8 +116,9 @@ function TaskStatusBadge({ row }: { row: OpnameComparisonRow }) {
 
 export default function StockOpnameAudit() {
   const { showToast } = useFeedback();
+  const { user } = useAuth();
+  const currentUserId = user?.id || '';
   const [activeTab, setActiveTab] = useState<'audit' | 'kpi' | 'access'>('audit');
-  const [currentUserId, setCurrentUserId] = useState<string>('');
 
   // Shared Date Range & Filters
   const [viewWindow, setViewWindow] = useState<'active_30d' | 'all' | 'custom'>('active_30d');
@@ -158,13 +159,6 @@ export default function StockOpnameAudit() {
   const [decisionNotes, setDecisionNotes] = useState<string>('');
   const [isSubmittingDecision, setIsSubmittingDecision] = useState<boolean>(false);
 
-  useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
-      if (data?.user?.id) {
-        setCurrentUserId(data.user.id);
-      }
-    });
-  }, []);
 
   const fetchAll = useCallback(async () => {
     setLoading(true);
