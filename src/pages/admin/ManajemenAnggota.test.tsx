@@ -1,11 +1,83 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const hookHarness = vi.hoisted(() => ({
+  active: false,
+  index: 0,
+  states: [] as any[],
+  beginRender() {
+    this.index = 0;
+  },
+  reset() {
+    this.active = false;
+    this.index = 0;
+    this.states = [];
+  },
+}));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  const useStateMock = ((initialState?: any) => {
+    if (!hookHarness.active) {
+      return actual.useState(initialState);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] =
+        typeof initialState === 'function' ? initialState() : initialState;
+    }
+    const setState = (next: any) => {
+      hookHarness.states[idx] =
+        typeof next === 'function' ? next(hookHarness.states[idx]) : next;
+    };
+    return [hookHarness.states[idx], setState];
+  }) as typeof actual.useState;
+  const useEffectMock: typeof actual.useEffect = (effect, deps) => {
+    if (!hookHarness.active) {
+      return actual.useEffect(effect, deps);
+    }
+  };
+  const useRefMock = ((initialValue?: any) => {
+    if (!hookHarness.active) {
+      return actual.useRef(initialValue);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] = { current: initialValue };
+    }
+    return hookHarness.states[idx];
+  }) as typeof actual.useRef;
+  const useMemoMock: typeof actual.useMemo = (factory, deps) => {
+    if (!hookHarness.active) {
+      return actual.useMemo(factory, deps);
+    }
+    return factory();
+  };
+
+  return {
+    ...actual,
+    useState: useStateMock,
+    useEffect: useEffectMock,
+    useRef: useRefMock,
+    useMemo: useMemoMock,
+    default: {
+      ...((actual as any).default ?? actual),
+      useState: useStateMock,
+      useEffect: useEffectMock,
+      useRef: useRefMock,
+      useMemo: useMemoMock,
+    },
+  };
+});
+
 import ManajemenAnggota, {
   buildMemberLebaranRateMap,
   triggerMemberExportExcel,
   triggerResetAllMembers,
 } from './ManajemenAnggota';
+import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRateImportModal';
+import { fetchAllAnggotaPaged, getAnggota } from '../../services/koperasiService';
 import { buildSavingsRateResolver } from '../../services/savingsRateService';
 import {
   getMembersTemplateExportData,
@@ -167,6 +239,11 @@ vi.mock('../../services/memberExporter', () => ({
 describe('ManajemenAnggota Page - Component & Comprehensive Export Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    hookHarness.reset();
+  });
+
+  afterEach(() => {
+    hookHarness.reset();
   });
 
   describe('Static UI Structure & Toolbar Buttons', () => {
@@ -723,6 +800,150 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       expect(html).toContain('data-testid="audit-suspended-banner"');
       expect(html).toContain('Mode Suspend Audit Aktif:');
       expect(html).toContain('href="/admin/pengaturan"');
+    });
+  });
+
+  describe('Online Hostname Regression (No isLocalhost Lock)', () => {
+    const getElementText = (node: React.ReactNode): string => {
+      if (node == null || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(getElementText).join('');
+      if (React.isValidElement(node)) {
+        return getElementText((node.props as any)?.children);
+      }
+      return '';
+    };
+
+    const findElements = (
+      node: React.ReactNode,
+      predicate: (el: React.ReactElement<any>) => boolean
+    ): React.ReactElement<any>[] => {
+      const results: React.ReactElement<any>[] = [];
+      const visit = (current: React.ReactNode) => {
+        if (current == null || typeof current === 'boolean') return;
+        if (Array.isArray(current)) {
+          current.forEach(visit);
+          return;
+        }
+        if (React.isValidElement(current)) {
+          if (predicate(current)) {
+            results.push(current);
+          }
+          visit((current.props as any)?.children);
+        }
+      };
+      visit(node);
+      return results;
+    };
+
+    const findButtonByLabel = (tree: React.ReactNode, label: string) => {
+      const matches = findElements(
+        tree,
+        (el) => el.type === 'button' && getElementText(el).includes(label)
+      );
+      expect(matches.length).toBeGreaterThan(0);
+      return matches[0];
+    };
+
+    it('renders Impor Saldo Simpanan, Atur Tarif Lebaran, and Impor Saldo Pinjaman enabled on online hostname with empty member list', () => {
+      const origWindow = globalThis.window;
+      (getAnggota as any).mockResolvedValueOnce([]);
+      (fetchAllAnggotaPaged as any).mockResolvedValueOnce([]);
+      globalThis.window = {
+        location: { hostname: 'siskop.pages.dev' },
+      } as unknown as Window & typeof globalThis;
+
+      try {
+        const html = renderToStaticMarkup(<ManajemenAnggota />);
+
+        expect(html).not.toContain('Sementara dinonaktifkan');
+
+        const allButtonsHtml = Array.from(
+          html.matchAll(/<button\b[\s\S]*?<\/button>/g)
+        ).map((m) => m[0]);
+
+        const buttonSpecs = [
+          {
+            label: 'Impor Saldo Simpanan',
+            title: 'Impor Saldo Simpanan (.xlsx)',
+          },
+          {
+            label: 'Atur Tarif Lebaran',
+            title: 'Atur Tarif Lebaran Massal',
+          },
+          {
+            label: 'Impor Saldo Pinjaman',
+            title: 'Impor Saldo Pinjaman (.xlsx)',
+          },
+        ];
+
+        for (const spec of buttonSpecs) {
+          const btnHtml = allButtonsHtml.find((b) => b.includes(spec.label));
+          expect(btnHtml, `Button "${spec.label}" harus dirender`).toBeDefined();
+          expect(btnHtml!).not.toMatch(/\bdisabled(?:=|[\s>])/);
+          expect(btnHtml!).not.toContain('disabled:opacity-50');
+          expect(btnHtml!).not.toContain('disabled:cursor-not-allowed');
+          expect(btnHtml!).toContain(`title="${spec.title}"`);
+        }
+      } finally {
+        globalThis.window = origWindow;
+      }
+    });
+
+    it('allows clicking Impor Saldo Simpanan, Atur Tarif Lebaran, and Impor Saldo Pinjaman to open their modals on siskop.pages.dev', async () => {
+      const origWindow = globalThis.window;
+      (getAnggota as any).mockResolvedValueOnce([]);
+      (fetchAllAnggotaPaged as any).mockResolvedValueOnce([]);
+      globalThis.window = {
+        location: { hostname: 'siskop.pages.dev' },
+      } as unknown as Window & typeof globalThis;
+
+      try {
+        hookHarness.active = true;
+        const renderTree = () => {
+          hookHarness.beginRender();
+          return ManajemenAnggota({});
+        };
+
+        let tree = renderTree();
+
+        const savingsBtn = findButtonByLabel(tree, 'Impor Saldo Simpanan');
+        const lebaranBtn = findButtonByLabel(tree, 'Atur Tarif Lebaran');
+        const loansBtn = findButtonByLabel(tree, 'Impor Saldo Pinjaman');
+
+        expect(Boolean(savingsBtn.props.disabled)).toBe(false);
+        expect(Boolean(lebaranBtn.props.disabled)).toBe(false);
+        expect(Boolean(loansBtn.props.disabled)).toBe(false);
+
+        // 1. Klik "Impor Saldo Simpanan" -> modal Upload Saldo Awal Simpanan terbuka
+        expect(getElementText(tree)).not.toContain('Upload Saldo Awal Simpanan');
+        savingsBtn.props.onClick();
+        tree = renderTree();
+        expect(getElementText(tree)).toContain('Upload Saldo Awal Simpanan');
+
+        // 2. Klik "Atur Tarif Lebaran" -> BulkLebaranRateImportModal isOpen = true
+        const lebaranModalBefore = findElements(
+          tree,
+          (el) => el.type === BulkLebaranRateImportModal
+        )[0];
+        expect(lebaranModalBefore.props.isOpen).toBe(false);
+        findButtonByLabel(tree, 'Atur Tarif Lebaran').props.onClick();
+        tree = renderTree();
+        const lebaranModalAfter = findElements(
+          tree,
+          (el) => el.type === BulkLebaranRateImportModal
+        )[0];
+        expect(lebaranModalAfter.props.isOpen).toBe(true);
+
+        // 3. Klik "Impor Saldo Pinjaman" -> modal Upload Saldo Awal Pinjaman terbuka
+        expect(getElementText(tree)).not.toContain('Upload Saldo Awal Pinjaman');
+        await findButtonByLabel(tree, 'Impor Saldo Pinjaman').props.onClick();
+        tree = renderTree();
+        expect(getElementText(tree)).toContain('Upload Saldo Awal Pinjaman');
+      } finally {
+        hookHarness.reset();
+        globalThis.window = origWindow;
+      }
     });
   });
 });
