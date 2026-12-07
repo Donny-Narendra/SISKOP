@@ -62,14 +62,15 @@ export const onRequestPost: AppPagesFunction = async ({ request, env }) => {
   }
 
   const id = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
   const passwordHash = await hashPassword(password);
   const nowIso = new Date().toISOString();
 
   await env.DB.prepare(
-    `INSERT INTO users (id, email, password_hash, full_name, role, is_active, last_login_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'admin', 1, ?, ?, ?)`
+    `INSERT INTO users (id, email, password_hash, full_name, role, is_active, active_session_id, last_login_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
   )
-    .bind(id, email, passwordHash, fullName, nowIso, nowIso, nowIso)
+    .bind(id, email, passwordHash, fullName, sessionId, nowIso, nowIso, nowIso)
     .run();
 
   const user: AuthUser = {
@@ -84,7 +85,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env }) => {
     restrictions: [],
   };
 
-  const token = await signJwt({ sub: user.id, email: user.email, role: user.role }, env.JWT_SECRET);
+  const token = await signJwt(
+    { sub: user.id, email: user.email, role: user.role, sid: sessionId },
+    env.JWT_SECRET
+  );
 
   return jsonResponse({ user }, 201, {
     'Set-Cookie': buildSessionCookie(token, request),

@@ -140,8 +140,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         return jsonResponse({ error: 'target_stock harus bernilai >= 0.' }, 400);
       }
 
-      const res = await env.DB.prepare('UPDATE products SET stock = ?, updated_at = ?')
-        .bind(targetStock, nowIso)
+      const res = await env.DB.prepare(
+        'UPDATE products SET stock = ?, updated_at = ? WHERE COALESCE(stock, 0) != ?'
+      )
+        .bind(targetStock, nowIso, targetStock)
         .run();
 
       const updatedCount = Number(res.meta?.changes ?? 0);
@@ -276,7 +278,18 @@ export const onRequestPost: AppPagesFunction = async (context) => {
               `UPDATE products
                SET sku = ?, name = ?, category_id = ?, unit = ?, buy_price = ?, sell_price = ?,
                    stock = ?, min_stock_alert = ?, is_active = ?, updated_at = ?
-               WHERE id = ?`
+               WHERE id = ?
+                 AND (
+                   COALESCE(sku, '') != COALESCE(?, '')
+                   OR COALESCE(name, '') != COALESCE(?, '')
+                   OR COALESCE(category_id, '') != COALESCE(?, '')
+                   OR COALESCE(unit, '') != COALESCE(?, '')
+                   OR COALESCE(buy_price, 0) != ?
+                   OR COALESCE(sell_price, 0) != ?
+                   OR COALESCE(stock, 0) != ?
+                   OR COALESCE(min_stock_alert, 0) != ?
+                   OR COALESCE(is_active, 1) != ?
+                 )`
             ).bind(
               item.sku,
               item.name,
@@ -288,7 +301,16 @@ export const onRequestPost: AppPagesFunction = async (context) => {
               item.min_stock_alert,
               item.is_active,
               nowIso,
-              existing.id
+              existing.id,
+              item.sku,
+              item.name,
+              item.category_id,
+              item.unit,
+              item.buy_price,
+              item.sell_price,
+              item.stock,
+              item.min_stock_alert,
+              item.is_active
             )
           );
         } else {
@@ -298,7 +320,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
               `UPDATE products
                SET sku = ?, name = ?, unit = ?, buy_price = ?, sell_price = ?,
                    stock = ?, min_stock_alert = ?, is_active = ?, updated_at = ?
-               WHERE id = ?`
+               WHERE id = ?
+                 AND (
+                   COALESCE(sku, '') != COALESCE(?, '')
+                   OR COALESCE(name, '') != COALESCE(?, '')
+                   OR COALESCE(unit, '') != COALESCE(?, '')
+                   OR COALESCE(buy_price, 0) != ?
+                   OR COALESCE(sell_price, 0) != ?
+                   OR COALESCE(stock, 0) != ?
+                   OR COALESCE(min_stock_alert, 0) != ?
+                   OR COALESCE(is_active, 1) != ?
+                 )`
             ).bind(
               item.sku,
               item.name,
@@ -309,7 +341,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
               item.min_stock_alert,
               item.is_active,
               nowIso,
-              existing.id
+              existing.id,
+              item.sku,
+              item.name,
+              item.unit,
+              item.buy_price,
+              item.sell_price,
+              item.stock,
+              item.min_stock_alert,
+              item.is_active
             )
           );
         }

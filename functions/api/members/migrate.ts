@@ -425,37 +425,55 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         'updated_at = ?',
       ];
       const bindings: unknown[] = [nama, membershipStatus, legacyStatus, nowIso];
+      const dirtyConditions: string[] = [
+        "COALESCE(nama, '') != ?",
+        "COALESCE(membership_status, '') != ?",
+        "COALESCE(status, '') != ?",
+      ];
+      const dirtyBindings: unknown[] = [nama, membershipStatus, legacyStatus];
 
       if (nomorReferensi !== null) {
         setClauses.push('nomor_referensi = ?');
         bindings.push(nomorReferensi);
+        dirtyConditions.push("COALESCE(nomor_referensi, '') != ?");
+        dirtyBindings.push(nomorReferensi);
       }
       if (satker !== null) {
         setClauses.push('satker = ?');
         bindings.push(satker);
+        dirtyConditions.push("COALESCE(satker, '') != ?");
+        dirtyBindings.push(satker);
       }
       if (tanggalLahir !== null) {
         setClauses.push('tanggal_lahir = ?');
         bindings.push(tanggalLahir);
+        dirtyConditions.push("COALESCE(tanggal_lahir, '') != ?");
+        dirtyBindings.push(tanggalLahir);
       }
       if (bankAccountNumber !== null) {
         setClauses.push('bank_account_number = ?');
         bindings.push(bankAccountNumber);
+        dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
+        dirtyBindings.push(bankAccountNumber);
       }
       if (tglAwalAnggota !== null) {
         setClauses.push('tgl_awal_anggota = ?');
         bindings.push(tglAwalAnggota);
+        dirtyConditions.push("COALESCE(tgl_awal_anggota, '') != ?");
+        dirtyBindings.push(tglAwalAnggota);
       }
       if (parsedTglAwal) {
         setClauses.push('created_at = ?');
         bindings.push(parsedTglAwal.iso);
+        dirtyConditions.push("COALESCE(created_at, '') != ?");
+        dirtyBindings.push(parsedTglAwal.iso);
       }
 
-      bindings.push(memberId);
+      bindings.push(memberId, ...dirtyBindings);
       statements.push(
-        context.env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`).bind(
-          ...bindings
-        )
+        context.env.DB.prepare(
+          `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? AND (${dirtyConditions.join(' OR ')})`
+        ).bind(...bindings)
       );
     } else {
       memberId = crypto.randomUUID();

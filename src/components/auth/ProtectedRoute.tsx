@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 
@@ -15,8 +15,15 @@ export default function ProtectedRoute({
   requireOpnameAccess?: boolean;
   requiredFeature?: string;
 }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionReplacedMessage, verifyActiveSession } = useAuth();
   const location = useLocation();
+
+  useEffect(() => {
+    if (!user?.id) {
+      return;
+    }
+    void verifyActiveSession({ respectCooldown: true });
+  }, [location.pathname, user?.id, verifyActiveSession]);
 
   if (loading) {
     return (
@@ -27,6 +34,15 @@ export default function ProtectedRoute({
   }
 
   if (!user) {
+    if (sessionReplacedMessage) {
+      return (
+        <Navigate
+          to="/login?reason=session_replaced"
+          state={{ from: location, authError: sessionReplacedMessage }}
+          replace
+        />
+      );
+    }
     return (
       <Navigate
         to="/login"

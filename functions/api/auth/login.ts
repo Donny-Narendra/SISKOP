@@ -65,8 +65,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env }) => {
   }
 
   const nowIso = new Date().toISOString();
-  await env.DB.prepare('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?')
-    .bind(nowIso, nowIso, userRow.id)
+  const sessionId = crypto.randomUUID();
+  await env.DB.prepare(
+    'UPDATE users SET active_session_id = ?, last_login_at = ?, updated_at = ? WHERE id = ?'
+  )
+    .bind(sessionId, nowIso, nowIso, userRow.id)
     .run();
 
   const restrictions = await loadUserRestrictions(env.DB, userRow.id);
@@ -83,7 +86,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env }) => {
     restrictions,
   };
 
-  const token = await signJwt({ sub: user.id, email: user.email, role: user.role }, env.JWT_SECRET);
+  const token = await signJwt(
+    { sub: user.id, email: user.email, role: user.role, sid: sessionId },
+    env.JWT_SECRET
+  );
 
   return jsonResponse({ user }, 200, {
     'Set-Cookie': buildSessionCookie(token, request),

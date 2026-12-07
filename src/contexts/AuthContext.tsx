@@ -1,5 +1,15 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { ApiError, apiFetch } from '../lib/apiClient';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ApiError,
+  apiFetch,
+  SESSION_REPLACED_EVENT,
+  verifyActiveSession as verifyActiveSessionRequest,
+} from '../lib/apiClient';
+
+export const SESSION_HEARTBEAT_INTERVAL_MS = 60_000;
+export const SESSION_ROUTE_CHECK_COOLDOWN_MS = 5_000;
+const DEFAULT_SESSION_REPLACED_MESSAGE =
+  'Sesi Anda telah digantikan oleh login baru di perangkat lain.';
 
 export type UserRole = 'admin' | 'operator';
 
@@ -24,10 +34,13 @@ export interface SetupAdminPayload {
 export interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
+  sessionReplacedMessage: string | null;
   login: (email: string, password: string) => Promise<AuthUser>;
   setupAdmin: (payload: SetupAdminPayload) => Promise<AuthUser>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<AuthUser | null>;
+  verifyActiveSession: (options?: { respectCooldown?: boolean }) => Promise<boolean>;
+  checkSessionBeforeTransaction: () => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -49,6 +62,8 @@ function normalizeAuthUser(raw: Partial<AuthUser> & { opname_only_login?: boolea
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [sessionReplacedMessage, setSessionReplacedMessage] = useState<string | null>(null);
+  const lastHeartbeatAtRef = useRef<number>(0);
 
   const refreshUser = useCallback(async (): Promise<AuthUser | null> => {
     try {
@@ -57,6 +72,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
       if (data?.user) {
         const normalized = normalizeAuthUser(data.user);
+        lastHeartbeatAtRef.current = Date.now();
+        setSessionReplacedMessage(null);
         setUser(normalized);
         return normalized;
       }
@@ -81,7 +98,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           method: 'GET',
         });
         if (!active) return;
-        setUser(data?.user ? normalizeAuthUser(data.user) : null);
+        if (data?.user) {
+          lastHeartbeatAtRef.current = Date.now();
+          setSessionReplacedMessage(null);
+          setUser(normalizeAuthUser(data.user));
+        } else {
+          setUser(null);
+        }
       } catch (err) {
         if (!active) return;
         if (!(err instanceof ApiError && err.status === 401)) {
@@ -102,12 +125,93 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    const handleSessionReplaced = (event: Event) => {
+      const customEvent = event as CustomEvent<{ message?: string }>;
+      setSessionReplacedMessage(
+        customEvent.detail?.message || DEFAULT_SESSION_REPLACED_MESSAGE
+      );
+      setUser(null);
+    };
+
+    window.addEventListener(SESSION_REPLACED_EVENT, handleSessionReplaced);
+    return () => {
+      window.removeEventListener(SESSION_REPLACED_EVENT, handleSessionReplaced);
+    };
+  }, []);
+
+  const verifyActiveSession = useCallback(
+    async (options?: { respectCooldown?: boolean }): Promise<boolean> => {
+      if (!user) {
+        return false;
+      }
+
+      const respectCooldown = options?.respectCooldown ?? false;
+      if (respectCooldown && Date.now() - lastHeartbeatAtRef.current < SESSION_ROUTE_CHECK_COOLDOWN_MS) {
+        return true;
+      }
+
+      lastHeartbeatAtRef.current = Date.now();
+      const isValid = await verifyActiveSessionRequest();
+      if (!isValid) {
+        setUser(null);
+        return false;
+      }
+      return true;
+    },
+    [user]
+  );
+
+  const checkSessionBeforeTransaction = useCallback(async (): Promise<boolean> => {
+    return verifyActiveSession({ respectCooldown: false });
+  }, [verifyActiveSession]);
+
+  useEffect(() => {
+    if (!user || typeof window === 'undefined') {
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      void verifyActiveSession({ respectCooldown: true });
+    }, SESSION_HEARTBEAT_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        Date.now() - lastHeartbeatAtRef.current >= SESSION_HEARTBEAT_INTERVAL_MS
+      ) {
+        void verifyActiveSession({ respectCooldown: false });
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      window.clearInterval(intervalId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [user, verifyActiveSession]);
+
   const login = useCallback(async (email: string, password: string): Promise<AuthUser> => {
     const data = await apiFetch<{ user: AuthUser }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
     const normalized = normalizeAuthUser(data.user);
+    lastHeartbeatAtRef.current = Date.now();
+    setSessionReplacedMessage(null);
     setUser(normalized);
     return normalized;
   }, []);
@@ -118,6 +222,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify(payload),
     });
     const normalized = normalizeAuthUser(data.user);
+    lastHeartbeatAtRef.current = Date.now();
+    setSessionReplacedMessage(null);
     setUser(normalized);
     return normalized;
   }, []);
@@ -130,6 +236,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Tetap bersihkan state lokal meskipun permintaan logout gagal
     } finally {
+      lastHeartbeatAtRef.current = 0;
+      setSessionReplacedMessage(null);
       setUser(null);
     }
   }, []);
@@ -138,12 +246,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     () => ({
       user,
       loading,
+      sessionReplacedMessage,
       login,
       setupAdmin,
       logout,
       refreshUser,
+      verifyActiveSession,
+      checkSessionBeforeTransaction,
     }),
-    [user, loading, login, setupAdmin, logout, refreshUser]
+    [
+      user,
+      loading,
+      sessionReplacedMessage,
+      login,
+      setupAdmin,
+      logout,
+      refreshUser,
+      verifyActiveSession,
+      checkSessionBeforeTransaction,
+    ]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

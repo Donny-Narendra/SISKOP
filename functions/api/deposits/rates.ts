@@ -297,7 +297,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
          monthly_rate = excluded.monthly_rate,
          cycle_label = excluded.cycle_label,
          notes = excluded.notes,
-         updated_at = excluded.updated_at`
+         updated_at = excluded.updated_at
+       WHERE member_lebaran_rates.monthly_rate IS NOT excluded.monthly_rate
+         OR member_lebaran_rates.cycle_label IS NOT excluded.cycle_label
+         OR member_lebaran_rates.notes IS NOT excluded.notes`
     )
       .bind(
         id,

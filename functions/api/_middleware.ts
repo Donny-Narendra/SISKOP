@@ -1,7 +1,10 @@
 import {
+  buildClearSessionCookie,
   getSessionTokenFromRequest,
   jsonResponse,
   loadUserRestrictions,
+  SESSION_REPLACED_CODE,
+  SESSION_REPLACED_MESSAGE,
   verifyJwt,
 } from '../lib/auth';
 import type { AppPagesFunction, UserRole } from '../lib/types';
@@ -10,6 +13,7 @@ const PUBLIC_API_PATHS = new Set<string>([
   '/api/auth/login',
   '/api/auth/logout',
   '/api/auth/setup',
+  '/api/auth/heartbeat',
 ]);
 
 function normalizePath(pathname: string): string {
@@ -60,9 +64,9 @@ export const onRequest: AppPagesFunction = async (context) => {
     }
 
     const userRow = await env.DB.prepare(
-      `SELECT id, email, full_name, role, is_active, can_access_pos, can_access_opname, opname_only_login
+      `SELECT id, email, full_name, role, is_active, can_access_pos, can_access_opname, opname_only_login, active_session_id
        FROM users
-       WHERE id = ? AND is_active = 1
+       WHERE id = ?
        LIMIT 1`
     )
       .bind(payload.sub)
@@ -75,14 +79,28 @@ export const onRequest: AppPagesFunction = async (context) => {
         can_access_pos: number;
         can_access_opname: number;
         opname_only_login: number;
+        active_session_id: string | null;
       }>();
 
-    if (!userRow) {
-      return jsonResponse({ error: 'Unauthorized: Akun tidak ditemukan atau nonaktif.' }, 401);
+    if (!userRow || userRow.is_active !== 1) {
+      return jsonResponse({ error: 'Unauthorized: Akun tidak ditemukan atau nonaktif.' }, 401, {
+        'Set-Cookie': buildClearSessionCookie(request),
+      });
+    }
+
+    if (!userRow.active_session_id || userRow.active_session_id !== payload.sid) {
+      return jsonResponse(
+        { error: SESSION_REPLACED_MESSAGE, code: SESSION_REPLACED_CODE },
+        401,
+        {
+          'Set-Cookie': buildClearSessionCookie(request),
+        }
+      );
     }
 
     const restrictions = await loadUserRestrictions(env.DB, userRow.id);
 
+    context.data.sessionId = payload.sid;
     context.data.user = {
       id: userRow.id,
       email: userRow.email,

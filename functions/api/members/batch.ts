@@ -47,19 +47,15 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
       if (id) {
         statements.push(
-          env.DB.prepare('UPDATE anggota SET satker = ?, updated_at = ? WHERE id = ?').bind(
-            satker,
-            nowIso,
-            id
-          )
+          env.DB.prepare(
+            "UPDATE anggota SET satker = ?, updated_at = ? WHERE id = ? AND COALESCE(satker, '') != COALESCE(?, '')"
+          ).bind(satker, nowIso, id, satker)
         );
       } else if (nrp) {
         statements.push(
-          env.DB.prepare('UPDATE anggota SET satker = ?, updated_at = ? WHERE nrp = ?').bind(
-            satker,
-            nowIso,
-            nrp
-          )
+          env.DB.prepare(
+            "UPDATE anggota SET satker = ?, updated_at = ? WHERE nrp = ? AND COALESCE(satker, '') != COALESCE(?, '')"
+          ).bind(satker, nowIso, nrp, satker)
         );
       } else {
         errors.push('Baris tanpa id atau nrp dilewati.');
@@ -139,18 +135,26 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
       const setClauses: string[] = [];
       const bindings: unknown[] = [];
+      const dirtyConditions: string[] = [];
+      const dirtyBindings: unknown[] = [];
 
       if (hasThp) {
         setClauses.push('master_thp = ?', 'take_home_pay = ?');
         bindings.push(thpValue, thpValue);
+        dirtyConditions.push('COALESCE(master_thp, 0) != ?', 'COALESCE(take_home_pay, 0) != ?');
+        dirtyBindings.push(thpValue, thpValue);
       }
       if (hasAngsuran) {
         setClauses.push('angsuran_lain_lain = ?');
         bindings.push(angsuranValue);
+        dirtyConditions.push('COALESCE(angsuran_lain_lain, 0) != ?');
+        dirtyBindings.push(angsuranValue);
       }
       if (bankAccountNumber) {
         setClauses.push('bank_account_number = ?');
         bindings.push(bankAccountNumber);
+        dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
+        dirtyBindings.push(bankAccountNumber);
       }
 
       if (setClauses.length === 0) {
@@ -160,19 +164,21 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       setClauses.push('updated_at = ?');
       bindings.push(nowIso);
 
+      const dirtyClause = `AND (${dirtyConditions.join(' OR ')})`;
+
       if (id) {
-        bindings.push(id);
+        bindings.push(id, ...dirtyBindings);
         statements.push(
-          env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`).bind(
-            ...bindings
-          )
+          env.DB.prepare(
+            `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? ${dirtyClause}`
+          ).bind(...bindings)
         );
       } else {
-        bindings.push(nrp);
+        bindings.push(nrp, ...dirtyBindings);
         statements.push(
-          env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE nrp = ?`).bind(
-            ...bindings
-          )
+          env.DB.prepare(
+            `UPDATE anggota SET ${setClauses.join(', ')} WHERE nrp = ? ${dirtyClause}`
+          ).bind(...bindings)
         );
       }
     }
@@ -268,7 +274,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
              monthly_rate = excluded.monthly_rate,
              cycle_label = COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label),
              notes = COALESCE(excluded.notes, member_lebaran_rates.notes),
-             updated_at = excluded.updated_at`
+             updated_at = excluded.updated_at
+           WHERE COALESCE(member_lebaran_rates.monthly_rate, 0) != excluded.monthly_rate
+             OR COALESCE(member_lebaran_rates.cycle_label, '') != COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label, '')
+             OR COALESCE(member_lebaran_rates.notes, '') != COALESCE(excluded.notes, member_lebaran_rates.notes, '')`
         ).bind(
           crypto.randomUUID(),
           memberId,
@@ -285,7 +294,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const results = await executeChunkedBatch(env.DB, statements, 40);
-    const updatedCount = results.length;
+    const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -350,34 +359,50 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         // Update ONLY explicitly provided fields so omitted columns are preserved
         const setClauses: string[] = ['nama = ?', 'updated_at = ?'];
         const bindings: unknown[] = [nama, nowIso];
+        const dirtyConditions: string[] = ["COALESCE(nama, '') != ?"];
+        const dirtyBindings: unknown[] = [nama];
 
         if (item.nomor_referensi !== undefined && item.nomor_referensi !== null && String(item.nomor_referensi).trim()) {
+          const val = String(item.nomor_referensi).trim();
           setClauses.push('nomor_referensi = ?');
-          bindings.push(String(item.nomor_referensi).trim());
+          bindings.push(val);
+          dirtyConditions.push("COALESCE(nomor_referensi, '') != ?");
+          dirtyBindings.push(val);
         }
         if (item.satker !== undefined && item.satker !== null && String(item.satker).trim()) {
+          const val = normalizeSatker(item.satker);
           setClauses.push('satker = ?');
-          bindings.push(normalizeSatker(item.satker));
+          bindings.push(val);
+          dirtyConditions.push("COALESCE(satker, '') != COALESCE(?, '')");
+          dirtyBindings.push(val);
         }
         if (item.tanggal_lahir !== undefined && item.tanggal_lahir !== null && String(item.tanggal_lahir).trim()) {
+          const val = String(item.tanggal_lahir).trim();
           setClauses.push('tanggal_lahir = ?');
-          bindings.push(String(item.tanggal_lahir).trim());
+          bindings.push(val);
+          dirtyConditions.push("COALESCE(tanggal_lahir, '') != ?");
+          dirtyBindings.push(val);
         }
         if (item.bank_account_number !== undefined && item.bank_account_number !== null && String(item.bank_account_number).trim()) {
+          const val = String(item.bank_account_number).trim();
           setClauses.push('bank_account_number = ?');
-          bindings.push(String(item.bank_account_number).trim());
+          bindings.push(val);
+          dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
+          dirtyBindings.push(val);
         }
         if (item.master_thp !== undefined || item.thp !== undefined) {
           const thp = toIntRupiah(item.master_thp ?? item.thp, 0);
           setClauses.push('master_thp = ?', 'take_home_pay = ?');
           bindings.push(thp, thp);
+          dirtyConditions.push('COALESCE(master_thp, 0) != ?', 'COALESCE(take_home_pay, 0) != ?');
+          dirtyBindings.push(thp, thp);
         }
 
-        bindings.push(existingId);
+        bindings.push(existingId, ...dirtyBindings);
         statements.push(
-          env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`).bind(
-            ...bindings
-          )
+          env.DB.prepare(
+            `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? AND (${dirtyConditions.join(' OR ')})`
+          ).bind(...bindings)
         );
       } else {
         const newId = crypto.randomUUID();

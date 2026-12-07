@@ -7,6 +7,9 @@ const HASH_PREFIX = 'pbkdf2_sha256';
 
 export const SESSION_COOKIE_NAME = 'siskop_session';
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+export const SESSION_REPLACED_CODE = 'SESSION_REPLACED';
+export const SESSION_REPLACED_MESSAGE =
+  'Sesi Anda telah digantikan oleh login baru di perangkat lain.';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -142,7 +145,7 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
  * Sign a JWT using HMAC-SHA256 (HS256) via Web Crypto API.
  */
 export async function signJwt(
-  payload: { sub: string; email: string; role: UserRole },
+  payload: { sub: string; email: string; role: UserRole; sid: string },
   secret: string,
   expiresInSeconds = SESSION_TTL_SECONDS
 ): Promise<string> {
@@ -151,6 +154,7 @@ export async function signJwt(
     sub: payload.sub,
     email: payload.email,
     role: payload.role,
+    sid: payload.sid,
     iat: now,
     exp: now + expiresInSeconds,
   };
@@ -209,6 +213,8 @@ export async function verifyJwt(token: string, secret: string): Promise<JwtPaylo
       typeof payload.sub !== 'string' ||
       typeof payload.email !== 'string' ||
       (payload.role !== 'admin' && payload.role !== 'operator') ||
+      typeof payload.sid !== 'string' ||
+      payload.sid.trim().length === 0 ||
       typeof payload.iat !== 'number' ||
       typeof payload.exp !== 'number'
     ) {

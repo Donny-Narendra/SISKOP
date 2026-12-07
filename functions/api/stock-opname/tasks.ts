@@ -527,11 +527,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (appliedDelta !== 0) {
       const newStock = Math.max(0, liveStock + appliedDelta);
       statements.push(
-        env.DB.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').bind(
-          newStock,
-          nowIso,
-          task.product_id
-        )
+        env.DB.prepare(
+          'UPDATE products SET stock = ?, updated_at = ? WHERE id = ? AND COALESCE(stock, 0) != ?'
+        ).bind(newStock, nowIso, task.product_id, newStock)
       );
 
       adjustmentRefNo = buildOpnameReferenceNo(taskId);

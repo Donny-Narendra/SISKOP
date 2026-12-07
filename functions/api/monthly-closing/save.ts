@@ -259,7 +259,45 @@ async function persistClosingSnapshot(
                ytd_shopping = excluded.ytd_shopping,
                monthly_loan_margin = excluded.monthly_loan_margin,
                ytd_loan_margin = excluded.ytd_loan_margin,
-               updated_at = excluded.updated_at`
+               updated_at = excluded.updated_at
+             WHERE monthly_member_summaries.monthly_closing_id IS NOT excluded.monthly_closing_id
+               OR monthly_member_summaries.member_nrp IS NOT excluded.member_nrp
+               OR monthly_member_summaries.member_name IS NOT excluded.member_name
+               OR monthly_member_summaries.member_status IS NOT excluded.member_status
+               OR monthly_member_summaries.member_status_snapshot IS NOT excluded.member_status_snapshot
+               OR monthly_member_summaries.opening_pokok IS NOT excluded.opening_pokok
+               OR monthly_member_summaries.in_pokok IS NOT excluded.in_pokok
+               OR monthly_member_summaries.out_pokok IS NOT excluded.out_pokok
+               OR monthly_member_summaries.closing_pokok IS NOT excluded.closing_pokok
+               OR monthly_member_summaries.opening_wajib IS NOT excluded.opening_wajib
+               OR monthly_member_summaries.in_wajib IS NOT excluded.in_wajib
+               OR monthly_member_summaries.out_wajib IS NOT excluded.out_wajib
+               OR monthly_member_summaries.closing_wajib IS NOT excluded.closing_wajib
+               OR monthly_member_summaries.opening_belanja IS NOT excluded.opening_belanja
+               OR monthly_member_summaries.in_belanja IS NOT excluded.in_belanja
+               OR monthly_member_summaries.out_belanja IS NOT excluded.out_belanja
+               OR monthly_member_summaries.closing_belanja IS NOT excluded.closing_belanja
+               OR monthly_member_summaries.opening_lebaran IS NOT excluded.opening_lebaran
+               OR monthly_member_summaries.in_lebaran IS NOT excluded.in_lebaran
+               OR monthly_member_summaries.out_lebaran IS NOT excluded.out_lebaran
+               OR monthly_member_summaries.closing_lebaran IS NOT excluded.closing_lebaran
+               OR monthly_member_summaries.closing_savings_total IS NOT excluded.closing_savings_total
+               OR monthly_member_summaries.opening_loan IS NOT excluded.opening_loan
+               OR monthly_member_summaries.new_loan IS NOT excluded.new_loan
+               OR monthly_member_summaries.paid_loan IS NOT excluded.paid_loan
+               OR monthly_member_summaries.closing_loan IS NOT excluded.closing_loan
+               OR monthly_member_summaries.opening_store_credit IS NOT excluded.opening_store_credit
+               OR monthly_member_summaries.new_store_credit IS NOT excluded.new_store_credit
+               OR monthly_member_summaries.paid_store_credit IS NOT excluded.paid_store_credit
+               OR monthly_member_summaries.closing_store_credit IS NOT excluded.closing_store_credit
+               OR monthly_member_summaries.opening_failed_debit IS NOT excluded.opening_failed_debit
+               OR monthly_member_summaries.new_failed_debit IS NOT excluded.new_failed_debit
+               OR monthly_member_summaries.paid_failed_debit IS NOT excluded.paid_failed_debit
+               OR monthly_member_summaries.closing_failed_debit IS NOT excluded.closing_failed_debit
+               OR monthly_member_summaries.monthly_shopping IS NOT excluded.monthly_shopping
+               OR monthly_member_summaries.ytd_shopping IS NOT excluded.ytd_shopping
+               OR monthly_member_summaries.monthly_loan_margin IS NOT excluded.monthly_loan_margin
+               OR monthly_member_summaries.ytd_loan_margin IS NOT excluded.ytd_loan_margin`
           )
           .bind(
             crypto.randomUUID(),

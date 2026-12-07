@@ -60,8 +60,15 @@ export default function LoginForm() {
     const authError = (location.state as { authError?: string } | null)?.authError;
     if (authError) {
       setErrorMsg(authError);
+      return;
     }
-  }, [location.state]);
+    const reason = new URLSearchParams(location.search).get('reason');
+    if (reason === 'session_replaced') {
+      setErrorMsg(
+        'Sesi Anda telah digantikan oleh login baru di perangkat lain. Silakan login kembali.'
+      );
+    }
+  }, [location.state, location.search]);
 
   // Jika user sudah login, arahkan langsung ke rute yang sesuai
   useEffect(() => {

@@ -1,11 +1,16 @@
+export const SESSION_REPLACED_EVENT = 'siskop:session-replaced';
+export const SESSION_REPLACED_CODE = 'SESSION_REPLACED';
+
 export class ApiError extends Error {
   status: number;
+  code?: string;
   data?: unknown;
 
-  constructor(status: number, message: string, data?: unknown) {
+  constructor(status: number, message: string, data?: unknown, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
     this.data = data;
   }
 }
@@ -47,19 +52,50 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
 
   if (!response.ok) {
     let message = `Permintaan gagal (HTTP ${response.status})`;
+    let errorCode: string | undefined;
     if (parsedBody && typeof parsedBody === 'object') {
-      const record = parsedBody as { error?: unknown; message?: unknown };
+      const record = parsedBody as { error?: unknown; message?: unknown; code?: unknown };
       if (typeof record.error === 'string' && record.error.trim()) {
         message = record.error;
       } else if (typeof record.message === 'string' && record.message.trim()) {
         message = record.message;
       }
+      if (typeof record.code === 'string' && record.code.trim()) {
+        errorCode = record.code.trim();
+      }
     } else if (typeof parsedBody === 'string' && parsedBody.trim()) {
       message = parsedBody;
     }
 
-    throw new ApiError(response.status, message, parsedBody);
+    if (
+      response.status === 401 &&
+      errorCode === SESSION_REPLACED_CODE &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent(SESSION_REPLACED_EVENT, {
+          detail: { message },
+        })
+      );
+    }
+
+    throw new ApiError(response.status, message, parsedBody, errorCode);
   }
 
   return parsedBody as T;
+}
+
+export async function verifyActiveSession(): Promise<boolean> {
+  try {
+    const res = await apiFetch<{ ok?: boolean; active?: boolean }>('/api/auth/heartbeat', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    return Boolean(res?.ok ?? res?.active ?? true);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      return false;
+    }
+    return true;
+  }
 }
