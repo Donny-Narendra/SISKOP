@@ -41,7 +41,10 @@ import {
   History,
   PauseCircle,
   PlayCircle,
-  RefreshCw
+  RefreshCw,
+  Palette,
+  RotateCcw,
+  Globe
 } from 'lucide-react';
 import {
   getPosSettings,
@@ -74,6 +77,11 @@ import {
   formatAuditTimestampWib,
 } from '../../utils/auditLogsExcelExporter';
 import { useOptionalAuth } from '../../contexts/AuthContext';
+import {
+  useBranding,
+  DEFAULT_APP_BRANDING,
+  type AppBranding,
+} from '../../contexts/BrandingContext';
 import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRateImportModal';
 
 export const MONTH_NAMES = [
@@ -130,6 +138,78 @@ export const getDepositTypeBadge = (code: string) => {
   }
 };
 
+const MAX_APP_LOGO_RAW_BYTES = 2 * 1024 * 1024;
+const MAX_APP_LOGO_SVG_BYTES = 100 * 1024;
+const MAX_APP_LOGO_DIMENSION = 256;
+
+async function compressAppLogoToDataUrl(file: File): Promise<string> {
+  const allowedTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'];
+  if (!allowedTypes.includes(file.type)) {
+    throw new Error('Format file logo harus PNG, JPG, WebP, atau SVG.');
+  }
+  if (file.size > MAX_APP_LOGO_RAW_BYTES) {
+    throw new Error('Ukuran file logo maksimal 2MB.');
+  }
+
+  if (file.type === 'image/svg+xml') {
+    if (file.size > MAX_APP_LOGO_SVG_BYTES) {
+      throw new Error('Ukuran file SVG maksimal 100KB.');
+    }
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Gagal membaca file SVG.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Gagal membaca file SVG.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(
+          1,
+          MAX_APP_LOGO_DIMENSION / img.width,
+          MAX_APP_LOGO_DIMENSION / img.height
+        );
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas tidak tersedia di browser ini.'));
+          return;
+        }
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        let dataUrl = canvas.toDataURL('image/webp', 0.85);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/png');
+        }
+        resolve(dataUrl);
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Gagal memuat gambar logo.'));
+    };
+    img.src = objectUrl;
+  });
+}
+
 export const isTierActive = (tier: SavingsRateTier): boolean => {
   const now = new Date();
   const currentIdx = now.getFullYear() * 12 + (now.getMonth() + 1);
@@ -179,8 +259,13 @@ export default function PengaturanKoperasi({
 }: PengaturanKoperasiProps = {}) {
   const { showToast } = useFeedback();
   const auth = useOptionalAuth();
+  const { refreshBranding } = useBranding();
 
   const [form, setForm] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
+  const [brandingForm, setBrandingForm] = useState<AppBranding>(DEFAULT_APP_BRANDING);
+  const [isSavingBranding, setIsSavingBranding] = useState(false);
+  const [isProcessingAppLogo, setIsProcessingAppLogo] = useState(false);
+  const appLogoInputRef = useRef<HTMLInputElement>(null);
   const [isLoading, setIsLoading] = useState(initialLoading);
   const [isSaving, setIsSaving] = useState(false);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
@@ -644,10 +729,102 @@ export default function PengaturanKoperasi({
     try {
       const data = await getKoperasiProfile(true);
       setForm(data);
+      setBrandingForm({
+        app_short_name: data.app_short_name || DEFAULT_APP_BRANDING.app_short_name,
+        app_full_name: data.app_full_name || DEFAULT_APP_BRANDING.app_full_name,
+        app_subtitle: data.app_subtitle || DEFAULT_APP_BRANDING.app_subtitle,
+        app_version_text: data.app_version_text || DEFAULT_APP_BRANDING.app_version_text,
+        app_logo_url: data.app_logo_url ?? null,
+      });
     } catch (err: any) {
       showToast('Gagal memuat profil koperasi', 'error');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleBrandingInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const { name, value } = e.target;
+    setBrandingForm((prev) => ({
+      ...prev,
+      [name]: name === 'app_logo_url' ? value || null : value,
+    }));
+  };
+
+  const handleTriggerAppLogoUpload = () => {
+    appLogoInputRef.current?.click();
+  };
+
+  const handleAppLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setIsProcessingAppLogo(true);
+    try {
+      const dataUrl = await compressAppLogoToDataUrl(file);
+      setBrandingForm((prev) => ({ ...prev, app_logo_url: dataUrl }));
+      showToast('Gambar logo berhasil diproses. Klik "Simpan Branding Aplikasi" untuk menerapkan.', 'info');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memproses gambar logo aplikasi', 'error');
+    } finally {
+      setIsProcessingAppLogo(false);
+      if (appLogoInputRef.current) {
+        appLogoInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleResetAppLogo = () => {
+    setBrandingForm((prev) => ({ ...prev, app_logo_url: null }));
+    showToast('Logo direset ke default. Klik "Simpan Branding Aplikasi" untuk menyimpan.', 'info');
+  };
+
+  const handleSaveBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const shortName = brandingForm.app_short_name.trim();
+    const fullName = brandingForm.app_full_name.trim();
+    const subtitle = brandingForm.app_subtitle.trim();
+    const versionText = brandingForm.app_version_text.trim();
+
+    if (!shortName) {
+      showToast('Nama singkat aplikasi tidak boleh kosong', 'warning');
+      return;
+    }
+    if (!fullName) {
+      showToast('Judul panjang / nama sistem tidak boleh kosong', 'warning');
+      return;
+    }
+
+    setIsSavingBranding(true);
+    try {
+      const res = await updateKoperasiProfile({
+        ...form,
+        app_short_name: shortName,
+        app_full_name: fullName,
+        app_subtitle: subtitle || DEFAULT_APP_BRANDING.app_subtitle,
+        app_version_text: versionText || DEFAULT_APP_BRANDING.app_version_text,
+        app_logo_url: brandingForm.app_logo_url ? brandingForm.app_logo_url.trim() : null,
+      });
+
+      if (res.success && res.data) {
+        setForm(res.data);
+        setBrandingForm({
+          app_short_name: res.data.app_short_name || shortName,
+          app_full_name: res.data.app_full_name || fullName,
+          app_subtitle: res.data.app_subtitle || subtitle || DEFAULT_APP_BRANDING.app_subtitle,
+          app_version_text:
+            res.data.app_version_text || versionText || DEFAULT_APP_BRANDING.app_version_text,
+          app_logo_url: res.data.app_logo_url ?? null,
+        });
+        await refreshBranding();
+        showToast('Branding & identitas aplikasi berhasil disimpan dan diterapkan!', 'success');
+      } else {
+        showToast(res.error || 'Gagal menyimpan branding aplikasi', 'error');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Terjadi kesalahan saat menyimpan branding aplikasi', 'error');
+    } finally {
+      setIsSavingBranding(false);
     }
   };
 
@@ -763,6 +940,281 @@ export default function PengaturanKoperasi({
           </div>
         ) : (
           <>
+            {/* Identitas & Branding Aplikasi Card */}
+            <div className="bg-white rounded-xl shadow-xs border border-slate-200 overflow-hidden">
+              <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/50">
+                <div className="flex items-center gap-2.5">
+                  <Palette className="w-5 h-5 text-indigo-600" />
+                  <div>
+                    <h2 className="font-semibold text-slate-800">Identitas &amp; Branding Aplikasi</h2>
+                    <p className="text-xs text-slate-500">
+                      Ubah nama aplikasi, judul sistem, subjudul sidebar, versi footer, tab browser, dan logo aplikasi secara dinamis.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs px-2.5 py-1 bg-indigo-50 text-indigo-700 font-medium rounded-full border border-indigo-100 self-start sm:self-auto">
+                  Global UI Branding
+                </span>
+              </div>
+
+              <form onSubmit={handleSaveBranding} className="p-6">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  {/* Form Fields */}
+                  <div className="lg:col-span-7 space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label
+                          htmlFor="app_short_name"
+                          className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5"
+                        >
+                          Nama Singkat Aplikasi <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          id="app_short_name"
+                          type="text"
+                          name="app_short_name"
+                          value={brandingForm.app_short_name}
+                          onChange={handleBrandingInputChange}
+                          required
+                          placeholder="Contoh: SISKOP"
+                          className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 transition-all font-medium text-slate-800"
+                        />
+                        <p className="text-[11px] text-slate-400 mt-1">
+                          Tampil di tab browser, sidebar atas, breadcrumb, &amp; halaman login.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="app_version_text"
+                          className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5"
+                        >
+                          Teks Versi Footer Sidebar
+                        </label>
+                        <input
+                          id="app_version_text"
+                          type="text"
+                          name="app_version_text"
+                          value={brandingForm.app_version_text}
+                          onChange={handleBrandingInputChange}
+                          placeholder="Contoh: SISKOP v1.0.0"
+                          className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 transition-all text-slate-800"
+                        />
+                        <p className="text-[11px] text-slate-400 mt-1">
+                          Tampil di pojok kiri bawah sidebar &amp; footer login.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="app_full_name"
+                        className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5"
+                      >
+                        Judul Panjang / Nama Sistem <span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        id="app_full_name"
+                        type="text"
+                        name="app_full_name"
+                        value={brandingForm.app_full_name}
+                        onChange={handleBrandingInputChange}
+                        required
+                        placeholder="Contoh: Sistem Informasi Manajemen Koperasi"
+                        className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 transition-all font-medium text-slate-800"
+                      />
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        Tampil pada judul tab browser dan judul utama kartu halaman login.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="app_subtitle"
+                        className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5"
+                      >
+                        Subjudul / Tagline Sidebar
+                      </label>
+                      <input
+                        id="app_subtitle"
+                        type="text"
+                        name="app_subtitle"
+                        value={brandingForm.app_subtitle}
+                        onChange={handleBrandingInputChange}
+                        placeholder="Contoh: Koperasi Digital Mandiri"
+                        className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 transition-all text-slate-800"
+                      />
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        Tampil di bawah nama aplikasi pada header sidebar &amp; pojok kiri atas login.
+                      </p>
+                    </div>
+
+                    {/* App Logo Controls */}
+                    <div className="pt-2 border-t border-slate-100 space-y-3">
+                      <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                        Logo Aplikasi
+                      </label>
+
+                      <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4">
+                        <div className="w-16 h-16 rounded-xl border border-slate-200 bg-[#0F1E36] flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+                          {brandingForm.app_logo_url ? (
+                            <img
+                              src={brandingForm.app_logo_url}
+                              alt="Preview Logo Aplikasi"
+                              className="w-full h-full object-contain rounded-lg"
+                            />
+                          ) : (
+                            <span className="text-emerald-400 font-extrabold text-lg tracking-tight">
+                              {(brandingForm.app_short_name || 'SK')
+                                .replace(/[^a-zA-Z0-9]/g, '')
+                                .slice(0, 2)
+                                .toUpperCase() || 'SK'}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex-1 w-full space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="file"
+                              ref={appLogoInputRef}
+                              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                              onChange={handleAppLogoFileChange}
+                              className="hidden"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleTriggerAppLogoUpload}
+                              disabled={isProcessingAppLogo}
+                              className="px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>
+                                {isProcessingAppLogo
+                                  ? 'Memproses Logo...'
+                                  : 'Unggah Gambar Logo (PNG/JPG/SVG/WebP)'}
+                              </span>
+                            </button>
+
+                            {brandingForm.app_logo_url && (
+                              <button
+                                type="button"
+                                onClick={handleResetAppLogo}
+                                disabled={isProcessingAppLogo}
+                                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors border border-slate-200 flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Reset ke Logo Default</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <div>
+                            <input
+                              type="text"
+                              name="app_logo_url"
+                              value={
+                                brandingForm.app_logo_url?.startsWith('data:')
+                                  ? ''
+                                  : brandingForm.app_logo_url || ''
+                              }
+                              onChange={handleBrandingInputChange}
+                              placeholder={
+                                brandingForm.app_logo_url?.startsWith('data:')
+                                  ? 'Logo terunggah (Data URI terkompresi aktif) — tempel URL di sini untuk mengganti'
+                                  : 'Atau tempel URL logo opsional (https://...)'
+                              }
+                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700"
+                            />
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            Gambar yang diunggah otomatis dikompresi maks 256×256px agar ringan di database. Jika dikosongkan, sistem menampilkan inisial 2 huruf atau ikon gedung default.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Preview Column */}
+                  <div className="lg:col-span-5 space-y-3">
+                    <div className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+                      Pratinjau Langsung (Live Preview)
+                    </div>
+
+                    {/* Browser Tab Preview */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-100 p-2.5 space-y-2">
+                      <div className="flex items-center gap-2 bg-white rounded-t-lg px-3 py-2 border border-slate-200 shadow-2xs">
+                        {brandingForm.app_logo_url ? (
+                          <img
+                            src={brandingForm.app_logo_url}
+                            alt="Favicon"
+                            className="w-4 h-4 object-contain rounded-xs shrink-0"
+                          />
+                        ) : (
+                          <Globe className="w-4 h-4 text-indigo-600 shrink-0" />
+                        )}
+                        <span className="text-xs font-medium text-slate-700 truncate">
+                          {(brandingForm.app_short_name || 'SISKOP').trim()} -{' '}
+                          {(brandingForm.app_full_name || 'Sistem Informasi Manajemen Koperasi').trim()}
+                        </span>
+                      </div>
+
+                      {/* Dark Sidebar Preview */}
+                      <div className="rounded-lg bg-[#0F1E36] text-slate-300 overflow-hidden border border-[#1E3252]">
+                        <div className="px-4 py-3 border-b border-[#1E3252] flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-extrabold text-sm shrink-0 overflow-hidden p-1">
+                            {brandingForm.app_logo_url ? (
+                              <img
+                                src={brandingForm.app_logo_url}
+                                alt="Preview Sidebar Logo"
+                                className="w-full h-full object-contain rounded-lg"
+                              />
+                            ) : (
+                              (brandingForm.app_short_name || 'SK')
+                                .replace(/[^a-zA-Z0-9]/g, '')
+                                .slice(0, 2)
+                                .toUpperCase() || 'SK'
+                            )}
+                          </div>
+                          <div className="flex flex-col leading-tight min-w-0">
+                            <span className="text-sm font-bold text-white tracking-tight truncate">
+                              {(brandingForm.app_short_name || 'SISKOP').trim()}
+                            </span>
+                            <span className="text-[11px] font-medium text-emerald-400 tracking-wide truncate">
+                              {(brandingForm.app_subtitle || 'Koperasi Digital Mandiri').trim()}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="px-4 py-2 bg-[#0C182C] flex items-center justify-between text-[11px] text-slate-300">
+                          <span className="truncate">
+                            {(brandingForm.app_version_text || 'SISKOP v1.0.0').trim()}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium shrink-0">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                            Online
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end pt-2">
+                      <button
+                        type="submit"
+                        disabled={isSavingBranding || isProcessingAppLogo}
+                        className="w-full sm:w-auto px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors shadow-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-4 h-4" />
+                        <span>
+                          {isSavingBranding ? 'Menyimpan Branding...' : 'Simpan Branding Aplikasi'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left Column: Logo & Form Identitas */}
             <div className="lg:col-span-7 space-y-6">

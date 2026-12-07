@@ -14,6 +14,11 @@ export interface CooperativeSettingsRow {
   max_loan_age_years: number;
   min_thp_rat_notes: string | null;
   audit_logging_enabled: number;
+  app_short_name: string;
+  app_full_name: string;
+  app_subtitle: string;
+  app_version_text: string;
+  app_logo_url: string | null;
   updated_at: string;
 }
 
@@ -29,6 +34,11 @@ const DEFAULT_SETTINGS: Omit<CooperativeSettingsRow, 'updated_at'> = {
   max_loan_age_years: 58,
   min_thp_rat_notes: 'Keputusan RAT Batas Minimum Sisa THP Rp 1.500.000',
   audit_logging_enabled: 1,
+  app_short_name: 'SISKOP',
+  app_full_name: 'Sistem Informasi Manajemen Koperasi',
+  app_subtitle: 'Koperasi Digital Mandiri',
+  app_version_text: 'SISKOP v1.0.0',
+  app_logo_url: null,
 };
 
 function normalizeAuditFlag(value: unknown, fallback: 0 | 1): 0 | 1 {
@@ -57,6 +67,11 @@ async function readSettings(db: D1Database): Promise<CooperativeSettingsRow> {
          max_loan_age_years,
          min_thp_rat_notes,
          audit_logging_enabled,
+         app_short_name,
+         app_full_name,
+         app_subtitle,
+         app_version_text,
+         app_logo_url,
          updated_at
        FROM cooperative_settings
        WHERE id = 1
@@ -83,15 +98,16 @@ async function readSettings(db: D1Database): Promise<CooperativeSettingsRow> {
     max_loan_age_years: Number(row.max_loan_age_years ?? DEFAULT_SETTINGS.max_loan_age_years),
     min_thp_rat_notes: row.min_thp_rat_notes ?? DEFAULT_SETTINGS.min_thp_rat_notes,
     audit_logging_enabled: Number(row.audit_logging_enabled) === 0 ? 0 : 1,
+    app_short_name: row.app_short_name || DEFAULT_SETTINGS.app_short_name,
+    app_full_name: row.app_full_name || DEFAULT_SETTINGS.app_full_name,
+    app_subtitle: row.app_subtitle || DEFAULT_SETTINGS.app_subtitle,
+    app_version_text: row.app_version_text || DEFAULT_SETTINGS.app_version_text,
+    app_logo_url: row.app_logo_url ?? null,
     updated_at: row.updated_at,
   };
 }
 
-export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
-  if (!data.user) {
-    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
-  }
-
+export const onRequestGet: AppPagesFunction = async ({ env }) => {
   const settings = await readSettings(env.DB);
   return jsonResponse({ settings }, 200);
 };
@@ -187,6 +203,43 @@ async function handleUpsertSettings(
         ? 0
         : 1;
 
+  const appShortName =
+    typeof body.app_short_name === 'string' && body.app_short_name.trim()
+      ? body.app_short_name.trim()
+      : current.app_short_name;
+
+  const appFullName =
+    typeof body.app_full_name === 'string' && body.app_full_name.trim()
+      ? body.app_full_name.trim()
+      : current.app_full_name;
+
+  const appSubtitle =
+    typeof body.app_subtitle === 'string' && body.app_subtitle.trim()
+      ? body.app_subtitle.trim()
+      : current.app_subtitle;
+
+  const appVersionText =
+    typeof body.app_version_text === 'string' && body.app_version_text.trim()
+      ? body.app_version_text.trim()
+      : current.app_version_text;
+
+  let appLogoUrl = current.app_logo_url;
+  if (body.app_logo_url === null) {
+    appLogoUrl = null;
+  } else if (typeof body.app_logo_url === 'string') {
+    const trimmedLogo = body.app_logo_url.trim();
+    if (!trimmedLogo) {
+      appLogoUrl = null;
+    } else if (trimmedLogo.length > 500_000) {
+      return jsonResponse(
+        { error: 'Ukuran logo aplikasi terlalu besar (maksimal 500.000 karakter).' },
+        400
+      );
+    } else {
+      appLogoUrl = trimmedLogo;
+    }
+  }
+
   const nowIso = new Date().toISOString();
 
   await context.env.DB.prepare(
@@ -202,8 +255,13 @@ async function handleUpsertSettings(
        max_loan_age_years,
        min_thp_rat_notes,
        audit_logging_enabled,
+       app_short_name,
+       app_full_name,
+       app_subtitle,
+       app_version_text,
+       app_logo_url,
        updated_at
-     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        nama_koperasi = excluded.nama_koperasi,
        alamat = excluded.alamat,
@@ -215,6 +273,11 @@ async function handleUpsertSettings(
        max_loan_age_years = excluded.max_loan_age_years,
        min_thp_rat_notes = excluded.min_thp_rat_notes,
        audit_logging_enabled = excluded.audit_logging_enabled,
+       app_short_name = excluded.app_short_name,
+       app_full_name = excluded.app_full_name,
+       app_subtitle = excluded.app_subtitle,
+       app_version_text = excluded.app_version_text,
+       app_logo_url = excluded.app_logo_url,
        updated_at = excluded.updated_at`
   )
     .bind(
@@ -228,6 +291,11 @@ async function handleUpsertSettings(
       maxLoanAgeYears,
       minThpRatNotes,
       auditLoggingEnabled,
+      appShortName,
+      appFullName,
+      appSubtitle,
+      appVersionText,
+      appLogoUrl,
       nowIso
     )
     .run();

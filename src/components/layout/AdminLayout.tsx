@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { PanelLeftClose, PanelLeftOpen, X, LogOut, Menu } from 'lucide-react';
 import { useOptionalAuth } from '../../contexts/AuthContext';
+import { useBranding } from '../../contexts/BrandingContext';
 import AdminProfileModal from '../admin/AdminProfileModal';
 import Sidebar, {
   saveSidebarScrollTop,
@@ -11,16 +12,28 @@ import Sidebar, {
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const [isProfileModalOpen, setProfileModalOpen] = useState(false);
   const auth = useOptionalAuth();
+  const { branding } = useBranding();
+  const [logoError, setLogoError] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const navContainerRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    setLogoError(false);
+  }, [branding.app_logo_url]);
+
+  const brandInitials =
+    (branding.app_short_name || 'SK')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .slice(0, 2)
+      .toUpperCase() || 'SK';
+
   const user = auth?.user
     ? {
         email: auth.user.email,
-        name: auth.user.full_name || 'Admin SIMKOP',
+        name: auth.user.full_name || `Admin ${branding.app_short_name}`,
         role: auth.user.role,
       }
     : null;
@@ -88,15 +101,24 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             }`}
           >
             <div className={`flex items-center gap-2.5 min-w-0 ${isCollapsed ? 'lg:justify-center' : ''}`}>
-              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-extrabold text-sm shrink-0 shadow-inner">
-                SK
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-extrabold text-sm shrink-0 shadow-inner overflow-hidden p-0.5">
+                {branding.app_logo_url && !logoError ? (
+                  <img
+                    src={branding.app_logo_url}
+                    alt={branding.app_short_name}
+                    onError={() => setLogoError(true)}
+                    className="w-full h-full object-contain rounded-lg"
+                  />
+                ) : (
+                  brandInitials
+                )}
               </div>
               <div className={`flex flex-col leading-tight min-w-0 ${isCollapsed ? 'lg:hidden' : ''}`}>
                 <span className="text-sm font-bold text-white tracking-tight truncate">
-                  SIMKOP Enterprise
+                  {branding.app_short_name}
                 </span>
                 <span className="text-[11px] font-medium text-emerald-400 tracking-wide truncate">
-                  Koperasi Digital Mandiri
+                  {branding.app_subtitle}
                 </span>
               </div>
             </div>
@@ -159,12 +181,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           {/* Pinned Footer */}
           <div className="p-3 space-y-2 border-t border-[#1E3252] bg-[#0C182C] shrink-0">
             <div
-              title="SIMKOP v1.0.0 • Online"
+              title={`${branding.app_version_text} • Online`}
               className={`px-3 py-1.5 rounded-lg bg-[#162846] border border-[#1E3252] flex items-center text-[11px] text-slate-300 ${
                 isCollapsed ? 'lg:justify-center lg:px-0 justify-between' : 'justify-between'
               }`}
             >
-              <span className={isCollapsed ? 'lg:hidden' : ''}>SIMKOP v1.0.0</span>
+              <span className={isCollapsed ? 'lg:hidden' : 'truncate'}>{branding.app_version_text}</span>
               <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                 <span className={isCollapsed ? 'lg:hidden' : ''}>Online</span>
@@ -205,7 +227,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
               <Menu className="w-5 h-5" />
             </button>
             <div className="hidden xl:flex items-center gap-2 text-label-md font-label-md text-on-surface-variant">
-              <span className="font-title-sm text-primary">SIMKOP</span>
+              <span className="font-title-sm text-primary">{branding.app_short_name}</span>
               <span className="text-outline-variant">/</span>
               <span className="text-on-surface font-title-sm">Dashboard Eksekutif</span>
             </div>

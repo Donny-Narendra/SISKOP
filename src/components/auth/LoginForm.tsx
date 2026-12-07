@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, type AuthUser } from '../../contexts/AuthContext';
+import { useBranding } from '../../contexts/BrandingContext';
 import { apiFetch } from '../../lib/apiClient';
 import { getKoperasiProfile } from '../../services/settingsService';
 
@@ -27,6 +28,7 @@ export default function LoginForm() {
   const location = useLocation();
   const navigate = useNavigate();
   const { user, loading: authLoading, login, setupAdmin } = useAuth();
+  const { branding } = useBranding();
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -43,7 +45,14 @@ export default function LoginForm() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
-  const [namaKoperasi, setNamaKoperasi] = useState<string>('SIM Koperasi');
+  const [logoError, setLogoError] = useState(false);
+  const [namaKoperasi, setNamaKoperasi] = useState<string>('SISKOP');
+
+  useEffect(() => {
+    setLogoError(false);
+  }, [branding.app_logo_url, logoUrl]);
+
+  const effectiveLogoUrl = !logoError ? (branding.app_logo_url || logoUrl) : null;
 
   const fromPathname = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
 
@@ -170,12 +179,12 @@ export default function LoginForm() {
         <div className="flex flex-col items-center text-center mt-space-xs">
           <div className="relative mb-space-sm">
             <div className="w-[56px] h-[56px] rounded-xl bg-surface-container flex items-center justify-center p-1.5 shadow-sm">
-              {logoUrl ? (
+              {effectiveLogoUrl ? (
                 <img
-                  alt={namaKoperasi || 'Logo Resmi SIMKOP'}
+                  alt={branding.app_short_name || namaKoperasi || 'Logo Aplikasi'}
                   className="w-full h-full object-contain rounded-lg"
-                  src={logoUrl}
-                  onError={() => setLogoUrl(null)}
+                  src={effectiveLogoUrl}
+                  onError={() => setLogoError(true)}
                 />
               ) : (
                 <span className="material-symbols-outlined text-[28px] text-primary">
@@ -197,11 +206,11 @@ export default function LoginForm() {
             </span>
           </div>
           <h1 className="font-headline-md text-headline-md text-primary font-bold tracking-tight">
-            {needsSetup ? 'Buat Akun Admin Perdana' : 'SIM Koperasi'}
+            {needsSetup ? 'Buat Akun Admin Perdana' : branding.app_full_name}
           </h1>
           <p className="font-body-sm text-body-sm text-on-surface-variant max-w-[320px] mt-0.5">
             {needsSetup
-              ? 'Database baru terdeteksi. Daftarkan akun Administrator utama untuk mulai menggunakan SIMKOP.'
+              ? `Database baru terdeteksi. Daftarkan akun Administrator utama untuk mulai menggunakan ${branding.app_short_name}.`
               : 'Sistem Manajemen Simpan Pinjam, Akuntansi & Penjualan Terpadu'}
           </p>
         </div>
@@ -499,7 +508,7 @@ export default function LoginForm() {
           Akses terbatas khusus Pengurus, Pengawas & Operator Koperasi yang telah terdaftar secara sah.
         </p>
         <span className="font-label-sm text-[11px] text-outline mt-1 tracking-wider">
-          SIMKOP Enterprise Core v1.0.0 • Hak Cipta © 2025 Koperasi Indonesia
+          {branding.app_version_text} • Hak Cipta © {new Date().getFullYear()} {branding.app_short_name}
         </span>
       </div>
     </div>

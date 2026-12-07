@@ -35,7 +35,10 @@ export const onRequest: AppPagesFunction = async (context) => {
     }
 
     const pathname = normalizePath(new URL(request.url).pathname);
-    if (PUBLIC_API_PATHS.has(pathname)) {
+    if (
+      PUBLIC_API_PATHS.has(pathname) ||
+      (pathname === '/api/settings' && request.method === 'GET')
+    ) {
       return await context.next();
     }
 

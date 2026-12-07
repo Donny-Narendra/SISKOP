@@ -15,6 +15,11 @@ export interface KoperasiProfile {
   max_loan_age_years?: number;
   min_thp_rat_notes?: string;
   audit_logging_enabled?: boolean;
+  app_short_name?: string;
+  app_full_name?: string;
+  app_subtitle?: string;
+  app_version_text?: string;
+  app_logo_url?: string | null;
   updated_at?: string;
 }
 
@@ -51,6 +56,11 @@ export const DEFAULT_KOPERASI_PROFILE: KoperasiProfile = {
   max_loan_age_years: DEFAULT_MAX_LOAN_AGE_YEARS,
   min_thp_rat_notes: DEFAULT_RAT_NOTES,
   audit_logging_enabled: true,
+  app_short_name: 'SISKOP',
+  app_full_name: 'Sistem Informasi Manajemen Koperasi',
+  app_subtitle: 'Koperasi Digital Mandiri',
+  app_version_text: 'SISKOP v1.0.0',
+  app_logo_url: null,
 };
 
 export const KOPERASI_PROFILE_STORAGE_KEY = 'simkop_koperasi_profile';
@@ -90,6 +100,11 @@ export function getStoredLocalProfile(): KoperasiProfile | null {
             parsed.audit_logging_enabled !== undefined && parsed.audit_logging_enabled !== null
               ? Boolean(parsed.audit_logging_enabled)
               : true,
+          app_short_name: parsed.app_short_name || DEFAULT_KOPERASI_PROFILE.app_short_name,
+          app_full_name: parsed.app_full_name || DEFAULT_KOPERASI_PROFILE.app_full_name,
+          app_subtitle: parsed.app_subtitle || DEFAULT_KOPERASI_PROFILE.app_subtitle,
+          app_version_text: parsed.app_version_text || DEFAULT_KOPERASI_PROFILE.app_version_text,
+          app_logo_url: parsed.app_logo_url ?? null,
         };
       }
     }
@@ -139,6 +154,23 @@ function normalizeServerSettings(
       data.audit_logging_enabled !== undefined && data.audit_logging_enabled !== null
         ? Number(data.audit_logging_enabled) !== 0
         : (fallback.audit_logging_enabled ?? true),
+    app_short_name:
+      typeof data.app_short_name === 'string' && data.app_short_name.trim()
+        ? data.app_short_name.trim()
+        : (fallback.app_short_name ?? DEFAULT_KOPERASI_PROFILE.app_short_name),
+    app_full_name:
+      typeof data.app_full_name === 'string' && data.app_full_name.trim()
+        ? data.app_full_name.trim()
+        : (fallback.app_full_name ?? DEFAULT_KOPERASI_PROFILE.app_full_name),
+    app_subtitle:
+      typeof data.app_subtitle === 'string' && data.app_subtitle.trim()
+        ? data.app_subtitle.trim()
+        : (fallback.app_subtitle ?? DEFAULT_KOPERASI_PROFILE.app_subtitle),
+    app_version_text:
+      typeof data.app_version_text === 'string' && data.app_version_text.trim()
+        ? data.app_version_text.trim()
+        : (fallback.app_version_text ?? DEFAULT_KOPERASI_PROFILE.app_version_text),
+    app_logo_url: data.app_logo_url !== undefined ? data.app_logo_url : fallback.app_logo_url,
     updated_at: data.updated_at,
   };
 }
@@ -234,6 +266,26 @@ export async function updateKoperasiProfile(
       payload.audit_logging_enabled !== undefined
         ? Boolean(payload.audit_logging_enabled)
         : (cachedProfile?.audit_logging_enabled ?? true),
+    app_short_name:
+      payload.app_short_name !== undefined
+        ? payload.app_short_name.trim() || DEFAULT_KOPERASI_PROFILE.app_short_name
+        : (cachedProfile?.app_short_name ?? DEFAULT_KOPERASI_PROFILE.app_short_name),
+    app_full_name:
+      payload.app_full_name !== undefined
+        ? payload.app_full_name.trim() || DEFAULT_KOPERASI_PROFILE.app_full_name
+        : (cachedProfile?.app_full_name ?? DEFAULT_KOPERASI_PROFILE.app_full_name),
+    app_subtitle:
+      payload.app_subtitle !== undefined
+        ? payload.app_subtitle.trim() || DEFAULT_KOPERASI_PROFILE.app_subtitle
+        : (cachedProfile?.app_subtitle ?? DEFAULT_KOPERASI_PROFILE.app_subtitle),
+    app_version_text:
+      payload.app_version_text !== undefined
+        ? payload.app_version_text.trim() || DEFAULT_KOPERASI_PROFILE.app_version_text
+        : (cachedProfile?.app_version_text ?? DEFAULT_KOPERASI_PROFILE.app_version_text),
+    app_logo_url:
+      payload.app_logo_url !== undefined
+        ? (typeof payload.app_logo_url === 'string' ? payload.app_logo_url.trim() || null : payload.app_logo_url)
+        : (cachedProfile?.app_logo_url ?? DEFAULT_KOPERASI_PROFILE.app_logo_url),
     updated_at: new Date().toISOString(),
   };
 
@@ -256,6 +308,11 @@ export async function updateKoperasiProfile(
           max_loan_age_years: normalizedData.max_loan_age_years,
           min_thp_rat_notes: normalizedData.min_thp_rat_notes,
           audit_logging_enabled: normalizedData.audit_logging_enabled ? 1 : 0,
+          app_short_name: normalizedData.app_short_name,
+          app_full_name: normalizedData.app_full_name,
+          app_subtitle: normalizedData.app_subtitle,
+          app_version_text: normalizedData.app_version_text,
+          app_logo_url: normalizedData.app_logo_url,
         }),
       }
     );

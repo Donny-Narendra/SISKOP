@@ -25,13 +25,17 @@ vi.mock('../../lib/apiClient', () => ({
   apiFetch: vi.fn().mockResolvedValue({ needsSetup: false }),
 }));
 
-vi.mock('../../services/settingsService', () => ({
-  getKoperasiProfile: vi.fn().mockResolvedValue({
-    id: 1,
-    nama_koperasi: 'KOPERASI SIMPAN PINJAM MAJU',
-    logo_url: 'https://res.cloudinary.com/test-cloud/image/upload/v1234/koperasi_logo.png',
-  }),
-}));
+vi.mock('../../services/settingsService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../services/settingsService')>();
+  return {
+    ...actual,
+    getKoperasiProfile: vi.fn().mockResolvedValue({
+      id: 1,
+      nama_koperasi: 'KOPERASI SIMPAN PINJAM MAJU',
+      logo_url: 'https://res.cloudinary.com/test-cloud/image/upload/v1234/koperasi_logo.png',
+    }),
+  };
+});
 
 describe('LoginForm Component', () => {
   beforeEach(() => {
@@ -46,12 +50,12 @@ describe('LoginForm Component', () => {
     );
 
     expect(useAuth).toHaveBeenCalled();
-    expect(markup).toContain('SIM Koperasi');
+    expect(markup).toContain('Sistem Informasi Manajemen Koperasi');
     expect(markup).toContain('Portal Akses Manajemen Terpadu');
     expect(markup).toContain('Sistem Manajemen Simpan Pinjam, Akuntansi &amp; Penjualan Terpadu');
     expect(markup).toContain('Memeriksa status sistem...');
     expect(markup).toContain('Koneksi Terenkripsi 256-bit SSL &amp; Aman');
-    expect(markup).toContain('SIMKOP Enterprise Core');
+    expect(markup).toContain('SISKOP v1.0.0');
   });
 
   it('renders fallback brand icon before cooperative profile logo loads on initial SSR', () => {
@@ -76,7 +80,7 @@ describe('LoginForm Component', () => {
       </MemoryRouter>
     );
 
-    expect(markup).toContain('SIM Koperasi');
+    expect(markup).toContain('Sistem Informasi Manajemen Koperasi');
     expect(markup).toContain('Memeriksa status sistem...');
   });
 });
