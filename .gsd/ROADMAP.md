@@ -1830,12 +1830,12 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 106: Aktifkan Kembali Tombol Impor Saldo Simpanan, Atur Tarif Lebaran, dan Impor Saldo Pinjaman saat Diakses Online
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Objective:** Menghapus pembatasan `isLocalhost` (`disabled={!isLocalhost}`) pada tiga tombol aksi massal di `src/pages/admin/ManajemenAnggota.tsx` (**Impor Saldo Simpanan**, **Atur Tarif Lebaran**, **Impor Saldo Pinjaman**) agar aktif penuh saat diakses secara online (`*.pages.dev` maupun domain produksi), beserta test regresi dan verifikasi `npm run build`.
 **Depends on:** Phase 105
 
 **Plans:**
-- [ ] Plan 106.1: (Wave 1) Hapus pembatasan `isLocalhost` pada ketiga tombol di `ManajemenAnggota.tsx`, tambah unit test hostname online, dan verifikasi `npm run build`
+- [x] Plan 106.1: (Wave 1) Hapus pembatasan `isLocalhost` pada ketiga tombol di `ManajemenAnggota.tsx`, tambah unit test hostname online, dan verifikasi `npm run build`
 
 ---
 
