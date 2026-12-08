@@ -47,6 +47,36 @@ export interface CartItem {
   product_id?: string;
 }
 
+const POS_CATALOG_CACHE_KEY = 'siskop_pos_catalog_cache_v1';
+
+function loadPosCatalogCache(): Produk[] {
+  try {
+    const raw = localStorage.getItem(POS_CATALOG_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.products)) {
+      return parsed.products;
+    }
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // ignore invalid cache
+  }
+  return [];
+}
+
+function savePosCatalogCache(list: Produk[]) {
+  try {
+    localStorage.setItem(
+      POS_CATALOG_CACHE_KEY,
+      JSON.stringify({ updatedAt: Date.now(), products: list })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function POSPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -92,11 +122,49 @@ export default function POSPage() {
   const [memberFinancials, setMemberFinancials] = useState<MemberFinancials | null>(null);
   const [isLoadingFinancials, setIsLoadingFinancials] = useState(false);
 
+  const [isRefreshingCatalog, setIsRefreshingCatalog] = useState(false);
+
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const loadProductCatalog = useCallback(() => {
-    import('../../services/koperasiService').then(s => {
-      s.getProduk().then(data => setProducts(data.filter(p => p.is_active && p.stock > 0)));
+  const loadProductCatalog = useCallback(async (options?: { showFeedback?: boolean }) => {
+    setIsRefreshingCatalog(true);
+    try {
+      const s = await import('../../services/koperasiService');
+      const data = await s.getProduk();
+      const activeProducts = data.filter(p => p.is_active && p.stock > 0);
+      setProducts(activeProducts);
+      savePosCatalogCache(activeProducts);
+      if (options?.showFeedback) {
+        showToast(`Katalog disinkronkan (${activeProducts.length} produk aktif).`, 'success');
+      }
+    } catch (err) {
+      console.warn('Gagal memuat katalog produk POS:', err);
+      if (options?.showFeedback) {
+        showToast('Gagal menyinkronkan katalog produk.', 'error');
+      }
+    } finally {
+      setIsRefreshingCatalog(false);
+    }
+  }, [showToast]);
+
+  const syncLocalCatalogStock = useCallback((deductItems: Array<{ id?: string; product_id?: string; barcode?: string; qty: number }>) => {
+    if (!deductItems || deductItems.length === 0) return;
+    setProducts((prev) => {
+      const next = prev
+        .map((prod) => {
+          const matchedQty = deductItems.reduce((sum, item) => {
+            const isMatch =
+              item.product_id === prod.id ||
+              item.id === prod.id ||
+              (item.barcode && prod.sku === item.barcode);
+            return isMatch ? sum + Number(item.qty || 0) : sum;
+          }, 0);
+          if (matchedQty <= 0) return prod;
+          return { ...prod, stock: Math.max(0, prod.stock - matchedQty) };
+        })
+        .filter((prod) => prod.is_active && prod.stock > 0);
+      savePosCatalogCache(next);
+      return next;
     });
   }, []);
 
@@ -192,6 +260,10 @@ export default function POSPage() {
     }).catch(err => {
       console.warn('Gagal memuat pengaturan POS:', err);
     });
+    const cachedProducts = loadPosCatalogCache();
+    if (cachedProducts.length > 0) {
+      setProducts(cachedProducts);
+    }
     loadProductCatalog();
     refreshParkedCount();
 
@@ -291,8 +363,8 @@ export default function POSPage() {
           'success'
         );
         setCart([]);
+        syncLocalCatalogStock(cart);
         await refreshParkedCount();
-        loadProductCatalog();
         setTimeout(() => searchInputRef.current?.focus(), 100);
       } else {
         showToast(res.error || 'Gagal menahan transaksi.', 'error');
@@ -300,7 +372,7 @@ export default function POSPage() {
     } catch (err: any) {
       showToast(err.message || 'Terjadi kesalahan sistem saat menahan transaksi', 'error');
     }
-  }, [cart, selectedMember, activeShift, showToast, refreshParkedCount, loadProductCatalog]);
+  }, [cart, selectedMember, activeShift, showToast, refreshParkedCount, syncLocalCatalogStock]);
 
   // Global Keyboard Shortcuts
   useEffect(() => {
@@ -436,7 +508,7 @@ export default function POSPage() {
        setLastPayment(payload);
        setLastSaleNumber(res.saleNumber || null);
        setModals(m => ({ ...m, splitPayment: false, receipt: true }));
-       loadProductCatalog();
+       syncLocalCatalogStock(cart);
        if (selectedMember?.id) {
          getMemberFinancials(selectedMember.id).then(setMemberFinancials).catch(() => {});
        }
@@ -527,6 +599,8 @@ export default function POSPage() {
               searchRef={searchInputRef}
               disabled={!activeShift}
               onSelectProduct={handleSelectProduct}
+              onRefreshCatalog={() => void loadProductCatalog({ showFeedback: true })}
+              isRefreshingCatalog={isRefreshingCatalog}
               onOpenCamera={() => {
                 if (!activeShift) {
                   showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
@@ -738,14 +812,15 @@ export default function POSPage() {
                 : cartItem
             )
           );
-          setProducts((prev) =>
-            prev.map((prod) =>
+          setProducts((prev) => {
+            const next = prev.map((prod) =>
               prod.id === productId || (targetBarcode && prod.sku === targetBarcode)
                 ? { ...prod, sell_price: newPrice }
                 : prod
-            )
-          );
-          loadProductCatalog();
+            );
+            savePosCatalogCache(next);
+            return next;
+          });
         }}
       />
       {/* Drawer Tugas Cek Fisik Harian (Blind Count) */}

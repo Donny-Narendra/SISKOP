@@ -46,6 +46,58 @@ interface ProductUpsertPayload {
   updated_at: string;
 }
 
+export interface PagedProductsResult {
+  products: Produk[];
+  total: number;
+  lowStockCount: number;
+}
+
+function normalizeProductRow(p: Produk): Produk {
+  return {
+    ...p,
+    buy_price: Number(p.buy_price ?? 0),
+    sell_price: Number(p.sell_price ?? 0),
+    stock: Number(p.stock ?? 0),
+    min_stock_alert: Number(p.min_stock_alert ?? 5),
+    is_active: Boolean(p.is_active),
+  };
+}
+
+/**
+ * Mengambil satu halaman produk dari D1 dengan server-side pagination, search, dan sorting.
+ */
+export async function fetchProductsPage(params: {
+  page: number;
+  limit: number;
+  search?: string;
+  sortField?: string;
+  sortDirection?: 'asc' | 'desc';
+}): Promise<PagedProductsResult> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(Math.max(1, params.page)));
+  qs.set('limit', String(Math.max(1, params.limit)));
+  if (params.search && params.search.trim()) {
+    qs.set('search', params.search.trim());
+  }
+  if (params.sortField) {
+    qs.set('sort_by', params.sortField);
+    qs.set('sort_dir', params.sortDirection || 'asc');
+  }
+
+  const res = await apiFetch<{
+    products?: Produk[];
+    total?: number;
+    low_stock_count?: number;
+  }>(`/api/products?${qs.toString()}`, { method: 'GET' });
+
+  const products = (res.products ?? []).map(normalizeProductRow);
+  return {
+    products,
+    total: Number(res.total ?? products.length),
+    lowStockCount: Number(res.low_stock_count ?? 0),
+  };
+}
+
 /**
  * Mengambil seluruh baris produk dari D1 via GET /api/products.
  */
@@ -53,14 +105,7 @@ export async function fetchAllProductsPaged(): Promise<Produk[]> {
   const res = await apiFetch<{ products?: Produk[] }>('/api/products', {
     method: 'GET',
   });
-  return (res.products ?? []).map((p) => ({
-    ...p,
-    buy_price: Number(p.buy_price ?? 0),
-    sell_price: Number(p.sell_price ?? 0),
-    stock: Number(p.stock ?? 0),
-    min_stock_alert: Number(p.min_stock_alert ?? 5),
-    is_active: Boolean(p.is_active),
-  }));
+  return (res.products ?? []).map(normalizeProductRow);
 }
 
 /**

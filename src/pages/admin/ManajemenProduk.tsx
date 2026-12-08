@@ -1,10 +1,11 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { Produk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
 import {
   bulkSetAllProductStock,
   deleteAllProductsInventory,
   fetchAllProductsPaged,
+  fetchProductsPage,
   ImportProgress,
   resetAllProductStockToZero,
 } from '../../services/productService';
@@ -53,38 +54,59 @@ export default function ManajemenProduk() {
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [isResettingInventory, setIsResettingInventory] = useState(false);
 
-  // Sorting states
+  // Sorting & Server-Side Pagination states
   type SortField = 'name' | 'buy_price' | 'sell_price' | 'stock' | '';
   const [sortField, setSortField] = useState<SortField>('');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
 
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
+  const [totalProducts, setTotalProducts] = useState(0);
+  const [lowStockCount, setLowStockCount] = useState(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+      setCurrentPage(1);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, sortField, sortDirection]);
+  }, [sortField, sortDirection]);
 
   useEffect(() => {
-    fetchProducts();
+    getProductCategories()
+      .then(setCategories)
+      .catch((error) => console.error('Failed to fetch product categories', error));
   }, []);
 
-  const fetchProducts = async () => {
+  const fetchProducts = useCallback(async () => {
     try {
       setLoading(true);
-      const [data, catData] = await Promise.all([
-        fetchAllProductsPaged(),
-        getProductCategories()
-      ]);
-      setProducts(data);
-      setCategories(catData);
+      const res = await fetchProductsPage({
+        page: currentPage,
+        limit: itemsPerPage,
+        search: debouncedSearchQuery,
+        sortField,
+        sortDirection,
+      });
+      setProducts(res.products);
+      setTotalProducts(res.total);
+      setLowStockCount(res.lowStockCount);
     } catch (error) {
       console.error('Failed to fetch products', error);
     } finally {
       setLoading(false);
     }
-  };
+  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortField, sortDirection]);
+
+  useEffect(() => {
+    void fetchProducts();
+  }, [fetchProducts]);
 
   const openAddModal = () => {
     setEditingProduct(null);
@@ -301,18 +323,23 @@ export default function ManajemenProduk() {
     }
   };
 
-  const handleExportPDF = () => {
-    const headers = ['SKU/Barcode', 'Nama Produk', 'Harga Beli', 'Harga Jual', 'Stok', 'Min. Stok', 'Satuan'];
-    const data = products.map(p => [
-      p.sku,
-      p.name,
-      `Rp ${p.buy_price?.toLocaleString('id-ID') || 0}`,
-      `Rp ${p.sell_price?.toLocaleString('id-ID') || 0}`,
-      p.stock,
-      p.min_stock_alert,
-      p.unit || 'pcs'
-    ]);
-    exportToPDF(headers, data, 'Data_Produk', 'Laporan Data Produk Koperasi');
+  const handleExportPDF = async () => {
+    try {
+      const allProducts = await fetchAllProductsPaged();
+      const headers = ['SKU/Barcode', 'Nama Produk', 'Harga Beli', 'Harga Jual', 'Stok', 'Min. Stok', 'Satuan'];
+      const data = allProducts.map(p => [
+        p.sku,
+        p.name,
+        `Rp ${p.buy_price?.toLocaleString('id-ID') || 0}`,
+        `Rp ${p.sell_price?.toLocaleString('id-ID') || 0}`,
+        p.stock,
+        p.min_stock_alert,
+        p.unit || 'pcs'
+      ]);
+      exportToPDF(headers, data, 'Data_Produk', 'Laporan Data Produk Koperasi');
+    } catch (error: any) {
+      showToast(error?.message || 'Gagal mengekspor PDF data produk', 'error');
+    }
   };
 
   const handleBulkSetStock100 = async () => {
@@ -378,23 +405,8 @@ export default function ManajemenProduk() {
     }
   };
 
-  const filteredProducts = products.filter(p =>
-    p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    p.sku.toLowerCase().includes(searchQuery.toLowerCase())
-  );
-
-  const sortedProducts = [...filteredProducts].sort((a, b) => {
-    if (!sortField) return 0;
-    const modifier = sortDirection === 'asc' ? 1 : -1;
-    const valA = a[sortField];
-    const valB = b[sortField];
-    if (valA < valB) return -1 * modifier;
-    if (valA > valB) return 1 * modifier;
-    return 0;
-  });
-
-  const totalPages = Math.ceil(sortedProducts.length / itemsPerPage);
-  const paginatedProducts = sortedProducts.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const totalPages = Math.ceil(totalProducts / itemsPerPage);
+  const paginatedProducts = products;
 
   return (
     <AdminLayout>
@@ -460,12 +472,12 @@ export default function ManajemenProduk() {
           </div>
         </div>
 
-        {products.filter(p => p.stock <= p.min_stock_alert).length > 0 && !loading && (
+        {lowStockCount > 0 && !loading && (
           <div className="bg-error/10 border border-error/20 rounded-xl p-4 flex items-center gap-3 text-error">
             <span className="material-symbols-outlined">warning</span>
             <div className="flex-1">
               <p className="font-medium text-body-lg">
-                {products.filter(p => p.stock <= p.min_stock_alert).length} produk perlu restock!
+                {lowStockCount} produk perlu restock!
               </p>
               <p className="text-body-md text-error/80">
                 Stok berada di bawah atau sama dengan batas minimum. Buka Manajemen Pembelian untuk restock.
@@ -556,7 +568,7 @@ export default function ManajemenProduk() {
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-on-surface-variant">Belum ada produk yang terdaftar.</td>
                   </tr>
-                ) : sortedProducts.length === 0 ? (
+                ) : paginatedProducts.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-on-surface-variant">Produk tidak ditemukan untuk pencarian "{searchQuery}".</td>
                   </tr>
@@ -619,8 +631,8 @@ export default function ManajemenProduk() {
           <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-outline-variant">
             <div className="flex items-center gap-2 text-on-surface-variant">
               <span>
-                Menampilkan {sortedProducts.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
-                {Math.min(currentPage * itemsPerPage, sortedProducts.length)} dari {sortedProducts.length} produk
+                Menampilkan {totalProducts === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
+                {Math.min(currentPage * itemsPerPage, totalProducts)} dari {totalProducts} produk
               </span>
               <select
                 value={itemsPerPage}

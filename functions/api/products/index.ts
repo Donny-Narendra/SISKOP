@@ -50,6 +50,25 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const categoryId = (url.searchParams.get('category_id') || '').trim();
   const activeOnly = (url.searchParams.get('active_only') || '').trim().toLowerCase();
   const lowStock = (url.searchParams.get('low_stock') || '').trim().toLowerCase();
+  const limitParam = Number(url.searchParams.get('limit') || 0);
+  const pageParam = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+  const offsetParam = url.searchParams.has('offset')
+    ? Math.max(0, Number(url.searchParams.get('offset') || 0) || 0)
+    : null;
+  const sortByRaw = (url.searchParams.get('sort_by') || '').trim().toLowerCase();
+  const sortDirRaw = (url.searchParams.get('sort_dir') || 'asc').trim().toLowerCase();
+  const sortDir = sortDirRaw === 'desc' ? 'DESC' : 'ASC';
+
+  const sortColumnMap: Record<string, string> = {
+    name: 'p.name',
+    sku: 'p.sku',
+    buy_price: 'p.buy_price',
+    sell_price: 'p.sell_price',
+    stock: 'p.stock',
+  };
+  const orderBySql = sortColumnMap[sortByRaw]
+    ? `${sortColumnMap[sortByRaw]} ${sortDir}, p.created_at ASC`
+    : 'p.name ASC, p.created_at ASC';
 
   const whereClauses: string[] = [];
   const bindings: unknown[] = [];
@@ -74,6 +93,58 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const hasPagination = Number.isFinite(limitParam) && limitParam > 0;
+  const limit = hasPagination ? Math.min(500, Math.max(1, Math.floor(limitParam))) : 0;
+  const offset = hasPagination
+    ? offsetParam !== null
+      ? offsetParam
+      : (pageParam - 1) * limit
+    : 0;
+
+  if (hasPagination) {
+    const [countRow, lowStockRow, res] = await Promise.all([
+      env.DB.prepare(`SELECT COUNT(*) AS total FROM products p ${whereSql}`)
+        .bind(...bindings)
+        .first<{ total: number }>(),
+      env.DB.prepare('SELECT COUNT(*) AS low_stock_count FROM products WHERE stock <= min_stock_alert')
+        .first<{ low_stock_count: number }>(),
+      env.DB.prepare(
+        `SELECT
+           p.id,
+           p.sku,
+           p.name,
+           p.category_id,
+           pc.name AS category_name,
+           p.unit,
+           p.buy_price,
+           p.sell_price,
+           p.stock,
+           p.min_stock_alert,
+           p.is_active,
+           p.created_at,
+           p.updated_at
+         FROM products p
+         LEFT JOIN product_categories pc ON pc.id = p.category_id
+         ${whereSql}
+         ORDER BY ${orderBySql}
+         LIMIT ? OFFSET ?`
+      )
+        .bind(...bindings, limit, offset)
+        .all<ProductJoinedRow>(),
+    ]);
+
+    const products = (res.results ?? []).map(serializeProduct);
+    return jsonResponse(
+      {
+        products,
+        total: Number(countRow?.total ?? products.length),
+        low_stock_count: Number(lowStockRow?.low_stock_count ?? 0),
+        page: pageParam,
+        limit,
+      },
+      200
+    );
+  }
 
   const res = await env.DB.prepare(
     `SELECT
@@ -93,7 +164,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
      FROM products p
      LEFT JOIN product_categories pc ON pc.id = p.category_id
      ${whereSql}
-     ORDER BY p.name ASC, p.created_at ASC`
+     ORDER BY ${orderBySql}`
   )
     .bind(...bindings)
     .all<ProductJoinedRow>();

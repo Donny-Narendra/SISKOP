@@ -14,11 +14,21 @@ interface ProductSearchInputProps {
     sku?: string;
   }) => void;
   onOpenCamera: () => void;
+  onRefreshCatalog?: () => void;
+  isRefreshingCatalog?: boolean;
   searchRef: React.Ref<HTMLInputElement>;
   disabled?: boolean;
 }
 
-export default function ProductSearchInput({ products = [], onSelectProduct, onOpenCamera, searchRef, disabled = false }: ProductSearchInputProps) {
+export default function ProductSearchInput({
+  products = [],
+  onSelectProduct,
+  onOpenCamera,
+  onRefreshCatalog,
+  isRefreshingCatalog = false,
+  searchRef,
+  disabled = false,
+}: ProductSearchInputProps) {
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -122,6 +132,22 @@ export default function ProductSearchInput({ products = [], onSelectProduct, onO
           <span className="material-symbols-outlined text-secondary text-[20px]">photo_camera</span>
           <span>Scan Kamera</span>
         </button>
+        {onRefreshCatalog && (
+          <button
+            type="button"
+            disabled={isRefreshingCatalog}
+            onClick={onRefreshCatalog}
+            title="Sinkronkan ulang katalog & stok produk dari server D1"
+            className={`px-3.5 py-3 bg-surface-container-low hover:bg-surface-container text-primary font-title-sm border border-outline-variant/60 rounded-lg flex items-center justify-center gap-1.5 transition-colors shrink-0 ${
+              isRefreshingCatalog ? 'opacity-60 cursor-wait' : ''
+            }`}
+          >
+            <span className={`material-symbols-outlined text-secondary text-[20px] ${isRefreshingCatalog ? 'animate-spin' : ''}`}>
+              refresh
+            </span>
+            <span className="hidden sm:inline">Refresh Katalog</span>
+          </button>
+        )}
       </div>
 
       {isOpen && filtered.length > 0 && (
