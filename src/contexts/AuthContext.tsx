@@ -6,8 +6,8 @@ import {
   verifyActiveSession as verifyActiveSessionRequest,
 } from '../lib/apiClient';
 
-export const SESSION_HEARTBEAT_INTERVAL_MS = 60_000;
-export const SESSION_ROUTE_CHECK_COOLDOWN_MS = 5_000;
+export const SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
+export const SESSION_ROUTE_CHECK_COOLDOWN_MS = 15_000;
 const DEFAULT_SESSION_REPLACED_MESSAGE =
   'Sesi Anda telah digantikan oleh login baru di perangkat lain.';
 

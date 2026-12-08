@@ -195,19 +195,6 @@ export default function POSPage() {
     loadProductCatalog();
     refreshParkedCount();
 
-    // Auto-cleanup expired parked transactions on POS startup via D1 API
-    apiFetch<{ cleanedCount?: number }>('/api/pos/parked-notes?cleanup_expired=true', {
-      method: 'GET',
-    })
-      .then(res => {
-        if (res && Number(res.cleanedCount ?? 0) > 0) {
-          showToast(`Auto-restock: ${res.cleanedCount} transaksi kadaluwarsa dibersihkan.`, 'info');
-          loadProductCatalog();
-          refreshParkedCount();
-        }
-      })
-      .catch(() => {});
-
     const loadActivePosMembers = async () => {
       const filterActive = (rows: any[] | null | undefined) =>
         (rows || []).filter((m: any) => {
