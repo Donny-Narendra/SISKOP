@@ -37,6 +37,7 @@ interface ProductUpsertPayload {
   sku: string;
   name: string;
   category_id?: string | null;
+  kategori?: string;
   unit: string;
   buy_price: number;
   sell_price: number;
@@ -45,6 +46,8 @@ interface ProductUpsertPayload {
   is_active: boolean;
   updated_at: string;
 }
+
+export const PRODUCT_IMPORT_CHUNK_SIZE = 250;
 
 export interface PagedProductsResult {
   products: Produk[];
@@ -109,9 +112,10 @@ export async function fetchAllProductsPaged(): Promise<Produk[]> {
 }
 
 /**
- * Mengimpor produk dari baris Excel dengan deduplikasi SKU dan chunked upsert
- * (maksimal 100 baris per batch) melalui POST /api/products.
- * Tidak menyertakan category_id agar kategori produk lama yang sudah diatur admin tetap terjaga.
+ * Mengimpor produk dari baris Excel dengan deduplikasi SKU (last-row wins)
+ * dan chunked upsert berurutan (250 baris/request) melalui POST /api/products.
+ * Backend menjalankan ON CONFLICT(sku) DO UPDATE + dirty-check tanpa menulis
+ * audit_logs maupun stock_movements untuk menjaga kuota Cloudflare D1.
  */
 export async function importProductsFromExcel(
   rows: ImportExcelProductRow[],
@@ -145,6 +149,8 @@ export async function importProductsFromExcel(
         ? row.category_id.trim()
         : undefined;
 
+    const rawCategoryName = String(row.kategori ?? row.category ?? '').trim();
+
     const payload: ProductUpsertPayload = {
       sku,
       name,
@@ -159,6 +165,8 @@ export async function importProductsFromExcel(
 
     if (resolvedCategoryId !== undefined) {
       payload.category_id = resolvedCategoryId;
+    } else if (rawCategoryName) {
+      payload.kategori = rawCategoryName;
     }
 
     uniqueMap.set(key, payload);
@@ -170,35 +178,35 @@ export async function importProductsFromExcel(
     return { totalCount: 0, duplicateMergedCount, totalBatches: 0 };
   }
 
-  const withCategory = uniqueProducts.filter((p) => p.category_id !== undefined);
-  const withoutCategory = uniqueProducts.filter((p) => p.category_id === undefined);
-
-  const CHUNK_SIZE = 100;
-  const groups = [withCategory, withoutCategory].filter((g) => g.length > 0);
-  const totalBatches = groups.reduce((acc, g) => acc + Math.ceil(g.length / CHUNK_SIZE), 0);
-
-  let currentBatch = 0;
+  const totalBatches = Math.ceil(totalCount / PRODUCT_IMPORT_CHUNK_SIZE);
   let processedCount = 0;
 
-  for (const group of groups) {
-    const groupBatches = Math.ceil(group.length / CHUNK_SIZE);
-    for (let i = 0; i < groupBatches; i++) {
-      currentBatch += 1;
-      const batch = group.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-      processedCount = Math.min(processedCount + batch.length, totalCount);
+  onProgress?.({
+    currentBatch: 1,
+    totalBatches,
+    processedCount: 0,
+    totalCount,
+  });
 
-      onProgress?.({
-        currentBatch,
-        totalBatches,
-        processedCount,
-        totalCount,
-      });
+  for (let i = 0; i < totalBatches; i++) {
+    const currentBatch = i + 1;
+    const batch = uniqueProducts.slice(
+      i * PRODUCT_IMPORT_CHUNK_SIZE,
+      (i + 1) * PRODUCT_IMPORT_CHUNK_SIZE
+    );
 
-      await apiFetch('/api/products', {
-        method: 'POST',
-        body: JSON.stringify({ products: batch }),
-      });
-    }
+    await apiFetch('/api/products', {
+      method: 'POST',
+      body: JSON.stringify({ products: batch }),
+    });
+
+    processedCount = Math.min(processedCount + batch.length, totalCount);
+    onProgress?.({
+      currentBatch,
+      totalBatches,
+      processedCount,
+      totalCount,
+    });
   }
 
   return {

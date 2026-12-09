@@ -280,11 +280,16 @@ export default function ManajemenProduk() {
       const result = await batchUpsertProducts(parseResult, (progress) => {
         setImportProgress(progress);
       });
+      try {
+        localStorage.removeItem('siskop_pos_catalog_cache_v1');
+      } catch {
+        // ignore storage errors
+      }
       setIsTemplateModalOpen(false);
       resetImportModalState();
       await fetchProducts();
       showToast(
-        `Berhasil memproses ${result.totalCount} produk (SKU lama diperbarui & SKU baru ditambahkan).`,
+        `Berhasil memproses ${result.totalCount.toLocaleString('id-ID')} produk dalam ${result.totalBatches} batch (SKU lama diperbarui & SKU baru ditambahkan).`,
         'success'
       );
     } catch (error: any) {
@@ -1088,7 +1093,7 @@ export default function ManajemenProduk() {
                   <div className="bg-primary/5 border border-primary/20 rounded-lg p-3 flex flex-col gap-2">
                     <div className="flex items-center justify-between text-label-sm font-medium text-primary">
                       <span>
-                        Menyimpan batch {importProgress.currentBatch}/{importProgress.totalBatches} ({importProgress.processedCount} / {importProgress.totalCount} produk)...
+                        Mengimpor {importProgress.processedCount.toLocaleString('id-ID')} / {importProgress.totalCount.toLocaleString('id-ID')} produk (Batch {importProgress.currentBatch}/{importProgress.totalBatches})...
                       </span>
                       <span>
                         {Math.round((importProgress.processedCount / Math.max(1, importProgress.totalCount)) * 100)}%
