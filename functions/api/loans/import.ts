@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -332,7 +332,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
-    await executeChunkedBatch(context.env.DB, deleteStatements, 40);
+    await executeChunkedBatch(context.env.DB, deleteStatements, 60);
   }
 
   const nowIso = new Date().toISOString();
@@ -535,25 +535,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (insertStatements.length > 0) {
-    await executeChunkedBatch(context.env.DB, insertStatements, 40);
+    await executeChunkedBatch(context.env.DB, insertStatements, 60);
   }
-
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loans',
-    recordId: trimmedEffectiveDate,
-    action: 'UPLOAD_INITIAL_LOANS',
-    newData: {
-      effective_date: trimmedEffectiveDate,
-      inserted_count: insertedCount,
-      skipped_count: skippedCount,
-      skipped_nrps: skippedNrps,
-      record_cash_flow: recordCashFlow,
-    },
-    notes: `Upload Saldo Awal Pinjaman dengan jadwal angsuran penuh (${insertedCount} pinjaman disimpan)`,
-  });
 
   return jsonResponse(
     {

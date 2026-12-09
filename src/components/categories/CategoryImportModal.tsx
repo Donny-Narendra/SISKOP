@@ -1,4 +1,4 @@
-import { ParseResult } from '../../services/categoryExcelService';
+import { CategoryImportProgress, ParseResult } from '../../services/categoryExcelService';
 
 interface CategoryImportModalProps {
   isOpen: boolean;
@@ -6,9 +6,17 @@ interface CategoryImportModalProps {
   onClose: () => void;
   onConfirm: () => void;
   isSubmitting: boolean;
+  importProgress?: CategoryImportProgress | null;
 }
 
-export default function CategoryImportModal({ isOpen, parseResult, onClose, onConfirm, isSubmitting }: CategoryImportModalProps) {
+export default function CategoryImportModal({
+  isOpen,
+  parseResult,
+  onClose,
+  onConfirm,
+  isSubmitting,
+  importProgress,
+}: CategoryImportModalProps) {
   if (!isOpen || !parseResult) return null;
 
   return (
@@ -45,6 +53,27 @@ export default function CategoryImportModal({ isOpen, parseResult, onClose, onCo
                 Info Duplikasi
               </div>
               Beberapa kategori (seperti: {parseResult.duplicateCategories.slice(0, 3).join(', ')}{parseResult.duplicateCategories.length > 3 ? '...' : ''}) sudah ada di sistem dan tidak akan ditambahkan.
+            </div>
+          )}
+
+          {isSubmitting && importProgress && (
+            <div className="bg-primary/5 border border-primary/20 rounded-lg p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between text-label-sm font-medium text-primary">
+                <span>
+                  Mengimpor {importProgress.processedCount.toLocaleString('id-ID')} / {importProgress.totalCount.toLocaleString('id-ID')} kategori ({Math.min(100, Math.round((importProgress.processedCount / Math.max(1, importProgress.totalCount)) * 100))}%)...
+                </span>
+                <span>
+                  Batch {importProgress.currentBatch}/{importProgress.totalBatches}
+                </span>
+              </div>
+              <div className="w-full h-2 bg-surface-container-highest rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-primary transition-all duration-200"
+                  style={{
+                    width: `${Math.min(100, Math.round((importProgress.processedCount / Math.max(1, importProgress.totalCount)) * 100))}%`,
+                  }}
+                />
+              </div>
             </div>
           )}
 

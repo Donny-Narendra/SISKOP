@@ -280,8 +280,8 @@ export async function deleteAnggota(id: string): Promise<void> {
 // --- Mass Member Chunked Import & Auto-Provisioning Engine ---
 
 /**
- * Engine impor anggota massal dengan chunking (100 baris per batch) melalui Cloudflare D1
- * (`/api/members/batch` action `import_members` dan `/api/deposits/import` mode `matrix_overwrite`).
+ * Engine impor anggota massal dengan deduplikasi NRP & chunking berurutan (250 baris per batch)
+ * melalui Cloudflare D1 (`/api/members/batch` action `import_members` dan `/api/deposits/import` mode `matrix_overwrite`).
  */
 export async function importMembersChunked(
   parsedMemberList: MemberImportInput[],
@@ -298,11 +298,24 @@ export async function importMembersChunked(
     return result;
   }
 
-  const CHUNK_SIZE = 100;
-  const totalCount = parsedMemberList.length;
+  // Deduplikasi kunci unik NRP di browser (baris terakhir menang), baris tanpa NRP tetap diproses untuk pencatatan error
+  const dedupedByNrp = new Map<string, MemberImportInput>();
+  const invalidNrpRows: MemberImportInput[] = [];
+  for (const m of parsedMemberList) {
+    const cleanNrp = String(m?.nrp || '').trim();
+    if (cleanNrp) {
+      dedupedByNrp.set(cleanNrp, m);
+    } else {
+      invalidNrpRows.push(m);
+    }
+  }
+  const effectiveList = [...dedupedByNrp.values(), ...invalidNrpRows];
+
+  const CHUNK_SIZE = 250;
+  const totalCount = effectiveList.length;
 
   let existingAccountsByNrp: Map<string, string[]> | null = null;
-  const anyPositiveSavings = parsedMemberList.some(
+  const anyPositiveSavings = effectiveList.some(
     (m) =>
       (Number(m.jumlah_simpanan_wajib) || 0) > 0 ||
       (Number(m.jumlah_simpanan_belanja) || 0) > 0 ||
@@ -329,7 +342,7 @@ export async function importMembersChunked(
   }
 
   for (let i = 0; i < totalCount; i += CHUNK_SIZE) {
-    const chunk = parsedMemberList.slice(i, i + CHUNK_SIZE);
+    const chunk = effectiveList.slice(i, i + CHUNK_SIZE);
 
     try {
       const chunkHasSatker = chunk.some((m) => normalizeSatker(m.satker) !== null);
@@ -1186,40 +1199,73 @@ export async function syncInitialSavingsBalances(
     }
   }
 
-  const importRes = await apiFetch<{
-    success?: boolean;
-    updatedCount?: number;
-    skippedNrps?: string[];
-    effectiveDate?: string;
-    totalAmount?: number;
-  }>('/api/deposits/import', {
-    method: 'POST',
-    body: JSON.stringify({
-      mode: 'opening_balance_sync',
-      effective_date: trimmedDate,
-      rows,
-    }),
-  });
-
-  if (onProgress) {
-    for (let i = 0; i < rows.length; i++) {
-      onProgress(i + 1, rows.length, rows[i]?.nama);
+  // Deduplicate validated rows by NRP (last-row wins) before sequential chunked upload
+  const dedupedOpening = new Map<string, InitialSavingsRow>();
+  const nonNrpOpening: InitialSavingsRow[] = [];
+  for (const row of rows) {
+    const nrpKey = String(row.nrp || '').trim();
+    if (nrpKey) {
+      dedupedOpening.set(nrpKey, row);
+    } else {
+      nonNrpOpening.push(row);
     }
-    onProgress(rows.length, rows.length, rows[rows.length - 1]?.nama);
+  }
+  const uniqueRows = [...dedupedOpening.values(), ...nonNrpOpening];
+
+  const CHUNK_SIZE = 250;
+  let totalUpdatedCount = 0;
+  const allSkippedNrps: string[] = [];
+  let accumulatedTotalAmount = 0;
+  let hasServerTotalAmount = false;
+  let resolvedEffectiveDate = trimmedDate;
+
+  for (let i = 0; i < uniqueRows.length; i += CHUNK_SIZE) {
+    const chunk = uniqueRows.slice(i, i + CHUNK_SIZE);
+    const importRes = await apiFetch<{
+      success?: boolean;
+      updatedCount?: number;
+      skippedNrps?: string[];
+      effectiveDate?: string;
+      totalAmount?: number;
+    }>('/api/deposits/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'opening_balance_sync',
+        effective_date: trimmedDate,
+        rows: chunk,
+      }),
+    });
+
+    totalUpdatedCount += Number(importRes?.updatedCount ?? 0);
+    if (Array.isArray(importRes?.skippedNrps) && importRes.skippedNrps.length > 0) {
+      allSkippedNrps.push(...importRes.skippedNrps);
+    }
+    if (importRes?.effectiveDate) {
+      resolvedEffectiveDate = importRes.effectiveDate;
+    }
+    if (typeof importRes?.totalAmount === 'number' && !isNaN(importRes.totalAmount)) {
+      accumulatedTotalAmount += importRes.totalAmount;
+      hasServerTotalAmount = true;
+    }
+
+    if (onProgress) {
+      for (let j = 0; j < chunk.length; j++) {
+        onProgress(i + j + 1, uniqueRows.length, chunk[j]?.nama);
+      }
+    }
   }
 
-  const finalTotalOpening =
-    typeof importRes?.totalAmount === 'number' && !isNaN(importRes.totalAmount)
-      ? importRes.totalAmount
-      : totalImportedOpening;
+  const finalTotalOpening = hasServerTotalAmount
+    ? accumulatedTotalAmount
+    : totalImportedOpening;
 
   await syncOpeningSavingsBalanceToCashFlow(trimmedDate, finalTotalOpening).catch((cfErr) => {
     console.warn('Gagal menyinkronkan saldo awal simpanan ke cash_flow:', cfErr);
   });
 
   return {
-    updatedCount: Number(importRes?.updatedCount ?? 0),
-    skippedNrps: Array.isArray(importRes?.skippedNrps) ? importRes.skippedNrps : [],
-    effectiveDate: importRes?.effectiveDate || trimmedDate,
+    updatedCount: totalUpdatedCount,
+    skippedNrps: allSkippedNrps,
+    effectiveDate: resolvedEffectiveDate,
   };
 }

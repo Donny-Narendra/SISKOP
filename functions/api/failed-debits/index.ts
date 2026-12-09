@@ -807,24 +807,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
-      await executeChunkedBatch(env.DB, statements, 40);
+      await executeChunkedBatch(env.DB, statements, 60);
     }
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'failed_debits',
-      recordId: 'batch-import',
-      action: 'BATCH_IMPORT_FAILED_DEBITS',
-      newData: {
-        importMode,
-        totalRows: body.rows.length,
-        successCount,
-        failedCount,
-      },
-      notes: `Impor batch Gagal Debet (${importMode}): ${successCount} berhasil, ${failedCount} gagal.`,
-    });
 
     return jsonResponse({
       successCount,

@@ -632,7 +632,8 @@ export const executeBatchUpdate = async (
     payload: BatchPreviewRow[],
     type: 'savings' | 'loans',
     month: number,
-    year: number
+    year: number,
+    onProgress?: (processed: number, total: number) => void
 ): Promise<BatchExecutionSummary> => {
     const isPokokTag = (tag: string) => {
         const t = (tag || '').trim().toUpperCase();
@@ -652,13 +653,21 @@ export const executeBatchUpdate = async (
         throw new Error("Tidak ada data dengan nominal pembayaran > 0 yang valid untuk diproses.");
     }
 
-    // Fast client-side bulk operations via Cloudflare D1 /api/deposits/import
+    // Sequential chunked bulk operations (250 rows/request) via Cloudflare D1 /api/deposits/import
     if (type === 'savings') {
-        const pokokRows = validRows.filter(r => isPokokTag(r.jenis_tagihan));
-        const recurringRows = validRows.filter(r => !isPokokTag(r.jenis_tagihan));
+        // Deduplicate by (member_id || nrp, jenis_tagihan) keeping last valid row
+        const dedupedRows = new Map<string, BatchPreviewRow>();
+        for (const r of validRows) {
+            const memberKey = String(r.member_id || r.nrp || '').trim();
+            const typeKey = String(r.jenis_tagihan || '').trim().toUpperCase();
+            dedupedRows.set(`${memberKey}::${typeKey}`, r);
+        }
+        const uniqueSavingsRows = Array.from(dedupedRows.values());
+        const pokokRows = uniqueSavingsRows.filter(r => isPokokTag(r.jenis_tagihan));
+        const recurringRows = uniqueSavingsRows.filter(r => !isPokokTag(r.jenis_tagihan));
         const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
 
-        const importRows = validRows.map(r => ({
+        const importRows = uniqueSavingsRows.map(r => ({
             member_id: r.member_id,
             nrp: r.nrp,
             deposit_type_code: r.jenis_tagihan,
@@ -674,17 +683,26 @@ export const executeBatchUpdate = async (
                 : `Batch Update ${month}/${year}`,
         }));
 
-        await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
-            method: 'POST',
-            body: JSON.stringify({
-                mode: 'salary_deduction',
-                rows: importRows,
-            }),
-        });
+        const CHUNK_SIZE = 250;
+        let processed = 0;
+        onProgress?.(0, importRows.length);
+
+        for (let i = 0; i < importRows.length; i += CHUNK_SIZE) {
+            const chunk = importRows.slice(i, i + CHUNK_SIZE);
+            await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
+                method: 'POST',
+                body: JSON.stringify({
+                    mode: 'salary_deduction',
+                    rows: chunk,
+                }),
+            });
+            processed = Math.min(processed + chunk.length, importRows.length);
+            onProgress?.(processed, importRows.length);
+        }
 
         return {
             success: true,
-            totalProcessed: validRows.length,
+            totalProcessed: uniqueSavingsRows.length,
             recurringCount: recurringRows.length,
             pokokCount: pokokRows.length,
             message: `Update massal simpanan berhasil diproses (${recurringRows.length} simpanan rutin, ${pokokRows.length} simpanan pokok).`
@@ -716,6 +734,7 @@ export const executeBatchUpdate = async (
 
         const effectiveTxDate = getEffectivePeriodDateIso(year, month);
         let processedLoans = 0;
+        onProgress?.(0, validRows.length);
 
         for (const r of validRows) {
             const loanId = String(r.ref_id || '').trim();
@@ -766,6 +785,7 @@ export const executeBatchUpdate = async (
                 }
             }
             processedLoans++;
+            onProgress?.(processedLoans, validRows.length);
         }
 
         return {

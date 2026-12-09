@@ -309,12 +309,23 @@ export const executeMigration = async (
   const { rows } = result;
   if (rows.length === 0) return;
 
-  const CHUNK_SIZE = 20;
-  let processedCount = 0;
-  onProgress?.(0, rows.length);
+  // Deduplikasi NRP di browser sebelum upload (baris terakhir menang)
+  const dedupedMap = new Map<string, MigrationRowData>();
+  for (const row of rows) {
+    const nrpKey = String(row.nrp || '').trim();
+    if (!nrpKey) continue;
+    dedupedMap.set(nrpKey, row);
+  }
+  const uniqueRows = Array.from(dedupedMap.values());
+  if (uniqueRows.length === 0) return;
 
-  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-    const chunk = rows.slice(i, i + CHUNK_SIZE).map((row) => {
+  const hasAnyLoans = uniqueRows.some((r) => (Number(r.jumlah_pinjaman) || 0) > 0);
+  const CHUNK_SIZE = hasAnyLoans ? 50 : 250;
+  let processedCount = 0;
+  onProgress?.(0, uniqueRows.length);
+
+  for (let i = 0; i < uniqueRows.length; i += CHUNK_SIZE) {
+    const chunk = uniqueRows.slice(i, i + CHUNK_SIZE).map((row) => {
       const normalizedSatker = normalizeSatker(row.satker);
       const { satker: _rawSatker, ...rest } = row;
       return {
@@ -339,7 +350,7 @@ export const executeMigration = async (
     }
 
     processedCount += chunk.length;
-    onProgress?.(Math.min(processedCount, rows.length), rows.length);
+    onProgress?.(Math.min(processedCount, uniqueRows.length), uniqueRows.length);
   }
 };
 

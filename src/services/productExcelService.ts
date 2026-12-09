@@ -228,7 +228,7 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
 }
 
 /**
- * 3. Batch upsert products using chunked SKU upsert (100 rows/batch)
+ * 3. Batch upsert products using chunked SKU upsert (250 rows/batch)
  */
 export async function batchUpsertProducts(
   parseResult: ProductParseResult,

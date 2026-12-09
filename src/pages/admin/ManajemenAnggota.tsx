@@ -405,6 +405,10 @@ export default function ManajemenAnggota({
   const [initialLoansError, setInitialLoansError] = useState<string | null>(null);
   const [isInitialLoansConfirmed, setIsInitialLoansConfirmed] = useState<boolean>(false);
   const [isSavingInitialLoans, setIsSavingInitialLoans] = useState<boolean>(false);
+  const [loansImportProgress, setLoansImportProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
   const [isDownloadingLoansTemplate, setIsDownloadingLoansTemplate] = useState<boolean>(false);
   const [activeLoanTypes, setActiveLoanTypes] = useState<LoanType[]>([]);
 
@@ -979,8 +983,11 @@ export default function ManajemenAnggota({
     }
 
     setIsSavingInitialLoans(true);
+    setLoansImportProgress({ current: 0, total: initialLoansRows.length });
     try {
-      const result = await syncInitialLoanBalances(initialLoansRows);
+      const result = await syncInitialLoanBalances(initialLoansRows, undefined, (current, total) => {
+        setLoansImportProgress({ current, total });
+      });
       const skipNote =
         result.skippedCount > 0
           ? ` (${result.skippedCount} baris dilewati)`
@@ -999,6 +1006,7 @@ export default function ManajemenAnggota({
       showToast(err?.message || 'Gagal menyimpan saldo awal pinjaman', 'error');
     } finally {
       setIsSavingInitialLoans(false);
+      setLoansImportProgress(null);
     }
   };
 
@@ -2618,6 +2626,27 @@ export default function ManajemenAnggota({
                     <strong>Pernyataan Konfirmasi Saldo Awal Pinjaman:</strong> Saya sepenuhnya mengerti dan menyatakan bahwa data pinjaman yang diunggah ini telah diperiksa dan dianggap <strong>sudah benar</strong>, akan ditetapkan menjadi <strong>saldo awal pinjaman serta jadwal angsuran berjalan</strong> mulai dari bulan berikutnya setelah tanggal awal pinjaman sampai dinyatakan lunas nanti.
                   </span>
                 </label>
+
+                {isSavingInitialLoans && loansImportProgress && loansImportProgress.total > 0 && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-medium text-amber-900">
+                      <span>
+                        Mengimpor {loansImportProgress.current.toLocaleString('id-ID')} / {loansImportProgress.total.toLocaleString('id-ID')} data pinjaman ({Math.min(100, Math.round((loansImportProgress.current / Math.max(1, loansImportProgress.total)) * 100))}%)...
+                      </span>
+                      <span>
+                        {Math.min(100, Math.round((loansImportProgress.current / Math.max(1, loansImportProgress.total)) * 100))}%
+                      </span>
+                    </div>
+                    <div className="w-full h-2 bg-amber-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-amber-600 transition-all duration-200"
+                        style={{
+                          width: `${Math.min(100, Math.round((loansImportProgress.current / Math.max(1, loansImportProgress.total)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

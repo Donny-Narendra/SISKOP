@@ -59,7 +59,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const nowIso = new Date().toISOString();
 
-  // Batch insert mode (used by category Excel import)
+  // Batch upsert mode (used by category Excel import) — Zero audit_logs, True Upsert + dirty-check
   if (Array.isArray(body.categories)) {
     const rawItems = body.categories as unknown[];
     const deduped = new Map<string, { name: string; description: string | null }>();
@@ -68,10 +68,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       if (typeof item === 'string') {
         const clean = item.trim();
         if (clean) {
-          const key = clean.toLowerCase();
-          if (!deduped.has(key)) {
-            deduped.set(key, { name: clean, description: null });
-          }
+          deduped.set(clean.toLowerCase(), { name: clean, description: null });
         }
       } else if (item && typeof item === 'object') {
         const obj = item as Record<string, unknown>;
@@ -80,10 +77,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           ? obj.description.trim()
           : null;
         if (clean) {
-          const key = clean.toLowerCase();
-          if (!deduped.has(key)) {
-            deduped.set(key, { name: clean, description: desc });
-          }
+          deduped.set(clean.toLowerCase(), { name: clean, description: desc });
         }
       }
     }
@@ -92,47 +86,54 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       return jsonResponse({ error: 'Daftar kategori kosong atau tidak valid.' }, 400);
     }
 
-    const existingRes = await env.DB.prepare('SELECT name FROM product_categories').all<{
-      name: string;
-    }>();
-    const existingSet = new Set(
-      (existingRes.results ?? []).map((r) => String(r.name || '').trim().toLowerCase())
-    );
+    const existingRes = await env.DB.prepare(
+      'SELECT id, name, description FROM product_categories'
+    ).all<{ id: string; name: string; description: string | null }>();
+    const existingByLower = new Map<string, { id: string; name: string; description: string | null }>();
+    for (const r of existingRes.results ?? []) {
+      const lower = String(r.name || '').trim().toLowerCase();
+      if (lower) existingByLower.set(lower, r);
+    }
 
     const toInsert: Array<{ id: string; name: string; description: string | null }> = [];
+    const statements: D1PreparedStatement[] = [];
     const skipped: string[] = [];
 
     for (const [key, item] of deduped.entries()) {
-      if (existingSet.has(key)) {
-        skipped.push(item.name);
+      const existing = existingByLower.get(key);
+      if (existing) {
+        if (
+          item.description !== null &&
+          (existing.description ?? '') !== item.description
+        ) {
+          statements.push(
+            env.DB.prepare(
+              `UPDATE product_categories
+               SET description = ?, updated_at = ?
+               WHERE id = ? AND COALESCE(description, '') != ?`
+            ).bind(item.description, nowIso, existing.id, item.description)
+          );
+        } else {
+          skipped.push(item.name);
+        }
       } else {
-        toInsert.push({
-          id: crypto.randomUUID(),
-          name: item.name,
-          description: item.description,
-        });
+        const id = crypto.randomUUID();
+        toInsert.push({ id, name: item.name, description: item.description });
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO product_categories (id, name, description, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+               description = COALESCE(excluded.description, product_categories.description),
+               updated_at = excluded.updated_at
+             WHERE COALESCE(product_categories.description, '') != COALESCE(COALESCE(excluded.description, product_categories.description), '')`
+          ).bind(id, item.name, item.description, nowIso, nowIso)
+        );
       }
     }
 
-    if (toInsert.length > 0) {
-      const statements = toInsert.map((cat) =>
-        env.DB.prepare(
-          `INSERT INTO product_categories (id, name, description, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?)`
-        ).bind(cat.id, cat.name, cat.description, nowIso, nowIso)
-      );
-      await executeChunkedBatch(env.DB, statements);
-
-      await writeAuditLog(env.DB, {
-        userId: data.user.id,
-        userEmail: data.user.email,
-        performerName: data.user.full_name,
-        tableName: 'product_categories',
-        recordId: 'BATCH',
-        action: 'BATCH_INSERT',
-        newData: { inserted: toInsert.length, names: toInsert.map((c) => c.name) },
-        notes: `Impor batch ${toInsert.length} kategori produk`,
-      });
+    if (statements.length > 0) {
+      await executeChunkedBatch(env.DB, statements, 60);
     }
 
     return jsonResponse(

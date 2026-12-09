@@ -1501,7 +1501,7 @@ export async function bulkUpsertMemberLebaranRatesChunked(
   }
 
   const payloads = Array.from(dedupedPayloads.values());
-  const CHUNK_SIZE = 100;
+  const CHUNK_SIZE = 250;
   let processed = 0;
 
   if (payloads.length > 0) {

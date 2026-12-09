@@ -547,7 +547,7 @@ describe('memberService - importMembersChunked', () => {
     mockedApiFetch.mockReset();
   });
 
-  it('should split 250 members into 3 chunks via POST /api/members/batch and POST /api/deposits/import', async () => {
+  it('should split 550 members into 3 chunks (250+250+50) via POST /api/members/batch and POST /api/deposits/import', async () => {
     const batchBodies: any[] = [];
     const depositImportBodies: any[] = [];
 
@@ -574,7 +574,7 @@ describe('memberService - importMembersChunked', () => {
       return {};
     });
 
-    const dummy250 = Array.from({ length: 250 }, (_, i) => ({
+    const dummy550 = Array.from({ length: 550 }, (_, i) => ({
       nrp: `NRP-${i + 1}`,
       nama: `Anggota Massal ${i + 1}`,
       tanggal_lahir: '1985-05-20',
@@ -590,26 +590,26 @@ describe('memberService - importMembersChunked', () => {
       progressHistory.push({ current, total });
     });
 
-    const result = await importMembersChunked(dummy250, onProgress);
+    const result = await importMembersChunked(dummy550, onProgress);
 
     expect(result).toEqual({
-      totalProcessed: 250,
-      successCount: 250,
+      totalProcessed: 550,
+      successCount: 550,
       failedCount: 0,
       errors: [],
     });
     expect(batchBodies).toHaveLength(3);
     expect(batchBodies[0].action).toBe('import_members');
-    expect(batchBodies[0].members).toHaveLength(100);
-    expect(batchBodies[1].members).toHaveLength(100);
+    expect(batchBodies[0].members).toHaveLength(250);
+    expect(batchBodies[1].members).toHaveLength(250);
     expect(batchBodies[2].members).toHaveLength(50);
 
     expect(depositImportBodies).toHaveLength(3);
     expect(depositImportBodies[0].mode).toBe('matrix_overwrite');
     expect(progressHistory).toEqual([
-      { current: 100, total: 250 },
-      { current: 200, total: 250 },
-      { current: 250, total: 250 },
+      { current: 250, total: 550 },
+      { current: 500, total: 550 },
+      { current: 550, total: 550 },
     ]);
   });
 

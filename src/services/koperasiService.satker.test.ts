@@ -51,8 +51,8 @@ describe('batchUpdateMemberSatker', () => {
       // Duplicate id: last write ('  ngawi  ') should win over 'pitu'
       { id: 'm-1', satker: 'pitu' },
       { id: 'm-1', satker: '  ngawi  ' },
-      // 120 items for GENENG
-      ...Array.from({ length: 120 }, (_, i) => ({
+      // 260 items for GENENG
+      ...Array.from({ length: 260 }, (_, i) => ({
         id: `g-${i}`,
         satker: 'geneng',
       })),
@@ -66,20 +66,20 @@ describe('batchUpdateMemberSatker', () => {
     });
 
     expect(result.errors).toEqual([]);
-    expect(result.updatedCount).toBe(122);
+    expect(result.updatedCount).toBe(262);
 
-    // 122 unique items split into 2 batches (100 + 22)
+    // 262 unique items split into 2 batches (250 + 12)
     expect(batchRequests).toHaveLength(2);
     expect(batchRequests[0].action).toBe('update_satker');
-    expect(batchRequests[0].items).toHaveLength(100);
+    expect(batchRequests[0].items).toHaveLength(250);
     expect(batchRequests[0].items[0]).toEqual({ id: 'm-1', nrp: undefined, satker: 'NGAWI' });
     expect(batchRequests[1].action).toBe('update_satker');
-    expect(batchRequests[1].items).toHaveLength(22);
-    expect(batchRequests[1].items[21]).toEqual({ id: undefined, nrp: '12345', satker: null });
+    expect(batchRequests[1].items).toHaveLength(12);
+    expect(batchRequests[1].items[11]).toEqual({ id: undefined, nrp: '12345', satker: null });
 
     expect(progressEvents).toEqual([
-      [100, 122],
-      [122, 122],
+      [250, 262],
+      [262, 262],
     ]);
   });
 
@@ -88,19 +88,19 @@ describe('batchUpdateMemberSatker', () => {
     mockApiFetch.mockImplementation(async () => {
       callIdx += 1;
       if (callIdx === 1) {
-        return { success: true, updatedCount: 100, errors: [] };
+        return { success: true, updatedCount: 250, errors: [] };
       }
       throw new Error('Unauthorized batch update');
     });
 
-    const items = Array.from({ length: 105 }, (_, i) => ({
+    const items = Array.from({ length: 255 }, (_, i) => ({
       id: `m-${i}`,
       satker: 'NGAWI',
     }));
 
     const result = await batchUpdateMemberSatker(items);
 
-    expect(result.updatedCount).toBe(100);
+    expect(result.updatedCount).toBe(250);
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('5 data');
     expect(result.errors[0]).toContain('Unauthorized batch update');

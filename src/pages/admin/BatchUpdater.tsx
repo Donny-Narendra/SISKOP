@@ -18,6 +18,7 @@ export default function BatchUpdater() {
   const [results, setResults] = useState<BatchPreviewRow[]>([]);
   const [isParsing, setIsParsing] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
+  const [saveProgress, setSaveProgress] = useState<{ processed: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   
@@ -60,9 +61,12 @@ export default function BatchUpdater() {
   const handleConfirm = async () => {
     if (results.length === 0) return;
     setIsConfirming(true);
+    setSaveProgress(null);
     setErrorMsg(null);
     try {
-      const res = await executeBatchUpdate(results, updateType, month, year);
+      const res = await executeBatchUpdate(results, updateType, month, year, (processed, total) => {
+        setSaveProgress({ processed, total });
+      });
       setSuccessMsg(res?.message || 'Update massal berhasil dieksekusi!');
       setResults([]);
       setFile(null);
@@ -70,6 +74,7 @@ export default function BatchUpdater() {
       setErrorMsg('Gagal mengeksekusi update: ' + err.message);
     } finally {
       setIsConfirming(false);
+      setSaveProgress(null);
     }
   };
 
@@ -231,6 +236,27 @@ export default function BatchUpdater() {
                 </button>
               </div>
             </div>
+
+            {isConfirming && saveProgress && saveProgress.total > 0 && (
+              <div className="bg-primary/5 border border-primary/20 rounded-xl p-4 space-y-2">
+                <div className="flex items-center justify-between text-xs font-medium text-primary">
+                  <span>
+                    Mengimpor {saveProgress.processed.toLocaleString('id-ID')} / {saveProgress.total.toLocaleString('id-ID')} data ({Math.min(100, Math.round((saveProgress.processed / Math.max(1, saveProgress.total)) * 100))}%)...
+                  </span>
+                  <span>
+                    {Math.min(100, Math.round((saveProgress.processed / Math.max(1, saveProgress.total)) * 100))}%
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-surface-container-highest rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-primary transition-all duration-200"
+                    style={{
+                      width: `${Math.min(100, Math.round((saveProgress.processed / Math.max(1, saveProgress.total)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="overflow-x-auto rounded-lg border border-outline-variant/30 max-h-[60vh]">
               <table className="w-full text-left text-sm">

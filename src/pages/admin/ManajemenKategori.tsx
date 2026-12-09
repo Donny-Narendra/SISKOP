@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { ProductCategory, getProductCategories, addProductCategory, updateProductCategory, deleteProductCategory } from '../../services/koperasiService';
 import CategoryImportModal from '../../components/categories/CategoryImportModal';
-import { exportCategoryTemplate, parseCategoryUpload, batchInsertCategories, ParseResult } from '../../services/categoryExcelService';
+import { exportCategoryTemplate, parseCategoryUpload, batchInsertCategories, CategoryImportProgress, ParseResult } from '../../services/categoryExcelService';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenKategori() {
@@ -19,6 +19,7 @@ export default function ManajemenKategori() {
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [parseResult, setParseResult] = useState<ParseResult | null>(null);
   const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<CategoryImportProgress | null>(null);
 
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
@@ -109,8 +110,16 @@ export default function ManajemenKategori() {
     if (!parseResult) return;
     
     setIsImporting(true);
+    setImportProgress(null);
     try {
-      await batchInsertCategories(parseResult.newCategories);
+      await batchInsertCategories(parseResult.newCategories, (progress) => {
+        setImportProgress(progress);
+      });
+      try {
+        localStorage.removeItem('siskop_pos_catalog_cache_v1');
+      } catch {
+        // ignore storage errors
+      }
       setIsImportModalOpen(false);
       fetchCategories();
       showToast('Berhasil mengimpor kategori baru!', 'success');
@@ -118,6 +127,7 @@ export default function ManajemenKategori() {
       showToast(error.message || 'Gagal mengimpor kategori', 'error');
     } finally {
       setIsImporting(false);
+      setImportProgress(null);
     }
   };
 
@@ -304,6 +314,7 @@ export default function ManajemenKategori() {
         onClose={() => setIsImportModalOpen(false)}
         onConfirm={handleImportConfirm}
         isSubmitting={isImporting}
+        importProgress={importProgress}
       />
     </AdminLayout>
   );

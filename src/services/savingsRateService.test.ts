@@ -1008,8 +1008,8 @@ describe('savingsRateService', () => {
       });
     });
 
-    it('bulkUpsertMemberLebaranRatesChunked should split 250 rows into 100-row chunks via /api/members/batch', async () => {
-      const mockMembers = Array.from({ length: 250 }, (_, i) => ({
+    it('bulkUpsertMemberLebaranRatesChunked should split 550 rows into 250-row chunks via /api/members/batch', async () => {
+      const mockMembers = Array.from({ length: 550 }, (_, i) => ({
         id: `mem-${i + 1}`,
         nrp: `NRP-${i + 1}`,
         nama: `Member ${i + 1}`,
@@ -1052,17 +1052,17 @@ describe('savingsRateService', () => {
         (processed, total) => progressCalls.push([processed, total])
       );
 
-      expect(result.updatedCount).toBe(250);
+      expect(result.updatedCount).toBe(550);
       expect(result.notFoundNrps).toHaveLength(0);
       expect(batchBodies).toHaveLength(3);
       expect(batchBodies[0].action).toBe('update_lebaran_rate');
-      expect(batchBodies[0].items).toHaveLength(100);
-      expect(batchBodies[1].items).toHaveLength(100);
+      expect(batchBodies[0].items).toHaveLength(250);
+      expect(batchBodies[1].items).toHaveLength(250);
       expect(batchBodies[2].items).toHaveLength(50);
       expect(progressCalls).toEqual([
-        [100, 250],
-        [200, 250],
-        [250, 250],
+        [250, 550],
+        [500, 550],
+        [550, 550],
       ]);
     });
   });

@@ -65,11 +65,11 @@ export interface BatchSatkerUpdateResult {
   errors: string[];
 }
 
-const SATKER_CHUNK_SIZE = 100;
+const SATKER_CHUNK_SIZE = 250;
 
 /**
  * Memperbarui kolom `satker` pada `public.anggota` secara massal dengan pengelompokan
- * per nilai satker unik dan chunking 100 record per request.
+ * per nilai satker unik dan chunking 250 record per request.
  * Tidak menyentuh kolom profil, status keanggotaan, maupun saldo simpanan/pinjaman.
  */
 export async function batchUpdateMemberSatker(

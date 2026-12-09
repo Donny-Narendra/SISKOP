@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -254,19 +254,144 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const nowIso = new Date().toISOString();
   const todayYmd = getTodayJakartaIso();
 
+  // Deduplicate incoming rows by NRP (last-row wins) while collecting validation errors
+  const dedupedRowsMap = new Map<string, MigrationRowInput>();
+  const errors: string[] = [];
+  for (let idx = 0; idx < rawRows.length; idx++) {
+    const row = rawRows[idx];
+    if (!row || typeof row !== 'object') {
+      errors.push(`Baris #${idx + 1}: Format baris migrasi tidak valid.`);
+      continue;
+    }
+    const nrp = typeof row.nrp === 'string' ? row.nrp.trim() : String(row.nrp ?? '').trim();
+    const nama = typeof row.nama === 'string' ? row.nama.trim() : String(row.nama ?? '').trim();
+    if (!nrp || !nama) {
+      errors.push(`Baris #${idx + 1}: NRP dan Nama wajib diisi.`);
+      continue;
+    }
+    dedupedRowsMap.set(nrp, row);
+  }
+
+  const uniqueRows = Array.from(dedupedRowsMap.values());
+  if (uniqueRows.length === 0) {
+    return jsonResponse({ success: true, processedCount: 0, errors }, 200);
+  }
+
+  const hasAnySavings = uniqueRows.some(
+    (r) =>
+      Math.max(0, toIntRupiah(r?.jumlah_simpanan_pokok, 0)) > 0 ||
+      Math.max(0, toIntRupiah(r?.jumlah_simpanan_wajib, 0)) > 0 ||
+      Math.max(0, toIntRupiah(r?.jumlah_simpanan_belanja, 0)) > 0 ||
+      Math.max(0, toIntRupiah(r?.jumlah_simpanan_lebaran, 0)) > 0
+  );
+  const hasAnyLoans = uniqueRows.some((r) => toIntRupiah(r?.jumlah_pinjaman, 0) > 0);
+
+  const memberUpsertSql = `INSERT INTO anggota (
+       id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
+       status, membership_status, tgl_awal_anggota, joined_at,
+       bank_account_number, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(nrp) DO UPDATE SET
+       nama = excluded.nama,
+       membership_status = excluded.membership_status,
+       status = excluded.status,
+       nomor_referensi = COALESCE(excluded.nomor_referensi, anggota.nomor_referensi),
+       satker = COALESCE(excluded.satker, anggota.satker),
+       tanggal_lahir = COALESCE(excluded.tanggal_lahir, anggota.tanggal_lahir),
+       bank_account_number = COALESCE(excluded.bank_account_number, anggota.bank_account_number),
+       tgl_awal_anggota = COALESCE(excluded.tgl_awal_anggota, anggota.tgl_awal_anggota),
+       created_at = CASE WHEN ? = 1 THEN excluded.created_at ELSE anggota.created_at END,
+       updated_at = excluded.updated_at
+     WHERE COALESCE(anggota.nama, '') != excluded.nama
+       OR COALESCE(anggota.membership_status, '') != excluded.membership_status
+       OR COALESCE(anggota.status, '') != excluded.status
+       OR COALESCE(anggota.nomor_referensi, '') != COALESCE(excluded.nomor_referensi, anggota.nomor_referensi, '')
+       OR COALESCE(anggota.satker, '') != COALESCE(excluded.satker, anggota.satker, '')
+       OR COALESCE(anggota.tanggal_lahir, '') != COALESCE(excluded.tanggal_lahir, anggota.tanggal_lahir, '')
+       OR COALESCE(anggota.bank_account_number, '') != COALESCE(excluded.bank_account_number, anggota.bank_account_number, '')
+       OR COALESCE(anggota.tgl_awal_anggota, '') != COALESCE(excluded.tgl_awal_anggota, anggota.tgl_awal_anggota, '')
+       OR (? = 1 AND COALESCE(anggota.created_at, '') != excluded.created_at)`;
+
+  // FAST PATH: Pure master member import (0 savings & 0 loans) — 0 SELECTs, True Upsert + dirty-check, 0 audit_logs
+  if (!hasAnySavings && !hasAnyLoans) {
+    const fastStatements: D1PreparedStatement[] = [];
+    for (const row of uniqueRows) {
+      const nrp = typeof row.nrp === 'string' ? row.nrp.trim() : String(row.nrp ?? '').trim();
+      const nama = typeof row.nama === 'string' ? row.nama.trim() : String(row.nama ?? '').trim();
+      const rawStatus =
+        typeof row.membership_status === 'string'
+          ? row.membership_status.trim().toUpperCase()
+          : 'ACTIVE';
+      const membershipStatus = VALID_MEMBERSHIP_STATUSES.has(rawStatus) ? rawStatus : 'ACTIVE';
+      const legacyStatus = membershipStatus === 'ACTIVE' ? 'aktif' : 'nonaktif';
+      const nomorReferensi = normalizeOptionalString(row.nomor_referensi);
+      const satker = normalizeSatker(row.satker);
+      const tanggalLahir = normalizeOptionalString(row.tanggal_lahir);
+      const bankAccountNumber = normalizeOptionalString(row.bank_account_number);
+      const parsedTglAwal = parseDateSafe(row.tgl_awal_anggota);
+      const tglAwalAnggota = parsedTglAwal
+        ? parsedTglAwal.ymd
+        : normalizeOptionalString(row.tgl_awal_anggota);
+      const createdAtIso = parsedTglAwal ? parsedTglAwal.iso : nowIso;
+      const hasParsedTglAwal = parsedTglAwal ? 1 : 0;
+
+      fastStatements.push(
+        context.env.DB.prepare(memberUpsertSql).bind(
+          crypto.randomUUID(),
+          nomorReferensi,
+          nrp,
+          nama,
+          satker,
+          tanggalLahir,
+          legacyStatus,
+          membershipStatus,
+          tglAwalAnggota,
+          createdAtIso,
+          bankAccountNumber,
+          createdAtIso,
+          nowIso,
+          hasParsedTglAwal,
+          hasParsedTglAwal
+        )
+      );
+    }
+
+    if (fastStatements.length > 0) {
+      await executeChunkedBatch(context.env.DB, fastStatements, 60);
+    }
+
+    return jsonResponse(
+      {
+        success: true,
+        processedCount: uniqueRows.length,
+        errors,
+      },
+      200
+    );
+  }
+
+  // FULL MIGRATION PATH: Only query tables required by this chunk
   const [membersRes, depositTypesRes, memberDepositsRes, loanTypesRes, loansRes] =
     await Promise.all([
       context.env.DB.prepare('SELECT id, nrp FROM anggota').all<ExistingMemberRow>(),
-      context.env.DB.prepare('SELECT id, code, name FROM deposit_types').all<DepositTypeRow>(),
-      context.env.DB.prepare(
-        'SELECT id, member_id, deposit_type_id FROM member_deposits'
-      ).all<MemberDepositRow>(),
-      context.env.DB.prepare(
-        'SELECT id, code, name, is_active FROM loan_types ORDER BY is_active DESC, code ASC'
-      ).all<{ id: string; code: string; name: string; is_active: number }>(),
-      context.env.DB.prepare(
-        'SELECT id, member_id, loan_number, notes FROM loans'
-      ).all<ExistingLoanRow>(),
+      hasAnySavings
+        ? context.env.DB.prepare('SELECT id, code, name FROM deposit_types').all<DepositTypeRow>()
+        : Promise.resolve({ results: [] as DepositTypeRow[] }),
+      hasAnySavings
+        ? context.env.DB.prepare(
+            'SELECT id, member_id, deposit_type_id FROM member_deposits'
+          ).all<MemberDepositRow>()
+        : Promise.resolve({ results: [] as MemberDepositRow[] }),
+      hasAnyLoans
+        ? context.env.DB.prepare(
+            'SELECT id, code, name, is_active FROM loan_types ORDER BY is_active DESC, code ASC'
+          ).all<{ id: string; code: string; name: string; is_active: number }>()
+        : Promise.resolve({ results: [] as { id: string; code: string; name: string; is_active: number }[] }),
+      hasAnyLoans
+        ? context.env.DB.prepare(
+            'SELECT id, member_id, loan_number, notes FROM loans'
+          ).all<ExistingLoanRow>()
+        : Promise.resolve({ results: [] as ExistingLoanRow[] }),
     ]);
 
   const depositTypesList = [...(depositTypesRes.results ?? [])];
@@ -308,26 +433,28 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   ];
 
   const seedStatements: D1PreparedStatement[] = [];
-  for (const spec of standardDepositSpecs) {
-    if (!findDepositType(depositTypesList, spec.keyword)) {
-      const newTypeId = crypto.randomUUID();
-      seedStatements.push(
-        context.env.DB.prepare(
-          `INSERT OR IGNORE INTO deposit_types (
-             id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
-        ).bind(
-          newTypeId,
-          spec.code,
-          spec.name,
-          spec.frequencyType,
-          spec.defaultAmount,
-          spec.canBeWithdrawn,
-          nowIso,
-          nowIso
-        )
-      );
-      depositTypesList.push({ id: newTypeId, code: spec.code, name: spec.name });
+  if (hasAnySavings) {
+    for (const spec of standardDepositSpecs) {
+      if (!findDepositType(depositTypesList, spec.keyword)) {
+        const newTypeId = crypto.randomUUID();
+        seedStatements.push(
+          context.env.DB.prepare(
+            `INSERT OR IGNORE INTO deposit_types (
+               id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          ).bind(
+            newTypeId,
+            spec.code,
+            spec.name,
+            spec.frequencyType,
+            spec.defaultAmount,
+            spec.canBeWithdrawn,
+            nowIso,
+            nowIso
+          )
+        );
+        depositTypesList.push({ id: newTypeId, code: spec.code, name: spec.name });
+      }
     }
   }
 
@@ -336,8 +463,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     loanTypesRes.results?.[0]?.id ??
     null;
 
-  const hasAnyLoanInPayload = rawRows.some((r) => toIntRupiah(r?.jumlah_pinjaman, 0) > 0);
-  if (!defaultLoanTypeId && hasAnyLoanInPayload) {
+  if (!defaultLoanTypeId && hasAnyLoans) {
     defaultLoanTypeId = crypto.randomUUID();
     seedStatements.push(
       context.env.DB.prepare(
@@ -349,7 +475,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (seedStatements.length > 0) {
-    await executeChunkedBatch(context.env.DB, seedStatements, 40);
+    await executeChunkedBatch(context.env.DB, seedStatements, 60);
   }
 
   const typePokok = findDepositType(depositTypesList, 'POKOK');
@@ -383,22 +509,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const statements: D1PreparedStatement[] = [];
-  const errors: string[] = [];
   let processedCount = 0;
 
-  for (let idx = 0; idx < rawRows.length; idx++) {
-    const row = rawRows[idx];
-    if (!row || typeof row !== 'object') {
-      errors.push(`Baris #${idx + 1}: Format baris migrasi tidak valid.`);
-      continue;
-    }
-
+  for (const row of uniqueRows) {
     const nrp = typeof row.nrp === 'string' ? row.nrp.trim() : String(row.nrp ?? '').trim();
     const nama = typeof row.nama === 'string' ? row.nama.trim() : String(row.nama ?? '').trim();
-    if (!nrp || !nama) {
-      errors.push(`Baris #${idx + 1}: NRP dan Nama wajib diisi.`);
-      continue;
-    }
 
     const rawStatus =
       typeof row.membership_status === 'string'
@@ -415,94 +530,33 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const tglAwalAnggota = parsedTglAwal ? parsedTglAwal.ymd : normalizeOptionalString(row.tgl_awal_anggota);
     const createdAtIso = parsedTglAwal ? parsedTglAwal.iso : nowIso;
     const txDateYmd = parsedTglAwal ? parsedTglAwal.ymd : todayYmd;
+    const hasParsedTglAwal = parsedTglAwal ? 1 : 0;
 
     let memberId = memberIdByNrp.get(nrp);
-    if (memberId) {
-      const setClauses: string[] = [
-        'nama = ?',
-        'membership_status = ?',
-        'status = ?',
-        'updated_at = ?',
-      ];
-      const bindings: unknown[] = [nama, membershipStatus, legacyStatus, nowIso];
-      const dirtyConditions: string[] = [
-        "COALESCE(nama, '') != ?",
-        "COALESCE(membership_status, '') != ?",
-        "COALESCE(status, '') != ?",
-      ];
-      const dirtyBindings: unknown[] = [nama, membershipStatus, legacyStatus];
-
-      if (nomorReferensi !== null) {
-        setClauses.push('nomor_referensi = ?');
-        bindings.push(nomorReferensi);
-        dirtyConditions.push("COALESCE(nomor_referensi, '') != ?");
-        dirtyBindings.push(nomorReferensi);
-      }
-      if (satker !== null) {
-        setClauses.push('satker = ?');
-        bindings.push(satker);
-        dirtyConditions.push("COALESCE(satker, '') != ?");
-        dirtyBindings.push(satker);
-      }
-      if (tanggalLahir !== null) {
-        setClauses.push('tanggal_lahir = ?');
-        bindings.push(tanggalLahir);
-        dirtyConditions.push("COALESCE(tanggal_lahir, '') != ?");
-        dirtyBindings.push(tanggalLahir);
-      }
-      if (bankAccountNumber !== null) {
-        setClauses.push('bank_account_number = ?');
-        bindings.push(bankAccountNumber);
-        dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
-        dirtyBindings.push(bankAccountNumber);
-      }
-      if (tglAwalAnggota !== null) {
-        setClauses.push('tgl_awal_anggota = ?');
-        bindings.push(tglAwalAnggota);
-        dirtyConditions.push("COALESCE(tgl_awal_anggota, '') != ?");
-        dirtyBindings.push(tglAwalAnggota);
-      }
-      if (parsedTglAwal) {
-        setClauses.push('created_at = ?');
-        bindings.push(parsedTglAwal.iso);
-        dirtyConditions.push("COALESCE(created_at, '') != ?");
-        dirtyBindings.push(parsedTglAwal.iso);
-      }
-
-      bindings.push(memberId, ...dirtyBindings);
-      statements.push(
-        context.env.DB.prepare(
-          `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? AND (${dirtyConditions.join(' OR ')})`
-        ).bind(...bindings)
-      );
-    } else {
+    if (!memberId) {
       memberId = crypto.randomUUID();
       memberIdByNrp.set(nrp, memberId);
-
-      statements.push(
-        context.env.DB.prepare(
-          `INSERT INTO anggota (
-             id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
-             status, membership_status, tgl_awal_anggota, joined_at,
-             bank_account_number, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          memberId,
-          nomorReferensi,
-          nrp,
-          nama,
-          satker,
-          tanggalLahir,
-          legacyStatus,
-          membershipStatus,
-          tglAwalAnggota,
-          createdAtIso,
-          bankAccountNumber,
-          createdAtIso,
-          nowIso
-        )
-      );
     }
+
+    statements.push(
+      context.env.DB.prepare(memberUpsertSql).bind(
+        memberId,
+        nomorReferensi,
+        nrp,
+        nama,
+        satker,
+        tanggalLahir,
+        legacyStatus,
+        membershipStatus,
+        tglAwalAnggota,
+        createdAtIso,
+        bankAccountNumber,
+        createdAtIso,
+        nowIso,
+        hasParsedTglAwal,
+        hasParsedTglAwal
+      )
+    );
 
     // -------------------------------------------------------------------------
     // B. Setup Member Deposits & Clean-Overwrite Transactions (As-Is)
@@ -606,7 +660,18 @@ export const onRequestPost: AppPagesFunction = async (context) => {
              )
            ),
            updated_at = ?
-           WHERE id = ?`
+           WHERE id = ?
+             AND COALESCE(balance, 0) != MAX(
+               0,
+               COALESCE(
+                 (SELECT SUM(
+                    CASE WHEN LOWER(dt.transaction_type) = 'deposit' THEN dt.amount ELSE -dt.amount END
+                  )
+                  FROM deposit_transactions dt
+                  WHERE dt.member_deposit_id = member_deposits.id),
+                 0
+               )
+             )`
         ).bind(nowIso, accId)
       );
     }
@@ -782,23 +847,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (statements.length > 0) {
-    await executeChunkedBatch(context.env.DB, statements, 40);
+    await executeChunkedBatch(context.env.DB, statements, 60);
   }
-
-  await writeAuditLog(context.env.DB, {
-    userId: actor.id,
-    userEmail: actor.email,
-    performerName: actor.full_name,
-    tableName: 'anggota',
-    recordId: 'batch-migrate',
-    action: 'MIGRATE_MEMBERS',
-    newData: {
-      totalRows: rawRows.length,
-      processedCount,
-      errorCount: errors.length,
-    },
-    notes: `Migrasi historis ${processedCount} anggota ke Cloudflare D1`,
-  });
 
   return jsonResponse(
     {

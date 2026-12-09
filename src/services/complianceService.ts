@@ -1690,57 +1690,39 @@ export async function importSavingsMatrixLedger(
       }
     }
 
-    // 3. Isolasi Pemrosesan per Anggota (Try-Catch per Anggota) via POST /api/deposits/import (mode: 'matrix_overwrite')
-    let totalSuccess = 0;
-    let totalFailed = 0;
-    let totalTransactions = 0;
-    const totalMemberCount = matchedMembers.length;
+    // 3. Pemrosesan Sequential Member-Grouped Chunking (maks 250 baris transaksi/request)
+    //    via POST /api/deposits/import (mode: 'matrix_overwrite') untuk meminimalkan D1 reads/HTTP calls
+    const MAX_ROWS_PER_CHUNK = 250;
+    const mutationsByNrpUpper = new Map<string, typeof validMutations>();
+    for (const m of validMutations) {
+      const key = String(m.nrp || '').trim().toUpperCase();
+      if (!key) continue;
+      const list = mutationsByNrpUpper.get(key) ?? [];
+      list.push(m);
+      mutationsByNrpUpper.set(key, list);
+    }
 
-    for (let idx = 0; idx < totalMemberCount; idx++) {
-      const member = matchedMembers[idx];
+    interface MemberMatrixBundle {
+      member: any;
+      depositAccountId?: string;
+      transactions: Array<Record<string, any>>;
+    }
+
+    const memberBundles: MemberMatrixBundle[] = matchedMembers.map((member) => {
       const memberNrpUpper = String(member.nrp || '').trim().toUpperCase();
-      const currentMemberName = member.nama || member.nrp;
+      const depositAccountId = memberIdToDepositId.get(member.id);
+      const rawMemberMutations = mutationsByNrpUpper.get(memberNrpUpper) ?? [];
 
-      if (onProgress) {
-        const memberIdx = idx + 1;
-        const percent = Math.round((idx / totalMemberCount) * 100);
-        onProgress({
-          processed: totalTransactions,
-          total: validMutations.length,
-          percent,
-          currentMember: currentMemberName,
-          memberIndex: memberIdx,
-          totalMembers: totalMemberCount,
-          message: `Memproses anggota ${memberIdx} dari ${totalMemberCount}...`
-        });
+      // Deduplikasi mutasi ganda pada (tahun, bulan, opening) dalam satu anggota (baris terakhir menang)
+      const dedupedMutMap = new Map<string, (typeof validMutations)[number]>();
+      for (const mut of rawMemberMutations) {
+        const mutKey = `${mut.year}-${mut.month}-${mut.isOpeningBalance ? 'open' : 'reg'}`;
+        dedupedMutMap.set(mutKey, mut);
       }
 
-      try {
-        const depositAccountId = memberIdToDepositId.get(member.id);
-        const memberMutations = validMutations.filter(
-          m => String(m.nrp || '').trim().toUpperCase() === memberNrpUpper
-        );
-
-        const memberTransactions = memberMutations.map(m => {
-          const isCutOffOpening = Boolean(m.isOpeningBalance) || (m.year === 2026 && m.month === 2);
-          if (isCutOffOpening) {
-            return {
-              member_id: member.id,
-              nrp: member.nrp,
-              ...(depositAccountId ? { member_deposit_id: depositAccountId } : {}),
-              deposit_type_id: targetType!.id,
-              deposit_type_code: depositTypeCode,
-              transaction_type: 'deposit',
-              amount: Math.round(m.amount),
-              for_month: 2,
-              for_year: 2026,
-              period_month: 2,
-              period_year: 2026,
-              transaction_date: getEffectivePeriodDateIso(2026, 2),
-              description: 'Saldo Awal Cut-Off (s/d Feb 2026)',
-              created_at: '2026-03-01T00:00:00.000Z'
-            };
-          }
+      const transactions = Array.from(dedupedMutMap.values()).map((m) => {
+        const isCutOffOpening = Boolean(m.isOpeningBalance) || (m.year === 2026 && m.month === 2);
+        if (isCutOffOpening) {
           return {
             member_id: member.id,
             nrp: member.nrp,
@@ -1749,49 +1731,150 @@ export async function importSavingsMatrixLedger(
             deposit_type_code: depositTypeCode,
             transaction_type: 'deposit',
             amount: Math.round(m.amount),
-            for_month: m.month,
-            for_year: m.year,
-            period_month: m.month,
-            period_year: m.year,
-            transaction_date: getEffectivePeriodDateIso(m.year, m.month),
-            description: 'Import Matriks Buku Besar Excel',
-            created_at: new Date(m.year, m.month - 1, 10).toISOString()
+            for_month: 2,
+            for_year: 2026,
+            period_month: 2,
+            period_year: 2026,
+            transaction_date: getEffectivePeriodDateIso(2026, 2),
+            description: 'Saldo Awal Cut-Off (s/d Feb 2026)',
+            created_at: '2026-03-01T00:00:00.000Z',
           };
-        });
+        }
+        return {
+          member_id: member.id,
+          nrp: member.nrp,
+          ...(depositAccountId ? { member_deposit_id: depositAccountId } : {}),
+          deposit_type_id: targetType!.id,
+          deposit_type_code: depositTypeCode,
+          transaction_type: 'deposit',
+          amount: Math.round(m.amount),
+          for_month: m.month,
+          for_year: m.year,
+          period_month: m.month,
+          period_year: m.year,
+          transaction_date: getEffectivePeriodDateIso(m.year, m.month),
+          description: 'Import Matriks Buku Besar Excel',
+          created_at: new Date(m.year, m.month - 1, 10).toISOString(),
+        };
+      });
 
+      return { member, depositAccountId, transactions };
+    });
+
+    // Kelompokkan anggota ke dalam chunk berurutan <= 250 baris transaksi tanpa memecah 1 anggota
+    const chunks: MemberMatrixBundle[][] = [];
+    let currentChunk: MemberMatrixBundle[] = [];
+    let currentChunkRows = 0;
+
+    for (const bundle of memberBundles) {
+      const rowCount = bundle.transactions.length;
+      if (currentChunk.length > 0 && currentChunkRows + rowCount > MAX_ROWS_PER_CHUNK) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentChunkRows = 0;
+      }
+      currentChunk.push(bundle);
+      currentChunkRows += rowCount;
+    }
+    if (currentChunk.length > 0) {
+      chunks.push(currentChunk);
+    }
+
+    const totalDedupedTx = memberBundles.reduce((sum, b) => sum + b.transactions.length, 0);
+    let totalSuccess = 0;
+    let totalFailed = 0;
+    let totalTransactions = 0;
+    let processedMembers = 0;
+    const totalMemberCount = matchedMembers.length;
+
+    for (const chunk of chunks) {
+      const lastBundle = chunk[chunk.length - 1];
+      const currentMemberName = lastBundle.member.nama || lastBundle.member.nrp;
+
+      if (onProgress) {
+        const percent = Math.round((processedMembers / Math.max(1, totalMemberCount)) * 100);
+        onProgress({
+          processed: totalTransactions,
+          total: totalDedupedTx,
+          percent,
+          currentMember: currentMemberName,
+          memberIndex: Math.min(processedMembers + 1, totalMemberCount),
+          totalMembers: totalMemberCount,
+          message: `Memproses anggota ${processedMembers} / ${totalMemberCount} (${percent}%)...`,
+        });
+      }
+
+      const chunkMemberIds = chunk.map((b) => b.member.id);
+      const chunkAccountIds = chunk
+        .map((b) => b.depositAccountId)
+        .filter((id): id is string => Boolean(id));
+      const chunkTransactions = chunk.flatMap((b) => b.transactions);
+
+      try {
         await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
           method: 'POST',
           body: JSON.stringify({
             mode: 'matrix_overwrite',
             deposit_type_id: targetType.id,
             deposit_type_code: depositTypeCode,
-            overwrite_member_ids: [member.id],
-            ...(depositAccountId ? { overwrite_account_ids: [depositAccountId] } : {}),
+            overwrite_member_ids: chunkMemberIds,
+            ...(chunkAccountIds.length > 0 ? { overwrite_account_ids: chunkAccountIds } : {}),
             record_cash_flow: false,
-            rows: memberTransactions,
+            rows: chunkTransactions,
           }),
         });
 
-        totalTransactions += memberTransactions.length;
-        totalSuccess++;
-      } catch (memberErr: any) {
-        totalFailed++;
-        const errMsg = `Gagal memproses anggota ${currentMemberName} (${member.nrp}): ${memberErr?.message || String(memberErr)}`;
-        console.error(errMsg, memberErr);
-        errorList.push(errMsg);
+        totalTransactions += chunkTransactions.length;
+        totalSuccess += chunk.length;
+      } catch (chunkErr: any) {
+        if (chunk.length > 1) {
+          // Fallback isolasi per anggota hanya ketika chunk multi-anggota gagal
+          for (const bundle of chunk) {
+            const singleMemberName = bundle.member.nama || bundle.member.nrp;
+            try {
+              await apiFetch<{ success?: boolean; importedCount?: number }>('/api/deposits/import', {
+                method: 'POST',
+                body: JSON.stringify({
+                  mode: 'matrix_overwrite',
+                  deposit_type_id: targetType.id,
+                  deposit_type_code: depositTypeCode,
+                  overwrite_member_ids: [bundle.member.id],
+                  ...(bundle.depositAccountId
+                    ? { overwrite_account_ids: [bundle.depositAccountId] }
+                    : {}),
+                  record_cash_flow: false,
+                  rows: bundle.transactions,
+                }),
+              });
+              totalTransactions += bundle.transactions.length;
+              totalSuccess += 1;
+            } catch (memberErr: any) {
+              totalFailed += 1;
+              const errMsg = `Gagal memproses anggota ${singleMemberName} (${bundle.member.nrp}): ${memberErr?.message || String(memberErr)}`;
+              console.error(errMsg, memberErr);
+              errorList.push(errMsg);
+            }
+          }
+        } else {
+          totalFailed += 1;
+          const errMsg = `Gagal memproses anggota ${chunk[0].member.nama || chunk[0].member.nrp} (${chunk[0].member.nrp}): ${chunkErr?.message || String(chunkErr)}`;
+          console.error(errMsg, chunkErr);
+          errorList.push(errMsg);
+        }
       }
 
+      processedMembers += chunk.length;
+
       if (onProgress) {
-        const memberIdx = idx + 1;
-        const percent = Math.round((memberIdx / totalMemberCount) * 100);
+        const percent = Math.round((processedMembers / Math.max(1, totalMemberCount)) * 100);
         onProgress({
           processed: totalTransactions,
-          total: validMutations.length,
+          total: totalDedupedTx,
           percent,
           currentMember: currentMemberName,
-          memberIndex: memberIdx,
+          memberIndex: processedMembers,
           totalMembers: totalMemberCount,
-          message: `Memproses anggota ${memberIdx} dari ${totalMemberCount}...`
+          message: `Memproses anggota ${processedMembers} / ${totalMemberCount} (${percent}%)...`,
         });
       }
     }

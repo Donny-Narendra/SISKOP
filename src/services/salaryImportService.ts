@@ -488,8 +488,31 @@ export const applySalaryReconciliation = async (
   onProgress?: (progress: SalaryImportProgress) => void
 ): Promise<boolean> => {
   const errors: string[] = [];
-  const total = previewRows.length;
-  const CHUNK_SIZE = 20;
+
+  // Deduplicate rows by member_id/nrp (last-row wins) while preserving NOT_FOUND/keyless rows for skip count
+  const dedupedValid = new Map<
+    string,
+    ReconciliationItemPayload | ReconciliationResult | FinalReconciliationPayload
+  >();
+  const passthroughRows: (
+    | ReconciliationItemPayload
+    | ReconciliationResult
+    | FinalReconciliationPayload
+  )[] = [];
+  for (const row of previewRows) {
+    const cleanNrp = normalizeNrpValue(row.nrp);
+    const memberId = String((row as any).member_id ?? (row as any).id ?? '').trim();
+    if ((row as any).status === 'NOT_FOUND' || (!memberId && !cleanNrp)) {
+      passthroughRows.push(row);
+    } else {
+      const key = memberId ? `id:${memberId}` : `nrp:${cleanNrp}`;
+      dedupedValid.set(key, row);
+    }
+  }
+  const effectiveRows = [...dedupedValid.values(), ...passthroughRows];
+
+  const total = effectiveRows.length;
+  const CHUNK_SIZE = 250;
   let processed = 0;
   let updatedCount = 0;
   let skippedCount = 0;
@@ -503,7 +526,7 @@ export const applySalaryReconciliation = async (
   });
 
   for (let i = 0; i < total; i += CHUNK_SIZE) {
-    const chunk = previewRows.slice(i, i + CHUNK_SIZE);
+    const chunk = effectiveRows.slice(i, i + CHUNK_SIZE);
     const batchItems: Array<Record<string, any>> = [];
     let lastLabel = '';
 
@@ -609,25 +632,48 @@ export const applySalaryReconciliation = async (
 
 export const confirmSalaryReconciliation = async (payload: FinalReconciliationPayload[]): Promise<boolean> => {
   try {
-    await apiFetch<{ success?: boolean; updatedCount?: number }>('/api/members/batch', {
-      method: 'POST',
-      body: JSON.stringify({
-        action: 'update_salary',
-        items: payload.map((item: any) => {
-          const bankAcc = String(
-            item.bank_account_number ?? item.rekening_baru ?? item.final_account_number ?? ''
-          ).trim();
-          return {
-            id: item.member_id ?? item.id,
-            nrp: item.nrp,
-            master_thp: item.master_thp ?? item.take_home_pay ?? item.thp ?? item.gaji_bersih ?? 0,
-            take_home_pay: item.take_home_pay ?? item.master_thp ?? item.thp ?? item.gaji_bersih ?? 0,
-            angsuran_lain_lain: item.angsuran_lain_lain,
-            ...(bankAcc ? { bank_account_number: bankAcc } : {}),
-          };
+    const deduped = new Map<string, Record<string, any>>();
+    for (const item of payload as any[]) {
+      const memberId = String(item.member_id ?? item.id ?? '').trim();
+      const nrp = normalizeNrpValue(item.nrp);
+      if (!memberId && !nrp) continue;
+      const bankAcc = String(
+        item.bank_account_number ?? item.rekening_baru ?? item.final_account_number ?? ''
+      ).trim();
+      const key = memberId ? `id:${memberId}` : `nrp:${nrp}`;
+      deduped.set(key, {
+        id: item.member_id ?? item.id,
+        nrp: item.nrp,
+        master_thp: item.master_thp ?? item.take_home_pay ?? item.thp ?? item.gaji_bersih ?? 0,
+        take_home_pay: item.take_home_pay ?? item.master_thp ?? item.thp ?? item.gaji_bersih ?? 0,
+        angsuran_lain_lain: item.angsuran_lain_lain,
+        ...(bankAcc ? { bank_account_number: bankAcc } : {}),
+      });
+    }
+
+    const items = Array.from(deduped.values());
+    if (items.length === 0) {
+      await apiFetch<{ success?: boolean; updatedCount?: number }>('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_salary',
+          items: [],
         }),
-      }),
-    });
+      });
+      return true;
+    }
+
+    const CHUNK_SIZE = 250;
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      await apiFetch<{ success?: boolean; updatedCount?: number }>('/api/members/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'update_salary',
+          items: chunk,
+        }),
+      });
+    }
 
     return true;
   } catch (error) {

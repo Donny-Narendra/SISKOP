@@ -532,28 +532,90 @@ export async function importFailedDebitsBatch(
     return { successCount: 0, failedCount: 0, errors: [] };
   }
 
-  const first = validRows[0];
-  onProgress?.(0, validRows.length, `${first.nrp} - ${first.nama}`);
+  const importMode: FailedDebitImportMode = options.importMode ?? 'overwrite';
+  const CHUNK_SIZE = 250;
 
-  const result = await apiFetch<FailedDebitImportBatchResult>('/api/failed-debits', {
-    method: 'POST',
-    body: JSON.stringify({
-      action: 'batch_import',
-      rows: validRows,
-      importMode: options.importMode ?? 'overwrite',
-      periodYear: options.periodYear,
-      periodMonth: options.periodMonth,
-      transactionDate: options.transactionDate,
-    }),
-  });
+  let orderedRows: FailedDebitImportBatchRow[];
+  if (importMode === 'overwrite') {
+    // Deduplicate by memberId || nrp (last-row wins) so overwrite never double-writes
+    const deduped = new Map<string, FailedDebitImportBatchRow>();
+    for (const row of validRows) {
+      const key = String(row.memberId || row.nrp || '').trim();
+      if (key) {
+        deduped.set(key, row);
+      }
+    }
+    orderedRows = Array.from(deduped.values());
+  } else {
+    orderedRows = validRows;
+  }
 
-  const last = validRows[validRows.length - 1];
-  onProgress?.(validRows.length, validRows.length, `${last.nrp} - ${last.nama}`);
+  if (orderedRows.length === 0) {
+    return { successCount: 0, failedCount: 0, errors: [] };
+  }
+
+  // Pack rows into sequential chunks <= 250 rows, keeping same-member rows together when possible
+  const chunks: FailedDebitImportBatchRow[][] = [];
+  if (importMode === 'append' && orderedRows.length > CHUNK_SIZE) {
+    const grouped = new Map<string, FailedDebitImportBatchRow[]>();
+    for (const row of orderedRows) {
+      const key = String(row.memberId || row.nrp || '').trim() || `row-${row.rowNumber}`;
+      const list = grouped.get(key) ?? [];
+      list.push(row);
+      grouped.set(key, list);
+    }
+    let currentChunk: FailedDebitImportBatchRow[] = [];
+    for (const memberRows of grouped.values()) {
+      if (currentChunk.length > 0 && currentChunk.length + memberRows.length > CHUNK_SIZE) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+      }
+      currentChunk.push(...memberRows);
+    }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
+  } else {
+    for (let i = 0; i < orderedRows.length; i += CHUNK_SIZE) {
+      chunks.push(orderedRows.slice(i, i + CHUNK_SIZE));
+    }
+  }
+
+  const total = orderedRows.length;
+  const first = orderedRows[0];
+  onProgress?.(0, total, `${first.nrp} - ${first.nama}`);
+
+  let successCount = 0;
+  let failedCount = 0;
+  const errors: FailedDebitImportBatchError[] = [];
+  let processed = 0;
+
+  for (const chunk of chunks) {
+    const result = await apiFetch<FailedDebitImportBatchResult>('/api/failed-debits', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'batch_import',
+        rows: chunk,
+        importMode,
+        periodYear: options.periodYear,
+        periodMonth: options.periodMonth,
+        transactionDate: options.transactionDate,
+      }),
+    });
+
+    successCount += Number(result?.successCount ?? 0);
+    failedCount += Number(result?.failedCount ?? 0);
+    if (Array.isArray(result?.errors) && result.errors.length > 0) {
+      errors.push(...result.errors);
+    }
+
+    processed = Math.min(processed + chunk.length, total);
+    const lastInChunk = chunk[chunk.length - 1];
+    onProgress?.(processed, total, `${lastInChunk.nrp} - ${lastInChunk.nama}`);
+  }
 
   return {
-    successCount: Number(result?.successCount ?? 0),
-    failedCount: Number(result?.failedCount ?? 0),
-    errors: Array.isArray(result?.errors) ? result.errors : [],
+    successCount,
+    failedCount,
+    errors,
   };
 }
 

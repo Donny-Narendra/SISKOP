@@ -1,4 +1,3 @@
-import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -22,7 +21,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const nowIso = new Date().toISOString();
 
   // --------------------------------------------------------------------------
-  // 1. BATCH UPDATE SATKER
+  // 1. BATCH UPDATE SATKER (In-memory dedup, dirty-check WHERE, zero audit_logs)
   // --------------------------------------------------------------------------
   if (action === 'update_satker') {
     const rawItems = Array.isArray(body.items)
@@ -35,7 +34,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       return jsonResponse({ error: 'Field items/updates harus berupa array.' }, 400);
     }
 
-    const statements: D1PreparedStatement[] = [];
+    const deduped = new Map<string, { id: string; nrp: string; satker: string | null }>();
     const errors: string[] = [];
 
     for (const raw of rawItems) {
@@ -45,42 +44,40 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       const nrp = typeof item.nrp === 'string' ? item.nrp.trim() : '';
       const satker = normalizeSatker(item.satker);
 
-      if (id) {
+      if (!id && !nrp) {
+        errors.push('Baris tanpa id atau nrp dilewati.');
+        continue;
+      }
+
+      const key = id ? `id:${id}` : `nrp:${nrp}`;
+      deduped.set(key, { id, nrp, satker });
+    }
+
+    const statements: D1PreparedStatement[] = [];
+    for (const entry of deduped.values()) {
+      if (entry.id) {
         statements.push(
           env.DB.prepare(
             "UPDATE anggota SET satker = ?, updated_at = ? WHERE id = ? AND COALESCE(satker, '') != COALESCE(?, '')"
-          ).bind(satker, nowIso, id, satker)
+          ).bind(entry.satker, nowIso, entry.id, entry.satker)
         );
-      } else if (nrp) {
+      } else {
         statements.push(
           env.DB.prepare(
             "UPDATE anggota SET satker = ?, updated_at = ? WHERE nrp = ? AND COALESCE(satker, '') != COALESCE(?, '')"
-          ).bind(satker, nowIso, nrp, satker)
+          ).bind(entry.satker, nowIso, entry.nrp, entry.satker)
         );
-      } else {
-        errors.push('Baris tanpa id atau nrp dilewati.');
       }
     }
 
-    const results = await executeChunkedBatch(env.DB, statements, 40);
+    const results = await executeChunkedBatch(env.DB, statements, 60);
     const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'anggota',
-      recordId: 'batch-satker',
-      action: 'BATCH_UPDATE_SATKER',
-      newData: { requestedCount: statements.length, updatedCount },
-      notes: `Update massal satker untuk ${updatedCount} anggota`,
-    });
 
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
 
   // --------------------------------------------------------------------------
-  // 2. BATCH UPDATE SALARY / THP
+  // 2. BATCH UPDATE SALARY / THP (In-memory dedup, dirty-check WHERE, zero audit_logs)
   // --------------------------------------------------------------------------
   if (action === 'update_salary') {
     const rawItems = Array.isArray(body.items)
@@ -93,7 +90,17 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       return jsonResponse({ error: 'Field items/updates harus berupa array.' }, 400);
     }
 
-    const statements: D1PreparedStatement[] = [];
+    type NormalizedSalaryItem = {
+      id: string;
+      nrp: string;
+      hasThp: boolean;
+      thpValue: number;
+      hasAngsuran: boolean;
+      angsuranValue: number;
+      bankAccountNumber: string;
+    };
+
+    const deduped = new Map<string, NormalizedSalaryItem>();
     const errors: string[] = [];
 
     for (const raw of rawItems) {
@@ -133,28 +140,46 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         continue;
       }
 
+      if (!hasThp && !hasAngsuran && !bankAccountNumber) {
+        continue;
+      }
+
+      const key = id ? `id:${id}` : `nrp:${nrp}`;
+      deduped.set(key, {
+        id,
+        nrp,
+        hasThp,
+        thpValue,
+        hasAngsuran,
+        angsuranValue,
+        bankAccountNumber,
+      });
+    }
+
+    const statements: D1PreparedStatement[] = [];
+    for (const entry of deduped.values()) {
       const setClauses: string[] = [];
       const bindings: unknown[] = [];
       const dirtyConditions: string[] = [];
       const dirtyBindings: unknown[] = [];
 
-      if (hasThp) {
+      if (entry.hasThp) {
         setClauses.push('master_thp = ?', 'take_home_pay = ?');
-        bindings.push(thpValue, thpValue);
+        bindings.push(entry.thpValue, entry.thpValue);
         dirtyConditions.push('COALESCE(master_thp, 0) != ?', 'COALESCE(take_home_pay, 0) != ?');
-        dirtyBindings.push(thpValue, thpValue);
+        dirtyBindings.push(entry.thpValue, entry.thpValue);
       }
-      if (hasAngsuran) {
+      if (entry.hasAngsuran) {
         setClauses.push('angsuran_lain_lain = ?');
-        bindings.push(angsuranValue);
+        bindings.push(entry.angsuranValue);
         dirtyConditions.push('COALESCE(angsuran_lain_lain, 0) != ?');
-        dirtyBindings.push(angsuranValue);
+        dirtyBindings.push(entry.angsuranValue);
       }
-      if (bankAccountNumber) {
+      if (entry.bankAccountNumber) {
         setClauses.push('bank_account_number = ?');
-        bindings.push(bankAccountNumber);
+        bindings.push(entry.bankAccountNumber);
         dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
-        dirtyBindings.push(bankAccountNumber);
+        dirtyBindings.push(entry.bankAccountNumber);
       }
 
       if (setClauses.length === 0) {
@@ -166,15 +191,15 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
       const dirtyClause = `AND (${dirtyConditions.join(' OR ')})`;
 
-      if (id) {
-        bindings.push(id, ...dirtyBindings);
+      if (entry.id) {
+        bindings.push(entry.id, ...dirtyBindings);
         statements.push(
           env.DB.prepare(
             `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? ${dirtyClause}`
           ).bind(...bindings)
         );
       } else {
-        bindings.push(nrp, ...dirtyBindings);
+        bindings.push(entry.nrp, ...dirtyBindings);
         statements.push(
           env.DB.prepare(
             `UPDATE anggota SET ${setClauses.join(', ')} WHERE nrp = ? ${dirtyClause}`
@@ -183,25 +208,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
 
-    const results = await executeChunkedBatch(env.DB, statements, 40);
+    const results = await executeChunkedBatch(env.DB, statements, 60);
     const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'anggota',
-      recordId: 'batch-salary',
-      action: 'BATCH_UPDATE_SALARY',
-      newData: { requestedCount: statements.length, updatedCount },
-      notes: `Update massal gaji/THP untuk ${updatedCount} anggota`,
-    });
 
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
 
   // --------------------------------------------------------------------------
-  // 3. BATCH UPDATE LEBARAN RATE
+  // 3. BATCH UPDATE LEBARAN RATE (Skip anggota SELECT when member_id supplied)
   // --------------------------------------------------------------------------
   if (action === 'update_lebaran_rate') {
     const rawItems = Array.isArray(body.items)
@@ -214,17 +228,34 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       return jsonResponse({ error: 'Field items/rates harus berupa array.' }, 400);
     }
 
-    // Build NRP -> member_id map for items that only supply nrp
-    const allMembersRes = await env.DB.prepare('SELECT id, nrp FROM anggota').all<{
-      id: string;
-      nrp: string;
-    }>();
+    const needsNrpLookup = rawItems.some((raw) => {
+      if (!raw || typeof raw !== 'object') return false;
+      const item = raw as { member_id?: unknown };
+      return !(typeof item.member_id === 'string' && item.member_id.trim());
+    });
+
     const nrpToId = new Map<string, string>();
-    for (const row of allMembersRes.results ?? []) {
-      nrpToId.set(row.nrp.trim(), row.id);
+    if (needsNrpLookup) {
+      const allMembersRes = await env.DB.prepare('SELECT id, nrp FROM anggota').all<{
+        id: string;
+        nrp: string;
+      }>();
+      for (const row of allMembersRes.results ?? []) {
+        nrpToId.set(row.nrp.trim(), row.id);
+      }
     }
 
-    const statements: D1PreparedStatement[] = [];
+    const deduped = new Map<
+      string,
+      {
+        memberId: string;
+        effectiveYear: number;
+        effectiveMonth: number;
+        monthlyRate: number;
+        cycleLabel: string | null;
+        notes: string | null;
+      }
+    >();
     const errors: string[] = [];
 
     for (const raw of rawItems) {
@@ -264,54 +295,52 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       const notes =
         typeof item.notes === 'string' && item.notes.trim() ? item.notes.trim() : null;
 
-      statements.push(
-        env.DB.prepare(
-          `INSERT INTO member_lebaran_rates (
-             id, member_id, effective_year, effective_month, monthly_rate,
-             cycle_label, notes, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(member_id, effective_year, effective_month) DO UPDATE SET
-             monthly_rate = excluded.monthly_rate,
-             cycle_label = COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label),
-             notes = COALESCE(excluded.notes, member_lebaran_rates.notes),
-             updated_at = excluded.updated_at
-           WHERE COALESCE(member_lebaran_rates.monthly_rate, 0) != excluded.monthly_rate
-             OR COALESCE(member_lebaran_rates.cycle_label, '') != COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label, '')
-             OR COALESCE(member_lebaran_rates.notes, '') != COALESCE(excluded.notes, member_lebaran_rates.notes, '')`
-        ).bind(
-          crypto.randomUUID(),
-          memberId,
-          effectiveYear,
-          effectiveMonth,
-          monthlyRate,
-          cycleLabel,
-          notes,
-          data.user.id,
-          nowIso,
-          nowIso
-        )
-      );
+      deduped.set(`${memberId}:${effectiveYear}:${effectiveMonth}`, {
+        memberId,
+        effectiveYear,
+        effectiveMonth,
+        monthlyRate,
+        cycleLabel,
+        notes,
+      });
     }
 
-    const results = await executeChunkedBatch(env.DB, statements, 40);
-    const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+    const statements: D1PreparedStatement[] = Array.from(deduped.values()).map((entry) =>
+      env.DB.prepare(
+        `INSERT INTO member_lebaran_rates (
+           id, member_id, effective_year, effective_month, monthly_rate,
+           cycle_label, notes, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(member_id, effective_year, effective_month) DO UPDATE SET
+           monthly_rate = excluded.monthly_rate,
+           cycle_label = COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label),
+           notes = COALESCE(excluded.notes, member_lebaran_rates.notes),
+           updated_at = excluded.updated_at
+         WHERE COALESCE(member_lebaran_rates.monthly_rate, 0) != excluded.monthly_rate
+           OR COALESCE(member_lebaran_rates.cycle_label, '') != COALESCE(excluded.cycle_label, member_lebaran_rates.cycle_label, '')
+           OR COALESCE(member_lebaran_rates.notes, '') != COALESCE(excluded.notes, member_lebaran_rates.notes, '')`
+      ).bind(
+        crypto.randomUUID(),
+        entry.memberId,
+        entry.effectiveYear,
+        entry.effectiveMonth,
+        entry.monthlyRate,
+        entry.cycleLabel,
+        entry.notes,
+        data.user!.id,
+        nowIso,
+        nowIso
+      )
+    );
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'member_lebaran_rates',
-      recordId: 'batch-lebaran-rate',
-      action: 'BATCH_UPDATE_LEBARAN_RATE',
-      newData: { updatedCount },
-      notes: `Update massal tarif simpanan lebaran untuk ${updatedCount} anggota`,
-    });
+    const results = await executeChunkedBatch(env.DB, statements, 60);
+    const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
 
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
 
   // --------------------------------------------------------------------------
-  // 4. BATCH IMPORT MEMBERS (UPSERT WITHOUT OVERWRITING OMITTED FIELDS)
+  // 4. BATCH IMPORT MEMBERS (True Upsert ON CONFLICT(nrp) + dirty-check, 0 SELECT, 0 audit_logs)
   // --------------------------------------------------------------------------
   if (action === 'import_members') {
     const rawItems = Array.isArray(body.members)
@@ -324,18 +353,21 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       return jsonResponse({ error: 'Field members/items harus berupa array.' }, 400);
     }
 
-    const existingRes = await env.DB.prepare('SELECT id, nrp FROM anggota').all<{
-      id: string;
+    type NormalizedMemberImport = {
       nrp: string;
-    }>();
-    const existingByNrp = new Map<string, string>();
-    for (const row of existingRes.results ?? []) {
-      existingByNrp.set(row.nrp.trim(), row.id);
-    }
+      nama: string;
+      nomorReferensi: string | null;
+      satker: string | null;
+      tanggalLahir: string | null;
+      bankAccountNumber: string | null;
+      hasThp: number;
+      thp: number;
+      tglAwal: string | null;
+      createdAt: string;
+    };
 
-    const statements: D1PreparedStatement[] = [];
+    const deduped = new Map<string, NormalizedMemberImport>();
     const errors: string[] = [];
-    let successCount = 0;
 
     for (let idx = 0; idx < rawItems.length; idx++) {
       const raw = rawItems[idx];
@@ -353,122 +385,101 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         continue;
       }
 
-      const existingId = existingByNrp.get(nrp);
+      const nomorReferensi =
+        item.nomor_referensi !== undefined &&
+        item.nomor_referensi !== null &&
+        String(item.nomor_referensi).trim()
+          ? String(item.nomor_referensi).trim()
+          : null;
+      const satker =
+        item.satker !== undefined && item.satker !== null && String(item.satker).trim()
+          ? normalizeSatker(item.satker)
+          : null;
+      const tanggalLahir =
+        item.tanggal_lahir !== undefined &&
+        item.tanggal_lahir !== null &&
+        String(item.tanggal_lahir).trim()
+          ? String(item.tanggal_lahir).trim()
+          : null;
+      const bankAccountNumber =
+        item.bank_account_number !== undefined &&
+        item.bank_account_number !== null &&
+        String(item.bank_account_number).trim()
+          ? String(item.bank_account_number).trim()
+          : null;
+      const hasThp = item.master_thp !== undefined || item.thp !== undefined ? 1 : 0;
+      const thp = hasThp ? toIntRupiah(item.master_thp ?? item.thp, 0) : 0;
+      const tglAwal =
+        typeof item.tgl_awal_anggota === 'string' && item.tgl_awal_anggota.trim()
+          ? item.tgl_awal_anggota.trim()
+          : null;
+      const createdAt =
+        typeof item.created_at === 'string' && item.created_at.trim()
+          ? item.created_at.trim()
+          : tglAwal || nowIso;
 
-      if (existingId) {
-        // Update ONLY explicitly provided fields so omitted columns are preserved
-        const setClauses: string[] = ['nama = ?', 'updated_at = ?'];
-        const bindings: unknown[] = [nama, nowIso];
-        const dirtyConditions: string[] = ["COALESCE(nama, '') != ?"];
-        const dirtyBindings: unknown[] = [nama];
-
-        if (item.nomor_referensi !== undefined && item.nomor_referensi !== null && String(item.nomor_referensi).trim()) {
-          const val = String(item.nomor_referensi).trim();
-          setClauses.push('nomor_referensi = ?');
-          bindings.push(val);
-          dirtyConditions.push("COALESCE(nomor_referensi, '') != ?");
-          dirtyBindings.push(val);
-        }
-        if (item.satker !== undefined && item.satker !== null && String(item.satker).trim()) {
-          const val = normalizeSatker(item.satker);
-          setClauses.push('satker = ?');
-          bindings.push(val);
-          dirtyConditions.push("COALESCE(satker, '') != COALESCE(?, '')");
-          dirtyBindings.push(val);
-        }
-        if (item.tanggal_lahir !== undefined && item.tanggal_lahir !== null && String(item.tanggal_lahir).trim()) {
-          const val = String(item.tanggal_lahir).trim();
-          setClauses.push('tanggal_lahir = ?');
-          bindings.push(val);
-          dirtyConditions.push("COALESCE(tanggal_lahir, '') != ?");
-          dirtyBindings.push(val);
-        }
-        if (item.bank_account_number !== undefined && item.bank_account_number !== null && String(item.bank_account_number).trim()) {
-          const val = String(item.bank_account_number).trim();
-          setClauses.push('bank_account_number = ?');
-          bindings.push(val);
-          dirtyConditions.push("COALESCE(bank_account_number, '') != ?");
-          dirtyBindings.push(val);
-        }
-        if (item.master_thp !== undefined || item.thp !== undefined) {
-          const thp = toIntRupiah(item.master_thp ?? item.thp, 0);
-          setClauses.push('master_thp = ?', 'take_home_pay = ?');
-          bindings.push(thp, thp);
-          dirtyConditions.push('COALESCE(master_thp, 0) != ?', 'COALESCE(take_home_pay, 0) != ?');
-          dirtyBindings.push(thp, thp);
-        }
-
-        bindings.push(existingId, ...dirtyBindings);
-        statements.push(
-          env.DB.prepare(
-            `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ? AND (${dirtyConditions.join(' OR ')})`
-          ).bind(...bindings)
-        );
-      } else {
-        const newId = crypto.randomUUID();
-        existingByNrp.set(nrp, newId);
-        const nomorReferensi =
-          typeof item.nomor_referensi === 'string' && item.nomor_referensi.trim()
-            ? item.nomor_referensi.trim()
-            : null;
-        const satker = normalizeSatker(item.satker);
-        const tanggalLahir =
-          typeof item.tanggal_lahir === 'string' && item.tanggal_lahir.trim()
-            ? item.tanggal_lahir.trim()
-            : null;
-        const bankAccountNumber =
-          typeof item.bank_account_number === 'string' && item.bank_account_number.trim()
-            ? item.bank_account_number.trim()
-            : null;
-        const thp = toIntRupiah(item.master_thp ?? item.thp, 0);
-        const tglAwal =
-          typeof item.tgl_awal_anggota === 'string' && item.tgl_awal_anggota.trim()
-            ? item.tgl_awal_anggota.trim()
-            : null;
-        const createdAt =
-          typeof item.created_at === 'string' && item.created_at.trim()
-            ? item.created_at.trim()
-            : tglAwal || nowIso;
-
-        statements.push(
-          env.DB.prepare(
-            `INSERT INTO anggota (
-               id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
-               status, membership_status, tgl_awal_anggota, joined_at,
-               master_thp, take_home_pay, bank_account_number, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 'aktif', 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            newId,
-            nomorReferensi,
-            nrp,
-            nama,
-            satker,
-            tanggalLahir,
-            tglAwal,
-            createdAt,
-            thp,
-            thp,
-            bankAccountNumber,
-            createdAt,
-            nowIso
-          )
-        );
-      }
-      successCount += 1;
+      deduped.set(nrp, {
+        nrp,
+        nama,
+        nomorReferensi,
+        satker,
+        tanggalLahir,
+        bankAccountNumber,
+        hasThp,
+        thp,
+        tglAwal,
+        createdAt,
+      });
     }
 
-    await executeChunkedBatch(env.DB, statements, 40);
+    const upsertSql = `INSERT INTO anggota (
+         id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
+         status, membership_status, tgl_awal_anggota, joined_at,
+         master_thp, take_home_pay, bank_account_number, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'aktif', 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(nrp) DO UPDATE SET
+         nama = excluded.nama,
+         nomor_referensi = COALESCE(excluded.nomor_referensi, anggota.nomor_referensi),
+         satker = COALESCE(excluded.satker, anggota.satker),
+         tanggal_lahir = COALESCE(excluded.tanggal_lahir, anggota.tanggal_lahir),
+         bank_account_number = COALESCE(excluded.bank_account_number, anggota.bank_account_number),
+         master_thp = CASE WHEN ? = 1 THEN excluded.master_thp ELSE anggota.master_thp END,
+         take_home_pay = CASE WHEN ? = 1 THEN excluded.take_home_pay ELSE anggota.take_home_pay END,
+         updated_at = excluded.updated_at
+       WHERE COALESCE(anggota.nama, '') != excluded.nama
+         OR COALESCE(anggota.nomor_referensi, '') != COALESCE(excluded.nomor_referensi, anggota.nomor_referensi, '')
+         OR COALESCE(anggota.satker, '') != COALESCE(excluded.satker, anggota.satker, '')
+         OR COALESCE(anggota.tanggal_lahir, '') != COALESCE(excluded.tanggal_lahir, anggota.tanggal_lahir, '')
+         OR COALESCE(anggota.bank_account_number, '') != COALESCE(excluded.bank_account_number, anggota.bank_account_number, '')
+         OR (? = 1 AND (COALESCE(anggota.master_thp, 0) != excluded.master_thp OR COALESCE(anggota.take_home_pay, 0) != excluded.take_home_pay))`;
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'anggota',
-      recordId: 'batch-import',
-      action: 'BATCH_IMPORT_MEMBERS',
-      newData: { totalProcessed: rawItems.length, successCount, failedCount: errors.length },
-      notes: `Impor massal ${successCount} anggota ke Cloudflare D1`,
-    });
+    const uniqueMembers = Array.from(deduped.values());
+    const statements: D1PreparedStatement[] = uniqueMembers.map((m) =>
+      env.DB.prepare(upsertSql).bind(
+        crypto.randomUUID(),
+        m.nomorReferensi,
+        m.nrp,
+        m.nama,
+        m.satker,
+        m.tanggalLahir,
+        m.tglAwal,
+        m.createdAt,
+        m.thp,
+        m.thp,
+        m.bankAccountNumber,
+        m.createdAt,
+        nowIso,
+        m.hasThp,
+        m.hasThp,
+        m.hasThp
+      )
+    );
+
+    if (statements.length > 0) {
+      await executeChunkedBatch(env.DB, statements, 60);
+    }
+
+    const successCount = uniqueMembers.length;
 
     return jsonResponse(
       {

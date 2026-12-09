@@ -369,8 +369,8 @@ describe('memberExcelService - As-Is Pure Mapping', () => {
       });
     });
 
-    it('should chunk large member migrations (>20 rows) into sequential POST /api/members/migrate calls and update progress', async () => {
-      const rows = Array.from({ length: 25 }, (_, i) => ({
+    it('should chunk large member migrations (>250 rows) into sequential POST /api/members/migrate calls and update progress', async () => {
+      const rows = Array.from({ length: 260 }, (_, i) => ({
         nrp: String(10000 + i),
         nama: `Anggota ${i + 1}`,
         tanggal_lahir: '1985-05-20',
@@ -400,12 +400,12 @@ describe('memberExcelService - As-Is Pure Mapping', () => {
       expect(apiFetch).toHaveBeenCalledTimes(2);
       const chunk1 = JSON.parse((vi.mocked(apiFetch).mock.calls[0][1] as RequestInit).body as string);
       const chunk2 = JSON.parse((vi.mocked(apiFetch).mock.calls[1][1] as RequestInit).body as string);
-      expect(chunk1.rows).toHaveLength(20);
-      expect(chunk2.rows).toHaveLength(5);
+      expect(chunk1.rows).toHaveLength(250);
+      expect(chunk2.rows).toHaveLength(10);
       expect(progressSteps).toEqual([
-        [0, 25],
-        [20, 25],
-        [25, 25],
+        [0, 260],
+        [250, 260],
+        [260, 260],
       ]);
     });
 

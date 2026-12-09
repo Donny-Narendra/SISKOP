@@ -1,4 +1,3 @@
-import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -162,7 +161,18 @@ function buildRecalculateBalanceStatements(
              )
            ),
            updated_at = ?
-           WHERE id = ?`
+           WHERE id = ?
+             AND COALESCE(balance, 0) != MAX(
+               0,
+               COALESCE(
+                 (SELECT SUM(
+                    CASE WHEN LOWER(dt.transaction_type) = 'deposit' THEN dt.amount ELSE -dt.amount END
+                  )
+                  FROM deposit_transactions dt
+                  WHERE dt.member_deposit_id = member_deposits.id),
+                 0
+               )
+             )`
         )
         .bind(nowIso, accId)
     );
@@ -316,7 +326,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
     if (seedTypeStatements.length > 0) {
-      await executeChunkedBatch(env.DB, seedTypeStatements, 40);
+      await executeChunkedBatch(env.DB, seedTypeStatements, 60);
     }
 
     const typePokok = findDepositTypeByHints(depositTypesList, '', 'POKOK');
@@ -374,6 +384,19 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
 
+    // Deduplicate validated rows by NRP (last-row wins) to avoid duplicate D1 writes
+    const dedupedOpeningMap = new Map<string, ImportRowInput>();
+    const nonNrpRows: ImportRowInput[] = [];
+    for (const row of rowsList) {
+      const nrpKey = typeof row.nrp === 'string' ? row.nrp.trim() : '';
+      if (nrpKey) {
+        dedupedOpeningMap.set(nrpKey.toUpperCase(), row);
+      } else {
+        nonNrpRows.push(row);
+      }
+    }
+    const effectiveOpeningRows = [...dedupedOpeningMap.values(), ...nonNrpRows];
+
     const createAccountStmts: D1PreparedStatement[] = [];
     const deleteStmts: D1PreparedStatement[] = [];
     const insertStmts: D1PreparedStatement[] = [];
@@ -383,7 +406,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     let totalAmount = 0;
     let importedCount = 0;
 
-    for (const row of rowsList) {
+    for (const row of effectiveOpeningRows) {
       const nrpKey = typeof row.nrp === 'string' ? row.nrp.trim() : '';
       const member =
         memberByNrp.get(nrpKey) ?? memberByNrpUpper.get(nrpKey.toUpperCase());
@@ -498,18 +521,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     if (createAccountStmts.length > 0) {
-      await executeChunkedBatch(env.DB, createAccountStmts, 40);
+      await executeChunkedBatch(env.DB, createAccountStmts, 60);
     }
     if (deleteStmts.length > 0) {
-      await executeChunkedBatch(env.DB, deleteStmts, 40);
+      await executeChunkedBatch(env.DB, deleteStmts, 60);
     }
     if (insertStmts.length > 0) {
-      await executeChunkedBatch(env.DB, insertStmts, 40);
+      await executeChunkedBatch(env.DB, insertStmts, 60);
     }
 
     const recalcStmts = buildRecalculateBalanceStatements(env.DB, touchedAccountIds, nowIso);
     if (recalcStmts.length > 0) {
-      await executeChunkedBatch(env.DB, recalcStmts, 40);
+      await executeChunkedBatch(env.DB, recalcStmts, 60);
     }
 
     await env.DB.prepare(
@@ -522,24 +545,6 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     )
       .bind(rawEffectiveDate, nowIso)
       .run();
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'deposit_transactions',
-      recordId: rawEffectiveDate,
-      entityName: 'deposit_transactions',
-      entityId: rawEffectiveDate,
-      action: 'UPLOAD_INITIAL_SAVINGS',
-      newData: {
-        effective_date: rawEffectiveDate,
-        updated_count: updatedCount,
-        skipped_nrps: skippedNrps,
-        total_amount: totalAmount,
-      },
-      notes: `Upload Saldo Awal Simpanan aktif sejak ${rawEffectiveDate} (${updatedCount} anggota diperbarui)`,
-    });
 
     return jsonResponse(
       {
@@ -807,39 +812,42 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           );
         }
       }
-    } else {
-      for (const accId of accountsToOverwrite) {
-        if (preserveOpeningCutoff) {
-          const existingTxRes = await env.DB.prepare(
-            `SELECT id, transaction_type, description
-             FROM deposit_transactions
-             WHERE member_deposit_id = ?`
-          )
-            .bind(accId)
-            .all<{ id: string; transaction_type: string | null; description: string | null }>();
+    } else if (preserveOpeningCutoff) {
+      const accIdsArr = Array.from(accountsToOverwrite);
+      for (let i = 0; i < accIdsArr.length; i += 80) {
+        const slice = accIdsArr.slice(i, i + 80);
+        const placeholders = slice.map(() => '?').join(', ');
+        const existingTxRes = await env.DB.prepare(
+          `SELECT id, transaction_type, description
+           FROM deposit_transactions
+           WHERE member_deposit_id IN (${placeholders})`
+        )
+          .bind(...slice)
+          .all<{ id: string; transaction_type: string | null; description: string | null }>();
 
-          for (const tx of existingTxRes.results ?? []) {
-            const txType = String(tx.transaction_type || '').trim().toLowerCase();
-            if (txType !== 'deposit') continue;
-            if (isOpeningOrProtectedDescription(tx.description)) continue;
-            deleteStatements.push(
-              env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(tx.id),
-              env.DB.prepare('DELETE FROM deposit_transactions WHERE id = ?').bind(tx.id)
-            );
-          }
-        } else {
+        for (const tx of existingTxRes.results ?? []) {
+          const txType = String(tx.transaction_type || '').trim().toLowerCase();
+          if (txType !== 'deposit') continue;
+          if (isOpeningOrProtectedDescription(tx.description)) continue;
           deleteStatements.push(
-            env.DB.prepare(
-              `DELETE FROM cash_flow
-               WHERE reference_id IN (
-                 SELECT id FROM deposit_transactions WHERE member_deposit_id = ?
-               )`
-            ).bind(accId),
-            env.DB.prepare('DELETE FROM deposit_transactions WHERE member_deposit_id = ?').bind(
-              accId
-            )
+            env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(tx.id),
+            env.DB.prepare('DELETE FROM deposit_transactions WHERE id = ?').bind(tx.id)
           );
         }
+      }
+    } else {
+      for (const accId of accountsToOverwrite) {
+        deleteStatements.push(
+          env.DB.prepare(
+            `DELETE FROM cash_flow
+             WHERE reference_id IN (
+               SELECT id FROM deposit_transactions WHERE member_deposit_id = ?
+             )`
+          ).bind(accId),
+          env.DB.prepare('DELETE FROM deposit_transactions WHERE member_deposit_id = ?').bind(
+            accId
+          )
+        );
       }
     }
 
@@ -896,37 +904,19 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     if (createAccountStatements.length > 0) {
-      await executeChunkedBatch(env.DB, createAccountStatements, 40);
+      await executeChunkedBatch(env.DB, createAccountStatements, 60);
     }
     if (deleteStatements.length > 0) {
-      await executeChunkedBatch(env.DB, deleteStatements, 40);
+      await executeChunkedBatch(env.DB, deleteStatements, 60);
     }
     if (insertStatements.length > 0) {
-      await executeChunkedBatch(env.DB, insertStatements, 40);
+      await executeChunkedBatch(env.DB, insertStatements, 60);
     }
 
     const recalcStmts = buildRecalculateBalanceStatements(env.DB, touchedAccountIds, nowIso);
     if (recalcStmts.length > 0) {
-      await executeChunkedBatch(env.DB, recalcStmts, 40);
+      await executeChunkedBatch(env.DB, recalcStmts, 60);
     }
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'deposit_transactions',
-      recordId: `import-${mode}`,
-      action: 'BATCH_IMPORT_DEPOSITS',
-      newData: {
-        mode,
-        deposit_type_code: defaultDepositType?.code ?? (defaultDtCodeInput || null),
-        touchedAccountsCount: touchedAccountIds.size,
-        importedCount,
-        totalAmount,
-        failedCount: errors.length,
-      },
-      notes: `Impor clean-overwrite matriks simpanan: ${importedCount} transaksi pada ${touchedAccountIds.size} rekening, total Rp ${totalAmount.toLocaleString('id-ID')}`,
-    });
 
     return jsonResponse(
       {
@@ -1099,22 +1089,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   if (createAccountStatements.length > 0) {
-    await executeChunkedBatch(env.DB, createAccountStatements, 40);
+    await executeChunkedBatch(env.DB, createAccountStatements, 60);
   }
   if (txStatements.length > 0) {
-    await executeChunkedBatch(env.DB, txStatements, 40);
+    await executeChunkedBatch(env.DB, txStatements, 60);
   }
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'deposit_transactions',
-    recordId: `import-${mode}`,
-    action: 'BATCH_IMPORT_DEPOSITS',
-    newData: { mode, importedCount, totalAmount, failedCount: errors.length },
-    notes: `Impor massal simpanan (${mode}): ${importedCount} transaksi, total Rp ${totalAmount.toLocaleString('id-ID')}`,
-  });
 
   return jsonResponse(
     {

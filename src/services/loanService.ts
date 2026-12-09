@@ -417,7 +417,8 @@ function isValidYmdString(val: unknown): val is string {
  */
 export async function syncInitialLoanBalances(
   rows: InitialLoanRow[],
-  effectiveDate?: string
+  effectiveDate?: string,
+  onProgress?: (current: number, total: number) => void
 ): Promise<InitialLoansSyncResult> {
   const rawEffective = typeof effectiveDate === 'string' ? effectiveDate.trim() : '';
   if (rawEffective && !isValidYmdString(rawEffective)) {
@@ -437,26 +438,68 @@ export async function syncInitialLoanBalances(
     };
   }
 
-  const res = await apiFetch<{
-    success?: boolean;
-    insertedCount: number;
-    skippedCount: number;
-    skippedNrps: string[];
-    effectiveDate: string;
-  }>('/api/loans/import', {
-    method: 'POST',
-    body: JSON.stringify({
-      rows,
-      effective_date: trimmedEffectiveDate,
-      record_cash_flow: true,
-    }),
-  });
+  // Deduplicate by (nrp, jenis_pinjaman/loan_type_id) keeping last valid row
+  const deduped = new Map<string, InitialLoanRow>();
+  const keyless: InitialLoanRow[] = [];
+  for (const row of rows) {
+    const nrpKey = String(row.nrp || '').trim();
+    const typeKey = String(row.jenis_pinjaman || row.loan_type_id || '')
+      .trim()
+      .toUpperCase();
+    if (nrpKey && typeKey) {
+      deduped.set(`${nrpKey}::${typeKey}`, row);
+    } else {
+      keyless.push(row);
+    }
+  }
+  const uniqueRows = [...deduped.values(), ...keyless];
+
+  // 50 loans per sequential request keeps D1 subrequests & Worker CPU safely under limits
+  // (each loan expands into tenor schedules + repayments + cash_flow rows)
+  const CHUNK_SIZE = 50;
+  let insertedCount = 0;
+  let skippedCount = 0;
+  const skippedNrps: string[] = [];
+  let resolvedEffectiveDate = trimmedEffectiveDate;
+  let processed = 0;
+
+  onProgress?.(0, uniqueRows.length);
+
+  for (let i = 0; i < uniqueRows.length; i += CHUNK_SIZE) {
+    const chunk = uniqueRows.slice(i, i + CHUNK_SIZE);
+    const res = await apiFetch<{
+      success?: boolean;
+      insertedCount: number;
+      skippedCount: number;
+      skippedNrps: string[];
+      effectiveDate: string;
+    }>('/api/loans/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        rows: chunk,
+        effective_date: trimmedEffectiveDate,
+        record_cash_flow: true,
+      }),
+    });
+
+    insertedCount += Number(res.insertedCount ?? 0);
+    skippedCount += Number(res.skippedCount ?? 0);
+    if (Array.isArray(res.skippedNrps) && res.skippedNrps.length > 0) {
+      skippedNrps.push(...res.skippedNrps);
+    }
+    if (res.effectiveDate) {
+      resolvedEffectiveDate = res.effectiveDate;
+    }
+
+    processed = Math.min(processed + chunk.length, uniqueRows.length);
+    onProgress?.(processed, uniqueRows.length);
+  }
 
   return {
-    insertedCount: Number(res.insertedCount ?? 0),
-    skippedCount: Number(res.skippedCount ?? 0),
-    skippedNrps: Array.isArray(res.skippedNrps) ? res.skippedNrps : [],
-    effectiveDate: res.effectiveDate || trimmedEffectiveDate,
+    insertedCount,
+    skippedCount,
+    skippedNrps,
+    effectiveDate: resolvedEffectiveDate,
   };
 }
 

@@ -207,7 +207,7 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         .mockResolvedValueOnce({ success: true, updatedCount: 1 });
 
       const previewRows = [
-        ...Array.from({ length: 20 }, (_, i) => ({ nrp: String(10000 + i), thp: 5000000 })),
+        ...Array.from({ length: 250 }, (_, i) => ({ nrp: String(10000 + i), thp: 5000000 })),
         { nrp: '22222', thp: 6000000 },
       ];
 

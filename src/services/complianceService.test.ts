@@ -1150,11 +1150,10 @@ describe('complianceService - importSavingsMatrixLedger', () => {
       expect(result.totalSuccess).toBe(2);
       expect(result.totalFailed).toBe(0);
 
-      // Verifikasi mode matrix_overwrite per akun anggota ke endpoint D1 import
-      expect(importPayloads).toHaveLength(2);
+      // Verifikasi mode matrix_overwrite member-grouped chunking (<= 250 baris/request) ke endpoint D1 import
+      expect(importPayloads).toHaveLength(1);
       expect(importPayloads.every((p) => p.mode === 'matrix_overwrite')).toBe(true);
-      expect(importPayloads.some((p) => p.overwrite_account_ids?.includes('md-1'))).toBe(true);
-      expect(importPayloads.some((p) => p.overwrite_account_ids?.includes('md-2'))).toBe(true);
+      expect(importPayloads[0].overwrite_account_ids).toEqual(['md-1', 'md-2']);
 
       // Verifikasi mutasi baru tersimpan dengan deskripsi benar
       expect(insertedTxs.flat()).toHaveLength(4);
