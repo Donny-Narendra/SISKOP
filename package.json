@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "dev:pages": "wrangler pages dev dist --local --d1=DB",
+    "dev:pages": "wrangler pages dev dist --local",
     "d1:migrate:local": "wrangler d1 migrations apply siskop-db --local",
     "build": "vite build",
     "preview": "vite preview",
