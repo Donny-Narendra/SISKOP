@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import { getProductCategories, ProductCategory } from './koperasiService';
 import {
   fetchAllProductsPaged,
+  generateDeterministicAutoSku,
   importProductsFromExcel,
   ImportProgress,
   ImportProductsResult,
@@ -104,6 +105,7 @@ export interface ParsedProduct {
   stock: number;
   min_stock_alert: number;
   is_active: boolean;
+  isAutoSku?: boolean;
 }
 
 export interface ProductParseResult {
@@ -112,6 +114,7 @@ export interface ProductParseResult {
   newCategoriesToCreate: string[];
   unmatchedCategories?: string[];
   totalRows: number;
+  autoSkuCount?: number;
 }
 
 /**
@@ -155,55 +158,107 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
 
   const rawProductsMap = new Map<string, ParsedProduct>();
   const unmatchedCategorySet = new Set<string>();
+  const usedSkus = new Set<string>();
 
+  interface ExtractedSheetRow {
+    sku: string;
+    name: string;
+    rawCategory: string;
+    unit: string;
+    buy_price: number;
+    sell_price: number;
+    stock: number;
+    min_stock_alert: number;
+  }
+
+  const extractedRows: ExtractedSheetRow[] = [];
+
+  // Pass 1: Baca seluruh baris valid (nama_produk terisi) & kumpulkan SKU eksplisit
   sheet.eachRow((row, rowNumber) => {
     if (rowNumber > 1) { // Skip header
-      // Read cell values carefully to handle formulas or rich text
-      const getVal = (col: string): any => {
+      // Read cell values carefully to handle formulas, rich text, or hyperlinks
+      const getVal = (col: string): unknown => {
         const idx = colIdx[col];
         if (!idx) return null;
         const cell = row.getCell(idx);
-        let val = cell.value;
-        if (val && typeof val === 'object' && 'result' in val) {
-          val = (val as any).result; // handle formula result
+        let val: unknown = cell.value;
+        if (val && typeof val === 'object') {
+          if ('result' in val) {
+            val = (val as { result?: unknown }).result;
+          } else if ('richText' in val && Array.isArray((val as { richText?: unknown[] }).richText)) {
+            val = (val as { richText: Array<{ text?: string }> }).richText
+              .map((part) => part?.text ?? '')
+              .join('');
+          } else if ('text' in val) {
+            val = (val as { text?: unknown }).text;
+          }
         }
         return val;
       };
 
-      const rawSku = getVal('sku');
       const rawName = getVal('nama_produk');
-      if (!rawSku || !rawName) return; // Skip if mandatory missing
+      const name = rawName !== null && rawName !== undefined ? String(rawName).trim() : '';
+      if (!name) return; // Lewati baris kosong tanpa nama_produk
 
-      const sku = String(rawSku).trim();
-      const name = String(rawName).trim();
-      if (!sku || !name) return;
-
-      const rawCategoryVal = getVal('kategori') ?? getVal('category');
-      const rawCategory = rawCategoryVal ? String(rawCategoryVal).trim() : '';
-      let matchedCategory: ProductCategory | undefined;
-      if (rawCategory) {
-        matchedCategory = categoryMap.get(rawCategory.toLowerCase());
-        if (!matchedCategory) {
-          unmatchedCategorySet.add(rawCategory);
-        }
+      const rawSku = getVal('sku');
+      const sku = rawSku !== null && rawSku !== undefined ? String(rawSku).trim() : '';
+      if (sku) {
+        usedSkus.add(sku.toUpperCase());
       }
 
-      rawProductsMap.set(sku.toLowerCase(), {
+      const rawCategoryVal = getVal('kategori') ?? getVal('category');
+      const rawCategory =
+        rawCategoryVal !== null && rawCategoryVal !== undefined
+          ? String(rawCategoryVal).trim()
+          : '';
+
+      extractedRows.push({
         sku,
         name,
-        category_id: matchedCategory ? matchedCategory.id : undefined,
-        categoryName: matchedCategory ? matchedCategory.name : null,
+        rawCategory,
         unit: String(getVal('satuan') || 'pcs').trim() || 'pcs',
         buy_price: Math.min(Math.max(0, Number(getVal('harga_beli')) || 0), 100000000),
         sell_price: Math.min(Math.max(0, Number(getVal('harga_jual')) || 0), 100000000),
         stock: Math.min(Math.max(0, Math.round(Number(getVal('stok_awal')) || 0)), 100000),
         min_stock_alert: Math.min(Math.max(0, Math.round(Number(getVal('min_stok_alert')) || 5)), 100000),
-        is_active: true
       });
     }
   });
 
+  // Pass 2: Bangun daftar produk, auto-generate SKU deterministik unik bila kolom sku kosong
+  for (const item of extractedRows) {
+    let sku = item.sku;
+    let isAutoSku = false;
+    if (!sku) {
+      sku = generateDeterministicAutoSku(item.name, usedSkus);
+      isAutoSku = true;
+    }
+
+    let matchedCategory: ProductCategory | undefined;
+    if (item.rawCategory) {
+      matchedCategory = categoryMap.get(item.rawCategory.toLowerCase());
+      if (!matchedCategory) {
+        unmatchedCategorySet.add(item.rawCategory);
+      }
+    }
+
+    rawProductsMap.set(sku.toLowerCase(), {
+      sku,
+      name: item.name,
+      category_id: matchedCategory ? matchedCategory.id : undefined,
+      categoryName: matchedCategory ? matchedCategory.name : null,
+      unit: item.unit,
+      buy_price: item.buy_price,
+      sell_price: item.sell_price,
+      stock: item.stock,
+      min_stock_alert: item.min_stock_alert,
+      is_active: true,
+      isAutoSku,
+    });
+  }
+
   const rawProducts = Array.from(rawProductsMap.values());
+  const autoSkuCount = rawProducts.filter((p) => p.isAutoSku).length;
   const existingSkus = new Set(existingProducts.map(p => p.sku.trim().toLowerCase()));
 
   const newProducts: ParsedProduct[] = [];
@@ -223,7 +278,8 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
     updatedProducts,
     newCategoriesToCreate: [],
     unmatchedCategories: Array.from(unmatchedCategorySet),
-    totalRows: rawProducts.length
+    totalRows: rawProducts.length,
+    autoSkuCount,
   };
 }
 

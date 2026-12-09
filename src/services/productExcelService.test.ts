@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import ExcelJS from 'exceljs';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts } from './productExcelService';
+import { generateDeterministicAutoSku, importProductsFromExcel } from './productService';
 import { apiFetch } from '../lib/apiClient';
 
 vi.mock('../lib/apiClient', () => ({
@@ -201,7 +202,7 @@ describe('productExcelService', () => {
       );
     });
 
-    it('should skip rows with missing sku or product name and deduplicate by SKU', async () => {
+    it('should auto-generate deterministic unique SKUs for blank-SKU rows, skip blank product names, and deduplicate explicit SKUs', async () => {
       vi.mocked(apiFetch).mockImplementation(async (url: string) => {
         if (url === '/api/products') return { products: [] };
         if (url === '/api/products/categories') return { categories: [] };
@@ -210,8 +211,11 @@ describe('productExcelService', () => {
 
       const headers = ['sku', 'nama_produk', 'satuan', 'harga_beli', 'harga_jual', 'stok_awal', 'min_stok_alert'];
       const rows = [
-        ['', 'Barang Tanpa SKU', 'pcs', 5000, 6000, 10, 2],
+        ['', 'FOTOCOPY F4', 'lembar', 200, 500, 100, 10],
+        ['', 'FOTOCOPY F4', 'lembar', 250, 600, 50, 5],
+        ['', 'HANDUK MERAH AKPOL', 'pcs', 25000, 35000, 20, 5],
         ['SKU-INVALID-NAME', '', 'pcs', 5000, 6000, 10, 2],
+        ['', '', 'pcs', 0, 0, 0, 0],
         ['SKU-DUP', 'Barang Duplikat 1', 'pcs', 1000, 2000, 5, 1],
         ['SKU-DUP', 'Barang Duplikat Overwrite', 'pcs', 1500, 2500, 15, 3],
       ];
@@ -219,12 +223,77 @@ describe('productExcelService', () => {
       const file = await createMockExcelFile(headers, rows);
       const result = await parseProductUpload(file);
 
-      expect(result.totalRows).toBe(1);
-      expect(result.newProducts).toHaveLength(1);
-      expect(result.newProducts[0].sku).toBe('SKU-DUP');
-      expect(result.newProducts[0].name).toBe('Barang Duplikat Overwrite');
-      expect(result.newProducts[0].sell_price).toBe(2500);
-      expect(result.newProducts[0].stock).toBe(15);
+      // 3 blank-SKU rows (kept with unique auto SKUs) + 1 deduplicated explicit SKU = 4
+      expect(result.totalRows).toBe(4);
+      expect(result.autoSkuCount).toBe(3);
+      expect(result.newProducts).toHaveLength(4);
+
+      const autoRows = result.newProducts.filter((p) => p.isAutoSku);
+      expect(autoRows).toHaveLength(3);
+      expect(autoRows[0].sku).toMatch(/^AUTO-FOTOCOPYF4-[0-9A-F]{4}$/);
+      expect(autoRows[1].sku).toBe(`${autoRows[0].sku}-2`);
+      expect(autoRows[2].sku).toMatch(/^AUTO-HANDUKMERAHA-[0-9A-F]{4}$/);
+
+      // Ensure all generated + explicit SKUs are unique
+      const uniqueSkus = new Set(result.newProducts.map((p) => p.sku.toUpperCase()));
+      expect(uniqueSkus.size).toBe(4);
+
+      // Explicit duplicate SKU keeps last row
+      const dupRow = result.newProducts.find((p) => p.sku === 'SKU-DUP');
+      expect(dupRow).toBeDefined();
+      expect(dupRow!.isAutoSku).toBe(false);
+      expect(dupRow!.name).toBe('Barang Duplikat Overwrite');
+      expect(dupRow!.sell_price).toBe(2500);
+      expect(dupRow!.stock).toBe(15);
+
+      // Deterministic check: re-parsing the exact same file yields identical auto SKUs
+      const secondResult = await parseProductUpload(file);
+      expect(secondResult.newProducts.map((p) => p.sku)).toEqual(
+        result.newProducts.map((p) => p.sku)
+      );
+    });
+
+    it('should avoid collision when an explicit SKU matches a generated auto-SKU candidate', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/products') return { products: [] };
+        if (url === '/api/products/categories') return { categories: [] };
+        return {};
+      });
+
+      const expectedBaseSku = generateDeterministicAutoSku('FOTOCOPY F4', new Set<string>());
+      const headers = ['sku', 'nama_produk', 'satuan', 'harga_beli', 'harga_jual', 'stok_awal', 'min_stok_alert'];
+      const rows = [
+        ['', 'FOTOCOPY F4', 'lembar', 200, 500, 10, 2],
+        [expectedBaseSku, 'Barang Explicit Sama', 'pcs', 1000, 2000, 5, 1],
+      ];
+
+      const file = await createMockExcelFile(headers, rows);
+      const result = await parseProductUpload(file);
+
+      expect(result.totalRows).toBe(2);
+      expect(result.autoSkuCount).toBe(1);
+      const autoItem = result.newProducts.find((p) => p.isAutoSku);
+      const explicitItem = result.newProducts.find((p) => !p.isAutoSku);
+      expect(explicitItem?.sku).toBe(expectedBaseSku);
+      expect(autoItem?.sku).toBe(`${expectedBaseSku}-2`);
+    });
+  });
+
+  describe('importProductsFromExcel auto-SKU fallback', () => {
+    it('should auto-generate unique deterministic SKUs when called directly with blank SKU rows', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
+
+      const res = await importProductsFromExcel([
+        { sku: '', nama_produk: 'FOTOCOPY F4', satuan: 'lembar', harga_beli: 200, harga_jual: 500, stok_awal: 10 },
+        { sku: '', nama_produk: 'FOTOCOPY F4', satuan: 'lembar', harga_beli: 200, harga_jual: 500, stok_awal: 20 },
+        { sku: '', nama_produk: '', satuan: 'pcs' },
+      ]);
+
+      expect(res).toEqual({ totalCount: 2, duplicateMergedCount: 0, totalBatches: 1 });
+      const body = JSON.parse((vi.mocked(apiFetch).mock.calls[0][1] as RequestInit).body as string);
+      expect(body.products).toHaveLength(2);
+      expect(body.products[0].sku).toMatch(/^AUTO-FOTOCOPYF4-[0-9A-F]{4}$/);
+      expect(body.products[1].sku).toBe(`${body.products[0].sku}-2`);
     });
   });
 

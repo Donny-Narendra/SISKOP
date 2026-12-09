@@ -44,6 +44,7 @@ export default function ManajemenProduk() {
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [selectedImportFileName, setSelectedImportFileName] = useState('');
   const [parseResult, setParseResult] = useState<ProductParseResult | null>(null);
+  const [previewFilter, setPreviewFilter] = useState<'auto' | 'all'>('auto');
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [isSettingBulkStock, setIsSettingBulkStock] = useState(false);
@@ -235,6 +236,7 @@ export default function ManajemenProduk() {
   const resetImportModalState = () => {
     setSelectedImportFileName('');
     setParseResult(null);
+    setPreviewFilter('auto');
     setImportProgress(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -260,6 +262,7 @@ export default function ManajemenProduk() {
       const result = await parseProductUpload(file);
       setSelectedImportFileName(file.name);
       setParseResult(result);
+      setPreviewFilter((result.autoSkuCount ?? 0) > 0 ? 'auto' : 'all');
     } catch (error: any) {
       setSelectedImportFileName('');
       setParseResult(null);
@@ -1008,7 +1011,7 @@ export default function ManajemenProduk() {
               <div className="bg-surface-container-low rounded-lg p-4 text-body-md text-on-surface-variant flex flex-col gap-2">
                 <p className="font-medium text-on-surface">Kolom pada Template Excel:</p>
                 <p className="text-label-sm">
-                  <code className="font-mono text-primary">sku</code>,{' '}
+                  <code className="font-mono text-primary">sku</code> (kosongkan untuk SKU otomatis),{' '}
                   <code className="font-mono text-primary">nama_produk</code>,{' '}
                   <code className="font-mono text-primary">kategori</code> (opsional),{' '}
                   <code className="font-mono text-primary">satuan</code>,{' '}
@@ -1063,31 +1066,123 @@ export default function ManajemenProduk() {
                   </button>
                 </div>
 
-                {selectedImportFileName && parseResult && (
-                  <div className="rounded-lg bg-surface-container-lowest border border-outline-variant/40 p-3 flex flex-col gap-2 text-label-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-on-surface truncate">{selectedImportFileName}</span>
-                      <span className="font-semibold text-primary shrink-0">
-                        {parseResult.newProducts.length + parseResult.updatedProducts.length} / {parseResult.totalRows} baris siap impor
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-4 text-on-surface-variant">
-                      <span>Produk Baru: <strong className="text-primary">{parseResult.newProducts.length}</strong></span>
-                      <span>Produk Lama (Update): <strong className="text-secondary">{parseResult.updatedProducts.length}</strong></span>
-                    </div>
-                    {(parseResult.unmatchedCategories?.length ?? 0) > 0 && (
-                      <div className="bg-amber-50 border border-amber-300 rounded-md p-2 text-amber-900 text-xs">
-                        <span className="font-medium">{parseResult.unmatchedCategories!.length} kategori belum terdaftar (dilewati):</span>{' '}
-                        {parseResult.unmatchedCategories!.join(', ')}
+                {selectedImportFileName && parseResult && (() => {
+                  const readyCount = parseResult.newProducts.length + parseResult.updatedProducts.length;
+                  const autoSkuCount = parseResult.autoSkuCount ?? 0;
+                  const allParsedProducts = [...parseResult.newProducts, ...parseResult.updatedProducts];
+                  const filteredPreview =
+                    previewFilter === 'auto' && autoSkuCount > 0
+                      ? allParsedProducts.filter((p) => p.isAutoSku)
+                      : allParsedProducts;
+                  const visiblePreview = filteredPreview.slice(0, 50);
+
+                  return (
+                    <div className="rounded-lg bg-surface-container-lowest border border-outline-variant/40 p-3 flex flex-col gap-2.5 text-label-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-on-surface truncate">{selectedImportFileName}</span>
+                        <span className="font-semibold text-primary shrink-0">
+                          {readyCount.toLocaleString('id-ID')} / {parseResult.totalRows.toLocaleString('id-ID')} baris siap impor
+                          {autoSkuCount > 0 && (
+                            <span className="text-indigo-700 font-medium">
+                              {' '}• {autoSkuCount.toLocaleString('id-ID')} SKU dibuat otomatis
+                            </span>
+                          )}
+                        </span>
                       </div>
-                    )}
-                    {parseResult.newProducts.length + parseResult.updatedProducts.length === 0 && (
-                      <div className="text-amber-700 text-xs font-medium">
-                        Tidak ada baris produk valid yang siap diimpor dari file ini.
+                      <div className="flex flex-wrap items-center gap-4 text-on-surface-variant">
+                        <span>Produk Baru: <strong className="text-primary">{parseResult.newProducts.length.toLocaleString('id-ID')}</strong></span>
+                        <span>Produk Lama (Update): <strong className="text-secondary">{parseResult.updatedProducts.length.toLocaleString('id-ID')}</strong></span>
+                        {autoSkuCount > 0 && (
+                          <span className="inline-flex items-center gap-1 text-indigo-700">
+                            SKU Otomatis: <strong>{autoSkuCount.toLocaleString('id-ID')}</strong>
+                          </span>
+                        )}
                       </div>
-                    )}
-                  </div>
-                )}
+                      {(parseResult.unmatchedCategories?.length ?? 0) > 0 && (
+                        <div className="bg-amber-50 border border-amber-300 rounded-md p-2 text-amber-900 text-xs">
+                          <span className="font-medium">{parseResult.unmatchedCategories!.length} kategori belum terdaftar (dilewati):</span>{' '}
+                          {parseResult.unmatchedCategories!.join(', ')}
+                        </div>
+                      )}
+                      {readyCount === 0 ? (
+                        <div className="text-amber-700 text-xs font-medium">
+                          Tidak ada baris produk valid yang siap diimpor dari file ini.
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-1.5 pt-1 border-t border-outline-variant/30">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-on-surface-variant">
+                              Pratinjau Data ({visiblePreview.length} dari {filteredPreview.length.toLocaleString('id-ID')} baris)
+                            </span>
+                            {autoSkuCount > 0 && (
+                              <div className="inline-flex rounded-md border border-outline-variant/60 overflow-hidden bg-surface">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewFilter('auto')}
+                                  className={`px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                    previewFilter === 'auto'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-on-surface-variant hover:bg-surface-container-low'
+                                  }`}
+                                >
+                                  SKU Otomatis ({autoSkuCount.toLocaleString('id-ID')})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewFilter('all')}
+                                  className={`px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                    previewFilter === 'all'
+                                      ? 'bg-primary text-on-primary'
+                                      : 'text-on-surface-variant hover:bg-surface-container-low'
+                                  }`}
+                                >
+                                  Semua ({readyCount.toLocaleString('id-ID')})
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="max-h-44 overflow-y-auto rounded-md border border-outline-variant/40 bg-surface">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead className="sticky top-0 bg-surface-container-low border-b border-outline-variant/40 text-on-surface-variant">
+                                <tr>
+                                  <th className="py-1.5 px-2 font-medium">SKU</th>
+                                  <th className="py-1.5 px-2 font-medium">Nama Produk</th>
+                                  <th className="py-1.5 px-2 font-medium text-right">Harga Jual</th>
+                                  <th className="py-1.5 px-2 font-medium text-right">Stok</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {visiblePreview.map((item) => (
+                                  <tr key={item.sku} className="border-b border-outline-variant/20 last:border-b-0">
+                                    <td className="py-1.5 px-2 font-mono text-[11px] text-on-surface whitespace-nowrap">
+                                      <div className="flex items-center gap-1.5">
+                                        <span>{item.sku}</span>
+                                        {item.isAutoSku && (
+                                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                            Auto SKU
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="py-1.5 px-2 text-on-surface truncate max-w-[220px]" title={item.name}>
+                                      {item.name}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right text-on-surface whitespace-nowrap">
+                                      Rp {item.sell_price.toLocaleString('id-ID')}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right text-on-surface-variant whitespace-nowrap">
+                                      {item.stock} {item.unit}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {isImporting && importProgress && (
                   <div className="bg-primary/5 border border-primary/20 rounded-lg p-3 flex flex-col gap-2">

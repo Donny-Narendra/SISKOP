@@ -49,6 +49,40 @@ interface ProductUpsertPayload {
 
 export const PRODUCT_IMPORT_CHUNK_SIZE = 250;
 
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Menghasilkan kode SKU otomatis yang deterministik dan unik berbasis nama produk.
+ * Format: AUTO-{SLUG_MAX_12}-{4_CHAR_HEX_HASH} dengan fallback akhiran -2, -3, dst.
+ * bila terjadi bentrokan dengan SKU lain dalam berkas Excel.
+ */
+export function generateDeterministicAutoSku(
+  productName: string,
+  usedSkus: Set<string>
+): string {
+  const normalizedName = productName.trim().replace(/\s+/g, ' ').toUpperCase();
+  const slug = normalizedName.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'ITEM';
+  const hash4 = fnv1a32(normalizedName).toString(16).toUpperCase().padStart(8, '0').slice(0, 4);
+  const baseSku = `AUTO-${slug}-${hash4}`;
+
+  let candidate = baseSku;
+  let suffix = 2;
+  while (usedSkus.has(candidate.toUpperCase())) {
+    candidate = `${baseSku}-${suffix}`;
+    suffix += 1;
+  }
+
+  usedSkus.add(candidate.toUpperCase());
+  return candidate;
+}
+
 export interface PagedProductsResult {
   products: Produk[];
   total: number;
@@ -122,13 +156,28 @@ export async function importProductsFromExcel(
   onProgress?: (progress: ImportProgress) => void
 ): Promise<ImportProductsResult> {
   const uniqueMap = new Map<string, ProductUpsertPayload>();
+  const usedSkus = new Set<string>();
   let duplicateMergedCount = 0;
   const nowIso = new Date().toISOString();
 
+  // Pass 1: Kumpulkan seluruh SKU eksplisit agar Auto-SKU tidak pernah bentrok
   for (const row of rows) {
-    const sku = String(row.sku ?? '').trim();
     const name = String(row.nama_produk ?? row.name ?? '').trim();
-    if (!sku || !name) continue;
+    const explicitSku = String(row.sku ?? '').trim();
+    if (name && explicitSku) {
+      usedSkus.add(explicitSku.toUpperCase());
+    }
+  }
+
+  // Pass 2: Bangun payload upsert, otomatis buatkan SKU unik bila kosong
+  for (const row of rows) {
+    const name = String(row.nama_produk ?? row.name ?? '').trim();
+    if (!name) continue;
+
+    let sku = String(row.sku ?? '').trim();
+    if (!sku) {
+      sku = generateDeterministicAutoSku(name, usedSkus);
+    }
 
     const key = sku.toLowerCase();
     if (uniqueMap.has(key)) {
