@@ -311,5 +311,31 @@ Before "Done"    → Empirical proof captured
 
 ---
 
+## Cloudflare D1 & Edge Resource Efficiency Rules
+
+Every backend endpoint (`functions/`), frontend data-fetching/polling layer (`src/`), and SQL migration (`migrations/`) MUST obey these 5 permanent Cloudflare D1 quota protection rules:
+
+1. **Zero Periodic Writes**:
+   - Session heartbeat and auth middleware endpoints (`/api/auth/heartbeat`, `/api/auth/me`, `_middleware.ts`) MUST be 100% read-only (`SELECT` only). Never execute `UPDATE` (e.g., `last_seen_at`, `last_heartbeat_at`) on polling or regular requests.
+   - Session state writes (`active_session_id`, `last_login_at`, etc.) occur ONLY 1x on Login and 1x on Logout.
+   - Frontend session polling MUST use an interval `>= 60_000` ms (`120_000` ms recommended), run ONLY when `document.visibilityState === 'visible'`, and enforce a route-change check cooldown `>= 15_000` ms.
+2. **Dirty-Check Bulk Updates**:
+   - Every bulk `UPDATE` (batch updater, import, sync, reconciliation) MUST include a `WHERE` clause comparing old vs new values (e.g., `WHERE id = ? AND COALESCE(col, '') != COALESCE(?, '')`) so unchanged rows incur zero D1 row writes.
+3. **Atomic Batching & True Upserts**:
+   - `INSERT OR REPLACE` is FORBIDDEN (causes delete + insert = 2x row writes and breaks foreign keys).
+   - Always use `INSERT INTO ... ON CONFLICT(...) DO UPDATE SET ... WHERE <old IS NOT excluded>` so identical rows are skipped without writing.
+   - Wrap multi-row mutations in `env.DB.batch([...])` via chunking (`<= 25–40` statements per batch, e.g., `executeChunkedBatch`) to stay safely within D1 bind/statement limits.
+4. **Local-First Caching, Pagination, & Anti N+1**:
+   - High-frequency lookup screens (POS/cashier, barcode scan, active catalog search) MUST load active items once into memory/`localStorage` (versioned key), filter/scan 100% locally (0 D1 queries per keystroke/scan), sync stock locally after checkout, and provide a manual Refresh button.
+   - Admin data management tables MUST use server-side pagination (`LIMIT ? OFFSET ?` + lightweight `SELECT COUNT(*)`) and search input debounce `>= 400ms`.
+   - Zero N+1 query loops (`for (...) { await env.DB.prepare(...) }`) in backend APIs; use single `JOIN` queries, SQL aggregations with date-range filters, or chunked `IN (...)` queries.
+   - Deduplicate startup requests (e.g., read authenticated user from `AuthContext` instead of re-fetching `/api/auth/me` on mount).
+5. **Index Discipline & Local Isolation**:
+   - Index high-frequency date-range filter columns (`created_at`, `transaction_date`, `period_year, period_month`), foreign keys/reference IDs used in `JOIN`s, and unique lookup keys.
+   - Avoid redundant indexes on `UNIQUE` columns (SQLite already creates an autoindex) and avoid low-cardinality 2–3 value indexes (`is_active`, `direction`, `source_type`) on high-write tables to prevent index write amplification.
+   - Keep D1 binding names consistent (`DB` in `wrangler.toml`) and ALWAYS use `--local` for local dev and migration testing (`npx wrangler d1 migrations apply siskop-db --local`). Never run `--remote` without explicit user approval.
+
+---
+
 *GSD Methodology — Model-Agnostic Edition*
 *Reference implementation for multi-LLM environments*
