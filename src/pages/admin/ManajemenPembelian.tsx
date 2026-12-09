@@ -23,6 +23,7 @@ import {
   type PurchaseInvoicePdfMode
 } from '../../utils/purchaseInvoicePdf';
 import { apiFetch } from '../../lib/apiClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -126,6 +127,7 @@ export default function ManajemenPembelian() {
   const [changeReason, setChangeReason] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  const auth = useOptionalAuth();
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
 
@@ -136,8 +138,9 @@ export default function ManajemenPembelian() {
 
   const fetchCurrentUser = async () => {
     try {
-      const res = await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' });
-      const user = res?.user;
+      const user =
+        auth?.user ??
+        (await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' }))?.user;
       if (user) {
         setCurrentUser({
           id: user.id,

@@ -49,6 +49,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const search = (url.searchParams.get('search') || '').trim();
   const categoryId = (url.searchParams.get('category_id') || '').trim();
   const activeOnly = (url.searchParams.get('active_only') || '').trim().toLowerCase();
+  const inStock = (url.searchParams.get('in_stock') || '').trim().toLowerCase();
   const lowStock = (url.searchParams.get('low_stock') || '').trim().toLowerCase();
   const limitParam = Number(url.searchParams.get('limit') || 0);
   const pageParam = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
@@ -86,6 +87,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   if (activeOnly === 'true' || activeOnly === '1') {
     whereClauses.push('p.is_active = 1');
+  }
+
+  if (inStock === 'true' || inStock === '1') {
+    whereClauses.push('p.stock > 0');
   }
 
   if (lowStock === 'true' || lowStock === '1') {

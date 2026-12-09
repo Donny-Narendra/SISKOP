@@ -26,6 +26,7 @@ import {
   type OperatorBlindTask,
 } from '../../services/stockOpnameService';
 import { apiFetch } from '../../lib/apiClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import { Produk } from '../../services/koperasiService';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
@@ -82,6 +83,7 @@ export default function POSPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { showToast } = useFeedback();
+  const auth = useOptionalAuth();
   const [products, setProducts] = useState<Produk[]>([]);
   const [members, setMembers] = useState<any[]>([]);
   const [selectedMember, setSelectedMember] = useState<any | null>(null);
@@ -129,9 +131,11 @@ export default function POSPage() {
   const loadProductCatalog = useCallback(async (options?: { showFeedback?: boolean }) => {
     setIsRefreshingCatalog(true);
     try {
-      const s = await import('../../services/koperasiService');
-      const data = await s.getProduk();
-      const activeProducts = data.filter(p => p.is_active && p.stock > 0);
+      const res = await apiFetch<{ products?: Produk[] }>(
+        '/api/products?active_only=true&in_stock=true',
+        { method: 'GET' }
+      );
+      const activeProducts = (res?.products ?? []).filter(p => p.is_active && p.stock > 0);
       setProducts(activeProducts);
       savePosCatalogCache(activeProducts);
       if (options?.showFeedback) {
@@ -198,8 +202,9 @@ export default function POSPage() {
 
     async function initSession() {
       try {
-        const meRes = await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' });
-        const user = meRes?.user;
+        const user =
+          auth?.user ??
+          (await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' }))?.user;
         const cashierInfo: {
           id: string;
           nama: string;

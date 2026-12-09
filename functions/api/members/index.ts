@@ -60,6 +60,11 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const statusFilter = (url.searchParams.get('status') || '').trim();
   const satkerFilter = (url.searchParams.get('satker') || '').trim();
   const searchFilter = (url.searchParams.get('search') || '').trim();
+  const limitParam = Number(url.searchParams.get('limit') || 0);
+  const pageParam = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+  const offsetParam = url.searchParams.has('offset')
+    ? Math.max(0, Number(url.searchParams.get('offset') || 0) || 0)
+    : null;
 
   const whereClauses: string[] = [];
   const bindings: unknown[] = [];
@@ -89,6 +94,47 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const hasPagination = Number.isFinite(limitParam) && limitParam > 0;
+  const limit = hasPagination ? Math.min(500, Math.max(1, Math.floor(limitParam))) : 0;
+  const offset = hasPagination
+    ? offsetParam !== null
+      ? offsetParam
+      : (pageParam - 1) * limit
+    : 0;
+
+  if (hasPagination) {
+    const [countRow, res] = await Promise.all([
+      env.DB.prepare(`SELECT COUNT(*) AS total FROM anggota ${whereSql}`)
+        .bind(...bindings)
+        .first<{ total: number }>(),
+      env.DB.prepare(
+        `SELECT
+           id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
+           status, membership_status, tgl_awal_anggota, tgl_keluar_anggota,
+           joined_at, suspended_at, suspension_reason,
+           master_thp, take_home_pay, angsuran_lain_lain,
+           bank_account_number, bank_name, user_id, created_at, updated_at
+         FROM anggota
+         ${whereSql}
+         ORDER BY nama ASC, created_at ASC
+         LIMIT ? OFFSET ?`
+      )
+        .bind(...bindings, limit, offset)
+        .all<MemberRow>(),
+    ]);
+
+    const members = res.results ?? [];
+    return jsonResponse(
+      {
+        members,
+        total: Number(countRow?.total ?? members.length),
+        page: pageParam,
+        limit,
+        offset,
+      },
+      200
+    );
+  }
 
   const res = await env.DB.prepare(
     `SELECT
