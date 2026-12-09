@@ -1469,10 +1469,9 @@ async function handleEnrichMemberDepositDescriptions(
 
     resolvedDescriptions[cfId] = newDescription;
     updateStatements.push(
-      env.DB.prepare('UPDATE cash_flow SET description = ? WHERE id = ?').bind(
-        newDescription,
-        cfId
-      )
+      env.DB.prepare(
+        "UPDATE cash_flow SET description = ? WHERE id = ? AND COALESCE(description, '') != COALESCE(?, '')"
+      ).bind(newDescription, cfId, newDescription)
     );
   }
 
@@ -1774,10 +1773,9 @@ async function handleSyncFailedDebits(
 
   if (txDateUpdates.length > 0) {
     const updStmts = txDateUpdates.map((upd) =>
-      env.DB.prepare('UPDATE cash_flow SET transaction_date = ? WHERE id = ?').bind(
-        upd.transaction_date,
-        upd.id
-      )
+      env.DB.prepare(
+        "UPDATE cash_flow SET transaction_date = ? WHERE id = ? AND COALESCE(transaction_date, '') != COALESCE(?, '')"
+      ).bind(upd.transaction_date, upd.id, upd.transaction_date)
     );
     await executeChunkedBatch(env.DB, updStmts, 40);
     syncedCount += updStmts.length;

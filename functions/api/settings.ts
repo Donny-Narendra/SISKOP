@@ -278,7 +278,22 @@ async function handleUpsertSettings(
        app_subtitle = excluded.app_subtitle,
        app_version_text = excluded.app_version_text,
        app_logo_url = excluded.app_logo_url,
-       updated_at = excluded.updated_at`
+       updated_at = excluded.updated_at
+     WHERE app_settings.nama_koperasi IS NOT excluded.nama_koperasi
+       OR app_settings.alamat IS NOT excluded.alamat
+       OR app_settings.telepon IS NOT excluded.telepon
+       OR app_settings.terminal_name IS NOT excluded.terminal_name
+       OR app_settings.footer_notes IS NOT excluded.footer_notes
+       OR app_settings.logo_url IS NOT excluded.logo_url
+       OR app_settings.min_remaining_thp IS NOT excluded.min_remaining_thp
+       OR app_settings.max_loan_age_years IS NOT excluded.max_loan_age_years
+       OR app_settings.min_thp_rat_notes IS NOT excluded.min_thp_rat_notes
+       OR app_settings.audit_logging_enabled IS NOT excluded.audit_logging_enabled
+       OR app_settings.app_short_name IS NOT excluded.app_short_name
+       OR app_settings.app_full_name IS NOT excluded.app_full_name
+       OR app_settings.app_subtitle IS NOT excluded.app_subtitle
+       OR app_settings.app_version_text IS NOT excluded.app_version_text
+       OR app_settings.app_logo_url IS NOT excluded.app_logo_url`
   )
     .bind(
       namaKoperasi,

@@ -236,7 +236,12 @@ async function handleUpdatePosSettings(
        member_discount_percentage = excluded.member_discount_percentage,
        receipt_paper_size = excluded.receipt_paper_size,
        daily_opname_quota = excluded.daily_opname_quota,
-       updated_at = excluded.updated_at`
+       updated_at = excluded.updated_at
+     WHERE pos_settings.max_hold_duration_minutes IS NOT excluded.max_hold_duration_minutes
+       OR pos_settings.allow_negative_stock IS NOT excluded.allow_negative_stock
+       OR pos_settings.member_discount_percentage IS NOT excluded.member_discount_percentage
+       OR pos_settings.receipt_paper_size IS NOT excluded.receipt_paper_size
+       OR pos_settings.daily_opname_quota IS NOT excluded.daily_opname_quota`
   )
     .bind(
       maxHoldDurationMinutes,

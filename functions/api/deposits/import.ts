@@ -517,7 +517,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
        VALUES ('initial_savings_effective_date', ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          value = excluded.value,
-         updated_at = excluded.updated_at`
+         updated_at = excluded.updated_at
+       WHERE system_settings.value IS NOT excluded.value`
     )
       .bind(rawEffectiveDate, nowIso)
       .run();
