@@ -66,6 +66,8 @@ export default function ManajemenProduk() {
   const [itemsPerPage, setItemsPerPage] = useState(10);
   const [totalProducts, setTotalProducts] = useState(0);
   const [lowStockCount, setLowStockCount] = useState(0);
+  const [missingBuyPriceOnly, setMissingBuyPriceOnly] = useState(false);
+  const [missingBuyPriceCount, setMissingBuyPriceCount] = useState(0);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -94,16 +96,18 @@ export default function ManajemenProduk() {
         search: debouncedSearchQuery,
         sortField,
         sortDirection,
+        missingBuyPrice: missingBuyPriceOnly,
       });
       setProducts(res.products);
       setTotalProducts(res.total);
       setLowStockCount(res.lowStockCount);
+      setMissingBuyPriceCount(res.missingBuyPriceCount);
     } catch (error) {
       console.error('Failed to fetch products', error);
     } finally {
       setLoading(false);
     }
-  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortField, sortDirection]);
+  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortField, sortDirection, missingBuyPriceOnly]);
 
   useEffect(() => {
     void fetchProducts();
@@ -494,15 +498,36 @@ export default function ManajemenProduk() {
           </div>
         )}
 
-        <div className="flex items-center gap-2 bg-surface px-4 py-2 rounded-xl border border-outline-variant max-w-md">
-          <span className="material-symbols-outlined text-on-surface-variant">search</span>
-          <input
-            type="text"
-            placeholder="Cari nama produk atau SKU..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="bg-transparent border-none outline-none flex-1 text-body-md text-on-surface"
-          />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 bg-surface px-4 py-2 rounded-xl border border-outline-variant max-w-md flex-1 min-w-[240px]">
+            <span className="material-symbols-outlined text-on-surface-variant">search</span>
+            <input
+              type="text"
+              placeholder="Cari nama produk atau SKU..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="bg-transparent border-none outline-none flex-1 text-body-md text-on-surface"
+            />
+          </div>
+
+          {(missingBuyPriceCount > 0 || missingBuyPriceOnly) && (
+            <button
+              type="button"
+              onClick={() => {
+                setMissingBuyPriceOnly((prev) => !prev);
+                setCurrentPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-label-md font-semibold transition-colors ${
+                missingBuyPriceOnly
+                  ? 'bg-amber-600 text-white border-amber-700 shadow-sm'
+                  : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+              }`}
+              title="Filter produk dengan Harga Beli = Rp 0 (input cepat kasir)"
+            >
+              <span className="material-symbols-outlined text-[18px]">price_check</span>
+              Perlu Cek Modal ({missingBuyPriceCount.toLocaleString('id-ID')})
+            </button>
+          )}
         </div>
 
         <div className="bg-surface rounded-2xl shadow-sm border border-outline-variant overflow-hidden">
@@ -586,7 +611,17 @@ export default function ManajemenProduk() {
                       <td className="p-4 text-body-md text-on-surface font-mono text-sm">{p.sku}</td>
                       <td className="p-4 text-title-sm font-medium text-on-surface">{p.name}</td>
                       <td className="p-4 text-body-md text-on-surface text-right">
-                        Rp {p.buy_price?.toLocaleString('id-ID') || 0}
+                        <div className="inline-flex flex-col items-end gap-0.5">
+                          <span>Rp {p.buy_price?.toLocaleString('id-ID') || 0}</span>
+                          {Number(p.buy_price || 0) <= 0 && (
+                            <span
+                              title="Harga beli masih Rp 0 (input cepat kasir). Lengkapi harga modal agar perhitungan HPP & laba akurat."
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300"
+                            >
+                              Perlu Cek Modal
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-4 text-body-md text-on-surface text-right">
                         Rp {p.sell_price?.toLocaleString('id-ID') || 0}

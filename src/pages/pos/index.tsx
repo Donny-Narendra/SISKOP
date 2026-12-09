@@ -13,6 +13,7 @@ import BukaKasirModal from '../../components/pos/BukaKasirModal';
 import TutupKasirModal from '../../components/pos/TutupKasirModal';
 import EditItemPriceModal from '../../components/pos/EditItemPriceModal';
 import OperatorOpnameDrawer from '../../components/pos/OperatorOpnameDrawer';
+import QuickAddProductModal from '../../components/pos/QuickAddProductModal';
 import { processCheckout } from '../../services/posCheckoutService';
 import { getMemberFinancials, MemberFinancials } from '../../services/posCreditService';
 import { holdTransaction, getParkedSales } from '../../services/posParkedService';
@@ -117,7 +118,9 @@ export default function POSPage() {
     bukaKasir: false,
     tutupKasir: false,
     opname: false,
+    quickAdd: false,
   });
+  const [quickAddInitialQuery, setQuickAddInitialQuery] = useState('');
   const [opnameTasks, setOpnameTasks] = useState<OperatorBlindTask[]>([]);
   const [isLoadingOpname, setIsLoadingOpname] = useState(false);
   const [initialPaymentMethod, setInitialPaymentMethod] = useState('Tunai');
@@ -383,7 +386,7 @@ export default function POSPage() {
   useEffect(() => {
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       // Don't trigger if a modal is open
-      if (editingPriceItem || modals.qty || modals.camera || modals.receipt || modals.splitPayment || modals.parked || modals.bukaKasir || modals.tutupKasir || modals.opname) return;
+      if (editingPriceItem || modals.qty || modals.camera || modals.receipt || modals.splitPayment || modals.parked || modals.bukaKasir || modals.tutupKasir || modals.opname || modals.quickAdd) return;
       
       if (e.key === 'F1') {
         e.preventDefault();
@@ -604,6 +607,15 @@ export default function POSPage() {
               searchRef={searchInputRef}
               disabled={!activeShift}
               onSelectProduct={handleSelectProduct}
+              onQuickAdd={(q) => {
+                if (!activeShift) {
+                  showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
+                  setModals(m => ({ ...m, bukaKasir: true }));
+                  return;
+                }
+                setQuickAddInitialQuery(q);
+                setModals(m => ({ ...m, quickAdd: true }));
+              }}
               onRefreshCatalog={() => void loadProductCatalog({ showFeedback: true })}
               isRefreshingCatalog={isRefreshingCatalog}
               onOpenCamera={() => {
@@ -828,6 +840,63 @@ export default function POSPage() {
           });
         }}
       />
+      {/* Modal Tambah Barang Cepat dari Kasir (0 extra D1 read) */}
+      <QuickAddProductModal
+        isOpen={modals.quickAdd}
+        initialQuery={quickAddInitialQuery}
+        onClose={() => {
+          setModals(m => ({ ...m, quickAdd: false }));
+          setTimeout(() => searchInputRef.current?.focus(), 100);
+        }}
+        onCreated={(createdProduct, qtyToCart) => {
+          setProducts((prev) => {
+            const exists = prev.some((p) => p.id === createdProduct.id || p.sku === createdProduct.sku);
+            const next = exists
+              ? prev.map((p) => (p.id === createdProduct.id ? createdProduct : p))
+              : [createdProduct, ...prev];
+            savePosCatalogCache(next);
+            return next;
+          });
+
+          setCart((prev) => {
+            const existingIdx = prev.findIndex(
+              (item) => item.id === createdProduct.id || item.barcode === createdProduct.sku
+            );
+            if (existingIdx >= 0) {
+              const next = [...prev];
+              next[existingIdx] = {
+                ...next[existingIdx],
+                qty: next[existingIdx].qty + qtyToCart,
+              };
+              return next;
+            }
+            return [
+              ...prev,
+              {
+                id: createdProduct.id,
+                product_id: createdProduct.id,
+                barcode: createdProduct.sku,
+                sku: createdProduct.sku,
+                name: createdProduct.name,
+                unit: createdProduct.unit || 'buah',
+                price: createdProduct.sell_price,
+                buy_price: createdProduct.buy_price,
+                stock: createdProduct.stock,
+                qty: qtyToCart,
+              },
+            ];
+          });
+
+          setModals(m => ({ ...m, quickAdd: false }));
+          setQuickAddInitialQuery('');
+          showToast(
+            `${createdProduct.name} (${createdProduct.sku}) ditambahkan ke inventori & keranjang.`,
+            'success'
+          );
+          setTimeout(() => searchInputRef.current?.focus(), 100);
+        }}
+      />
+
       {/* Drawer Tugas Cek Fisik Harian (Blind Count) */}
       {canAccessOpname && (
         <OperatorOpnameDrawer

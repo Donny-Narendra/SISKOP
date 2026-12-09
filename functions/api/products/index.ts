@@ -51,6 +51,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const activeOnly = (url.searchParams.get('active_only') || '').trim().toLowerCase();
   const inStock = (url.searchParams.get('in_stock') || '').trim().toLowerCase();
   const lowStock = (url.searchParams.get('low_stock') || '').trim().toLowerCase();
+  const missingBuyPrice = (url.searchParams.get('missing_buy_price') || '').trim().toLowerCase();
   const limitParam = Number(url.searchParams.get('limit') || 0);
   const pageParam = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
   const offsetParam = url.searchParams.has('offset')
@@ -97,6 +98,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     whereClauses.push('p.stock <= p.min_stock_alert');
   }
 
+  if (missingBuyPrice === 'true' || missingBuyPrice === '1') {
+    whereClauses.push('COALESCE(p.buy_price, 0) <= 0');
+  }
+
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
   const hasPagination = Number.isFinite(limitParam) && limitParam > 0;
   const limit = hasPagination ? Math.min(500, Math.max(1, Math.floor(limitParam))) : 0;
@@ -107,12 +112,15 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     : 0;
 
   if (hasPagination) {
-    const [countRow, lowStockRow, res] = await Promise.all([
+    const [countRow, lowStockRow, missingBuyPriceRow, res] = await Promise.all([
       env.DB.prepare(`SELECT COUNT(*) AS total FROM products p ${whereSql}`)
         .bind(...bindings)
         .first<{ total: number }>(),
       env.DB.prepare('SELECT COUNT(*) AS low_stock_count FROM products WHERE stock <= min_stock_alert')
         .first<{ low_stock_count: number }>(),
+      env.DB.prepare(
+        'SELECT COUNT(*) AS count FROM products WHERE is_active = 1 AND COALESCE(buy_price, 0) <= 0'
+      ).first<{ count: number }>(),
       env.DB.prepare(
         `SELECT
            p.id,
@@ -144,6 +152,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
         products,
         total: Number(countRow?.total ?? products.length),
         low_stock_count: Number(lowStockRow?.low_stock_count ?? 0),
+        missing_buy_price_count: Number(missingBuyPriceRow?.count ?? 0),
         page: pageParam,
         limit,
       },
@@ -191,14 +200,27 @@ interface NormalizedProductInput {
   is_active: number;
 }
 
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function generateDeterministicAutoSkuBase(productName: string): string {
+  const normalizedName = productName.trim().replace(/\s+/g, ' ').toUpperCase();
+  const slug = normalizedName.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'ITEM';
+  const hash4 = fnv1a32(normalizedName).toString(16).toUpperCase().padStart(8, '0').slice(0, 4);
+  return `AUTO-${slug}-${hash4}`;
+}
+
 export const onRequestPost: AppPagesFunction = async (context) => {
   const { request, env, data } = context;
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
   }
-
-  const adminErr = requireAdmin(context);
-  if (adminErr) return adminErr;
 
   const body = await parseJsonBody(request);
   if (!body) {
@@ -207,8 +229,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const nowIso = new Date().toISOString();
 
-  // Optional bulk utilities for ManajemenProduk inventory tools
+  // Optional bulk utilities for ManajemenProduk inventory tools (Admin only)
   if (!Array.isArray(body.products) && typeof body.action === 'string') {
+    const adminErr = requireAdmin(context);
+    if (adminErr) return adminErr;
     const action = body.action.trim().toLowerCase();
 
     if (action === 'bulk_set_stock') {
@@ -276,8 +300,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
   }
 
-  // Batch upsert mode (Excel catalog import) — Direct-to-products only (zero audit_logs & zero stock_movements)
+  // Batch upsert mode (Excel catalog import) — Admin only, Direct-to-products only (zero audit_logs & zero stock_movements)
   if (Array.isArray(body.products)) {
+    const adminErr = requireAdmin(context);
+    if (adminErr) return adminErr;
     const rawList = body.products as unknown[];
     const uniqueMap = new Map<string, NormalizedProductInput>();
     let duplicateMergedCount = 0;
@@ -443,41 +469,88 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
   }
 
-  // Single product insert
-  const sku = typeof body.sku === 'string' ? body.sku.trim() : '';
+  // Single product insert (allowed for admin & POS operator without pos/quick_add_product restriction)
+  const isAdmin = data.user.role === 'admin';
+  const restrictions = data.user.restrictions ?? [];
+  const isOperatorAllowed =
+    data.user.role === 'operator' &&
+    data.user.can_access_pos !== false &&
+    !restrictions.includes('pos') &&
+    !restrictions.includes('quick_add_product');
+
+  if (!isAdmin && !isOperatorAllowed) {
+    return jsonResponse(
+      { error: 'Forbidden: Anda tidak memiliki izin untuk menambahkan produk baru.' },
+      403
+    );
+  }
+
+  let sku = typeof body.sku === 'string' ? body.sku.trim() : '';
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const unit =
-    typeof body.unit === 'string' && body.unit.trim() ? body.unit.trim() : 'pcs';
+    typeof body.unit === 'string' && body.unit.trim() ? body.unit.trim() : 'buah';
   const categoryId =
     typeof body.category_id === 'string' && body.category_id.trim()
       ? body.category_id.trim()
       : null;
 
-  if (!sku || !name) {
-    return jsonResponse({ error: 'SKU dan nama produk wajib diisi.' }, 400);
+  if (!name) {
+    return jsonResponse({ error: 'Nama produk wajib diisi.' }, 400);
   }
 
   const buyPrice = toIntRupiah(body.buy_price, 0);
   const sellPrice = toIntRupiah(body.sell_price, 0);
-  const stock = toIntRupiah(body.stock, 0);
-  const minStockAlert = toIntRupiah(body.min_stock_alert, 5);
+  const stock =
+    body.stock !== undefined && body.stock !== null && body.stock !== ''
+      ? toIntRupiah(body.stock, 1)
+      : 1;
+  const minStockAlert =
+    body.min_stock_alert !== undefined &&
+    body.min_stock_alert !== null &&
+    body.min_stock_alert !== ''
+      ? toIntRupiah(body.min_stock_alert, 0)
+      : 0;
   const isActive = body.is_active === false || body.is_active === 0 ? 0 : 1;
 
-  if (buyPrice < 0 || sellPrice < 0 || stock < 0 || minStockAlert < 0) {
+  if (sellPrice <= 0) {
+    return jsonResponse({ error: 'Harga jual wajib lebih dari Rp 0.' }, 400);
+  }
+
+  if (buyPrice < 0 || stock < 0 || minStockAlert < 0) {
     return jsonResponse(
-      { error: 'Harga beli, harga jual, stok, dan min stok alert tidak boleh negatif.' },
+      { error: 'Harga beli, stok, dan min stok alert tidak boleh negatif.' },
       400
     );
   }
 
-  const duplicateSku = await env.DB.prepare(
-    'SELECT id FROM products WHERE LOWER(TRIM(sku)) = LOWER(?) LIMIT 1'
-  )
-    .bind(sku)
-    .first<{ id: string }>();
+  if (!sku) {
+    const baseSku = generateDeterministicAutoSkuBase(name);
+    const existingAutoRes = await env.DB.prepare(
+      'SELECT sku FROM products WHERE LOWER(TRIM(sku)) LIKE ?'
+    )
+      .bind(`${baseSku.toLowerCase()}%`)
+      .all<{ sku: string }>();
 
-  if (duplicateSku) {
-    return jsonResponse({ error: `SKU "${sku}" sudah terdaftar pada produk lain.` }, 409);
+    const existingSet = new Set(
+      (existingAutoRes.results ?? []).map((r) => String(r.sku).trim().toUpperCase())
+    );
+    let candidate = baseSku;
+    let suffix = 2;
+    while (existingSet.has(candidate.toUpperCase())) {
+      candidate = `${baseSku}-${suffix}`;
+      suffix += 1;
+    }
+    sku = candidate;
+  } else {
+    const duplicateSku = await env.DB.prepare(
+      'SELECT id FROM products WHERE LOWER(TRIM(sku)) = LOWER(?) LIMIT 1'
+    )
+      .bind(sku)
+      .first<{ id: string }>();
+
+    if (duplicateSku) {
+      return jsonResponse({ error: `SKU "${sku}" sudah terdaftar pada produk lain.` }, 409);
+    }
   }
 
   let categoryName: string | null = null;

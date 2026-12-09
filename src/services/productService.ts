@@ -87,6 +87,7 @@ export interface PagedProductsResult {
   products: Produk[];
   total: number;
   lowStockCount: number;
+  missingBuyPriceCount: number;
 }
 
 function normalizeProductRow(p: Produk): Produk {
@@ -109,6 +110,7 @@ export async function fetchProductsPage(params: {
   search?: string;
   sortField?: string;
   sortDirection?: 'asc' | 'desc';
+  missingBuyPrice?: boolean;
 }): Promise<PagedProductsResult> {
   const qs = new URLSearchParams();
   qs.set('page', String(Math.max(1, params.page)));
@@ -120,11 +122,15 @@ export async function fetchProductsPage(params: {
     qs.set('sort_by', params.sortField);
     qs.set('sort_dir', params.sortDirection || 'asc');
   }
+  if (params.missingBuyPrice) {
+    qs.set('missing_buy_price', '1');
+  }
 
   const res = await apiFetch<{
     products?: Produk[];
     total?: number;
     low_stock_count?: number;
+    missing_buy_price_count?: number;
   }>(`/api/products?${qs.toString()}`, { method: 'GET' });
 
   const products = (res.products ?? []).map(normalizeProductRow);
@@ -132,6 +138,7 @@ export async function fetchProductsPage(params: {
     products,
     total: Number(res.total ?? products.length),
     lowStockCount: Number(res.low_stock_count ?? 0),
+    missingBuyPriceCount: Number(res.missing_buy_price_count ?? 0),
   };
 }
 

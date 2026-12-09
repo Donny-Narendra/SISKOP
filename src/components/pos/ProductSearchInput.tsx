@@ -14,6 +14,7 @@ interface ProductSearchInputProps {
     sku?: string;
   }) => void;
   onOpenCamera: () => void;
+  onQuickAdd?: (query: string) => void;
   onRefreshCatalog?: () => void;
   isRefreshingCatalog?: boolean;
   searchRef: React.Ref<HTMLInputElement>;
@@ -24,6 +25,7 @@ export default function ProductSearchInput({
   products = [],
   onSelectProduct,
   onOpenCamera,
+  onQuickAdd,
   onRefreshCatalog,
   isRefreshingCatalog = false,
   searchRef,
@@ -63,10 +65,22 @@ export default function ProductSearchInput({
         handleSelect(filtered[activeIndex]);
       } else if (filtered.length === 1) {
         handleSelect(filtered[0]);
+      } else if (filtered.length === 0 && query.trim().length > 0 && onQuickAdd) {
+        handleQuickAdd();
       }
     } else if (e.key === 'Escape') {
       setIsOpen(false);
     }
+  };
+
+  const handleQuickAdd = () => {
+    if (!onQuickAdd) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    onQuickAdd(trimmed);
+    setQuery('');
+    setIsOpen(false);
+    setActiveIndex(-1);
   };
 
   const handleSelect = (product: Produk) => {
@@ -180,6 +194,22 @@ export default function ProductSearchInput({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {isOpen && query.trim().length > 0 && filtered.length === 0 && onQuickAdd && (
+        <div className="absolute left-3 right-3 top-full mt-1.5 bg-surface-container-lowest border border-outline-variant rounded-xl shadow-xl z-20 p-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
+          <div className="text-body-sm text-on-surface-variant">
+            Barang <strong className="text-on-surface">&ldquo;{query.trim()}&rdquo;</strong> belum terdaftar di katalog lokal.
+          </div>
+          <button
+            type="button"
+            onClick={handleQuickAdd}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-on-primary text-label-md font-semibold shadow-sm hover:bg-primary/90 transition-colors shrink-0"
+          >
+            <span className="material-symbols-outlined text-[18px]">add_circle</span>
+            + Tambah Cepat &ldquo;{query.trim()}&rdquo; ke Inventori &amp; Keranjang
+          </button>
         </div>
       )}
     </div>
