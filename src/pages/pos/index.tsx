@@ -14,11 +14,21 @@ import TutupKasirModal from '../../components/pos/TutupKasirModal';
 import EditItemPriceModal from '../../components/pos/EditItemPriceModal';
 import OperatorOpnameDrawer from '../../components/pos/OperatorOpnameDrawer';
 import QuickAddProductModal from '../../components/pos/QuickAddProductModal';
+import PrinterSettingsModal from '../../components/pos/PrinterSettingsModal';
 import { processCheckout } from '../../services/posCheckoutService';
 import { getMemberFinancials, MemberFinancials } from '../../services/posCreditService';
 import { holdTransaction, getParkedSales } from '../../services/posParkedService';
 import { getPosSettings } from '../../services/posSettingsService';
 import { getActiveShift, CashierShift } from '../../services/cashierShiftService';
+import {
+  BluetoothConnectionStatus,
+  PosPrinterConfig,
+  getBluetoothConnectionStatus,
+  loadPrinterConfig,
+  subscribeBluetoothStatus,
+} from '../../services/posPrinterService';
+import { PosPrintableReceipt, printPosReceipt } from '../../utils/posReceiptPrinter';
+import { generateCompactRegisterSync } from '../../utils/receiptGenerator';
 import {
   ensureDailyOpnameAssignments,
   getOperatorDailyTasks,
@@ -119,7 +129,14 @@ export default function POSPage() {
     tutupKasir: false,
     opname: false,
     quickAdd: false,
+    printer: false,
   });
+  const [printerConfig, setPrinterConfig] = useState<PosPrinterConfig>(() =>
+    loadPrinterConfig(auth?.user?.id)
+  );
+  const [bluetoothStatus, setBluetoothStatus] = useState<BluetoothConnectionStatus>(() =>
+    getBluetoothConnectionStatus()
+  );
   const [quickAddInitialQuery, setQuickAddInitialQuery] = useState('');
   const [opnameTasks, setOpnameTasks] = useState<OperatorBlindTask[]>([]);
   const [isLoadingOpname, setIsLoadingOpname] = useState(false);
@@ -234,6 +251,7 @@ export default function POSPage() {
         }
 
         setCurrentCashier(cashierInfo);
+        setPrinterConfig(loadPrinterConfig(cashierInfo.id));
 
         const canLoadOpname =
           cashierInfo.role === 'admin' || cashierInfo.can_access_opname !== false;
@@ -296,6 +314,19 @@ export default function POSPage() {
 
     loadActivePosMembers();
   }, [loadProductCatalog, refreshParkedCount, showToast]);
+
+  const effectivePrinterUserId = currentCashier?.id || auth?.user?.id || null;
+
+  useEffect(() => {
+    setPrinterConfig(loadPrinterConfig(effectivePrinterUserId));
+  }, [effectivePrinterUserId]);
+
+  useEffect(() => {
+    setBluetoothStatus(getBluetoothConnectionStatus());
+    return subscribeBluetoothStatus((status) => {
+      setBluetoothStatus(status);
+    });
+  }, []);
 
   useEffect(() => {
     if (searchParams.get('view') === 'parked') {
@@ -520,6 +551,58 @@ export default function POSPage() {
        if (selectedMember?.id) {
          getMemberFinancials(selectedMember.id).then(setMemberFinancials).catch(() => {});
        }
+
+       if (printerConfig.autoPrint) {
+         const now = new Date();
+         const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+         const isExplicitBackdate =
+           Boolean(payload.transactionDate) && payload.transactionDate !== todayIso;
+         const totalPaid =
+           (payload.paidCash || 0) + (payload.paidDeposit || 0) + (payload.paidCredit || 0);
+         const receiptPayload: PosPrintableReceipt = {
+           saleNumber: res.saleNumber || generateCompactRegisterSync('POS'),
+           transactionDate: isExplicitBackdate ? payload.transactionDate : now,
+           cashierName: activeShift.cashier_name || currentCashier?.nama || 'Kasir POS',
+           memberName: selectedMember?.nama || null,
+           memberNrp: selectedMember?.nrp || null,
+           memberSatker: selectedMember?.satker || null,
+           items: cart.map((item) => ({
+             id: item.id,
+             name: item.name,
+             qty: item.qty,
+             unit: item.unit,
+             price: item.price,
+             subtotal: item.price * item.qty,
+           })),
+           subtotal,
+           discount,
+           discountPercentage: memberDiscountPercentage,
+           total,
+           paidCash: payload.paidCash,
+           paidDeposit: payload.paidDeposit,
+           paidCredit: payload.paidCredit,
+           changeAmount: Math.max(0, totalPaid - total),
+           profile: koperasiProfile || undefined,
+         };
+
+         void printPosReceipt(receiptPayload, printerConfig)
+           .then((printRes) => {
+             if (!printRes.ok) {
+               showToast(
+                 printRes.message ||
+                   'Cetak otomatis gagal. Periksa koneksi printer atau cetak dari struk.',
+                 'warning'
+               );
+             }
+           })
+           .catch((printErr) => {
+             console.warn('Auto-print struk gagal:', printErr);
+             showToast(
+               'Cetak otomatis gagal. Silakan cetak manual dari modal struk.',
+               'warning'
+             );
+           });
+       }
     } else {
        showToast(res.error || 'Checkout gagal', 'error');
     }
@@ -580,6 +663,9 @@ export default function POSPage() {
           }
           setModals(m => ({...m, camera: true}));
         }}
+        onOpenPrinter={() => setModals(m => ({ ...m, printer: true }))}
+        printerConfig={printerConfig}
+        bluetoothConnected={bluetoothStatus.connected}
         onReset={() => setCart([])}
         onHold={handleHoldTransaction}
         onOpenParked={() => setModals(m => ({...m, parked: true}))}
@@ -755,9 +841,11 @@ export default function POSPage() {
         payment={lastPayment}
         saleNumber={lastSaleNumber}
         memberName={selectedMember ? `${selectedMember.nama} (${selectedMember.nrp})` : undefined}
+        memberSatker={selectedMember?.satker}
         cashierName={activeShift?.cashier_name || currentCashier?.nama || 'Kasir POS'}
         profile={koperasiProfile}
         discountPercentage={memberDiscountPercentage}
+        printerConfig={printerConfig}
         onClose={() => {
           setModals(m => ({...m, receipt: false}));
           setCart([]);
@@ -765,6 +853,24 @@ export default function POSPage() {
           setLastSaleNumber(null);
           setTimeout(() => searchInputRef.current?.focus(), 100);
         }}
+      />
+
+      <PrinterSettingsModal
+        isOpen={modals.printer}
+        onClose={() => {
+          setModals(m => ({ ...m, printer: false }));
+          setTimeout(() => searchInputRef.current?.focus(), 100);
+        }}
+        userId={effectivePrinterUserId}
+        cashierName={
+          activeShift?.cashier_name ||
+          currentCashier?.nama ||
+          auth?.user?.full_name ||
+          'Kasir POS'
+        }
+        config={printerConfig}
+        onSave={(nextConfig) => setPrinterConfig(nextConfig)}
+        koperasiProfile={koperasiProfile}
       />
 
       <ParkedTransactionsModal

@@ -3,6 +3,14 @@ import { useFeedback } from '../../context/FeedbackContext';
 import { generateReceiptPdf, ReceiptItem, ReceiptPaymentInfo } from '../../utils/receiptPdfGenerator';
 import { getKoperasiProfile, KoperasiProfile, DEFAULT_KOPERASI_PROFILE } from '../../services/settingsService';
 import { getPosSettings } from '../../services/posSettingsService';
+import {
+  DEFAULT_POS_PRINTER_CONFIG,
+  type PosPrinterConfig,
+} from '../../services/posPrinterService';
+import {
+  printPosReceipt,
+  type PosPrintableReceipt,
+} from '../../utils/posReceiptPrinter';
 import { generateCompactRegisterSync } from '../../utils/receiptGenerator';
 
 interface ReceiptModalProps {
@@ -16,9 +24,11 @@ interface ReceiptModalProps {
   payment?: ReceiptPaymentInfo | null;
   saleNumber?: string | null;
   memberName?: string | null;
+  memberSatker?: string | null;
   cashierName?: string | null;
   profile?: KoperasiProfile | null;
   paperSize?: '58mm' | '80mm';
+  printerConfig?: PosPrinterConfig;
 }
 
 export default function ReceiptModal({
@@ -32,16 +42,23 @@ export default function ReceiptModal({
   payment,
   saleNumber,
   memberName,
+  memberSatker,
   cashierName = 'Kasir Utama',
   profile,
-  paperSize: initialPaperSize
+  paperSize: initialPaperSize,
+  printerConfig,
 }: ReceiptModalProps) {
   const { showToast } = useFeedback();
   const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(profile || DEFAULT_KOPERASI_PROFILE);
-  const [paperSize, setPaperSize] = useState<'58mm' | '80mm'>(initialPaperSize || '80mm');
+  const [paperSize, setPaperSize] = useState<'58mm' | '80mm'>(
+    printerConfig?.paperWidth || initialPaperSize || '80mm'
+  );
+  const [isPrinting, setIsPrinting] = useState(false);
 
   useEffect(() => {
-    if (initialPaperSize) {
+    if (printerConfig?.paperWidth) {
+      setPaperSize(printerConfig.paperWidth);
+    } else if (initialPaperSize) {
       setPaperSize(initialPaperSize);
     } else if (isOpen) {
       getPosSettings().then(settings => {
@@ -52,7 +69,7 @@ export default function ReceiptModal({
         console.warn('Gagal memuat setting kertas thermal:', err);
       });
     }
-  }, [isOpen, initialPaperSize]);
+  }, [isOpen, printerConfig?.paperWidth, initialPaperSize]);
 
   useEffect(() => {
     if (profile) {
@@ -82,8 +99,60 @@ export default function ReceiptModal({
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
   };
 
-  const handlePrint = () => {
-    window.print();
+  const handlePrint = async () => {
+    if (isPrinting) return;
+    setIsPrinting(true);
+    try {
+      const effectiveConfig: PosPrinterConfig = printerConfig
+        ? { ...printerConfig, paperWidth: paperSize }
+        : { ...DEFAULT_POS_PRINTER_CONFIG, mode: 'browser', paperWidth: paperSize };
+
+      const totalPaid =
+        (payment?.paidCash || 0) + (payment?.paidDeposit || 0) + (payment?.paidCredit || 0);
+      const printableReceipt: PosPrintableReceipt = {
+        saleNumber: currentSaleNumber,
+        transactionDate: new Date(),
+        cashierName: cashierName || 'Kasir Utama',
+        memberName: memberName || null,
+        memberSatker: memberSatker || null,
+        items: cart.map((item) => ({
+          name: item.name,
+          qty: item.qty,
+          unit: item.unit,
+          price: item.price,
+          subtotal: item.qty * item.price,
+        })),
+        subtotal,
+        discount,
+        discountPercentage: discount > 0 ? effectiveDiscountPct : 0,
+        total,
+        paidCash: payment?.paidCash,
+        paidDeposit: payment?.paidDeposit,
+        paidCredit: payment?.paidCredit,
+        changeAmount: payment ? Math.max(0, totalPaid - total) : undefined,
+        profile: koperasiProfile,
+      };
+
+      const res = await printPosReceipt(printableReceipt, effectiveConfig, {
+        fallbackToBrowser: effectiveConfig.mode === 'bluetooth',
+      });
+
+      if (!res.ok) {
+        showToast(res.message || 'Gagal mencetak struk.', 'error');
+      } else if (res.fallbackUsed) {
+        showToast(res.message, 'warning');
+      } else if (effectiveConfig.mode !== 'browser') {
+        showToast(res.message, 'success');
+      }
+    } catch (err) {
+      console.error('Gagal mencetak struk thermal:', err);
+      showToast(
+        err instanceof Error ? err.message : 'Gagal mencetak struk thermal.',
+        'error'
+      );
+    } finally {
+      setIsPrinting(false);
+    }
   };
 
   const handlePDF = () => {
@@ -162,6 +231,12 @@ export default function ReceiptModal({
                 <div className="flex justify-between">
                   <span>Anggota:</span>
                   <span className="text-primary font-medium">{memberName}</span>
+                </div>
+              )}
+              {memberName && memberSatker && (
+                <div className="flex justify-between">
+                  <span>Satker:</span>
+                  <span>{memberSatker}</span>
                 </div>
               )}
             </div>
@@ -251,9 +326,14 @@ export default function ReceiptModal({
         </div>
 
         <div className="p-4 bg-surface border-t border-outline-variant/30 flex flex-col gap-2 shrink-0 print:hidden">
-          <button className="w-full py-2.5 bg-primary text-surface-container-lowest rounded-lg font-title-sm flex items-center justify-center gap-2 hover:bg-primary-container transition-colors shadow-sm" onClick={handlePrint}>
+          <button
+            type="button"
+            disabled={isPrinting}
+            className="w-full py-2.5 bg-primary text-surface-container-lowest rounded-lg font-title-sm flex items-center justify-center gap-2 hover:bg-primary-container disabled:opacity-60 transition-colors shadow-sm"
+            onClick={handlePrint}
+          >
             <span className="material-symbols-outlined text-[18px]">print</span>
-            <span>Direct Thermal Print (${paperSize})</span>
+            <span>{isPrinting ? 'Mencetak...' : `Direct Thermal Print (${paperSize})`}</span>
           </button>
           <div className="grid grid-cols-2 gap-2">
             <button className="py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-title-sm text-[13px] flex items-center justify-center gap-1.5 transition-colors" onClick={handleWA}>

@@ -1,13 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ClipboardCheck, LayoutDashboard } from 'lucide-react';
+import { ClipboardCheck, LayoutDashboard, Printer } from 'lucide-react';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { CashierShift } from '../../services/cashierShiftService';
+import type { PosPrinterConfig } from '../../services/posPrinterService';
 
 interface POSHeaderProps {
   onOpenQty?: () => void;
   onOpenReceipt?: () => void;
   onOpenCamera?: () => void;
+  onOpenPrinter?: () => void;
+  printerConfig?: PosPrinterConfig;
+  bluetoothConnected?: boolean;
   onReset?: () => void;
   onHold?: () => void;
   onOpenParked?: () => void;
@@ -23,6 +27,9 @@ export default function POSHeader({
   onOpenQty,
   onOpenReceipt,
   onOpenCamera,
+  onOpenPrinter,
+  printerConfig,
+  bluetoothConnected = false,
   onReset,
   onHold,
   onOpenParked,
@@ -39,6 +46,18 @@ export default function POSHeader({
   const loadingRole = Boolean(auth?.loading);
   const kasirName = auth?.user?.full_name || 'Kasir POS';
   const navigate = useNavigate();
+
+  const activePrinterMode = printerConfig?.mode ?? 'browser';
+  const activePrinterPaper = printerConfig?.paperWidth ?? '58mm';
+  const isPrinterReady = activePrinterMode !== 'bluetooth' || Boolean(bluetoothConnected);
+  const printerBadgeLabel =
+    activePrinterMode === 'bluetooth'
+      ? bluetoothConnected
+        ? `BT: ${printerConfig?.bluetoothDeviceName || 'Terhubung'}`
+        : 'BT: Putus'
+      : activePrinterMode === 'rawbt'
+        ? `RawBT ${activePrinterPaper}`
+        : `Printer: ${activePrinterPaper}`;
 
   useEffect(() => {
     const timer = setInterval(() => setTime(new Date()), 1000);
@@ -196,6 +215,21 @@ export default function POSHeader({
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onOpenPrinter}
+              title={`Pengaturan Printer Kasir (${printerBadgeLabel})`}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container-lowest/15 hover:bg-surface-container-lowest/25 border border-surface-container-lowest/20 text-surface-container-lowest text-label-sm font-label-sm font-semibold transition active:scale-95 shadow-sm cursor-pointer"
+            >
+              <span
+                className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                  isPrinterReady ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              <Printer className="w-3.5 h-3.5 shrink-0" />
+              <span className="max-w-[120px] truncate">{printerBadgeLabel}</span>
+            </button>
 
             <button
               className="p-1 rounded text-on-primary-container hover:text-surface-container-lowest hover:bg-surface-container-lowest/10 transition-colors"

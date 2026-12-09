@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useContext } from 'react';
 import {
   Receipt,
   Printer,
@@ -21,6 +21,17 @@ import {
   type KoperasiProfile,
 } from '../../services/settingsService';
 import { getPosSettings } from '../../services/posSettingsService';
+import { useOptionalAuth } from '../../contexts/AuthContext';
+import FeedbackContext from '../../context/FeedbackContext';
+import {
+  getPrinterStorageKey,
+  loadPrinterConfig,
+  type PosPrinterConfig,
+} from '../../services/posPrinterService';
+import {
+  printPosReceipt,
+  type PosPrintableReceipt,
+} from '../../utils/posReceiptPrinter';
 
 interface SaleReceiptModalProps {
   isOpen: boolean;
@@ -281,11 +292,19 @@ export default function SaleReceiptModal({
   onClose,
   profile,
 }: SaleReceiptModalProps) {
+  const auth = useOptionalAuth();
+  const feedback = useContext(FeedbackContext);
   const [detail, setDetail] = useState<SaleReceiptDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'detail' | 'preview'>('detail');
-  const [paperSize, setPaperSize] = useState<'58mm' | '80mm'>('80mm');
+  const [localPrinterConfig, setLocalPrinterConfig] = useState<PosPrinterConfig>(() =>
+    loadPrinterConfig(auth?.user?.id)
+  );
+  const [paperSize, setPaperSize] = useState<'58mm' | '80mm'>(
+    () => loadPrinterConfig(auth?.user?.id).paperWidth
+  );
+  const [isPrinting, setIsPrinting] = useState(false);
   const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(
     profile || DEFAULT_KOPERASI_PROFILE
   );
@@ -317,6 +336,23 @@ export default function SaleReceiptModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    const loaded = loadPrinterConfig(auth?.user?.id);
+    setLocalPrinterConfig(loaded);
+
+    let hasSavedLocalConfig = false;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        hasSavedLocalConfig = Boolean(localStorage.getItem(getPrinterStorageKey(auth?.user?.id)));
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setPaperSize(loaded.paperWidth);
+    if (hasSavedLocalConfig) {
+      return;
+    }
+
     getPosSettings()
       .then((settings) => {
         if (settings?.receipt_paper_size) {
@@ -324,7 +360,7 @@ export default function SaleReceiptModal({
         }
       })
       .catch(() => {});
-  }, [isOpen]);
+  }, [isOpen, auth?.user?.id]);
 
   useEffect(() => {
     if (profile) {
@@ -351,11 +387,6 @@ export default function SaleReceiptModal({
 
   if (!isOpen) return null;
 
-  const handlePrintThermal = () => {
-    if (!detail) return;
-    window.print();
-  };
-
   const waktuSource = detail?.completed_at || detail?.created_at || null;
   const txDateYmd =
     String(detail?.transaction_date || '').match(/^(\d{4}-\d{2}-\d{2})/)?.[1] || '';
@@ -369,6 +400,71 @@ export default function SaleReceiptModal({
       })()
     : '';
   const isBackdated = Boolean(txDateYmd && createdLocalYmd && txDateYmd !== createdLocalYmd);
+
+  const handlePrintThermal = async () => {
+    if (!detail || isPrinting) return;
+    setIsPrinting(true);
+    try {
+      const activeConfig: PosPrinterConfig = {
+        ...localPrinterConfig,
+        paperWidth: paperSize,
+      };
+      const effectiveDiscountPct =
+        detail.subtotal > 0 && detail.discount > 0
+          ? Math.round((detail.discount / detail.subtotal) * 100)
+          : 0;
+
+      const printableReceipt: PosPrintableReceipt = {
+        saleNumber: detail.sale_number,
+        transactionDate:
+          detail.transaction_date || detail.completed_at || detail.created_at || undefined,
+        createdAt: isBackdated
+          ? undefined
+          : detail.completed_at || detail.created_at || undefined,
+        cashierName: detail.cashier_name || 'Kasir Utama',
+        memberName: detail.member?.nama || null,
+        memberNrp: detail.member?.nrp || null,
+        memberSatker: detail.member?.satker || null,
+        items: detail.items.map((item) => ({
+          id: item.id,
+          name: item.product_name,
+          qty: item.qty,
+          unit: item.unit || undefined,
+          price: item.unit_price,
+          subtotal: item.subtotal,
+        })),
+        subtotal: detail.subtotal,
+        discount: detail.discount,
+        discountPercentage: effectiveDiscountPct,
+        total: detail.total_amount,
+        paidCash: detail.paid_cash,
+        paidDeposit: detail.paid_deposit,
+        paidCredit: detail.paid_credit,
+        changeAmount: detail.change_amount,
+        profile: koperasiProfile,
+      };
+
+      const res = await printPosReceipt(printableReceipt, activeConfig, {
+        fallbackToBrowser: activeConfig.mode === 'bluetooth',
+      });
+
+      if (!res.ok) {
+        feedback?.showToast(
+          res.message || 'Gagal mencetak via printer lokal, beralih ke dialog cetak browser.',
+          'warning'
+        );
+        window.print();
+      } else if (res.fallbackUsed) {
+        feedback?.showToast(res.message, 'warning');
+      } else if (activeConfig.mode !== 'browser') {
+        feedback?.showToast(res.message, 'success');
+      }
+    } catch {
+      window.print();
+    } finally {
+      setIsPrinting(false);
+    }
+  };
 
   return (
     <div
@@ -704,11 +800,13 @@ export default function SaleReceiptModal({
           <button
             type="button"
             onClick={handlePrintThermal}
-            disabled={loading || Boolean(error) || !detail}
+            disabled={loading || Boolean(error) || !detail || isPrinting}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0B7A70] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold transition shadow-sm cursor-pointer"
           >
             <Printer className="w-4 h-4" />
-            <span>Cetak Ulang Struk Thermal ({paperSize})</span>
+            <span>
+              {isPrinting ? 'Mencetak...' : `Cetak Ulang Struk Thermal (${paperSize})`}
+            </span>
           </button>
         </div>
       </div>
