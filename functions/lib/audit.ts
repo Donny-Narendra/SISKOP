@@ -53,63 +53,14 @@ function serializeAuditPayload(value: unknown): string | null {
 }
 
 /**
- * Writes an entry into `audit_logs` only if `cooperative_settings.audit_logging_enabled` is 1.
- * If audit logging is suspended (0), the write is skipped safely.
+ * Bypassed at code level (0 SELECT & 0 INSERT queries to D1).
+ * Kept as a no-op with the original signature for backward compatibility across callers.
  */
 export async function writeAuditLog(
-  db: D1Database,
-  params: WriteAuditLogParams
+  _db: D1Database,
+  _params: WriteAuditLogParams
 ): Promise<WriteAuditLogResult> {
-  const settingRow = await db
-    .prepare('SELECT audit_logging_enabled FROM cooperative_settings LIMIT 1')
-    .first<{ audit_logging_enabled: number }>();
-
-  if (settingRow && Number(settingRow.audit_logging_enabled) === 0) {
-    return { written: false };
-  }
-
-  const id = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
-  const recordId = params.recordId ?? null;
-  const entityName = params.entityName ?? params.tableName;
-  const entityId = params.entityId ?? recordId;
-
-  await db
-    .prepare(
-      `INSERT INTO audit_logs (
-         id,
-         user_id,
-         user_email,
-         table_name,
-         record_id,
-         entity_name,
-         entity_id,
-         action,
-         old_data,
-         new_data,
-         performer_name,
-         notes,
-         created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      id,
-      params.userId ?? null,
-      params.userEmail ?? null,
-      params.tableName,
-      recordId,
-      entityName,
-      entityId,
-      params.action,
-      serializeAuditPayload(params.oldData),
-      serializeAuditPayload(params.newData),
-      params.performerName ?? null,
-      params.notes ?? null,
-      createdAt
-    )
-    .run();
-
-  return { written: true, id };
+  return { written: false };
 }
 
 export type AuditEnv = Env;

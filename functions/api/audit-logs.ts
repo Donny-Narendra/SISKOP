@@ -155,7 +155,6 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   const denied = requireAdmin(context);
   if (denied) return denied;
 
-  const actor = context.data.user!;
   const { env } = context;
 
   const countRow = await env.DB.prepare('SELECT COUNT(*) AS total FROM audit_logs').first<{
@@ -163,47 +162,14 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }>();
   const deletedCount = Number(countRow?.total ?? 0);
 
-  const markerId = crypto.randomUUID();
-  const nowIso = new Date().toISOString();
-
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM audit_logs'),
-    env.DB.prepare(
-      `INSERT INTO audit_logs (
-         id,
-         user_id,
-         user_email,
-         table_name,
-         record_id,
-         entity_name,
-         entity_id,
-         action,
-         old_data,
-         new_data,
-         performer_name,
-         notes,
-         created_at
-       ) VALUES (?, ?, ?, 'audit_logs', ?, 'audit_logs', ?, 'CLEAR', ?, ?, ?, ?, ?)`
-    ).bind(
-      markerId,
-      actor.id,
-      actor.email,
-      markerId,
-      markerId,
-      JSON.stringify({ deleted_count: deletedCount }),
-      JSON.stringify({ remaining_count: 1 }),
-      actor.full_name,
-      'Pembersihan seluruh riwayat audit_logs oleh admin',
-      nowIso
-    ),
-  ]);
+  // Bypassed at code level: do not insert a new 'CLEAR' marker row into audit_logs
+  await env.DB.prepare('DELETE FROM audit_logs').run();
 
   return jsonResponse(
     {
       success: true,
       deletedCount,
-      remainingCount: 1,
-      markerId,
+      remainingCount: 0,
     },
     200
   );

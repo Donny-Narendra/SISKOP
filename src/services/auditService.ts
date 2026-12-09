@@ -230,7 +230,7 @@ export async function clearAllAuditLogs(
   return {
     success: typeof res.success === 'boolean' ? res.success : true,
     deletedCount: Number(res.deletedCount ?? 0),
-    remainingCount: Number(res.remainingCount ?? 1),
+    remainingCount: Number(res.remainingCount ?? 0),
   };
 }
 

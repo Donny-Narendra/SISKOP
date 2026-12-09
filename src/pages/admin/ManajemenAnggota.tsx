@@ -10,7 +10,6 @@ import {
   syncInitialSavingsBalances,
 } from '../../services/memberService';
 import { getActiveLoanTypes, syncInitialLoanBalances } from '../../services/loanService';
-import { isAuditLoggingEnabled } from '../../services/auditService';
 import {
   exportDataAnggotaExcel,
   exportDataAkhirSimpananExcel,
@@ -416,15 +415,14 @@ export default function ManajemenAnggota({
   async function loadData() {
     try {
       setLoading(true);
-      const [data, rates, loanTypes, rateConfig, auditEnabled] = await Promise.all([
+      const [data, rates, loanTypes, rateConfig] = await Promise.all([
         fetchAllAnggotaPaged(),
         initialActivePokokRate !== undefined ? Promise.resolve(null) : getActiveSavingsRateTiers().catch(() => null),
         getActiveLoanTypes().catch(() => []),
         loadSavingsRateConfig(true).catch(() => null),
-        isAuditLoggingEnabled(true).catch(() => true),
       ]);
       setAnggotaList(data);
-      setIsAuditLoggingEnabledState(auditEnabled);
+      setIsAuditLoggingEnabledState(initialAuditLoggingEnabled);
       setMemberLebaranRateMap(buildMemberLebaranRateMap(data, rateConfig));
       if (rates && (rates['POKOK'] || rates['SP'])) {
         setActivePokokRate(rates['POKOK'] || rates['SP']);

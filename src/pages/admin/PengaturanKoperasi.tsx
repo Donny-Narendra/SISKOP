@@ -338,7 +338,6 @@ export default function PengaturanKoperasi({
     loadRateTiers();
     loadLoanSettings();
     loadOpnameQuotaSettings();
-    loadAuditOverview();
   }, []);
 
   const loadAuditOverview = async () => {
@@ -459,7 +458,9 @@ export default function PengaturanKoperasi({
       setIsClearAuditModalOpen(false);
       setClearAuditPhraseInput('');
       showToast(
-        `Berhasil membersihkan ${clearRes.deletedCount.toLocaleString('id-ID')} baris audit logs. 1 baris penanda pembersihan tercatat untuk akuntabilitas.`,
+        clearRes.remainingCount > 0
+          ? `Berhasil membersihkan ${clearRes.deletedCount.toLocaleString('id-ID')} baris audit logs. ${clearRes.remainingCount} baris penanda tercatat.`
+          : `Berhasil membersihkan ${clearRes.deletedCount.toLocaleString('id-ID')} baris audit logs (0 baris tersisa).`,
         'success'
       );
       await loadAuditOverview();
@@ -1934,6 +1935,17 @@ export default function PengaturanKoperasi({
             </div>
 
             <div className="p-6 space-y-5">
+              <div
+                data-testid="audit-code-bypass-banner"
+                className="p-3.5 bg-slate-100 border border-slate-300 rounded-xl text-xs text-slate-800 flex items-start gap-2.5"
+              >
+                <PauseCircle className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <strong className="font-bold">Bypass Level Kode Aktif (0 Query &amp; 0 Row Writes):</strong>{' '}
+                  Pencatatan ke tabel <code className="font-mono font-semibold">audit_logs</code> dinonaktifkan langsung di level kode backend (<code className="font-mono font-semibold">writeAuditLog</code> no-op). Klik ikon muat ulang di bawah bila ingin memeriksa sisa data secara manual.
+                </div>
+              </div>
+
               {!auditLoggingEnabled && (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
                   <PauseCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
