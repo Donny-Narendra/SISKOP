@@ -182,6 +182,7 @@ interface NormalizedProductInput {
   sku: string;
   name: string;
   category_id?: string | null;
+  category_name?: string | null;
   unit: string;
   buy_price: number;
   sell_price: number;
@@ -275,7 +276,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
   }
 
-  // Batch upsert mode (Excel catalog import)
+  // Batch upsert mode (Excel catalog import) — Direct-to-products only (zero audit_logs & zero stock_movements)
   if (Array.isArray(body.products)) {
     const rawList = body.products as unknown[];
     const uniqueMap = new Map<string, NormalizedProductInput>();
@@ -304,10 +305,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       const is_active =
         item.is_active === false || item.is_active === 0 ? 0 : 1;
 
-      const hasCategoryField =
+      const hasCategoryIdField =
         item.category_id !== undefined &&
         item.category_id !== null &&
         String(item.category_id).trim() !== '';
+
+      const rawCategoryName = String(
+        item.kategori ?? item.category ?? item.category_name ?? ''
+      ).trim();
 
       const normalized: NormalizedProductInput = {
         sku,
@@ -319,8 +324,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         min_stock_alert,
         is_active,
       };
-      if (hasCategoryField) {
+      if (hasCategoryIdField) {
         normalized.category_id = String(item.category_id).trim();
+      } else if (rawCategoryName) {
+        normalized.category_name = rawCategoryName;
       }
 
       uniqueMap.set(key, normalized);
@@ -331,155 +338,105 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       return jsonResponse({ error: 'Tidak ada produk valid untuk diimpor.' }, 400);
     }
 
-    const existingRows = await env.DB.prepare('SELECT id, sku FROM products').all<{
-      id: string;
-      sku: string;
-    }>();
-    const existingBySkuLower = new Map<string, { id: string; sku: string }>();
-    for (const row of existingRows.results ?? []) {
-      existingBySkuLower.set(String(row.sku).trim().toLowerCase(), row);
-    }
-
-    const statements: D1PreparedStatement[] = [];
-    let insertedCount = 0;
-    let updatedCount = 0;
-
+    // Anti-N+1 category resolution: 1 SELECT + 1 batched INSERT only for missing unique categories
+    const neededCategoryNames = new Map<string, string>();
     for (const item of items) {
-      const existing = existingBySkuLower.get(item.sku.toLowerCase());
-      if (existing) {
-        updatedCount += 1;
-        if (item.category_id !== undefined) {
-          statements.push(
-            env.DB.prepare(
-              `UPDATE products
-               SET sku = ?, name = ?, category_id = ?, unit = ?, buy_price = ?, sell_price = ?,
-                   stock = ?, min_stock_alert = ?, is_active = ?, updated_at = ?
-               WHERE id = ?
-                 AND (
-                   COALESCE(sku, '') != COALESCE(?, '')
-                   OR COALESCE(name, '') != COALESCE(?, '')
-                   OR COALESCE(category_id, '') != COALESCE(?, '')
-                   OR COALESCE(unit, '') != COALESCE(?, '')
-                   OR COALESCE(buy_price, 0) != ?
-                   OR COALESCE(sell_price, 0) != ?
-                   OR COALESCE(stock, 0) != ?
-                   OR COALESCE(min_stock_alert, 0) != ?
-                   OR COALESCE(is_active, 1) != ?
-                 )`
-            ).bind(
-              item.sku,
-              item.name,
-              item.category_id,
-              item.unit,
-              item.buy_price,
-              item.sell_price,
-              item.stock,
-              item.min_stock_alert,
-              item.is_active,
-              nowIso,
-              existing.id,
-              item.sku,
-              item.name,
-              item.category_id,
-              item.unit,
-              item.buy_price,
-              item.sell_price,
-              item.stock,
-              item.min_stock_alert,
-              item.is_active
-            )
-          );
-        } else {
-          // Preserve existing category_id when Excel row leaves category_id unspecified
-          statements.push(
-            env.DB.prepare(
-              `UPDATE products
-               SET sku = ?, name = ?, unit = ?, buy_price = ?, sell_price = ?,
-                   stock = ?, min_stock_alert = ?, is_active = ?, updated_at = ?
-               WHERE id = ?
-                 AND (
-                   COALESCE(sku, '') != COALESCE(?, '')
-                   OR COALESCE(name, '') != COALESCE(?, '')
-                   OR COALESCE(unit, '') != COALESCE(?, '')
-                   OR COALESCE(buy_price, 0) != ?
-                   OR COALESCE(sell_price, 0) != ?
-                   OR COALESCE(stock, 0) != ?
-                   OR COALESCE(min_stock_alert, 0) != ?
-                   OR COALESCE(is_active, 1) != ?
-                 )`
-            ).bind(
-              item.sku,
-              item.name,
-              item.unit,
-              item.buy_price,
-              item.sell_price,
-              item.stock,
-              item.min_stock_alert,
-              item.is_active,
-              nowIso,
-              existing.id,
-              item.sku,
-              item.name,
-              item.unit,
-              item.buy_price,
-              item.sell_price,
-              item.stock,
-              item.min_stock_alert,
-              item.is_active
-            )
-          );
+      if (!item.category_id && item.category_name) {
+        const lowerKey = item.category_name.toLowerCase();
+        if (!neededCategoryNames.has(lowerKey)) {
+          neededCategoryNames.set(lowerKey, item.category_name);
         }
-      } else {
-        insertedCount += 1;
-        const newId = crypto.randomUUID();
-        statements.push(
-          env.DB.prepare(
-            `INSERT INTO products (
-               id, sku, name, category_id, unit, buy_price, sell_price,
-               stock, min_stock_alert, is_active, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            newId,
-            item.sku,
-            item.name,
-            item.category_id ?? null,
-            item.unit,
-            item.buy_price,
-            item.sell_price,
-            item.stock,
-            item.min_stock_alert,
-            item.is_active,
-            nowIso,
-            nowIso
-          )
-        );
       }
     }
 
-    await executeChunkedBatch(env.DB, statements);
+    if (neededCategoryNames.size > 0) {
+      const existingCatsRes = await env.DB.prepare(
+        'SELECT id, LOWER(TRIM(name)) AS key FROM product_categories'
+      ).all<{ id: string; key: string }>();
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'products',
-      recordId: 'BATCH_UPSERT',
-      action: 'BATCH_UPSERT',
-      newData: {
-        totalCount: items.length,
-        insertedCount,
-        updatedCount,
-        duplicateMergedCount,
-      },
-      notes: `Impor batch katalog produk: ${insertedCount} baru, ${updatedCount} diperbarui`,
-    });
+      const categoryIdByKey = new Map<string, string>();
+      for (const row of existingCatsRes.results ?? []) {
+        if (row.key) {
+          categoryIdByKey.set(String(row.key), String(row.id));
+        }
+      }
+
+      const newCatStmts: D1PreparedStatement[] = [];
+      for (const [lowerKey, displayName] of neededCategoryNames.entries()) {
+        if (!categoryIdByKey.has(lowerKey)) {
+          const newCatId = crypto.randomUUID();
+          categoryIdByKey.set(lowerKey, newCatId);
+          newCatStmts.push(
+            env.DB.prepare(
+              'INSERT OR IGNORE INTO product_categories (id, name, created_at) VALUES (?, ?, ?)'
+            ).bind(newCatId, displayName, nowIso)
+          );
+        }
+      }
+
+      if (newCatStmts.length > 0) {
+        await executeChunkedBatch(env.DB, newCatStmts, 50);
+      }
+
+      for (const item of items) {
+        if (!item.category_id && item.category_name) {
+          item.category_id = categoryIdByKey.get(item.category_name.toLowerCase()) ?? null;
+        }
+      }
+    }
+
+    // True Upsert with dirty-check WHERE clause: 0 SELECT on products, 0 writes for unchanged rows
+    const upsertSql = `INSERT INTO products (
+         id, sku, name, category_id, unit, buy_price, sell_price,
+         stock, min_stock_alert, is_active, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(sku) DO UPDATE SET
+         name = excluded.name,
+         category_id = COALESCE(excluded.category_id, products.category_id),
+         unit = excluded.unit,
+         buy_price = excluded.buy_price,
+         sell_price = excluded.sell_price,
+         stock = excluded.stock,
+         min_stock_alert = excluded.min_stock_alert,
+         is_active = excluded.is_active,
+         updated_at = excluded.updated_at
+       WHERE products.name != excluded.name
+         OR COALESCE(products.category_id, '') != COALESCE(COALESCE(excluded.category_id, products.category_id), '')
+         OR COALESCE(products.unit, '') != COALESCE(excluded.unit, '')
+         OR products.buy_price != excluded.buy_price
+         OR products.sell_price != excluded.sell_price
+         OR products.stock != excluded.stock
+         OR products.min_stock_alert != excluded.min_stock_alert
+         OR products.is_active != excluded.is_active`;
+
+    const statements: D1PreparedStatement[] = items.map((item) =>
+      env.DB.prepare(upsertSql).bind(
+        crypto.randomUUID(),
+        item.sku,
+        item.name,
+        item.category_id ?? null,
+        item.unit,
+        item.buy_price,
+        item.sell_price,
+        item.stock,
+        item.min_stock_alert,
+        item.is_active,
+        nowIso,
+        nowIso
+      )
+    );
+
+    const results = await executeChunkedBatch(env.DB, statements, 50);
+    const writtenCount = results.reduce(
+      (sum, r) => sum + Number(r.meta?.changes ?? 0),
+      0
+    );
 
     return jsonResponse(
       {
         success: true,
         totalCount: items.length,
-        insertedCount,
-        updatedCount,
+        writtenCount,
         duplicateMergedCount,
       },
       201
