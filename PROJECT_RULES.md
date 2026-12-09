@@ -313,7 +313,7 @@ Before "Done"    → Empirical proof captured
 
 ## Cloudflare D1 & Edge Resource Efficiency Rules
 
-Every backend endpoint (`functions/`), frontend data-fetching/polling layer (`src/`), and SQL migration (`migrations/`) MUST obey these 5 permanent Cloudflare D1 quota protection rules:
+Every backend endpoint (`functions/`), frontend data-fetching/polling layer (`src/`), and SQL migration (`migrations/`) MUST obey these 6 permanent Cloudflare D1 quota protection rules:
 
 1. **Zero Periodic Writes**:
    - Session heartbeat and auth middleware endpoints (`/api/auth/heartbeat`, `/api/auth/me`, `_middleware.ts`) MUST be 100% read-only (`SELECT` only). Never execute `UPDATE` (e.g., `last_seen_at`, `last_heartbeat_at`) on polling or regular requests.
@@ -334,6 +334,8 @@ Every backend endpoint (`functions/`), frontend data-fetching/polling layer (`sr
    - Index high-frequency date-range filter columns (`created_at`, `transaction_date`, `period_year, period_month`), foreign keys/reference IDs used in `JOIN`s, and unique lookup keys.
    - Avoid redundant indexes on `UNIQUE` columns (SQLite already creates an autoindex) and avoid low-cardinality 2–3 value indexes (`is_active`, `direction`, `source_type`) on high-write tables to prevent index write amplification.
    - Keep D1 binding names consistent (`DB` in `wrangler.toml`) and ALWAYS use `--local` for local dev and migration testing (`npx wrangler d1 migrations apply siskop-db --local`). Never run `--remote` without explicit user approval.
+6. **Bulk Import Standard (`cloudflare-d1-bulk-import`):**
+   - Every existing and future `.xlsx`/`.csv`/batch import feature MUST follow `.agents/skills/cloudflare-d1-bulk-import/SKILL.md` (Zero per-row `audit_logs`; zero `stock_movements` for Master Data imports; `ON CONFLICT(...) DO UPDATE ... WHERE ...`; client-side key deduplication + sequential 250–300 row chunking with progress bar; in-memory lookup deduplication + backend `env.DB.batch()` per 50–80 statements).
 
 ---
 
