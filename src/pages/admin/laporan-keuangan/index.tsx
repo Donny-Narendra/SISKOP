@@ -91,6 +91,9 @@ export interface CashFlowData {
     periodMonth: number;
     cutoffDate: string;
   } | null;
+  balanceSource?: 'FISCAL_MONTHLY_SUMMARY' | 'LIVE_SCAN';
+  openingBalanceSourceLabel?: string | null;
+  recalculatedFromMonth?: number | null;
   inflowTotal: number;
   outflowTotal: number;
   netCashflow: number;
@@ -867,6 +870,9 @@ export interface FinancialReportApiResponse {
     periodMonth: number;
     cutoffDate: string;
   } | null;
+  balanceSource?: 'FISCAL_MONTHLY_SUMMARY' | 'LIVE_SCAN';
+  openingBalanceSourceLabel?: string | null;
+  recalculatedFromMonth?: number | null;
   totalCashIn: number;
   totalCashOut: number;
   inflowTotal: number;
@@ -959,6 +965,88 @@ export async function fetchApprovedMonthlyClosingForPriorMonth(
   } catch {
     return null;
   }
+}
+
+export interface FiscalMonthOption {
+  month: number;
+  label: string;
+  startDate: string;
+  endDate: string;
+}
+
+/**
+ * Computes exact UTC-safe `YYYY-MM-01` .. `YYYY-MM-{lastDay}` bounds for a fiscal month.
+ */
+export function getFiscalMonthDateRange(
+  fiscalYear: number,
+  month: number
+): { startDate: string; endDate: string } {
+  const safeYear = Math.trunc(Number(fiscalYear)) || new Date().getFullYear();
+  const safeMonth = Math.min(12, Math.max(1, Math.trunc(Number(month)) || 1));
+  const mm = String(safeMonth).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(safeYear, safeMonth, 0)).getUTCDate();
+  const dd = String(lastDay).padStart(2, '0');
+  return {
+    startDate: `${safeYear}-${mm}-01`,
+    endDate: `${safeYear}-${mm}-${dd}`,
+  };
+}
+
+/**
+ * Returns `'1'..'12'` only when `startDate..endDate` matches a complete month of `fiscalYear`.
+ */
+export function resolveSelectedFiscalMonth(
+  startDate: string,
+  endDate: string,
+  fiscalYear: number
+): string {
+  const normStart = String(startDate || '').slice(0, 10);
+  const normEnd = String(endDate || '').slice(0, 10);
+  const match = /^(\d{4})-(\d{2})-01$/.exec(normStart);
+  if (!match) return '';
+
+  const startYear = Number(match[1]);
+  const month = Number(match[2]);
+  if (startYear !== fiscalYear || month < 1 || month > 12) return '';
+
+  const expected = getFiscalMonthDateRange(fiscalYear, month);
+  return normStart === expected.startDate && normEnd === expected.endDate ? String(month) : '';
+}
+
+/**
+ * Builds selectable month options (`Januari`..`currentMonth` for the running fiscal year,
+ * or all 12 months for past closed years) with formatted Indonesian labels.
+ */
+export function buildFiscalMonthOptions(
+  fiscalYear: number,
+  referenceDate: Date = new Date()
+): FiscalMonthOption[] {
+  const safeYear = Math.trunc(Number(fiscalYear));
+  if (!Number.isFinite(safeYear) || safeYear <= 0) return [];
+
+  const currentYear = referenceDate.getFullYear();
+  const currentMonth = referenceDate.getMonth() + 1;
+
+  let maxMonth = 0;
+  if (safeYear < currentYear) {
+    maxMonth = 12;
+  } else if (safeYear === currentYear) {
+    maxMonth = Math.min(12, Math.max(1, currentMonth));
+  } else {
+    return [];
+  }
+
+  const options: FiscalMonthOption[] = [];
+  for (let m = 1; m <= maxMonth; m++) {
+    const range = getFiscalMonthDateRange(safeYear, m);
+    options.push({
+      month: m,
+      label: `${getMonthNameId(m)} ${safeYear}`,
+      startDate: range.startDate,
+      endDate: range.endDate,
+    });
+  }
+  return options;
 }
 
 export function computeOutstandingLoanReceivableAsOf(
@@ -2055,17 +2143,37 @@ function LaporanKeuanganContent({
       ? (filteredShuTotalProfit / filteredShuTotalOmzet) * 100
       : 0;
 
+  const fiscalMonthOptions = useMemo(
+    () => buildFiscalMonthOptions(filteredFiscalYear),
+    [filteredFiscalYear]
+  );
+
+  const selectedFiscalMonth = useMemo(
+    () => resolveSelectedFiscalMonth(startDate, endDate, filteredFiscalYear),
+    [startDate, endDate, filteredFiscalYear]
+  );
+
   // Quick preset handlers
-  const applyPreset = (preset: 'today' | 'thisMonth' | 'year2026') => {
-    const d = new Date();
+  const applyPreset = (preset: 'today' | 'fiscalYear') => {
     if (preset === 'today') {
-      setStartDate(todayStr); setEndDate(todayStr);
-    } else if (preset === 'thisMonth') {
-      setStartDate(getLocalDateString(new Date(d.getFullYear(), d.getMonth(), 1)));
+      setStartDate(todayStr);
       setEndDate(todayStr);
     } else {
-      setStartDate('2026-01-01'); setEndDate('2026-12-31');
+      setStartDate(`${filteredFiscalYear}-01-01`);
+      setEndDate(`${filteredFiscalYear}-12-31`);
     }
+  };
+
+  const handleFiscalMonthChange = (monthValue: string) => {
+    if (!monthValue) return;
+    const monthNum = Number(monthValue);
+    if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > 12) return;
+    const { startDate: nextStart, endDate: nextEnd } = getFiscalMonthDateRange(
+      filteredFiscalYear,
+      monthNum
+    );
+    setStartDate(nextStart);
+    setEndDate(nextEnd);
   };
 
   const balancedNeraca: BalancedNeracaSummary = {
@@ -2295,16 +2403,41 @@ function LaporanKeuanganContent({
               />
             </div>
             {/* Quick Presets */}
-            <div className="flex items-center gap-1.5 pb-0.5">
-              {[['today', 'Hari Ini'], ['thisMonth', 'Bulan Ini'], ['year2026', 'Tahun 2026']].map(([p, l]) => (
-                <button
-                  key={p}
-                  onClick={() => applyPreset(p as any)}
-                  className="px-3 py-1.5 rounded-full text-[12px] font-semibold border border-outline-variant/40 text-on-surface-variant hover:bg-secondary/10 hover:text-secondary hover:border-secondary/40 transition-colors"
-                >
-                  {l}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+              <button
+                type="button"
+                data-testid="quick-preset-today"
+                onClick={() => applyPreset('today')}
+                className="px-3 py-1.5 rounded-full text-[12px] font-semibold border border-outline-variant/40 text-on-surface-variant hover:bg-secondary/10 hover:text-secondary hover:border-secondary/40 transition-colors"
+              >
+                Hari Ini
+              </button>
+              <select
+                data-testid="fiscal-month-select"
+                aria-label="Pilih Bulan Tahun Fiskal"
+                value={selectedFiscalMonth}
+                onChange={(e) => handleFiscalMonthChange(e.target.value)}
+                className={`px-3 py-1.5 rounded-full text-[12px] font-semibold border transition-colors focus:outline-none focus:border-secondary focus:ring-2 focus:ring-secondary/20 ${
+                  selectedFiscalMonth
+                    ? 'border-secondary/60 bg-secondary/10 text-secondary'
+                    : 'border-outline-variant/40 bg-white text-on-surface-variant hover:border-secondary/40'
+                }`}
+              >
+                <option value="">Pilih Bulan...</option>
+                {fiscalMonthOptions.map((opt) => (
+                  <option key={opt.month} value={String(opt.month)}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="quick-preset-fiscal-year"
+                onClick={() => applyPreset('fiscalYear')}
+                className="px-3 py-1.5 rounded-full text-[12px] font-semibold border border-outline-variant/40 text-on-surface-variant hover:bg-secondary/10 hover:text-secondary hover:border-secondary/40 transition-colors"
+              >
+                {`Tahun ${filteredFiscalYear}`}
+              </button>
             </div>
           </div>
 
