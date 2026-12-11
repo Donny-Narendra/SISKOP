@@ -357,13 +357,24 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Jenis pinjaman tidak ditemukan.' }, 404);
   }
 
-  const conflictMessage = `Jenis pinjaman '${existing.name}' tidak dapat dihapus karena masih digunakan pada data pinjaman anggota. Ubah statusnya menjadi Nonaktif jika tidak ingin dipakai lagi.`;
+  const codeUpper = String(existing.code || '').trim().toUpperCase();
+  const buildConflictPayload = (usageCount?: number) => ({
+    error:
+      usageCount && usageCount > 0
+        ? `Jenis pinjaman "${existing.name} (${existing.code})" tidak dapat dihapus karena sudah digunakan pada ${usageCount} kontrak pinjaman aktif/historis. Ubah statusnya menjadi NONAKTIF agar riwayat kontrak pinjaman dan laporan keuangan tetap utuh.`
+        : `Jenis pinjaman "${existing.name} (${existing.code})" tidak dapat dihapus karena sudah digunakan pada kontrak pinjaman aktif/historis. Ubah statusnya menjadi NONAKTIF agar riwayat kontrak pinjaman dan laporan keuangan tetap utuh.`,
+    code: 'LOAN_TYPE_IN_USE',
+    ...(usageCount !== undefined ? { usageCount } : {}),
+  });
 
   try {
     const usageRow = await context.env.DB.prepare(
-      'SELECT COUNT(*) AS cnt FROM loans WHERE loan_type_id = ?'
+      `SELECT COUNT(*) AS cnt
+       FROM loans
+       WHERE loan_type_id = ?
+          OR (? != '' AND UPPER(COALESCE(loan_type_id, '')) = ?)`
     )
-      .bind(id)
+      .bind(id, codeUpper, codeUpper)
       .first<{ cnt: number }>();
 
     const usageCount = Number(usageRow?.cnt ?? 0);
@@ -379,12 +390,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
         return jsonResponse({ success: true, deactivated: true }, 200);
       }
 
-      return jsonResponse(
-        {
-          error: `Jenis pinjaman '${existing.name}' tidak dapat dihapus karena masih digunakan oleh ${usageCount} data pinjaman. Ubah statusnya menjadi Nonaktif jika tidak ingin dipakai lagi.`,
-        },
-        409
-      );
+      return jsonResponse(buildConflictPayload(usageCount), 409);
     }
 
     await context.env.DB.prepare('DELETE FROM loan_types WHERE id = ?').bind(id).run();
@@ -393,7 +399,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err ?? '');
     if (/FOREIGN KEY|SQLITE_CONSTRAINT/i.test(msg)) {
-      return jsonResponse({ error: conflictMessage }, 409);
+      return jsonResponse(buildConflictPayload(), 409);
     }
     throw err;
   }

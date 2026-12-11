@@ -330,19 +330,59 @@ export default function ManajemenProdukSimpanPinjam({
   };
 
   const handleDeleteLoan = async (id: string) => {
+    const targetLoanType = loanTypes.find((t) => t.id === id);
     const confirmed = await showConfirm({
       title: 'Hapus Jenis Pinjaman',
-      message: 'Yakin ingin menghapus jenis pinjaman ini?',
+      message: targetLoanType
+        ? `Yakin ingin menghapus jenis pinjaman "${targetLoanType.name} (${targetLoanType.code})"?`
+        : 'Yakin ingin menghapus jenis pinjaman ini?',
       confirmText: 'Hapus',
       variant: 'danger',
     });
-    if (confirmed) {
-      try {
-        await deleteLoanType(id);
-        showToast('Jenis pinjaman berhasil dihapus', 'success');
-        fetchData();
-      } catch (err: any) {
-        showToast(err.message || 'Gagal menghapus jenis pinjaman', 'error');
+    if (!confirmed) return;
+
+    try {
+      await deleteLoanType(id);
+      showToast('Jenis pinjaman berhasil dihapus', 'success');
+      fetchData();
+    } catch (err: any) {
+      const errMessage = err?.message || 'Gagal menghapus jenis pinjaman';
+      const isInUseConflict =
+        err?.code === 'LOAN_TYPE_IN_USE' ||
+        err?.status === 409 ||
+        /NONAKTIF|LOAN_TYPE_IN_USE/i.test(String(errMessage));
+
+      if (!isInUseConflict) {
+        showToast(errMessage, 'error');
+        return;
+      }
+
+      showToast(errMessage, 'warning', 6000);
+
+      if (targetLoanType && targetLoanType.is_active !== false) {
+        const shouldDeactivate = await showConfirm({
+          title: 'Jenis Pinjaman Sudah Dipakai Kontrak',
+          message: `${errMessage}\n\nUbah status "${targetLoanType.name} (${targetLoanType.code})" menjadi NONAKTIF sekarang?`,
+          confirmText: 'Ubah ke Nonaktif',
+          cancelText: 'Tutup',
+          variant: 'primary',
+        });
+
+        if (shouldDeactivate) {
+          try {
+            await updateLoanType(targetLoanType.id, { is_active: false });
+            showToast(
+              `Status jenis pinjaman "${targetLoanType.name}" berhasil diubah menjadi Nonaktif.`,
+              'success'
+            );
+            fetchData();
+          } catch (deactivateErr: any) {
+            showToast(
+              deactivateErr?.message || 'Gagal mengubah status jenis pinjaman menjadi Nonaktif',
+              'error'
+            );
+          }
+        }
       }
     }
   };
@@ -469,14 +509,6 @@ export default function ManajemenProdukSimpanPinjam({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={handleDownloadDepositTemplate}
-                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container transition-colors"
-              >
-                <FileDown className="w-4 h-4" />
-                Unduh Template
-              </button>
-              <button
-                type="button"
                 onClick={handleExportDepositExcel}
                 disabled={depositTypes.length === 0}
                 title={
@@ -588,14 +620,6 @@ export default function ManajemenProdukSimpanPinjam({
           <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6">
             <h2 className="text-title-lg font-title-lg text-on-surface">Daftar Jenis Pinjaman</h2>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleDownloadLoanTemplate}
-                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container transition-colors"
-              >
-                <FileDown className="w-4 h-4" />
-                Unduh Template
-              </button>
               <button
                 type="button"
                 onClick={handleExportLoanExcel}

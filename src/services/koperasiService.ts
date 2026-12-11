@@ -536,8 +536,10 @@ export async function updateLoanType(id: string, updates: Partial<Omit<LoanType,
   return (res.loan_type ?? res.product) as LoanType;
 }
 
-export async function deleteLoanType(id: string): Promise<void> {
-  await apiFetch(`/api/loans/products?id=${encodeURIComponent(id)}`, {
+export async function deleteLoanType(id: string, soft: boolean = false): Promise<void> {
+  const qs = new URLSearchParams({ id });
+  if (soft) qs.set('soft', 'true');
+  await apiFetch(`/api/loans/products?${qs.toString()}`, {
     method: 'DELETE',
   });
 }
