@@ -1,16 +1,18 @@
 ## Current Position
-- **Phase**: 109 — Sempurnakan Import Riwayat Penjualan (Analisa Selisih + Export Excel Bertanda, Auto-SKU Deterministik, & Anti-Dobel Nomor Nota) serta Bakukan Pola Marked Excel Re-Export ke Skill `cloudflare-d1-bulk-import` (completed)
-- **Task**: All 4 waves (5 plans, 15 tasks) complete and verified
-- **Status**: Verified
+- **Phase**: 110 — Ganti Filter Cepat "Bulan Ini" di `/admin/laporan-keuangan` dengan Pilihan Bulan Tahun Fiskal Berbasis Tabel Agregat Bulanan (`fiscal_monthly_summaries`) + Cascade Recalculate
+- **Task**: Planning complete (7 plans across 3 waves)
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 109 executed and verified across 4 waves (5 plans, 15 tasks, 14/14 must-haves PASS):
-- **Wave 1 (`109-1`: `ab37a96d`..`ff9743bc`)**: Extracted shared deterministic Auto-SKU (`src/utils/autoSku.ts`, `AUTO-{SLUG_MAX_12}-{4HEX}`) used identically by `/admin/produk` & `/admin/laporan-retail`, created 2-sheet client-side ExcelJS exporter (`src/utils/markedExcelAnalysisExporter.ts`, 0 D1 queries), and added unit tests.
-- **Wave 2 (`109-2`: `fe65c200`..`ec2b83c8`, `109-3`: `25a205e7`..`38b5fb42`, merged cleanly)**: Built real Cloudflare D1 endpoints (`functions/api/reports/retail/import-sales/check-duplicates.ts` & `functions/api/reports/retail/import-sales.ts`) with `<= 80` bind-param sub-batches, idempotent duplicate-invoice skip (zero double revenue/sale_items/cash_flow), zero `INSERT OR REPLACE`, zero `audit_logs`, zero `stock_movements`. Upgraded `retailImporter.ts`, `retail-report.service.ts` (sequential chunking), and `/admin/laporan-retail` modal UI (Auto-SKU toggle default active, duplicate invoice warning banner, mismatch summary, 50-row paginated table with reason filter, Marked Excel Re-Export button).
-- **Wave 3 (`109-4`: `6b7695bb`..`c8d071f6`)**: Standardized Pre-Import Mismatch Detection & Marked Excel Re-Export in `.agents/skills/cloudflare-d1-bulk-import/SKILL.md` and `PROJECT_RULES.md`, and integrated Marked Excel Re-Export into Products, Savings Matrix, Salary Deductions, and BatchUpdater imports.
-- **Wave 4 (`109-5`: `97a11916`..`2b1bac55`)**: Integrated Marked Excel Re-Export into Members, Initial Savings, and Initial Loans imports in `/admin/anggota` and passed full validation (`validate-skills.ps1`, `tsc`, `vitest`, `npm run build`).
-- **Verification**: Independent `gsd-verifier` passed 14/14 must-haves (`.gsd/phases/109/VERIFICATION.md`).
+Phase 110 researched (`.gsd/phases/110/RESEARCH.md`) and planned into 7 atomic plans across 3 waves (passed plan-checker):
+- **Wave 1 (`110-1`)**: Migration `migrations/0012_fiscal_monthly_summaries.sql` (composite PK `(fiscal_year, period_month)`, local D1 only) + `functions/lib/fiscalMonthlySummary.ts` (dirty-mark builder with `AND needs_recalc = 0`, cascade recalculate engine `K -> currentMonth`, `ensureFiscalSummariesFresh`) + unit tests.
+- **Wave 2 (`110-2`..`110-6`, 5 parallel non-overlapping plans)**:
+  - `110-2`: `GET /api/reports/financial` monthly fast-path reading `M - 1` closing balance + `POST /api/reports/financial/recalculate` (admin-only).
+  - `110-3`: Wire dirty-flag into POS/retail, cash flow CRUD/audit, store credit & failed debits (8 files).
+  - `110-4`: Wire dirty-flag into deposits, Lebaran cycles, shopping ledger, member migration & orphan sync (7 files).
+  - `110-5`: Wire dirty-flag into loan edits, approvals, repayments, reverts, imports & settlements (6 files).
+  - `110-6`: Wire dirty-flag into purchases/stock movements, purchase returns, opname, closings, POS reset & system reset (9 files).
+- **Wave 3 (`110-7`)**: Replace `"Bulan Ini"` quick-filter button with running fiscal-year month dropdown (`Januari` s/d `Bulan Saat Ini`), dynamic `"Tahun {fiscalYear}"` preset, vault opening balance source subtitle on `/admin/laporan-keuangan`, unit tests, and full build/typecheck verification.
 
 ## Next Steps
-1. Uji langsung di browser lokal pada `/admin/laporan-retail` dengan `Template_Import_Penjualan_Retail.xlsx` (cek Auto-SKU, Export Excel Bertanda, dan upload ulang untuk proteksi anti-dobel nota).
-2. Jika sudah siap deploy ke Cloudflare Pages, lakukan push ke remote repository.
+1. `/execute 110` — run all 7 plans across 3 waves.
