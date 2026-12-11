@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 import type { PurchaseReturnRow } from '../index';
 
@@ -141,6 +142,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         nowIso
       )
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   try {

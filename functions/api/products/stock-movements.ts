@@ -7,6 +7,7 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface StockMovementRow {
@@ -585,6 +586,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
+
     await executeChunkedBatch(env.DB, statements);
     await safeRecalculateDashboardMetrics(env.DB);
 
@@ -727,8 +733,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     nowIso
   );
 
+  const case2Statements: D1PreparedStatement[] = [stockUpdateStmt, insertMovStmt];
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
+  if (dirtyStmt) {
+    case2Statements.push(dirtyStmt);
+  }
+
   try {
-    const batchResults = await env.DB.batch([stockUpdateStmt, insertMovStmt]);
+    const batchResults = await env.DB.batch(case2Statements);
     if (Number(batchResults[0]?.meta?.changes ?? 0) === 0) {
       return jsonResponse({ error: 'Produk tidak ditemukan saat memperbarui stok.' }, 404);
     }

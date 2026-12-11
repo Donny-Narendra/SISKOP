@@ -7,6 +7,7 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 import {
   deferMissedOperatorTasksInDb,
@@ -593,6 +594,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         taskId
       )
     );
+
+    if (appliedDelta !== 0) {
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+        env.DB,
+        pickEarliestDate(nowIso.slice(0, 10), getTodayJakartaIso()),
+        nowIso
+      );
+      if (dirtyStmt) {
+        statements.push(dirtyStmt);
+      }
+    }
 
     await executeChunkedBatch(env.DB, statements);
 
