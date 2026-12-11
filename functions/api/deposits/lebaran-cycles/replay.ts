@@ -6,6 +6,7 @@ import {
   toIntRupiah,
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import { buildMarkAllFiscalMonthsDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
   buildEffectiveDisbursementTimestamp,
@@ -279,8 +280,12 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
   }
 
+  const dirtyStmt = buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso);
   if (statements.length > 0) {
+    statements.push(dirtyStmt);
     await executeChunkedBatch(context.env.DB, statements, 40);
+  } else {
+    await dirtyStmt.run();
   }
 
   await safeRecalculateDashboardMetrics(context.env.DB);

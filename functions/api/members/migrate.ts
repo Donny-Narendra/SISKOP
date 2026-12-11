@@ -9,6 +9,11 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkAllFiscalMonthsDirtyStmt,
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MigrationRowInput {
@@ -512,6 +517,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const statements: D1PreparedStatement[] = [];
   let processedCount = 0;
+  let minAffectedDate: string | null = null;
+  let hasHistoricalOverwrite = false;
 
   for (const row of uniqueRows) {
     const nrp = typeof row.nrp === 'string' ? row.nrp.trim() : String(row.nrp ?? '').trim();
@@ -572,6 +579,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const existingMemberAccIds = [...(accountsByMember.get(memberId) ?? [])];
     if (hasPositiveSavings && existingMemberAccIds.length > 0) {
+      hasHistoricalOverwrite = true;
       for (const accId of existingMemberAccIds) {
         statements.push(
           context.env.DB.prepare(
@@ -622,6 +630,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       if (item.amount <= 0) continue;
 
+      minAffectedDate = pickEarliestDate(minAffectedDate, txDateYmd);
       memberRecalcAccountIds.add(accountId);
       const description = item.isRoutine
         ? 'Migrasi Saldo Awal (As-Is)'
@@ -709,6 +718,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         migLoanIds.add(conflictingByNumber);
       }
 
+      if (migLoanIds.size > 0) {
+        hasHistoricalOverwrite = true;
+      }
       for (const oldLoanId of migLoanIds) {
         statements.push(
           context.env.DB.prepare(
@@ -727,6 +739,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       const validDisbursedDate = parsedTglPinj ? parsedTglPinj.date : new Date();
       const disbursedIso = validDisbursedDate.toISOString();
       const loanTxYmd = parsedTglPinj ? parsedTglPinj.ymd : todayYmd;
+      minAffectedDate = pickEarliestDate(minAffectedDate, loanTxYmd);
 
       const tenor = Math.max(1, Math.trunc(Number(row.tenor || 1)));
       const sisaPinjaman = Math.max(
@@ -819,6 +832,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           const effTxDate = ym
             ? getEffectivePeriodDateIso(ym.year, ym.month)
             : sched.due_date.slice(0, 10);
+          minAffectedDate = pickEarliestDate(minAffectedDate, effTxDate);
 
           statements.push(
             context.env.DB.prepare(
@@ -849,6 +863,12 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (statements.length > 0) {
+    const dirtyStmt = hasHistoricalOverwrite
+      ? buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso)
+      : buildMarkFiscalMonthDirtyStmt(context.env.DB, minAffectedDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
     await executeChunkedBatch(context.env.DB, statements, 60);
     await safeRecalculateDashboardMetrics(context.env.DB);
   }

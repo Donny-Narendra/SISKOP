@@ -7,6 +7,10 @@ import {
   toIntRupiah,
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
   buildEffectiveDisbursementTimestamp,
@@ -241,6 +245,16 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       cycleId
     )
   );
+
+  const minAffectedDate = pickEarliestDate(
+    effectiveDateOnly,
+    normalizeCutOffDateOnly(cycle.disbursement_date),
+    normalizeCutOffDateOnly(cycle.cut_off_date)
+  );
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(context.env.DB, minAffectedDate, nowIso);
+  if (dirtyStmt) {
+    finalStatements.push(dirtyStmt);
+  }
 
   await executeChunkedBatch(context.env.DB, finalStatements, 40);
 
