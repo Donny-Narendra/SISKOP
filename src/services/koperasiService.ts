@@ -16,7 +16,10 @@ export {
 } from './productService';
 export {
   syncInitialLoanBalances,
+  bulkImportLoanTypes,
   type InitialLoansSyncResult,
+  type BulkImportLoanTypeItem,
+  type BulkImportLoanTypesResult,
 } from './loanService';
 export {
   exportMemberTemplate,

@@ -754,11 +754,49 @@ export async function bulkSettleLoanInstallments(
   };
 }
 
+export interface BulkImportLoanTypeItem {
+  code: string;
+  name: string;
+  financing_scheme: FinancingScheme;
+  max_duration_months: number;
+  default_markup_percent: number;
+  is_active: boolean;
+}
+
+export interface BulkImportLoanTypesResult {
+  success: boolean;
+  imported: number;
+  updated: number;
+  skipped: number;
+  total: number;
+}
+
+export async function bulkImportLoanTypes(
+  items: BulkImportLoanTypeItem[]
+): Promise<BulkImportLoanTypesResult> {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { success: true, imported: 0, updated: 0, skipped: 0, total: 0 };
+  }
+
+  const res = await apiFetch<BulkImportLoanTypesResult>('/api/loan-types/bulk-import', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  });
+  return {
+    success: Boolean(res?.success ?? true),
+    imported: Number(res?.imported ?? 0),
+    updated: Number(res?.updated ?? 0),
+    skipped: Number(res?.skipped ?? 0),
+    total: Number(res?.total ?? items.length),
+  };
+}
+
 export const loanService = {
   getActiveLoanTypes,
   getActiveSameTypeLoanSummary,
   syncInitialLoanBalances,
   bulkSettleLoanInstallments,
+  bulkImportLoanTypes,
 
   async getAllLoanTypes(): Promise<LoanType[]> {
     const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(

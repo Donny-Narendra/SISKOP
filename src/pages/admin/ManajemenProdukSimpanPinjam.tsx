@@ -1,18 +1,44 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  FileDown,
+  Download,
+  Upload,
+  FileSpreadsheet,
+  AlertTriangle,
+  CheckCircle2,
+  X,
+} from 'lucide-react';
 import { 
   getDepositTypes, 
   addDepositType, 
   updateDepositType, 
-  deleteDepositType, 
+  deleteDepositType,
+  bulkImportDepositTypes,
   getLoanTypes, 
   addLoanType, 
   updateLoanType, 
   deleteLoanType,
+  bulkImportLoanTypes,
   DepositType,
   LoanType
 } from '../../services/koperasiService';
 import { clearTierCache } from '../../services/savingsRateService';
 import { formatCurrency } from '../../utils/formatCurrency';
+import {
+  exportDepositTypesTemplate,
+  exportDepositTypesToExcel,
+  parseDepositTypesExcel,
+  exportMarkedDepositTypesAnalysisExcel,
+  type ParsedDepositTypesResult,
+  type DepositTypeImportRowStatus,
+} from '../../utils/depositTypesExcelHelper';
+import {
+  exportLoanTypesTemplate,
+  exportLoanTypesToExcel,
+  parseLoanTypesExcel,
+  exportMarkedLoanTypesAnalysisExcel,
+  type ParsedLoanTypesResult,
+} from '../../utils/loanTypesExcelHelper';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -48,6 +74,22 @@ export default function ManajemenProdukSimpanPinjam({
   // Modal States
   const [isDepositModalOpen, setDepositModalOpen] = useState(false);
   const [isLoanModalOpen, setLoanModalOpen] = useState(false);
+  const [isImportDepositModalOpen, setImportDepositModalOpen] = useState(false);
+  const [isImportLoanModalOpen, setImportLoanModalOpen] = useState(false);
+
+  // Import Excel States (Simpanan)
+  const [importFileName, setImportFileName] = useState('');
+  const [importParseResult, setImportParseResult] = useState<ParsedDepositTypesResult | null>(null);
+  const [importParsing, setImportParsing] = useState(false);
+  const [importSubmitting, setImportSubmitting] = useState(false);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Import Excel States (Pinjaman)
+  const [importLoanFileName, setImportLoanFileName] = useState('');
+  const [importLoanParseResult, setImportLoanParseResult] = useState<ParsedLoanTypesResult | null>(null);
+  const [importLoanParsing, setImportLoanParsing] = useState(false);
+  const [importLoanSubmitting, setImportLoanSubmitting] = useState(false);
+  const importLoanFileInputRef = useRef<HTMLInputElement | null>(null);
   
   // Form States
   const [depositForm, setDepositForm] = useState<Partial<DepositType>>({});
@@ -135,6 +177,111 @@ export default function ManajemenProdukSimpanPinjam({
     }
   };
 
+  // Excel Template, Export & Import Handlers
+  const handleDownloadDepositTemplate = async () => {
+    try {
+      await exportDepositTypesTemplate();
+      showToast('Template Jenis Simpanan (.xlsx) berhasil diunduh', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengunduh template Excel', 'error');
+    }
+  };
+
+  const handleExportDepositExcel = async () => {
+    if (depositTypes.length === 0) return;
+    try {
+      await exportDepositTypesToExcel(depositTypes);
+      showToast('Data Jenis Simpanan (.xlsx) berhasil diekspor', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor data ke Excel', 'error');
+    }
+  };
+
+  const openImportDepositModal = () => {
+    setImportFileName('');
+    setImportParseResult(null);
+    setImportParsing(false);
+    setImportSubmitting(false);
+    setImportDepositModalOpen(true);
+  };
+
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportParsing(true);
+    try {
+      const parsed = await parseDepositTypesExcel(file, depositTypes);
+      setImportFileName(file.name);
+      setImportParseResult(parsed);
+    } catch (err: any) {
+      setImportFileName('');
+      setImportParseResult(null);
+      showToast(err?.message || 'Gagal membaca file Excel Jenis Simpanan', 'error');
+    } finally {
+      setImportParsing(false);
+    }
+  };
+
+  const handleExecuteDepositImport = async () => {
+    if (!importParseResult || importParseResult.validToImportRows.length === 0) return;
+
+    setImportSubmitting(true);
+    try {
+      const payload = importParseResult.validToImportRows.map((row) => ({
+        code: row.code,
+        name: row.name,
+        frequency_type: row.frequency_type,
+        default_amount: row.default_amount,
+        can_be_withdrawn: row.can_be_withdrawn,
+        is_active: row.is_active,
+      }));
+      const res = await bulkImportDepositTypes(payload);
+      showToast(
+        `Impor selesai: ${res.imported} baru, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
+        'success'
+      );
+      setImportDepositModalOpen(false);
+      setImportParseResult(null);
+      setImportFileName('');
+      await fetchData();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengimpor data Jenis Simpanan', 'error');
+    } finally {
+      setImportSubmitting(false);
+    }
+  };
+
+  const renderImportStatusBadge = (status: DepositTypeImportRowStatus) => {
+    if (status === 'NEW') {
+      return (
+        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+          Baru
+        </span>
+      );
+    }
+    if (status === 'UPDATE') {
+      return (
+        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">
+          Perbarui
+        </span>
+      );
+    }
+    if (status === 'UNCHANGED') {
+      return (
+        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
+          Tidak Berubah
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200">
+        Error
+      </span>
+    );
+  };
+
   // Loan Handlers
   const openLoanModal = (type?: LoanType) => {
     if (type) {
@@ -200,6 +347,82 @@ export default function ManajemenProdukSimpanPinjam({
     }
   };
 
+  // Loan Excel Template, Export & Import Handlers
+  const handleDownloadLoanTemplate = async () => {
+    try {
+      await exportLoanTypesTemplate();
+      showToast('Template Jenis Pinjaman (.xlsx) berhasil diunduh', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengunduh template Excel', 'error');
+    }
+  };
+
+  const handleExportLoanExcel = async () => {
+    if (loanTypes.length === 0) return;
+    try {
+      await exportLoanTypesToExcel(loanTypes);
+      showToast('Data Jenis Pinjaman (.xlsx) berhasil diekspor', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor data ke Excel', 'error');
+    }
+  };
+
+  const openImportLoanModal = () => {
+    setImportLoanFileName('');
+    setImportLoanParseResult(null);
+    setImportLoanParsing(false);
+    setImportLoanSubmitting(false);
+    setImportLoanModalOpen(true);
+  };
+
+  const handleImportLoanFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportLoanParsing(true);
+    try {
+      const parsed = await parseLoanTypesExcel(file, loanTypes);
+      setImportLoanFileName(file.name);
+      setImportLoanParseResult(parsed);
+    } catch (err: any) {
+      setImportLoanFileName('');
+      setImportLoanParseResult(null);
+      showToast(err?.message || 'Gagal membaca file Excel Jenis Pinjaman', 'error');
+    } finally {
+      setImportLoanParsing(false);
+    }
+  };
+
+  const handleExecuteLoanImport = async () => {
+    if (!importLoanParseResult || importLoanParseResult.validToImportRows.length === 0) return;
+
+    setImportLoanSubmitting(true);
+    try {
+      const payload = importLoanParseResult.validToImportRows.map((row) => ({
+        code: row.code,
+        name: row.name,
+        financing_scheme: row.financing_scheme,
+        max_duration_months: row.max_duration_months,
+        default_markup_percent: row.default_markup_percent,
+        is_active: row.is_active,
+      }));
+      const res = await bulkImportLoanTypes(payload);
+      showToast(
+        `Impor selesai: ${res.imported} baru, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
+        'success'
+      );
+      setImportLoanModalOpen(false);
+      setImportLoanParseResult(null);
+      setImportLoanFileName('');
+      await fetchData();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengimpor data Jenis Pinjaman', 'error');
+    } finally {
+      setImportLoanSubmitting(false);
+    }
+  };
+
   if (loading) {
     return <div className="flex justify-center items-center h-64"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>;
   }
@@ -241,15 +464,48 @@ export default function ManajemenProdukSimpanPinjam({
       {/* TAB CONTENT: SIMPANAN */}
       {activeTab === 'simpanan' && (
         <div className="bg-surface-container-lowest rounded-2xl p-6 shadow-sm border border-outline-variant/20">
-          <div className="flex justify-between items-center mb-6">
+          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6">
             <h2 className="text-title-lg font-title-lg text-on-surface">Daftar Jenis Simpanan</h2>
-            <button 
-              onClick={() => openDepositModal()}
-              className="bg-primary text-on-primary hover:bg-primary/90 px-5 py-2.5 rounded-xl font-label-lg flex items-center gap-2 transition-colors shadow-sm"
-            >
-              <span className="material-symbols-outlined text-[18px]">add</span>
-              Tambah Simpanan
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadDepositTemplate}
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container transition-colors"
+              >
+                <FileDown className="w-4 h-4" />
+                Unduh Template
+              </button>
+              <button
+                type="button"
+                onClick={handleExportDepositExcel}
+                disabled={depositTypes.length === 0}
+                title={
+                  depositTypes.length === 0
+                    ? 'Belum ada data jenis simpanan untuk diekspor'
+                    : 'Ekspor data jenis simpanan ke Excel (.xlsx)'
+                }
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                Ekspor Excel
+              </button>
+              <button
+                type="button"
+                onClick={openImportDepositModal}
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-primary/30 bg-primary-container/40 text-primary hover:bg-primary-container/70 transition-colors"
+              >
+                <Upload className="w-4 h-4" />
+                Import Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => openDepositModal()}
+                className="bg-primary text-on-primary hover:bg-primary/90 px-5 py-2.5 rounded-xl font-label-lg flex items-center gap-2 transition-colors shadow-sm"
+              >
+                <span className="material-symbols-outlined text-[18px]">add</span>
+                Tambah Simpanan
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-outline-variant/20">
@@ -329,15 +585,48 @@ export default function ManajemenProdukSimpanPinjam({
       {/* TAB CONTENT: PINJAMAN */}
       {activeTab === 'pinjaman' && (
         <div className="bg-surface-container-lowest rounded-2xl p-6 shadow-sm border border-outline-variant/20">
-          <div className="flex justify-between items-center mb-6">
+          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 mb-6">
             <h2 className="text-title-lg font-title-lg text-on-surface">Daftar Jenis Pinjaman</h2>
-            <button 
-              onClick={() => openLoanModal()}
-              className="bg-primary text-on-primary hover:bg-primary/90 px-5 py-2.5 rounded-xl font-label-lg flex items-center gap-2 transition-colors shadow-sm"
-            >
-              <span className="material-symbols-outlined text-[18px]">add</span>
-              Tambah Pinjaman
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadLoanTemplate}
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container transition-colors"
+              >
+                <FileDown className="w-4 h-4" />
+                Unduh Template
+              </button>
+              <button
+                type="button"
+                onClick={handleExportLoanExcel}
+                disabled={loanTypes.length === 0}
+                title={
+                  loanTypes.length === 0
+                    ? 'Belum ada data jenis pinjaman untuk diekspor'
+                    : 'Ekspor data jenis pinjaman ke Excel (.xlsx)'
+                }
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                Ekspor Excel
+              </button>
+              <button
+                type="button"
+                onClick={openImportLoanModal}
+                className="px-4 py-2.5 rounded-xl font-label-lg flex items-center gap-2 border border-primary/30 bg-primary-container/40 text-primary hover:bg-primary-container/70 transition-colors"
+              >
+                <Upload className="w-4 h-4" />
+                Import Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => openLoanModal()}
+                className="bg-primary text-on-primary hover:bg-primary/90 px-5 py-2.5 rounded-xl font-label-lg flex items-center gap-2 transition-colors shadow-sm"
+              >
+                <span className="material-symbols-outlined text-[18px]">add</span>
+                Tambah Pinjaman
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-outline-variant/20">
@@ -394,6 +683,449 @@ export default function ManajemenProdukSimpanPinjam({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* IMPORT DEPOSIT TYPES MODAL */}
+      {isImportDepositModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-surface-container-lowest rounded-2xl w-full max-w-5xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="p-6 border-b border-outline-variant/20 flex justify-between items-center">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-primary-container/60 text-primary flex items-center justify-center">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-title-lg font-title-lg text-on-surface">
+                    Import Jenis Simpanan (.xlsx)
+                  </h3>
+                  <p className="text-body-sm text-on-surface-variant">
+                    Unggah file template atau file hasil ekspor Excel untuk menambah/memperbarui master jenis simpanan.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportDepositModalOpen(false)}
+                className="text-on-surface-variant hover:bg-surface-container-low p-2 rounded-full transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto flex-1 space-y-5">
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={handleImportFileChange}
+                className="hidden"
+              />
+
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 rounded-xl border border-dashed border-outline-variant bg-surface-container-low/50">
+                <div className="space-y-1">
+                  <p className="text-label-lg font-medium text-on-surface">
+                    {importFileName ? `File terpilih: ${importFileName}` : 'Pilih file Excel (.xlsx)'}
+                  </p>
+                  <p className="text-body-sm text-on-surface-variant">
+                    Kolom wajib: <code className="text-xs bg-surface-container px-1.5 py-0.5 rounded">kode, nama, frekuensi, default_jumlah, bisa_ditarik, status</code>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadDepositTemplate}
+                    className="px-3.5 py-2 rounded-xl text-label-md border border-outline-variant/40 bg-surface-container-lowest text-on-surface hover:bg-surface-container flex items-center gap-1.5 transition-colors"
+                  >
+                    <FileDown className="w-4 h-4" />
+                    Unduh Template (.xlsx)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importFileInputRef.current?.click()}
+                    disabled={importParsing}
+                    className="px-4 py-2 rounded-xl text-label-md bg-primary text-on-primary hover:bg-primary/90 flex items-center gap-1.5 transition-colors"
+                  >
+                    <Upload className="w-4 h-4" />
+                    {importParsing
+                      ? 'Membaca...'
+                      : importFileName
+                        ? 'Ganti File'
+                        : 'Pilih File Excel'}
+                  </button>
+                </div>
+              </div>
+
+              {importParseResult && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    <div className="p-3 rounded-xl border border-outline-variant/20 bg-surface-container-low/40">
+                      <p className="text-xs text-on-surface-variant">Total Baris</p>
+                      <p className="text-title-md font-bold text-on-surface">{importParseResult.summary.total}</p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60">
+                      <p className="text-xs text-emerald-700">Baru</p>
+                      <p className="text-title-md font-bold text-emerald-800">{importParseResult.summary.newCount}</p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/60">
+                      <p className="text-xs text-blue-700">Diperbarui</p>
+                      <p className="text-title-md font-bold text-blue-800">{importParseResult.summary.updateCount}</p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                      <p className="text-xs text-slate-600">Tidak Berubah</p>
+                      <p className="text-title-md font-bold text-slate-700">{importParseResult.summary.unchangedCount}</p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-rose-200 bg-rose-50/60">
+                      <p className="text-xs text-rose-700">Error / Dilewati</p>
+                      <p className="text-title-md font-bold text-rose-800">{importParseResult.summary.invalidCount}</p>
+                    </div>
+                  </div>
+
+                  {importParseResult.summary.invalidCount > 0 && (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                      <div className="flex items-center gap-2 text-body-sm">
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                        <span>
+                          Terdapat {importParseResult.summary.invalidCount} baris tidak valid yang akan dilewati saat impor.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => exportMarkedDepositTypesAnalysisExcel(importParseResult.rows)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 flex items-center gap-1.5 shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Export Excel Bertanda (.xlsx)
+                      </button>
+                    </div>
+                  )}
+
+                  {importParseResult.summary.newCount + importParseResult.summary.updateCount === 0 &&
+                    importParseResult.summary.unchangedCount > 0 &&
+                    importParseResult.summary.invalidCount === 0 && (
+                      <div className="flex items-center gap-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 text-body-sm">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                        <span>
+                          Semua baris identik dengan data saat ini (0 perubahan, 0 penulisan D1).
+                        </span>
+                      </div>
+                    )}
+
+                  <div className="overflow-x-auto rounded-xl border border-outline-variant/20 max-h-80">
+                    <table className="w-full text-left border-collapse text-body-sm">
+                      <thead className="sticky top-0 bg-surface-container-low text-on-surface font-title-sm z-10">
+                        <tr>
+                          <th className="p-3 border-b border-outline-variant/20">Baris</th>
+                          <th className="p-3 border-b border-outline-variant/20">Kode</th>
+                          <th className="p-3 border-b border-outline-variant/20">Nama</th>
+                          <th className="p-3 border-b border-outline-variant/20">Frekuensi</th>
+                          <th className="p-3 border-b border-outline-variant/20 text-right">Default Jumlah</th>
+                          <th className="p-3 border-b border-outline-variant/20">Bisa Ditarik?</th>
+                          <th className="p-3 border-b border-outline-variant/20">Status</th>
+                          <th className="p-3 border-b border-outline-variant/20">Status Impor</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {importParseResult.rows.map((row) => (
+                          <tr
+                            key={`${row.excelRowNumber}-${row.code}`}
+                            className={`border-b border-outline-variant/10 ${
+                              row.status === 'INVALID' ? 'bg-rose-50/40' : ''
+                            }`}
+                          >
+                            <td className="p-3 text-on-surface-variant">{row.excelRowNumber}</td>
+                            <td className="p-3 font-medium">{row.code || '-'}</td>
+                            <td className="p-3">{row.name || '-'}</td>
+                            <td className="p-3">{getFrequencyLabel(row.frequency_type)}</td>
+                            <td className="p-3 text-right">{formatCurrency(row.default_amount)}</td>
+                            <td className="p-3">{row.can_be_withdrawn ? 'Ya' : 'Tidak'}</td>
+                            <td className="p-3">{row.is_active ? 'Aktif' : 'Non-Aktif'}</td>
+                            <td className="p-3">
+                              <div className="flex flex-col gap-1">
+                                <div>{renderImportStatusBadge(row.status)}</div>
+                                {row.errorMessage && (
+                                  <span className="text-xs text-rose-700">{row.errorMessage}</span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                        {importParseResult.rows.length === 0 && (
+                          <tr>
+                            <td colSpan={8} className="p-6 text-center text-on-surface-variant">
+                              Tidak ada baris data yang ditemukan pada file Excel.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="p-6 border-t border-outline-variant/20 flex justify-between items-center gap-3">
+              <span className="text-body-sm text-on-surface-variant">
+                {importParseResult
+                  ? `${importParseResult.validToImportRows.length} baris siap disimpan (${importParseResult.summary.unchangedCount} tidak berubah dilewati).`
+                  : 'Unggah file Excel untuk melihat pratinjau.'}
+              </span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setImportDepositModalOpen(false)}
+                  className="px-5 py-2.5 text-on-surface hover:bg-surface-container-low rounded-xl font-label-lg transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExecuteDepositImport}
+                  disabled={
+                    importSubmitting ||
+                    !importParseResult ||
+                    importParseResult.validToImportRows.length === 0
+                  }
+                  className="bg-primary text-on-primary hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed px-6 py-2.5 rounded-xl font-label-lg transition-colors shadow-sm"
+                >
+                  {importSubmitting
+                    ? 'Menyimpan...'
+                    : `Simpan & Impor (${importParseResult?.validToImportRows.length ?? 0} Baris)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* IMPORT LOAN TYPES MODAL */}
+      {isImportLoanModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+          <div className="bg-surface-container-lowest rounded-2xl w-full max-w-5xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="p-6 border-b border-outline-variant/20 flex justify-between items-center">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-primary-container/60 text-primary flex items-center justify-center">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-title-lg font-title-lg text-on-surface">
+                    Import Jenis Pinjaman (.xlsx)
+                  </h3>
+                  <p className="text-body-sm text-on-surface-variant">
+                    Unggah file template atau file hasil ekspor Excel untuk menambah/memperbarui master jenis pinjaman.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportLoanModalOpen(false)}
+                className="text-on-surface-variant hover:bg-surface-container-low p-2 rounded-full transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto flex-1 space-y-5">
+              <input
+                ref={importLoanFileInputRef}
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={handleImportLoanFileChange}
+                className="hidden"
+              />
+
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 rounded-xl border border-dashed border-outline-variant bg-surface-container-low/50">
+                <div className="space-y-1">
+                  <p className="text-label-lg font-medium text-on-surface">
+                    {importLoanFileName
+                      ? `File terpilih: ${importLoanFileName}`
+                      : 'Pilih file Excel (.xlsx)'}
+                  </p>
+                  <p className="text-body-sm text-on-surface-variant">
+                    Kolom wajib:{' '}
+                    <code className="text-xs bg-surface-container px-1.5 py-0.5 rounded">
+                      kode, nama, skema_pembiayaan, tenor_maksimal, margin_persen, status
+                    </code>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadLoanTemplate}
+                    className="px-3.5 py-2 rounded-xl text-label-md border border-outline-variant/40 bg-surface-container-lowest text-on-surface hover:bg-surface-container flex items-center gap-1.5 transition-colors"
+                  >
+                    <FileDown className="w-4 h-4" />
+                    Unduh Template (.xlsx)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importLoanFileInputRef.current?.click()}
+                    disabled={importLoanParsing}
+                    className="px-4 py-2 rounded-xl text-label-md bg-primary text-on-primary hover:bg-primary/90 flex items-center gap-1.5 transition-colors"
+                  >
+                    <Upload className="w-4 h-4" />
+                    {importLoanParsing
+                      ? 'Membaca...'
+                      : importLoanFileName
+                        ? 'Ganti File'
+                        : 'Pilih File Excel'}
+                  </button>
+                </div>
+              </div>
+
+              {importLoanParseResult && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    <div className="p-3 rounded-xl border border-outline-variant/20 bg-surface-container-low/40">
+                      <p className="text-xs text-on-surface-variant">Total Baris</p>
+                      <p className="text-title-md font-bold text-on-surface">
+                        {importLoanParseResult.summary.total}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60">
+                      <p className="text-xs text-emerald-700">Baru</p>
+                      <p className="text-title-md font-bold text-emerald-800">
+                        {importLoanParseResult.summary.newCount}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/60">
+                      <p className="text-xs text-blue-700">Diperbarui</p>
+                      <p className="text-title-md font-bold text-blue-800">
+                        {importLoanParseResult.summary.updateCount}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-slate-200 bg-slate-50">
+                      <p className="text-xs text-slate-600">Tidak Berubah</p>
+                      <p className="text-title-md font-bold text-slate-700">
+                        {importLoanParseResult.summary.unchangedCount}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-rose-200 bg-rose-50/60">
+                      <p className="text-xs text-rose-700">Error / Dilewati</p>
+                      <p className="text-title-md font-bold text-rose-800">
+                        {importLoanParseResult.summary.invalidCount}
+                      </p>
+                    </div>
+                  </div>
+
+                  {importLoanParseResult.summary.invalidCount > 0 && (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                      <div className="flex items-center gap-2 text-body-sm">
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                        <span>
+                          Terdapat {importLoanParseResult.summary.invalidCount} baris tidak valid yang akan dilewati saat impor.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => exportMarkedLoanTypesAnalysisExcel(importLoanParseResult.rows)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 flex items-center gap-1.5 shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Export Excel Bertanda (.xlsx)
+                      </button>
+                    </div>
+                  )}
+
+                  {importLoanParseResult.summary.newCount + importLoanParseResult.summary.updateCount === 0 &&
+                    importLoanParseResult.summary.unchangedCount > 0 &&
+                    importLoanParseResult.summary.invalidCount === 0 && (
+                      <div className="flex items-center gap-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 text-body-sm">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                        <span>
+                          Semua baris identik dengan data saat ini (0 perubahan, 0 penulisan D1).
+                        </span>
+                      </div>
+                    )}
+
+                  <div className="overflow-x-auto rounded-xl border border-outline-variant/20 max-h-80">
+                    <table className="w-full text-left border-collapse text-body-sm">
+                      <thead className="sticky top-0 bg-surface-container-low text-on-surface font-title-sm z-10">
+                        <tr>
+                          <th className="p-3 border-b border-outline-variant/20">Baris</th>
+                          <th className="p-3 border-b border-outline-variant/20">Kode</th>
+                          <th className="p-3 border-b border-outline-variant/20">Nama</th>
+                          <th className="p-3 border-b border-outline-variant/20">Skema</th>
+                          <th className="p-3 border-b border-outline-variant/20 text-right">Tenor Maks.</th>
+                          <th className="p-3 border-b border-outline-variant/20 text-right">Margin</th>
+                          <th className="p-3 border-b border-outline-variant/20">Status</th>
+                          <th className="p-3 border-b border-outline-variant/20">Status Impor</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {importLoanParseResult.rows.map((row) => (
+                          <tr
+                            key={`${row.excelRowNumber}-${row.code}`}
+                            className={`border-b border-outline-variant/10 ${
+                              row.status === 'INVALID' ? 'bg-rose-50/40' : ''
+                            }`}
+                          >
+                            <td className="p-3 text-on-surface-variant">{row.excelRowNumber}</td>
+                            <td className="p-3 font-medium">{row.code || '-'}</td>
+                            <td className="p-3">{row.name || '-'}</td>
+                            <td className="p-3">
+                              {row.financing_scheme === 'GOODS_MARKUP'
+                                ? 'Pembiayaan Barang'
+                                : 'Tunai 0% Bunga'}
+                            </td>
+                            <td className="p-3 text-right">{row.max_duration_months} Bulan</td>
+                            <td className="p-3 text-right">{row.default_markup_percent}%</td>
+                            <td className="p-3">{row.is_active ? 'Aktif' : 'Non-Aktif'}</td>
+                            <td className="p-3">
+                              <div className="flex flex-col gap-1">
+                                <div>{renderImportStatusBadge(row.status)}</div>
+                                {row.errorMessage && (
+                                  <span className="text-xs text-rose-700">{row.errorMessage}</span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                        {importLoanParseResult.rows.length === 0 && (
+                          <tr>
+                            <td colSpan={8} className="p-6 text-center text-on-surface-variant">
+                              Tidak ada baris data yang ditemukan pada file Excel.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="p-6 border-t border-outline-variant/20 flex justify-between items-center gap-3">
+              <span className="text-body-sm text-on-surface-variant">
+                {importLoanParseResult
+                  ? `${importLoanParseResult.validToImportRows.length} baris siap disimpan (${importLoanParseResult.summary.unchangedCount} tidak berubah dilewati).`
+                  : 'Unggah file Excel untuk melihat pratinjau.'}
+              </span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setImportLoanModalOpen(false)}
+                  className="px-5 py-2.5 text-on-surface hover:bg-surface-container-low rounded-xl font-label-lg transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExecuteLoanImport}
+                  disabled={
+                    importLoanSubmitting ||
+                    !importLoanParseResult ||
+                    importLoanParseResult.validToImportRows.length === 0
+                  }
+                  className="bg-primary text-on-primary hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed px-6 py-2.5 rounded-xl font-label-lg transition-colors shadow-sm"
+                >
+                  {importLoanSubmitting
+                    ? 'Menyimpan...'
+                    : `Simpan & Impor (${importLoanParseResult?.validToImportRows.length ?? 0} Baris)`}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

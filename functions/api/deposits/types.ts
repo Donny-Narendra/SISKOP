@@ -228,18 +228,47 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Jenis simpanan tidak ditemukan.' }, 404);
   }
 
-  await context.env.DB.prepare('DELETE FROM deposit_types WHERE id = ?').bind(id).run();
+  const conflictMessage = `Jenis simpanan '${existing.name}' tidak dapat dihapus karena sudah digunakan pada data simpanan/transaksi anggota. Ubah statusnya menjadi Nonaktif jika tidak ingin dipakai lagi.`;
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'deposit_types',
-    recordId: id,
-    action: 'DELETE',
-    oldData: formatDepositType(existing),
-    notes: `Penghapusan jenis simpanan ${existing.name} (${existing.code})`,
-  });
+  try {
+    const [txRow, balanceRow] = await Promise.all([
+      context.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM deposit_transactions dt
+         JOIN member_deposits md ON md.id = dt.member_deposit_id
+         WHERE md.deposit_type_id = ?`
+      )
+        .bind(id)
+        .first<{ cnt: number }>(),
+      context.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM member_deposits
+         WHERE deposit_type_id = ? AND balance != 0`
+      )
+        .bind(id)
+        .first<{ cnt: number }>(),
+    ]);
 
-  return jsonResponse({ success: true }, 200);
+    const txCount = Number(txRow?.cnt ?? 0);
+    const activeBalanceCount = Number(balanceRow?.cnt ?? 0);
+
+    if (txCount > 0 || activeBalanceCount > 0) {
+      return jsonResponse({ error: conflictMessage }, 409);
+    }
+
+    await context.env.DB.batch([
+      context.env.DB.prepare(
+        'DELETE FROM member_deposits WHERE deposit_type_id = ? AND balance = 0'
+      ).bind(id),
+      context.env.DB.prepare('DELETE FROM deposit_types WHERE id = ?').bind(id),
+    ]);
+
+    return jsonResponse({ success: true }, 200);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/FOREIGN KEY|SQLITE_CONSTRAINT/i.test(msg)) {
+      return jsonResponse({ error: conflictMessage }, 409);
+    }
+    throw err;
+  }
 };

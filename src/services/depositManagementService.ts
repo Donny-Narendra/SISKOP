@@ -135,6 +135,45 @@ export async function deleteDepositType(id: string): Promise<void> {
   await apiFetch<{ success?: boolean }>(`/api/deposits/types?id=${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  clearTierCache();
+}
+
+export interface BulkImportDepositTypeItem {
+  code: string;
+  name: string;
+  frequency_type: string;
+  default_amount: number;
+  can_be_withdrawn: boolean;
+  is_active: boolean;
+}
+
+export interface BulkImportDepositTypesResult {
+  success: boolean;
+  imported: number;
+  updated: number;
+  skipped: number;
+  total: number;
+}
+
+export async function bulkImportDepositTypes(
+  items: BulkImportDepositTypeItem[]
+): Promise<BulkImportDepositTypesResult> {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { success: true, imported: 0, updated: 0, skipped: 0, total: 0 };
+  }
+
+  const res = await apiFetch<BulkImportDepositTypesResult>('/api/deposit-types/bulk-import', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  });
+  clearTierCache();
+  return {
+    success: Boolean(res?.success ?? true),
+    imported: Number(res?.imported ?? 0),
+    updated: Number(res?.updated ?? 0),
+    skipped: Number(res?.skipped ?? 0),
+    total: Number(res?.total ?? items.length),
+  };
 }
 
 export async function getMemberDeposits(memberId: string): Promise<MemberDeposit[]> {

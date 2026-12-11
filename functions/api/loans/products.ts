@@ -357,57 +357,44 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Jenis pinjaman tidak ditemukan.' }, 404);
   }
 
-  const usageRow = await context.env.DB.prepare(
-    'SELECT COUNT(*) AS cnt FROM loans WHERE loan_type_id = ?'
-  )
-    .bind(id)
-    .first<{ cnt: number }>();
+  const conflictMessage = `Jenis pinjaman '${existing.name}' tidak dapat dihapus karena masih digunakan pada data pinjaman anggota. Ubah statusnya menjadi Nonaktif jika tidak ingin dipakai lagi.`;
 
-  const usageCount = Number(usageRow?.cnt ?? 0);
-  if (usageCount > 0) {
-    if (softDeactivate) {
-      const nowIso = new Date().toISOString();
-      await context.env.DB.prepare(
-        'UPDATE loan_types SET is_active = 0, updated_at = ? WHERE id = ?'
-      )
-        .bind(nowIso, id)
-        .run();
+  try {
+    const usageRow = await context.env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM loans WHERE loan_type_id = ?'
+    )
+      .bind(id)
+      .first<{ cnt: number }>();
 
-      await writeAuditLog(context.env.DB, {
-        userId: context.data.user!.id,
-        userEmail: context.data.user!.email,
-        performerName: context.data.user!.full_name,
-        tableName: 'loan_types',
-        recordId: id,
-        action: 'DEACTIVATE',
-        oldData: formatLoanType(existing),
-        newData: { ...formatLoanType(existing), is_active: false },
-        notes: `Penonaktifan produk pinjaman ${existing.name} (${existing.code}) karena sudah dirujuk ${usageCount} pinjaman`,
-      });
+    const usageCount = Number(usageRow?.cnt ?? 0);
+    if (usageCount > 0) {
+      if (softDeactivate) {
+        const nowIso = new Date().toISOString();
+        await context.env.DB.prepare(
+          'UPDATE loan_types SET is_active = 0, updated_at = ? WHERE id = ?'
+        )
+          .bind(nowIso, id)
+          .run();
 
-      return jsonResponse({ success: true, deactivated: true }, 200);
+        return jsonResponse({ success: true, deactivated: true }, 200);
+      }
+
+      return jsonResponse(
+        {
+          error: `Jenis pinjaman '${existing.name}' tidak dapat dihapus karena masih digunakan oleh ${usageCount} data pinjaman. Ubah statusnya menjadi Nonaktif jika tidak ingin dipakai lagi.`,
+        },
+        409
+      );
     }
 
-    return jsonResponse(
-      {
-        error: `Jenis pinjaman tidak dapat dihapus karena masih digunakan oleh ${usageCount} data pinjaman.`,
-      },
-      409
-    );
+    await context.env.DB.prepare('DELETE FROM loan_types WHERE id = ?').bind(id).run();
+
+    return jsonResponse({ success: true }, 200);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/FOREIGN KEY|SQLITE_CONSTRAINT/i.test(msg)) {
+      return jsonResponse({ error: conflictMessage }, 409);
+    }
+    throw err;
   }
-
-  await context.env.DB.prepare('DELETE FROM loan_types WHERE id = ?').bind(id).run();
-
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loan_types',
-    recordId: id,
-    action: 'DELETE',
-    oldData: formatLoanType(existing),
-    notes: `Penghapusan produk pinjaman ${existing.name} (${existing.code})`,
-  });
-
-  return jsonResponse({ success: true }, 200);
 };
