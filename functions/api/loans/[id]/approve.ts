@@ -8,6 +8,7 @@ import {
   toIntRupiah,
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 
 interface ApproveLoanRow {
@@ -668,6 +669,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         nowIso
       )
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+    context.env.DB,
+    effectiveDate,
+    nowIso
+  );
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   await executeChunkedBatch(context.env.DB, statements, 40);

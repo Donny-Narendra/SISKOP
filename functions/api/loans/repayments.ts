@@ -8,6 +8,11 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+  resolveRepaymentEffectiveYmd,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface LoanRow {
@@ -278,15 +283,40 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const [repaymentsRes, allSchedulesRes] = await Promise.all([
-      env.DB.prepare('SELECT id FROM loan_repayments WHERE schedule_id = ?')
+      env.DB.prepare(
+        `SELECT id, payment_method, period_year, period_month, transaction_date, payment_date, created_at
+         FROM loan_repayments
+         WHERE schedule_id = ?`
+      )
         .bind(scheduleId)
-        .all<{ id: string }>(),
+        .all<{
+          id: string;
+          payment_method: string | null;
+          period_year: number | null;
+          period_month: number | null;
+          transaction_date: string | null;
+          payment_date: string | null;
+          created_at: string | null;
+        }>(),
       env.DB.prepare('SELECT * FROM loan_schedules WHERE loan_id = ? ORDER BY period_number ASC')
         .bind(loan.id)
         .all<ScheduleRow>(),
     ]);
 
     const repaymentRows = repaymentsRes.results ?? [];
+    let cancelledEffDate: string | null = null;
+    for (const rep of repaymentRows) {
+      cancelledEffDate = pickEarliestDate(
+        cancelledEffDate,
+        resolveRepaymentEffectiveYmd(rep),
+        rep.transaction_date,
+        rep.payment_date,
+        rep.created_at
+      );
+    }
+    if (!cancelledEffDate) {
+      cancelledEffDate = pickEarliestDate(schedule.due_date, getTodayJakartaIso());
+    }
     const allSchedules = (allSchedulesRes.results ?? []).map((s) =>
       s.id === scheduleId ? { ...s, paid_amount: 0, status: 'unpaid' } : s
     );
@@ -324,6 +354,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
          WHERE id = ?`
       ).bind(sisaPinjaman, nextLoanStatus, nowIso, loan.id)
     );
+
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, cancelledEffDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
 
     await executeChunkedBatch(env.DB, statements, 40);
     await safeRecalculateDashboardMetrics(env.DB);
@@ -451,6 +486,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     let totalInstallmentsPaid = 0;
     let totalAmountCollected = 0;
     let successCount = 0;
+    let minTxDate: string | null = null;
 
     for (const loan of targetLoans) {
       const loanSchedules = (schedulesByLoan.get(loan.id) ?? []).map((s) => ({ ...s }));
@@ -488,6 +524,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
             month: cutoffMonth,
           };
           const txDate = getEffectivePeriodDateIso(schedYm.year, schedYm.month);
+          minTxDate = pickEarliestDate(minTxDate, txDate);
           const portions = calculateRepaymentPortions({
             amountPaid: remainingAmt,
             targetAmount: targetAmt,
@@ -580,6 +617,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     if (statements.length > 0) {
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+        env.DB,
+        minTxDate ?? cutoffDateStr,
+        nowIso
+      );
+      if (dirtyStmt) {
+        statements.push(dirtyStmt);
+      }
       await executeChunkedBatch(env.DB, statements, 40);
       await safeRecalculateDashboardMetrics(env.DB);
     }
@@ -697,6 +742,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     const details: Array<Record<string, unknown>> = [];
     let settledCount = 0;
     let totalAmount = 0;
+    let minEffectiveDate: string | null = null;
 
     for (const sched of targetSchedules) {
       const targetAmt = toIntRupiah(sched.target_amount, 0);
@@ -706,6 +752,13 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       const effectiveDate = ym
         ? getEffectivePeriodDateIso(ym.year, ym.month)
         : getTodayJakartaIso();
+      const repayEffDate = resolveRepaymentEffectiveYmd({
+        payment_method: paymentMethod,
+        period_year: ym?.year ?? null,
+        period_month: ym?.month ?? null,
+        transaction_date: effectiveDate,
+      });
+      minEffectiveDate = pickEarliestDate(minEffectiveDate, effectiveDate, repayEffDate);
 
       const portions = calculateRepaymentPortions({
         amountPaid: remainingAmt,
@@ -811,6 +864,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       completion.isAllPaid,
       nowIso
     );
+
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minEffectiveDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
 
     await executeChunkedBatch(env.DB, statements, 40);
     await safeRecalculateDashboardMetrics(env.DB);
@@ -952,6 +1010,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       (schedYm
         ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
         : getTodayJakartaIso());
+    const schedEffDate = schedYm
+      ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
+      : null;
+    const repayEffDate = resolveRepaymentEffectiveYmd({
+      payment_method: paymentMethod,
+      period_year: schedYm?.year ?? null,
+      period_month: schedYm?.month ?? null,
+      transaction_date: txDate,
+    });
+    const dirtyDate = pickEarliestDate(txDate, repayEffDate, schedEffDate);
 
     const newPaid = currentPaid + payAmount;
     const isFullyPaid = newPaid >= targetAmt || Math.abs(targetAmt - newPaid) <= 5;
@@ -1105,6 +1173,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       );
     }
 
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, dirtyDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
+
     await executeChunkedBatch(env.DB, statements, 40);
     await safeRecalculateDashboardMetrics(env.DB);
 
@@ -1188,6 +1261,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
   let remainingPayment = payAmount;
   let totalPaidNow = 0;
+  let minTxDate: string | null = null;
   const statements: D1PreparedStatement[] = [];
   const createdRepayments: Array<Record<string, unknown>> = [];
 
@@ -1211,6 +1285,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       (schedYm
         ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
         : getTodayJakartaIso());
+    const schedEffDate = schedYm
+      ? getEffectivePeriodDateIso(schedYm.year, schedYm.month)
+      : null;
+    const repayEffDate = resolveRepaymentEffectiveYmd({
+      payment_method: paymentMethod,
+      period_year: schedYm?.year ?? null,
+      period_month: schedYm?.month ?? null,
+      transaction_date: txDate,
+    });
+    minTxDate = pickEarliestDate(minTxDate, txDate, repayEffDate, schedEffDate);
 
     const portions = calculateRepaymentPortions({
       amountPaid: alloc,
@@ -1313,6 +1397,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     completion.isAllPaid,
     nowIso
   );
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
+  }
 
   await executeChunkedBatch(env.DB, statements, 40);
   await safeRecalculateDashboardMetrics(env.DB);

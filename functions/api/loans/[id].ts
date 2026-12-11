@@ -2,6 +2,10 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  markFiscalMonthDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 const VALID_LOAN_STATUSES = new Set([
@@ -61,6 +65,18 @@ interface LoanDetailRow {
   lt_financing_scheme: string | null;
   lt_default_markup_percent: number | null;
   lt_max_duration_months: number | null;
+}
+
+const UNAPPROVED_LOAN_STATUSES = new Set([
+  'pending',
+  'rejected',
+  'draft',
+  'ditolak',
+  'cancelled',
+]);
+
+function asOptionalDateString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
 /**
@@ -267,12 +283,33 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     );
   }
 
-  await context.env.DB.batch([
+  const oldEffDate = pickEarliestDate(
+    asOptionalDateString(existing.transaction_date),
+    asOptionalDateString(existing.disbursed_at),
+    asOptionalDateString(existing.start_date),
+    asOptionalDateString(existing.created_at)
+  );
+
+  const batchResults = await context.env.DB.batch([
     context.env.DB.prepare('DELETE FROM loan_repayments WHERE loan_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM loan_schedules WHERE loan_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM loans WHERE id = ?').bind(id),
   ]);
+
+  const deletedSchedChanges = Number(batchResults[1]?.meta?.changes ?? 0);
+  const deletedCfChanges = Number(batchResults[2]?.meta?.changes ?? 0);
+  const isStrictlyUnapprovedZeroImpact =
+    UNAPPROVED_LOAN_STATUSES.has(statusLower) &&
+    repayCount === 0 &&
+    deletedCfChanges === 0 &&
+    deletedSchedChanges === 0 &&
+    !asOptionalDateString(existing.disbursed_at) &&
+    !asOptionalDateString(existing.approved_at);
+
+  if (!isStrictlyUnapprovedZeroImpact) {
+    await markFiscalMonthDirtySafe(context.env.DB, oldEffDate);
+  }
 
   await writeAuditLog(context.env.DB, {
     userId: context.data.user!.id,
@@ -370,6 +407,13 @@ async function handleUpdateLoan(
   setClauses.push('updated_at = ?');
   bindParams.push(nowIso, id);
 
+  const oldEffDate = pickEarliestDate(
+    asOptionalDateString(existing.transaction_date),
+    asOptionalDateString(existing.disbursed_at),
+    asOptionalDateString(existing.start_date),
+    asOptionalDateString(existing.created_at)
+  );
+
   await context.env.DB.prepare(
     `UPDATE loans SET ${setClauses.join(', ')} WHERE id = ?`
   )
@@ -381,6 +425,41 @@ async function handleUpdateLoan(
   const updated = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(id)
     .first<Record<string, unknown>>();
+
+  const oldStatusLower = String(existing.status || '').trim().toLowerCase();
+  const nextStatusLower = String(updated?.status ?? existing.status ?? '')
+    .trim()
+    .toLowerCase();
+  const wasCounted = !UNAPPROVED_LOAN_STATUSES.has(oldStatusLower);
+  const isNowCounted = !UNAPPROVED_LOAN_STATUSES.has(nextStatusLower);
+
+  const newEffDate =
+    pickEarliestDate(
+      asOptionalDateString(updated?.transaction_date),
+      asOptionalDateString(updated?.disbursed_at),
+      asOptionalDateString(updated?.start_date),
+      asOptionalDateString(updated?.created_at)
+    ) || oldEffDate;
+
+  const statusChanged = nextStatusLower !== oldStatusLower;
+  const sisaChanged =
+    body.sisa_pinjaman !== undefined &&
+    toIntRupiah(updated?.sisa_pinjaman, 0) !== toIntRupiah(existing.sisa_pinjaman, 0);
+  const dateChanged = newEffDate !== oldEffDate;
+  const notesChanged =
+    body.notes !== undefined &&
+    String(updated?.notes ?? '') !== String(existing.notes ?? '');
+
+  if (
+    (wasCounted || isNowCounted) &&
+    (statusChanged || sisaChanged || dateChanged || notesChanged)
+  ) {
+    await markFiscalMonthDirtySafe(
+      context.env.DB,
+      pickEarliestDate(oldEffDate, newEffDate),
+      nowIso
+    );
+  }
 
   await writeAuditLog(context.env.DB, {
     userId: context.data.user.id,
