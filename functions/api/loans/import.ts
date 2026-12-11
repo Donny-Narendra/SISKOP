@@ -8,6 +8,13 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkAllFiscalMonthsDirtyStmt,
+  buildMarkFiscalMonthDirtyStmt,
+  markAllFiscalMonthsDirtySafe,
+  markFiscalMonthDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface InitialLoanInputRow {
@@ -52,6 +59,10 @@ interface ExistingInitialLoanRow {
   member_id: string;
   loan_type_id: string | null;
   notes: string | null;
+  transaction_date: string | null;
+  disbursed_at: string | null;
+  start_date: string | null;
+  created_at: string | null;
 }
 
 function normalizeName(val: unknown): string {
@@ -123,6 +134,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const recordCashFlow =
     body.record_cash_flow !== false && body.recordCashFlow !== false;
   const skipNameCheck = body.skip_name_check === true;
+  const importMode = String(body.mode ?? '').trim().toLowerCase();
+  const isFullReplaceMode = importMode === 'replace' || importMode === 'full';
 
   const rawRows = Array.isArray(body.rows)
     ? (body.rows as InitialLoanInputRow[])
@@ -143,7 +156,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       'SELECT id, code, name, financing_scheme FROM loan_types'
     ).all<LoanTypeRow>(),
     context.env.DB.prepare(
-      `SELECT id, loan_number, member_id, loan_type_id, notes
+      `SELECT id, loan_number, member_id, loan_type_id, notes,
+              transaction_date, disbursed_at, start_date, created_at
        FROM loans
        WHERE loan_number LIKE 'SALDO-AWAL-%'
           OR notes LIKE '%Saldo Awal Pinjaman%'`
@@ -300,6 +314,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const preparedItems = Array.from(preparedByLoanNumber.values());
   const oldLoanIdsToDelete = new Set<string>();
+  let minDate: string | null = null;
 
   for (const item of preparedItems) {
     const memberExisting = existingByMember.get(item.member.id) ?? [];
@@ -310,6 +325,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         String(old.notes || '').includes('Saldo Awal Pinjaman');
       if (sameNumber || sameInitialType) {
         oldLoanIdsToDelete.add(old.id);
+        minDate = pickEarliestDate(
+          minDate,
+          old.transaction_date,
+          old.disbursed_at,
+          old.start_date,
+          old.created_at
+        );
       }
     }
   }
@@ -353,6 +375,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       disbursedDateStr,
       notes,
     } = item;
+    minDate = pickEarliestDate(minDate, disbursedDateStr);
 
     const sisaPinjaman = Math.max(0, principalAmount - totalTerangsur);
     const useExplicitMonthly =
@@ -485,6 +508,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         const effectiveTxDate = ym
           ? getEffectivePeriodDateIso(ym.year, ym.month)
           : safePaymentDate;
+        minDate = pickEarliestDate(minDate, effectiveTxDate);
         const paymentIso = `${safePaymentDate}T08:00:00.000Z`;
 
         insertStatements.push(
@@ -536,7 +560,19 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (insertStatements.length > 0) {
+    const dirtyStmt = isFullReplaceMode
+      ? buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso)
+      : buildMarkFiscalMonthDirtyStmt(context.env.DB, minDate, nowIso);
+    if (dirtyStmt) {
+      insertStatements.push(dirtyStmt);
+    }
     await executeChunkedBatch(context.env.DB, insertStatements, 60);
+  } else if (oldLoanIdsToDelete.size > 0) {
+    if (isFullReplaceMode) {
+      await markAllFiscalMonthsDirtySafe(context.env.DB, nowIso);
+    } else {
+      await markFiscalMonthDirtySafe(context.env.DB, minDate, nowIso);
+    }
   }
 
   if (oldLoanIdsToDelete.size > 0 || insertStatements.length > 0) {
