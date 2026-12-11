@@ -1,6 +1,7 @@
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { markFiscalMonthDirtySafe } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 import { calculateMonthlySnapshotD1, type MonthlyClosingSnapshotD1 } from './preview';
 
@@ -468,6 +469,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       cascadedMonths.push(targetMonth);
     }
   }
+
+  await markFiscalMonthDirtySafe(
+    env.DB,
+    `${fiscalYear}-${String(periodMonth).padStart(2, '0')}-01`
+  );
 
   return jsonResponse(
     {

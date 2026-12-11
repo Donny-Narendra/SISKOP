@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt, extractValidYmd } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PurchaseReturnRow {
@@ -511,6 +512,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const claimStatus =
     returnType === 'BARANG_RUSAK' ? 'HAPUS_BUKU' : 'MENUNGGU_PENGGANTIAN';
   const totalAmount = validatedItems.reduce((sum, item) => sum + item.subtotal, 0);
+  const effectiveReturnDate = extractValidYmd(returnDateRaw) || getTodayJakartaIso();
   const nowIso = new Date().toISOString();
   const returnId = crypto.randomUUID();
 
@@ -602,6 +604,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         )
       );
     });
+
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveReturnDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
 
     return statements;
   };

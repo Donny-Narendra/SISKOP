@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkAllFiscalMonthsDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PosSettingsRow {
@@ -512,6 +513,12 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
+      if (existingTables.has('fiscal_monthly_summaries')) {
+        const dirtyStmt = buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso);
+        if (dirtyStmt) {
+          statements.push(dirtyStmt);
+        }
+      }
       await context.env.DB.batch(statements);
       await safeRecalculateDashboardMetrics(context.env.DB);
     }

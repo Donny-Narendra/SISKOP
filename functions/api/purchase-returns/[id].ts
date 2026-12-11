@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
+import { markFiscalMonthDirtySafe, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 import { fetchPurchaseReturnById, isValidYmd } from './index';
 
@@ -171,6 +172,12 @@ export const onRequestPut: AppPagesFunction = async (context) => {
       409
     );
   }
+
+  await markFiscalMonthDirtySafe(
+    env.DB,
+    pickEarliestDate(existing.return_date, nextReturnDate),
+    nowIso
+  );
 
   const updatedReturn = await fetchPurchaseReturnById(env.DB, returnId);
 

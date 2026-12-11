@@ -8,6 +8,11 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  markFiscalMonthDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction, AuthUser } from '../../lib/types';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
@@ -2059,6 +2064,12 @@ export async function executeYearEndClosingD1(
     }
   }
 
+  await markFiscalMonthDirtySafe(
+    db,
+    pickEarliestDate(preview.closingDate, `${fiscalYear}-12-31`),
+    nowIso
+  );
+
   let openingMarkerLogged = false;
   try {
     const auditRes = await writeAuditLog(db, {
@@ -2458,6 +2469,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           data.user.id
         )
       );
+
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveDate, nowIso);
+      if (dirtyStmt) {
+        stmts.push(dirtyStmt);
+      }
 
       await env.DB.batch(stmts);
 

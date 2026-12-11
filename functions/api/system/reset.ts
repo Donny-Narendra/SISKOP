@@ -34,6 +34,7 @@ const TRANSACTIONAL_TABLES_DELETE_ORDER = [
   'shu_member_distributions',
   'fiscal_year_closings',
   'prior_year_adjustments',
+  'fiscal_monthly_summaries',
   'monthly_member_summaries',
   'monthly_closings',
   'member_clearance_logs',
@@ -68,6 +69,7 @@ const TRANSACTIONAL_TABLES_DELETE_ORDER = [
 const ALL_MEMBERS_TABLES_DELETE_ORDER = [
   'member_lebaran_rates',
   'shu_member_distributions',
+  'fiscal_monthly_summaries',
   'monthly_member_summaries',
   'member_clearance_logs',
   'failed_debit_transactions',
