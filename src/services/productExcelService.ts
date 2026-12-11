@@ -1,8 +1,8 @@
 import ExcelJS from 'exceljs';
+import { generateDeterministicAutoSku } from '../utils/autoSku';
 import { getProductCategories, ProductCategory } from './koperasiService';
 import {
   fetchAllProductsPaged,
-  generateDeterministicAutoSku,
   importProductsFromExcel,
   ImportProgress,
   ImportProductsResult,

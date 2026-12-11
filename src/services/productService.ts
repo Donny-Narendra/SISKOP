@@ -1,5 +1,8 @@
 import { apiFetch } from '../lib/apiClient';
+import { generateDeterministicAutoSku } from '../utils/autoSku';
 import type { Produk } from './koperasiService';
+
+export { generateDeterministicAutoSku } from '../utils/autoSku';
 
 export interface ImportProgress {
   currentBatch: number;
@@ -48,40 +51,6 @@ interface ProductUpsertPayload {
 }
 
 export const PRODUCT_IMPORT_CHUNK_SIZE = 250;
-
-function fnv1a32(input: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
-}
-
-/**
- * Menghasilkan kode SKU otomatis yang deterministik dan unik berbasis nama produk.
- * Format: AUTO-{SLUG_MAX_12}-{4_CHAR_HEX_HASH} dengan fallback akhiran -2, -3, dst.
- * bila terjadi bentrokan dengan SKU lain dalam berkas Excel.
- */
-export function generateDeterministicAutoSku(
-  productName: string,
-  usedSkus: Set<string>
-): string {
-  const normalizedName = productName.trim().replace(/\s+/g, ' ').toUpperCase();
-  const slug = normalizedName.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'ITEM';
-  const hash4 = fnv1a32(normalizedName).toString(16).toUpperCase().padStart(8, '0').slice(0, 4);
-  const baseSku = `AUTO-${slug}-${hash4}`;
-
-  let candidate = baseSku;
-  let suffix = 2;
-  while (usedSkus.has(candidate.toUpperCase())) {
-    candidate = `${baseSku}-${suffix}`;
-    suffix += 1;
-  }
-
-  usedSkus.add(candidate.toUpperCase());
-  return candidate;
-}
 
 export interface PagedProductsResult {
   products: Produk[];
