@@ -2,8 +2,8 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import LoginForm from './LoginForm';
-import { useAuth } from '../../contexts/AuthContext';
+import LoginForm, { resolvePostLoginPath } from './LoginForm';
+import { useAuth, type AuthUser } from '../../contexts/AuthContext';
 
 const mockLogin = vi.fn();
 const mockSetupAdmin = vi.fn();
@@ -82,5 +82,50 @@ describe('LoginForm Component', () => {
 
     expect(markup).toContain('Sistem Informasi Manajemen Koperasi');
     expect(markup).toContain('Memeriksa status sistem...');
+  });
+});
+
+describe('resolvePostLoginPath', () => {
+  const baseUser: AuthUser = {
+    id: 'u-1',
+    email: 'user@siskop.id',
+    full_name: 'User Test',
+    role: 'operator',
+    is_active: true,
+    can_access_pos: true,
+    can_access_opname: true,
+    opname_only: false,
+    restrictions: [],
+  };
+
+  it('redirects admin to /admin when fromPathname points to /operator/*', () => {
+    const admin: AuthUser = { ...baseUser, role: 'admin' };
+    expect(resolvePostLoginPath(admin, '/operator/stock-opname')).toBe('/admin');
+    expect(resolvePostLoginPath(admin, '/operator/other')).toBe('/admin');
+  });
+
+  it('redirects admin to /admin when fromPathname is absent or /login', () => {
+    const admin: AuthUser = { ...baseUser, role: 'admin' };
+    expect(resolvePostLoginPath(admin)).toBe('/admin');
+    expect(resolvePostLoginPath(admin, '/login')).toBe('/admin');
+    expect(resolvePostLoginPath(admin, '/')).toBe('/admin');
+  });
+
+  it('preserves valid admin fromPathname for admin users', () => {
+    const admin: AuthUser = { ...baseUser, role: 'admin' };
+    expect(resolvePostLoginPath(admin, '/admin/users')).toBe('/admin/users');
+  });
+
+  it('redirects opname_only or non-POS operator to /operator/stock-opname', () => {
+    const opnameUser: AuthUser = { ...baseUser, role: 'operator', opname_only: true };
+    expect(resolvePostLoginPath(opnameUser, '/admin')).toBe('/operator/stock-opname');
+    expect(resolvePostLoginPath({ ...baseUser, role: 'operator', can_access_pos: false })).toBe(
+      '/operator/stock-opname'
+    );
+  });
+
+  it('redirects standard POS operator to /admin/kasir when fromPathname is /admin', () => {
+    expect(resolvePostLoginPath(baseUser, '/admin')).toBe('/admin/kasir');
+    expect(resolvePostLoginPath(baseUser)).toBe('/admin/kasir');
   });
 });

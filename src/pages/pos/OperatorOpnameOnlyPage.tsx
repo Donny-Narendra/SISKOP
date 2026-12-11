@@ -175,7 +175,7 @@ export default function OperatorOpnameOnlyPage() {
     if (auth) {
       await auth.logout();
     }
-    navigate('/login', { replace: true });
+    navigate('/login', { replace: true, state: null });
   };
 
   const categories = useMemo(() => {

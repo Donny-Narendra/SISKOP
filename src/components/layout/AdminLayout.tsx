@@ -71,7 +71,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     if (auth) {
       await auth.logout();
     }
-    navigate('/login', { replace: true });
+    navigate('/login', { replace: true, state: null });
   };
 
   const initials = user?.name?.split(' ').map((n: string) => n[0]).join('').substring(0, 2).toUpperCase() || 'AD';

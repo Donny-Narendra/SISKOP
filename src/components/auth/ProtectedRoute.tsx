@@ -15,7 +15,7 @@ export default function ProtectedRoute({
   requireOpnameAccess?: boolean;
   requiredFeature?: string;
 }) {
-  const { user, loading, sessionReplacedMessage, verifyActiveSession } = useAuth();
+  const { user, loading, sessionReplacedMessage, isManualLogout, verifyActiveSession } = useAuth();
   const location = useLocation();
 
   useEffect(() => {
@@ -46,7 +46,7 @@ export default function ProtectedRoute({
     return (
       <Navigate
         to="/login"
-        state={{ from: location }}
+        state={isManualLogout ? null : { from: location }}
         replace
       />
     );

@@ -261,7 +261,7 @@ export default function POSHeader({
                 if (auth) {
                   await auth.logout();
                 }
-                navigate('/login', { replace: true });
+                navigate('/login', { replace: true, state: null });
               }}
             >
               <span className="material-symbols-outlined text-[16px]">

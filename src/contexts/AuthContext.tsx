@@ -35,6 +35,7 @@ export interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   sessionReplacedMessage: string | null;
+  isManualLogout?: boolean;
   login: (email: string, password: string) => Promise<AuthUser>;
   setupAdmin: (payload: SetupAdminPayload) => Promise<AuthUser>;
   logout: () => Promise<void>;
@@ -63,6 +64,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [sessionReplacedMessage, setSessionReplacedMessage] = useState<string | null>(null);
+  const [isManualLogout, setIsManualLogout] = useState<boolean>(false);
   const lastHeartbeatAtRef = useRef<number>(0);
 
   const refreshUser = useCallback(async (): Promise<AuthUser | null> => {
@@ -74,6 +76,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const normalized = normalizeAuthUser(data.user);
         lastHeartbeatAtRef.current = Date.now();
         setSessionReplacedMessage(null);
+        setIsManualLogout(false);
         setUser(normalized);
         return normalized;
       }
@@ -212,6 +215,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const normalized = normalizeAuthUser(data.user);
     lastHeartbeatAtRef.current = Date.now();
     setSessionReplacedMessage(null);
+    setIsManualLogout(false);
     setUser(normalized);
     return normalized;
   }, []);
@@ -224,6 +228,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const normalized = normalizeAuthUser(data.user);
     lastHeartbeatAtRef.current = Date.now();
     setSessionReplacedMessage(null);
+    setIsManualLogout(false);
     setUser(normalized);
     return normalized;
   }, []);
@@ -238,6 +243,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       lastHeartbeatAtRef.current = 0;
       setSessionReplacedMessage(null);
+      setIsManualLogout(true);
       setUser(null);
     }
   }, []);
@@ -247,6 +253,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       user,
       loading,
       sessionReplacedMessage,
+      isManualLogout,
       login,
       setupAdmin,
       logout,
@@ -258,6 +265,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       user,
       loading,
       sessionReplacedMessage,
+      isManualLogout,
       login,
       setupAdmin,
       logout,

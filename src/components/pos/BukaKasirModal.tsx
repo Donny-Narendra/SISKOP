@@ -46,10 +46,10 @@ export default function BukaKasirModal({
       if (auth) {
         await auth.logout();
       }
-      navigate('/login', { replace: true });
+      navigate('/login', { replace: true, state: null });
     } catch (error) {
       console.error('Gagal logout kasir:', error);
-      navigate('/login', { replace: true });
+      navigate('/login', { replace: true, state: null });
     } finally {
       setIsLoggingOut(false);
     }

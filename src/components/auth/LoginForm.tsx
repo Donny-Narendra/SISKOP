@@ -5,19 +5,30 @@ import { useBranding } from '../../contexts/BrandingContext';
 import { apiFetch } from '../../lib/apiClient';
 import { getKoperasiProfile } from '../../services/settingsService';
 
-function resolvePostLoginPath(user: AuthUser, fromPathname?: string): string {
+export function resolvePostLoginPath(user: AuthUser, fromPathname?: string): string {
   if (user.role === 'admin') {
-    if (fromPathname && fromPathname !== '/login' && fromPathname !== '/') {
+    if (
+      fromPathname &&
+      fromPathname !== '/login' &&
+      fromPathname !== '/' &&
+      !fromPathname.startsWith('/operator')
+    ) {
       return fromPathname;
     }
     return '/admin';
   }
 
   if (user.opname_only || !user.can_access_pos) {
-    return '/operator/stock-opname';
+    return user.can_access_opname ? '/operator/stock-opname' : '/admin/kasir';
   }
 
-  if (fromPathname && fromPathname !== '/login' && fromPathname !== '/') {
+  if (
+    fromPathname &&
+    fromPathname !== '/login' &&
+    fromPathname !== '/' &&
+    fromPathname !== '/admin' &&
+    !(fromPathname.startsWith('/operator') && !user.can_access_opname)
+  ) {
     return fromPathname;
   }
 
