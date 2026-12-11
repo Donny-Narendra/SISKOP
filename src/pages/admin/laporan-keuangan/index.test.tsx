@@ -30,6 +30,10 @@ import LaporanKeuangan, {
   computeCompactBalanceSummary,
   resolveCounterpartAccount,
   getJournalCounterpartInfo,
+  getFiscalMonthDateRange,
+  resolveSelectedFiscalMonth,
+  buildFiscalMonthOptions,
+  formatOpeningBalanceSubtext,
   type CashFlowTransaction,
   type ShuReferenceRow,
   type FinancialReportApiResponse,
@@ -5514,5 +5518,176 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
     expect(tfootSlice).toContain('Rp 250.000');
     expect(tfootSlice).toContain('Rp 100.000');
     expect(tfootSlice).toContain('Rp 150.000');
+  });
+
+  it('getFiscalMonthDateRange computes exact UTC calendar month bounds including leap February', () => {
+    expect(getFiscalMonthDateRange(2024, 2)).toEqual({
+      startDate: '2024-02-01',
+      endDate: '2024-02-29',
+    });
+    expect(getFiscalMonthDateRange(2026, 2)).toEqual({
+      startDate: '2026-02-01',
+      endDate: '2026-02-28',
+    });
+    expect(getFiscalMonthDateRange(2026, 9)).toEqual({
+      startDate: '2026-09-01',
+      endDate: '2026-09-30',
+    });
+    expect(getFiscalMonthDateRange(2026, 10)).toEqual({
+      startDate: '2026-10-01',
+      endDate: '2026-10-31',
+    });
+    expect(getFiscalMonthDateRange(2026, 12)).toEqual({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+    });
+  });
+
+  it('buildFiscalMonthOptions lists Januari..currentMonth for running fiscal year and all 12 months for past closed years', () => {
+    const septRef = new Date(2026, 8, 15);
+    const runningYearOptions = buildFiscalMonthOptions(2026, septRef);
+    expect(runningYearOptions).toHaveLength(9);
+    expect(runningYearOptions[0]).toEqual({
+      month: 1,
+      label: 'Januari 2026',
+      startDate: '2026-01-01',
+      endDate: '2026-01-31',
+    });
+    expect(runningYearOptions[8]).toEqual({
+      month: 9,
+      label: 'September 2026',
+      startDate: '2026-09-01',
+      endDate: '2026-09-30',
+    });
+    expect(runningYearOptions.some((opt) => opt.month >= 10)).toBe(false);
+
+    const pastYearOptions = buildFiscalMonthOptions(2025, septRef);
+    expect(pastYearOptions).toHaveLength(12);
+    expect(pastYearOptions[0].label).toBe('Januari 2025');
+    expect(pastYearOptions[11]).toEqual({
+      month: 12,
+      label: 'Desember 2025',
+      startDate: '2025-12-01',
+      endDate: '2025-12-31',
+    });
+
+    expect(buildFiscalMonthOptions(2027, septRef)).toEqual([]);
+  });
+
+  it('resolveSelectedFiscalMonth matches full-month ranges and returns empty string for custom or full-year ranges', () => {
+    expect(resolveSelectedFiscalMonth('2026-09-01', '2026-09-30', 2026)).toBe('9');
+    expect(resolveSelectedFiscalMonth('2026-02-01', '2026-02-28', 2026)).toBe('2');
+    expect(resolveSelectedFiscalMonth('2026-09-05', '2026-09-15', 2026)).toBe('');
+    expect(resolveSelectedFiscalMonth('2026-01-01', '2026-12-31', 2026)).toBe('');
+    expect(resolveSelectedFiscalMonth('2026-09-01', '2026-09-30', 2025)).toBe('');
+  });
+
+  it('formatOpeningBalanceSubtext formats FISCAL_MONTHLY_SUMMARY source labels cleanly while keeping legacy fallback', () => {
+    expect(
+      formatOpeningBalanceSubtext(18500000, '01/09/2026', {
+        balanceSource: 'FISCAL_MONTHLY_SUMMARY',
+        openingBalanceSourceLabel: 'Saldo Akhir Bulan Agustus 2026',
+      })
+    ).toBe('Saldo awal (Akhir Agustus 2026): Rp 18.500.000');
+
+    expect(
+      formatOpeningBalanceSubtext(3610000, '01/01/2026', {
+        balanceSource: 'FISCAL_MONTHLY_SUMMARY',
+        openingBalanceSourceLabel: 'Saldo Awal Tahun Fiskal 2026',
+      })
+    ).toBe('Saldo awal (Saldo Awal Tahun Fiskal 2026): Rp 3.610.000');
+
+    expect(
+      formatOpeningBalanceSubtext(25640000, '01/11/2026', {
+        balanceSource: 'LIVE_SCAN',
+        openingBalanceSourceLabel: null,
+      })
+    ).toBe('Saldo awal s/d 01/11/2026: Rp 25.640.000');
+  });
+
+  it('UI SSR replaces "Bulan Ini" with fiscal-month-select, renders dynamic Tahun preset, and displays FISCAL_MONTHLY_SUMMARY vault opening balance source', () => {
+    const html2026 = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-09-01"
+          initialEndDate="2026-09-30"
+          initialCashFlowData={{
+            openingBalance: 18500000,
+            prePeriodOpeningBalance: 18500000,
+            openingBalanceSource: 'live_scan',
+            openingBalanceArchive: null,
+            balanceSource: 'FISCAL_MONTHLY_SUMMARY',
+            openingBalanceSourceLabel: 'Saldo Akhir Bulan Agustus 2026',
+            inflowTotal: 500000,
+            outflowTotal: 0,
+            netCashflow: 500000,
+            closingBalance: 19000000,
+            transactions: [],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html2026).toContain('data-testid="fiscal-month-select"');
+    expect(html2026).toContain('Pilih Bulan...');
+    expect(html2026).toContain('Januari 2026');
+    expect(html2026).toContain('September 2026');
+    expect(html2026).toContain('<option value="9" selected="">September 2026</option>');
+    expect(html2026).not.toContain('Bulan Ini');
+
+    expect(html2026).toContain('data-testid="quick-preset-fiscal-year"');
+    expect(html2026).toContain('Tahun 2026');
+
+    expect(html2026).toContain('data-testid="vault-opening-balance-subtext"');
+    expect(html2026).toContain('Saldo awal (Akhir Agustus 2026): Rp 18.500.000');
+    expect(html2026).toContain('data-testid="vault-monthly-summary-badge"');
+    expect(html2026).toContain('Tersinkron Ringkasan Bulanan');
+    expect(html2026).not.toContain('data-testid="vault-archive-sync-badge"');
+
+    const html2025FullYear = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2025-05-01"
+          initialEndDate="2025-05-31"
+          initialCashFlowData={{
+            openingBalance: 10000000,
+            openingBalanceSource: 'monthly_closing',
+            openingBalanceArchive: {
+              fiscalYear: 2025,
+              periodMonth: 4,
+              cutoffDate: '2025-04-30',
+            },
+            balanceSource: 'FISCAL_MONTHLY_SUMMARY',
+            openingBalanceSourceLabel: 'Saldo Akhir Bulan April 2025',
+            inflowTotal: 0,
+            outflowTotal: 0,
+            netCashflow: 0,
+            closingBalance: 10000000,
+            transactions: [],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html2025FullYear).toContain('Tahun 2025');
+    expect(html2025FullYear).toContain('Desember 2025');
+    expect(html2025FullYear).toContain('<option value="5" selected="">Mei 2025</option>');
+    expect(html2025FullYear).toContain('Saldo awal (Akhir April 2025): Rp 10.000.000');
+    expect(html2025FullYear).toContain('data-testid="vault-archive-sync-badge"');
+    expect(html2025FullYear).not.toContain('data-testid="vault-monthly-summary-badge"');
+
+    const htmlCustomRange = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-01-01"
+          initialEndDate="2026-12-31"
+        />
+      </MemoryRouter>
+    );
+
+    expect(htmlCustomRange).toContain('<option value="" selected="">Pilih Bulan...</option>');
   });
 });
