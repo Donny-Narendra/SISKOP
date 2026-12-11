@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface InitialLoanInputRow {
@@ -536,6 +537,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   if (insertStatements.length > 0) {
     await executeChunkedBatch(context.env.DB, insertStatements, 60);
+  }
+
+  if (oldLoanIdsToDelete.size > 0 || insertStatements.length > 0) {
+    await safeRecalculateDashboardMetrics(context.env.DB);
   }
 
   return jsonResponse(

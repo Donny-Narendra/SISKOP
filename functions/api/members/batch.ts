@@ -5,6 +5,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 export const onRequestPost: AppPagesFunction = async ({ request, env, data }) => {
@@ -477,6 +478,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     if (statements.length > 0) {
       await executeChunkedBatch(env.DB, statements, 60);
+      await safeRecalculateDashboardMetrics(env.DB);
     }
 
     const successCount = uniqueMembers.length;

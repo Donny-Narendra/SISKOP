@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 import type { MemberRow } from './index';
 
@@ -236,6 +237,10 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     .bind(...bindings)
     .run();
 
+  if (body.status !== undefined || body.membership_status !== undefined) {
+    await safeRecalculateDashboardMetrics(context.env.DB);
+  }
+
   const updated = await context.env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
     .bind(memberId)
     .first<MemberRow>();
@@ -280,6 +285,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   await context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId).run();
+  await safeRecalculateDashboardMetrics(context.env.DB);
 
   await writeAuditLog(context.env.DB, {
     userId: context.data.user!.id,

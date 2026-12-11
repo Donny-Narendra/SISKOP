@@ -5,6 +5,7 @@ import {
   getTodayJakartaIso,
   toIntRupiah,
 } from '../../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
   buildEffectiveDisbursementTimestamp,
@@ -281,6 +282,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (statements.length > 0) {
     await executeChunkedBatch(context.env.DB, statements, 40);
   }
+
+  await safeRecalculateDashboardMetrics(context.env.DB);
 
   await writeAuditLog(context.env.DB, {
     userId: actor.id,

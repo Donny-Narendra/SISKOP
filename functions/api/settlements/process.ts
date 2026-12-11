@@ -6,6 +6,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MemberRow {
@@ -573,6 +574,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       409
     );
   }
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   await writeAuditLog(env.DB, {
     userId: data.user!.id,

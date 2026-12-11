@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 const PREVIEW_TABLES = [
@@ -195,6 +196,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const batchResults =
       statements.length > 0 ? await context.env.DB.batch(statements) : [];
 
+    await safeRecalculateDashboardMetrics(context.env.DB);
+
     const restoredMembersCount =
       restoreStatementIndex >= 0
         ? Number(batchResults[restoreStatementIndex]?.meta?.changes ?? 0)
@@ -301,6 +304,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const batchResults =
       statements.length > 0 ? await context.env.DB.batch(statements) : [];
+
+    await safeRecalculateDashboardMetrics(context.env.DB);
 
     const cashFlowDeleted =
       cashFlowDeleteIndex >= 0

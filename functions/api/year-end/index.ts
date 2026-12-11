@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction, AuthUser } from '../../lib/types';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
@@ -2051,6 +2052,9 @@ export async function executeYearEndClosingD1(
           creditedSavingsCount += 1;
         }
         await executeChunkedBatch(db, creditStmts, 40);
+        if (creditedSavingsCount > 0) {
+          await safeRecalculateDashboardMetrics(db);
+        }
       }
     }
   }
@@ -2456,6 +2460,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
 
       await env.DB.batch(stmts);
+
+      if (adjustmentTarget === 'MEMBER_SAVINGS') {
+        await safeRecalculateDashboardMetrics(env.DB);
+      }
 
       await writeAuditLog(env.DB, {
         userId: data.user.id,

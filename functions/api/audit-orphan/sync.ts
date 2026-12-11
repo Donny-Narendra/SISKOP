@@ -5,6 +5,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 type OrphanSourceTable =
@@ -331,6 +332,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     if (deletedCount > 0) {
+      await safeRecalculateDashboardMetrics(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
         userEmail: data.user!.email,
@@ -672,6 +674,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       createdCashFlowsCount > 0 ||
       cleanedLegacyCount > 0
     ) {
+      await safeRecalculateDashboardMetrics(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
         userEmail: data.user!.email,

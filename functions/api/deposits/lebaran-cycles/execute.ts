@@ -6,6 +6,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
   buildEffectiveDisbursementTimestamp,
@@ -242,6 +243,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   );
 
   await executeChunkedBatch(context.env.DB, finalStatements, 40);
+
+  if (actualDisbursedCount > 0) {
+    await safeRecalculateDashboardMetrics(context.env.DB);
+  }
 
   await writeAuditLog(context.env.DB, {
     userId: actor.id,

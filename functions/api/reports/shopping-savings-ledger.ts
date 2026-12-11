@@ -1,5 +1,6 @@
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface DepositTypeMiniRow {
@@ -816,6 +817,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
   if (statements.length > 0) {
     await executeChunkedBatch(env.DB, statements, 40);
+    if (syncedCount > 0) {
+      await safeRecalculateDashboardMetrics(env.DB);
+    }
   }
 
   return jsonResponse({ success: true, syncedCount }, 200);

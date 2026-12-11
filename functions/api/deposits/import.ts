@@ -6,6 +6,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ImportRowInput {
@@ -546,6 +547,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       .bind(rawEffectiveDate, nowIso)
       .run();
 
+    await safeRecalculateDashboardMetrics(env.DB);
+
     return jsonResponse(
       {
         success: true,
@@ -918,6 +921,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       await executeChunkedBatch(env.DB, recalcStmts, 60);
     }
 
+    await safeRecalculateDashboardMetrics(env.DB);
+
     return jsonResponse(
       {
         success: true,
@@ -1094,6 +1099,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   if (txStatements.length > 0) {
     await executeChunkedBatch(env.DB, txStatements, 60);
   }
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   return jsonResponse(
     {

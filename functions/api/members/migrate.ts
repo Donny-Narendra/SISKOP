@@ -8,6 +8,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MigrationRowInput {
@@ -358,6 +359,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     if (fastStatements.length > 0) {
       await executeChunkedBatch(context.env.DB, fastStatements, 60);
+      await safeRecalculateDashboardMetrics(context.env.DB);
     }
 
     return jsonResponse(
@@ -848,6 +850,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   if (statements.length > 0) {
     await executeChunkedBatch(context.env.DB, statements, 60);
+    await safeRecalculateDashboardMetrics(context.env.DB);
   }
 
   return jsonResponse(

@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface TargetLoanRow {
@@ -106,6 +107,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
        WHERE LOWER(COALESCE(status, '')) NOT IN ${NON_REVERTABLE_STATUSES_SQL}`
     ).bind(nowIso),
   ]);
+
+  await safeRecalculateDashboardMetrics(context.env.DB);
 
   const deletedCashFlow = Number(batchResults[0]?.meta?.changes ?? 0);
   const deletedRepayments = Number(batchResults[1]?.meta?.changes ?? 0);

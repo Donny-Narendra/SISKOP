@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface LoanRow {
@@ -325,6 +326,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     );
 
     await executeChunkedBatch(env.DB, statements, 40);
+    await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -579,6 +581,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     if (statements.length > 0) {
       await executeChunkedBatch(env.DB, statements, 40);
+      await safeRecalculateDashboardMetrics(env.DB);
     }
 
     await writeAuditLog(env.DB, {
@@ -810,6 +813,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     );
 
     await executeChunkedBatch(env.DB, statements, 40);
+    await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -1102,6 +1106,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     await executeChunkedBatch(env.DB, statements, 40);
+    await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -1310,6 +1315,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   );
 
   await executeChunkedBatch(env.DB, statements, 40);
+  await safeRecalculateDashboardMetrics(env.DB);
 
   await writeAuditLog(env.DB, {
     userId: data.user.id,

@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../../lib/types';
 
 interface ApproveLoanRow {
@@ -670,6 +671,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   await executeChunkedBatch(context.env.DB, statements, 40);
+  await safeRecalculateDashboardMetrics(context.env.DB);
 
   const updatedLoan = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(loan.id)

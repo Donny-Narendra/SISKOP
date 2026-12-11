@@ -1,6 +1,7 @@
 import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface MemberRow {
@@ -254,6 +255,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       nowIso
     )
     .run();
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   const created = await env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
     .bind(id)

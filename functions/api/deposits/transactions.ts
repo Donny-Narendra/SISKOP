@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface AccountLookupRow {
@@ -326,6 +327,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       ),
     ]);
 
+    await safeRecalculateDashboardMetrics(env.DB);
+
     const updatedAccount = await env.DB.prepare(
       'SELECT id, member_id, deposit_type_id, balance, updated_at FROM member_deposits WHERE id = ? LIMIT 1'
     )
@@ -610,6 +613,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   await executeChunkedBatch(env.DB, statements, 40);
+  await safeRecalculateDashboardMetrics(env.DB);
 
   const firstAccountId = Array.from(touchedAccountIds)[0];
   const updatedAccount = firstAccountId
@@ -842,6 +846,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   await executeChunkedBatch(env.DB, statements, 40);
+  await safeRecalculateDashboardMetrics(env.DB);
 
   for (const tx of targets) {
     await writeAuditLog(env.DB, {

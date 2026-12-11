@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 const VALID_LOAN_STATUSES = new Set([
@@ -374,6 +375,8 @@ async function handleUpdateLoan(
   )
     .bind(...bindParams)
     .run();
+
+  await safeRecalculateDashboardMetrics(context.env.DB);
 
   const updated = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(id)

@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CashFlowRow {
@@ -759,6 +760,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
          updated_at = ?`
       ).bind(nowIso),
     ]);
+
+    await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
