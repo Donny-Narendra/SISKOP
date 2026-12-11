@@ -1,15 +1,14 @@
 ## Current Position
-- **Phase**: 108 — Implementasi Tabel Singleton `dashboard_metrics` untuk Menghemat Kuota Read Cloudflare D1 pada Halaman `/admin` (completed)
-- **Task**: All waves complete and verified
-- **Status**: Verified
+- **Phase**: 109 — Sempurnakan Import Riwayat Penjualan (Analisa Selisih + Export Excel Bertanda, Auto-SKU Deterministik, & Anti-Dobel Nomor Nota) serta Bakukan Pola Marked Excel Re-Export ke Skill `cloudflare-d1-bulk-import`
+- **Task**: Planning complete (5 plans across 4 waves)
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 108 executed and verified across 3 waves (8 tasks, 11/11 must-haves PASS):
-- **Wave 1 (`313e48a1`, `a4d7b2b6`)**: Created `migrations/0011_dashboard_metrics.sql` with singleton table `dashboard_metrics` (`id = 'default'`, including 4 `savings_*_total` columns) and initial seed; applied & verified on local D1 (`siskop-db --local`).
-- **Wave 2 (`d0da19d0`, `a4903f09`, `483ea224`, `23e9a3af`)**: Built `functions/lib/dashboardMetrics.ts` (WIB helpers, `recalculateDashboardMetrics`, zero-scan incremental statement builders for `env.DB.batch()`), `functions/api/admin/dashboard-summary.ts` (`GET` 1 Row Read / 0 Row Writes, `POST` admin-only recalculate), and wired incremental/recalc hooks across POS checkout, parked-notes, products, stock movements/returns/opname, loans/repayments, deposits, members, settlements, and reset endpoints. Zero `INSERT OR REPLACE` in `functions/`.
-- **Wave 3 (`d29a24db`, `ca1ef1a7`, `33b97037`, `79e9af25`)**: Added `getDashboardSummary()` and `syncDashboardSummary()` in `src/services/dashboardService.ts`, migrated `src/pages/admin/AdminDashboard.tsx` to load all cards from `GET /api/admin/dashboard-summary` (fixing `parked_notes_count` bug, adding **Sinkronkan Ringkasan** button + `updated_at` timestamp), and added unit tests.
-- **Verification**: Independent `gsd-verifier` passed 11/11 must-haves (`VERIFICATION.md`), including `npx tsc -p functions/tsconfig.json --noEmit`, `npm run build`, Vitest suite, and local D1 query check.
+Phase 109 researched (`.gsd/phases/109/RESEARCH.md`) and planned across 5 atomic plans (15 tasks total, all plan-checker verified):
+- **Wave 1 (`109-1-PLAN.md`)**: Shared `src/utils/autoSku.ts` (deterministic `AUTO-{SLUG_MAX_12}-{4HEX}`) & `src/utils/markedExcelAnalysisExporter.ts` (2-sheet ExcelJS browser exporter, 0 D1 queries) + unit tests.
+- **Wave 2 (`109-2-PLAN.md`, `109-3-PLAN.md`)**: Real Cloudflare D1 backend endpoints for duplicate invoice detection (`<= 80` bind params per sub-batch) and idempotent historical sales batch import (replacing the current stub), plus parser upgrade (row-level `analyzedRows[]`, memoized Auto-SKU toggle) & `/admin/laporan-retail` modal UI (duplicate banner, mismatch summary, paginated preview, Marked Excel Re-Export).
+- **Wave 3 (`109-4-PLAN.md`)**: Standardize Pre-Import Mismatch Detection & Marked Excel Re-Export in `.agents/skills/cloudflare-d1-bulk-import/SKILL.md` & `PROJECT_RULES.md`, and roll out to Products, Savings Matrix, Salary Deductions, and BatchUpdater imports.
+- **Wave 4 (`109-5-PLAN.md`)**: Roll out Marked Excel Re-Export to Members, Initial Savings, and Initial Loans imports in `/admin/anggota`, plus full Phase 109 verification (`validate-skills.ps1`, `tsc`, `vitest`, `npm run build`).
 
 ## Next Steps
-1. Uji langsung halaman `/admin` di browser lokal (cek Network tab: 1 request `GET /api/admin/dashboard-summary`) dan coba tombol **Sinkronkan Ringkasan**.
-2. Saat siap deploy ke produksi Cloudflare Pages, jalankan migrasi remote (`npx wrangler d1 migrations apply siskop-db --remote`) sebelum atau bersamaan dengan push ke GitHub.
+1. `/execute 109` — Execute all 5 plans across Waves 1–4.
