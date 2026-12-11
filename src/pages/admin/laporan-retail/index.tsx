@@ -21,7 +21,8 @@ import {
   Eye,
   X,
   Upload,
-  Download
+  Download,
+  ChevronLeft
 } from 'lucide-react';
 import SaleReceiptModal from '../../../components/admin/SaleReceiptModal';
 import {
@@ -29,6 +30,7 @@ import {
   getFastMovingProducts,
   getStockValuation,
   getShiftReconciliationReport,
+  checkDuplicateHistoricalSalesInvoices,
   importHistoricalSalesBatch,
   type EndOfDayReport,
   type FastMovingProduct,
@@ -39,9 +41,15 @@ import {
 import { exportRetailToExcel, exportRetailReportToPdf, exportSalesLogToExcel } from '../../../utils/retailExporter';
 import {
   parseHistoricalSalesExcel,
+  applyExistingInvoicesToSalesAnalysis,
   downloadHistoricalSalesTemplate,
-  type ParsedHistoricalSalesResult
+  type ParsedHistoricalSalesResult,
+  type AnalyzedSalesRow
 } from '../../../utils/retailImporter';
+import {
+  exportMarkedImportAnalysisExcel,
+  type MarkedImportRowStatus
+} from '../../../utils/markedExcelAnalysisExporter';
 import { getKoperasiProfile, KoperasiProfile, DEFAULT_KOPERASI_PROFILE } from '../../../services/settingsService';
 import { useFeedback } from '../../../context/FeedbackContext';
 import { ZReportSlip } from '../../../components/pos/ZReportSlip';
@@ -57,6 +65,7 @@ const getLocalDateString = (d = new Date()) => {
 const formatRp = (n: number) => 'Rp ' + Math.round(n).toLocaleString('id-ID');
 const today = getLocalDateString();
 const startOfMonth = getLocalDateString(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+const DETAIL_PAGE_SIZE = 50;
 
 type TabKey = 'tutup-kasir' | 'terlaris' | 'stok';
 
@@ -181,13 +190,25 @@ export default function LaporanRetail() {
 
   // Import Excel Riwayat Penjualan state
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [importFileObj, setImportFileObj] = useState<File | null>(null);
+  const [autoSkuWhenEmpty, setAutoSkuWhenEmpty] = useState(true);
   const [parsedImportData, setParsedImportData] = useState<ParsedHistoricalSalesResult | null>(null);
   const [importFileName, setImportFileName] = useState('');
   const [isParsingImport, setIsParsingImport] = useState(false);
+  const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
+  const [duplicateCheckWarning, setDuplicateCheckWarning] = useState<string | null>(null);
+  const [duplicateCheckResult, setDuplicateCheckResult] = useState<{
+    existingInvoices: string[];
+    existingCount: number;
+  } | null>(null);
   const [isImportingSales, setIsImportingSales] = useState(false);
   const [syncImportToCashFlow, setSyncImportToCashFlow] = useState(false);
   const [importProgress, setImportProgress] = useState<HistoricalSalesImportProgress | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState(false);
+  const [isDetailViewerOpen, setIsDetailViewerOpen] = useState(false);
+  const [detailFilterStatus, setDetailFilterStatus] = useState<'ALL' | MarkedImportRowStatus>('ALL');
+  const [detailPage, setDetailPage] = useState(1);
 
   // Pagination for out-of-stock products table
   const [outOfStockPage, setOutOfStockPage] = useState<number>(1);
@@ -299,18 +320,161 @@ export default function LaporanRetail() {
     }
   };
 
+  const existingInvoiceSet = useMemo(
+    () =>
+      new Set(
+        duplicateCheckResult?.existingInvoices ??
+          parsedImportData?.existingInvoiceNumbers ??
+          []
+      ),
+    [duplicateCheckResult, parsedImportData]
+  );
+
+  const invoicesToImport = useMemo(
+    () =>
+      (parsedImportData?.invoices ?? []).filter(
+        (inv) => !existingInvoiceSet.has(inv.notaNo)
+      ),
+    [parsedImportData, existingInvoiceSet]
+  );
+
+  const importableItemRowsCount = useMemo(
+    () => invoicesToImport.reduce((sum, inv) => sum + inv.items.length, 0),
+    [invoicesToImport]
+  );
+
+  const importableOmzet = useMemo(
+    () => invoicesToImport.reduce((sum, inv) => sum + inv.totalAmount, 0),
+    [invoicesToImport]
+  );
+
+  const existingInvoiceCount =
+    duplicateCheckResult?.existingCount ??
+    parsedImportData?.existingInvoiceNumbers?.length ??
+    0;
+
+  const hasImportDiscrepancies = Boolean(
+    parsedImportData &&
+      (parsedImportData.validRowCount !== parsedImportData.totalRawRows ||
+        existingInvoiceCount > 0)
+  );
+
+  const importStatusCounts = useMemo(() => {
+    const rows = parsedImportData?.analyzedRows ?? [];
+    const counts: Record<'ALL' | MarkedImportRowStatus, number> = {
+      ALL: rows.length,
+      SKIPPED: 0,
+      MERGED_DUPLICATE: 0,
+      ALREADY_IMPORTED: 0,
+      VALID: 0,
+    };
+    for (const r of rows) {
+      counts[r.status] = (counts[r.status] ?? 0) + 1;
+    }
+    return counts;
+  }, [parsedImportData]);
+
+  const filteredAnalyzedRows = useMemo(() => {
+    const rows = parsedImportData?.analyzedRows ?? [];
+    if (detailFilterStatus === 'ALL') return rows;
+    return rows.filter((r) => r.status === detailFilterStatus);
+  }, [parsedImportData, detailFilterStatus]);
+
+  const totalDetailPages = Math.max(
+    1,
+    Math.ceil(filteredAnalyzedRows.length / DETAIL_PAGE_SIZE)
+  );
+
+  const paginatedAnalyzedRows = useMemo(() => {
+    const safePage = Math.min(detailPage, totalDetailPages);
+    const startIdx = (safePage - 1) * DETAIL_PAGE_SIZE;
+    return filteredAnalyzedRows.slice(startIdx, startIdx + DETAIL_PAGE_SIZE);
+  }, [filteredAnalyzedRows, detailPage, totalDetailPages]);
+
   const handleOpenImportModal = () => {
+    setImportFileObj(null);
+    setAutoSkuWhenEmpty(true);
     setParsedImportData(null);
     setImportFileName('');
     setImportError(null);
     setImportProgress(null);
     setSyncImportToCashFlow(false);
+    setIsCheckingDuplicates(false);
+    setDuplicateCheckWarning(null);
+    setDuplicateCheckResult(null);
+    setIsDetailViewerOpen(false);
+    setDetailFilterStatus('ALL');
+    setDetailPage(1);
     setIsImportModalOpen(true);
   };
 
   const handleCloseImportModal = () => {
     if (isImportingSales) return;
     setIsImportModalOpen(false);
+    setImportFileObj(null);
+    setAutoSkuWhenEmpty(true);
+    setParsedImportData(null);
+    setImportFileName('');
+    setImportError(null);
+    setImportProgress(null);
+    setIsCheckingDuplicates(false);
+    setDuplicateCheckWarning(null);
+    setDuplicateCheckResult(null);
+    setIsDetailViewerOpen(false);
+    setDetailFilterStatus('ALL');
+    setDetailPage(1);
+  };
+
+  const parseAndCheckImportFile = async (file: File, useAutoSku: boolean) => {
+    setIsParsingImport(true);
+    setIsCheckingDuplicates(false);
+    setImportError(null);
+    setDuplicateCheckWarning(null);
+    setDuplicateCheckResult(null);
+    setParsedImportData(null);
+    setIsDetailViewerOpen(false);
+    setDetailFilterStatus('ALL');
+    setDetailPage(1);
+
+    try {
+      const parsed = await parseHistoricalSalesExcel(file, {
+        autoSkuWhenEmpty: useAutoSku,
+      });
+      setParsedImportData(parsed);
+      setIsParsingImport(false);
+
+      if (parsed.invoices.length > 0) {
+        setIsCheckingDuplicates(true);
+        try {
+          const dupRes = await checkDuplicateHistoricalSalesInvoices({
+            minDate: parsed.minDate,
+            maxDate: parsed.maxDate,
+            invoiceNumbers: parsed.invoices.map((inv) => inv.notaNo),
+          });
+          setDuplicateCheckResult(dupRes);
+          setParsedImportData(
+            applyExistingInvoicesToSalesAnalysis(parsed, dupRes.existingInvoices)
+          );
+        } catch (dupErr: any) {
+          console.warn('Gagal memeriksa duplikasi nomor nota:', dupErr);
+          setDuplicateCheckWarning(
+            dupErr?.message
+              ? `Peringatan cek duplikasi nota: ${dupErr.message}. Server tetap akan menjaga anti-duplikasi saat impor.`
+              : 'Tidak dapat memeriksa duplikasi nomor nota sebelum impor. Server tetap akan menjaga anti-duplikasi saat impor.'
+          );
+          setDuplicateCheckResult({ existingInvoices: [], existingCount: 0 });
+        } finally {
+          setIsCheckingDuplicates(false);
+        }
+      } else {
+        setDuplicateCheckResult({ existingInvoices: [], existingCount: 0 });
+      }
+    } catch (err: any) {
+      setIsParsingImport(false);
+      setImportError(
+        err?.message || 'Gagal membaca file Excel. Pastikan format sesuai template.'
+      );
+    }
   };
 
   const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -318,23 +482,81 @@ export default function LaporanRetail() {
     e.target.value = '';
     if (!file) return;
 
-    setIsParsingImport(true);
-    setImportError(null);
-    setParsedImportData(null);
+    setImportFileObj(file);
     setImportFileName(file.name);
+    await parseAndCheckImportFile(file, autoSkuWhenEmpty);
+  };
 
+  const handleToggleAutoSku = async (nextVal: boolean) => {
+    setAutoSkuWhenEmpty(nextVal);
+    if (importFileObj) {
+      await parseAndCheckImportFile(importFileObj, nextVal);
+    }
+  };
+
+  const handleExportAnalysisExcel = async () => {
+    if (!parsedImportData || parsedImportData.analyzedRows.length === 0) return;
+    setIsExportingAnalysis(true);
     try {
-      const parsed = await parseHistoricalSalesExcel(file);
-      setParsedImportData(parsed);
+      const baseName = importFileName.replace(/\.[^.]+$/, '') || 'hasil';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Import_Penjualan_${baseName}.xlsx`,
+        columns: [
+          { key: 'sku', header: 'sku', width: 22, isText: true },
+          { key: 'name', header: 'name', width: 32 },
+          { key: 'notaNo', header: 'no. nota', width: 22, isText: true },
+          { key: 'saleDate', header: 'sale date', width: 15 },
+          { key: 'quantity', header: 'Sale Quantity', width: 15 },
+          { key: 'salePrice', header: 'sale price', width: 16 },
+          { key: 'buyPrice', header: 'buy price', width: 16 },
+        ],
+        rows: parsedImportData.analyzedRows.map((r: AnalyzedSalesRow) => ({
+          excelRowNumber: r.excelRowNumber,
+          data: {
+            sku: r.resolvedSku || r.sku,
+            name: r.name,
+            notaNo: r.notaNo,
+            saleDate: r.resolvedSaleDate || r.saleDateRaw,
+            quantity:
+              r.quantityRaw !== '' && r.quantityRaw !== undefined
+                ? r.quantityRaw
+                : r.resolvedQuantity,
+            salePrice:
+              r.salePriceRaw !== '' && r.salePriceRaw !== undefined
+                ? r.salePriceRaw
+                : r.resolvedSalePrice,
+            buyPrice:
+              r.buyPriceRaw !== '' && r.buyPriceRaw !== undefined
+                ? r.buyPriceRaw
+                : r.resolvedBuyPrice,
+          },
+          status: r.status,
+          reasonCode: r.reasonCode,
+          reasonLabel:
+            r.isAutoSku && r.status === 'VALID'
+              ? `${r.reasonLabel} (Auto-SKU: ${r.resolvedSku})`
+              : r.reasonLabel,
+        })),
+      });
+      showToast('File Excel analisa bertanda berhasil diunduh.', 'success');
     } catch (err: any) {
-      setImportError(err?.message || 'Gagal membaca file Excel. Pastikan format sesuai template.');
+      console.error('Error exporting marked analysis Excel:', err);
+      showToast(err?.message || 'Gagal mengekspor Excel analisa.', 'error');
     } finally {
-      setIsParsingImport(false);
+      setIsExportingAnalysis(false);
     }
   };
 
   const handleConfirmImportSales = async () => {
-    if (!parsedImportData || parsedImportData.invoices.length === 0 || isImportingSales) return;
+    if (
+      !parsedImportData ||
+      invoicesToImport.length === 0 ||
+      isImportingSales ||
+      isParsingImport ||
+      isCheckingDuplicates
+    ) {
+      return;
+    }
 
     setIsImportingSales(true);
     setImportError(null);
@@ -342,24 +564,44 @@ export default function LaporanRetail() {
       stage: 'products',
       stageLabel: 'Memulai proses impor...',
       processedRows: 0,
-      totalRows: parsedImportData.totalItemRows,
+      totalRows: importableItemRowsCount,
       currentBatch: 0,
-      totalBatches: Math.ceil(parsedImportData.invoices.length / 100),
+      totalBatches: Math.max(1, Math.ceil(importableItemRowsCount / 250)),
     });
 
     try {
       const result = await importHistoricalSalesBatch(
-        parsedImportData.invoices,
+        invoicesToImport,
         { syncToCashFlow: syncImportToCashFlow },
         (prog) => setImportProgress(prog)
       );
 
+      const skippedNotes: string[] = [];
+      if (result.skippedExistingInvoices > 0) {
+        skippedNotes.push(
+          `${result.skippedExistingInvoices.toLocaleString('id-ID')} nota duplikat di database dilewati`
+        );
+      } else if (existingInvoiceCount > 0) {
+        skippedNotes.push(
+          `${existingInvoiceCount.toLocaleString('id-ID')} nota sudah pernah diimpor dilewati`
+        );
+      }
+      if (result.createdProducts > 0) {
+        skippedNotes.push(
+          `${result.createdProducts.toLocaleString('id-ID')} SKU produk baru dibuat`
+        );
+      }
+      const suffix = skippedNotes.length > 0 ? ` (${skippedNotes.join(', ')})` : '';
+
       showToast(
-        `Impor berhasil: ${result.importedInvoices.toLocaleString('id-ID')} nota (${result.importedItems.toLocaleString('id-ID')} baris item) disimpan.`,
+        `Impor berhasil: ${result.importedInvoices.toLocaleString('id-ID')} nota (${result.importedItems.toLocaleString('id-ID')} baris item) disimpan${suffix}.`,
         'success'
       );
       setIsImportModalOpen(false);
+      setImportFileObj(null);
       setParsedImportData(null);
+      setDuplicateCheckResult(null);
+      setIsDetailViewerOpen(false);
       await loadRetailReport(false);
     } catch (err: any) {
       console.error('Error importing historical sales:', err);
@@ -1194,7 +1436,11 @@ export default function LaporanRetail() {
         ═══════════════════════════════════════ */}
         {isImportModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 print:hidden">
-            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]">
+            <div
+              className={`bg-white rounded-2xl shadow-2xl border border-slate-200 w-full ${
+                isDetailViewerOpen ? 'max-w-5xl' : 'max-w-2xl'
+              } overflow-hidden flex flex-col max-h-[92vh] transition-all`}
+            >
               {/* Header */}
               <div className="px-6 py-4 border-b border-slate-200 bg-[#F8FAFC] flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
@@ -1206,7 +1452,7 @@ export default function LaporanRetail() {
                       Import Riwayat Penjualan (.xlsx)
                     </h3>
                     <p className="text-xs text-slate-500">
-                      Mendukung skala 5.000+ baris transaksi secara bertahap
+                      Mendukung skala 5.000+ baris transaksi, Auto-SKU, anti-dobel nota & analisa Excel bertanda
                     </p>
                   </div>
                 </div>
@@ -1244,31 +1490,68 @@ export default function LaporanRetail() {
                   </p>
                 </div>
 
+                {/* Auto-SKU Checkbox */}
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoSkuWhenEmpty}
+                    onChange={(e) => handleToggleAutoSku(e.target.checked)}
+                    disabled={isParsingImport || isCheckingDuplicates || isImportingSales}
+                    className="mt-0.5 rounded border-slate-300 text-[#0D9488] focus:ring-[#0D9488] disabled:opacity-50"
+                  />
+                  <div className="text-xs">
+                    <div className="font-medium text-slate-800">
+                      Buat Auto-SKU otomatis (AUTO-...) bila kolom sku kosong
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Menggunakan rumus deterministik yang sama persis dengan katalog produk (/admin/produk) agar nama produk identik memakai SKU yang sama.
+                    </div>
+                  </div>
+                </label>
+
                 {/* File input */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
                     Pilih File Excel (.xlsx)
                   </label>
-                  <label className={`flex flex-col items-center justify-center border-2 border-dashed rounded-xl p-5 transition ${
-                    isImportingSales
-                      ? 'border-slate-200 bg-slate-50 cursor-not-allowed opacity-60'
-                      : 'border-slate-300 hover:border-[#0D9488] bg-white cursor-pointer'
-                  }`}>
+                  <label
+                    className={`flex flex-col items-center justify-center border-2 border-dashed rounded-xl p-5 transition ${
+                      isImportingSales || isParsingImport || isCheckingDuplicates
+                        ? 'border-slate-200 bg-slate-50 cursor-not-allowed opacity-60'
+                        : 'border-slate-300 hover:border-[#0D9488] bg-white cursor-pointer'
+                    }`}
+                  >
                     <Upload className="w-6 h-6 text-[#0D9488] mb-1.5" />
                     <span className="text-xs font-medium text-slate-700">
                       {isParsingImport
-                        ? 'Membaca & mengelompokkan baris Excel...'
+                        ? 'Membaca & mengaudit baris Excel...'
                         : importFileName || 'Klik untuk memilih file .xlsx / .xls / .csv'}
                     </span>
                     <input
                       type="file"
                       accept=".xlsx,.xls,.csv"
                       onChange={handleImportFileChange}
-                      disabled={isImportingSales || isParsingImport}
+                      disabled={isImportingSales || isParsingImport || isCheckingDuplicates}
                       className="hidden"
                     />
                   </label>
                 </div>
+
+                {/* Duplicate Checking Spinner */}
+                {isCheckingDuplicates && (
+                  <div className="bg-sky-50 border border-sky-200 text-sky-800 rounded-xl p-3 text-xs flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0 text-sky-600" />
+                    <span>Memeriksa duplikasi nomor nota di database...</span>
+                  </div>
+                )}
+
+                {/* Non-blocking Duplicate Check Warning */}
+                {duplicateCheckWarning && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-xl p-3 text-xs flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                    <span>{duplicateCheckWarning}</span>
+                  </div>
+                )}
 
                 {/* Error */}
                 {importError && (
@@ -1278,33 +1561,337 @@ export default function LaporanRetail() {
                   </div>
                 )}
 
+                {/* Prominent Duplicate Invoice Warning Banner */}
+                {parsedImportData && !isCheckingDuplicates && existingInvoiceCount > 0 && (
+                  <div
+                    className={`rounded-xl p-3.5 text-xs flex items-start gap-2.5 border ${
+                      invoicesToImport.length === 0
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : 'bg-amber-50 border-amber-300 text-amber-900'
+                    }`}
+                  >
+                    <AlertTriangle
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        invoicesToImport.length === 0 ? 'text-red-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="space-y-1">
+                      <div className="font-semibold">
+                        {existingInvoiceCount.toLocaleString('id-ID')} dari{' '}
+                        {parsedImportData.totalInvoices.toLocaleString('id-ID')} nomor nota sudah pernah diimpor sebelumnya dan akan otomatis dilewati agar omzet tidak ganda.
+                      </div>
+                      {invoicesToImport.length === 0 && (
+                        <div className="text-[11px]">
+                          Seluruh nota valid pada file ini sudah tercatat di database sehingga tidak ada nota baru yang perlu diimpor.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Parsed summary */}
                 {parsedImportData && (
-                  <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-4 space-y-2.5">
+                  <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-4 space-y-2">
                     <div className="flex justify-between items-center text-xs">
-                      <span className="text-slate-600">Total Baris Item</span>
+                      <span className="text-slate-600">Total Baris Data Excel</span>
                       <span className="font-bold text-[#0F2942]">
-                        {parsedImportData.totalItemRows.toLocaleString('id-ID')} baris
+                        {parsedImportData.totalRawRows.toLocaleString('id-ID')} baris
                       </span>
                     </div>
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-slate-600">Total Baris Item Siap Impor</span>
+                      <span className="font-bold text-[#0F2942]">
+                        {importableItemRowsCount.toLocaleString('id-ID')} baris
+                      </span>
+                    </div>
+                    {parsedImportData.autoSkuCount > 0 && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-slate-600">Auto-SKU Dibuat</span>
+                        <span className="font-semibold text-[#0D9488]">
+                          {parsedImportData.autoSkuCount.toLocaleString('id-ID')} baris
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-600">Total Nomor Nota</span>
                       <span className="font-bold text-[#0F2942]">
                         {parsedImportData.totalInvoices.toLocaleString('id-ID')} nota
+                        {existingInvoiceCount > 0 && (
+                          <span className="font-normal text-slate-500">
+                            {' '}
+                            ({invoicesToImport.length.toLocaleString('id-ID')} baru)
+                          </span>
+                        )}
                       </span>
                     </div>
+                    {existingInvoiceCount > 0 && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-amber-800">Nota Sudah Ada / Akan Dilewati</span>
+                        <span className="font-bold text-amber-700">
+                          {existingInvoiceCount.toLocaleString('id-ID')} nota
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-600">Rentang Tanggal</span>
                       <span className="font-semibold text-slate-800">
-                        {parsedImportData.minDate} s/d {parsedImportData.maxDate}
+                        {parsedImportData.minDate
+                          ? `${parsedImportData.minDate} s/d ${parsedImportData.maxDate}`
+                          : '-'}
                       </span>
                     </div>
                     <div className="flex justify-between items-center text-xs border-t border-emerald-200/80 pt-2">
                       <span className="text-slate-700 font-medium">Total Nilai Penjualan</span>
-                      <span className="font-bold text-[#0D9488] text-sm">
-                        {formatRp(parsedImportData.totalOmzet)}
+                      <div className="text-right">
+                        <span className="font-bold text-[#0D9488] text-sm">
+                          {formatRp(
+                            existingInvoiceCount > 0
+                              ? importableOmzet
+                              : parsedImportData.totalOmzet
+                          )}
+                        </span>
+                        {existingInvoiceCount > 0 && (
+                          <div className="text-[11px] text-slate-500">
+                            Total file mentah: {formatRp(parsedImportData.totalOmzet)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Discrepancy / Mismatch Analysis Card */}
+                {parsedImportData && hasImportDiscrepancies && (
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="text-xs font-semibold text-amber-900">
+                            Analisa Selisih & Peringatan Data Excel
+                          </div>
+                          <div className="text-[11px] text-amber-800 mt-0.5">
+                            Ditemukan perbedaan antara total baris Excel ({parsedImportData.totalRawRows.toLocaleString('id-ID')}) dan baris siap impor bersih, atau nomor nota yang sudah ada di database.
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {Object.keys(parsedImportData.skipSummaryByReason).length > 0 && (
+                      <ul className="space-y-1 bg-white/80 border border-amber-200/80 rounded-lg p-2.5 text-xs">
+                        {Object.entries(parsedImportData.skipSummaryByReason).map(
+                          ([code, info]) => (
+                            <li
+                              key={code}
+                              className="flex items-center justify-between gap-2 text-slate-700"
+                            >
+                              <span>{info.label}</span>
+                              <span className="font-semibold text-amber-900 shrink-0">
+                                {info.count.toLocaleString('id-ID')} baris
+                              </span>
+                            </li>
+                          )
+                        )}
+                      </ul>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={handleExportAnalysisExcel}
+                        disabled={isExportingAnalysis || isImportingSales}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+                      >
+                        {isExportingAnalysis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Export Excel Bertanda untuk Analisa (.xlsx)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsDetailViewerOpen((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100/70 text-amber-900 text-xs font-medium transition cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>
+                          {isDetailViewerOpen
+                            ? 'Tutup Rincian di Layar'
+                            : 'Lihat Rincian di Layar'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Paginated On-Screen Detail Viewer (50 rows/page) */}
+                {parsedImportData && isDetailViewerOpen && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                    <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { key: 'ALL', label: 'Semua' },
+                            { key: 'SKIPPED', label: 'Dilewati' },
+                            { key: 'MERGED_DUPLICATE', label: 'Duplikat/Digabung' },
+                            { key: 'ALREADY_IMPORTED', label: 'Sudah Diimpor' },
+                            { key: 'VALID', label: 'Siap Impor' },
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.key}
+                            type="button"
+                            onClick={() => {
+                              setDetailFilterStatus(tab.key);
+                              setDetailPage(1);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
+                              detailFilterStatus === tab.key
+                                ? 'bg-[#0F2942] text-white'
+                                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {tab.label} ({importStatusCounts[tab.key].toLocaleString('id-ID')})
+                          </button>
+                        ))}
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        Halaman {Math.min(detailPage, totalDetailPages)} / {totalDetailPages}
                       </span>
                     </div>
+
+                    <div className="max-h-72 overflow-auto">
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead className="sticky top-0 bg-slate-100 text-slate-600 z-10">
+                          <tr>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">Baris</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">SKU</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">Nama</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">No. Nota</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">Tanggal</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold text-right">Qty</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold text-right">Harga</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">Status</th>
+                            <th className="px-2.5 py-2 border-b border-slate-200 font-semibold">Alasan / Analisa</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {paginatedAnalyzedRows.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={9}
+                                className="px-3 py-6 text-center text-slate-400"
+                              >
+                                Tidak ada baris dengan status ini.
+                              </td>
+                            </tr>
+                          ) : (
+                            paginatedAnalyzedRows.map((row) => (
+                              <tr
+                                key={`${row.excelRowNumber}-${row.notaNo}-${row.resolvedSku}`}
+                                className={
+                                  row.status === 'SKIPPED'
+                                    ? 'bg-red-50/70'
+                                    : row.status === 'MERGED_DUPLICATE' ||
+                                        row.status === 'ALREADY_IMPORTED'
+                                      ? 'bg-amber-50/70'
+                                      : 'hover:bg-slate-50'
+                                }
+                              >
+                                <td className="px-2.5 py-1.5 font-mono text-slate-600">
+                                  {row.excelRowNumber}
+                                </td>
+                                <td className="px-2.5 py-1.5 font-mono text-slate-800 whitespace-nowrap">
+                                  <span>{row.resolvedSku || row.sku || '-'}</span>
+                                  {row.isAutoSku && (
+                                    <span className="ml-1 px-1 py-0.5 rounded bg-teal-100 text-teal-800 text-[9px] font-semibold">
+                                      AUTO
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-slate-800 max-w-[160px] truncate">
+                                  {row.name || '-'}
+                                </td>
+                                <td className="px-2.5 py-1.5 font-mono text-slate-700 whitespace-nowrap">
+                                  {row.notaNo || '-'}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-slate-700 whitespace-nowrap">
+                                  {row.resolvedSaleDate || row.saleDateRaw || '-'}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right font-mono">
+                                  {String(row.quantityRaw ?? row.resolvedQuantity)}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right font-mono">
+                                  {String(row.salePriceRaw ?? row.resolvedSalePrice)}
+                                </td>
+                                <td className="px-2.5 py-1.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                      row.status === 'SKIPPED'
+                                        ? 'bg-red-100 text-red-800'
+                                        : row.status === 'MERGED_DUPLICATE' ||
+                                            row.status === 'ALREADY_IMPORTED'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                  >
+                                    {row.status === 'SKIPPED'
+                                      ? 'DILEWATI'
+                                      : row.status === 'MERGED_DUPLICATE'
+                                        ? 'DIGABUNG'
+                                        : row.status === 'ALREADY_IMPORTED'
+                                          ? 'SUDAH DIIMPOR'
+                                          : 'SIAP IMPOR'}
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-1.5 text-slate-700">
+                                  {row.reasonLabel}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {filteredAnalyzedRows.length > DETAIL_PAGE_SIZE && (
+                      <div className="px-3.5 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
+                        <span>
+                          Menampilkan{' '}
+                          {((Math.min(detailPage, totalDetailPages) - 1) * DETAIL_PAGE_SIZE + 1).toLocaleString('id-ID')}
+                          –
+                          {Math.min(
+                            Math.min(detailPage, totalDetailPages) * DETAIL_PAGE_SIZE,
+                            filteredAnalyzedRows.length
+                          ).toLocaleString('id-ID')}{' '}
+                          dari {filteredAnalyzedRows.length.toLocaleString('id-ID')} baris
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailPage((p) => Math.max(1, p - 1))}
+                            disabled={detailPage <= 1}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Prev</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDetailPage((p) => Math.min(totalDetailPages, p + 1))
+                            }
+                            disabled={detailPage >= totalDetailPages}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                          >
+                            <span>Next</span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1371,7 +1958,13 @@ export default function LaporanRetail() {
                 <button
                   type="button"
                   onClick={handleConfirmImportSales}
-                  disabled={!parsedImportData || isImportingSales || isParsingImport}
+                  disabled={
+                    !parsedImportData ||
+                    invoicesToImport.length === 0 ||
+                    isImportingSales ||
+                    isParsingImport ||
+                    isCheckingDuplicates
+                  }
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0B7A70] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold transition shadow-sm cursor-pointer"
                 >
                   {isImportingSales ? (
