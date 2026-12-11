@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PosSettingsRow {
@@ -398,6 +399,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       }
     }
 
+    if (cleanedCount > 0) {
+      await safeRecalculateDashboardMetrics(context.env.DB);
+    }
+
     return jsonResponse({ success: true, cleaned_count: cleanedCount }, 200);
   }
 
@@ -508,6 +513,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     if (statements.length > 0) {
       await context.env.DB.batch(statements);
+      await safeRecalculateDashboardMetrics(context.env.DB);
     }
 
     await writeAuditLog(context.env.DB, {

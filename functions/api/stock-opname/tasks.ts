@@ -6,6 +6,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 import {
   deferMissedOperatorTasksInDb,
@@ -594,6 +595,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     await executeChunkedBatch(env.DB, statements);
+
+    if (appliedDelta !== 0) {
+      await safeRecalculateDashboardMetrics(env.DB);
+    }
 
     const updatedTask = await env.DB.prepare(
       'SELECT * FROM stock_opname_tasks WHERE id = ? LIMIT 1'

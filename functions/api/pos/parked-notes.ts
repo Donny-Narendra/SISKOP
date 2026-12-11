@@ -1,6 +1,11 @@
 import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import {
+  buildParkedNotesDeltaUpdate,
+  computeCriticalStockDelta,
+  safeRunDashboardStatement,
+} from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ParkedNoteRow {
@@ -117,6 +122,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     const expiredRows = expiredRes.results ?? [];
     if (expiredRows.length > 0) {
       const statements: D1PreparedStatement[] = [];
+      const restoredByProduct = new Map<string, number>();
       for (const exp of expiredRows) {
         statements.push(
           env.DB.prepare(
@@ -128,6 +134,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
         const items = parseParkedItems(exp.items_json);
         for (const it of items) {
           if (it.stock_reserved && it.product_id && it.qty > 0) {
+            restoredByProduct.set(
+              it.product_id,
+              (restoredByProduct.get(it.product_id) || 0) + it.qty
+            );
             statements.push(
               env.DB.prepare(
                 `UPDATE products
@@ -138,8 +148,40 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
           }
         }
       }
+
+      let criticalStockDelta = 0;
+      if (restoredByProduct.size > 0) {
+        const productIds = Array.from(restoredByProduct.keys());
+        const CHUNK_SIZE = 80;
+        for (let i = 0; i < productIds.length; i += CHUNK_SIZE) {
+          const slice = productIds.slice(i, i + CHUNK_SIZE);
+          const placeholders = slice.map(() => '?').join(', ');
+          const prodRes = await env.DB.prepare(
+            `SELECT id, stock, min_stock_alert, is_active FROM products WHERE id IN (${placeholders})`
+          )
+            .bind(...slice)
+            .all<{ id: string; stock: number; min_stock_alert: number | null; is_active: number }>();
+
+          for (const p of prodRes.results ?? []) {
+            const restoredQty = restoredByProduct.get(p.id) || 0;
+            const prevStock = Number(p.stock ?? 0);
+            criticalStockDelta += computeCriticalStockDelta(
+              { isActive: p.is_active, stock: prevStock, minStockAlert: p.min_stock_alert },
+              { isActive: p.is_active, stock: prevStock + restoredQty, minStockAlert: p.min_stock_alert }
+            );
+          }
+        }
+      }
+
       await executeChunkedBatch(env.DB, statements);
       cleanedCount = expiredRows.length;
+      await safeRunDashboardStatement(
+        buildParkedNotesDeltaUpdate(env.DB, {
+          parkedDelta: -cleanedCount,
+          criticalStockDelta,
+          nowIso,
+        })
+      );
     }
   }
 
@@ -222,18 +264,32 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   // Validate products and stock availability when reserving stock
+  let criticalStockDelta = 0;
   if (reserveStock) {
     const productIds = Array.from(qtyByProduct.keys());
-    const placeholders = productIds.map(() => '?').join(', ');
-    const prodRes = await env.DB.prepare(
-      `SELECT id, name, stock FROM products WHERE id IN (${placeholders})`
-    )
-      .bind(...productIds)
-      .all<{ id: string; name: string; stock: number }>();
+    const prodMap = new Map<
+      string,
+      { id: string; name: string; stock: number; min_stock_alert: number | null; is_active: number }
+    >();
+    const CHUNK_SIZE = 80;
+    for (let i = 0; i < productIds.length; i += CHUNK_SIZE) {
+      const slice = productIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = slice.map(() => '?').join(', ');
+      const prodRes = await env.DB.prepare(
+        `SELECT id, name, stock, min_stock_alert, is_active FROM products WHERE id IN (${placeholders})`
+      )
+        .bind(...slice)
+        .all<{
+          id: string;
+          name: string;
+          stock: number;
+          min_stock_alert: number | null;
+          is_active: number;
+        }>();
 
-    const prodMap = new Map<string, { id: string; name: string; stock: number }>();
-    for (const p of prodRes.results ?? []) {
-      prodMap.set(p.id, p);
+      for (const p of prodRes.results ?? []) {
+        prodMap.set(p.id, p);
+      }
     }
 
     for (const [pid, neededQty] of qtyByProduct.entries()) {
@@ -241,7 +297,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       if (!prod) {
         return jsonResponse({ error: `Produk dengan ID ${pid} tidak ditemukan.` }, 404);
       }
-      if (Number(prod.stock ?? 0) < neededQty) {
+      const prevStock = Number(prod.stock ?? 0);
+      if (prevStock < neededQty) {
         return jsonResponse(
           {
             error: `Stok produk "${prod.name}" tidak mencukupi untuk ditahan. Tersedia: ${prod.stock}, diminta: ${neededQty}.`,
@@ -249,6 +306,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           409
         );
       }
+      criticalStockDelta += computeCriticalStockDelta(
+        { isActive: prod.is_active, stock: prevStock, minStockAlert: prod.min_stock_alert },
+        {
+          isActive: prod.is_active,
+          stock: prevStock - neededQty,
+          minStockAlert: prod.min_stock_alert,
+        }
+      );
     }
   }
 
@@ -338,6 +403,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       nowIso,
       nowIso
     )
+  );
+
+  statements.push(
+    buildParkedNotesDeltaUpdate(env.DB, {
+      parkedDelta: 1,
+      criticalStockDelta,
+      nowIso,
+    })
   );
 
   try {
@@ -450,9 +523,14 @@ export const onRequestDelete: AppPagesFunction = async ({ request, env, data }) 
   ];
 
   let restoredCount = 0;
+  const restoredByProduct = new Map<string, number>();
   for (const item of items) {
     if (item.stock_reserved && item.product_id && item.qty > 0) {
       restoredCount += item.qty;
+      restoredByProduct.set(
+        item.product_id,
+        (restoredByProduct.get(item.product_id) || 0) + item.qty
+      );
       statements.push(
         env.DB.prepare(
           `UPDATE products
@@ -463,6 +541,30 @@ export const onRequestDelete: AppPagesFunction = async ({ request, env, data }) 
     }
   }
 
+  let criticalStockDelta = 0;
+  if (restoredByProduct.size > 0) {
+    const productIds = Array.from(restoredByProduct.keys());
+    const CHUNK_SIZE = 80;
+    for (let i = 0; i < productIds.length; i += CHUNK_SIZE) {
+      const slice = productIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = slice.map(() => '?').join(', ');
+      const prodRes = await env.DB.prepare(
+        `SELECT id, stock, min_stock_alert, is_active FROM products WHERE id IN (${placeholders})`
+      )
+        .bind(...slice)
+        .all<{ id: string; stock: number; min_stock_alert: number | null; is_active: number }>();
+
+      for (const p of prodRes.results ?? []) {
+        const restoredQty = restoredByProduct.get(p.id) || 0;
+        const prevStock = Number(p.stock ?? 0);
+        criticalStockDelta += computeCriticalStockDelta(
+          { isActive: p.is_active, stock: prevStock, minStockAlert: p.min_stock_alert },
+          { isActive: p.is_active, stock: prevStock + restoredQty, minStockAlert: p.min_stock_alert }
+        );
+      }
+    }
+  }
+
   const results = await executeChunkedBatch(env.DB, statements);
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     return jsonResponse(
@@ -470,6 +572,14 @@ export const onRequestDelete: AppPagesFunction = async ({ request, env, data }) 
       409
     );
   }
+
+  await safeRunDashboardStatement(
+    buildParkedNotesDeltaUpdate(env.DB, {
+      parkedDelta: -1,
+      criticalStockDelta,
+      nowIso,
+    })
+  );
 
   await writeAuditLog(env.DB, {
     userId: data.user.id,

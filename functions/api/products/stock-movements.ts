@@ -6,6 +6,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface StockMovementRow {
@@ -585,6 +586,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     await executeChunkedBatch(env.DB, statements);
+    await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -740,6 +742,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
     throw err;
   }
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   const newStock = currentStock + qtyIn - qtyOut;
 

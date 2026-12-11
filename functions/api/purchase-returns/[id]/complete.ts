@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody } from '../../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../../lib/types';
 import type { PurchaseReturnRow } from '../index';
 
@@ -166,6 +167,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
     throw err;
   }
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   const auditResult = await writeAuditLog(env.DB, {
     userId: data.user.id,

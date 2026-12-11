@@ -1,6 +1,11 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import {
+  buildCriticalStockDeltaUpdate,
+  isProductCritical,
+  safeRecalculateDashboardMetrics,
+} from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ProductJoinedRow {
@@ -248,6 +253,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         .run();
 
       const updatedCount = Number(res.meta?.changes ?? 0);
+      if (updatedCount > 0) {
+        await safeRecalculateDashboardMetrics(env.DB);
+      }
+
       await writeAuditLog(env.DB, {
         userId: data.user.id,
         userEmail: data.user.email,
@@ -282,8 +291,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         );
       }
 
-      const res = await env.DB.prepare('DELETE FROM products').run();
-      const deletedCount = Number(res.meta?.changes ?? 0);
+      const batchResults = await env.DB.batch([
+        env.DB.prepare('DELETE FROM products'),
+        env.DB.prepare(
+          "UPDATE dashboard_metrics SET critical_stock_count = 0, updated_at = ? WHERE id = 'default'"
+        ).bind(nowIso),
+      ]);
+      const deletedCount = Number(batchResults[0]?.meta?.changes ?? 0);
 
       await writeAuditLog(env.DB, {
         userId: data.user.id,
@@ -458,6 +472,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       0
     );
 
+    if (writtenCount > 0) {
+      await safeRecalculateDashboardMetrics(env.DB);
+    }
+
     return jsonResponse(
       {
         success: true,
@@ -567,27 +585,34 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const id = crypto.randomUUID();
-  await env.DB.prepare(
+  const insertStmt = env.DB.prepare(
     `INSERT INTO products (
        id, sku, name, category_id, unit, buy_price, sell_price,
        stock, min_stock_alert, is_active, created_at, updated_at
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      id,
-      sku,
-      name,
-      categoryId,
-      unit,
-      buyPrice,
-      sellPrice,
-      stock,
-      minStockAlert,
-      isActive,
-      nowIso,
-      nowIso
-    )
-    .run();
+  ).bind(
+    id,
+    sku,
+    name,
+    categoryId,
+    unit,
+    buyPrice,
+    sellPrice,
+    stock,
+    minStockAlert,
+    isActive,
+    nowIso,
+    nowIso
+  );
+
+  if (isProductCritical(isActive, stock, minStockAlert)) {
+    await env.DB.batch([
+      insertStmt,
+      buildCriticalStockDeltaUpdate(env.DB, 1, nowIso),
+    ]);
+  } else {
+    await insertStmt.run();
+  }
 
   const product = serializeProduct({
     id,

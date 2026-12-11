@@ -1,6 +1,7 @@
 import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { buildPosSaleMetricUpdate, computeCriticalStockDelta } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CheckoutItemInput {
@@ -17,6 +18,7 @@ interface ProductRow {
   buy_price: number;
   sell_price: number;
   stock: number;
+  min_stock_alert: number | null;
   is_active: number;
 }
 
@@ -24,6 +26,7 @@ interface MemberRow {
   id: string;
   nrp: string;
   nama: string;
+  status: string | null;
   take_home_pay: number;
   membership_status: string;
 }
@@ -231,7 +234,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     const slice = distinctProductIds.slice(i, i + CHUNK_SIZE);
     const placeholders = slice.map(() => '?').join(', ');
     const prodRes = await env.DB.prepare(
-      `SELECT id, sku, name, buy_price, sell_price, stock, is_active
+      `SELECT id, sku, name, buy_price, sell_price, stock, min_stock_alert, is_active
        FROM products
        WHERE id IN (${placeholders})`
     )
@@ -263,7 +266,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   let member: MemberRow | null = null;
   if (memberId) {
     member = await env.DB.prepare(
-      `SELECT id, nrp, nama, take_home_pay, membership_status
+      `SELECT id, nrp, nama, status, take_home_pay, membership_status
        FROM anggota
        WHERE id = ?
        LIMIT 1`
@@ -456,6 +459,28 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const nowIso = new Date().toISOString();
   const saleId = crypto.randomUUID();
   let saleNumber = await generateNextSaleNumber(env.DB, txDate);
+
+  let criticalStockDelta = 0;
+  for (const [productId, neededQty] of qtyByProduct.entries()) {
+    const prod = productMap.get(productId)!;
+    const prevStock = Number(prod.stock ?? 0);
+    criticalStockDelta += computeCriticalStockDelta(
+      {
+        isActive: prod.is_active,
+        stock: prevStock,
+        minStockAlert: prod.min_stock_alert,
+      },
+      {
+        isActive: prod.is_active,
+        stock: prevStock - neededQty,
+        minStockAlert: prod.min_stock_alert,
+      }
+    );
+  }
+  const savingsBelanjaDelta =
+    paidDeposit > 0 && member && String(member.status || '').trim().toLowerCase() === 'aktif'
+      ? -paidDeposit
+      : 0;
 
   const buildBatchStatements = (currentSaleNumber: string): D1PreparedStatement[] => {
     const stmts: D1PreparedStatement[] = [];
@@ -712,6 +737,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         );
       }
     }
+
+    stmts.push(
+      buildPosSaleMetricUpdate(env.DB, {
+        saleTotal: totalAmount,
+        txDateWib: txDate,
+        criticalStockDelta,
+        savingsBelanjaDelta,
+        nowIso,
+      })
+    );
 
     return stmts;
   };

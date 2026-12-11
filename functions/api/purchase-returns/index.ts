@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PurchaseReturnRow {
@@ -647,6 +648,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (!executed) {
     return jsonResponse({ error: 'Gagal menyimpan data retur pembelian.' }, 500);
   }
+
+  await safeRecalculateDashboardMetrics(env.DB);
 
   const createdItems: SerializedPurchaseReturnItem[] = validatedItems.map((item, idx) => {
     const prod = productMap.get(item.product_id);

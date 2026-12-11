@@ -1,6 +1,11 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import {
+  buildCriticalStockDeltaUpdate,
+  computeCriticalStockDelta,
+  isProductCritical,
+} from '../../lib/dashboardMetrics';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ProductJoinedRow {
@@ -179,27 +184,47 @@ export const onRequestPut: AppPagesFunction = async (context) => {
 
   const nowIso = new Date().toISOString();
 
-  await env.DB.prepare(
+  const updateStmt = env.DB.prepare(
     `UPDATE products
      SET sku = ?, name = ?, category_id = ?, unit = ?,
          buy_price = ?, sell_price = ?, stock = ?,
          min_stock_alert = ?, is_active = ?, updated_at = ?
      WHERE id = ?`
-  )
-    .bind(
-      sku,
-      name,
-      categoryId,
-      unit,
-      buyPrice,
-      sellPrice,
+  ).bind(
+    sku,
+    name,
+    categoryId,
+    unit,
+    buyPrice,
+    sellPrice,
+    stock,
+    minStockAlert,
+    isActive,
+    nowIso,
+    id
+  );
+
+  const criticalDelta = computeCriticalStockDelta(
+    {
+      isActive: existing.is_active,
+      stock: existing.stock,
+      minStockAlert: existing.min_stock_alert,
+    },
+    {
+      isActive,
       stock,
       minStockAlert,
-      isActive,
-      nowIso,
-      id
-    )
-    .run();
+    }
+  );
+
+  if (criticalDelta !== 0) {
+    await env.DB.batch([
+      updateStmt,
+      buildCriticalStockDeltaUpdate(env.DB, criticalDelta, nowIso),
+    ]);
+  } else {
+    await updateStmt.run();
+  }
 
   const updated = await fetchProductById(env.DB, id);
   const serialized = updated ? serializeProduct(updated) : null;
@@ -218,6 +243,8 @@ export const onRequestPut: AppPagesFunction = async (context) => {
 
   return jsonResponse({ product: serialized }, 200);
 };
+
+export const onRequestPatch = onRequestPut;
 
 export const onRequestDelete: AppPagesFunction = async (context) => {
   const { params, request, env, data } = context;
@@ -242,11 +269,24 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   const mode = (url.searchParams.get('mode') || '').trim().toLowerCase();
   const soft = url.searchParams.get('soft') === 'true' || mode === 'deactivate';
   const nowIso = new Date().toISOString();
+  const wasCritical = isProductCritical(
+    existing.is_active,
+    existing.stock,
+    existing.min_stock_alert
+  );
 
   if (soft) {
-    await env.DB.prepare('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?')
-      .bind(nowIso, id)
-      .run();
+    const deactivateStmt = env.DB.prepare(
+      'UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?'
+    ).bind(nowIso, id);
+    if (wasCritical) {
+      await env.DB.batch([
+        deactivateStmt,
+        buildCriticalStockDeltaUpdate(env.DB, -1, nowIso),
+      ]);
+    } else {
+      await deactivateStmt.run();
+    }
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -285,7 +325,15 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   try {
-    await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run();
+    const deleteStmt = env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id);
+    if (wasCritical) {
+      await env.DB.batch([
+        deleteStmt,
+        buildCriticalStockDeltaUpdate(env.DB, -1, nowIso),
+      ]);
+    } else {
+      await deleteStmt.run();
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.toLowerCase().includes('foreign key') || msg.toLowerCase().includes('constraint')) {
