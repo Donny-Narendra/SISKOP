@@ -1840,16 +1840,16 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 109: Sempurnakan Import Riwayat Penjualan (Analisa Selisih + Export Excel Bertanda, Auto-SKU Deterministik, & Anti-Dobel Nomor Nota) serta Bakukan Pola Marked Excel Re-Export ke Skill `cloudflare-d1-bulk-import`
-**Status:** 📋 Planned (Ready for Execution)
+**Status:** ✅ Complete
 **Objective:** Menyempurnakan alur Import Riwayat Penjualan (.xlsx) pada `/admin/laporan-retail` (analisa selisih baris + ekspor ulang Excel bertanda 2-sheet 100% client-side, opsi Auto-SKU deterministik seragam dengan `/admin/produk`, dan deteksi/proteksi anti-dobel nomor nota di frontend & backend) serta membakukan standar Pre-Import Mismatch Detection & Marked Excel Re-Export ke skill `cloudflare-d1-bulk-import`, `PROJECT_RULES.md`, dan seluruh modal import eksisting lainnya (Produk, Anggota, Simpanan, Pinjaman).
 **Depends on:** Phase 108
 
 **Plans:**
-- [ ] Plan 109.1: (Wave 1) Shared Deterministic Auto-SKU Utility & Generic Marked Excel Analysis Exporter (0 D1 Query)
-- [ ] Plan 109.2: (Wave 2) Cloudflare D1 Backend Endpoints for Historical Sales Duplicate Check & Idempotent Batch Import
-- [ ] Plan 109.3: (Wave 2) Sales History Parser Upgrade, Chunked Batch Service & Modal UI (`/admin/laporan-retail`)
-- [ ] Plan 109.4: (Wave 3) Standardize Marked Excel Re-Export in `cloudflare-d1-bulk-import` Skill & Roll Out to Products, Savings Matrix, Salary & BatchUpdater
-- [ ] Plan 109.5: (Wave 4) Roll Out Marked Excel Re-Export to Members, Initial Savings & Initial Loans (`/admin/anggota`) + Final Phase 109 Verification
+- [x] Plan 109.1: (Wave 1) Shared Deterministic Auto-SKU Utility & Generic Marked Excel Analysis Exporter (0 D1 Query)
+- [x] Plan 109.2: (Wave 2) Cloudflare D1 Backend Endpoints for Historical Sales Duplicate Check & Idempotent Batch Import
+- [x] Plan 109.3: (Wave 2) Sales History Parser Upgrade, Chunked Batch Service & Modal UI (`/admin/laporan-retail`)
+- [x] Plan 109.4: (Wave 3) Standardize Marked Excel Re-Export in `cloudflare-d1-bulk-import` Skill & Roll Out to Products, Savings Matrix, Salary & BatchUpdater
+- [x] Plan 109.5: (Wave 4) Roll Out Marked Excel Re-Export to Members, Initial Savings & Initial Loans (`/admin/anggota`) + Final Phase 109 Verification
 
 ---
 
