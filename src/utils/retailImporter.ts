@@ -1,5 +1,7 @@
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
+import { resolveDeterministicAutoSkuForMap } from './autoSku';
+import type { MarkedImportRowStatus } from './markedExcelAnalysisExporter';
 
 export interface ParsedSalesItem {
   sku: string;
@@ -8,6 +10,7 @@ export interface ParsedSalesItem {
   salePrice: number;
   buyPrice: number;
   subtotal: number;
+  isAutoSku?: boolean;
 }
 
 export interface ParsedSalesInvoice {
@@ -18,6 +21,31 @@ export interface ParsedSalesInvoice {
   totalQty: number;
 }
 
+export interface ParseHistoricalSalesOptions {
+  autoSkuWhenEmpty?: boolean;
+}
+
+export interface AnalyzedSalesRow {
+  excelRowNumber: number;
+  sku: string;
+  resolvedSku: string;
+  isAutoSku: boolean;
+  name: string;
+  notaNo: string;
+  saleDateRaw: string;
+  resolvedSaleDate: string;
+  quantityRaw: unknown;
+  resolvedQuantity: number;
+  salePriceRaw: unknown;
+  resolvedSalePrice: number;
+  buyPriceRaw: unknown;
+  resolvedBuyPrice: number;
+  estimatedValue: number;
+  status: MarkedImportRowStatus;
+  reasonCode: string;
+  reasonLabel: string;
+}
+
 export interface ParsedHistoricalSalesResult {
   invoices: ParsedSalesInvoice[];
   totalItemRows: number;
@@ -26,6 +54,13 @@ export interface ParsedHistoricalSalesResult {
   minDate: string;
   maxDate: string;
   skippedRows: number;
+  totalRawRows: number;
+  validRowCount: number;
+  mergedRows: number;
+  autoSkuCount: number;
+  skipSummaryByReason: Record<string, { label: string; count: number }>;
+  analyzedRows: AnalyzedSalesRow[];
+  existingInvoiceNumbers?: string[];
 }
 
 const HEADER_ALIASES = {
@@ -52,80 +87,135 @@ function getLocalIsoDate(d = new Date()): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (year < 1900 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(year, month - 1, day);
+  return (
+    dt.getFullYear() === year &&
+    dt.getMonth() === month - 1 &&
+    dt.getDate() === day
+  );
+}
+
 /**
- * Mengonversi nilai tanggal dari Excel (serial number, Date object, DD/MM/YYYY, atau YYYY-MM-DD)
- * menjadi string ISO YYYY-MM-DD.
+ * Mencoba mengonversi nilai tanggal dari Excel (serial number, Date object, DD/MM/YYYY,
+ * atau YYYY-MM-DD) menjadi string ISO YYYY-MM-DD. Mengembalikan null bila kosong atau tidak valid.
  */
-export function parseExcelSaleDate(raw: unknown): string {
+export function tryParseExcelSaleDate(raw: unknown): string | null {
   if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
     return getLocalIsoDate(raw);
   }
 
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    // Excel serial date (epoch 1899-12-30)
     const parsed = XLSX.SSF.parse_date_code(raw);
-    if (parsed && parsed.y && parsed.m && parsed.d) {
+    if (parsed && isValidCalendarDate(parsed.y, parsed.m, parsed.d)) {
       const yyyy = String(parsed.y).padStart(4, '0');
       const mm = String(parsed.m).padStart(2, '0');
       const dd = String(parsed.d).padStart(2, '0');
       return `${yyyy}-${mm}-${dd}`;
     }
+    return null;
   }
 
   const str = String(raw ?? '').trim();
-  if (!str) return getLocalIsoDate();
+  if (!str) return null;
 
-  // YYYY-MM-DD or YYYY/MM/DD
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  // YYYY-MM-DD or YYYY/MM/DD (with optional time suffix)
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
   if (isoMatch) {
     const [, y, m, d] = isoMatch;
+    if (!isValidCalendarDate(Number(y), Number(m), Number(d))) {
+      return null;
+    }
     return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  // DD/MM/YYYY or DD-MM-YYYY (with optional time suffix)
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s.*)?$/);
   if (dmyMatch) {
     const [, d, m, y] = dmyMatch;
+    if (!isValidCalendarDate(Number(y), Number(m), Number(d))) {
+      return null;
+    }
     return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
   }
 
-  // Fallback Date.parse
-  const parsedDate = new Date(str);
-  if (!Number.isNaN(parsedDate.getTime())) {
-    return getLocalIsoDate(parsedDate);
+  // Fallback Date.parse only for strings containing month names/letters (avoid plain numbers like "0")
+  if (/[a-zA-Z]/.test(str)) {
+    const parsedDate = new Date(str);
+    if (!Number.isNaN(parsedDate.getTime())) {
+      return getLocalIsoDate(parsedDate);
+    }
   }
 
-  return getLocalIsoDate();
+  return null;
 }
 
-function parseNumericCell(raw: unknown, fallback = 0): number {
+/**
+ * Mengonversi nilai tanggal dari Excel (serial number, Date object, DD/MM/YYYY, atau YYYY-MM-DD)
+ * menjadi string ISO YYYY-MM-DD.
+ */
+export function parseExcelSaleDate(raw: unknown): string {
+  return tryParseExcelSaleDate(raw) ?? getLocalIsoDate();
+}
+
+function tryParseNumericCell(raw: unknown): number | null {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : fallback;
+    return Number.isFinite(raw) ? raw : null;
   }
   const str = String(raw ?? '').trim();
-  if (!str) return fallback;
-  // Remove currency symbols / spaces / thousand separators if formatted like "Rp 15.000"
+  if (!str) return null;
+  // Remove currency symbols / spaces
   const cleaned = str.replace(/rp/gi, '').replace(/\s+/g, '');
-  // If both comma and dot exist, assume comma or dot thousand separator heuristically
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+  if (!cleaned) return null;
+
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
     const normalized = cleaned.replace(/\./g, '').replace(',', '.');
     const num = Number(normalized);
-    return Number.isFinite(num) ? num : fallback;
+    return Number.isFinite(num) ? num : null;
   }
-  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+  if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
     const normalized = cleaned.replace(/,/g, '');
     const num = Number(normalized);
-    return Number.isFinite(num) ? num : fallback;
+    return Number.isFinite(num) ? num : null;
   }
   const num = Number(cleaned.replace(/,/g, '.'));
-  return Number.isFinite(num) ? num : fallback;
+  return Number.isFinite(num) ? num : null;
+}
+
+function isCellEmpty(raw: unknown): boolean {
+  return raw === null || raw === undefined || String(raw).trim() === '';
+}
+
+function buildSkipSummaryByReason(
+  analyzedRows: AnalyzedSalesRow[]
+): Record<string, { label: string; count: number }> {
+  const summary: Record<string, { label: string; count: number }> = {};
+  for (const row of analyzedRows) {
+    if (row.status === 'VALID') continue;
+    if (!summary[row.reasonCode]) {
+      summary[row.reasonCode] = { label: row.reasonLabel, count: 0 };
+    }
+    summary[row.reasonCode].count += 1;
+  }
+  return summary;
 }
 
 /**
  * Mem-parse file Excel (.xlsx / .xls / .csv) berisi 5.000+ baris riwayat penjualan retail
  * dengan 7 kolom: sku, name, no. nota, sale date, Sale Quantity, sale price, buy price.
+ * Melakukan audit baris-per-baris (`analyzedRows[]`) dan Auto-SKU deterministik termemoisasi.
  */
-export async function parseHistoricalSalesExcel(file: File): Promise<ParsedHistoricalSalesResult> {
+export async function parseHistoricalSalesExcel(
+  file: File,
+  options: ParseHistoricalSalesOptions = {}
+): Promise<ParsedHistoricalSalesResult> {
+  const autoSkuWhenEmpty = options.autoSkuWhenEmpty !== false;
   const buffer = await file.arrayBuffer();
   const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
 
@@ -159,71 +249,244 @@ export async function parseHistoricalSalesExcel(file: File): Promise<ParsedHisto
     }
   }
 
-  if (!columnMap.sku) {
-    throw new Error('Kolom "sku" tidak ditemukan. Pastikan header sesuai template: sku, name, no. nota, sale date, Sale Quantity, sale price, buy price.');
+  if (!columnMap.sku && !columnMap.name) {
+    throw new Error(
+      'Kolom "sku" dan "name" tidak ditemukan. Pastikan header sesuai template: sku, name, no. nota, sale date, Sale Quantity, sale price, buy price.'
+    );
+  }
+  if (!columnMap.sku && !autoSkuWhenEmpty) {
+    throw new Error(
+      'Kolom "sku" tidak ditemukan. Pastikan header sesuai template: sku, name, no. nota, sale date, Sale Quantity, sale price, buy price.'
+    );
   }
 
+  // Pass 1: Kumpulkan seluruh SKU eksplisit non-kosong agar Auto-SKU tidak pernah bentrok
+  const usedSkus = new Set<string>();
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    const explicitSku = columnMap.sku ? String(row[columnMap.sku] ?? '').trim() : '';
+    if (explicitSku) {
+      usedSkus.add(explicitSku.toUpperCase());
+    }
+  }
+
+  // Pass 2: Audit setiap baris mulai dari baris Excel 2
+  const nameToAutoSku = new Map<string, string>();
   const invoiceMap = new Map<string, ParsedSalesInvoice>();
-  let totalItemRows = 0;
+  const analyzedRows: AnalyzedSalesRow[] = [];
+
   let totalOmzet = 0;
   let skippedRows = 0;
+  let validRowCount = 0;
+  let mergedRows = 0;
+  let autoSkuCount = 0;
   let minDate = '';
   let maxDate = '';
 
   for (let i = 0; i < rawRows.length; i++) {
     const row = rawRows[i];
-    const sku = String(columnMap.sku ? row[columnMap.sku] ?? '' : '').trim();
-    if (!sku) {
+    const excelRowNumber = i + 2;
+
+    const rawSkuCell = columnMap.sku ? row[columnMap.sku] : '';
+    const rawNameCell = columnMap.name ? row[columnMap.name] : '';
+    const rawNotaCell = columnMap.notaNo ? row[columnMap.notaNo] : '';
+    const rawSaleDateCell = columnMap.saleDate ? row[columnMap.saleDate] : '';
+    const rawQtyCell = columnMap.quantity ? row[columnMap.quantity] : '';
+    const rawSalePriceCell = columnMap.salePrice ? row[columnMap.salePrice] : '';
+    const rawBuyPriceCell = columnMap.buyPrice ? row[columnMap.buyPrice] : '';
+
+    const skuTrimmed = String(rawSkuCell ?? '').trim();
+    const nameTrimmed = String(rawNameCell ?? '').trim();
+    const notaNo = String(rawNotaCell ?? '').trim();
+    const saleDateRaw =
+      rawSaleDateCell instanceof Date && !Number.isNaN(rawSaleDateCell.getTime())
+        ? getLocalIsoDate(rawSaleDateCell)
+        : String(rawSaleDateCell ?? '').trim();
+    const parsedDate = tryParseExcelSaleDate(rawSaleDateCell);
+    const parsedQty = tryParseNumericCell(rawQtyCell);
+    const parsedSalePrice = tryParseNumericCell(rawSalePriceCell);
+    const parsedBuyPrice = tryParseNumericCell(rawBuyPriceCell);
+
+    const safeQty = parsedQty !== null && parsedQty > 0 ? Math.round(parsedQty) : 0;
+    const safeSalePrice =
+      parsedSalePrice !== null && parsedSalePrice >= 0 ? parsedSalePrice : 0;
+    const safeBuyPrice =
+      parsedBuyPrice !== null && parsedBuyPrice >= 0 ? parsedBuyPrice : 0;
+
+    const allMappedEmpty =
+      isCellEmpty(rawSkuCell) &&
+      isCellEmpty(rawNameCell) &&
+      isCellEmpty(rawNotaCell) &&
+      isCellEmpty(rawSaleDateCell) &&
+      isCellEmpty(rawQtyCell) &&
+      isCellEmpty(rawSalePriceCell) &&
+      isCellEmpty(rawBuyPriceCell);
+
+    const recordSkipped = (reasonCode: string, reasonLabel: string) => {
       skippedRows++;
+      analyzedRows.push({
+        excelRowNumber,
+        sku: skuTrimmed,
+        resolvedSku: skuTrimmed,
+        isAutoSku: false,
+        name: nameTrimmed || skuTrimmed,
+        notaNo,
+        saleDateRaw,
+        resolvedSaleDate: parsedDate ?? '',
+        quantityRaw: rawQtyCell,
+        resolvedQuantity: safeQty,
+        salePriceRaw: rawSalePriceCell,
+        resolvedSalePrice: safeSalePrice,
+        buyPriceRaw: rawBuyPriceCell,
+        resolvedBuyPrice: safeBuyPrice,
+        estimatedValue: safeQty * safeSalePrice,
+        status: 'SKIPPED',
+        reasonCode,
+        reasonLabel,
+      });
+    };
+
+    if (allMappedEmpty) {
+      recordSkipped('EMPTY_ROW', 'Baris kosong tanpa data');
       continue;
     }
 
-    const nameRaw = columnMap.name ? String(row[columnMap.name] ?? '').trim() : '';
-    const name = nameRaw || sku;
-    const rawNota = columnMap.notaNo ? String(row[columnMap.notaNo] ?? '').trim() : '';
-    const saleDate = parseExcelSaleDate(columnMap.saleDate ? row[columnMap.saleDate] : '');
-    const notaNo = rawNota || `IMP-${saleDate}-${i + 2}`;
+    if (!notaNo) {
+      recordSkipped('EMPTY_NOTA', 'Kolom no. nota kosong');
+      continue;
+    }
 
-    const quantity = Math.max(1, Math.round(parseNumericCell(columnMap.quantity ? row[columnMap.quantity] : 1, 1)));
-    const salePrice = Math.max(0, parseNumericCell(columnMap.salePrice ? row[columnMap.salePrice] : 0, 0));
-    const buyPrice = Math.max(0, parseNumericCell(columnMap.buyPrice ? row[columnMap.buyPrice] : 0, 0));
+    if (parsedDate === null) {
+      recordSkipped(
+        'INVALID_SALE_DATE',
+        'Tanggal transaksi (sale date) kosong atau format tidak valid'
+      );
+      continue;
+    }
+
+    if (!skuTrimmed && !nameTrimmed) {
+      recordSkipped('EMPTY_SKU_AND_NAME', 'Kolom sku dan name kosong');
+      continue;
+    }
+
+    if (!skuTrimmed && !autoSkuWhenEmpty) {
+      recordSkipped('EMPTY_SKU', 'Kolom sku kosong (Auto-SKU nonaktif)');
+      continue;
+    }
+
+    if (parsedQty === null || parsedQty <= 0 || Math.round(parsedQty) <= 0) {
+      recordSkipped('INVALID_QTY', 'Sale Quantity harus lebih besar dari 0');
+      continue;
+    }
+
+    if (parsedSalePrice === null || parsedSalePrice < 0) {
+      recordSkipped('NEGATIVE_PRICE', 'sale price tidak boleh negatif');
+      continue;
+    }
+
+    // Validated row values
+    let resolvedSku = skuTrimmed;
+    let isAutoSku = false;
+    if (!resolvedSku) {
+      resolvedSku = resolveDeterministicAutoSkuForMap(
+        nameTrimmed,
+        nameToAutoSku,
+        usedSkus
+      );
+      isAutoSku = true;
+      autoSkuCount++;
+    }
+
+    const name = nameTrimmed || resolvedSku;
+    const quantity = Math.round(parsedQty);
+    const salePrice = parsedSalePrice;
+    const buyPrice = safeBuyPrice;
     const subtotal = quantity * salePrice;
 
-    if (!minDate || saleDate < minDate) minDate = saleDate;
-    if (!maxDate || saleDate > maxDate) maxDate = saleDate;
-
     let invoice = invoiceMap.get(notaNo);
+    let rowStatus: MarkedImportRowStatus = 'VALID';
+    let reasonCode = 'VALID';
+    let reasonLabel = 'Siap impor';
+
     if (!invoice) {
       invoice = {
         notaNo,
-        saleDate,
+        saleDate: parsedDate,
         items: [],
         totalAmount: 0,
         totalQty: 0,
       };
       invoiceMap.set(notaNo, invoice);
+      if (!minDate || parsedDate < minDate) minDate = parsedDate;
+      if (!maxDate || parsedDate > maxDate) maxDate = parsedDate;
+    } else if (invoice.saleDate !== parsedDate) {
+      rowStatus = 'MERGED_DUPLICATE';
+      reasonCode = 'MERGED_INVOICE_DATE_CONFLICT';
+      reasonLabel =
+        'Tanggal berbeda pada no. nota yang sama — digabungkan ke tanggal pertama nota';
     }
 
-    invoice.items.push({
-      sku,
-      name,
-      quantity,
-      salePrice,
-      buyPrice,
-      subtotal,
-    });
+    const existingItem = invoice.items.find(
+      (item) =>
+        item.sku.toUpperCase() === resolvedSku.toUpperCase() &&
+        item.salePrice === salePrice
+    );
+
+    if (existingItem) {
+      existingItem.quantity += quantity;
+      existingItem.subtotal += subtotal;
+      if (rowStatus === 'VALID') {
+        rowStatus = 'MERGED_DUPLICATE';
+        reasonCode = 'MERGED_DUPLICATE_ITEM';
+        reasonLabel = 'Item SKU duplikat dalam nota yang sama digabungkan';
+      }
+    } else {
+      invoice.items.push({
+        sku: resolvedSku,
+        name,
+        quantity,
+        salePrice,
+        buyPrice,
+        subtotal,
+        ...(isAutoSku ? { isAutoSku: true } : {}),
+      });
+    }
+
     invoice.totalAmount += subtotal;
     invoice.totalQty += quantity;
-
-    totalItemRows++;
     totalOmzet += subtotal;
-  }
 
-  if (totalItemRows === 0) {
-    throw new Error('Tidak ada baris transaksi valid (kolom sku wajib terisi).');
+    if (rowStatus === 'MERGED_DUPLICATE') {
+      mergedRows++;
+    } else {
+      validRowCount++;
+    }
+
+    analyzedRows.push({
+      excelRowNumber,
+      sku: skuTrimmed,
+      resolvedSku,
+      isAutoSku,
+      name,
+      notaNo,
+      saleDateRaw,
+      resolvedSaleDate: parsedDate,
+      quantityRaw: rawQtyCell,
+      resolvedQuantity: quantity,
+      salePriceRaw: rawSalePriceCell,
+      resolvedSalePrice: salePrice,
+      buyPriceRaw: rawBuyPriceCell,
+      resolvedBuyPrice: buyPrice,
+      estimatedValue: subtotal,
+      status: rowStatus,
+      reasonCode,
+      reasonLabel,
+    });
   }
 
   const invoices = Array.from(invoiceMap.values());
+  const totalItemRows = invoices.reduce((sum, inv) => sum + inv.items.length, 0);
+  const skipSummaryByReason = buildSkipSummaryByReason(analyzedRows);
 
   return {
     invoices,
@@ -233,6 +496,56 @@ export async function parseHistoricalSalesExcel(file: File): Promise<ParsedHisto
     minDate,
     maxDate,
     skippedRows,
+    totalRawRows: rawRows.length,
+    validRowCount,
+    mergedRows,
+    autoSkuCount,
+    skipSummaryByReason,
+    analyzedRows,
+  };
+}
+
+/**
+ * Menandai baris yang nomor notanya sudah ada di database Cloudflare D1 sebagai
+ * `ALREADY_IMPORTED` agar admin dapat melihat nota duplikat sebelum menekan Import.
+ */
+export function applyExistingInvoicesToSalesAnalysis(
+  parsed: ParsedHistoricalSalesResult,
+  existingInvoices: string[]
+): ParsedHistoricalSalesResult {
+  const existingSet = new Set(
+    (existingInvoices || []).map((n) => String(n ?? '').trim()).filter(Boolean)
+  );
+
+  const analyzedRows: AnalyzedSalesRow[] = parsed.analyzedRows.map((row) => {
+    if (
+      (row.status === 'VALID' || row.status === 'MERGED_DUPLICATE') &&
+      existingSet.has(row.notaNo)
+    ) {
+      return {
+        ...row,
+        status: 'ALREADY_IMPORTED',
+        reasonCode: 'ALREADY_IMPORTED',
+        reasonLabel:
+          'Nomor nota sudah pernah diimpor di database (dilewati agar omzet tidak ganda)',
+      };
+    }
+    return row;
+  });
+
+  const matchedExistingInvoices = Array.from(
+    new Set(
+      parsed.invoices
+        .map((inv) => inv.notaNo)
+        .filter((nota) => existingSet.has(nota))
+    )
+  );
+
+  return {
+    ...parsed,
+    analyzedRows,
+    existingInvoiceNumbers: matchedExistingInvoices,
+    skipSummaryByReason: buildSkipSummaryByReason(analyzedRows),
   };
 }
 
