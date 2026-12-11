@@ -1,72 +1,170 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import type { CommitmentStats } from '../../services/koperasiService';
 import {
-  getDashboardOverview,
+  getDashboardSummary,
+  syncDashboardSummary,
   type DashboardSavingsBreakdown,
-  type DashboardStats,
+  type DashboardSummaryResponse,
 } from '../../services/dashboardService';
-import { useCart } from '../../lib/cartStore';
 import { Link } from 'react-router-dom';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { generateDatabaseBackup } from '../../services/backupService';
 import { useFeedback } from '../../context/FeedbackContext';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 
-const EMPTY_SAVINGS_BREAKDOWN: DashboardSavingsBreakdown = {
-  totalAll: 0,
-  pokok: 0,
-  wajib: 0,
-  belanja: 0,
-  lebaran: 0,
-};
+export interface AdminDashboardViewModel {
+  currentYear: number;
+  currentMonth: number;
+  todayPosRevenue: number;
+  activeLoansCount: number;
+  activeLoansBalance: number;
+  paidOffLoansYearCount: number;
+  criticalStockCount: number;
+  parkedNotesCount: number;
+  wajibPaidCount: number;
+  wajibUnpaidCount: number;
+  installmentPaidCount: number;
+  installmentUnpaidCount: number;
+  showNoDueInstallmentNotice: boolean;
+  savingsBreakdown: DashboardSavingsBreakdown;
+  updatedAtLabel: string;
+}
 
-export default function AdminDashboard() {
+export function formatDashboardUpdatedAt(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    return '-';
+  }
+
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    return '-';
+  }
+
+  const formatted = new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(parsed);
+
+  return `${formatted} WIB`;
+}
+
+export function deriveAdminDashboardViewModel(
+  summary: DashboardSummaryResponse | null,
+  fallbackYear: number,
+  fallbackMonth: number = new Date().getMonth() + 1
+): AdminDashboardViewModel {
+  const currentYear = summary?.current_year || fallbackYear;
+
+  let currentMonth = fallbackMonth;
+  if (summary?.current_period && /^\d{4}-\d{2}$/.test(summary.current_period)) {
+    const parsedMonth = Number(summary.current_period.slice(5, 7));
+    if (Number.isFinite(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12) {
+      currentMonth = parsedMonth;
+    }
+  }
+
+  const activeLoansCount = summary?.active_loans_count ?? 0;
+  const installmentPaidCount = summary?.installment_paid_count ?? 0;
+  const installmentUnpaidCount = summary?.installment_unpaid_count ?? 0;
+
+  const pokok = summary?.savingsBreakdown?.pokok ?? summary?.savings_pokok_total ?? 0;
+  const wajib = summary?.savingsBreakdown?.wajib ?? summary?.savings_wajib_total ?? 0;
+  const belanja = summary?.savingsBreakdown?.belanja ?? summary?.savings_belanja_total ?? 0;
+  const lebaran = summary?.savingsBreakdown?.lebaran ?? summary?.savings_lebaran_total ?? 0;
+  const totalAll =
+    summary?.savingsBreakdown?.totalAll ?? pokok + wajib + belanja + lebaran;
+
+  return {
+    currentYear,
+    currentMonth,
+    todayPosRevenue: summary?.today_pos_revenue ?? 0,
+    activeLoansCount,
+    activeLoansBalance: summary?.active_loans_balance ?? 0,
+    paidOffLoansYearCount: summary?.paid_off_loans_year_count ?? 0,
+    criticalStockCount: summary?.critical_stock_count ?? 0,
+    parkedNotesCount: summary?.parked_notes_count ?? 0,
+    wajibPaidCount: summary?.wajib_paid_count ?? 0,
+    wajibUnpaidCount: summary?.wajib_unpaid_count ?? 0,
+    installmentPaidCount,
+    installmentUnpaidCount,
+    showNoDueInstallmentNotice:
+      installmentPaidCount === 0 && installmentUnpaidCount === 0 && activeLoansCount > 0,
+    savingsBreakdown: {
+      totalAll,
+      pokok,
+      wajib,
+      belanja,
+      lebaran,
+    },
+    updatedAtLabel: formatDashboardUpdatedAt(summary?.updated_at ?? summary?.updatedAt),
+  };
+}
+
+export interface AdminDashboardProps {
+  initialSummary?: DashboardSummaryResponse | null;
+}
+
+export default function AdminDashboard({ initialSummary }: AdminDashboardProps = {}) {
   const { showToast, showConfirm } = useFeedback();
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [commitmentStats, setCommitmentStats] = useState<CommitmentStats | null>(null);
-  const [paidOffLoansCount, setPaidOffLoansCount] = useState<number>(0);
-  const [totalActiveLoanReceivable, setTotalActiveLoanReceivable] = useState<number>(0);
-  const [savingsBreakdown, setSavingsBreakdown] = useState<DashboardSavingsBreakdown>(EMPTY_SAVINGS_BREAKDOWN);
-  const [loading, setLoading] = useState(true);
+  const auth = useOptionalAuth();
+  const [summary, setSummary] = useState<DashboardSummaryResponse | null>(initialSummary ?? null);
+  const [loading, setLoading] = useState<boolean>(initialSummary === undefined);
   const [isBackingUp, setIsBackingUp] = useState(false);
-  const { parkedTransactions } = useCart();
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
 
   const currentMonth = new Date().getMonth() + 1;
   const currentYear = new Date().getFullYear();
+  const canSyncSummary = !auth?.user || auth.user.role === 'admin';
+  const viewModel = deriveAdminDashboardViewModel(summary, currentYear, currentMonth);
 
   useEffect(() => {
+    if (initialSummary !== undefined) {
+      return;
+    }
+
     let active = true;
-    getDashboardOverview(currentMonth, currentYear)
-      .then((overview) => {
+    getDashboardSummary()
+      .then((data) => {
         if (!active) return;
-        setStats(
-          overview.stats ?? {
-            totalPenjualanHariIni: 0,
-            totalPinjamanAktif: 0,
-            stokKritis: 0,
-            transaksiTersimpan: 0,
-          }
-        );
-        setCommitmentStats(
-          overview.commitmentStats ?? {
-            deposit: { lunas: 0, belum_lunas: 0 },
-            loan: { lunas: 0, belum_lunas: 0, active_loans: 0 },
-          }
-        );
-        setPaidOffLoansCount(overview.paidOffLoansCount ?? 0);
-        setTotalActiveLoanReceivable(overview.totalActiveLoanReceivable ?? 0);
-        setSavingsBreakdown(overview.savingsBreakdown ?? EMPTY_SAVINGS_BREAKDOWN);
+        setSummary(data);
         setLoading(false);
       })
       .catch((error) => {
         if (!active) return;
-        console.error('Failed to load dashboard overview:', error);
+        console.error('Failed to load dashboard summary:', error);
+        showToastRef.current('Gagal memuat ringkasan dashboard.', 'error');
         setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [currentMonth, currentYear]);
+  }, [initialSummary]);
+
+  const handleSyncSummary = async () => {
+    if (isSyncing) {
+      return;
+    }
+
+    setIsSyncing(true);
+    try {
+      const updated = await syncDashboardSummary();
+      setSummary(updated);
+      showToast('Ringkasan dashboard berhasil disinkronkan!', 'success');
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Terjadi kesalahan.';
+      showToast('Gagal sinkronkan ringkasan: ' + message, 'error');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   const handleBackup = async () => {
     const confirmed = await showConfirm({
@@ -102,16 +200,35 @@ export default function AdminDashboard() {
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="px-2 py-0.5 rounded text-label-sm font-label-sm bg-surface-container text-on-surface-variant">Tahun Buku 2026</span>
+            <span className="px-2 py-0.5 rounded text-label-sm font-label-sm bg-surface-container text-on-surface-variant">
+              Tahun Buku {viewModel.currentYear}
+            </span>
             <span className="text-label-sm font-label-sm text-outline">• Harian Operasional</span>
           </div>
           <h1 className="text-headline-md font-headline-md text-primary tracking-tight">Dashboard Operasional</h1>
           <p className="text-body-md font-body-md text-on-surface-variant">Ringkasan aktivitas unit Simpan Pinjam dan unit Retail (POS)</p>
+          {!loading && (
+            <p className="text-label-sm font-label-sm text-outline mt-1">
+              Terakhir diperbarui: {viewModel.updatedAtLabel}
+            </p>
+          )}
         </div>
 
         {/* ACTION BUTTONS */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {canSyncSummary && (
+            <button
+              type="button"
+              onClick={handleSyncSummary}
+              disabled={isSyncing || loading}
+              className="flex items-center gap-2 px-4 py-2 bg-surface-container-lowest text-primary border border-outline-variant rounded-xl font-medium hover:bg-surface-container transition-colors disabled:opacity-70 disabled:cursor-not-allowed"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Ringkasan'}
+            </button>
+          )}
           <button
+            type="button"
             onClick={handleBackup}
             disabled={isBackingUp}
             className="flex items-center gap-2 px-4 py-2 bg-primary text-on-primary rounded-xl font-medium hover:bg-primary/90 transition-colors disabled:opacity-70 disabled:cursor-not-allowed"
@@ -142,7 +259,7 @@ export default function AdminDashboard() {
                 </span>
               </div>
               <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
-                Rp {(stats?.totalPenjualanHariIni ?? 0).toLocaleString('id-ID')}
+                Rp {viewModel.todayPosRevenue.toLocaleString('id-ID')}
               </div>
               <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Penjualan retail berjalan</div>
             </div>
@@ -164,13 +281,13 @@ export default function AdminDashboard() {
                 </span>
               </div>
               <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
-                {stats?.totalPinjamanAktif ?? 0}
+                {viewModel.activeLoansCount}
               </div>
               <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Berkas pinjaman berjalan</div>
               <div className="mt-2 pt-2 border-t border-slate-100">
                 <div className="text-[11px] font-medium text-slate-500">Sisa Piutang Aktif</div>
                 <div className="text-sm font-bold text-slate-900 tabular-nums">
-                  Rp {totalActiveLoanReceivable.toLocaleString('id-ID')}
+                  Rp {viewModel.activeLoansBalance.toLocaleString('id-ID')}
                 </div>
               </div>
             </div>
@@ -182,7 +299,7 @@ export default function AdminDashboard() {
                 className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
                 to="/admin/laporan-pinjaman-lunas"
               >
-                <span>{paidOffLoansCount} Kontrak Lunas Penuh ({currentYear})</span>
+                <span>{viewModel.paidOffLoansYearCount} Kontrak Lunas Penuh ({viewModel.currentYear})</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </Link>
             </div>
@@ -199,7 +316,7 @@ export default function AdminDashboard() {
                 </span>
               </div>
               <div className="text-headline-md font-headline-md text-error font-semibold tracking-tight">
-                {stats?.stokKritis ?? 0}
+                {viewModel.criticalStockCount}
               </div>
               <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Produk butuh restock</div>
             </div>
@@ -221,7 +338,7 @@ export default function AdminDashboard() {
                 </span>
               </div>
               <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
-                {parkedTransactions.length}
+                {viewModel.parkedNotesCount}
               </div>
               <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Catatan kasir diparkir</div>
             </div>
@@ -237,7 +354,9 @@ export default function AdminDashboard() {
       {/* COMMITMENT STATS (PHASE 8 Analytics) */}
       {!loading && (
         <section className="mt-8">
-          <h2 className="text-title-lg font-title-lg text-primary mb-4">Status Komitmen Bulan Ini ({currentMonth}/{currentYear})</h2>
+          <h2 className="text-title-lg font-title-lg text-primary mb-4">
+            Status Komitmen Bulan Ini ({viewModel.currentMonth}/{viewModel.currentYear})
+          </h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* Deposit Commitments */}
             <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm">
@@ -247,11 +366,11 @@ export default function AdminDashboard() {
               </h3>
               <div className="flex gap-4 items-center">
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-[#10B981]">{commitmentStats?.deposit.lunas || 0}</div>
+                  <div className="text-headline-sm font-semibold text-[#10B981]">{viewModel.wajibPaidCount}</div>
                   <div className="text-label-sm text-on-surface-variant">Sudah Lunas</div>
                 </div>
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-error">{commitmentStats?.deposit.belum_lunas || 0}</div>
+                  <div className="text-headline-sm font-semibold text-error">{viewModel.wajibUnpaidCount}</div>
                   <div className="text-label-sm text-on-surface-variant">Belum Lunas</div>
                 </div>
               </div>
@@ -262,7 +381,7 @@ export default function AdminDashboard() {
                       Total Saldo Bersih Simpanan Anggota
                     </div>
                     <div className="text-sm font-bold text-emerald-700 tabular-nums">
-                      Rp {savingsBreakdown.totalAll.toLocaleString('id-ID')}
+                      Rp {viewModel.savingsBreakdown.totalAll.toLocaleString('id-ID')}
                     </div>
                   </div>
                   <Link
@@ -286,7 +405,7 @@ export default function AdminDashboard() {
                       <ArrowRight className="w-3 h-3 text-slate-500 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
                     <div className="text-xs font-bold text-slate-800 tabular-nums mt-0.5">
-                      Rp {savingsBreakdown.pokok.toLocaleString('id-ID')}
+                      Rp {viewModel.savingsBreakdown.pokok.toLocaleString('id-ID')}
                     </div>
                   </Link>
                   <Link
@@ -299,7 +418,7 @@ export default function AdminDashboard() {
                       <ArrowRight className="w-3 h-3 text-emerald-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
                     <div className="text-xs font-bold text-emerald-900 tabular-nums mt-0.5">
-                      Rp {savingsBreakdown.wajib.toLocaleString('id-ID')}
+                      Rp {viewModel.savingsBreakdown.wajib.toLocaleString('id-ID')}
                     </div>
                   </Link>
                   <Link
@@ -312,7 +431,7 @@ export default function AdminDashboard() {
                       <ArrowRight className="w-3 h-3 text-teal-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
                     <div className="text-xs font-bold text-teal-900 tabular-nums mt-0.5">
-                      Rp {savingsBreakdown.belanja.toLocaleString('id-ID')}
+                      Rp {viewModel.savingsBreakdown.belanja.toLocaleString('id-ID')}
                     </div>
                   </Link>
                   <Link
@@ -325,7 +444,7 @@ export default function AdminDashboard() {
                       <ArrowRight className="w-3 h-3 text-amber-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
                     <div className="text-xs font-bold text-amber-900 tabular-nums mt-0.5">
-                      Rp {savingsBreakdown.lebaran.toLocaleString('id-ID')}
+                      Rp {viewModel.savingsBreakdown.lebaran.toLocaleString('id-ID')}
                     </div>
                   </Link>
                 </div>
@@ -340,24 +459,22 @@ export default function AdminDashboard() {
               </h3>
               <div className="flex gap-4 items-center">
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-[#10B981]">{commitmentStats?.loan.lunas || 0}</div>
+                  <div className="text-headline-sm font-semibold text-[#10B981]">{viewModel.installmentPaidCount}</div>
                   <div className="text-label-sm text-on-surface-variant">Terbayar (Bln Ini)</div>
                 </div>
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-error">{commitmentStats?.loan.belum_lunas || 0}</div>
+                  <div className="text-headline-sm font-semibold text-error">{viewModel.installmentUnpaidCount}</div>
                   <div className="text-label-sm text-on-surface-variant">Belum Terbayar</div>
                 </div>
               </div>
-              {(commitmentStats?.loan.lunas || 0) === 0 &&
-                (commitmentStats?.loan.belum_lunas || 0) === 0 &&
-                (commitmentStats?.loan.active_loans || 0) > 0 && (
-                  <p className="mt-3 text-label-sm text-on-surface-variant flex items-center gap-1.5 bg-surface-container-low/70 rounded-lg px-3 py-2">
-                    <span className="material-symbols-outlined text-[16px] text-primary shrink-0">info</span>
-                    <span>
-                      Tidak ada tagihan jatuh tempo bulan ini ({commitmentStats?.loan.active_loans} kontrak berjalan mulai tagihan bulan berikutnya)
-                    </span>
-                  </p>
-                )}
+              {viewModel.showNoDueInstallmentNotice && (
+                <p className="mt-3 text-label-sm text-on-surface-variant flex items-center gap-1.5 bg-surface-container-low/70 rounded-lg px-3 py-2">
+                  <span className="material-symbols-outlined text-[16px] text-primary shrink-0">info</span>
+                  <span>
+                    Tidak ada tagihan jatuh tempo bulan ini ({viewModel.activeLoansCount} kontrak berjalan mulai tagihan bulan berikutnya)
+                  </span>
+                </p>
+              )}
             </div>
           </div>
         </section>
