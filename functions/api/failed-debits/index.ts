@@ -7,6 +7,11 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import {
+  buildMarkAllFiscalMonthsDirtyStmt,
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 type FailedDebitStatus = 'active' | 'paid_off';
@@ -467,6 +472,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const clearedMemberIds = new Set<string>();
     const statements: D1PreparedStatement[] = [];
     const errors: Array<{ rowNumber: number; nrp: string; nama: string; reason: string }> = [];
+    let clearedExistingRecords = false;
+    let minBatchDate: string | null = null;
     let successCount = 0;
     let failedCount = 0;
 
@@ -531,8 +538,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           disbursementPeriod.transactionDate,
       });
 
+      minBatchDate = pickEarliestDate(
+        minBatchDate,
+        disbursementPeriod.transactionDate,
+        sudahDibayar > 0 ? paymentPeriod.transactionDate : null
+      );
+
       if (importMode === 'overwrite' && !clearedMemberIds.has(memberId)) {
         const oldIds = existingFdIdsByMember.get(memberId) ?? [];
+        if (oldIds.length > 0) {
+          clearedExistingRecords = true;
+        }
         for (const oldId of oldIds) {
           statements.push(
             env.DB.prepare(
@@ -807,6 +823,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
+      if (clearedExistingRecords) {
+        statements.push(buildMarkAllFiscalMonthsDirtyStmt(env.DB));
+      } else {
+        const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minBatchDate);
+        if (dirtyStmt) {
+          statements.push(dirtyStmt);
+        }
+      }
       await executeChunkedBatch(env.DB, statements, 60);
     }
 
@@ -926,6 +950,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           nowIso
         )
       );
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+        env.DB,
+        effectivePeriod.transactionDate,
+        nowIso
+      );
+      if (dirtyStmt) {
+        statements.push(dirtyStmt);
+      }
     }
 
     const batchRes = await env.DB.batch(statements);
@@ -1009,7 +1041,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const txId = crypto.randomUUID();
   const cfId = crypto.randomUUID();
 
-  await env.DB.batch([
+  const createStatements: D1PreparedStatement[] = [
     env.DB.prepare(
       `INSERT INTO failed_debits (
          id, member_id, total_principal, total_paid, remaining_balance, status,
@@ -1062,7 +1094,18 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       data.user.id,
       nowIso
     ),
-  ]);
+  ];
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+    env.DB,
+    effectivePeriod.transactionDate,
+    nowIso
+  );
+  if (dirtyStmt) {
+    createStatements.push(dirtyStmt);
+  }
+
+  await env.DB.batch(createStatements);
 
   const txRow = normalizeTransactionRow({
     id: txId,
@@ -1146,6 +1189,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     ),
     env.DB.prepare('DELETE FROM failed_debit_transactions'),
     env.DB.prepare('DELETE FROM failed_debits'),
+    buildMarkAllFiscalMonthsDirtyStmt(env.DB),
   ]);
 
   await writeAuditLog(env.DB, {

@@ -7,6 +7,7 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MemberMini {
@@ -463,6 +464,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveTxDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
+
     await env.DB.batch(statements);
 
     await writeAuditLog(env.DB, {
@@ -795,6 +801,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         receipt_number: receiptNo,
         cash_flow_id: cashFlowId,
       });
+    }
+
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveTxDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
     }
 
     await executeChunkedBatch(env.DB, statements);
@@ -1134,6 +1145,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveTxDate, nowIso);
+      if (dirtyStmt) {
+        statements.push(dirtyStmt);
+      }
+
       await executeChunkedBatch(env.DB, statements);
 
       await writeAuditLog(env.DB, {

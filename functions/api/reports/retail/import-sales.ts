@@ -1,6 +1,10 @@
 import { jsonResponse } from '../../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../../lib/d1Helpers';
 import { buildPosSaleMetricUpdate, getTodayWib } from '../../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 
 const IN_CLAUSE_BATCH_SIZE = 80;
@@ -331,8 +335,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   let importedItems = 0;
   let syncedCashFlowCount = 0;
   let todayRevenueAdded = 0;
+  let minSaleDate: string | null = null;
 
   for (const inv of newInvoices) {
+    minSaleDate = pickEarliestDate(minSaleDate, inv.saleDate);
     const saleId = crypto.randomUUID();
     const periodYear = Number(inv.saleDate.slice(0, 4));
     const periodMonth = Number(inv.saleDate.slice(5, 7));
@@ -425,6 +431,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         nowIso,
       })
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minSaleDate, nowIso);
+  if (dirtyStmt) {
+    writeStmts.push(dirtyStmt);
   }
 
   await executeChunkedBatch(env.DB, writeStmts, D1_WRITE_BATCH_SIZE);

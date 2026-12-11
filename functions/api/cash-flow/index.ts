@@ -8,6 +8,12 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  extractValidYmd,
+  markFiscalMonthDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CashFlowRow {
@@ -439,6 +445,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       )
       .run();
 
+    await markFiscalMonthDirtySafe(env.DB, transactionDate);
+
     const entry: CashFlowRow = {
       id,
       direction,
@@ -547,8 +555,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       }
     }
 
+    let earliestAffectedDate: string | null = null;
     if (recoveryStatements.length > 0) {
       await executeChunkedBatch(env.DB, recoveryStatements, 40);
+      earliestAffectedDate = pickEarliestDate(recoveryDate);
     }
 
     const queriedOpeningTotal = allTxs.reduce((sum, tx) => {
@@ -569,6 +579,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     if (totalOpening <= 0) {
       if (existingRows.length === 0) {
+        if (earliestAffectedDate) {
+          await markFiscalMonthDirtySafe(env.DB, earliestAffectedDate);
+        }
         return jsonResponse({ synced: false, totalOpening: 0, diff: 0 });
       }
 
@@ -576,9 +589,22 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         (sum, row) => sum + toIntRupiah(row.amount, 0),
         0
       );
+      for (const row of existingRows) {
+        earliestAffectedDate = pickEarliestDate(
+          earliestAffectedDate,
+          extractValidYmd(row.transaction_date) || extractValidYmd(row.created_at)
+        );
+      }
       const deleteStmts = existingRows.map((row) =>
         env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(row.id)
       );
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+        env.DB,
+        earliestAffectedDate || effectiveCutOffDate
+      );
+      if (dirtyStmt) {
+        deleteStmts.push(dirtyStmt);
+      }
       await executeChunkedBatch(env.DB, deleteStmts, 40);
 
       await writeAuditLog(env.DB, {
@@ -623,6 +649,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         )
         .run();
 
+      await markFiscalMonthDirtySafe(
+        env.DB,
+        pickEarliestDate(earliestAffectedDate, openingTxDate)
+      );
+
       await writeAuditLog(env.DB, {
         userId: data.user.id,
         userEmail: data.user.email,
@@ -658,11 +689,20 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const syncStmts: D1PreparedStatement[] = [];
     for (const dup of duplicateRows) {
+      earliestAffectedDate = pickEarliestDate(
+        earliestAffectedDate,
+        extractValidYmd(dup.transaction_date) || extractValidYmd(dup.created_at)
+      );
       syncStmts.push(env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(dup.id));
     }
 
     const willUpdatePrimary = diff !== 0 || needsTimestampUpdate || needsDescriptionUpdate;
     if (willUpdatePrimary) {
+      earliestAffectedDate = pickEarliestDate(
+        earliestAffectedDate,
+        extractValidYmd(primaryRow.transaction_date) || extractValidYmd(primaryRow.created_at),
+        openingTxDate
+      );
       syncStmts.push(
         env.DB.prepare(
           `UPDATE cash_flow
@@ -683,6 +723,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (syncStmts.length > 0) {
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, earliestAffectedDate);
+      if (dirtyStmt) {
+        syncStmts.push(dirtyStmt);
+      }
       await executeChunkedBatch(env.DB, syncStmts, 40);
       await writeAuditLog(env.DB, {
         userId: data.user.id,
@@ -695,6 +739,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         newData: { totalOpening, transaction_date: openingTxDate },
         notes: `Sinkronisasi ulang SALDO_AWAL_SIMPANAN: Rp ${totalOpening.toLocaleString('id-ID')}`,
       });
+    } else if (earliestAffectedDate) {
+      await markFiscalMonthDirtySafe(env.DB, earliestAffectedDate);
     }
 
     return jsonResponse({
@@ -744,6 +790,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       env.DB.prepare('DELETE FROM cashier_shifts'),
       env.DB.prepare(`DELETE FROM deposit_transactions WHERE ${withdrawalPredicate}`),
       env.DB.prepare('DELETE FROM cash_flow'),
+      env.DB.prepare('DELETE FROM fiscal_monthly_summaries'),
       env.DB.prepare(
         `UPDATE member_deposits
          SET balance = MAX(

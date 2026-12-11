@@ -5,6 +5,11 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import {
+  extractValidYmd,
+  markFiscalMonthDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CashFlowRow {
@@ -254,6 +259,13 @@ async function handleUpdate(context: Parameters<AppPagesFunction>[0]): Promise<R
     )
     .run();
 
+  const existingEffDate =
+    extractValidYmd(existing.transaction_date) || extractValidYmd(existing.created_at);
+  await markFiscalMonthDirtySafe(
+    env.DB,
+    pickEarliestDate(existingEffDate, nextTransactionDate)
+  );
+
   const updated: CashFlowRow = {
     ...existing,
     direction: nextDirection,
@@ -321,6 +333,10 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   if (Number(delRes.meta?.changes ?? 0) === 0) {
     return jsonResponse({ error: 'Entri arus kas tidak ditemukan.' }, 404);
   }
+
+  const existingEffDate =
+    extractValidYmd(existing.transaction_date) || extractValidYmd(existing.created_at);
+  await markFiscalMonthDirtySafe(env.DB, existingEffDate);
 
   await writeAuditLog(env.DB, {
     userId: data.user!.id,

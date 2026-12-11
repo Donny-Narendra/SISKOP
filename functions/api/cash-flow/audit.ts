@@ -7,6 +7,11 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  extractValidYmd,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 const DEFAULT_CUTOFF_DATE = '2026-03-01';
@@ -1190,6 +1195,7 @@ async function handleSyncMatrixDeposits(
   }
 
   const statements: D1PreparedStatement[] = [];
+  let minTxDate: string | null = null;
   for (const tx of missingTxs) {
     const md = tx.member_deposit_id ? mdMap.get(String(tx.member_deposit_id)) : undefined;
     const member = md?.member_id ? memberMap.get(String(md.member_id)) : undefined;
@@ -1208,6 +1214,7 @@ async function handleSyncMatrixDeposits(
     const transactionDate =
       txDateFromRow ||
       getEffectivePeriodDateIso(Number(tx.for_year), Number(tx.for_month));
+    minTxDate = pickEarliestDate(minTxDate, transactionDate);
     const createdAt = tx.created_at || new Date().toISOString();
     const cfId = crypto.randomUUID();
 
@@ -1229,6 +1236,12 @@ async function handleSyncMatrixDeposits(
     );
   }
 
+  const syncedCount = statements.length;
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
+  }
+
   await executeChunkedBatch(env.DB, statements, 40);
 
   await writeAuditLog(env.DB, {
@@ -1238,11 +1251,11 @@ async function handleSyncMatrixDeposits(
     tableName: 'cash_flow',
     recordId: 'SYNC_MATRIX_DEPOSITS',
     action: 'SYNC_MATRIX_DEPOSITS_CASH_FLOW',
-    newData: { syncedCount: statements.length, skippedCount },
-    notes: `Sinkronisasi idempoten setoran matriks ke arus kas: ${statements.length} baris ditambahkan.`,
+    newData: { syncedCount, skippedCount },
+    notes: `Sinkronisasi idempoten setoran matriks ke arus kas: ${syncedCount} baris ditambahkan.`,
   });
 
-  return jsonResponse({ syncedCount: statements.length, skippedCount });
+  return jsonResponse({ syncedCount, skippedCount });
 }
 
 async function handleEnrichMemberDepositDescriptions(
@@ -1634,6 +1647,7 @@ async function handleSyncFailedDebits(
   const inserts: FailedDebitPayload[] = [];
   const deleteIds: string[] = [];
   const txDateUpdates: Array<{ id: string; transaction_date: string }> = [];
+  let minAffectedDate: string | null = null;
   let deletedOnlySyncs = 0;
   let skippedCount = 0;
 
@@ -1682,6 +1696,7 @@ async function handleSyncFailedDebits(
           : new Date().toISOString());
       const targetOutflowTx = outflowTxs[outflowTxs.length - 1] ?? outflowTxs[0];
       const effectiveTxDate = resolveEffectiveYmd(targetOutflowTx, fd, createdAt);
+      minAffectedDate = pickEarliestDate(minAffectedDate, effectiveTxDate);
 
       inserts.push({
         direction: 'out',
@@ -1698,6 +1713,11 @@ async function handleSyncFailedDebits(
       const existingTxDate = extractYmdPrefix(cfOutRow.transaction_date);
       if (cfOutRow.id && targetTxDate && existingTxDate !== targetTxDate) {
         txDateUpdates.push({ id: String(cfOutRow.id), transaction_date: targetTxDate });
+        minAffectedDate = pickEarliestDate(
+          minAffectedDate,
+          existingTxDate || extractValidYmd(cfOutRow.created_at),
+          targetTxDate
+        );
       }
     }
 
@@ -1713,6 +1733,12 @@ async function handleSyncFailedDebits(
         .map((r) => String(r.id || '').trim())
         .filter(Boolean);
       deleteIds.push(...idsForDeletion);
+      for (const row of matchedInflows) {
+        minAffectedDate = pickEarliestDate(
+          minAffectedDate,
+          extractValidYmd(row.transaction_date) || extractValidYmd(row.created_at)
+        );
+      }
 
       if (expectedPaid > 0) {
         const latestPaymentTx =
@@ -1742,6 +1768,7 @@ async function handleSyncFailedDebits(
           fd,
           inflowCreatedAt
         );
+        minAffectedDate = pickEarliestDate(minAffectedDate, effectiveInflowDate);
 
         inserts.push({
           direction: 'in',
@@ -1761,6 +1788,11 @@ async function handleSyncFailedDebits(
       const existingTxDate = extractYmdPrefix(cfInRow.transaction_date);
       if (cfInRow.id && targetTxDate && existingTxDate !== targetTxDate) {
         txDateUpdates.push({ id: String(cfInRow.id), transaction_date: targetTxDate });
+        minAffectedDate = pickEarliestDate(
+          minAffectedDate,
+          existingTxDate || extractValidYmd(cfInRow.created_at),
+          targetTxDate
+        );
       }
     }
 
@@ -1771,45 +1803,56 @@ async function handleSyncFailedDebits(
 
   let syncedCount = 0;
 
-  if (txDateUpdates.length > 0) {
-    const updStmts = txDateUpdates.map((upd) =>
-      env.DB.prepare(
-        "UPDATE cash_flow SET transaction_date = ? WHERE id = ? AND COALESCE(transaction_date, '') != COALESCE(?, '')"
-      ).bind(upd.transaction_date, upd.id, upd.transaction_date)
-    );
-    await executeChunkedBatch(env.DB, updStmts, 40);
+  const updStmts = txDateUpdates.map((upd) =>
+    env.DB.prepare(
+      "UPDATE cash_flow SET transaction_date = ? WHERE id = ? AND COALESCE(transaction_date, '') != COALESCE(?, '')"
+    ).bind(upd.transaction_date, upd.id, upd.transaction_date)
+  );
+  const delStmts = Array.from(new Set(deleteIds)).map((id) =>
+    env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(id)
+  );
+  const insStmts = inserts.map((item) =>
+    env.DB.prepare(
+      `INSERT INTO cash_flow (
+         id, direction, amount, category, reference_id, description,
+         transaction_date, created_by, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      crypto.randomUUID(),
+      item.direction,
+      item.amount,
+      item.category,
+      item.reference_id,
+      item.description,
+      item.transaction_date,
+      userId,
+      item.created_at
+    )
+  );
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minAffectedDate);
+  if (updStmts.length > 0) {
     syncedCount += updStmts.length;
+    if (dirtyStmt && delStmts.length === 0 && insStmts.length === 0) {
+      updStmts.push(dirtyStmt);
+    }
+    await executeChunkedBatch(env.DB, updStmts, 40);
   }
 
-  if (deleteIds.length > 0) {
-    const delStmts = Array.from(new Set(deleteIds)).map((id) =>
-      env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(id)
-    );
+  if (delStmts.length > 0) {
+    if (dirtyStmt && insStmts.length === 0) {
+      delStmts.push(dirtyStmt);
+    }
     await executeChunkedBatch(env.DB, delStmts, 40);
     syncedCount += deletedOnlySyncs;
   }
 
-  if (inserts.length > 0) {
-    const insStmts = inserts.map((item) =>
-      env.DB.prepare(
-        `INSERT INTO cash_flow (
-           id, direction, amount, category, reference_id, description,
-           transaction_date, created_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        crypto.randomUUID(),
-        item.direction,
-        item.amount,
-        item.category,
-        item.reference_id,
-        item.description,
-        item.transaction_date,
-        userId,
-        item.created_at
-      )
-    );
-    await executeChunkedBatch(env.DB, insStmts, 40);
+  if (insStmts.length > 0) {
     syncedCount += insStmts.length;
+    if (dirtyStmt) {
+      insStmts.push(dirtyStmt);
+    }
+    await executeChunkedBatch(env.DB, insStmts, 40);
   }
 
   if (syncedCount > 0) {
@@ -1837,7 +1880,7 @@ async function handleSyncFailedDebits(
 function buildUpdateCashFlowStatement(
   db: D1Database,
   upd: RepairUpdateInput
-): { stmt: D1PreparedStatement; id: string } | { error: string } {
+): { stmt: D1PreparedStatement; id: string; transactionDate: string | null } | { error: string } {
   const id = typeof upd.id === 'string' ? upd.id.trim() : '';
   if (!id) {
     return { error: 'Setiap item updates wajib memiliki id valid.' };
@@ -1845,6 +1888,7 @@ function buildUpdateCashFlowStatement(
 
   const setClauses: string[] = [];
   const params: unknown[] = [];
+  let nextTxDate: string | null = null;
 
   if (upd.amount !== undefined) {
     const amt = toIntRupiah(upd.amount, 0);
@@ -1877,6 +1921,7 @@ function buildUpdateCashFlowStatement(
     }
     setClauses.push('transaction_date = ?');
     params.push(ymd);
+    nextTxDate = ymd;
   }
 
   if (setClauses.length === 0) {
@@ -1886,6 +1931,7 @@ function buildUpdateCashFlowStatement(
   params.push(id);
   return {
     id,
+    transactionDate: nextTxDate,
     stmt: db
       .prepare(`UPDATE cash_flow SET ${setClauses.join(', ')} WHERE id = ?`)
       .bind(...params),
@@ -1896,7 +1942,7 @@ function buildInsertCashFlowStatement(
   db: D1Database,
   ins: RepairInsertInput,
   userId: string
-): { stmt: D1PreparedStatement; id: string } | { error: string } {
+): { stmt: D1PreparedStatement; id: string; transactionDate: string } | { error: string } {
   const direction =
     typeof ins.direction === 'string' ? ins.direction.trim().toLowerCase() : '';
   if (direction !== 'in' && direction !== 'out') {
@@ -1935,6 +1981,7 @@ function buildInsertCashFlowStatement(
 
   return {
     id,
+    transactionDate,
     stmt: db
       .prepare(
         `INSERT INTO cash_flow (
@@ -1956,6 +2003,33 @@ function buildInsertCashFlowStatement(
   };
 }
 
+async function fetchEarliestCashFlowDateByIds(
+  db: D1Database,
+  ids: string[]
+): Promise<string | null> {
+  const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return null;
+
+  let earliest: string | null = null;
+  for (let i = 0; i < uniqueIds.length; i += 80) {
+    const chunk = uniqueIds.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT transaction_date, created_at FROM cash_flow WHERE id IN (${placeholders})`
+      )
+      .bind(...chunk)
+      .all<{ transaction_date: string | null; created_at: string | null }>();
+    for (const row of res.results ?? []) {
+      earliest = pickEarliestDate(
+        earliest,
+        extractValidYmd(row.transaction_date) || extractValidYmd(row.created_at)
+      );
+    }
+  }
+  return earliest;
+}
+
 async function handleApplyCashFlowRepairs(
   context: Parameters<AppPagesFunction>[0],
   body: Record<string, unknown>
@@ -1975,12 +2049,15 @@ async function handleApplyCashFlowRepairs(
     : null;
 
   if (groupsRaw) {
-    let insertedCount = 0;
-    let updatedCount = 0;
-    let deletedCount = 0;
-    const insertedIds: string[] = [];
-    const updatedIds: string[] = [];
-    const deletedIds: string[] = [];
+    interface BuiltRepairGroup {
+      stmts: D1PreparedStatement[];
+      insertedIds: string[];
+      updatedIds: string[];
+      deletedIds: string[];
+    }
+    const builtGroups: BuiltRepairGroup[] = [];
+    const targetExistingIds: string[] = [];
+    let minRepairDate: string | null = null;
 
     for (const grp of groupsRaw) {
       const groupStmts: D1PreparedStatement[] = [];
@@ -1993,6 +2070,8 @@ async function handleApplyCashFlowRepairs(
         if ('error' in built) return jsonResponse({ error: built.error }, 400);
         groupStmts.push(built.stmt);
         grpUpdated.push(built.id);
+        targetExistingIds.push(built.id);
+        minRepairDate = pickEarliestDate(minRepairDate, built.transactionDate);
       }
       for (const rawDel of Array.isArray(grp.deletes) ? grp.deletes : []) {
         const delId = typeof rawDel === 'string' ? rawDel.trim() : '';
@@ -2001,24 +2080,54 @@ async function handleApplyCashFlowRepairs(
         }
         groupStmts.push(env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(delId));
         grpDeleted.push(delId);
+        targetExistingIds.push(delId);
       }
       for (const ins of Array.isArray(grp.inserts) ? grp.inserts : []) {
         const built = buildInsertCashFlowStatement(env.DB, ins, actor.id);
         if ('error' in built) return jsonResponse({ error: built.error }, 400);
         groupStmts.push(built.stmt);
         grpInserted.push(built.id);
+        minRepairDate = pickEarliestDate(minRepairDate, built.transactionDate);
       }
 
       if (groupStmts.length > 0) {
-        // Group statements execute in a single atomic D1 batch transaction
-        await executeChunkedBatch(env.DB, groupStmts, Math.max(40, groupStmts.length));
-        updatedCount += grpUpdated.length;
-        deletedCount += grpDeleted.length;
-        insertedCount += grpInserted.length;
-        updatedIds.push(...grpUpdated);
-        deletedIds.push(...grpDeleted);
-        insertedIds.push(...grpInserted);
+        builtGroups.push({
+          stmts: groupStmts,
+          insertedIds: grpInserted,
+          updatedIds: grpUpdated,
+          deletedIds: grpDeleted,
+        });
       }
+    }
+
+    if (builtGroups.length > 0) {
+      const existingMinDate = await fetchEarliestCashFlowDateByIds(
+        env.DB,
+        targetExistingIds
+      );
+      minRepairDate = pickEarliestDate(minRepairDate, existingMinDate);
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minRepairDate);
+      if (dirtyStmt) {
+        builtGroups[builtGroups.length - 1].stmts.push(dirtyStmt);
+      }
+    }
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let deletedCount = 0;
+    const insertedIds: string[] = [];
+    const updatedIds: string[] = [];
+    const deletedIds: string[] = [];
+
+    for (const grp of builtGroups) {
+      // Group statements execute in a single atomic D1 batch transaction
+      await executeChunkedBatch(env.DB, grp.stmts, Math.max(40, grp.stmts.length));
+      updatedCount += grp.updatedIds.length;
+      deletedCount += grp.deletedIds.length;
+      insertedCount += grp.insertedIds.length;
+      updatedIds.push(...grp.updatedIds);
+      deletedIds.push(...grp.deletedIds);
+      insertedIds.push(...grp.insertedIds);
     }
 
     if (updatedCount + deletedCount + insertedCount > 0) {
@@ -2053,6 +2162,7 @@ async function handleApplyCashFlowRepairs(
     ? (body.inserts as RepairInsertInput[])
     : [];
 
+  let minRepairDate: string | null = null;
   const updateStmts: D1PreparedStatement[] = [];
   const updatedIds: string[] = [];
   for (const upd of rawUpdates) {
@@ -2060,6 +2170,7 @@ async function handleApplyCashFlowRepairs(
     if ('error' in built) return jsonResponse({ error: built.error }, 400);
     updateStmts.push(built.stmt);
     updatedIds.push(built.id);
+    minRepairDate = pickEarliestDate(minRepairDate, built.transactionDate);
   }
 
   const uniqueDeleteIds = Array.from(
@@ -2083,6 +2194,29 @@ async function handleApplyCashFlowRepairs(
     if ('error' in built) return jsonResponse({ error: built.error }, 400);
     insertStmts.push(built.stmt);
     insertedIds.push(built.id);
+    minRepairDate = pickEarliestDate(minRepairDate, built.transactionDate);
+  }
+
+  const insertedCount = insertStmts.length;
+  const updatedCount = updateStmts.length;
+  const deletedCount = deleteStmts.length;
+
+  if (insertedCount + updatedCount + deletedCount > 0) {
+    const existingMinDate = await fetchEarliestCashFlowDateByIds(env.DB, [
+      ...updatedIds,
+      ...uniqueDeleteIds,
+    ]);
+    minRepairDate = pickEarliestDate(minRepairDate, existingMinDate);
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minRepairDate);
+    if (dirtyStmt) {
+      if (insertedCount > 0) {
+        insertStmts.push(dirtyStmt);
+      } else if (updatedCount > 0) {
+        updateStmts.push(dirtyStmt);
+      } else {
+        deleteStmts.push(dirtyStmt);
+      }
+    }
   }
 
   if (deleteStmts.length > 0) {
@@ -2095,7 +2229,7 @@ async function handleApplyCashFlowRepairs(
     await executeChunkedBatch(env.DB, insertStmts, 40);
   }
 
-  if (insertStmts.length + updateStmts.length + deleteStmts.length > 0) {
+  if (insertedCount + updatedCount + deletedCount > 0) {
     await writeAuditLog(env.DB, {
       userId: actor.id,
       userEmail: actor.email,
@@ -2105,19 +2239,19 @@ async function handleApplyCashFlowRepairs(
       action: 'APPLY_CASH_FLOW_REPAIRS',
       newData: {
         source,
-        insertedCount: insertStmts.length,
-        updatedCount: updateStmts.length,
-        deletedCount: deleteStmts.length,
+        insertedCount,
+        updatedCount,
+        deletedCount,
       },
-      notes: `Rekonsiliasi arus kas (${source}): +${insertStmts.length} / ~${updateStmts.length} / -${deleteStmts.length}.`,
+      notes: `Rekonsiliasi arus kas (${source}): +${insertedCount} / ~${updatedCount} / -${deletedCount}.`,
     });
   }
 
   return jsonResponse({
     success: true,
-    insertedCount: insertStmts.length,
-    updatedCount: updateStmts.length,
-    deletedCount: deleteStmts.length,
+    insertedCount,
+    updatedCount,
+    deletedCount,
     insertedIds,
     updatedIds,
     deletedIds: uniqueDeleteIds,

@@ -7,6 +7,10 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface FailedDebitJoinRow {
@@ -365,6 +369,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       created_by: data.user.id,
       created_at: nowIso,
     });
+  }
+
+  const minTxDate = pickEarliestDate(
+    ...normalizedAllocations.map((a) => a.transactionDate)
+  );
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   const results =
