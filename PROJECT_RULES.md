@@ -335,7 +335,7 @@ Every backend endpoint (`functions/`), frontend data-fetching/polling layer (`sr
    - Avoid redundant indexes on `UNIQUE` columns (SQLite already creates an autoindex) and avoid low-cardinality 2–3 value indexes (`is_active`, `direction`, `source_type`) on high-write tables to prevent index write amplification.
    - Keep D1 binding names consistent (`DB` in `wrangler.toml`) and ALWAYS use `--local` for local dev and migration testing (`npx wrangler d1 migrations apply siskop-db --local`). Never run `--remote` without explicit user approval.
 6. **Bulk Import Standard (`cloudflare-d1-bulk-import`):**
-   - Every existing and future `.xlsx`/`.csv`/batch import feature MUST follow `.agents/skills/cloudflare-d1-bulk-import/SKILL.md` (Zero per-row `audit_logs`; zero `stock_movements` for Master Data imports; `ON CONFLICT(...) DO UPDATE ... WHERE ...`; client-side key deduplication + sequential 250–300 row chunking with progress bar; in-memory lookup deduplication + backend `env.DB.batch()` per 50–80 statements).
+   - Every existing and future `.xlsx`/`.csv`/batch import feature MUST follow `.agents/skills/cloudflare-d1-bulk-import/SKILL.md` (Zero per-row `audit_logs`; zero `stock_movements` for Master Data imports; `ON CONFLICT(...) DO UPDATE ... WHERE ...`; client-side key deduplication + sequential 250–300 row chunking with progress bar; in-memory lookup deduplication + backend `env.DB.batch()` per 50–80 statements; row-level `analyzedRows[]` Pre-Import Mismatch Detection & 0-D1-query `Export Excel Bertanda (.xlsx)` via `exportMarkedImportAnalysisExcel`; and idempotent duplicate-reference protection via `<= 80` bind-param chunked `IN` check).
 
 ---
 
