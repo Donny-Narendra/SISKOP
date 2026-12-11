@@ -13,13 +13,15 @@ import {
   X,
   Layers,
   AlertCircle,
-  Calendar
+  Calendar,
+  Download
 } from 'lucide-react';
 import {
   parseSavingsMatrixExcel,
   ParseSavingsMatrixResult,
   ParsedMonthlyDeposit
 } from '../../utils/savingsMatrixImporter';
+import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
 import {
   importSavingsMatrixLedger,
   ImportSavingsMatrixProgress,
@@ -113,6 +115,30 @@ export default function SavingsMatrixImportModal({
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState<boolean>(false);
+
+  const handleExportMarkedAnalysis = async () => {
+    if (!parseResult?.analyzedRows?.length) return;
+    setIsExportingAnalysis(true);
+    try {
+      const baseName =
+        (selectedFile?.name || 'matriks_simpanan').replace(/\.[^.]+$/, '') || 'matriks_simpanan';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Matriks_Simpanan_${selectedType}_${baseName}.xlsx`,
+        columns: [
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 32 },
+          { key: 'jumlah_mutasi', header: 'jumlah_mutasi', width: 18, numFmt: '#,##0' },
+          { key: 'total_nominal', header: 'total_nominal', width: 20, numFmt: '#,##0' },
+        ],
+        rows: parseResult.analyzedRows,
+      });
+    } catch (err: any) {
+      feedback?.showToast?.(err?.message || 'Gagal mengekspor Excel bertanda', 'error');
+    } finally {
+      setIsExportingAnalysis(false);
+    }
+  };
 
   // Reset state saat modal ditutup atau ganti tipe jika diperlukan
   const handleReset = () => {
@@ -414,15 +440,44 @@ export default function SavingsMatrixImportModal({
               data-testid="parse-summary-panel"
               className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                   Pratinjau Berkas Terverifikasi
                 </span>
-                <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
-                  Siap Disinkronkan
-                </span>
+                <div className="flex items-center gap-2">
+                  {(parseResult.skippedRows ?? 0) > 0 && (
+                    <span className="text-[11px] font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full">
+                      {(parseResult.skippedRows ?? 0).toLocaleString('id-ID')} Baris Dilewati / Nol Mutasi
+                    </span>
+                  )}
+                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
+                    Siap Disinkronkan
+                  </span>
+                </div>
               </div>
+
+              {(parseResult.analyzedRows?.length ?? 0) > 0 && (
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500">
+                    Total baris terbaca: <strong className="text-slate-700">{(parseResult.totalRawRows ?? parseResult.analyzedRows!.length).toLocaleString('id-ID')}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleExportMarkedAnalysis}
+                    disabled={isExportingAnalysis || isImporting}
+                    data-testid="export-marked-matrix-btn"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isExportingAnalysis ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Export Excel Bertanda (.xlsx)</span>
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-2.5 pt-1">
                 <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-center">

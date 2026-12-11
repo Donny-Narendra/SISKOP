@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Loader2, FileSpreadsheet } from 'lucide-react';
+import { Loader2, FileSpreadsheet, Download } from 'lucide-react';
 import { downloadSalaryTemplate } from '../../services/salaryTemplateService';
 import {
   parseSalaryReconciliationFile,
@@ -22,6 +22,7 @@ import { MemberSearchAutocomplete } from '../../components/common/MemberSearchAu
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
+import { exportMarkedImportAnalysisExcel, type MarkedImportRowStatus } from '../../utils/markedExcelAnalysisExporter';
 
 export interface SalaryImportProps {
   initialMembers?: MemberSalaryAccountItem[];
@@ -94,6 +95,7 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
   const [billingMonth, setBillingMonth] = useState<number>(nowDate.getMonth() + 1);
   const [billingYear, setBillingYear] = useState<number>(nowDate.getFullYear());
   const [isExportingBilling, setIsExportingBilling] = useState<boolean>(false);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState<boolean>(false);
 
   const satkerSummary = useMemo(() => buildSatkerOptions(memberList), [memberList]);
   const memberSatkerByNrp = useMemo(
@@ -177,6 +179,58 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
       setErrorMsg('Gagal mengekspor daftar tagihan potong gaji: ' + (err?.message || 'Terjadi kesalahan'));
     } finally {
       setIsExportingBilling(false);
+    }
+  };
+
+  const handleExportMarkedAnalysis = async () => {
+    if (results.length === 0) return;
+    setIsExportingAnalysis(true);
+    try {
+      const baseName = (file?.name || 'rekonsiliasi_gaji').replace(/\.[^.]+$/, '') || 'rekonsiliasi_gaji';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Rekonsiliasi_Gaji_${baseName}.xlsx`,
+        columns: [
+          { key: 'nomor_referensi', header: 'nomor_referensi', width: 22, isText: true },
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 28 },
+          { key: 'satker', header: 'satker', width: 18 },
+          { key: 'gaji_pokok', header: 'gaji_pokok', width: 18, numFmt: '#,##0' },
+          { key: 'angsuran_lain_lain', header: 'angsuran_lain_lain', width: 20, numFmt: '#,##0' },
+          { key: 'db_account_number', header: 'db_account_number', width: 22, isText: true },
+          { key: 'excel_account_number', header: 'excel_account_number', width: 22, isText: true },
+        ],
+        rows: results.map((r, idx) => {
+          let status: MarkedImportRowStatus = 'VALID';
+          let reasonLabel = 'Data cocok & siap sinkronisasi';
+          if (r.status === 'CONFLICT') {
+            status = 'MERGED_DUPLICATE';
+            reasonLabel = 'Nomor rekening di Excel berbeda dengan database';
+          } else if (r.status === 'NOT_FOUND') {
+            status = 'SKIPPED';
+            reasonLabel = 'NRP tidak terdaftar di master anggota';
+          }
+          return {
+            excelRowNumber: idx + 2,
+            data: {
+              nomor_referensi: r.nomor_referensi || '',
+              nrp: r.nrp || '',
+              nama: r.nama || '',
+              satker: r.satker ?? memberSatkerByNrp.get(String(r.nrp || '').trim()) ?? '',
+              gaji_pokok: r.gaji_pokok ?? r.take_home_pay ?? r.thp ?? 0,
+              angsuran_lain_lain: Number(r.angsuran_lain_lain ?? 0),
+              db_account_number: r.db_account_number || '',
+              excel_account_number: r.excel_account_number || r.rekening_baru || '',
+            },
+            status,
+            reasonCode: r.status,
+            reasonLabel,
+          };
+        }),
+      });
+    } catch (err: any) {
+      toast.error(err?.message || 'Gagal mengekspor Excel bertanda');
+    } finally {
+      setIsExportingAnalysis(false);
     }
   };
 
@@ -540,14 +594,54 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
           </div>
         </div>
 
-        {results.length > 0 && (
+        {results.length > 0 && (() => {
+          const matchCount = results.filter((r) => r.status === 'MATCH').length;
+          const conflictCount = results.filter((r) => r.status === 'CONFLICT').length;
+          const notFoundCount = results.filter((r) => r.status === 'NOT_FOUND').length;
+          const hasDiscrepancies = conflictCount > 0 || notFoundCount > 0;
+          return (
           <div className="p-6 rounded-2xl bg-surface-container-lowest border border-outline-variant/30 space-y-6 shadow-sm">
-            <div className="flex justify-between items-center">
-              <h3 className="text-title-md font-title-md text-on-surface">
-                Hasil Pengecekan ({filteredResults.length}
-                {selectedSatker !== SATKER_ALL ? ` dari ${results.length}` : ''} baris)
-              </h3>
-              <div className="flex items-center gap-3">
+            <div className="flex flex-wrap justify-between items-center gap-3">
+              <div className="space-y-1">
+                <h3 className="text-title-md font-title-md text-on-surface">
+                  Hasil Pengecekan ({filteredResults.length}
+                  {selectedSatker !== SATKER_ALL ? ` dari ${results.length}` : ''} baris)
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-medium">
+                    {matchCount.toLocaleString('id-ID')} Cocok
+                  </span>
+                  {conflictCount > 0 && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-medium">
+                      {conflictCount.toLocaleString('id-ID')} Konflik Rekening
+                    </span>
+                  )}
+                  {notFoundCount > 0 && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-100 text-red-900 border border-red-200 font-medium">
+                      {notFoundCount.toLocaleString('id-ID')} NRP Tidak Terdaftar
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleExportMarkedAnalysis}
+                  disabled={isBusy || isExportingAnalysis}
+                  data-testid="export-marked-salary-btn"
+                  className={`px-4 py-2 rounded-lg border text-sm font-medium transition-colors inline-flex items-center gap-2 disabled:opacity-50 ${
+                    hasDiscrepancies
+                      ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                      : 'bg-surface-container-low border-outline-variant text-on-surface hover:bg-surface-container'
+                  }`}
+                >
+                  {isExportingAnalysis ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>Export Excel Bertanda (.xlsx)</span>
+                </button>
                 <button
                   onClick={async () => {
                     const confirmed = showConfirm ? await showConfirm({
@@ -713,7 +807,8 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* Daftar Data Gaji & Rekening Anggota Master Table */}
         <div className="p-6 rounded-2xl bg-surface-container-lowest border border-outline-variant/30 space-y-6 shadow-sm">

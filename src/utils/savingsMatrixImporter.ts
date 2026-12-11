@@ -5,6 +5,7 @@
  */
 
 import ExcelJS from 'exceljs';
+import { type MarkedImportRow } from './markedExcelAnalysisExporter';
 
 export interface ParsedMonthlyDeposit {
   nrp: string;
@@ -34,6 +35,9 @@ export interface ParseSavingsMatrixResult {
   openingBalances?: ParsedOpeningBalance[];
   errors: string[];
   detectedMonths: DetectedMonthColumn[];
+  totalRawRows?: number;
+  skippedRows?: number;
+  analyzedRows?: Array<MarkedImportRow<Record<string, unknown>>>;
 }
 
 const MONTH_MAP: Record<string, number> = {
@@ -291,12 +295,16 @@ export async function parseSavingsMatrixExcel(
     const headerRow = worksheet.getRow(headerRowIndex);
     const colCount = Math.max(headerRow.cellCount, worksheet.columnCount || 0);
 
-    // Deteksi kolom Saldo Awal (Per Mar-26) dan kolom-kolom bulan
+    // Deteksi kolom Saldo Awal (Per Mar-26), kolom Nama Anggota, dan kolom-kolom bulan
     let openingBalanceColIndex = -1;
+    let namaColIndex = -1;
     for (let c = 1; c <= colCount; c++) {
       if (c === nrpColIndex) continue;
       const cellVal = headerRow.getCell(c).value;
       const headerText = extractCellText(cellVal).toLowerCase();
+      if (namaColIndex === -1 && (headerText === 'nama' || headerText.startsWith('nama'))) {
+        namaColIndex = c;
+      }
       if (headerText.includes('saldo awal')) {
         openingBalanceColIndex = c;
         continue;
@@ -340,19 +348,49 @@ export async function parseSavingsMatrixExcel(
 
     // Iterasi baris data (mulai dari baris setelah header)
     let totalRows = 0;
+    let skippedRows = 0;
+    const analyzedRows: Array<MarkedImportRow<Record<string, unknown>>> = [];
     const totalRowCount = Math.max(worksheet.rowCount || 0, worksheet.actualRowCount || 0);
 
     for (let r = headerRowIndex + 1; r <= totalRowCount; r++) {
       const row = worksheet.getRow(r);
+
+      let hasAnyNonEmptyCell = false;
+      for (let c = 1; c <= colCount; c++) {
+        if (extractCellText(row.getCell(c).value) !== '') {
+          hasAnyNonEmptyCell = true;
+          break;
+        }
+      }
+      if (!hasAnyNonEmptyCell) {
+        continue;
+      }
+
       const nrpCellVal = row.getCell(nrpColIndex).value;
       const nrp = extractCellText(nrpCellVal);
+      const nama = namaColIndex !== -1 ? extractCellText(row.getCell(namaColIndex).value) : '';
 
       // Lewati baris kosong atau baris ringkasan/header duplikat
       if (!nrp || nrp === '-' || nrp.toUpperCase() === 'NRP' || nrp.toLowerCase().startsWith('total')) {
+        skippedRows++;
+        analyzedRows.push({
+          excelRowNumber: r,
+          data: {
+            nrp,
+            nama,
+            jumlah_mutasi: 0,
+            total_nominal: 0,
+          },
+          status: 'SKIPPED',
+          reasonCode: 'INVALID_OR_SUMMARY_ROW',
+          reasonLabel: 'NRP kosong atau baris ringkasan/header',
+        });
         continue;
       }
 
       totalRows++;
+      let rowMutations = 0;
+      let rowTotalNominal = 0;
 
       if (openingBalanceColIndex !== -1) {
         const openingAmount = extractNumericAmount(row.getCell(openingBalanceColIndex).value);
@@ -366,6 +404,8 @@ export async function parseSavingsMatrixExcel(
             amount: roundedOpening,
             isOpeningBalance: true
           });
+          rowMutations++;
+          rowTotalNominal += roundedOpening;
         }
       }
 
@@ -374,13 +414,45 @@ export async function parseSavingsMatrixExcel(
         const amount = extractNumericAmount(cell.value);
 
         if (amount > 0) {
+          const roundedAmount = Math.round(amount);
           mutations.push({
             nrp,
             year: mCol.year,
             month: mCol.month,
-            amount: Math.round(amount)
+            amount: roundedAmount
           });
+          rowMutations++;
+          rowTotalNominal += roundedAmount;
         }
+      }
+
+      if (rowMutations === 0) {
+        skippedRows++;
+        analyzedRows.push({
+          excelRowNumber: r,
+          data: {
+            nrp,
+            nama,
+            jumlah_mutasi: 0,
+            total_nominal: 0,
+          },
+          status: 'SKIPPED',
+          reasonCode: 'ZERO_MUTATIONS',
+          reasonLabel: 'Nominal seluruh bulan 0 (tidak ada mutasi yang diimpor)',
+        });
+      } else {
+        analyzedRows.push({
+          excelRowNumber: r,
+          data: {
+            nrp,
+            nama,
+            jumlah_mutasi: rowMutations,
+            total_nominal: rowTotalNominal,
+          },
+          status: 'VALID',
+          reasonCode: 'VALID',
+          reasonLabel: `Siap impor (${rowMutations} mutasi bulan)`,
+        });
       }
     }
 
@@ -391,7 +463,10 @@ export async function parseSavingsMatrixExcel(
       mutations,
       openingBalances,
       errors: [],
-      detectedMonths: effectiveDetectedMonths
+      detectedMonths: effectiveDetectedMonths,
+      totalRawRows: analyzedRows.length,
+      skippedRows,
+      analyzedRows,
     };
   } catch (err: any) {
     return {

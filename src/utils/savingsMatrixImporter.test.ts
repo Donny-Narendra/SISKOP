@@ -245,5 +245,41 @@ describe('savingsMatrixImporter', () => {
       expect(result.errors.length).toBeGreaterThan(0);
       expect(result.errors[0]).toContain('Gagal membaca berkas Excel');
     });
+
+    it('harus mencatat analyzedRows untuk baris valid, baris NRP nol mutasi, dan baris ringkasan sambil mengabaikan baris kosong total', async () => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Matriks');
+      ws.addRow(['NRP', 'Nama Anggota', 'Jan-25', 'Feb-25']);
+      ws.addRow(['1001', 'Budi Santoso', 100000, 0]); // row 2 -> VALID (1 mutasi)
+      ws.addRow(['1002', 'Nihil Mutasi', 0, 0]); // row 3 -> SKIPPED (ZERO_MUTATIONS)
+      ws.addRow(['', '', '', '']); // row 4 -> blank across all cols -> ignored
+      ws.addRow(['TOTAL', '', 100000, 0]); // row 5 -> SKIPPED (INVALID_OR_SUMMARY_ROW)
+
+      const buffer = await wb.xlsx.writeBuffer();
+      const result = await parseSavingsMatrixExcel(buffer);
+
+      expect(result.success).toBe(true);
+      expect(result.totalRows).toBe(2);
+      expect(result.totalMutations).toBe(1);
+      expect(result.skippedRows).toBe(2);
+      expect(result.totalRawRows).toBe(3);
+      expect(result.analyzedRows).toHaveLength(3);
+      expect(result.analyzedRows?.[0]).toMatchObject({
+        excelRowNumber: 2,
+        status: 'VALID',
+        data: { nrp: '1001', nama: 'Budi Santoso', jumlah_mutasi: 1, total_nominal: 100000 },
+      });
+      expect(result.analyzedRows?.[1]).toMatchObject({
+        excelRowNumber: 3,
+        status: 'SKIPPED',
+        reasonCode: 'ZERO_MUTATIONS',
+        data: { nrp: '1002', nama: 'Nihil Mutasi', jumlah_mutasi: 0, total_nominal: 0 },
+      });
+      expect(result.analyzedRows?.[2]).toMatchObject({
+        excelRowNumber: 5,
+        status: 'SKIPPED',
+        reasonCode: 'INVALID_OR_SUMMARY_ROW',
+      });
+    });
   });
 });

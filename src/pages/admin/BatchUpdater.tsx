@@ -7,6 +7,7 @@ import {
 } from '../../services/batchUpdateService';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
+import { exportMarkedImportAnalysisExcel, type MarkedImportRowStatus } from '../../utils/markedExcelAnalysisExporter';
 
 export default function BatchUpdater() {
   const { showConfirm } = useFeedback();
@@ -18,6 +19,7 @@ export default function BatchUpdater() {
   const [results, setResults] = useState<BatchPreviewRow[]>([]);
   const [isParsing, setIsParsing] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState(false);
   const [saveProgress, setSaveProgress] = useState<{ processed: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -75,6 +77,56 @@ export default function BatchUpdater() {
     } finally {
       setIsConfirming(false);
       setSaveProgress(null);
+    }
+  };
+
+  const handleExportMarkedAnalysis = async () => {
+    if (results.length === 0) return;
+    setIsExportingAnalysis(true);
+    try {
+      const baseName = (file?.name || `batch_${updateType}`).replace(/\.[^.]+$/, '') || 'batch_update';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Batch_Update_${updateType}_${baseName}.xlsx`,
+        columns: [
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 30 },
+          { key: 'nomor_rekening', header: 'nomor_rekening', width: 22, isText: true },
+          { key: 'periode', header: 'periode', width: 14, isText: true },
+          { key: 'jenis_tagihan', header: 'jenis_tagihan', width: 22 },
+          { key: 'nominal_lama', header: 'nominal_lama', width: 18, numFmt: '#,##0' },
+          { key: 'nominal_baru', header: 'nominal_baru', width: 18, numFmt: '#,##0' },
+        ],
+        rows: results.map((r, idx) => {
+          let status: MarkedImportRowStatus = 'VALID';
+          let reasonLabel = 'Siap diperbarui';
+          if (r.status === 'MISMATCH') {
+            status = 'MERGED_DUPLICATE';
+            reasonLabel = 'Selisih nominal / status tidak sesuai';
+          } else if (r.status === 'ERROR') {
+            status = 'SKIPPED';
+            reasonLabel = 'Data error / kontrak atau anggota tidak ditemukan';
+          }
+          return {
+            excelRowNumber: idx + 2,
+            data: {
+              nrp: r.nrp || '',
+              nama: r.nama || '',
+              nomor_rekening: r.nomor_rekening || '',
+              periode: r.periode || '',
+              jenis_tagihan: r.jenis_tagihan || '',
+              nominal_lama: r.nominal_lama,
+              nominal_baru: r.nominal_baru,
+            },
+            status,
+            reasonCode: r.status,
+            reasonLabel,
+          };
+        }),
+      });
+    } catch (err: any) {
+      setErrorMsg('Gagal mengekspor Excel bertanda: ' + (err?.message || 'Terjadi kesalahan'));
+    } finally {
+      setIsExportingAnalysis(false);
     }
   };
 
@@ -190,7 +242,7 @@ export default function BatchUpdater() {
 
         {results.length > 0 && (
           <div className="p-6 rounded-2xl bg-surface-container-lowest border border-outline-variant/30 space-y-6 shadow-sm">
-            <div className="flex justify-between items-start">
+            <div className="flex flex-wrap justify-between items-start gap-4">
               <div>
                 <h3 className="text-title-md font-title-md text-on-surface">Modal Konfirmasi Pratinjau</h3>
                 <div className="flex flex-wrap gap-4 sm:gap-6 mt-2 text-sm text-on-surface-variant">
@@ -208,7 +260,23 @@ export default function BatchUpdater() {
                     <div>Total Nominal: <span className="font-semibold text-primary">Rp {totalCollected.toLocaleString('id-ID')}</span></div>
                 </div>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleExportMarkedAnalysis}
+                  disabled={isConfirming || isExportingAnalysis}
+                  data-testid="export-marked-batch-btn"
+                  className={`px-4 py-2 rounded-lg border font-label-lg transition-colors inline-flex items-center gap-2 disabled:opacity-50 ${
+                    results.length - validRows > 0
+                      ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                      : 'bg-surface-container-low border-outline-variant text-on-surface hover:bg-surface-container'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[18px]">
+                    {isExportingAnalysis ? 'refresh' : 'download'}
+                  </span>
+                  Export Excel Bertanda (.xlsx)
+                </button>
                 <button
                   onClick={async () => {
                     const confirmed = await showConfirm({
