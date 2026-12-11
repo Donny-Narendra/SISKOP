@@ -4,6 +4,7 @@ import {
   INITIAL_SAVINGS_HEADERS,
   buildInitialSavingsTemplateWorkbook,
   parseInitialSavingsExcel,
+  parseInitialSavingsExcelWithAnalysis,
 } from './initialSavingsParser';
 import { syncInitialSavingsBalances } from '../services/memberService';
 import { apiFetch } from '../lib/apiClient';
@@ -179,6 +180,70 @@ describe('initialSavingsParser', () => {
     await expect(parseInitialSavingsExcel(loanBuf as ArrayBuffer)).rejects.toThrow(
       /File tidak sesuai! Pastikan Anda mengunggah file dari "Unduh Template Saldo Awal \(\.xlsx\)" pada menu ini\./
     );
+  });
+
+  it('parseInitialSavingsExcelWithAnalysis tracks blank NRP, unregistered NRP, name mismatch, duplicate NRP, and valid rows', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const ws = workbook.addWorksheet('Saldo Awal Simpanan');
+    ws.addRow([...INITIAL_SAVINGS_HEADERS]);
+    // Row 2: Valid (will be superseded by Row 6)
+    ws.addRow(['0001', '12345678', 'Budi Santoso', 100000, 200000, 0, 0]);
+    // Row 3: Blank NRP non-empty row -> SKIPPED
+    ws.addRow(['0002', '', 'Tanpa NRP', 50000, 0, 0, 0]);
+    // Row 4: Unregistered NRP -> SKIPPED
+    ws.addRow(['0003', '99999999', 'Tidak Terdaftar', 100000, 0, 0, 0]);
+    // Row 5: Name mismatch -> SKIPPED
+    ws.addRow(['0004', '87654321', 'Nama Keliru', 0, 300000, 0, 0]);
+    // Row 6: Duplicate valid NRP 12345678 -> VALID (supersedes Row 2)
+    ws.addRow(['0001', '12345678', 'Budi Santoso', 150000, 500000, 25000, 0]);
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const result = await parseInitialSavingsExcelWithAnalysis(buffer as ArrayBuffer, [
+      { nrp: '12345678', nama: 'Budi Santoso' },
+      { nrp: '87654321', nama: 'Siti Aminah' },
+    ]);
+
+    expect(result.totalRawRows).toBe(5);
+    expect(result.validRowCount).toBe(1);
+    expect(result.skippedRows).toBe(3);
+    expect(result.mergedRows).toBe(1);
+    expect(result.invalidCount).toBe(2);
+    expect(result.totalRawRows).toBe(
+      result.validRowCount + result.skippedRows + result.mergedRows
+    );
+
+    expect(result.rows).toHaveLength(3);
+    expect(result.rows.find((r) => r.nrp === '12345678')).toMatchObject({
+      jumlah_simpanan_pokok: 150000,
+      jumlah_simpanan_wajib: 500000,
+      isValid: true,
+    });
+
+    expect(result.analyzedRows[0]).toMatchObject({
+      excelRowNumber: 2,
+      status: 'MERGED_DUPLICATE',
+      reasonLabel: 'NRP duplikat di file Excel — baris terakhir digunakan',
+    });
+    expect(result.analyzedRows[1]).toMatchObject({
+      excelRowNumber: 3,
+      status: 'SKIPPED',
+      reasonLabel: 'Kolom NRP kosong',
+    });
+    expect(result.analyzedRows[2]).toMatchObject({
+      excelRowNumber: 4,
+      status: 'SKIPPED',
+    });
+    expect(result.analyzedRows[2].reasonLabel).toContain('belum terdaftar');
+    expect(result.analyzedRows[3]).toMatchObject({
+      excelRowNumber: 5,
+      status: 'SKIPPED',
+    });
+    expect(result.analyzedRows[3].reasonLabel).toContain('Nama tidak cocok');
+    expect(result.analyzedRows[4]).toMatchObject({
+      excelRowNumber: 6,
+      status: 'VALID',
+      reasonLabel: 'Cocok & siap impor',
+    });
   });
 });
 

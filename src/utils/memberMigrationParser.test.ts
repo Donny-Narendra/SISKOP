@@ -12,6 +12,7 @@ import {
   validateMemberImportHeaders,
   buildMemberImportTemplateWorkbook,
   parseMemberImportExcel,
+  parseMemberImportExcelWithAnalysis,
 } from './memberMigrationParser';
 
 describe('memberMigrationParser - generateMigrationLoanSchedules', () => {
@@ -546,5 +547,84 @@ describe('memberMigrationParser - Strict Header Validation & parseMemberImportEx
     const buf2 = await ws2.workbook.xlsx.writeBuffer();
     const rows2 = await parseMemberImportExcel(buf2 as ArrayBuffer);
     expect(rows2[0].satker).toBe('GENENG');
+  });
+
+  it('parseMemberImportExcelWithAnalysis tracks VALID, SKIPPED (missing NRP/Nama & invalid status), and MERGED_DUPLICATE rows without throwing', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const ws = workbook.addWorksheet('AnalisaAnggota');
+    ws.addRow([
+      'nomor_referensi',
+      'nrp',
+      'nama',
+      'satker',
+      'tanggal_lahir',
+      'bank_account_number',
+      'membership_status',
+      'tgl_awal_anggota',
+    ]);
+    // Row 2: Valid NRP 00112233 (will be superseded by Row 6)
+    ws.addRow(['0001', '00112233', 'Budi Lama', 'pitu', '1985-05-20', '00998877', 'ACTIVE', '2024-01-01']);
+    // Row 3: Missing NRP -> SKIPPED
+    ws.addRow(['0002', '', 'Tanpa NRP', 'ngawi', '1986-01-01', '112233', 'ACTIVE', '2024-01-01']);
+    // Row 4: Invalid membership_status -> SKIPPED
+    ws.addRow(['0003', '99887766', 'Status Salah', 'geneng', '1987-02-02', '445566', 'UNKNOWN_STATUS', '2024-01-01']);
+    // Row 5: Completely blank -> ignored
+    ws.addRow(['', '', '', '', '', '', '', '']);
+    // Row 6: Duplicate NRP 00112233 -> VALID (supersedes Row 2)
+    ws.addRow(['0001', '00112233', 'Budi Terbaru', 'pitu', '1985-05-20', '00998877', 'SUSPENDED', '2024-01-01']);
+    // Row 7: Valid distinct NRP
+    ws.addRow(['0004', '55443322', 'Siti Aminah', 'ngawi', '1990-03-10', '778899', 'ACTIVE', '2025-02-01']);
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const result = await parseMemberImportExcelWithAnalysis(buffer as ArrayBuffer);
+
+    expect(result.totalRawRows).toBe(5);
+    expect(result.validRowCount).toBe(2);
+    expect(result.skippedRows).toBe(2);
+    expect(result.mergedRows).toBe(1);
+    expect(result.totalRawRows).toBe(
+      result.validRowCount + result.skippedRows + result.mergedRows
+    );
+
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0]).toMatchObject({
+      nrp: '00112233',
+      nama: 'Budi Terbaru',
+      membership_status: 'SUSPENDED',
+    });
+    expect(result.rows[1]).toMatchObject({
+      nrp: '55443322',
+      nama: 'Siti Aminah',
+    });
+
+    expect(result.analyzedRows[0]).toMatchObject({
+      excelRowNumber: 2,
+      status: 'MERGED_DUPLICATE',
+      reasonLabel: 'NRP duplikat di file Excel — baris terakhir digunakan',
+    });
+    expect(result.analyzedRows[1]).toMatchObject({
+      excelRowNumber: 3,
+      status: 'SKIPPED',
+      reasonLabel: 'NRP dan Nama wajib diisi',
+    });
+    expect(result.analyzedRows[2]).toMatchObject({
+      excelRowNumber: 4,
+      status: 'SKIPPED',
+      reasonLabel: 'membership_status tidak valid',
+    });
+    expect(result.analyzedRows[3]).toMatchObject({
+      excelRowNumber: 6,
+      status: 'VALID',
+      reasonLabel: 'Siap impor',
+    });
+    expect(result.analyzedRows[4]).toMatchObject({
+      excelRowNumber: 7,
+      status: 'VALID',
+      reasonLabel: 'Siap impor',
+    });
+
+    expect(result.skipSummaryByReason.MISSING_NRP_OR_NAME?.count).toBe(1);
+    expect(result.skipSummaryByReason.INVALID_STATUS?.count).toBe(1);
+    expect(result.skipSummaryByReason.DUPLICATE_NRP?.count).toBe(1);
   });
 });

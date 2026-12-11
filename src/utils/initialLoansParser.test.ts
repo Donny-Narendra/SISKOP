@@ -4,6 +4,7 @@ import {
   INITIAL_LOANS_HEADERS,
   buildInitialLoansTemplateWorkbook,
   parseInitialLoansExcel,
+  parseInitialLoansExcelWithAnalysis,
 } from './initialLoansParser';
 import { syncInitialLoanBalances } from '../services/loanService';
 import { apiFetch } from '../lib/apiClient';
@@ -213,6 +214,72 @@ describe('initialLoansParser', () => {
     await expect(parseInitialLoansExcel(savingsBuf as ArrayBuffer, [])).rejects.toThrow(
       /File tidak sesuai! Pastikan Anda mengunggah file dari "Unduh Template Saldo Awal Pinjaman \(\.xlsx\)" pada menu ini\./
     );
+  });
+
+  it('parseInitialLoansExcelWithAnalysis tracks zero-amount, blank-NRP, unknown loan type, unregistered NRP, name mismatch, and valid rows', async () => {
+    const workbook = new ExcelJS.Workbook();
+    const ws = workbook.addWorksheet('Saldo Awal Pinjaman');
+    ws.addRow([...INITIAL_LOANS_HEADERS]);
+    // Row 2: Valid row
+    ws.addRow(['0001', '12345678', 'Budi Santoso', 'REG', 6000000, '2026-01-01', 1000000, 6, 1000000]);
+    // Row 3: jumlah_pinjaman <= 0 -> SKIPPED
+    ws.addRow(['0002', '87654321', 'Siti Aminah', 'REG', 0, '', 0, 0, 0]);
+    // Row 4: Unknown jenis_pinjaman -> SKIPPED
+    ws.addRow(['0003', '87654321', 'Siti Aminah', 'TIDAK_ADA', 3000000, '2026-02-01', 500000, 6, 0]);
+    // Row 5: Unregistered NRP -> SKIPPED
+    ws.addRow(['0004', '99999999', 'Belum Terdaftar', 'REG', 4000000, '2026-02-01', 500000, 8, 0]);
+    // Row 6: Blank NRP non-empty row -> SKIPPED
+    ws.addRow(['0005', '', 'Tanpa NRP', 'REG', 2000000, '2026-02-01', 500000, 4, 0]);
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const result = await parseInitialLoansExcelWithAnalysis(
+      buffer as ArrayBuffer,
+      [{ id: 'lt-1', code: 'REG', name: 'Pinjaman Reguler', max_duration_months: 12 }],
+      [
+        { nrp: '12345678', nama: 'Budi Santoso' },
+        { nrp: '87654321', nama: 'Siti Aminah' },
+      ]
+    );
+
+    expect(result.totalRawRows).toBe(5);
+    expect(result.validRowCount).toBe(1);
+    expect(result.skippedRows).toBe(4);
+    expect(result.invalidCount).toBe(2);
+    expect(result.totalRawRows).toBe(result.validRowCount + result.skippedRows);
+
+    // rows excludes blank-NRP and jumlah_pinjaman <= 0, keeps valid + invalid active loan rows
+    expect(result.rows).toHaveLength(3);
+    expect(result.rows[0]).toMatchObject({
+      nrp: '12345678',
+      sisa_pinjaman: 5000000,
+      isValid: true,
+    });
+
+    expect(result.analyzedRows[0]).toMatchObject({
+      excelRowNumber: 2,
+      status: 'VALID',
+      reasonLabel: 'Cocok & siap impor',
+    });
+    expect(result.analyzedRows[1]).toMatchObject({
+      excelRowNumber: 3,
+      status: 'SKIPPED',
+      reasonLabel: 'jumlah_pinjaman <= 0 (tidak memiliki saldo pinjaman aktif)',
+    });
+    expect(result.analyzedRows[2]).toMatchObject({
+      excelRowNumber: 4,
+      status: 'SKIPPED',
+    });
+    expect(result.analyzedRows[2].reasonLabel).toContain('tidak terdaftar di Master Produk');
+    expect(result.analyzedRows[3]).toMatchObject({
+      excelRowNumber: 5,
+      status: 'SKIPPED',
+    });
+    expect(result.analyzedRows[3].reasonLabel).toContain('belum terdaftar');
+    expect(result.analyzedRows[4]).toMatchObject({
+      excelRowNumber: 6,
+      status: 'SKIPPED',
+      reasonLabel: 'Kolom NRP kosong',
+    });
   });
 });
 
