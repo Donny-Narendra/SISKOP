@@ -4,29 +4,43 @@ import {
   getTodayJakartaIso,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import {
+  calculateRepaymentPortions,
+  consolidateTopupRows,
+  deduplicateClearanceRows,
+  ensureFiscalSummariesFresh,
+  extractTopupRelationsFromLoans,
+  extractValidYmd,
+  filterRedundantLegacyRepayments,
+  getMonthDateBounds,
+  isOpeningCashFlowCategory,
+  isPosCashSaleCategory,
+  isTopupCompensationPaymentMethod,
+  isValidYmd,
+  resolveRepaymentEffectiveYmd,
+  type CashFlowItemLike,
+  type FiscalMonthlySummaryRow,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
-// ─── Pure Date & Classification Helpers ──────────────────────────────────────
+// ─── Pure Formatting & Classification Helpers ────────────────────────────────
 
-function isValidYmd(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
-  const [y, m, d] = trimmed.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return (
-    !Number.isNaN(dt.getTime()) &&
-    dt.getUTCFullYear() === y &&
-    dt.getUTCMonth() === m - 1 &&
-    dt.getUTCDate() === d
-  );
-}
+const INDONESIAN_MONTHS = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+] as const;
 
-function extractValidYmd(raw?: string | null): string | null {
-  if (!raw) return null;
-  const match = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
-  return match ? match[1] : null;
-}
+type CashFlowItem = CashFlowItemLike;
 
 function formatYmdToLocaleId(ymd: string): string {
   const valid = extractValidYmd(ymd);
@@ -41,629 +55,6 @@ function formatDisplayDateId(raw?: string | null): string {
   return raw ? String(raw) : '-';
 }
 
-function isOpeningCashFlowCategory(category?: string | null): boolean {
-  const norm = String(category || '').toUpperCase().trim();
-  return norm === 'SALDO_AWAL_SIMPANAN' || norm.startsWith('SALDO_AWAL');
-}
-
-function isPosCashSaleCategory(category?: string | null): boolean {
-  const norm = String(category || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_');
-  return (
-    norm === 'PENJUALAN_TUNAI' ||
-    norm === 'PENJUALAN_KASIR_TUNAI' ||
-    norm === 'POS_TUNAI' ||
-    norm === 'PENJUALAN_POS'
-  );
-}
-
-function isMemberClearanceCategory(category?: string | null): boolean {
-  const norm = String(category || '')
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, '_');
-  return norm === 'KLIRING_ANGGOTA_KELUAR';
-}
-
-function normalizeCategoryKey(category?: string | null): string {
-  return String(category || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_');
-}
-
-function isDisbursementCategory(category?: string | null): boolean {
-  const key = normalizeCategoryKey(category);
-  return key === 'PENCAIRAN_PINJAMAN' || key === 'PEMBIAYAAN_BARANG';
-}
-
-function isLoanInstallmentCategory(category?: string | null): boolean {
-  const key = normalizeCategoryKey(category);
-  if (
-    key === 'ANGSURAN_PINJAMAN' ||
-    key === 'ANGSURAN_PEMBIAYAAN' ||
-    key === 'ANGSURAN_PEMBIAYAAN_BARANG' ||
-    key === 'PEMBAYARAN_PINJAMAN' ||
-    key === 'PELUNASAN_PINJAMAN' ||
-    key === 'PELUNASAN_TOPUP'
-  ) {
-    return true;
-  }
-  return (
-    (key.includes('ANGSURAN') || key.includes('PELUNASAN')) &&
-    (key.includes('PINJAMAN') || key.includes('PEMBIAYAAN') || key.includes('TOPUP'))
-  );
-}
-
-function isTopupCompensationPaymentMethod(method?: string | null): boolean {
-  const norm = String(method ?? '')
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, ' ');
-  return (
-    norm === 'TOPUP_COMPENSATION' ||
-    norm === 'KOMPENSASI TOP-UP' ||
-    norm === 'KOMPENSASI_TOP_UP' ||
-    norm === 'KOMPENSASI_TOPUP'
-  );
-}
-
-function filterRedundantLegacyRepayments<T extends { schedule_id?: unknown; payment_method?: unknown; receipt_number?: unknown; notes?: unknown }>(
-  repayments: T[]
-): T[] {
-  if (!Array.isArray(repayments) || repayments.length === 0) return [];
-  const hasPerPeriodMigrasi = repayments.some((r) => {
-    const m = String(r.payment_method || '').trim().toUpperCase();
-    const rec = String(r.receipt_number || '').trim().toUpperCase();
-    return m === 'SALDO_AWAL_MIGRASI' || rec.startsWith('KW-MIGRASI/');
-  });
-  const hasPerPeriodTopup = repayments.some(
-    (r) => Boolean(r.schedule_id) && isTopupCompensationPaymentMethod(String(r.payment_method || ''))
-  );
-
-  return repayments.filter((r) => {
-    const methodUpper = String(r.payment_method || '').trim().toUpperCase();
-    const receiptUpper = String(r.receipt_number || '').trim().toUpperCase();
-    const notesLower = String(r.notes || '').trim().toLowerCase();
-    const hasScheduleId = Boolean(r.schedule_id);
-
-    if (
-      hasPerPeriodMigrasi &&
-      methodUpper !== 'SALDO_AWAL_MIGRASI' &&
-      !receiptUpper.startsWith('KW-MIGRASI/') &&
-      (notesLower.includes('total terangsur saldo awal') ||
-        (!hasScheduleId && (methodUpper === 'SALDO_AWAL' || methodUpper === 'MIGRASI_AWAL')))
-    ) {
-      return false;
-    }
-
-    if (hasPerPeriodTopup && !hasScheduleId && isTopupCompensationPaymentMethod(methodUpper)) {
-      return false;
-    }
-
-    return true;
-  });
-}
-
-// ─── Clearance Deduplication ─────────────────────────────────────────────────
-
-function extractNrpFromClearanceDescription(description?: string | null): string | null {
-  const raw = String(description || '').trim();
-  if (!raw || raw === '-') return null;
-  const header = raw.split('|')[0] || raw;
-  const structuredMatch = header.match(
-    /(?:—|–|-)\s*(?:\(lama\s*\d+\)\s*)?([A-Za-z0-9./-]*\d{3,}[A-Za-z0-9./-]*)\s*-\s+/i
-  );
-  if (structuredMatch?.[1]) return structuredMatch[1].trim();
-  const fallbackMatch = header.match(/\b(\d{6,})\b/);
-  return fallbackMatch?.[1] ? fallbackMatch[1].trim() : null;
-}
-
-interface ClearanceRowLike {
-  id?: string | null;
-  category?: string | null;
-  kategori?: string | null;
-  reference_id?: string | null;
-  description?: string | null;
-  deskripsi?: string | null;
-  created_at?: string | null;
-}
-
-function deduplicateClearanceRows<T extends ClearanceRowLike>(rows: T[]): T[] {
-  if (!Array.isArray(rows) || rows.length <= 1) return rows;
-  const clearanceRows = rows.filter((r) => isMemberClearanceCategory(r.category ?? r.kategori));
-  if (clearanceRows.length <= 1) return rows;
-
-  const sorted = [...clearanceRows].sort((a, b) => {
-    const rawA = String(a.created_at || '').trim();
-    const rawB = String(b.created_at || '').trim();
-    const ta = rawA ? Date.parse(rawA) : NaN;
-    const tb = rawB ? Date.parse(rawB) : NaN;
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-    if (rawA !== rawB) return rawA < rawB ? -1 : 1;
-    const idA = String(a.id || '').toLowerCase();
-    const idB = String(b.id || '').toLowerCase();
-    return idA < idB ? -1 : idA > idB ? 1 : 0;
-  });
-
-  const duplicates = new Set<T>();
-  const seenRefIds = new Set<string>();
-  const seenNrps = new Set<string>();
-  const seenDescs = new Set<string>();
-
-  for (const row of sorted) {
-    const refKey = String(row.reference_id || '').trim().toLowerCase();
-    const rawDesc = String(row.description ?? row.deskripsi ?? '').trim();
-    const nrpKey = (extractNrpFromClearanceDescription(rawDesc) || '').toLowerCase();
-    const normDesc = rawDesc && rawDesc !== '-' ? rawDesc.toLowerCase() : '';
-
-    const isDup =
-      (refKey !== '' && seenRefIds.has(refKey)) ||
-      (nrpKey !== '' && seenNrps.has(nrpKey)) ||
-      (refKey === '' && nrpKey === '' && normDesc !== '' && seenDescs.has(normDesc));
-
-    if (isDup) {
-      duplicates.add(row);
-      continue;
-    }
-    if (refKey) seenRefIds.add(refKey);
-    if (nrpKey) seenNrps.add(nrpKey);
-    if (normDesc) seenDescs.add(normDesc);
-  }
-
-  return duplicates.size === 0 ? rows : rows.filter((r) => !duplicates.has(r));
-}
-
-// ─── Top-Up Consolidation ────────────────────────────────────────────────────
-
-interface TopupLoanRelationMeta {
-  oldLoanId: string;
-  oldLoanNumber: string;
-  newLoanId: string;
-  newLoanNumber: string;
-  topupDate: string;
-  settlementAmount: number;
-}
-
-interface CashFlowItem {
-  id: string;
-  tanggal: string;
-  transaction_date: string | null;
-  referensi: string;
-  deskripsi: string;
-  kategori: string;
-  unit_usaha: string;
-  kas_masuk: number;
-  kas_keluar: number;
-  saldo_berjalan: number;
-  reference_id: string | null;
-  direction: 'in' | 'out';
-  created_at: string;
-  isOpeningRow?: boolean;
-  opening_amount?: number;
-  isTopupGroup?: boolean;
-  topupOldLoanNumber?: string;
-  topupNewLoanNumber?: string;
-  subRows?: CashFlowItem[];
-}
-
-function extractContractCodes(text: string): string[] {
-  if (!text) return [];
-  const matches =
-    text.match(/\b((?:LOAN|PJ)-[A-Z0-9-]+|LN\d{4}-\d{4,}|SALDO-AWAL-[^\s—|,)\]"']+)/gi) || [];
-  return Array.from(new Set(matches.map((m) => m.trim())));
-}
-
-function extractTopupRelationsFromLoans(
-  loans: Array<{
-    id: string;
-    loan_number: string | null;
-    refinanced_loan_id: string | null;
-    topup_settlement_amount: number | null;
-    transaction_date: string | null;
-    disbursed_at: string | null;
-    approved_at: string | null;
-    created_at: string;
-    notes: string | null;
-  }>
-): TopupLoanRelationMeta[] {
-  const loanById = new Map<string, (typeof loans)[number]>();
-  const loanByNumber = new Map<string, (typeof loans)[number]>();
-  for (const loan of loans) {
-    loanById.set(loan.id, loan);
-    if (loan.loan_number) {
-      loanByNumber.set(loan.loan_number.trim().toUpperCase(), loan);
-    }
-  }
-
-  const relations: TopupLoanRelationMeta[] = [];
-  const seenPairs = new Set<string>();
-
-  const pushRel = (oldLoan: (typeof loans)[number], newLoan: (typeof loans)[number]) => {
-    if (oldLoan.id === newLoan.id) return;
-    const key = `${oldLoan.id}::${newLoan.id}`;
-    if (seenPairs.has(key)) return;
-    seenPairs.add(key);
-
-    relations.push({
-      oldLoanId: oldLoan.id,
-      oldLoanNumber: (oldLoan.loan_number || `LOAN-${oldLoan.id.slice(0, 8).toUpperCase()}`).trim(),
-      newLoanId: newLoan.id,
-      newLoanNumber: (newLoan.loan_number || `LOAN-${newLoan.id.slice(0, 8).toUpperCase()}`).trim(),
-      topupDate:
-        extractValidYmd(newLoan.transaction_date) ||
-        extractValidYmd(newLoan.disbursed_at) ||
-        extractValidYmd(newLoan.approved_at) ||
-        extractValidYmd(newLoan.created_at) ||
-        '',
-      settlementAmount: Math.max(0, toIntRupiah(newLoan.topup_settlement_amount, 0)),
-    });
-  };
-
-  for (const newLoan of loans) {
-    if (newLoan.refinanced_loan_id) {
-      const oldLoan = loanById.get(newLoan.refinanced_loan_id);
-      if (oldLoan) pushRel(oldLoan, newLoan);
-    }
-    const notes = String(newLoan.notes || '');
-    if (notes.toUpperCase().includes('[KOMPENSASI PELUNASAN SEJENIS]')) {
-      for (const code of extractContractCodes(notes)) {
-        const matchedOld = loanByNumber.get(code.toUpperCase());
-        if (matchedOld) pushRel(matchedOld, newLoan);
-      }
-    }
-  }
-
-  for (const oldLoan of loans) {
-    const oldNotes = String(oldLoan.notes || '');
-    if (!oldNotes.toUpperCase().includes('[LUNAS KOMPENSASI]')) continue;
-    for (const code of extractContractCodes(oldNotes)) {
-      const matchedNew = loanByNumber.get(code.toUpperCase());
-      if (matchedNew) pushRel(oldLoan, matchedNew);
-    }
-  }
-
-  return relations;
-}
-
-function cleanMemberSegment(rawSegment: string): string {
-  return rawSegment
-    .replace(/\s*\[[^\]]*\]\s*/g, ' ')
-    .replace(/\s*\((?:Ref:|Rp\s|Kompensasi|Tenor)[^)]*\)\s*/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function parseTopupSettlementRowInfo(
-  tx: CashFlowItem,
-  byOldLoanNumber: Map<string, TopupLoanRelationMeta>
-) {
-  if (tx.isOpeningRow || tx.isTopupGroup) return null;
-  if (tx.direction === 'out' || tx.kas_keluar > 0 || tx.kas_masuk <= 0) return null;
-  if (!isLoanInstallmentCategory(tx.kategori)) return null;
-
-  const desc = tx.deskripsi.trim();
-  if (!desc) return null;
-
-  const hasPotongHutangTerbaru = /Potong\s+Hutang\s+Terbaru\s+[A-Z0-9-]+/i.test(desc);
-  const hasKompensasiTopup = /Kompensasi\s+Top[-\s]?Up/i.test(desc);
-  const hasLunasKompensasi = /LUNAS\s+KOMPENSASI/i.test(desc);
-  const hasPelunasanTopupLabel = /^Pelunasan\s+Top-Up\s+Pinjaman/i.test(desc);
-  const kwTopupMatch = desc.match(/\[KW-TOPUP\/([^/\]]+)\/B(\d+)\]/i);
-  const kwMigrasiMatch = desc.match(/\[KW-MIGRASI\/([^/\]]+)\/B(\d+)\]/i);
-
-  const hasExplicitTopupMarker =
-    hasPotongHutangTerbaru ||
-    hasKompensasiTopup ||
-    hasLunasKompensasi ||
-    hasPelunasanTopupLabel ||
-    Boolean(kwTopupMatch) ||
-    normalizeCategoryKey(tx.kategori) === 'PELUNASAN_TOPUP';
-
-  const isKwMigrasi = Boolean(kwMigrasiMatch);
-
-  let oldLoanNumber = '';
-  const parenLoanMatch = desc.match(
-    /\(((?:SALDO-AWAL-[^)]+|(?:LOAN|PJ)-[A-Z0-9-]+|LN\d{4}-\d{4,}))\)/i
-  );
-  if (parenLoanMatch?.[1]) oldLoanNumber = parenLoanMatch[1].trim();
-  else if (kwTopupMatch?.[1]) oldLoanNumber = kwTopupMatch[1].trim();
-  else if (kwMigrasiMatch?.[1]) oldLoanNumber = kwMigrasiMatch[1].trim();
-  else {
-    const codes = extractContractCodes(desc);
-    if (codes.length > 0) oldLoanNumber = codes[0];
-  }
-  if (!oldLoanNumber) return null;
-
-  let newLoanNumber = '';
-  const potongNewMatch = desc.match(/Potong\s+Hutang\s+Terbaru\s+([A-Z0-9-]+)/i);
-  const compNewMatch = desc.match(/\[Kompensasi\s+Top-Up\s+([A-Z0-9-]+)\]/i);
-  if (potongNewMatch?.[1]) newLoanNumber = potongNewMatch[1].trim();
-  else if (compNewMatch?.[1]) newLoanNumber = compNewMatch[1].trim();
-  else {
-    const meta = byOldLoanNumber.get(oldLoanNumber.toUpperCase());
-    if (meta?.newLoanNumber) newLoanNumber = meta.newLoanNumber;
-  }
-  if (newLoanNumber && newLoanNumber.toUpperCase() === oldLoanNumber.toUpperCase()) {
-    newLoanNumber = '';
-  }
-
-  let periodNumber: number | null = null;
-  const periodMatch = desc.match(/(?:\b(?:bln|bulan|angsuran)\s*ke[-\s]*|\/B)(\d+)\b/i);
-  if (periodMatch?.[1]) {
-    const parsed = Number.parseInt(periodMatch[1], 10);
-    if (Number.isFinite(parsed) && parsed > 0) periodNumber = parsed;
-  }
-
-  let memberSegment = '';
-  const dashIdx = desc.indexOf('—');
-  if (dashIdx !== -1) {
-    memberSegment = cleanMemberSegment(desc.slice(dashIdx + 1));
-  } else {
-    const nrpNameMatch = desc.match(/\b(\d{5,18}\s*-\s*[^|[\]()•\n]+)/);
-    if (nrpNameMatch?.[1]) memberSegment = cleanMemberSegment(nrpNameMatch[1]);
-  }
-
-  const effectiveYmd = extractValidYmd(tx.transaction_date) || extractValidYmd(tx.created_at) || '';
-
-  return {
-    oldLoanNumber,
-    newLoanNumber,
-    periodNumber,
-    memberSegment,
-    hasExplicitTopupMarker,
-    isKwMigrasi,
-    effectiveYmd,
-  };
-}
-
-function enrichDisbursementDescription(
-  tx: CashFlowItem,
-  relations: TopupLoanRelationMeta[]
-): CashFlowItem {
-  if (tx.isOpeningRow || tx.direction !== 'out' || !isDisbursementCategory(tx.kategori)) return tx;
-  if (relations.length === 0) return tx;
-
-  const oldLoanNumbers = Array.from(new Set(relations.map((r) => r.oldLoanNumber).filter(Boolean)));
-  if (oldLoanNumbers.length === 0) return tx;
-
-  const desc = tx.deskripsi;
-  const descUpper = desc.toUpperCase();
-  if (
-    descUpper.includes('POTONG PELUNASAN') &&
-    oldLoanNumbers.every((n) => descUpper.includes(n.toUpperCase()))
-  ) {
-    return tx;
-  }
-
-  const totalSettlement = relations.reduce((s, r) => s + r.settlementAmount, 0);
-  const oldLabel = oldLoanNumbers.join(', ');
-  const potongTopupRegex = /Potong\s+Top-Up:?\s*Rp\s*([\d.,]+)/i;
-  const existingMatch = desc.match(potongTopupRegex);
-  if (existingMatch) {
-    const parsedAmt = Number.parseInt(existingMatch[1].replace(/[^\d]/g, ''), 10);
-    const effectiveAmt = totalSettlement > 0 ? totalSettlement : Number.isFinite(parsedAmt) ? parsedAmt : 0;
-    const replacement =
-      effectiveAmt > 0
-        ? `Potong Pelunasan ${oldLabel} Rp ${Math.round(effectiveAmt).toLocaleString('id-ID')}`
-        : `Potong Pelunasan ${oldLabel}`;
-    return { ...tx, deskripsi: desc.replace(potongTopupRegex, replacement) };
-  }
-
-  if (totalSettlement <= 0) return tx;
-  const cutText = `Potong Pelunasan ${oldLabel} Rp ${Math.round(totalSettlement).toLocaleString('id-ID')}`;
-  if (/Tenor\s+\d+\s+Bln\)$/i.test(desc)) {
-    return { ...tx, deskripsi: desc.replace(/\)$/, `, ${cutText})`) };
-  }
-  return { ...tx, deskripsi: `${desc} • ${cutText}` };
-}
-
-function consolidateTopupRows(
-  transactions: CashFlowItem[],
-  relations: TopupLoanRelationMeta[]
-): CashFlowItem[] {
-  if (transactions.length === 0) return [];
-
-  const byOldLoanNumber = new Map<string, TopupLoanRelationMeta>();
-  const byNewLoanId = new Map<string, TopupLoanRelationMeta[]>();
-  const byNewLoanNumber = new Map<string, TopupLoanRelationMeta[]>();
-
-  for (const rel of relations) {
-    if (rel.oldLoanNumber) byOldLoanNumber.set(rel.oldLoanNumber.toUpperCase(), rel);
-    if (rel.newLoanId) {
-      const list = byNewLoanId.get(rel.newLoanId) ?? [];
-      list.push(rel);
-      byNewLoanId.set(rel.newLoanId, list);
-    }
-    if (rel.newLoanNumber) {
-      const key = rel.newLoanNumber.toUpperCase();
-      const list = byNewLoanNumber.get(key) ?? [];
-      list.push(rel);
-      byNewLoanNumber.set(key, list);
-    }
-  }
-
-  const disbursementDates = new Set<string>();
-  for (const tx of transactions) {
-    if ((tx.direction === 'out' || tx.kas_keluar > 0) && isDisbursementCategory(tx.kategori)) {
-      const ymd = extractValidYmd(tx.transaction_date) || extractValidYmd(tx.created_at);
-      if (ymd) disbursementDates.add(ymd);
-    }
-  }
-
-  const migrasiDateCounts = new Map<string, number>();
-  for (const tx of transactions) {
-    const info = parseTopupSettlementRowInfo(tx, byOldLoanNumber);
-    if (info && info.isKwMigrasi && info.effectiveYmd) {
-      const key = `${info.oldLoanNumber.toUpperCase()}::${info.effectiveYmd}`;
-      migrasiDateCounts.set(key, (migrasiDateCounts.get(key) ?? 0) + 1);
-    }
-  }
-
-  type CandidateEntry = {
-    tx: CashFlowItem;
-    info: NonNullable<ReturnType<typeof parseTopupSettlementRowInfo>>;
-    groupDateYmd: string;
-  };
-
-  const processedRows: Array<
-    | { kind: 'passthrough'; tx: CashFlowItem }
-    | { kind: 'group'; groupKey: string }
-  > = [];
-  const groups = new Map<string, CandidateEntry[]>();
-
-  for (const rawTx of transactions) {
-    if ((rawTx.direction === 'out' || rawTx.kas_keluar > 0) && isDisbursementCategory(rawTx.kategori)) {
-      const matchedRels: TopupLoanRelationMeta[] = [];
-      if (rawTx.reference_id && byNewLoanId.has(rawTx.reference_id)) {
-        matchedRels.push(...(byNewLoanId.get(rawTx.reference_id) ?? []));
-      }
-      if (matchedRels.length === 0) {
-        for (const code of extractContractCodes(rawTx.deskripsi)) {
-          const list = byNewLoanNumber.get(code.toUpperCase());
-          if (list) matchedRels.push(...list);
-        }
-      }
-      processedRows.push({
-        kind: 'passthrough',
-        tx: matchedRels.length > 0 ? enrichDisbursementDescription(rawTx, matchedRels) : rawTx,
-      });
-      continue;
-    }
-
-    const info = parseTopupSettlementRowInfo(rawTx, byOldLoanNumber);
-    if (!info) {
-      processedRows.push({ kind: 'passthrough', tx: rawTx });
-      continue;
-    }
-
-    const meta = byOldLoanNumber.get(info.oldLoanNumber.toUpperCase());
-    let isTopupSettlement = info.hasExplicitTopupMarker;
-
-    if (!isTopupSettlement && info.isKwMigrasi) {
-      if (meta) {
-        if (!meta.topupDate || !info.effectiveYmd || info.effectiveYmd >= meta.topupDate) {
-          isTopupSettlement = true;
-        }
-      } else if (info.effectiveYmd) {
-        const countOnDate =
-          migrasiDateCounts.get(`${info.oldLoanNumber.toUpperCase()}::${info.effectiveYmd}`) ?? 0;
-        if (countOnDate >= 2 && disbursementDates.has(info.effectiveYmd)) {
-          isTopupSettlement = true;
-        }
-      }
-    }
-
-    if (!isTopupSettlement) {
-      processedRows.push({ kind: 'passthrough', tx: rawTx });
-      continue;
-    }
-
-    const resolvedNewLoanNumber = info.newLoanNumber || meta?.newLoanNumber || '';
-    const groupDateYmd =
-      meta?.topupDate && info.effectiveYmd > meta.topupDate
-        ? meta.topupDate
-        : info.effectiveYmd || meta?.topupDate || '';
-    const groupKey = `${info.oldLoanNumber.toUpperCase()}::${(
-      resolvedNewLoanNumber || 'TOPUP'
-    ).toUpperCase()}::${groupDateYmd}`;
-
-    const entry: CandidateEntry = {
-      tx: rawTx,
-      info: { ...info, newLoanNumber: resolvedNewLoanNumber },
-      groupDateYmd,
-    };
-
-    const existing = groups.get(groupKey);
-    if (existing) existing.push(entry);
-    else {
-      groups.set(groupKey, [entry]);
-      processedRows.push({ kind: 'group', groupKey });
-    }
-  }
-
-  const result: CashFlowItem[] = [];
-  for (const item of processedRows) {
-    if (item.kind === 'passthrough') {
-      result.push(item.tx);
-      continue;
-    }
-    const entries = groups.get(item.groupKey);
-    if (!entries || entries.length === 0) continue;
-
-    if (entries.length === 1) {
-      const single = entries[0];
-      const normalizedTx: CashFlowItem = {
-        ...single.tx,
-        kategori:
-          single.info.hasExplicitTopupMarker || single.info.newLoanNumber
-            ? 'pelunasan_topup'
-            : single.tx.kategori,
-      };
-      if (single.groupDateYmd && extractValidYmd(single.tx.transaction_date) !== single.groupDateYmd) {
-        normalizedTx.transaction_date = single.groupDateYmd;
-        normalizedTx.tanggal = formatYmdToLocaleId(single.groupDateYmd);
-      }
-      result.push(normalizedTx);
-      continue;
-    }
-
-    const sortedEntries = [...entries].sort((a, b) => {
-      const pA = a.info.periodNumber ?? Number.MAX_SAFE_INTEGER;
-      const pB = b.info.periodNumber ?? Number.MAX_SAFE_INTEGER;
-      if (pA !== pB) return pA - pB;
-      return a.tx.id.localeCompare(b.tx.id);
-    });
-
-    const first = sortedEntries[0];
-    const oldLoanNumber = first.info.oldLoanNumber;
-    const newLoanNumber =
-      sortedEntries.find((e) => e.info.newLoanNumber)?.info.newLoanNumber || '';
-    const memberSegment =
-      sortedEntries.find((e) => e.info.memberSegment)?.info.memberSegment || '';
-    const validPeriods = sortedEntries
-      .map((e) => e.info.periodNumber)
-      .filter((p): p is number => typeof p === 'number' && p > 0);
-
-    let terminSuffix = `(${sortedEntries.length} Termin)`;
-    if (validPeriods.length > 0) {
-      const minBln = Math.min(...validPeriods);
-      const maxBln = Math.max(...validPeriods);
-      terminSuffix =
-        minBln === maxBln
-          ? `(${sortedEntries.length} Termin: Bln ke-${minBln})`
-          : `(${sortedEntries.length} Termin: Bln ke-${minBln} s/d ke-${maxBln})`;
-    }
-
-    const memberPart = memberSegment ? ` • ${memberSegment}` : '';
-    const consolidatedDescription = newLoanNumber
-      ? `Pelunasan Pinjaman (${oldLoanNumber}) Potong Hutang Terbaru ${newLoanNumber}${memberPart} ${terminSuffix}`
-      : `Pelunasan Pinjaman (${oldLoanNumber}) Kompensasi Top-Up${memberPart} ${terminSuffix}`;
-    const totalKasMasuk = sortedEntries.reduce((s, e) => s + e.tx.kas_masuk, 0);
-    const groupDateYmd = first.groupDateYmd;
-
-    result.push({
-      ...first.tx,
-      id: `topup-group-${first.tx.id}`,
-      tanggal: groupDateYmd ? formatYmdToLocaleId(groupDateYmd) : first.tx.tanggal,
-      transaction_date: groupDateYmd || first.tx.transaction_date,
-      deskripsi: consolidatedDescription,
-      kategori: 'pelunasan_topup',
-      kas_masuk: totalKasMasuk,
-      kas_keluar: 0,
-      saldo_berjalan: 0,
-      isTopupGroup: true,
-      topupOldLoanNumber: oldLoanNumber,
-      topupNewLoanNumber: newLoanNumber || undefined,
-      subRows: sortedEntries.map((e) => e.tx),
-    });
-  }
-
-  return result;
-}
-
 function compareChronological(a: CashFlowItem, b: CashFlowItem): number {
   if (a.isOpeningRow && !b.isOpeningRow) return -1;
   if (!a.isOpeningRow && b.isOpeningRow) return 1;
@@ -674,53 +65,6 @@ function compareChronological(a: CashFlowItem, b: CashFlowItem): number {
   const crB = String(b.created_at || '');
   if (crA !== crB) return crA < crB ? -1 : 1;
   return a.id.localeCompare(b.id);
-}
-
-function calculateRepaymentPortions(params: {
-  amountPaid: number;
-  targetAmount: number;
-  scheduleMarginPortion?: number | null;
-  loanCostPrice?: number | null;
-  loanMarkupAmount?: number | null;
-  loanTotalAmount?: number | null;
-}): { principalPortion: number; marginPortion: number } {
-  const paid = Math.max(0, Math.round(params.amountPaid || 0));
-  if (paid <= 0) return { principalPortion: 0, marginPortion: 0 };
-
-  const target = Math.max(0, Math.round(params.targetAmount || 0));
-  const schedMargin = Math.max(0, Math.round(params.scheduleMarginPortion || 0));
-  const loanMarkup = Math.max(0, Math.round(params.loanMarkupAmount || 0));
-  const loanTotal = Math.max(
-    0,
-    Math.round(params.loanTotalAmount || 0) ||
-      Math.round(params.loanCostPrice || 0) + loanMarkup
-  );
-
-  if (target > 0 && paid > target + 5) {
-    if (loanMarkup > 0 && loanTotal > 0) {
-      const marginPortion = Math.min(paid, Math.round((paid * loanMarkup) / loanTotal));
-      return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
-    }
-    if (schedMargin > 0) {
-      const marginPortion = Math.min(paid, Math.round((paid * schedMargin) / target));
-      return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
-    }
-  }
-
-  if (schedMargin > 0 && target > 0) {
-    const isExactOrFull = paid >= target || Math.abs(target - paid) <= 5;
-    const marginPortion = isExactOrFull
-      ? Math.min(paid, schedMargin)
-      : Math.min(paid, Math.round((paid * schedMargin) / target));
-    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
-  }
-
-  if (loanMarkup > 0 && loanTotal > 0) {
-    const marginPortion = Math.min(paid, Math.round((paid * loanMarkup) / loanTotal));
-    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
-  }
-
-  return { principalPortion: paid, marginPortion: 0 };
 }
 
 function classifyPosPaymentSource(sale: {
@@ -755,47 +99,147 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   const url = new URL(request.url);
   const today = getTodayJakartaIso();
-  const defaultStart = `${today.slice(0, 7)}-01`;
-  const rawStart = (url.searchParams.get('startDate') || url.searchParams.get('start_date') || defaultStart).trim();
-  const rawEnd = (url.searchParams.get('endDate') || url.searchParams.get('end_date') || today).trim();
+  const mode = (url.searchParams.get('mode') || '').trim().toLowerCase();
+  const rawYear = url.searchParams.get('year');
+  const rawMonth = url.searchParams.get('month');
   const unit = (url.searchParams.get('unit') || 'all').trim() || 'all';
 
-  if (!isValidYmd(rawStart) || !isValidYmd(rawEnd)) {
-    return jsonResponse({ error: 'Format startDate dan endDate wajib YYYY-MM-DD.' }, 400);
-  }
-  if (rawStart > rawEnd) {
-    return jsonResponse({ error: 'startDate tidak boleh melebihi endDate.' }, 400);
+  let rawStart: string;
+  let rawEnd: string;
+
+  if (mode === 'month' && (rawYear !== null || rawMonth !== null)) {
+    const parsedYear = rawYear !== null && rawYear.trim() !== '' ? Number(rawYear) : NaN;
+    const parsedMonth = rawMonth !== null && rawMonth.trim() !== '' ? Number(rawMonth) : NaN;
+    if (
+      !Number.isInteger(parsedYear) ||
+      parsedYear < 2000 ||
+      parsedYear > 2100 ||
+      !Number.isInteger(parsedMonth) ||
+      parsedMonth < 1 ||
+      parsedMonth > 12
+    ) {
+      return jsonResponse(
+        { error: 'Format year (2000..2100) dan month (1..12) tidak valid.' },
+        400
+      );
+    }
+    const bounds = getMonthDateBounds(parsedYear, parsedMonth);
+    rawStart = bounds.startDate;
+    rawEnd = bounds.endDate;
+  } else {
+    const defaultStart = `${today.slice(0, 7)}-01`;
+    rawStart = (
+      url.searchParams.get('startDate') ||
+      url.searchParams.get('start_date') ||
+      defaultStart
+    ).trim();
+    rawEnd = (
+      url.searchParams.get('endDate') ||
+      url.searchParams.get('end_date') ||
+      today
+    ).trim();
+
+    if (!isValidYmd(rawStart) || !isValidYmd(rawEnd)) {
+      return jsonResponse({ error: 'Format startDate dan endDate wajib YYYY-MM-DD.' }, 400);
+    }
+    if (rawStart > rawEnd) {
+      return jsonResponse({ error: 'startDate tidak boleh melebihi endDate.' }, 400);
+    }
   }
 
   const startDate = rawStart;
   const endDate = rawEnd;
   const db = env.DB;
 
-  // 1. Cek arsip M-1 bila startDate berakhiran '-01'
-  let priorArchive: {
-    fiscal_year: number;
-    period_month: number;
-    cutoff_date: string;
-    closing_cash_balance: number;
-  } | null = null;
   const monthStartMatch = /^(\d{4})-(\d{2})-01$/.exec(startDate);
-  if (monthStartMatch) {
-    const sy = Number(monthStartMatch[1]);
-    const sm = Number(monthStartMatch[2]);
-    const prevYear = sm === 1 ? sy - 1 : sy;
-    const prevMonth = sm === 1 ? 12 : sm - 1;
-    priorArchive = await db
-      .prepare(
-        `SELECT fiscal_year, period_month, cutoff_date, closing_cash_balance
-         FROM monthly_closings
-         WHERE fiscal_year = ? AND period_month = ?
-         LIMIT 1`
-      )
-      .bind(prevYear, prevMonth)
-      .first();
+  const sy = monthStartMatch ? Number(monthStartMatch[1]) : null;
+  const sm = monthStartMatch ? Number(monthStartMatch[2]) : null;
+  const prevYear = sy !== null && sm !== null ? (sm === 1 ? sy - 1 : sy) : null;
+  const prevMonth = sm !== null ? (sm === 1 ? 12 : sm - 1) : null;
+
+  const fiscalYear = Number(endDate.slice(0, 4));
+  const targetEndMonth = Number(endDate.slice(5, 7));
+  const isFullMonthFilter = Boolean(
+    monthStartMatch &&
+      sy !== null &&
+      sm !== null &&
+      sy === fiscalYear &&
+      endDate === getEffectivePeriodDateIso(sy, sm)
+  );
+
+  // 1. Cek arsip monthly_closings M-1 dan ringkasan lintas tahun (bila sm === 1)
+  const [priorArchive, crossYearPrevSummaryInitial] =
+    monthStartMatch && prevYear !== null && prevMonth !== null
+      ? await Promise.all([
+          db
+            .prepare(
+              `SELECT fiscal_year, period_month, cutoff_date, closing_cash_balance
+               FROM monthly_closings
+               WHERE fiscal_year = ? AND period_month = ?
+               LIMIT 1`
+            )
+            .bind(prevYear, prevMonth)
+            .first<{
+              fiscal_year: number;
+              period_month: number;
+              cutoff_date: string;
+              closing_cash_balance: number;
+            }>(),
+          prevYear !== fiscalYear
+            ? db
+                .prepare(
+                  `SELECT *
+                   FROM fiscal_monthly_summaries
+                   WHERE fiscal_year = ? AND period_month = ?
+                   LIMIT 1`
+                )
+                .bind(prevYear, prevMonth)
+                .first<FiscalMonthlySummaryRow>()
+            : Promise.resolve(null),
+        ])
+      : [null, null];
+
+  let crossYearPrevSummary = crossYearPrevSummaryInitial;
+  if (
+    crossYearPrevSummary &&
+    Number(crossYearPrevSummary.needs_recalc) !== 0 &&
+    prevYear !== null &&
+    prevMonth !== null
+  ) {
+    const refreshedPrev = await ensureFiscalSummariesFresh(db, prevYear, prevMonth);
+    crossYearPrevSummary = refreshedPrev.summariesByMonth.get(prevMonth) ?? crossYearPrevSummary;
   }
 
-  const endYearNum = Number(endDate.slice(0, 4));
+  // 2. Pastikan ringkasan bulanan fiskal segar (0 scan transaksi bila bersih)
+  const { summariesByMonth, recalculatedFromMonth } = await ensureFiscalSummariesFresh(
+    db,
+    fiscalYear,
+    targetEndMonth
+  );
+
+  const prevSummaryRow: FiscalMonthlySummaryRow | null =
+    prevYear !== null && prevMonth !== null
+      ? prevYear === fiscalYear
+        ? (summariesByMonth.get(prevMonth) ?? null)
+        : crossYearPrevSummary
+      : null;
+
+  const currentMonthSummary: FiscalMonthlySummaryRow | null =
+    isFullMonthFilter && sm !== null ? (summariesByMonth.get(sm) ?? null) : null;
+
+  const month1Summary: FiscalMonthlySummaryRow | null =
+    monthStartMatch && sy === fiscalYear && sm === 1
+      ? (summariesByMonth.get(1) ?? null)
+      : null;
+
+  const hasPriorArchive = Boolean(
+    priorArchive &&
+      priorArchive.closing_cash_balance !== null &&
+      priorArchive.closing_cash_balance !== undefined
+  );
+  const skipPrePeriodScan = Boolean(hasPriorArchive || prevSummaryRow || month1Summary);
+
+  const endYearNum = fiscalYear;
   const [
     priorCfRes,
     priorSalesRes,
@@ -816,7 +260,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     failedDebitsRes,
     closedFiscalRow,
   ] = await Promise.all([
-    priorArchive
+    skipPrePeriodScan
       ? Promise.resolve({ results: [] as Array<{ id: string; direction: string; amount: number; category: string; reference_id: string | null; description: string | null; created_at: string }> })
       : db
           .prepare(
@@ -826,7 +270,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
           )
           .bind(startDate)
           .all<{ id: string; direction: string; amount: number; category: string; reference_id: string | null; description: string | null; created_at: string }>(),
-    priorArchive
+    skipPrePeriodScan
       ? Promise.resolve({ results: [] as Array<{ id: string; paid_cash: number }> })
       : db
           .prepare(
@@ -1083,15 +527,17 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
         amount: number;
         sale_member_id: string | null;
       }>(),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(total_amount), 0) AS unpaid_debt
-         FROM purchases
-         WHERE LOWER(COALESCE(payment_status, 'paid')) != 'paid'
-           AND COALESCE(NULLIF(purchase_date, ''), substr(created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .first<{ unpaid_debt: number }>(),
+    currentMonthSummary
+      ? Promise.resolve({ unpaid_debt: currentMonthSummary.closing_supplier_debt })
+      : db
+          .prepare(
+            `SELECT COALESCE(SUM(total_amount), 0) AS unpaid_debt
+             FROM purchases
+             WHERE LOWER(COALESCE(payment_status, 'paid')) != 'paid'
+               AND COALESCE(NULLIF(purchase_date, ''), substr(created_at, 1, 10)) <= ?`
+          )
+          .bind(endDate)
+          .first<{ unpaid_debt: number }>(),
     db
       .prepare(
         `SELECT failed_debit_id, tx_type, amount
@@ -1125,7 +571,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     cutoffDate: string;
   } | null = null;
 
-  if (priorArchive && priorArchive.closing_cash_balance !== null && priorArchive.closing_cash_balance !== undefined) {
+  if (hasPriorArchive && priorArchive) {
     prePeriodOpeningBalance = toIntRupiah(priorArchive.closing_cash_balance, 0);
     openingBalanceSource = 'monthly_closing';
     openingBalanceArchive = {
@@ -1133,7 +579,9 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       periodMonth: toIntRupiah(priorArchive.period_month, 0),
       cutoffDate: String(priorArchive.cutoff_date || ''),
     };
-  } else {
+  } else if (prevSummaryRow) {
+    prePeriodOpeningBalance = toIntRupiah(prevSummaryRow.closing_cash, 0);
+  } else if (!month1Summary) {
     const dedupedPriorCf = deduplicateClearanceRows(priorCfRes.results ?? []);
     let bal = 0;
     const priorPosCfRefs = new Set<string>();
@@ -1210,6 +658,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       created_at: r.created_at,
       ...(isPeriodStartOpeningRow ? { isOpeningRow: true, opening_amount: rawAmt } : {}),
     });
+  }
+
+  if (!hasPriorArchive && !prevSummaryRow && month1Summary) {
+    prePeriodOpeningBalance = toIntRupiah(month1Summary.opening_cash, 0) - periodStartOpeningDelta;
   }
 
   const openingBalance = prePeriodOpeningBalance + periodStartOpeningDelta;
@@ -1355,18 +807,6 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   for (const bucket of repaymentsByLoan.values()) {
     cleanedAllRepayments.push(...filterRedundantLegacyRepayments(bucket));
   }
-
-  const resolveRepaymentEffectiveYmd = (r: (typeof cleanedAllRepayments)[number]): string | null => {
-    const method = String(r.payment_method || '').trim().toUpperCase();
-    if (method !== 'POTONG_SIMPANAN_KLIRING' && !isTopupCompensationPaymentMethod(method)) {
-      const py = Number(r.period_year);
-      const pm = Number(r.period_month);
-      if (Number.isInteger(py) && py >= 1900 && py <= 2100 && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
-        return getEffectivePeriodDateIso(py, pm);
-      }
-    }
-    return extractValidYmd(r.transaction_date) || extractValidYmd(r.payment_date);
-  };
 
   let goodsFinancingMargin = 0;
   const groupedLoanMap = new Map<
@@ -1721,7 +1161,15 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   };
 
   // C5. Unpaid supplier debt & failed debit receivable as-of endDate
-  const unpaidSupplierDebt = Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
+  const unpaidSupplierDebt = currentMonthSummary
+    ? currentMonthSummary.closing_supplier_debt
+    : Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
+
+  if (currentMonthSummary) {
+    loanReceivableSummary.totalLoanReceivable = currentMonthSummary.closing_loan_receivable;
+    memberSavingsSummary.totalMemberSavings = currentMonthSummary.closing_member_savings;
+    storeCreditSummary.totalOutstandingReceivable = currentMonthSummary.closing_bon_receivable;
+  }
 
   const fdIdsWithTx = new Set<string>();
   let fdDisbTotal = 0;
@@ -1774,6 +1222,24 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     netAssetVsSavingsDiff: totalCurrentAssets - memberSavingsSummary.totalMemberSavings,
   };
 
+  const usedFiscalSummary = Boolean(isFullMonthFilter || prevSummaryRow || month1Summary);
+  const balanceSource: 'FISCAL_MONTHLY_SUMMARY' | 'LIVE_SCAN' = usedFiscalSummary
+    ? 'FISCAL_MONTHLY_SUMMARY'
+    : 'LIVE_SCAN';
+
+  let openingBalanceSourceLabel: string | null = null;
+  if (monthStartMatch && prevYear !== null && prevMonth !== null) {
+    if (hasPriorArchive || prevSummaryRow) {
+      openingBalanceSourceLabel = `Saldo Akhir Bulan ${INDONESIAN_MONTHS[prevMonth - 1]} ${prevYear}`;
+    } else if (sm === 1 && sy !== null) {
+      openingBalanceSourceLabel = `Saldo Awal Tahun Fiskal ${sy}`;
+    }
+  }
+
+  const monthlySummaries = Array.from(summariesByMonth.values()).sort(
+    (a, b) => a.period_month - b.period_month
+  );
+
   return jsonResponse(
     {
       startDate,
@@ -1783,6 +1249,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       prePeriodOpeningBalance,
       openingBalanceSource,
       openingBalanceArchive,
+      balanceSource,
+      openingBalanceSourceLabel,
+      recalculatedFromMonth,
+      monthlySummaries,
       totalCashIn: inflowTotal,
       totalCashOut: outflowTotal,
       inflowTotal,
@@ -1794,6 +1264,9 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
         prePeriodOpeningBalance,
         openingBalanceSource,
         openingBalanceArchive,
+        balanceSource,
+        openingBalanceSourceLabel,
+        recalculatedFromMonth,
         inflowTotal,
         outflowTotal,
         netCashflow,
