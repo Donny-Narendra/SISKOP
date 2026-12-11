@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
 import { parseAmount, sanitizeDateString } from './memberMigrationParser';
+import type { MarkedImportRow } from './markedExcelAnalysisExporter';
 
 export const INITIAL_LOANS_TEMPLATE_FILENAME = 'template_saldo_awal_pinjaman.xlsx';
 
@@ -271,36 +272,47 @@ function matchLoanType(
   return null;
 }
 
-/**
- * Mem-parsing file Excel upload Saldo Awal Pinjaman, menyaring baris dengan jumlah_pinjaman > 0,
- * memvalidasi kecocokan NRP & Nama terhadap master anggota,
- * mencocokkan jenis_pinjaman terhadap Master Produk (loan_types), dan menghitung sisa_pinjaman.
- */
-export async function parseInitialLoansExcel(
-  fileOrBuffer: File | ArrayBuffer | Uint8Array,
-  activeLoanTypes?: InitialLoansTemplateLoanType[],
-  registeredMembers?: InitialLoansTemplateMember[]
-): Promise<InitialLoanRow[]> {
-  let buffer: any;
+export interface InitialLoansAnalysisResult {
+  rows: InitialLoanRow[];
+  analyzedRows: Array<MarkedImportRow<Record<string, unknown>>>;
+  totalRawRows: number;
+  validRowCount: number;
+  skippedRows: number;
+  invalidCount: number;
+}
+
+async function toExcelArrayBuffer(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array
+): Promise<ArrayBuffer> {
   if (fileOrBuffer instanceof ArrayBuffer) {
-    buffer = fileOrBuffer;
-  } else if (ArrayBuffer.isView(fileOrBuffer)) {
-    buffer = fileOrBuffer.buffer.slice(
+    return fileOrBuffer;
+  }
+  if (ArrayBuffer.isView(fileOrBuffer)) {
+    return fileOrBuffer.buffer.slice(
       fileOrBuffer.byteOffset,
       fileOrBuffer.byteOffset + fileOrBuffer.byteLength
-    );
-  } else if (typeof (fileOrBuffer as File)?.arrayBuffer === 'function') {
-    buffer = await (fileOrBuffer as File).arrayBuffer();
-  } else if (typeof FileReader !== 'undefined') {
-    buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    ) as ArrayBuffer;
+  }
+  if (typeof (fileOrBuffer as File)?.arrayBuffer === 'function') {
+    return await (fileOrBuffer as File).arrayBuffer();
+  }
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (e) => resolve(e.target?.result as ArrayBuffer);
       reader.onerror = () => reject(new Error('Gagal membaca file Excel'));
       reader.readAsArrayBuffer(fileOrBuffer as File);
     });
-  } else {
-    throw new Error('Format input file Excel tidak didukung.');
   }
+  throw new Error('Format input file Excel tidak didukung.');
+}
+
+async function prepareInitialLoansParsingContext(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  activeLoanTypes?: InitialLoansTemplateLoanType[],
+  registeredMembers?: InitialLoansTemplateMember[]
+) {
+  const buffer = await toExcelArrayBuffer(fileOrBuffer);
 
   let loanTypes: InitialLoansTemplateLoanType[] = Array.isArray(activeLoanTypes)
     ? activeLoanTypes
@@ -367,6 +379,105 @@ export async function parseInitialLoansExcel(
     }
   }
 
+  return { worksheet, headers, loanTypes, membersToValidate, memberMap };
+}
+
+function evaluateInitialLoanRow(params: {
+  nomorReferensi: string;
+  nrp: string;
+  namaDisplay: string;
+  jenisPinjaman: string;
+  jumlahPinjaman: number;
+  tglAwalPinjaman: string;
+  nilaiAngsuran: number;
+  tenor: number;
+  totalTerangsur: number;
+  loanTypes: InitialLoansTemplateLoanType[];
+  membersToValidate: InitialLoansTemplateMember[] | null;
+  memberMap: Map<string, string>;
+}): { row: InitialLoanRow; reasonCode: string } {
+  const {
+    nomorReferensi,
+    nrp,
+    namaDisplay,
+    jenisPinjaman,
+    jumlahPinjaman,
+    tglAwalPinjaman,
+    nilaiAngsuran,
+    tenor,
+    totalTerangsur,
+    loanTypes,
+    membersToValidate,
+    memberMap,
+  } = params;
+
+  let isMemberValid = true;
+  let memberErrorMessage: string | undefined;
+  let memberReasonCode = '';
+
+  if (membersToValidate !== null) {
+    if (!memberMap.has(nrp)) {
+      isMemberValid = false;
+      memberReasonCode = 'UNREGISTERED_NRP';
+      memberErrorMessage = `NRP ${nrp} (${namaDisplay}) belum terdaftar di sistem. Silakan isi/impor data anggotanya terlebih dahulu!`;
+    } else if (normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || '')) {
+      const dbNama = memberMap.get(nrp) || '';
+      isMemberValid = false;
+      memberReasonCode = 'NAME_MISMATCH';
+      memberErrorMessage = `Nama tidak cocok! Di Excel tertulis '${namaDisplay}', sedangkan di sistem untuk NRP ${nrp} terdaftar atas nama '${dbNama}'.`;
+    }
+  }
+
+  const matchedLoanType = matchLoanType(jenisPinjaman, loanTypes);
+  const sisaPinjaman = Math.max(0, jumlahPinjaman - totalTerangsur);
+
+  let loanTypeErrorMessage: string | undefined;
+  if (!matchedLoanType) {
+    loanTypeErrorMessage = jenisPinjaman
+      ? `Jenis pinjaman "${jenisPinjaman}" tidak terdaftar di Master Produk`
+      : 'Jenis pinjaman wajib diisi';
+  }
+
+  const isValid = Boolean(isMemberValid && matchedLoanType && nrp && jumlahPinjaman > 0);
+  const errorMessage = memberErrorMessage || loanTypeErrorMessage;
+  const reasonCode = isValid
+    ? 'VALID'
+    : memberReasonCode || 'INVALID_LOAN_TYPE';
+
+  return {
+    row: {
+      nomor_referensi: nomorReferensi,
+      nrp,
+      nama: namaDisplay,
+      jenis_pinjaman: jenisPinjaman,
+      loan_type_id: matchedLoanType ? matchedLoanType.id : null,
+      loan_type_name: matchedLoanType ? matchedLoanType.name : jenisPinjaman || 'Tidak Terdaftar',
+      jumlah_pinjaman: jumlahPinjaman,
+      tgl_awal_pinjaman: tglAwalPinjaman,
+      nilai_angsuran: nilaiAngsuran,
+      tenor,
+      total_terangsur: totalTerangsur,
+      sisa_pinjaman: sisaPinjaman,
+      isValid,
+      errorMessage,
+    },
+    reasonCode,
+  };
+}
+
+/**
+ * Mem-parsing file Excel upload Saldo Awal Pinjaman, menyaring baris dengan jumlah_pinjaman > 0,
+ * memvalidasi kecocokan NRP & Nama terhadap master anggota,
+ * mencocokkan jenis_pinjaman terhadap Master Produk (loan_types), dan menghitung sisa_pinjaman.
+ */
+export async function parseInitialLoansExcel(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  activeLoanTypes?: InitialLoansTemplateLoanType[],
+  registeredMembers?: InitialLoansTemplateMember[]
+): Promise<InitialLoanRow[]> {
+  const { worksheet, headers, loanTypes, membersToValidate, memberMap } =
+    await prepareInitialLoansParsingContext(fileOrBuffer, activeLoanTypes, registeredMembers);
+
   const rows: InitialLoanRow[] = [];
 
   worksheet.eachRow((row, rowNumber) => {
@@ -395,56 +506,29 @@ export async function parseInitialLoansExcel(
     }
 
     const namaDisplay = namaStr || '-';
-    let isMemberValid = true;
-    let memberErrorMessage: string | undefined;
-
-    if (membersToValidate !== null) {
-      if (!memberMap.has(nrp)) {
-        isMemberValid = false;
-        memberErrorMessage = `NRP ${nrp} (${namaDisplay}) belum terdaftar di sistem. Silakan isi/impor data anggotanya terlebih dahulu!`;
-      } else if (normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || '')) {
-        const dbNama = memberMap.get(nrp) || '';
-        isMemberValid = false;
-        memberErrorMessage = `Nama tidak cocok! Di Excel tertulis '${namaDisplay}', sedangkan di sistem untuk NRP ${nrp} terdaftar atas nama '${dbNama}'.`;
-      }
-    }
-
     const rawJenis = getVal('jenis_pinjaman');
     const jenisPinjaman = rawJenis !== null && rawJenis !== undefined ? String(rawJenis).trim() : '';
-    const matchedLoanType = matchLoanType(jenisPinjaman, loanTypes);
-
     const tglAwalPinjaman = sanitizeDateString(getVal('tgl_awal_pinjaman')) || '';
     const nilaiAngsuran = parseAmount(getVal('nilai_angsuran'));
     const tenor = Math.max(0, Math.floor(parseAmount(getVal('tenor'))));
     const totalTerangsur = parseAmount(getVal('total_terangsur'));
-    const sisaPinjaman = Math.max(0, jumlahPinjaman - totalTerangsur);
 
-    let loanTypeErrorMessage: string | undefined;
-    if (!matchedLoanType) {
-      loanTypeErrorMessage = jenisPinjaman
-        ? `Jenis pinjaman "${jenisPinjaman}" tidak terdaftar di Master Produk`
-        : 'Jenis pinjaman wajib diisi';
-    }
-
-    const isValid = Boolean(isMemberValid && matchedLoanType && nrp && jumlahPinjaman > 0);
-    const errorMessage = memberErrorMessage || loanTypeErrorMessage;
-
-    rows.push({
-      nomor_referensi: nomorReferensi,
+    const { row: evaluated } = evaluateInitialLoanRow({
+      nomorReferensi,
       nrp,
-      nama: namaDisplay,
-      jenis_pinjaman: jenisPinjaman,
-      loan_type_id: matchedLoanType ? matchedLoanType.id : null,
-      loan_type_name: matchedLoanType ? matchedLoanType.name : jenisPinjaman || 'Tidak Terdaftar',
-      jumlah_pinjaman: jumlahPinjaman,
-      tgl_awal_pinjaman: tglAwalPinjaman,
-      nilai_angsuran: nilaiAngsuran,
+      namaDisplay,
+      jenisPinjaman,
+      jumlahPinjaman,
+      tglAwalPinjaman,
+      nilaiAngsuran,
       tenor,
-      total_terangsur: totalTerangsur,
-      sisa_pinjaman: sisaPinjaman,
-      isValid,
-      errorMessage,
+      totalTerangsur,
+      loanTypes,
+      membersToValidate,
+      memberMap,
     });
+
+    rows.push(evaluated);
   });
 
   if (rows.length === 0) {
@@ -454,4 +538,151 @@ export async function parseInitialLoansExcel(
   }
 
   return rows;
+}
+
+/**
+ * Companion analysis parser untuk Saldo Awal Pinjaman:
+ * Melacak seluruh baris non-kosong (`VALID`, `SKIPPED` untuk NRP kosong, nominal <= 0,
+ * NRP belum terdaftar, nama tidak cocok, atau jenis pinjaman tidak valid) untuk Export Excel Bertanda (.xlsx).
+ */
+export async function parseInitialLoansExcelWithAnalysis(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  activeLoanTypes?: InitialLoansTemplateLoanType[],
+  registeredMembers?: InitialLoansTemplateMember[]
+): Promise<InitialLoansAnalysisResult> {
+  const { worksheet, headers, loanTypes, membersToValidate, memberMap } =
+    await prepareInitialLoansParsingContext(fileOrBuffer, activeLoanTypes, registeredMembers);
+
+  const rows: InitialLoanRow[] = [];
+  const analyzedRows: Array<MarkedImportRow<Record<string, unknown>>> = [];
+
+  worksheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+
+    const getVal = (colName: string): unknown => {
+      const idx = headers[colName];
+      if (!idx) return null;
+      return extractCellValue(row.getCell(idx));
+    };
+
+    const rawNoRef = getVal('nomor_referensi');
+    const nomorReferensi = rawNoRef !== null && rawNoRef !== undefined ? String(rawNoRef).trim() : '';
+    const rawNrp = getVal('nrp');
+    const nrp = rawNrp !== null && rawNrp !== undefined ? String(rawNrp).trim() : '';
+    const rawNama = getVal('nama');
+    const namaStr = rawNama !== null && rawNama !== undefined ? String(rawNama).trim() : '';
+    const rawJenis = getVal('jenis_pinjaman');
+    const jenisPinjaman = rawJenis !== null && rawJenis !== undefined ? String(rawJenis).trim() : '';
+    const rawJumlah = getVal('jumlah_pinjaman');
+    const rawTgl = getVal('tgl_awal_pinjaman');
+    const rawAngsuran = getVal('nilai_angsuran');
+    const rawTenor = getVal('tenor');
+    const rawTerangsur = getVal('total_terangsur');
+
+    if (
+      !nomorReferensi &&
+      !nrp &&
+      !namaStr &&
+      !jenisPinjaman &&
+      rawJumlah === null &&
+      rawTgl === null &&
+      rawAngsuran === null &&
+      rawTenor === null &&
+      rawTerangsur === null
+    ) {
+      return;
+    }
+
+    const jumlahPinjaman = parseAmount(rawJumlah);
+    const tglAwalPinjaman = sanitizeDateString(rawTgl) || '';
+    const nilaiAngsuran = parseAmount(rawAngsuran);
+    const tenor = Math.max(0, Math.floor(parseAmount(rawTenor)));
+    const totalTerangsur = parseAmount(rawTerangsur);
+    const sisaPinjaman = Math.max(0, jumlahPinjaman - totalTerangsur);
+
+    const snapshotData: Record<string, unknown> = {
+      nomor_referensi: nomorReferensi,
+      nrp,
+      nama: namaStr,
+      jenis_pinjaman: jenisPinjaman,
+      jumlah_pinjaman: jumlahPinjaman,
+      tgl_awal_pinjaman: tglAwalPinjaman,
+      nilai_angsuran: nilaiAngsuran,
+      tenor,
+      total_terangsur: totalTerangsur,
+      sisa_pinjaman: sisaPinjaman,
+    };
+
+    if (!nrp) {
+      analyzedRows.push({
+        excelRowNumber: rowNumber,
+        data: snapshotData,
+        status: 'SKIPPED',
+        reasonCode: 'MISSING_NRP',
+        reasonLabel: 'Kolom NRP kosong',
+      });
+      return;
+    }
+
+    if (jumlahPinjaman <= 0) {
+      analyzedRows.push({
+        excelRowNumber: rowNumber,
+        data: snapshotData,
+        status: 'SKIPPED',
+        reasonCode: 'ZERO_LOAN_AMOUNT',
+        reasonLabel: 'jumlah_pinjaman <= 0 (tidak memiliki saldo pinjaman aktif)',
+      });
+      return;
+    }
+
+    const namaDisplay = namaStr || '-';
+    const { row: evaluated, reasonCode } = evaluateInitialLoanRow({
+      nomorReferensi,
+      nrp,
+      namaDisplay,
+      jenisPinjaman,
+      jumlahPinjaman,
+      tglAwalPinjaman,
+      nilaiAngsuran,
+      tenor,
+      totalTerangsur,
+      loanTypes,
+      membersToValidate,
+      memberMap,
+    });
+
+    rows.push(evaluated);
+    analyzedRows.push({
+      excelRowNumber: rowNumber,
+      data: {
+        ...snapshotData,
+        nama: namaDisplay,
+      },
+      status: evaluated.isValid ? 'VALID' : 'SKIPPED',
+      reasonCode,
+      reasonLabel: evaluated.isValid
+        ? 'Cocok & siap impor'
+        : evaluated.errorMessage || 'Data pinjaman tidak valid',
+    });
+  });
+
+  if (analyzedRows.length === 0) {
+    throw new Error(
+      'Tidak ada data saldo awal pinjaman (jumlah_pinjaman > 0) yang ditemukan di dalam file Excel.'
+    );
+  }
+
+  const totalRawRows = analyzedRows.length;
+  const validRowCount = analyzedRows.filter((r) => r.status === 'VALID').length;
+  const skippedRows = analyzedRows.filter((r) => r.status === 'SKIPPED').length;
+  const invalidCount = rows.filter((r) => !r.isValid).length;
+
+  return {
+    rows,
+    analyzedRows,
+    totalRawRows,
+    validRowCount,
+    skippedRows,
+    invalidCount,
+  };
 }

@@ -25,8 +25,16 @@ import BulkLebaranRateImportModal from '../../components/members/BulkLebaranRate
 import BatchUpdateSatkerModal from '../../components/admin/BatchUpdateSatkerModal';
 import DangerConfirmModal from '../../components/common/DangerConfirmModal';
 import { parseMemberUpload, executeMigration, MemberParseResult } from '../../services/memberExcelService';
-import { downloadInitialSavingsTemplate, parseInitialSavingsExcel, InitialSavingsRow } from '../../utils/initialSavingsParser';
-import { downloadInitialLoansTemplate, parseInitialLoansExcel, InitialLoanRow } from '../../utils/initialLoansParser';
+import {
+  downloadInitialSavingsTemplate,
+  parseInitialSavingsExcelWithAnalysis,
+  InitialSavingsRow,
+} from '../../utils/initialSavingsParser';
+import {
+  downloadInitialLoansTemplate,
+  parseInitialLoansExcelWithAnalysis,
+  InitialLoanRow,
+} from '../../utils/initialLoansParser';
 import { useFeedback } from '../../context/FeedbackContext';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahir, formatTanggalLahirWithAge, hitungUsia } from '../../utils/dateUtils';
@@ -45,7 +53,10 @@ import {
   parseMemberImportExcelWithAnalysis,
   type MemberImportAnalysisResult,
 } from '../../utils/memberMigrationParser';
-import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
+import {
+  exportMarkedImportAnalysisExcel,
+  type MarkedImportRow,
+} from '../../utils/markedExcelAnalysisExporter';
 
 export type MemberExcelExportType =
   | 'all'
@@ -366,6 +377,10 @@ export default function ManajemenAnggota({
   const initialSavingsInputRef = useRef<HTMLInputElement>(null);
   const [isInitialSavingsModalOpen, setIsInitialSavingsModalOpen] = useState(initialSavingsModalOpen);
   const [initialSavingsRows, setInitialSavingsRows] = useState<InitialSavingsRow[]>([]);
+  const [initialSavingsAnalyzedRows, setInitialSavingsAnalyzedRows] = useState<
+    Array<MarkedImportRow<Record<string, unknown>>>
+  >([]);
+  const [isExportingSavingsAnalysis, setIsExportingSavingsAnalysis] = useState<boolean>(false);
   const [initialSavingsFileName, setInitialSavingsFileName] = useState<string>('');
   const [initialSavingsError, setInitialSavingsError] = useState<string | null>(null);
   const [initialSavingsDate, setInitialSavingsDate] = useState<string>(() =>
@@ -405,6 +420,10 @@ export default function ManajemenAnggota({
   const initialLoansInputRef = useRef<HTMLInputElement>(null);
   const [isInitialLoansModalOpen, setIsInitialLoansModalOpen] = useState(initialLoansModalOpen);
   const [initialLoansRows, setInitialLoansRows] = useState<InitialLoanRow[]>([]);
+  const [initialLoansAnalyzedRows, setInitialLoansAnalyzedRows] = useState<
+    Array<MarkedImportRow<Record<string, unknown>>>
+  >([]);
+  const [isExportingLoansAnalysis, setIsExportingLoansAnalysis] = useState<boolean>(false);
   const [initialLoansFileName, setInitialLoansFileName] = useState<string>('');
   const [initialLoansError, setInitialLoansError] = useState<string | null>(null);
   const [isInitialLoansConfirmed, setIsInitialLoansConfirmed] = useState<boolean>(false);
@@ -838,6 +857,7 @@ export default function ManajemenAnggota({
     if (isSavingInitialSavings) return;
     setIsInitialSavingsModalOpen(false);
     setInitialSavingsRows([]);
+    setInitialSavingsAnalyzedRows([]);
     setInitialSavingsFileName('');
     setInitialSavingsError(null);
     setInitialSavingsDate(getDefaultPriorYearEndIso());
@@ -870,22 +890,28 @@ export default function ManajemenAnggota({
         membersToUse = await fetchAllAnggotaPaged().catch(() => []);
         if (membersToUse.length > 0) setAnggotaList(membersToUse);
       }
-      const parsed = await parseInitialSavingsExcel(file, membersToUse);
-      setInitialSavingsRows(parsed);
+      const analysis = await parseInitialSavingsExcelWithAnalysis(file, membersToUse);
+      setInitialSavingsRows(analysis.rows);
+      setInitialSavingsAnalyzedRows(analysis.analyzedRows);
       setInitialSavingsFileName(file.name);
       setInitialSavingsError(null);
-      const invalidCount = parsed.filter((r) => r.isValid === false).length;
-      if (invalidCount > 0) {
+      if (analysis.invalidCount > 0) {
         showToast(
-          `Terbaca ${parsed.length} baris dari ${file.name}, namun terdapat ${invalidCount} baris dengan NRP/Nama yang belum terdaftar atau tidak cocok!`,
+          `Terbaca ${analysis.rows.length} baris dari ${file.name}, namun terdapat ${analysis.invalidCount} baris dengan NRP/Nama yang belum terdaftar atau tidak cocok!`,
+          'warning'
+        );
+      } else if (analysis.skippedRows > 0 || analysis.mergedRows > 0) {
+        showToast(
+          `Terbaca ${analysis.rows.length} baris siap impor dari ${file.name} (${analysis.skippedRows} dilewati, ${analysis.mergedRows} duplikat NRP digabung).`,
           'warning'
         );
       } else {
-        showToast(`Berhasil membaca ${parsed.length} baris saldo awal dari ${file.name}.`, 'info');
+        showToast(`Berhasil membaca ${analysis.rows.length} baris saldo awal dari ${file.name}.`, 'info');
       }
     } catch (err: any) {
       const message = err?.message || 'Gagal memproses file Excel saldo awal simpanan';
       setInitialSavingsRows([]);
+      setInitialSavingsAnalyzedRows([]);
       setInitialSavingsFileName('');
       setInitialSavingsError(message);
       showToast(message, 'error');
@@ -893,6 +919,33 @@ export default function ManajemenAnggota({
       if (initialSavingsInputRef.current) {
         initialSavingsInputRef.current.value = '';
       }
+    }
+  };
+
+  const handleExportMarkedInitialSavings = async () => {
+    if (initialSavingsAnalyzedRows.length === 0) return;
+    setIsExportingSavingsAnalysis(true);
+    try {
+      const baseName =
+        (initialSavingsFileName || 'saldo_awal_simpanan').replace(/\.[^.]+$/, '') ||
+        'saldo_awal_simpanan';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Saldo_Awal_Simpanan_${baseName}.xlsx`,
+        columns: [
+          { key: 'nomor_referensi', header: 'nomor_referensi', width: 20, isText: true },
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 30 },
+          { key: 'jumlah_simpanan_pokok', header: 'jumlah_simpanan_pokok', width: 22, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_wajib', header: 'jumlah_simpanan_wajib', width: 22, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_belanja', header: 'jumlah_simpanan_belanja', width: 22, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_lebaran', header: 'jumlah_simpanan_lebaran', width: 22, numFmt: '#,##0' },
+        ],
+        rows: initialSavingsAnalyzedRows,
+      });
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor Excel bertanda saldo awal simpanan', 'error');
+    } finally {
+      setIsExportingSavingsAnalysis(false);
     }
   };
 
@@ -927,6 +980,7 @@ export default function ManajemenAnggota({
       );
       setIsInitialSavingsModalOpen(false);
       setInitialSavingsRows([]);
+      setInitialSavingsAnalyzedRows([]);
       setInitialSavingsFileName('');
       setInitialSavingsError(null);
       setInitialSavingsDate(getDefaultPriorYearEndIso());
@@ -959,6 +1013,7 @@ export default function ManajemenAnggota({
     if (isSavingInitialLoans) return;
     setIsInitialLoansModalOpen(false);
     setInitialLoansRows([]);
+    setInitialLoansAnalyzedRows([]);
     setInitialLoansFileName('');
     setInitialLoansError(null);
     setIsInitialLoansConfirmed(false);
@@ -998,22 +1053,28 @@ export default function ManajemenAnggota({
         membersToUse = await fetchAllAnggotaPaged().catch(() => []);
         if (membersToUse.length > 0) setAnggotaList(membersToUse);
       }
-      const parsed = await parseInitialLoansExcel(file, loanTypesToUse, membersToUse);
-      setInitialLoansRows(parsed);
+      const analysis = await parseInitialLoansExcelWithAnalysis(file, loanTypesToUse, membersToUse);
+      setInitialLoansRows(analysis.rows);
+      setInitialLoansAnalyzedRows(analysis.analyzedRows);
       setInitialLoansFileName(file.name);
       setInitialLoansError(null);
-      const invalidCount = parsed.filter((r) => !r.isValid).length;
-      if (invalidCount > 0) {
+      if (analysis.invalidCount > 0) {
         showToast(
-          `Terbaca ${parsed.length} baris pinjaman dari ${file.name}, namun terdapat ${invalidCount} baris yang gagal validasi NRP/Nama anggota atau jenis pinjaman.`,
+          `Terbaca ${analysis.rows.length} baris pinjaman dari ${file.name}, namun terdapat ${analysis.invalidCount} baris yang gagal validasi NRP/Nama anggota atau jenis pinjaman.`,
           'warning'
         );
+      } else if (analysis.skippedRows > 0) {
+        showToast(
+          `Terbaca ${analysis.rows.length} baris pinjaman aktif dari ${file.name} (${analysis.skippedRows} baris dilewati pada analisa Excel).`,
+          'info'
+        );
       } else {
-        showToast(`Berhasil membaca ${parsed.length} baris saldo awal pinjaman dari ${file.name}.`, 'info');
+        showToast(`Berhasil membaca ${analysis.rows.length} baris saldo awal pinjaman dari ${file.name}.`, 'info');
       }
     } catch (err: any) {
       const message = err?.message || 'Gagal memproses file Excel saldo awal pinjaman';
       setInitialLoansRows([]);
+      setInitialLoansAnalyzedRows([]);
       setInitialLoansFileName('');
       setInitialLoansError(message);
       showToast(message, 'error');
@@ -1021,6 +1082,36 @@ export default function ManajemenAnggota({
       if (initialLoansInputRef.current) {
         initialLoansInputRef.current.value = '';
       }
+    }
+  };
+
+  const handleExportMarkedInitialLoans = async () => {
+    if (initialLoansAnalyzedRows.length === 0) return;
+    setIsExportingLoansAnalysis(true);
+    try {
+      const baseName =
+        (initialLoansFileName || 'saldo_awal_pinjaman').replace(/\.[^.]+$/, '') ||
+        'saldo_awal_pinjaman';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Saldo_Awal_Pinjaman_${baseName}.xlsx`,
+        columns: [
+          { key: 'nomor_referensi', header: 'nomor_referensi', width: 20, isText: true },
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 30 },
+          { key: 'jenis_pinjaman', header: 'jenis_pinjaman', width: 22 },
+          { key: 'jumlah_pinjaman', header: 'jumlah_pinjaman', width: 20, numFmt: '#,##0' },
+          { key: 'tgl_awal_pinjaman', header: 'tgl_awal_pinjaman', width: 18 },
+          { key: 'nilai_angsuran', header: 'nilai_angsuran', width: 20, numFmt: '#,##0' },
+          { key: 'tenor', header: 'tenor', width: 12, numFmt: '#,##0' },
+          { key: 'total_terangsur', header: 'total_terangsur', width: 20, numFmt: '#,##0' },
+          { key: 'sisa_pinjaman', header: 'sisa_pinjaman', width: 20, numFmt: '#,##0' },
+        ],
+        rows: initialLoansAnalyzedRows,
+      });
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor Excel bertanda saldo awal pinjaman', 'error');
+    } finally {
+      setIsExportingLoansAnalysis(false);
     }
   };
 
@@ -1049,6 +1140,7 @@ export default function ManajemenAnggota({
       );
       setIsInitialLoansModalOpen(false);
       setInitialLoansRows([]);
+      setInitialLoansAnalyzedRows([]);
       setInitialLoansFileName('');
       setInitialLoansError(null);
       setIsInitialLoansConfirmed(false);
@@ -2264,28 +2356,83 @@ export default function ManajemenAnggota({
                       Pratinjau Data Saldo Awal ({initialSavingsRows.length} Anggota)
                     </h4>
                   </div>
-                  {initialSavingsRows.length > 0 && (
-                    <div className="flex flex-wrap gap-2 text-xs">
-                      <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
-                        Pokok: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_pokok, 0))}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-md bg-blue-50 text-blue-800 border border-blue-200 font-semibold">
-                        Wajib: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_wajib, 0))}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-md bg-purple-50 text-purple-800 border border-purple-200 font-semibold">
-                        Belanja: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_belanja, 0))}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
-                        Lebaran: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_lebaran, 0))}
-                      </span>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {initialSavingsRows.length > 0 && (
+                      <div className="flex flex-wrap gap-2 text-xs">
+                        <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                          Pokok: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_pokok, 0))}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-md bg-blue-50 text-blue-800 border border-blue-200 font-semibold">
+                          Wajib: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_wajib, 0))}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-md bg-purple-50 text-purple-800 border border-purple-200 font-semibold">
+                          Belanja: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_belanja, 0))}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                          Lebaran: {formatCurrency(initialSavingsRows.reduce((s, r) => s + r.jumlah_simpanan_lebaran, 0))}
+                        </span>
+                      </div>
+                    )}
+                    {initialSavingsAnalyzedRows.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleExportMarkedInitialSavings}
+                        disabled={isExportingSavingsAnalysis || isSavingInitialSavings}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isExportingSavingsAnalysis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Export Excel Bertanda (.xlsx)</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
+                {initialSavingsAnalyzedRows.some((r) => r.status !== 'VALID') && !initialSavingsRows.some((r) => r.isValid === false) && (
+                  <div className="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold">Analisa File Excel:</span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">
+                        Cocok: {initialSavingsAnalyzedRows.filter((r) => r.status === 'VALID').length}
+                      </span>
+                      {initialSavingsAnalyzedRows.some((r) => r.status === 'SKIPPED') && (
+                        <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
+                          Dilewati (NRP Kosong): {initialSavingsAnalyzedRows.filter((r) => r.status === 'SKIPPED').length}
+                        </span>
+                      )}
+                      {initialSavingsAnalyzedRows.some((r) => r.status === 'MERGED_DUPLICATE') && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
+                          Duplikat NRP Digabung: {initialSavingsAnalyzedRows.filter((r) => r.status === 'MERGED_DUPLICATE').length}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {initialSavingsRows.some((r) => r.isValid === false) && (
-                  <div className="p-4 rounded-xl border border-red-300 bg-red-50 text-red-800 space-y-1.5">
-                    <div className="font-bold text-sm flex items-center gap-2">
-                      <span>⚠️ Ditemukan {initialSavingsRows.filter((r) => r.isValid === false).length} Data Anggota Belum Terdaftar / Nama Tidak Cocok</span>
+                  <div className="p-4 rounded-xl border border-red-300 bg-red-50 text-red-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold text-sm flex items-center gap-2">
+                        <span>⚠️ Ditemukan {initialSavingsRows.filter((r) => r.isValid === false).length} Data Anggota Belum Terdaftar / Nama Tidak Cocok</span>
+                      </div>
+                      {initialSavingsAnalyzedRows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleExportMarkedInitialSavings}
+                          disabled={isExportingSavingsAnalysis || isSavingInitialSavings}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-300 text-red-900 hover:bg-red-100 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {isExportingSavingsAnalysis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>Export Excel Bertanda (.xlsx)</span>
+                        </button>
+                      )}
                     </div>
                     <p className="text-xs leading-relaxed">
                       Setiap penerima saldo awal wajib memiliki <strong>NRP dan Nama yang sama persis</strong> dengan data induk anggota di sistem. Silakan daftarkan/perbarui data anggota tersebut terlebih dahulu melalui menu <strong>"Import Data Anggota"</strong> atau <strong>"+ Tambah Anggota"</strong> sebelum mengunggah saldo awalnya.
@@ -2601,25 +2748,73 @@ export default function ManajemenAnggota({
                       Pratinjau Data Saldo Awal Pinjaman ({initialLoansRows.length} Pinjaman)
                     </h4>
                   </div>
-                  {initialLoansRows.length > 0 && (
-                    <div className="flex flex-wrap gap-2 text-xs">
-                      <span className="px-2.5 py-1 rounded-md bg-amber-50 text-amber-900 border border-amber-200 font-semibold">
-                        Total Pinjaman: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.jumlah_pinjaman, 0))}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
-                        Total Terangsur: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.total_terangsur, 0))}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-md bg-orange-50 text-orange-900 border border-orange-200 font-semibold">
-                        Sisa Pinjaman: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.sisa_pinjaman, 0))}
-                      </span>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {initialLoansRows.length > 0 && (
+                      <div className="flex flex-wrap gap-2 text-xs">
+                        <span className="px-2.5 py-1 rounded-md bg-amber-50 text-amber-900 border border-amber-200 font-semibold">
+                          Total Pinjaman: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.jumlah_pinjaman, 0))}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                          Total Terangsur: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.total_terangsur, 0))}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-md bg-orange-50 text-orange-900 border border-orange-200 font-semibold">
+                          Sisa Pinjaman: {formatCurrency(initialLoansRows.reduce((s, r) => s + r.sisa_pinjaman, 0))}
+                        </span>
+                      </div>
+                    )}
+                    {initialLoansAnalyzedRows.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleExportMarkedInitialLoans}
+                        disabled={isExportingLoansAnalysis || isSavingInitialLoans}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isExportingLoansAnalysis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Export Excel Bertanda (.xlsx)</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
+                {initialLoansAnalyzedRows.some((r) => r.status === 'SKIPPED') && !initialLoansRows.some((r) => !r.isValid) && (
+                  <div className="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold">Analisa File Excel:</span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">
+                        Aktif Siap Impor: {initialLoansAnalyzedRows.filter((r) => r.status === 'VALID').length}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
+                        Dilewati (Nominal ≤ 0 / NRP Kosong): {initialLoansAnalyzedRows.filter((r) => r.status === 'SKIPPED').length}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {initialLoansRows.some((r) => !r.isValid) && (
-                  <div className="p-4 rounded-xl border border-red-300 bg-red-50 text-red-800 space-y-1.5">
-                    <div className="font-bold text-sm flex items-center gap-2">
-                      <span>⚠️ Ditemukan {initialLoansRows.filter((r) => !r.isValid).length} Data Anggota Belum Terdaftar / Nama Tidak Cocok</span>
+                  <div className="p-4 rounded-xl border border-red-300 bg-red-50 text-red-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold text-sm flex items-center gap-2">
+                        <span>⚠️ Ditemukan {initialLoansRows.filter((r) => !r.isValid).length} Data Anggota Belum Terdaftar / Nama Tidak Cocok</span>
+                      </div>
+                      {initialLoansAnalyzedRows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleExportMarkedInitialLoans}
+                          disabled={isExportingLoansAnalysis || isSavingInitialLoans}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-300 text-red-900 hover:bg-red-100 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {isExportingLoansAnalysis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>Export Excel Bertanda (.xlsx)</span>
+                        </button>
+                      )}
                     </div>
                     <p className="text-xs leading-relaxed">
                       Setiap penerima saldo awal wajib memiliki <strong>NRP dan Nama yang sama persis</strong> dengan data induk anggota di sistem. Silakan daftarkan/perbarui data anggota tersebut terlebih dahulu melalui menu <strong>"Import Data Anggota"</strong> atau <strong>"+ Tambah Anggota"</strong> sebelum mengunggah saldo awalnya.

@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
 import { parseAmount } from './memberMigrationParser';
+import type { MarkedImportRow } from './markedExcelAnalysisExporter';
 
 export const INITIAL_SAVINGS_TEMPLATE_FILENAME = 'template_saldo_awal_simpanan.xlsx';
 
@@ -158,36 +159,47 @@ function extractCellValue(cell: ExcelJS.Cell): unknown {
   return val === null || val === undefined ? null : val;
 }
 
-/**
- * Mem-parsing file Excel upload Saldo Awal Simpanan dan memvalidasi keberadaan kolom wajib
- * serta kecocokan NRP dan Nama terhadap master data anggota.
- * Mengembalikan nilai nominal murni (as-is, tanpa rumus pembagian/perkalian, default 0 jika kosong).
- */
-export async function parseInitialSavingsExcel(
-  fileOrBuffer: File | ArrayBuffer | Uint8Array,
-  registeredMembers?: InitialSavingsTemplateMember[]
-): Promise<InitialSavingsRow[]> {
-  let buffer: any;
+export interface InitialSavingsAnalysisResult {
+  rows: InitialSavingsRow[];
+  analyzedRows: Array<MarkedImportRow<Record<string, unknown>>>;
+  totalRawRows: number;
+  validRowCount: number;
+  skippedRows: number;
+  mergedRows: number;
+  invalidCount: number;
+}
+
+async function toExcelArrayBuffer(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array
+): Promise<ArrayBuffer> {
   if (fileOrBuffer instanceof ArrayBuffer) {
-    buffer = fileOrBuffer;
-  } else if (ArrayBuffer.isView(fileOrBuffer)) {
-    buffer = fileOrBuffer.buffer.slice(
+    return fileOrBuffer;
+  }
+  if (ArrayBuffer.isView(fileOrBuffer)) {
+    return fileOrBuffer.buffer.slice(
       fileOrBuffer.byteOffset,
       fileOrBuffer.byteOffset + fileOrBuffer.byteLength
-    );
-  } else if (typeof fileOrBuffer?.arrayBuffer === 'function') {
-    buffer = await fileOrBuffer.arrayBuffer();
-  } else if (typeof FileReader !== 'undefined') {
-    buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    ) as ArrayBuffer;
+  }
+  if (typeof (fileOrBuffer as File)?.arrayBuffer === 'function') {
+    return await (fileOrBuffer as File).arrayBuffer();
+  }
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (e) => resolve(e.target?.result as ArrayBuffer);
       reader.onerror = () => reject(new Error('Gagal membaca file Excel'));
       reader.readAsArrayBuffer(fileOrBuffer as File);
     });
-  } else {
-    throw new Error('Format input file Excel tidak didukung.');
   }
+  throw new Error('Format input file Excel tidak didukung.');
+}
 
+async function prepareInitialSavingsParsingContext(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  registeredMembers?: InitialSavingsTemplateMember[]
+) {
+  const buffer = await toExcelArrayBuffer(fileOrBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
 
@@ -243,6 +255,53 @@ export async function parseInitialSavingsExcel(
     }
   }
 
+  return { worksheet, headers, membersToValidate, memberMap };
+}
+
+function validateSavingsMemberRow(
+  nrp: string,
+  namaDisplay: string,
+  totalNominal: number,
+  membersToValidate: InitialSavingsTemplateMember[] | null,
+  memberMap: Map<string, string>
+): { isValid: boolean; errorMessage?: string; reasonCode?: string } {
+  if (
+    membersToValidate !== null &&
+    (totalNominal > 0 ||
+      !memberMap.has(nrp) ||
+      normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || ''))
+  ) {
+    if (!memberMap.has(nrp)) {
+      return {
+        isValid: false,
+        reasonCode: 'UNREGISTERED_NRP',
+        errorMessage: `NRP ${nrp} (${namaDisplay}) belum terdaftar di sistem. Silakan isi/impor data anggotanya terlebih dahulu!`,
+      };
+    }
+    if (normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || '')) {
+      const dbNama = memberMap.get(nrp) || '';
+      return {
+        isValid: false,
+        reasonCode: 'NAME_MISMATCH',
+        errorMessage: `Nama tidak cocok! Di Excel tertulis '${namaDisplay}', sedangkan di sistem untuk NRP ${nrp} terdaftar atas nama '${dbNama}'.`,
+      };
+    }
+  }
+  return { isValid: true };
+}
+
+/**
+ * Mem-parsing file Excel upload Saldo Awal Simpanan dan memvalidasi keberadaan kolom wajib
+ * serta kecocokan NRP dan Nama terhadap master data anggota.
+ * Mengembalikan nilai nominal murni (as-is, tanpa rumus pembagian/perkalian, default 0 jika kosong).
+ */
+export async function parseInitialSavingsExcel(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  registeredMembers?: InitialSavingsTemplateMember[]
+): Promise<InitialSavingsRow[]> {
+  const { worksheet, headers, membersToValidate, memberMap } =
+    await prepareInitialSavingsParsingContext(fileOrBuffer, registeredMembers);
+
   const rows: InitialSavingsRow[] = [];
 
   worksheet.eachRow((row, rowNumber) => {
@@ -277,22 +336,13 @@ export async function parseInitialSavingsExcel(
     const totalNominal = pokok + wajib + belanja + lebaran;
     const namaDisplay = namaStr || '-';
 
-    let isValid = true;
-    let errorMessage: string | undefined;
-
-    if (
-      membersToValidate !== null &&
-      (totalNominal > 0 || !memberMap.has(nrp) || normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || ''))
-    ) {
-      if (!memberMap.has(nrp)) {
-        isValid = false;
-        errorMessage = `NRP ${nrp} (${namaDisplay}) belum terdaftar di sistem. Silakan isi/impor data anggotanya terlebih dahulu!`;
-      } else if (normalizeName(namaDisplay) !== normalizeName(memberMap.get(nrp) || '')) {
-        const dbNama = memberMap.get(nrp) || '';
-        isValid = false;
-        errorMessage = `Nama tidak cocok! Di Excel tertulis '${namaDisplay}', sedangkan di sistem untuk NRP ${nrp} terdaftar atas nama '${dbNama}'.`;
-      }
-    }
+    const { isValid, errorMessage } = validateSavingsMemberRow(
+      nrp,
+      namaDisplay,
+      totalNominal,
+      membersToValidate,
+      memberMap
+    );
 
     rows.push({
       nomor_referensi: nomorReferensi,
@@ -312,5 +362,157 @@ export async function parseInitialSavingsExcel(
   }
 
   return rows;
+}
+
+/**
+ * Companion analysis parser untuk Saldo Awal Simpanan:
+ * Mengumpulkan status baris-per-baris (`VALID`, `SKIPPED`, `MERGED_DUPLICATE`)
+ * untuk pratinjau selisih dan Export Excel Bertanda (.xlsx) dengan 0 query D1.
+ */
+export async function parseInitialSavingsExcelWithAnalysis(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array,
+  registeredMembers?: InitialSavingsTemplateMember[]
+): Promise<InitialSavingsAnalysisResult> {
+  const { worksheet, headers, membersToValidate, memberMap } =
+    await prepareInitialSavingsParsingContext(fileOrBuffer, registeredMembers);
+
+  const analyzedRows: Array<MarkedImportRow<Record<string, unknown>>> = [];
+  const dedupedRows: Array<InitialSavingsRow | null> = [];
+  const lastValidByNrp = new Map<string, { analyzedIndex: number; rowIndex: number }>();
+
+  worksheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+
+    const getVal = (colName: string): unknown => {
+      const idx = headers[colName];
+      if (!idx) return null;
+      return extractCellValue(row.getCell(idx));
+    };
+
+    const rawNoRef = getVal('nomor_referensi');
+    const nomorReferensi = rawNoRef !== null && rawNoRef !== undefined ? String(rawNoRef).trim() : '';
+    const rawNrp = getVal('nrp');
+    const nrp = rawNrp !== null && rawNrp !== undefined ? String(rawNrp).trim() : '';
+    const rawNama = getVal('nama');
+    const namaStr = rawNama !== null && rawNama !== undefined ? String(rawNama).trim() : '';
+    const rawPokok = getVal('jumlah_simpanan_pokok');
+    const rawWajib = getVal('jumlah_simpanan_wajib');
+    const rawBelanja = getVal('jumlah_simpanan_belanja');
+    const rawLebaran = getVal('jumlah_simpanan_lebaran');
+
+    // Lewati baris yang benar-benar kosong di seluruh kolom
+    if (
+      !nomorReferensi &&
+      !nrp &&
+      !namaStr &&
+      rawPokok === null &&
+      rawWajib === null &&
+      rawBelanja === null &&
+      rawLebaran === null
+    ) {
+      return;
+    }
+
+    const pokok = parseAmount(rawPokok);
+    const wajib = parseAmount(rawWajib);
+    const belanja = parseAmount(rawBelanja);
+    const lebaran = parseAmount(rawLebaran);
+
+    const snapshotData: Record<string, unknown> = {
+      nomor_referensi: nomorReferensi,
+      nrp,
+      nama: namaStr,
+      jumlah_simpanan_pokok: pokok,
+      jumlah_simpanan_wajib: wajib,
+      jumlah_simpanan_belanja: belanja,
+      jumlah_simpanan_lebaran: lebaran,
+    };
+
+    if (!nrp) {
+      analyzedRows.push({
+        excelRowNumber: rowNumber,
+        data: snapshotData,
+        status: 'SKIPPED',
+        reasonCode: 'MISSING_NRP',
+        reasonLabel: 'Kolom NRP kosong',
+      });
+      return;
+    }
+
+    const totalNominal = pokok + wajib + belanja + lebaran;
+    const namaDisplay = namaStr || '-';
+    const { isValid, errorMessage, reasonCode } = validateSavingsMemberRow(
+      nrp,
+      namaDisplay,
+      totalNominal,
+      membersToValidate,
+      memberMap
+    );
+
+    const parsedRow: InitialSavingsRow = {
+      nomor_referensi: nomorReferensi,
+      nrp,
+      nama: namaDisplay,
+      jumlah_simpanan_pokok: pokok,
+      jumlah_simpanan_wajib: wajib,
+      jumlah_simpanan_belanja: belanja,
+      jumlah_simpanan_lebaran: lebaran,
+      isValid,
+      errorMessage,
+    };
+
+    if (isValid) {
+      const prev = lastValidByNrp.get(nrp);
+      if (prev) {
+        analyzedRows[prev.analyzedIndex] = {
+          ...analyzedRows[prev.analyzedIndex],
+          status: 'MERGED_DUPLICATE',
+          reasonCode: 'DUPLICATE_NRP',
+          reasonLabel: 'NRP duplikat di file Excel — baris terakhir digunakan',
+        };
+        dedupedRows[prev.rowIndex] = null;
+      }
+    }
+
+    const rowIndex = dedupedRows.length;
+    dedupedRows.push(parsedRow);
+
+    const analyzedIndex = analyzedRows.length;
+    analyzedRows.push({
+      excelRowNumber: rowNumber,
+      data: {
+        ...snapshotData,
+        nama: namaDisplay,
+      },
+      status: isValid ? 'VALID' : 'SKIPPED',
+      reasonCode: isValid ? 'VALID' : (reasonCode ?? 'INVALID_ROW'),
+      reasonLabel: isValid ? 'Cocok & siap impor' : (errorMessage ?? 'Data tidak valid'),
+    });
+
+    if (isValid) {
+      lastValidByNrp.set(nrp, { analyzedIndex, rowIndex });
+    }
+  });
+
+  if (analyzedRows.length === 0) {
+    throw new Error('Tidak ada data saldo awal valid yang ditemukan di dalam file Excel.');
+  }
+
+  const rows = dedupedRows.filter((r): r is InitialSavingsRow => r !== null);
+  const totalRawRows = analyzedRows.length;
+  const validRowCount = analyzedRows.filter((r) => r.status === 'VALID').length;
+  const skippedRows = analyzedRows.filter((r) => r.status === 'SKIPPED').length;
+  const mergedRows = analyzedRows.filter((r) => r.status === 'MERGED_DUPLICATE').length;
+  const invalidCount = rows.filter((r) => r.isValid === false).length;
+
+  return {
+    rows,
+    analyzedRows,
+    totalRawRows,
+    validRowCount,
+    skippedRows,
+    mergedRows,
+    invalidCount,
+  };
 }
 
