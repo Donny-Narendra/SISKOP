@@ -284,24 +284,90 @@ export interface HistoricalSalesImportProgress {
 
 export interface HistoricalSalesImportResult {
   importedInvoices: number;
+  skippedExistingInvoices: number;
   importedItems: number;
   createdProducts: number;
   replacedInvoices: number;
   syncedCashFlowCount: number;
 }
 
+export interface DuplicateSalesCheckResult {
+  existingInvoices: string[];
+  existingCount: number;
+}
+
+const DUPLICATE_CHECK_BATCH_SIZE = 500;
+const IMPORT_MAX_ITEMS_PER_CHUNK = 250;
+const IMPORT_MAX_INVOICES_PER_CHUNK = 200;
+
 /**
- * Mengimpor riwayat penjualan retail secara batch.
- * Catatan: Endpoint impor batch historis khusus D1 belum tersedia di server saat ini.
+ * Memeriksa nomor nota yang sudah pernah diimpor di Cloudflare D1 secara berurutan
+ * dalam potongan maksimal 500 nomor nota per request.
+ */
+export async function checkDuplicateHistoricalSalesInvoices(params: {
+  minDate?: string;
+  maxDate?: string;
+  invoiceNumbers: string[];
+}): Promise<DuplicateSalesCheckResult> {
+  const uniqueInvoices = Array.from(
+    new Set(
+      (params.invoiceNumbers || [])
+        .map((n) => String(n ?? '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (uniqueInvoices.length === 0) {
+    return { existingInvoices: [], existingCount: 0 };
+  }
+
+  const existingSet = new Set<string>();
+  for (let i = 0; i < uniqueInvoices.length; i += DUPLICATE_CHECK_BATCH_SIZE) {
+    const chunk = uniqueInvoices.slice(i, i + DUPLICATE_CHECK_BATCH_SIZE);
+    const res = await apiFetch<{ existingInvoices?: string[]; existingCount?: number }>(
+      '/api/reports/retail/import-sales/check-duplicates',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          minDate: params.minDate,
+          maxDate: params.maxDate,
+          invoiceNumbers: chunk,
+        }),
+      }
+    );
+
+    for (const nota of res?.existingInvoices ?? []) {
+      const trimmed = String(nota ?? '').trim();
+      if (trimmed) {
+        existingSet.add(trimmed);
+      }
+    }
+
+    if (i + DUPLICATE_CHECK_BATCH_SIZE < uniqueInvoices.length) {
+      await yieldToBrowser();
+    }
+  }
+
+  const existingInvoices = Array.from(existingSet);
+  return {
+    existingInvoices,
+    existingCount: existingInvoices.length,
+  };
+}
+
+/**
+ * Mengimpor riwayat penjualan retail secara bertahap (sequential chunking) ke Cloudflare D1
+ * dengan batas maksimal 250 baris item dan 200 nota per permintaan HTTP.
  */
 export async function importHistoricalSalesBatch(
   invoices: ParsedSalesInvoice[],
-  _options: HistoricalSalesImportOptions = {},
-  _onProgress?: (progress: HistoricalSalesImportProgress) => void
+  options: HistoricalSalesImportOptions = {},
+  onProgress?: (progress: HistoricalSalesImportProgress) => void
 ): Promise<HistoricalSalesImportResult> {
   if (!invoices || invoices.length === 0) {
     return {
       importedInvoices: 0,
+      skippedExistingInvoices: 0,
       importedItems: 0,
       createdProducts: 0,
       replacedInvoices: 0,
@@ -309,11 +375,112 @@ export async function importHistoricalSalesBatch(
     };
   }
 
-  void yieldToBrowser;
+  const chunks: ParsedSalesInvoice[][] = [];
+  let currentChunk: ParsedSalesInvoice[] = [];
+  let currentItemCount = 0;
 
-  throw new Error(
-    'Impor batch riwayat penjualan historis belum tersedia pada endpoint Cloudflare D1 saat ini.'
+  for (const inv of invoices) {
+    const itemCount = inv.items?.length ?? 0;
+    if (
+      currentChunk.length > 0 &&
+      (currentItemCount + itemCount > IMPORT_MAX_ITEMS_PER_CHUNK ||
+        currentChunk.length >= IMPORT_MAX_INVOICES_PER_CHUNK)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentItemCount = 0;
+    }
+    currentChunk.push(inv);
+    currentItemCount += itemCount;
+  }
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  const totalRows = Math.max(
+    1,
+    invoices.reduce((sum, inv) => sum + (inv.items?.length ?? 0), 0)
   );
+
+  let importedInvoices = 0;
+  let skippedExistingInvoices = 0;
+  let importedItems = 0;
+  let createdProducts = 0;
+  let replacedInvoices = 0;
+  let syncedCashFlowCount = 0;
+  let processedRows = 0;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx];
+    const chunkItemCount = chunk.reduce((sum, inv) => sum + (inv.items?.length ?? 0), 0);
+
+    onProgress?.({
+      stage: 'sales',
+      stageLabel: `Mengimpor batch ${idx + 1} dari ${chunks.length} (${chunk.length} nota)...`,
+      processedRows,
+      totalRows,
+      currentBatch: idx + 1,
+      totalBatches: chunks.length,
+    });
+
+    const res = await apiFetch<Partial<HistoricalSalesImportResult>>(
+      '/api/reports/retail/import-sales',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          syncToCashFlow: Boolean(options.syncToCashFlow),
+          invoices: chunk,
+        }),
+      }
+    );
+
+    importedInvoices += sanitizeNumber(res?.importedInvoices);
+    skippedExistingInvoices += sanitizeNumber(res?.skippedExistingInvoices);
+    importedItems += sanitizeNumber(res?.importedItems);
+    createdProducts += sanitizeNumber(res?.createdProducts);
+    replacedInvoices += sanitizeNumber(res?.replacedInvoices);
+    syncedCashFlowCount += sanitizeNumber(res?.syncedCashFlowCount);
+    processedRows += chunkItemCount;
+
+    onProgress?.({
+      stage: 'sales',
+      stageLabel: `Batch ${idx + 1}/${chunks.length} selesai (${importedInvoices.toLocaleString('id-ID')} nota disimpan)...`,
+      processedRows,
+      totalRows,
+      currentBatch: idx + 1,
+      totalBatches: chunks.length,
+    });
+
+    if (idx + 1 < chunks.length) {
+      await yieldToBrowser();
+    }
+  }
+
+  if (
+    createdProducts > 0 &&
+    typeof localStorage !== 'undefined' &&
+    typeof localStorage.removeItem === 'function'
+  ) {
+    localStorage.removeItem('siskop_pos_catalog_cache_v1');
+  }
+
+  onProgress?.({
+    stage: 'done',
+    stageLabel: 'Impor riwayat penjualan selesai.',
+    processedRows: totalRows,
+    totalRows,
+    currentBatch: chunks.length,
+    totalBatches: chunks.length,
+  });
+
+  return {
+    importedInvoices,
+    skippedExistingInvoices,
+    importedItems,
+    createdProducts,
+    replacedInvoices,
+    syncedCashFlowCount,
+  };
 }
 
 // ─── Sale Receipt Detail (Modal Detail Item Nota & Cetak Ulang Struk) ─────────
