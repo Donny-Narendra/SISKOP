@@ -7,6 +7,7 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MemberRow {
@@ -558,6 +559,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         nowIso
       )
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, todayJakarta, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   const batchResults =

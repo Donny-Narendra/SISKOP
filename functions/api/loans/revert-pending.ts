@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildMarkAllFiscalMonthsDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface TargetLoanRow {
@@ -60,6 +61,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const nowIso = new Date().toISOString();
+  const dirtyStmt = buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso);
 
   const batchResults = await context.env.DB.batch([
     context.env.DB.prepare(
@@ -106,6 +108,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
            updated_at = ?
        WHERE LOWER(COALESCE(status, '')) NOT IN ${NON_REVERTABLE_STATUSES_SQL}`
     ).bind(nowIso),
+    ...(dirtyStmt ? [dirtyStmt] : []),
   ]);
 
   await safeRecalculateDashboardMetrics(context.env.DB);
