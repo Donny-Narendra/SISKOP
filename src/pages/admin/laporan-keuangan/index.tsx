@@ -1049,6 +1049,31 @@ export function buildFiscalMonthOptions(
   return options;
 }
 
+/**
+ * Formats the opening balance source subtext for the "Saldo Kas Bersih Brankas" card.
+ * Keeps existing `Saldo awal s/d DD/MM/YYYY: Rp ...` fallback when not in monthly summary mode.
+ */
+export function formatOpeningBalanceSubtext(
+  openingCashBalance: number,
+  formattedStartDate: string,
+  cashFlowData?: Pick<
+    CashFlowData,
+    'balanceSource' | 'openingBalanceSourceLabel'
+  > | null
+): string {
+  if (
+    cashFlowData?.balanceSource === 'FISCAL_MONTHLY_SUMMARY' &&
+    cashFlowData?.openingBalanceSourceLabel
+  ) {
+    const rawLabel = String(cashFlowData.openingBalanceSourceLabel).trim();
+    const compactLabel = rawLabel.startsWith('Saldo Akhir Bulan ')
+      ? rawLabel.replace(/^Saldo Akhir Bulan /, 'Akhir ')
+      : rawLabel;
+    return `Saldo awal (${compactLabel}): ${formatRp(openingCashBalance)}`;
+  }
+  return `Saldo awal s/d ${formattedStartDate}: ${formatRp(openingCashBalance)}`;
+}
+
 export function computeOutstandingLoanReceivableAsOf(
   loans: any[],
   repayments: any[],
@@ -1765,7 +1790,20 @@ function LaporanKeuanganContent({
         fetchFinancialReport(startDate, endDate, unit),
         getFiscalYearClosing(filteredFiscalYear).catch(() => null),
       ]);
-      setCashFlowData(report.cashFlow);
+      setCashFlowData(
+        report.cashFlow
+          ? {
+              ...report.cashFlow,
+              balanceSource: report.cashFlow.balanceSource ?? report.balanceSource,
+              openingBalanceSourceLabel:
+                report.cashFlow.openingBalanceSourceLabel ??
+                report.openingBalanceSourceLabel ??
+                null,
+              recalculatedFromMonth:
+                report.cashFlow.recalculatedFromMonth ?? report.recalculatedFromMonth ?? null,
+            }
+          : null
+      );
       setShuData(report.shu);
       setStoreCreditSummary(
         report.storeCreditSummary ?? {
@@ -2589,7 +2627,7 @@ function LaporanKeuanganContent({
                     data-testid="vault-opening-balance-subtext"
                     className={`text-[12px] mt-1 ${endingVaultBalance >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}
                   >
-                    Saldo awal s/d {formattedStartDate}: {formatRp(openingCashBalance)}
+                    {formatOpeningBalanceSubtext(openingCashBalance, formattedStartDate, cashFlowData)}
                   </p>
                   {cashFlowData?.openingBalanceSource === 'monthly_closing' &&
                     cashFlowData?.openingBalanceArchive && (
@@ -2599,6 +2637,16 @@ function LaporanKeuanganContent({
                       >
                         <span className="material-symbols-outlined text-[13px]">verified</span>
                         {`Tersinkron Arsip ${getMonthNameId(cashFlowData.openingBalanceArchive.periodMonth)} ${cashFlowData.openingBalanceArchive.fiscalYear}`}
+                      </span>
+                    )}
+                  {cashFlowData?.balanceSource === 'FISCAL_MONTHLY_SUMMARY' &&
+                    cashFlowData?.openingBalanceSource !== 'monthly_closing' && (
+                      <span
+                        data-testid="vault-monthly-summary-badge"
+                        className="inline-flex items-center gap-1 mt-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                      >
+                        <span className="material-symbols-outlined text-[13px]">bolt</span>
+                        Tersinkron Ringkasan Bulanan
                       </span>
                     )}
                 </div>
