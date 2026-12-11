@@ -6,6 +6,11 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  markAllFiscalMonthsDirtySafe,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 type OrphanSourceTable =
@@ -332,6 +337,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     if (deletedCount > 0) {
+      await markAllFiscalMonthsDirtySafe(env.DB);
       await safeRecalculateDashboardMetrics(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
@@ -358,6 +364,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const res = await runCleanupRedundantSaldoAwal(env.DB, loanIds);
 
     if (res.deletedCount > 0) {
+      await markAllFiscalMonthsDirtySafe(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
         userEmail: data.user!.email,
@@ -383,6 +390,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const res = await runCleanupRedundantTopup(env.DB, loanIds);
 
     if (res.deletedCount > 0) {
+      await markAllFiscalMonthsDirtySafe(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
         userEmail: data.user!.email,
@@ -470,6 +478,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const syncedTopupLoanIds = new Set<string>();
     const statements: D1PreparedStatement[] = [];
     const createdReceiptKeys = new Set<string>();
+    let minDueDate: string | null = null;
 
     for (const item of targetItems) {
       const rawRecord = (item.rawRecord ?? {}) as Record<string, unknown>;
@@ -641,12 +650,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       if (itemInserted) {
         syncedCount += 1;
+        minDueDate = pickEarliestDate(minDueDate, dueDateYmd, dbSch?.due_date);
       } else {
         skippedCount += 1;
       }
     }
 
     if (statements.length > 0) {
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minDueDate);
+      if (dirtyStmt) {
+        statements.push(dirtyStmt);
+      }
       await executeChunkedBatch(env.DB, statements, 40);
     }
 
@@ -674,6 +688,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       createdCashFlowsCount > 0 ||
       cleanedLegacyCount > 0
     ) {
+      if (statements.length === 0 && cleanedLegacyCount > 0) {
+        await markAllFiscalMonthsDirtySafe(env.DB);
+      }
       await safeRecalculateDashboardMetrics(env.DB);
       await writeAuditLog(env.DB, {
         userId: data.user!.id,
