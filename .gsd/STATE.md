@@ -1,13 +1,13 @@
 ## Current Position
-- **Phase**: 107 — Pengaturan Koneksi Printer Independen per Akun Kasir & Perangkat di `/admin/kasir` (completed)
-- **Task**: All waves complete and verified
-- **Status**: Verified
+- **Phase**: 108 — Implementasi Tabel Singleton `dashboard_metrics` untuk Menghemat Kuota Read Cloudflare D1 pada Halaman `/admin`
+- **Task**: Planning complete (3 plans across 3 waves)
+- **Status**: Ready for execution
 
 ## Last Session Summary
-Phase 107 executed and verified across 2 waves (5 tasks, 20 unit tests passed, 0 Cloudflare D1 queries):
-- **Wave 1 (`05904b5a`, `4178bf84`)**: Created `src/services/posPrinterService.ts` (per-`userId` `localStorage` config `siskop_pos_printer_v1_${userId}` + Web Bluetooth session & chunked GATT writer) and `src/utils/posReceiptPrinter.ts` (ESC/POS `58mm`/`80mm` builder, multi-mode dispatcher `'browser' | 'bluetooth' | 'rawbt'`, `copies`, `openCashDrawer`, `printTestReceipt`) with unit tests.
-- **Wave 2 (`a6cb0704`, `02249ef5`, `1313ec25`)**: Created `src/components/pos/PrinterSettingsModal.tsx` with unit tests, added Printer status indicator button to `src/components/pos/POSHeader.tsx`, wired modal + post-checkout `autoPrint` & manual print in `src/pages/pos/index.tsx` and `src/components/pos/ReceiptModal.tsx`, and aligned `src/components/admin/SaleReceiptModal.tsx` with `loadPrinterConfig(user?.id)`.
-- **Verification**: `vitest` (3 files, 20 tests passed), `npm run typecheck`, `npx tsc -p functions/tsconfig.json --noEmit`, `npm run build`, and 0 D1/API calls check all passed (`PASS`).
+Phase 108 researched and planned across 3 waves (`108-1-PLAN.md`, `108-2-PLAN.md`, `108-3-PLAN.md`) following `cloudflare-d1-efficiency`:
+- **Wave 1 (`108-1-PLAN.md`)**: Migrasi `migrations/0011_dashboard_metrics.sql` (tabel singleton `dashboard_metrics` dengan `id = 'default'`, mencakup seluruh counter kartu `/admin` termasuk 4 rincian saldo simpanan `savings_*_total`), seeding awal, dan penerapan `--local`.
+- **Wave 2 (`108-2-PLAN.md`)**: Helper `functions/lib/dashboardMetrics.ts` (WIB date helpers, `recalculateDashboardMetrics`, builder update inkremental zero-scan untuk `env.DB.batch()`), endpoint `GET/POST /api/admin/dashboard-summary` (1 Row Read, 0 Row Writes pada GET), serta integrasi update inkremental/recalculate pada endpoint mutasi POS, parked-notes, produk, pinjaman/cicilan, simpanan, anggota, settlement, dan reset.
+- **Wave 3 (`108-3-PLAN.md`)**: Integrasi `getDashboardSummary()` & `syncDashboardSummary()` pada `src/services/dashboardService.ts` dan `src/pages/admin/AdminDashboard.tsx` (termasuk perbaikan bug `parked_notes_count`, tombol **Sinkronkan Ringkasan**, dan timestamp `updated_at`), unit tests, serta verifikasi build & typecheck.
 
 ## Next Steps
-1. Siap diuji langsung di `/admin/kasir` pada perangkat berbeda (PC/Laptop vs Tablet/HP) atau di-push ke GitHub untuk deployment Cloudflare Pages.
+1. `/execute 108` — jalankan seluruh rencana Phase 108 (Wave 1 → Wave 2 → Wave 3).
