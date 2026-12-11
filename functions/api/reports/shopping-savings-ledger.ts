@@ -1,6 +1,10 @@
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface DepositTypeMiniRow {
@@ -732,6 +736,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const statements: D1PreparedStatement[] = [];
   const touchedAccountIds = new Set<string>();
   let syncedCount = 0;
+  let minTxDate: string | null = null;
 
   for (const sale of orphanSales) {
     const amt = toIntRupiah(sale.paid_deposit, 0);
@@ -758,6 +763,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       sale.transaction_date && /^\d{4}-\d{2}-\d{2}/.test(sale.transaction_date.trim())
         ? sale.transaction_date.trim().slice(0, 10)
         : toJakartaYmd(sale.created_at || nowIso);
+    minTxDate = pickEarliestDate(minTxDate, txDate);
 
     statements.push(
       env.DB.prepare(
@@ -816,6 +822,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   if (statements.length > 0) {
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate, nowIso);
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
     await executeChunkedBatch(env.DB, statements, 40);
     if (syncedCount > 0) {
       await safeRecalculateDashboardMetrics(env.DB);

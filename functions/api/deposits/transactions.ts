@@ -8,6 +8,10 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface AccountLookupRow {
@@ -284,8 +288,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     const txId = crypto.randomUUID();
     const cashFlowId = crypto.randomUUID();
-
-    await env.DB.batch([
+    const withdrawalBatch: D1PreparedStatement[] = [
       env.DB.prepare(
         `INSERT INTO deposit_transactions (
            id, member_deposit_id, amount, transaction_type,
@@ -325,7 +328,13 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         data.user.id,
         nowIso
       ),
-    ]);
+    ];
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, transactionDate, nowIso);
+    if (dirtyStmt) {
+      withdrawalBatch.push(dirtyStmt);
+    }
+
+    await env.DB.batch(withdrawalBatch);
 
     await safeRecalculateDashboardMetrics(env.DB);
 
@@ -396,6 +405,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const rebalanceAccountIds = new Set<string>();
   const topLevelReplacePeriod = body.replace_period === true;
   const topLevelRecordCashFlow = body.record_cash_flow !== false;
+  let minAffectedDate: string | null = null;
 
   for (const entry of rawEntries) {
     const amount = toIntRupiah(entry.amount, 0);
@@ -443,6 +453,13 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       periodYear,
       periodMonth
     );
+    minAffectedDate = pickEarliestDate(minAffectedDate, transactionDate);
+    if (periodYear !== null && periodMonth !== null && periodMonth >= 1 && periodMonth <= 12) {
+      minAffectedDate = pickEarliestDate(
+        minAffectedDate,
+        `${periodYear}-${String(periodMonth).padStart(2, '0')}-01`
+      );
+    }
     const paymentMethod =
       typeof entry.payment_method === 'string' && entry.payment_method.trim()
         ? entry.payment_method.trim()
@@ -489,26 +506,36 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     if (shouldReplacePeriod) {
       const existingPeriodRes = await env.DB.prepare(
-        `SELECT id, transaction_type, description
+        `SELECT id, transaction_type, description, transaction_date, created_at
          FROM deposit_transactions
          WHERE member_deposit_id = ?
            AND COALESCE(period_year, for_year) = ?
            AND COALESCE(period_month, for_month) = ?`
       )
         .bind(accountId, periodYear, periodMonth)
-        .all<{ id: string; transaction_type: string | null; description: string | null }>();
+        .all<{
+          id: string;
+          transaction_type: string | null;
+          description: string | null;
+          transaction_date: string | null;
+          created_at: string | null;
+        }>();
 
-      const deletableOldIds = (existingPeriodRes.results ?? [])
-        .filter((r) => !isProtectedTransactionRow(r))
-        .map((r) => r.id)
-        .filter(Boolean);
+      const deletableOldRows = (existingPeriodRes.results ?? []).filter(
+        (r) => !isProtectedTransactionRow(r) && Boolean(r.id)
+      );
 
-      if (deletableOldIds.length > 0) {
+      if (deletableOldRows.length > 0) {
         rebalanceAccountIds.add(accountId);
-        for (const oldId of deletableOldIds) {
+        for (const oldRow of deletableOldRows) {
+          minAffectedDate = pickEarliestDate(
+            minAffectedDate,
+            oldRow.transaction_date,
+            oldRow.created_at
+          );
           statements.push(
-            env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(oldId),
-            env.DB.prepare('DELETE FROM deposit_transactions WHERE id = ?').bind(oldId)
+            env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(oldRow.id),
+            env.DB.prepare('DELETE FROM deposit_transactions WHERE id = ?').bind(oldRow.id)
           );
         }
       }
@@ -610,6 +637,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
          WHERE id = ?`
       ).bind(nowIso, accId)
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minAffectedDate, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   await executeChunkedBatch(env.DB, statements, 40);
@@ -819,11 +851,24 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   const statements: D1PreparedStatement[] = [];
   const deltaByAccount = new Map<string, number>();
   let totalReversedAmount = 0;
+  let minAffectedDate: string | null = null;
 
   for (const tx of targets) {
     const amount = toIntRupiah(tx.amount, 0);
     const txType = String(tx.transaction_type || 'deposit').trim().toLowerCase();
     const signedDelta = txType === 'withdrawal' ? -amount : amount;
+    const pYear = tx.for_year ?? tx.period_year;
+    const pMonth = tx.for_month ?? tx.period_month;
+    const periodDate =
+      pYear !== null && pMonth !== null && pMonth >= 1 && pMonth <= 12
+        ? `${pYear}-${String(pMonth).padStart(2, '0')}-01`
+        : null;
+    minAffectedDate = pickEarliestDate(
+      minAffectedDate,
+      tx.transaction_date,
+      tx.created_at,
+      periodDate
+    );
 
     deltaByAccount.set(
       tx.member_deposit_id,
@@ -843,6 +888,11 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
         'UPDATE member_deposits SET balance = MAX(0, balance - ?), updated_at = ? WHERE id = ?'
       ).bind(netDelta, nowIso, accId)
     );
+  }
+
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minAffectedDate, nowIso);
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
   }
 
   await executeChunkedBatch(env.DB, statements, 40);

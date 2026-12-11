@@ -7,6 +7,11 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMarkAllFiscalMonthsDirtyStmt,
+  buildMarkFiscalMonthDirtyStmt,
+  pickEarliestDate,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ImportRowInput {
@@ -532,8 +537,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const recalcStmts = buildRecalculateBalanceStatements(env.DB, touchedAccountIds, nowIso);
+    const dirtyAllStmt = buildMarkAllFiscalMonthsDirtyStmt(env.DB, nowIso);
     if (recalcStmts.length > 0) {
+      recalcStmts.push(dirtyAllStmt);
       await executeChunkedBatch(env.DB, recalcStmts, 60);
+    } else if (deleteStmts.length > 0 || insertStmts.length > 0) {
+      await dirtyAllStmt.run();
     }
 
     await env.DB.prepare(
@@ -645,6 +654,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const preparedInserts: PreparedMatrixInsert[] = [];
+    let minAffectedDate: string | null = null;
 
     for (let i = 0; i < rowsList.length; i++) {
       const row = rowsList[i];
@@ -798,14 +808,37 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           const slice = explicitDeleteIds.slice(i, i + 80);
           const placeholders = slice.map(() => '?').join(', ');
           const mdRes = await env.DB.prepare(
-            `SELECT DISTINCT member_deposit_id FROM deposit_transactions WHERE id IN (${placeholders})`
+            `SELECT member_deposit_id, transaction_date, created_at,
+                    for_year, for_month, period_year, period_month
+             FROM deposit_transactions
+             WHERE id IN (${placeholders})`
           )
             .bind(...slice)
-            .all<{ member_deposit_id: string }>();
+            .all<{
+              member_deposit_id: string;
+              transaction_date: string | null;
+              created_at: string | null;
+              for_year: number | null;
+              for_month: number | null;
+              period_year: number | null;
+              period_month: number | null;
+            }>();
           for (const row of mdRes.results ?? []) {
             if (row.member_deposit_id) {
               touchedAccountIds.add(row.member_deposit_id);
             }
+            const pY = row.for_year ?? row.period_year;
+            const pM = row.for_month ?? row.period_month;
+            const periodDate =
+              pY !== null && pM !== null && pM >= 1 && pM <= 12
+                ? `${pY}-${String(pM).padStart(2, '0')}-01`
+                : null;
+            minAffectedDate = pickEarliestDate(
+              minAffectedDate,
+              row.transaction_date,
+              row.created_at,
+              periodDate
+            );
           }
         }
         for (const delId of explicitDeleteIds) {
@@ -821,17 +854,40 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         const slice = accIdsArr.slice(i, i + 80);
         const placeholders = slice.map(() => '?').join(', ');
         const existingTxRes = await env.DB.prepare(
-          `SELECT id, transaction_type, description
+          `SELECT id, transaction_type, description, transaction_date, created_at,
+                  for_year, for_month, period_year, period_month
            FROM deposit_transactions
            WHERE member_deposit_id IN (${placeholders})`
         )
           .bind(...slice)
-          .all<{ id: string; transaction_type: string | null; description: string | null }>();
+          .all<{
+            id: string;
+            transaction_type: string | null;
+            description: string | null;
+            transaction_date: string | null;
+            created_at: string | null;
+            for_year: number | null;
+            for_month: number | null;
+            period_year: number | null;
+            period_month: number | null;
+          }>();
 
         for (const tx of existingTxRes.results ?? []) {
           const txType = String(tx.transaction_type || '').trim().toLowerCase();
           if (txType !== 'deposit') continue;
           if (isOpeningOrProtectedDescription(tx.description)) continue;
+          const pY = tx.for_year ?? tx.period_year;
+          const pM = tx.for_month ?? tx.period_month;
+          const periodDate =
+            pY !== null && pM !== null && pM >= 1 && pM <= 12
+              ? `${pY}-${String(pM).padStart(2, '0')}-01`
+              : null;
+          minAffectedDate = pickEarliestDate(
+            minAffectedDate,
+            tx.transaction_date,
+            tx.created_at,
+            periodDate
+          );
           deleteStatements.push(
             env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(tx.id),
             env.DB.prepare('DELETE FROM deposit_transactions WHERE id = ?').bind(tx.id)
@@ -839,6 +895,31 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         }
       }
     } else {
+      const accIdsArr = Array.from(accountsToOverwrite);
+      for (let i = 0; i < accIdsArr.length; i += 80) {
+        const slice = accIdsArr.slice(i, i + 80);
+        const placeholders = slice.map(() => '?').join(', ');
+        const minRes = await env.DB.prepare(
+          `SELECT
+             MIN(COALESCE(NULLIF(substr(transaction_date, 1, 10), ''), substr(created_at, 1, 10))) AS min_tx_date,
+             MIN(
+               CASE
+                 WHEN COALESCE(for_year, period_year) IS NOT NULL
+                   AND COALESCE(for_month, period_month) BETWEEN 1 AND 12
+                 THEN printf('%04d-%02d-01', CAST(COALESCE(for_year, period_year) AS INTEGER), CAST(COALESCE(for_month, period_month) AS INTEGER))
+               END
+             ) AS min_period_date
+           FROM deposit_transactions
+           WHERE member_deposit_id IN (${placeholders})`
+        )
+          .bind(...slice)
+          .first<{ min_tx_date: string | null; min_period_date: string | null }>();
+        minAffectedDate = pickEarliestDate(
+          minAffectedDate,
+          minRes?.min_tx_date,
+          minRes?.min_period_date
+        );
+      }
       for (const accId of accountsToOverwrite) {
         deleteStatements.push(
           env.DB.prepare(
@@ -855,6 +936,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     for (const item of preparedInserts) {
+      const periodDate =
+        item.periodYear && item.periodMonth && item.periodMonth >= 1 && item.periodMonth <= 12
+          ? `${item.periodYear}-${String(item.periodMonth).padStart(2, '0')}-01`
+          : null;
+      minAffectedDate = pickEarliestDate(
+        minAffectedDate,
+        item.transactionDate,
+        item.createdAt,
+        periodDate
+      );
       const txId = crypto.randomUUID();
       insertStatements.push(
         env.DB.prepare(
@@ -917,6 +1008,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const recalcStmts = buildRecalculateBalanceStatements(env.DB, touchedAccountIds, nowIso);
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minAffectedDate, nowIso);
+    if (dirtyStmt) {
+      recalcStmts.push(dirtyStmt);
+    }
     if (recalcStmts.length > 0) {
       await executeChunkedBatch(env.DB, recalcStmts, 60);
     }
@@ -951,6 +1046,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const errors: string[] = [];
   let importedCount = 0;
   let totalAmount = 0;
+  let minAffectedDate: string | null = null;
 
   for (let i = 0; i < rowsList.length; i++) {
     const row = rowsList[i];
@@ -1020,6 +1116,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     } else {
       transactionDate = getTodayJakartaIso();
     }
+
+    const periodDate =
+      periodYear && periodMonth && periodMonth >= 1 && periodMonth <= 12
+        ? `${periodYear}-${String(periodMonth).padStart(2, '0')}-01`
+        : null;
+    minAffectedDate = pickEarliestDate(minAffectedDate, transactionDate, periodDate);
 
     const paymentMethod =
       typeof row.payment_method === 'string' && row.payment_method.trim()
@@ -1097,6 +1199,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     await executeChunkedBatch(env.DB, createAccountStatements, 60);
   }
   if (txStatements.length > 0) {
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minAffectedDate, nowIso);
+    if (dirtyStmt) {
+      txStatements.push(dirtyStmt);
+    }
     await executeChunkedBatch(env.DB, txStatements, 60);
   }
 
