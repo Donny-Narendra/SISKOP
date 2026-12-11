@@ -42,6 +42,147 @@ export interface DashboardOverview {
   paidOffLoansCount: number;
 }
 
+export interface DashboardSummaryResponse {
+  id: string;
+  today_date: string;
+  today_pos_revenue: number;
+  active_loans_count: number;
+  active_loans_balance: number;
+  paid_off_loans_year_count: number;
+  critical_stock_count: number;
+  parked_notes_count: number;
+  current_period: string;
+  current_year: number;
+  wajib_paid_count: number;
+  wajib_unpaid_count: number;
+  installment_paid_count: number;
+  installment_unpaid_count: number;
+  savings_pokok_total: number;
+  savings_wajib_total: number;
+  savings_belanja_total: number;
+  savings_lebaran_total: number;
+  updated_at: string;
+  updatedAt?: string;
+  savingsBreakdown: DashboardSavingsBreakdown;
+  metrics?: Record<string, unknown>;
+  success?: boolean;
+}
+
+function toSafeNumber(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+export function normalizeDashboardSummary(
+  raw: Partial<DashboardSummaryResponse> | null | undefined
+): DashboardSummaryResponse {
+  const source = raw ?? {};
+  const metricsObj =
+    source.metrics && typeof source.metrics === 'object'
+      ? (source.metrics as Record<string, unknown>)
+      : undefined;
+
+  const savingsPokokTotal = toSafeNumber(
+    source.savings_pokok_total ?? metricsObj?.savings_pokok_total ?? source.savingsBreakdown?.pokok
+  );
+  const savingsWajibTotal = toSafeNumber(
+    source.savings_wajib_total ?? metricsObj?.savings_wajib_total ?? source.savingsBreakdown?.wajib
+  );
+  const savingsBelanjaTotal = toSafeNumber(
+    source.savings_belanja_total ??
+      metricsObj?.savings_belanja_total ??
+      source.savingsBreakdown?.belanja
+  );
+  const savingsLebaranTotal = toSafeNumber(
+    source.savings_lebaran_total ??
+      metricsObj?.savings_lebaran_total ??
+      source.savingsBreakdown?.lebaran
+  );
+
+  const rawBreakdown = source.savingsBreakdown;
+  const breakdownPokok = toSafeNumber(rawBreakdown?.pokok ?? savingsPokokTotal);
+  const breakdownWajib = toSafeNumber(rawBreakdown?.wajib ?? savingsWajibTotal);
+  const breakdownBelanja = toSafeNumber(rawBreakdown?.belanja ?? savingsBelanjaTotal);
+  const breakdownLebaran = toSafeNumber(rawBreakdown?.lebaran ?? savingsLebaranTotal);
+  const breakdownTotalAll =
+    rawBreakdown && rawBreakdown.totalAll !== undefined && rawBreakdown.totalAll !== null
+      ? toSafeNumber(rawBreakdown.totalAll)
+      : breakdownPokok + breakdownWajib + breakdownBelanja + breakdownLebaran;
+
+  const updatedAtValue = String(
+    source.updated_at ?? source.updatedAt ?? metricsObj?.updated_at ?? ''
+  );
+
+  const normalized: DashboardSummaryResponse = {
+    id: String(source.id ?? metricsObj?.id ?? 'default'),
+    today_date: String(source.today_date ?? metricsObj?.today_date ?? ''),
+    today_pos_revenue: toSafeNumber(source.today_pos_revenue ?? metricsObj?.today_pos_revenue),
+    active_loans_count: toSafeNumber(source.active_loans_count ?? metricsObj?.active_loans_count),
+    active_loans_balance: toSafeNumber(
+      source.active_loans_balance ?? metricsObj?.active_loans_balance
+    ),
+    paid_off_loans_year_count: toSafeNumber(
+      source.paid_off_loans_year_count ?? metricsObj?.paid_off_loans_year_count
+    ),
+    critical_stock_count: toSafeNumber(
+      source.critical_stock_count ?? metricsObj?.critical_stock_count
+    ),
+    parked_notes_count: toSafeNumber(source.parked_notes_count ?? metricsObj?.parked_notes_count),
+    current_period: String(source.current_period ?? metricsObj?.current_period ?? ''),
+    current_year: toSafeNumber(source.current_year ?? metricsObj?.current_year),
+    wajib_paid_count: toSafeNumber(source.wajib_paid_count ?? metricsObj?.wajib_paid_count),
+    wajib_unpaid_count: toSafeNumber(source.wajib_unpaid_count ?? metricsObj?.wajib_unpaid_count),
+    installment_paid_count: toSafeNumber(
+      source.installment_paid_count ?? metricsObj?.installment_paid_count
+    ),
+    installment_unpaid_count: toSafeNumber(
+      source.installment_unpaid_count ?? metricsObj?.installment_unpaid_count
+    ),
+    savings_pokok_total: savingsPokokTotal,
+    savings_wajib_total: savingsWajibTotal,
+    savings_belanja_total: savingsBelanjaTotal,
+    savings_lebaran_total: savingsLebaranTotal,
+    updated_at: updatedAtValue,
+    updatedAt: updatedAtValue,
+    savingsBreakdown: {
+      totalAll: breakdownTotalAll,
+      pokok: breakdownPokok,
+      wajib: breakdownWajib,
+      belanja: breakdownBelanja,
+      lebaran: breakdownLebaran,
+    },
+  };
+
+  if (metricsObj) {
+    normalized.metrics = metricsObj;
+  }
+  if (source.success !== undefined) {
+    normalized.success = Boolean(source.success);
+  }
+
+  return normalized;
+}
+
+/**
+ * Mengambil ringkasan metrik dashboard dari tabel singleton `dashboard_metrics` (1 Row Read).
+ */
+export async function getDashboardSummary(): Promise<DashboardSummaryResponse> {
+  const res = await apiFetch<Partial<DashboardSummaryResponse>>('/api/admin/dashboard-summary', {
+    method: 'GET',
+  });
+  return normalizeDashboardSummary(res);
+}
+
+/**
+ * Memicu sinkronisasi ulang (recalculate) tabel singleton `dashboard_metrics` khusus Admin.
+ */
+export async function syncDashboardSummary(): Promise<DashboardSummaryResponse> {
+  const res = await apiFetch<Partial<DashboardSummaryResponse>>('/api/admin/dashboard-summary', {
+    method: 'POST',
+  });
+  return normalizeDashboardSummary(res);
+}
+
 /**
  * Mengambil seluruh ringkasan KPI dashboard admin dalam satu request ke Cloudflare D1.
  */
