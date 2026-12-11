@@ -2,6 +2,7 @@ import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { buildPosSaleMetricUpdate, computeCriticalStockDelta } from '../../lib/dashboardMetrics';
+import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CheckoutItemInput {
@@ -747,6 +748,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         nowIso,
       })
     );
+
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
+    if (dirtyStmt) {
+      stmts.push(dirtyStmt);
+    }
 
     return stmts;
   };
