@@ -1,0 +1,325 @@
+import { describe, it, expect } from 'vitest';
+import {
+  getTodayWib,
+  getCurrentPeriodWib,
+  getCurrentYearWib,
+  isProductCritical,
+  computeCriticalStockDelta,
+  buildPosSaleMetricUpdate,
+  buildCriticalStockDeltaUpdate,
+  buildParkedNotesDeltaUpdate,
+  recalculateDashboardMetrics,
+  safeRecalculateDashboardMetrics,
+  formatDashboardSummaryResponse,
+  type DashboardMetricsRow,
+} from '../functions/lib/dashboardMetrics';
+
+interface RecordedQuery {
+  sql: string;
+  bindings: unknown[];
+}
+
+function createMockDb(options?: {
+  firstResolver?: (sql: string, bindings: unknown[]) => unknown;
+  throwOnPrepare?: boolean;
+}) {
+  const queries: RecordedQuery[] = [];
+  const runCalls: RecordedQuery[] = [];
+
+  const db = {
+    prepare(sql: string) {
+      if (options?.throwOnPrepare) {
+        throw new Error('Simulated D1 failure');
+      }
+
+      const entry: RecordedQuery = { sql, bindings: [] };
+      queries.push(entry);
+
+      const stmt = {
+        bind(...args: unknown[]) {
+          entry.bindings = args;
+          return stmt;
+        },
+        async first<T = unknown>(): Promise<T | null> {
+          if (options?.firstResolver) {
+            return options.firstResolver(sql, entry.bindings) as T | null;
+          }
+          return null;
+        },
+        async run() {
+          runCalls.push({ sql, bindings: [...entry.bindings] });
+          return { success: true, meta: { changes: 1 } };
+        },
+        async all() {
+          return { results: [], success: true };
+        },
+      };
+
+      return stmt;
+    },
+  };
+
+  return {
+    db: db as unknown as Parameters<typeof recalculateDashboardMetrics>[0],
+    queries,
+    runCalls,
+  };
+}
+
+describe('functions/lib/dashboardMetrics helpers', () => {
+  describe('WIB date helpers', () => {
+    it('mengonversi batas UTC malam menjadi tanggal WIB (UTC+7) yang akurat', () => {
+      // 2026-12-10T18:00:00Z = 2026-12-11 01:00:00 WIB
+      const lateUtc = new Date('2026-12-10T18:00:00.000Z');
+      expect(getTodayWib(lateUtc)).toBe('2026-12-11');
+      expect(getCurrentPeriodWib(lateUtc)).toBe('2026-12');
+      expect(getCurrentYearWib(lateUtc)).toBe(2026);
+
+      // 2026-12-10T16:59:59Z = 2026-12-10 23:59:59 WIB
+      const beforeMidnightWib = new Date('2026-12-10T16:59:59.000Z');
+      expect(getTodayWib(beforeMidnightWib)).toBe('2026-12-10');
+
+      // Pergantian tahun di WIB: 2026-12-31T17:00:00Z = 2027-01-01 00:00:00 WIB
+      const newYearWib = new Date('2026-12-31T17:00:00.000Z');
+      expect(getTodayWib(newYearWib)).toBe('2027-01-01');
+      expect(getCurrentPeriodWib(newYearWib)).toBe('2027-01');
+      expect(getCurrentYearWib(newYearWib)).toBe(2027);
+    });
+  });
+
+  describe('isProductCritical & computeCriticalStockDelta', () => {
+    it('mengabaikan produk non-aktif (is_active = 0) meskipun stok 0', () => {
+      expect(isProductCritical(0, 0, 5)).toBe(false);
+      expect(isProductCritical(false, 0, 10)).toBe(false);
+    });
+
+    it('menghormati min_stock_alert = 0 dan fallback 5 saat null/undefined', () => {
+      expect(isProductCritical(1, 0, 0)).toBe(true);
+      expect(isProductCritical(1, 1, 0)).toBe(false);
+
+      expect(isProductCritical(1, 5, null)).toBe(true);
+      expect(isProductCritical(1, 6, null)).toBe(false);
+      expect(isProductCritical(1, 5, undefined)).toBe(true);
+    });
+
+    it('menghitung delta stok kritis secara akurat saat transisi status atau stok', () => {
+      // Normal -> Kritis (+1)
+      expect(
+        computeCriticalStockDelta(
+          { isActive: 1, stock: 10, minStockAlert: 5 },
+          { isActive: 1, stock: 4, minStockAlert: 5 }
+        )
+      ).toBe(1);
+
+      // Kritis -> Normal (-1)
+      expect(
+        computeCriticalStockDelta(
+          { isActive: 1, stock: 3, minStockAlert: 5 },
+          { isActive: 1, stock: 8, minStockAlert: 5 }
+        )
+      ).toBe(-1);
+
+      // Kritis -> Non-aktif (-1)
+      expect(
+        computeCriticalStockDelta(
+          { isActive: 1, stock: 2, minStockAlert: 5 },
+          { isActive: 0, stock: 2, minStockAlert: 5 }
+        )
+      ).toBe(-1);
+
+      // Kritis -> Tetap Kritis (0)
+      expect(
+        computeCriticalStockDelta(
+          { isActive: 1, stock: 2, minStockAlert: 5 },
+          { isActive: 1, stock: 0, minStockAlert: 5 }
+        )
+      ).toBe(0);
+    });
+  });
+
+  describe('zero-scan incremental SQL builders', () => {
+    it('buildPosSaleMetricUpdate menggunakan CASE rollover, MAX(0, ...), tanpa INSERT OR REPLACE, dan delta 0 saat backdated', () => {
+      const { db, queries } = createMockDb();
+
+      buildPosSaleMetricUpdate(db, {
+        saleTotal: 150000,
+        txDateWib: '2026-12-11',
+        todayWib: '2026-12-11',
+        criticalStockDelta: 2,
+        savingsBelanjaDelta: -50000,
+        nowIso: '2026-12-11T02:00:00.000Z',
+      });
+
+      expect(queries).toHaveLength(1);
+      const sameDayQuery = queries[0];
+      expect(sameDayQuery.sql.toUpperCase()).not.toContain('INSERT OR REPLACE');
+      expect(sameDayQuery.sql).toContain('today_date = ?');
+      expect(sameDayQuery.sql).toContain('MAX(0, today_pos_revenue + ?)');
+      expect(sameDayQuery.sql).toContain('MAX(0, critical_stock_count + ?)');
+      expect(sameDayQuery.sql).toContain('MAX(0, savings_belanja_total + ?)');
+      expect(sameDayQuery.bindings).toEqual([
+        '2026-12-11',
+        150000,
+        150000,
+        '2026-12-11',
+        2,
+        -50000,
+        '2026-12-11T02:00:00.000Z',
+      ]);
+
+      // Transaksi backdated: revenue delta hari ini harus 0
+      buildPosSaleMetricUpdate(db, {
+        saleTotal: 250000,
+        txDateWib: '2026-12-10',
+        todayWib: '2026-12-11',
+        criticalStockDelta: 0,
+        savingsBelanjaDelta: 0,
+        nowIso: '2026-12-11T02:05:00.000Z',
+      });
+
+      expect(queries[1].bindings[1]).toBe(0);
+      expect(queries[1].bindings[2]).toBe(0);
+    });
+
+    it('buildCriticalStockDeltaUpdate & buildParkedNotesDeltaUpdate menjaga nilai >= 0 tanpa INSERT OR REPLACE', () => {
+      const { db, queries } = createMockDb();
+
+      buildCriticalStockDeltaUpdate(db, -3, '2026-12-11T02:00:00.000Z');
+      expect(queries[0].sql.toUpperCase()).not.toContain('INSERT OR REPLACE');
+      expect(queries[0].sql).toContain('MAX(0, critical_stock_count + ?)');
+      expect(queries[0].bindings).toEqual([-3, '2026-12-11T02:00:00.000Z']);
+
+      buildParkedNotesDeltaUpdate(db, {
+        parkedDelta: -1,
+        criticalStockDelta: -2,
+        nowIso: '2026-12-11T02:10:00.000Z',
+      });
+      expect(queries[1].sql.toUpperCase()).not.toContain('INSERT OR REPLACE');
+      expect(queries[1].sql).toContain('MAX(0, parked_notes_count + ?)');
+      expect(queries[1].sql).toContain('MAX(0, critical_stock_count + ?)');
+      expect(queries[1].bindings).toEqual([-1, -2, '2026-12-11T02:10:00.000Z']);
+    });
+  });
+
+  describe('recalculateDashboardMetrics & safeRecalculateDashboardMetrics', () => {
+    it('menjalankan agregasi SQL dengan ON CONFLICT(id) DO UPDATE dan status lunas completed/paid_off/paid', async () => {
+      const { db, queries, runCalls } = createMockDb({
+        firstResolver: (sql) => {
+          if (sql.includes('FROM anggota')) {
+            return { cnt: 150 };
+          }
+          if (sql.includes('FROM sales')) {
+            return { total_today: 1750000 };
+          }
+          if (sql.includes('active_loans_per_loan')) {
+            return { active_loans_count: 14, active_loans_balance: 84000000 };
+          }
+          if (sql.includes('paid_off_loan_dates')) {
+            return { cnt: 9 };
+          }
+          if (sql.includes('FROM products')) {
+            return { cnt: 6 };
+          }
+          if (sql.includes('FROM parked_notes')) {
+            return { cnt: 4 };
+          }
+          if (sql.includes('COUNT(DISTINCT md.member_id)')) {
+            return { cnt: 112 };
+          }
+          if (sql.includes('FROM loan_schedules ls')) {
+            return { installment_paid_count: 10, installment_unpaid_count: 4 };
+          }
+          if (sql.includes('member_deposit_buckets')) {
+            return {
+              savings_pokok_total: 15000000,
+              savings_wajib_total: 90000000,
+              savings_belanja_total: 45000000,
+              savings_lebaran_total: 25000000,
+            };
+          }
+          return null;
+        },
+      });
+
+      const result = await recalculateDashboardMetrics(db);
+
+      expect(result.id).toBe('default');
+      expect(result.today_pos_revenue).toBe(1750000);
+      expect(result.active_loans_count).toBe(14);
+      expect(result.active_loans_balance).toBe(84000000);
+      expect(result.paid_off_loans_year_count).toBe(9);
+      expect(result.critical_stock_count).toBe(6);
+      expect(result.parked_notes_count).toBe(4);
+      expect(result.wajib_paid_count).toBe(112);
+      expect(result.wajib_unpaid_count).toBe(38);
+      expect(result.installment_paid_count).toBe(10);
+      expect(result.installment_unpaid_count).toBe(4);
+      expect(result.savings_pokok_total).toBe(15000000);
+      expect(result.savings_wajib_total).toBe(90000000);
+      expect(result.savings_belanja_total).toBe(45000000);
+      expect(result.savings_lebaran_total).toBe(25000000);
+
+      const paidOffQuery = queries.find((q) => q.sql.includes('paid_off_loan_dates'));
+      expect(paidOffQuery?.sql).toContain("IN ('completed', 'paid_off', 'paid')");
+
+      expect(runCalls).toHaveLength(1);
+      expect(runCalls[0].sql).toContain('ON CONFLICT(id) DO UPDATE SET');
+      expect(runCalls[0].sql.toUpperCase()).not.toContain('INSERT OR REPLACE');
+    });
+
+    it('safeRecalculateDashboardMetrics mengembalikan null tanpa melempar error saat D1 gagal', async () => {
+      const { db } = createMockDb({ throwOnPrepare: true });
+      const res = await safeRecalculateDashboardMetrics(db);
+      expect(res).toBeNull();
+    });
+  });
+
+  describe('formatDashboardSummaryResponse', () => {
+    const baseRow: DashboardMetricsRow = {
+      id: 'default',
+      today_date: '2026-12-10',
+      today_pos_revenue: 999000,
+      active_loans_count: 10,
+      active_loans_balance: 50000000,
+      paid_off_loans_year_count: 3,
+      critical_stock_count: 2,
+      parked_notes_count: 7,
+      current_period: '2026-12',
+      current_year: 2026,
+      wajib_paid_count: 80,
+      wajib_unpaid_count: 20,
+      installment_paid_count: 6,
+      installment_unpaid_count: 4,
+      savings_pokok_total: 10000000,
+      savings_wajib_total: 50000000,
+      savings_belanja_total: 20000000,
+      savings_lebaran_total: 15000000,
+      updated_at: '2026-12-10T10:00:00.000Z',
+    };
+
+    it('mereset today_pos_revenue menjadi 0 jika today_date pada baris singleton berbeda dengan hari ini WIB', () => {
+      const nextDayWib = new Date('2026-12-11T01:00:00.000Z'); // 2026-12-11 08:00 WIB
+      const formatted = formatDashboardSummaryResponse(baseRow, nextDayWib);
+
+      expect(formatted.today_date).toBe('2026-12-11');
+      expect(formatted.today_pos_revenue).toBe(0);
+      expect(formatted.parked_notes_count).toBe(7);
+      expect(formatted.savingsBreakdown).toEqual({
+        totalAll: 95000000,
+        pokok: 10000000,
+        wajib: 50000000,
+        belanja: 20000000,
+        lebaran: 15000000,
+      });
+    });
+
+    it('mempertahankan today_pos_revenue jika today_date sama dengan hari ini WIB', () => {
+      const sameDayWib = new Date('2026-12-10T10:00:00.000Z'); // 2026-12-10 17:00 WIB
+      const formatted = formatDashboardSummaryResponse(baseRow, sameDayWib);
+
+      expect(formatted.today_date).toBe('2026-12-10');
+      expect(formatted.today_pos_revenue).toBe(999000);
+      expect(formatted.updatedAt).toBe('2026-12-10T10:00:00.000Z');
+    });
+  });
+});

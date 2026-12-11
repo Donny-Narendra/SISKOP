@@ -2,8 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getDashboardStats,
   getDashboardOverview,
+  getDashboardSummary,
+  syncDashboardSummary,
+  normalizeDashboardSummary,
   fetchDashboardMetrics,
   type DashboardOverview,
+  type DashboardSummaryResponse,
 } from './dashboardService';
 import { apiFetch } from '../lib/apiClient';
 
@@ -139,5 +143,140 @@ describe('dashboardService (Cloudflare D1 /api/dashboard)', () => {
 
     await getDashboardOverview();
     expect(apiFetch).toHaveBeenCalledWith('/api/dashboard');
+  });
+});
+
+describe('dashboardService singleton (/api/admin/dashboard-summary)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('getDashboardSummary memanggil GET /api/admin/dashboard-summary dan menormalisasi field numerik serta savingsBreakdown', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      id: 'default',
+      today_date: '2026-12-11',
+      today_pos_revenue: '2500000' as unknown as number,
+      active_loans_count: 18,
+      active_loans_balance: 95000000,
+      paid_off_loans_year_count: 5,
+      critical_stock_count: 4,
+      parked_notes_count: 3,
+      current_period: '2026-12',
+      current_year: 2026,
+      wajib_paid_count: 120,
+      wajib_unpaid_count: 30,
+      installment_paid_count: 14,
+      installment_unpaid_count: 4,
+      savings_pokok_total: 15000000,
+      savings_wajib_total: 80000000,
+      savings_belanja_total: 40000000,
+      savings_lebaran_total: 25000000,
+      updated_at: '2026-12-11T02:00:00.000Z',
+    });
+
+    const summary = await getDashboardSummary();
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/dashboard-summary', { method: 'GET' });
+    expect(summary).toEqual({
+      id: 'default',
+      today_date: '2026-12-11',
+      today_pos_revenue: 2500000,
+      active_loans_count: 18,
+      active_loans_balance: 95000000,
+      paid_off_loans_year_count: 5,
+      critical_stock_count: 4,
+      parked_notes_count: 3,
+      current_period: '2026-12',
+      current_year: 2026,
+      wajib_paid_count: 120,
+      wajib_unpaid_count: 30,
+      installment_paid_count: 14,
+      installment_unpaid_count: 4,
+      savings_pokok_total: 15000000,
+      savings_wajib_total: 80000000,
+      savings_belanja_total: 40000000,
+      savings_lebaran_total: 25000000,
+      updated_at: '2026-12-11T02:00:00.000Z',
+      updatedAt: '2026-12-11T02:00:00.000Z',
+      savingsBreakdown: {
+        totalAll: 160000000,
+        pokok: 15000000,
+        wajib: 80000000,
+        belanja: 40000000,
+        lebaran: 25000000,
+      },
+    });
+  });
+
+  it('normalizeDashboardSummary menangani payload null/undefined atau angka NaN dengan aman', () => {
+    const emptyNormalized = normalizeDashboardSummary(null);
+    expect(emptyNormalized.id).toBe('default');
+    expect(emptyNormalized.today_pos_revenue).toBe(0);
+    expect(emptyNormalized.parked_notes_count).toBe(0);
+    expect(emptyNormalized.savingsBreakdown).toEqual({
+      totalAll: 0,
+      pokok: 0,
+      wajib: 0,
+      belanja: 0,
+      lebaran: 0,
+    });
+
+    const invalidNumbers = normalizeDashboardSummary({
+      today_pos_revenue: Number.NaN,
+      parked_notes_count: 'abc' as unknown as number,
+    });
+    expect(invalidNumbers.today_pos_revenue).toBe(0);
+    expect(invalidNumbers.parked_notes_count).toBe(0);
+  });
+
+  it('syncDashboardSummary memanggil POST /api/admin/dashboard-summary dan mengembalikan ringkasan terbaru', async () => {
+    const serverPayload: Partial<DashboardSummaryResponse> = {
+      success: true,
+      id: 'default',
+      today_date: '2026-12-11',
+      today_pos_revenue: 3100000,
+      active_loans_count: 19,
+      active_loans_balance: 98000000,
+      paid_off_loans_year_count: 6,
+      critical_stock_count: 2,
+      parked_notes_count: 5,
+      current_period: '2026-12',
+      current_year: 2026,
+      wajib_paid_count: 125,
+      wajib_unpaid_count: 25,
+      installment_paid_count: 15,
+      installment_unpaid_count: 4,
+      savings_pokok_total: 15000000,
+      savings_wajib_total: 82000000,
+      savings_belanja_total: 41000000,
+      savings_lebaran_total: 25000000,
+      savingsBreakdown: {
+        totalAll: 163000000,
+        pokok: 15000000,
+        wajib: 82000000,
+        belanja: 41000000,
+        lebaran: 25000000,
+      },
+      updated_at: '2026-12-11T03:30:00.000Z',
+    };
+
+    vi.mocked(apiFetch).mockResolvedValueOnce(serverPayload);
+
+    const synced = await syncDashboardSummary();
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/dashboard-summary', { method: 'POST' });
+    expect(synced.success).toBe(true);
+    expect(synced.today_pos_revenue).toBe(3100000);
+    expect(synced.parked_notes_count).toBe(5);
+    expect(synced.savingsBreakdown.totalAll).toBe(163000000);
+    expect(synced.updated_at).toBe('2026-12-11T03:30:00.000Z');
+  });
+
+  it('getDashboardSummary dan syncDashboardSummary meneruskan error jika request gagal', async () => {
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('D1 read error'));
+    await expect(getDashboardSummary()).rejects.toThrow('D1 read error');
+
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Forbidden'));
+    await expect(syncDashboardSummary()).rejects.toThrow('Forbidden');
   });
 });
