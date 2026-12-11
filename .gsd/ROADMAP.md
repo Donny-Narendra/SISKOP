@@ -1854,18 +1854,18 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 110: Ganti Filter Cepat "Bulan Ini" di `/admin/laporan-keuangan` dengan Pilihan Bulan Tahun Fiskal Berbasis Tabel Agregat Bulanan (`fiscal_monthly_summaries`) + Cascade Recalculate
-**Status:** ⬜ Planned
+**Status:** ✅ Complete
 **Objective:** Menyempurnakan halaman Laporan Keuangan Terpadu (`/admin/laporan-keuangan`) dan backend `functions/api/reports/financial.ts` agar sangat hemat kuota baca Cloudflare D1 dengan mengganti tombol cepat "Bulan Ini" menjadi dropdown pilihan bulan tahun fiskal berjalan (Januari s/d Bulan Saat Ini) yang membaca Saldo Awal Bulan `M` langsung dari Saldo Akhir Bulan `M - 1` pada tabel agregat bulanan `fiscal_monthly_summaries` dengan mekanisme dirty-flag (`needs_recalc`) dan cascading recalculate (`K -> currentMonth`).
 **Depends on:** Phase 109
 
 **Plans:**
-- [ ] Plan 110.1: (Wave 1) Create `0012_fiscal_monthly_summaries.sql` (local D1) + Cascade Recalculate Engine (`fiscalMonthlySummary.ts`) & Unit Tests
-- [ ] Plan 110.2: (Wave 2) Integrate Monthly Summary Fast-Path in `GET /api/reports/financial` + Admin `POST /api/reports/financial/recalculate` & Tests
-- [ ] Plan 110.3: (Wave 2) Wire Dirty-Flag into POS/Retail, Cash Flow CRUD/Audit, Store Credit & Failed Debits (8 files)
-- [ ] Plan 110.4: (Wave 2) Wire Dirty-Flag into Deposits, Lebaran Cycles, Shopping Ledger, Member Migration & Orphan Sync (7 files)
-- [ ] Plan 110.5: (Wave 2) Wire Dirty-Flag into Loan Edits, Approvals, Repayments, Reverts, Imports & Settlements (6 files)
-- [ ] Plan 110.6: (Wave 2) Wire Dirty-Flag into Purchases/Stock Movements, Purchase Returns, Opname, Closings, POS Reset & System Reset (9 files)
-- [ ] Plan 110.7: (Wave 3) Replace "Bulan Ini" with Fiscal-Year Month Dropdown, Dynamic Year Preset, Vault Opening Balance Source UI & Full Verification
+- [x] Plan 110.1: (Wave 1) Create `0012_fiscal_monthly_summaries.sql` (local D1) + Cascade Recalculate Engine (`fiscalMonthlySummary.ts`) & Unit Tests
+- [x] Plan 110.2: (Wave 2) Integrate Monthly Summary Fast-Path in `GET /api/reports/financial` + Admin `POST /api/reports/financial/recalculate` & Tests
+- [x] Plan 110.3: (Wave 2) Wire Dirty-Flag into POS/Retail, Cash Flow CRUD/Audit, Store Credit & Failed Debits (8 files)
+- [x] Plan 110.4: (Wave 2) Wire Dirty-Flag into Deposits, Lebaran Cycles, Shopping Ledger, Member Migration & Orphan Sync (7 files)
+- [x] Plan 110.5: (Wave 2) Wire Dirty-Flag into Loan Edits, Approvals, Repayments, Reverts, Imports & Settlements (6 files)
+- [x] Plan 110.6: (Wave 2) Wire Dirty-Flag into Purchases/Stock Movements, Purchase Returns, Opname, Closings, POS Reset & System Reset (9 files)
+- [x] Plan 110.7: (Wave 3) Replace "Bulan Ini" with Fiscal-Year Month Dropdown, Dynamic Year Preset, Vault Opening Balance Source UI & Full Verification
 
 ---
 
