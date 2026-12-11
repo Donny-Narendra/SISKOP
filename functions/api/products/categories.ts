@@ -12,6 +12,12 @@ interface CategoryRow {
   updated_at: string;
 }
 
+function normalizeCategoryName(raw: unknown): string {
+  return typeof raw === 'string'
+    ? raw.trim().replace(/\s+/g, ' ').toUpperCase()
+    : '';
+}
+
 export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
@@ -63,21 +69,30 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (Array.isArray(body.categories)) {
     const rawItems = body.categories as unknown[];
     const deduped = new Map<string, { name: string; description: string | null }>();
+    const skipped: string[] = [];
 
     for (const item of rawItems) {
       if (typeof item === 'string') {
-        const clean = item.trim();
+        const clean = normalizeCategoryName(item);
         if (clean) {
-          deduped.set(clean.toLowerCase(), { name: clean, description: null });
+          if (deduped.has(clean)) {
+            skipped.push(clean);
+          } else {
+            deduped.set(clean, { name: clean, description: null });
+          }
         }
       } else if (item && typeof item === 'object') {
         const obj = item as Record<string, unknown>;
-        const clean = typeof obj.name === 'string' ? obj.name.trim() : '';
+        const clean = normalizeCategoryName(obj.name);
         const desc = typeof obj.description === 'string' && obj.description.trim()
           ? obj.description.trim()
           : null;
         if (clean) {
-          deduped.set(clean.toLowerCase(), { name: clean, description: desc });
+          if (deduped.has(clean)) {
+            skipped.push(clean);
+          } else {
+            deduped.set(clean, { name: clean, description: desc });
+          }
         }
       }
     }
@@ -89,18 +104,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const existingRes = await env.DB.prepare(
       'SELECT id, name, description FROM product_categories'
     ).all<{ id: string; name: string; description: string | null }>();
-    const existingByLower = new Map<string, { id: string; name: string; description: string | null }>();
+    const existingByNorm = new Map<string, { id: string; name: string; description: string | null }>();
     for (const r of existingRes.results ?? []) {
-      const lower = String(r.name || '').trim().toLowerCase();
-      if (lower) existingByLower.set(lower, r);
+      const norm = normalizeCategoryName(r.name);
+      if (norm) existingByNorm.set(norm, r);
     }
 
     const toInsert: Array<{ id: string; name: string; description: string | null }> = [];
     const statements: D1PreparedStatement[] = [];
-    const skipped: string[] = [];
 
     for (const [key, item] of deduped.entries()) {
-      const existing = existingByLower.get(key);
+      const existing = existingByNorm.get(key);
       if (existing) {
         if (
           item.description !== null &&
@@ -152,7 +166,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   // Single create mode
-  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const name = normalizeCategoryName(body.name);
   const description =
     typeof body.description === 'string' && body.description.trim()
       ? body.description.trim()
@@ -169,7 +183,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     .first<{ id: string }>();
 
   if (duplicate) {
-    return jsonResponse({ error: `Kategori "${name}" sudah terdaftar.` }, 409);
+    return jsonResponse({ error: `Kategori '${name}' sudah terdaftar.` }, 409);
   }
 
   const id = crypto.randomUUID();
@@ -222,7 +236,7 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     typeof body.id === 'string' && body.id.trim()
       ? body.id.trim()
       : (url.searchParams.get('id') || '').trim();
-  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const name = normalizeCategoryName(body.name);
   const description =
     body.description === undefined
       ? undefined
@@ -251,7 +265,7 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     .first<{ id: string }>();
 
   if (duplicate) {
-    return jsonResponse({ error: `Kategori "${name}" sudah digunakan.` }, 409);
+    return jsonResponse({ error: `Kategori '${name}' sudah terdaftar.` }, 409);
   }
 
   const nextDescription = description === undefined ? existing.description : description;

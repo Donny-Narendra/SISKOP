@@ -38,6 +38,12 @@ export async function exportCategoryTemplate() {
   window.URL.revokeObjectURL(url);
 }
 
+export function normalizeCategoryName(raw: unknown): string {
+  return typeof raw === 'string'
+    ? raw.trim().replace(/\s+/g, ' ').toUpperCase()
+    : '';
+}
+
 export interface ParseResult {
   newCategories: string[];
   duplicateCategories: string[];
@@ -57,21 +63,19 @@ export interface CategoryImportProgress {
  * 2. Parse Excel file and check duplicates
  * (Stateless upload - processes entirely in memory)
  */
-export async function parseCategoryUpload(file: File): Promise<ParseResult> {
+export async function parseCategoryUpload(
+  file: File,
+  existingCategories?: Array<{ name: string }>
+): Promise<ParseResult> {
   const buffer = await file.arrayBuffer();
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
-  
-  // Note: Since this is in browser, we don't have disk storage, thus it's inherently stateless.
-  // There is no temporary file on the server to delete (no fs.promises.unlink needed).
 
   const sheet = workbook.getWorksheet(1);
   if (!sheet) {
     throw new Error("File Excel tidak memiliki worksheet yang valid.");
   }
 
-  const rawCategoriesMap = new Map<string, string>();
-  
   // Find column index for 'nama_kategori' (case-insensitive)
   let nameColIdx = -1;
   const headerRow = sheet.getRow(1);
@@ -85,28 +89,40 @@ export async function parseCategoryUpload(file: File): Promise<ParseResult> {
     throw new Error("Header 'nama_kategori' tidak ditemukan di baris pertama.");
   }
 
+  const rawCategoriesMap = new Map<string, string>();
+  const internalDuplicates: string[] = [];
+  let totalRows = 0;
+
   sheet.eachRow((row, rowNumber) => {
     if (rowNumber > 1) { // Skip header
       const cellValue = row.getCell(nameColIdx).value;
-      if (cellValue) {
-        const val = String(cellValue).trim();
-        if (val) rawCategoriesMap.set(val.toLowerCase(), val);
+      if (cellValue !== null && cellValue !== undefined) {
+        const normalized = normalizeCategoryName(String(cellValue));
+        if (normalized) {
+          totalRows += 1;
+          if (rawCategoriesMap.has(normalized)) {
+            internalDuplicates.push(normalized);
+          } else {
+            rawCategoriesMap.set(normalized, normalized);
+          }
+        }
       }
     }
   });
 
   const categoriesFromExcel = Array.from(rawCategoriesMap.values());
-  const totalRows = categoriesFromExcel.length;
 
-  // Fetch existing to check duplicates
-  const existingRecords = await getProductCategories();
-  const existingNames = new Set(existingRecords.map(c => c.name.toLowerCase()));
+  // Use already-loaded categories when available to avoid an extra D1 read
+  const existingRecords = existingCategories ?? (await getProductCategories());
+  const existingNames = new Set(
+    existingRecords.map((c) => normalizeCategoryName(c.name)).filter(Boolean)
+  );
 
   const newCategories: string[] = [];
-  const duplicateCategories: string[] = [];
+  const duplicateCategories: string[] = [...internalDuplicates];
 
   for (const cat of categoriesFromExcel) {
-    if (existingNames.has(cat.toLowerCase())) {
+    if (existingNames.has(cat)) {
       duplicateCategories.push(cat);
     } else {
       newCategories.push(cat);
@@ -116,8 +132,13 @@ export async function parseCategoryUpload(file: File): Promise<ParseResult> {
   return {
     newCategories,
     duplicateCategories,
-    totalRows
+    totalRows,
   };
+}
+
+export interface BatchInsertCategoriesResult {
+  inserted: number;
+  skipped: number;
 }
 
 /**
@@ -126,23 +147,29 @@ export async function parseCategoryUpload(file: File): Promise<ParseResult> {
 export async function batchInsertCategories(
   categories: string[],
   onProgress?: (progress: CategoryImportProgress) => void
-) {
-  if (!Array.isArray(categories) || categories.length === 0) return;
+): Promise<BatchInsertCategoriesResult> {
+  if (!Array.isArray(categories) || categories.length === 0) {
+    return { inserted: 0, skipped: 0 };
+  }
 
   const deduped = new Map<string, string>();
   for (const raw of categories) {
-    const clean = String(raw ?? '').trim();
+    const clean = normalizeCategoryName(raw);
     if (clean) {
-      deduped.set(clean.toLowerCase(), clean);
+      deduped.set(clean, clean);
     }
   }
 
   const uniqueCategories = Array.from(deduped.values());
   const totalCount = uniqueCategories.length;
-  if (totalCount === 0) return;
+  if (totalCount === 0) {
+    return { inserted: 0, skipped: 0 };
+  }
 
   const totalBatches = Math.ceil(totalCount / CATEGORY_IMPORT_CHUNK_SIZE);
   let processedCount = 0;
+  let totalInserted = 0;
+  let totalSkipped = 0;
 
   onProgress?.({
     currentBatch: 1,
@@ -158,10 +185,13 @@ export async function batchInsertCategories(
       (i + 1) * CATEGORY_IMPORT_CHUNK_SIZE
     );
 
-    await apiFetch('/api/products/categories', {
+    const res = await apiFetch<{ inserted?: number; skipped?: string[] }>('/api/products/categories', {
       method: 'POST',
       body: JSON.stringify({ categories: chunk }),
     });
+
+    totalInserted += Number(res?.inserted ?? 0);
+    totalSkipped += Array.isArray(res?.skipped) ? res.skipped.length : 0;
 
     processedCount = Math.min(processedCount + chunk.length, totalCount);
     onProgress?.({
@@ -171,4 +201,9 @@ export async function batchInsertCategories(
       totalCount,
     });
   }
+
+  return {
+    inserted: totalInserted,
+    skipped: totalSkipped,
+  };
 }

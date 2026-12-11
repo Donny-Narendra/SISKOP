@@ -108,6 +108,7 @@ export async function fetchProductsPage(params: {
   page: number;
   limit: number;
   search?: string;
+  categoryId?: string;
   sortField?: string;
   sortDirection?: 'asc' | 'desc';
   missingBuyPrice?: boolean;
@@ -117,6 +118,9 @@ export async function fetchProductsPage(params: {
   qs.set('limit', String(Math.max(1, params.limit)));
   if (params.search && params.search.trim()) {
     qs.set('search', params.search.trim());
+  }
+  if (params.categoryId && params.categoryId.trim() && params.categoryId !== 'all') {
+    qs.set('category_id', params.categoryId.trim());
   }
   if (params.sortField) {
     qs.set('sort_by', params.sortField);

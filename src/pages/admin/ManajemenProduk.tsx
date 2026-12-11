@@ -1,4 +1,6 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react';
+import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { Produk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
 import {
@@ -15,6 +17,9 @@ import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenProduk() {
   const { showToast, showConfirm } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeCategoryFilter = (searchParams.get('category_id') || '').trim();
+  const activeCategoryNameParam = (searchParams.get('category_name') || '').trim();
   const [products, setProducts] = useState<Produk[]>([]);
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [loading, setLoading] = useState(true);
@@ -77,9 +82,23 @@ export default function ManajemenProduk() {
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
+  const activeCategoryLabel = useMemo(() => {
+    if (!activeCategoryFilter) return '';
+    const matched = categories.find((c) => c.id === activeCategoryFilter);
+    return matched?.name || activeCategoryNameParam || activeCategoryFilter;
+  }, [activeCategoryFilter, activeCategoryNameParam, categories]);
+
+  const clearCategoryFilter = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('category_id');
+    next.delete('category_name');
+    setSearchParams(next, { replace: true });
+    setCurrentPage(1);
+  };
+
   useEffect(() => {
     setCurrentPage(1);
-  }, [sortField, sortDirection]);
+  }, [sortField, sortDirection, activeCategoryFilter]);
 
   useEffect(() => {
     getProductCategories()
@@ -94,6 +113,7 @@ export default function ManajemenProduk() {
         page: currentPage,
         limit: itemsPerPage,
         search: debouncedSearchQuery,
+        categoryId: activeCategoryFilter || undefined,
         sortField,
         sortDirection,
         missingBuyPrice: missingBuyPriceOnly,
@@ -107,7 +127,7 @@ export default function ManajemenProduk() {
     } finally {
       setLoading(false);
     }
-  }, [currentPage, itemsPerPage, debouncedSearchQuery, sortField, sortDirection, missingBuyPriceOnly]);
+  }, [currentPage, itemsPerPage, debouncedSearchQuery, activeCategoryFilter, sortField, sortDirection, missingBuyPriceOnly]);
 
   useEffect(() => {
     void fetchProducts();
@@ -510,7 +530,23 @@ export default function ManajemenProduk() {
             />
           </div>
 
-          {(missingBuyPriceCount > 0 || missingBuyPriceOnly) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {activeCategoryFilter && (
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-label-md font-semibold">
+                <span>Kategori: {activeCategoryLabel}</span>
+                <button
+                  type="button"
+                  onClick={clearCategoryFilter}
+                  className="p-0.5 rounded-full hover:bg-indigo-200/70 transition-colors"
+                  aria-label="Reset filter kategori"
+                  title="Reset filter kategori"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {(missingBuyPriceCount > 0 || missingBuyPriceOnly) && (
             <button
               type="button"
               onClick={() => {
@@ -527,7 +563,8 @@ export default function ManajemenProduk() {
               <span className="material-symbols-outlined text-[18px]">price_check</span>
               Perlu Cek Modal ({missingBuyPriceCount.toLocaleString('id-ID')})
             </button>
-          )}
+            )}
+          </div>
         </div>
 
         <div className="bg-surface rounded-2xl shadow-sm border border-outline-variant overflow-hidden">

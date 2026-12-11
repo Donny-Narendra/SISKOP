@@ -1,18 +1,23 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Search, X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { ProductCategory, getProductCategories, addProductCategory, updateProductCategory, deleteProductCategory } from '../../services/koperasiService';
 import CategoryImportModal from '../../components/categories/CategoryImportModal';
-import { exportCategoryTemplate, parseCategoryUpload, batchInsertCategories, CategoryImportProgress, ParseResult } from '../../services/categoryExcelService';
+import { exportCategoryTemplate, parseCategoryUpload, batchInsertCategories, normalizeCategoryName, CategoryImportProgress, ParseResult } from '../../services/categoryExcelService';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenKategori() {
+  const navigate = useNavigate();
   const { showToast, showConfirm } = useFeedback();
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [loading, setLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<ProductCategory | null>(null);
   const [name, setName] = useState('');
+  const [formError, setFormError] = useState('');
 
   // Import states
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -43,31 +48,53 @@ export default function ManajemenKategori() {
   const openAddModal = () => {
     setEditingCategory(null);
     setName('');
+    setFormError('');
     setIsModalOpen(true);
   };
 
   const openEditModal = (cat: ProductCategory) => {
     setEditingCategory(cat);
     setName(cat.name);
+    setFormError('');
     setIsModalOpen(true);
   };
 
+  const normalizedModalName = normalizeCategoryName(name);
+  const duplicateModalCategory = useMemo(() => {
+    if (!normalizedModalName) return false;
+    return categories.some(
+      (c) =>
+        normalizeCategoryName(c.name) === normalizedModalName &&
+        c.id !== editingCategory?.id
+    );
+  }, [categories, normalizedModalName, editingCategory]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!normalizedModalName) {
+      setFormError('Nama kategori wajib diisi.');
+      return;
+    }
+    if (duplicateModalCategory) {
+      setFormError(`Kategori '${normalizedModalName}' sudah terdaftar.`);
+      return;
+    }
 
     try {
+      setFormError('');
       if (editingCategory) {
-        await updateProductCategory(editingCategory.id, name);
+        await updateProductCategory(editingCategory.id, normalizedModalName);
         showToast('Kategori berhasil diperbarui', 'success');
       } else {
-        await addProductCategory(name);
+        await addProductCategory(normalizedModalName);
         showToast('Kategori baru berhasil ditambahkan', 'success');
       }
       setIsModalOpen(false);
       fetchCategories();
     } catch (error: any) {
-      showToast(error.message || 'Gagal menyimpan kategori', 'error');
+      const msg = error.message || 'Gagal menyimpan kategori';
+      setFormError(msg);
+      showToast(msg, 'error');
     }
   };
 
@@ -94,7 +121,7 @@ export default function ManajemenKategori() {
     if (!file) return;
 
     try {
-      const result = await parseCategoryUpload(file);
+      const result = await parseCategoryUpload(file, categories);
       setParseResult(result);
       setIsImportModalOpen(true);
     } catch (error: any) {
@@ -112,7 +139,7 @@ export default function ManajemenKategori() {
     setIsImporting(true);
     setImportProgress(null);
     try {
-      await batchInsertCategories(parseResult.newCategories, (progress) => {
+      const result = await batchInsertCategories(parseResult.newCategories, (progress) => {
         setImportProgress(progress);
       });
       try {
@@ -120,9 +147,18 @@ export default function ManajemenKategori() {
       } catch {
         // ignore storage errors
       }
+      const insertedCount = result.inserted;
+      const skippedCount = parseResult.duplicateCategories.length + result.skipped;
       setIsImportModalOpen(false);
       fetchCategories();
-      showToast('Berhasil mengimpor kategori baru!', 'success');
+      if (skippedCount > 0) {
+        showToast(
+          `Berhasil mengimpor ${insertedCount} kategori baru • ${skippedCount} kategori dilewati karena sudah terdaftar`,
+          'success'
+        );
+      } else {
+        showToast(`Berhasil mengimpor ${insertedCount} kategori baru!`, 'success');
+      }
     } catch (error: any) {
       showToast(error.message || 'Gagal mengimpor kategori', 'error');
     } finally {
@@ -131,8 +167,17 @@ export default function ManajemenKategori() {
     }
   };
 
-  const totalPages = Math.ceil(categories.length / itemsPerPage);
-  const paginatedCategories = categories.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const filteredCategories = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return categories;
+    return categories.filter((c) => c.name.toLowerCase().includes(q));
+  }, [categories, searchQuery]);
+
+  const totalPages = Math.ceil(filteredCategories.length / itemsPerPage);
+  const paginatedCategories = filteredCategories.slice(
+    (currentPage - 1) * itemsPerPage,
+    currentPage * itemsPerPage
+  );
 
   return (
     <AdminLayout>
@@ -174,6 +219,38 @@ export default function ManajemenKategori() {
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center justify-between gap-3 max-w-4xl">
+          <div className="flex items-center gap-2 bg-surface px-4 py-2 rounded-xl border border-outline-variant max-w-md flex-1 min-w-[240px]">
+            <Search className="w-4 h-4 text-on-surface-variant shrink-0" />
+            <input
+              type="text"
+              placeholder="Cari nama kategori..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="bg-transparent border-none outline-none flex-1 text-body-md text-on-surface"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setCurrentPage(1);
+                }}
+                className="text-on-surface-variant hover:text-on-surface p-0.5 rounded-full transition-colors"
+                aria-label="Kosongkan pencarian kategori"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+          <span className="text-body-sm text-on-surface-variant">
+            Menampilkan {filteredCategories.length} dari {categories.length} kategori
+          </span>
+        </div>
+
         <div className="bg-surface rounded-2xl shadow-sm border border-outline-variant overflow-hidden max-w-4xl">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -181,23 +258,44 @@ export default function ManajemenKategori() {
                 <tr className="bg-surface-container-lowest border-b border-outline-variant text-label-md text-on-surface-variant">
                   <th className="p-4 font-label-md w-16 text-center">No</th>
                   <th className="p-4 font-label-md">Nama Kategori</th>
+                  <th className="p-4 font-label-md text-center w-40">Jumlah Produk</th>
                   <th className="p-4 font-label-md text-center w-32">Aksi</th>
                 </tr>
               </thead>
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={3} className="p-8 text-center text-on-surface-variant">Memuat data kategori...</td>
+                    <td colSpan={4} className="p-8 text-center text-on-surface-variant">Memuat data kategori...</td>
                   </tr>
                 ) : categories.length === 0 ? (
                   <tr>
-                    <td colSpan={3} className="p-8 text-center text-on-surface-variant">Belum ada kategori yang terdaftar.</td>
+                    <td colSpan={4} className="p-8 text-center text-on-surface-variant">Belum ada kategori yang terdaftar.</td>
+                  </tr>
+                ) : filteredCategories.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="p-8 text-center text-on-surface-variant">
+                      Kategori tidak ditemukan untuk pencarian "{searchQuery}".
+                    </td>
                   </tr>
                 ) : (
                   paginatedCategories.map((cat, index) => (
                     <tr key={cat.id} className="border-b border-outline-variant/50 hover:bg-surface-container-lowest/50 transition-colors">
                       <td className="p-4 text-body-md text-on-surface text-center">{(currentPage - 1) * itemsPerPage + index + 1}</td>
                       <td className="p-4 text-title-sm font-medium text-on-surface">{cat.name}</td>
+                      <td className="p-4 text-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate(
+                              `/admin/produk?category_id=${encodeURIComponent(cat.id)}&category_name=${encodeURIComponent(cat.name)}`
+                            )
+                          }
+                          title={`Klik untuk melihat daftar produk pada kategori ${cat.name}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
+                        >
+                          <span>{Number(cat.product_count ?? 0)} produk</span>
+                        </button>
+                      </td>
                       <td className="p-4 flex items-center justify-center gap-2">
                         <button 
                           onClick={() => openEditModal(cat)}
@@ -225,8 +323,8 @@ export default function ManajemenKategori() {
           <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-outline-variant">
             <div className="flex items-center gap-2 text-on-surface-variant">
               <span>
-                Menampilkan {categories.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
-                {Math.min(currentPage * itemsPerPage, categories.length)} dari {categories.length} kategori
+                Menampilkan {filteredCategories.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
+                {Math.min(currentPage * itemsPerPage, filteredCategories.length)} dari {filteredCategories.length} kategori
               </span>
               <select 
                 value={itemsPerPage}
@@ -281,11 +379,28 @@ export default function ManajemenKategori() {
                 <input 
                   type="text" 
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none transition-all"
-                  placeholder="Mis. Sembako, Minuman..."
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                  onBlur={() => {
+                    if (normalizedModalName) {
+                      setName(normalizedModalName);
+                    }
+                  }}
+                  className={`px-4 py-2 bg-surface-container-lowest border rounded-lg text-body-md focus:ring-1 outline-none transition-all uppercase ${
+                    duplicateModalCategory || formError
+                      ? 'border-error focus:border-error focus:ring-error'
+                      : 'border-outline focus:border-primary focus:ring-primary'
+                  }`}
+                  placeholder="Mis. SEMBAKO, MINUMAN..."
                   required
                 />
+                {(duplicateModalCategory || formError) && (
+                  <p className="text-label-sm text-error">
+                    {formError || `Kategori '${normalizedModalName}' sudah terdaftar.`}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2">
@@ -298,7 +413,8 @@ export default function ManajemenKategori() {
                 </button>
                 <button 
                   type="submit"
-                  className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-lg shadow hover:bg-primary/90 transition-colors"
+                  disabled={duplicateModalCategory || !normalizedModalName}
+                  className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-lg shadow hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Simpan
                 </button>
