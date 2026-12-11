@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { generateDeterministicAutoSku } from '../utils/autoSku';
+import { type MarkedImportRow } from '../utils/markedExcelAnalysisExporter';
 import { getProductCategories, ProductCategory } from './koperasiService';
 import {
   fetchAllProductsPaged,
@@ -108,6 +109,17 @@ export interface ParsedProduct {
   isAutoSku?: boolean;
 }
 
+export type ProductAnalysisExcelRow = {
+  sku: string;
+  nama_produk: string;
+  kategori: string;
+  satuan: string;
+  harga_beli: number;
+  harga_jual: number;
+  stok_awal: number;
+  min_stok_alert: number;
+};
+
 export interface ProductParseResult {
   newProducts: ParsedProduct[];
   updatedProducts: ParsedProduct[];
@@ -115,6 +127,14 @@ export interface ProductParseResult {
   unmatchedCategories?: string[];
   totalRows: number;
   autoSkuCount?: number;
+  totalRawRows?: number;
+  skippedRows?: number;
+  duplicateMergedCount?: number;
+  analyzedRows?: Array<MarkedImportRow<ProductAnalysisExcelRow>>;
+}
+
+function isCellBlank(val: unknown): boolean {
+  return val === null || val === undefined || String(val).trim() === '';
 }
 
 /**
@@ -161,6 +181,7 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
   const usedSkus = new Set<string>();
 
   interface ExtractedSheetRow {
+    excelRowNumber: number;
     sku: string;
     name: string;
     rawCategory: string;
@@ -172,8 +193,10 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
   }
 
   const extractedRows: ExtractedSheetRow[] = [];
+  const analyzedRows: Array<MarkedImportRow<ProductAnalysisExcelRow>> = [];
+  let skippedRows = 0;
 
-  // Pass 1: Baca seluruh baris valid (nama_produk terisi) & kumpulkan SKU eksplisit
+  // Pass 1: Baca seluruh baris data (rowNumber > 1), catat baris kosong/nama kosong & kumpulkan SKU eksplisit
   sheet.eachRow((row, rowNumber) => {
     if (rowNumber > 1) { // Skip header
       // Read cell values carefully to handle formulas, rich text, or hyperlinks
@@ -196,36 +219,98 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
         return val;
       };
 
-      const rawName = getVal('nama_produk');
-      const name = rawName !== null && rawName !== undefined ? String(rawName).trim() : '';
-      if (!name) return; // Lewati baris kosong tanpa nama_produk
+      const rawSkuVal = getVal('sku');
+      const rawNameVal = getVal('nama_produk');
+      const rawCategoryVal = getVal('kategori') ?? getVal('category');
+      const rawUnitVal = getVal('satuan');
+      const rawBuyVal = getVal('harga_beli');
+      const rawSellVal = getVal('harga_jual');
+      const rawStockVal = getVal('stok_awal');
+      const rawMinAlertVal = getVal('min_stok_alert');
 
-      const rawSku = getVal('sku');
-      const sku = rawSku !== null && rawSku !== undefined ? String(rawSku).trim() : '';
+      const allBlank =
+        isCellBlank(rawSkuVal) &&
+        isCellBlank(rawNameVal) &&
+        isCellBlank(rawCategoryVal) &&
+        isCellBlank(rawUnitVal) &&
+        isCellBlank(rawBuyVal) &&
+        isCellBlank(rawSellVal) &&
+        isCellBlank(rawStockVal) &&
+        isCellBlank(rawMinAlertVal);
+
+      const sku = !isCellBlank(rawSkuVal) ? String(rawSkuVal).trim() : '';
+      const name = !isCellBlank(rawNameVal) ? String(rawNameVal).trim() : '';
+      const rawCategory = !isCellBlank(rawCategoryVal) ? String(rawCategoryVal).trim() : '';
+      const unit = !isCellBlank(rawUnitVal) ? String(rawUnitVal).trim() : 'pcs';
+      const buy_price = Math.min(Math.max(0, Number(rawBuyVal) || 0), 100000000);
+      const sell_price = Math.min(Math.max(0, Number(rawSellVal) || 0), 100000000);
+      const stock = Math.min(Math.max(0, Math.round(Number(rawStockVal) || 0)), 100000);
+      const min_stock_alert = Math.min(Math.max(0, Math.round(Number(rawMinAlertVal) || 5)), 100000);
+
+      if (allBlank) {
+        skippedRows += 1;
+        analyzedRows.push({
+          excelRowNumber: rowNumber,
+          data: {
+            sku: '',
+            nama_produk: '',
+            kategori: '',
+            satuan: '',
+            harga_beli: 0,
+            harga_jual: 0,
+            stok_awal: 0,
+            min_stok_alert: 0,
+          },
+          status: 'SKIPPED',
+          reasonCode: 'EMPTY_ROW',
+          reasonLabel: 'Baris kosong tanpa data',
+        });
+        return;
+      }
+
+      if (!name) {
+        skippedRows += 1;
+        analyzedRows.push({
+          excelRowNumber: rowNumber,
+          data: {
+            sku,
+            nama_produk: '',
+            kategori: rawCategory,
+            satuan: !isCellBlank(rawUnitVal) ? String(rawUnitVal).trim() : '',
+            harga_beli: buy_price,
+            harga_jual: sell_price,
+            stok_awal: stock,
+            min_stok_alert: min_stock_alert,
+          },
+          status: 'SKIPPED',
+          reasonCode: 'EMPTY_NAME',
+          reasonLabel: 'Kolom nama_produk kosong',
+        });
+        return;
+      }
+
       if (sku) {
         usedSkus.add(sku.toUpperCase());
       }
 
-      const rawCategoryVal = getVal('kategori') ?? getVal('category');
-      const rawCategory =
-        rawCategoryVal !== null && rawCategoryVal !== undefined
-          ? String(rawCategoryVal).trim()
-          : '';
-
       extractedRows.push({
+        excelRowNumber: rowNumber,
         sku,
         name,
         rawCategory,
-        unit: String(getVal('satuan') || 'pcs').trim() || 'pcs',
-        buy_price: Math.min(Math.max(0, Number(getVal('harga_beli')) || 0), 100000000),
-        sell_price: Math.min(Math.max(0, Number(getVal('harga_jual')) || 0), 100000000),
-        stock: Math.min(Math.max(0, Math.round(Number(getVal('stok_awal')) || 0)), 100000),
-        min_stock_alert: Math.min(Math.max(0, Math.round(Number(getVal('min_stok_alert')) || 5)), 100000),
+        unit: unit || 'pcs',
+        buy_price,
+        sell_price,
+        stock,
+        min_stock_alert,
       });
     }
   });
 
-  // Pass 2: Bangun daftar produk, auto-generate SKU deterministik unik bila kolom sku kosong
+  // Pass 2: Bangun daftar produk, auto-generate SKU deterministik unik bila kolom sku kosong, dan tandai duplikat
+  const latestIndexBySkuKey = new Map<string, number>();
+  let duplicateMergedCount = 0;
+
   for (const item of extractedRows) {
     let sku = item.sku;
     let isAutoSku = false;
@@ -242,7 +327,53 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
       }
     }
 
-    rawProductsMap.set(sku.toLowerCase(), {
+    const skuKey = sku.toLowerCase();
+    const prevIdx = latestIndexBySkuKey.get(skuKey);
+    if (prevIdx !== undefined) {
+      analyzedRows[prevIdx] = {
+        ...analyzedRows[prevIdx],
+        status: 'MERGED_DUPLICATE',
+        reasonCode: 'MERGED_DUPLICATE_SKU',
+        reasonLabel: 'SKU duplikat di file Excel — ditimpa baris yang lebih bawah',
+      };
+      duplicateMergedCount += 1;
+    }
+
+    const notes: string[] = [];
+    if (isAutoSku) {
+      notes.push(`SKU otomatis (${sku})`);
+    }
+    if (item.rawCategory && !matchedCategory) {
+      notes.push('Kategori tidak terdaftar (dilewati)');
+    }
+
+    const reasonCode = isAutoSku
+      ? 'AUTO_SKU'
+      : item.rawCategory && !matchedCategory
+        ? 'UNMATCHED_CATEGORY'
+        : 'VALID';
+    const reasonLabel = notes.length > 0 ? notes.join('; ') : 'Siap impor';
+
+    const nextIdx = analyzedRows.length;
+    analyzedRows.push({
+      excelRowNumber: item.excelRowNumber,
+      data: {
+        sku,
+        nama_produk: item.name,
+        kategori: item.rawCategory,
+        satuan: item.unit,
+        harga_beli: item.buy_price,
+        harga_jual: item.sell_price,
+        stok_awal: item.stock,
+        min_stok_alert: item.min_stock_alert,
+      },
+      status: 'VALID',
+      reasonCode,
+      reasonLabel,
+    });
+    latestIndexBySkuKey.set(skuKey, nextIdx);
+
+    rawProductsMap.set(skuKey, {
       sku,
       name: item.name,
       category_id: matchedCategory ? matchedCategory.id : undefined,
@@ -256,6 +387,8 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
       isAutoSku,
     });
   }
+
+  analyzedRows.sort((a, b) => a.excelRowNumber - b.excelRowNumber);
 
   const rawProducts = Array.from(rawProductsMap.values());
   const autoSkuCount = rawProducts.filter((p) => p.isAutoSku).length;
@@ -280,6 +413,10 @@ export async function parseProductUpload(file: File): Promise<ProductParseResult
     unmatchedCategories: Array.from(unmatchedCategorySet),
     totalRows: rawProducts.length,
     autoSkuCount,
+    totalRawRows: analyzedRows.length,
+    skippedRows,
+    duplicateMergedCount,
+    analyzedRows,
   };
 }
 

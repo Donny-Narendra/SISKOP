@@ -277,6 +277,74 @@ describe('productExcelService', () => {
       expect(explicitItem?.sku).toBe(expectedBaseSku);
       expect(autoItem?.sku).toBe(`${expectedBaseSku}-2`);
     });
+
+    it('should track analyzedRows with SKIPPED (EMPTY_ROW & EMPTY_NAME), MERGED_DUPLICATE, and VALID statuses matching totalRawRows accounting', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/products') return { products: [] };
+        if (url === '/api/products/categories') {
+          return { categories: [{ id: 'cat-1', name: 'Sembako' }] };
+        }
+        return {};
+      });
+
+      const headers = ['sku', 'nama_produk', 'kategori', 'satuan', 'harga_beli', 'harga_jual', 'stok_awal', 'min_stok_alert'];
+      const rows = [
+        ['', '', '', '', '', '', '', ''], // row 2: completely blank -> EMPTY_ROW (SKIPPED)
+        ['SKU-NO-NAME', '', 'Sembako', 'pcs', 1000, 1500, 10, 2], // row 3: missing nama_produk -> EMPTY_NAME (SKIPPED)
+        ['SKU-DUP', 'Produk Lama', 'Sembako', 'pcs', 2000, 3000, 5, 1], // row 4: superseded duplicate -> MERGED_DUPLICATE
+        ['', 'Kopi Instan', 'KategoriAsing', 'sachet', 1200, 2000, 20, 5], // row 5: auto SKU + unmatched category -> VALID
+        ['SKU-DUP', 'Produk Baru Menang', 'Sembako', 'pcs', 2500, 3500, 15, 3], // row 6: winning duplicate -> VALID
+      ];
+
+      const file = await createMockExcelFile(headers, rows);
+      const result = await parseProductUpload(file);
+
+      expect(result.totalRows).toBe(2);
+      expect(result.totalRawRows).toBe(5);
+      expect(result.skippedRows).toBe(2);
+      expect(result.duplicateMergedCount).toBe(1);
+      expect(result.unmatchedCategories).toEqual(['KategoriAsing']);
+
+      const analyzed = result.analyzedRows ?? [];
+      expect(analyzed).toHaveLength(5);
+      expect(analyzed.map((r) => r.excelRowNumber)).toEqual([2, 3, 4, 5, 6]);
+
+      expect(analyzed[0]).toMatchObject({
+        excelRowNumber: 2,
+        status: 'SKIPPED',
+        reasonCode: 'EMPTY_ROW',
+      });
+      expect(analyzed[1]).toMatchObject({
+        excelRowNumber: 3,
+        status: 'SKIPPED',
+        reasonCode: 'EMPTY_NAME',
+        reasonLabel: 'Kolom nama_produk kosong',
+      });
+      expect(analyzed[2]).toMatchObject({
+        excelRowNumber: 4,
+        status: 'MERGED_DUPLICATE',
+        reasonCode: 'MERGED_DUPLICATE_SKU',
+      });
+      expect(analyzed[3].status).toBe('VALID');
+      expect(analyzed[3].data.sku).toMatch(/^AUTO-KOPIINSTAN-[0-9A-F]{4}$/);
+      expect(analyzed[3].reasonLabel).toContain('SKU otomatis');
+      expect(analyzed[3].reasonLabel).toContain('Kategori tidak terdaftar (dilewati)');
+
+      expect(analyzed[4]).toMatchObject({
+        excelRowNumber: 6,
+        status: 'VALID',
+        data: {
+          sku: 'SKU-DUP',
+          nama_produk: 'Produk Baru Menang',
+        },
+      });
+
+      const validCount = analyzed.filter((r) => r.status === 'VALID').length;
+      expect(validCount).toBe(result.totalRows);
+      expect(result.totalRawRows).toBe(
+        validCount + (result.skippedRows ?? 0) + (result.duplicateMergedCount ?? 0)
+      );
+    });
   });
 
   describe('importProductsFromExcel auto-SKU fallback', () => {

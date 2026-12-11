@@ -13,6 +13,7 @@ import {
 } from '../../services/productService';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts, ProductParseResult } from '../../services/productExcelService';
+import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenProduk() {
@@ -51,6 +52,7 @@ export default function ManajemenProduk() {
   const [parseResult, setParseResult] = useState<ProductParseResult | null>(null);
   const [previewFilter, setPreviewFilter] = useState<'auto' | 'all'>('auto');
   const [isImporting, setIsImporting] = useState(false);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState(false);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [isSettingBulkStock, setIsSettingBulkStock] = useState(false);
 
@@ -295,6 +297,32 @@ export default function ManajemenProduk() {
 
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+  };
+
+  const handleExportMarkedAnalysis = async () => {
+    if (!parseResult?.analyzedRows?.length) return;
+    setIsExportingAnalysis(true);
+    try {
+      const baseName = selectedImportFileName.replace(/\.[^.]+$/, '') || 'produk';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Import_Produk_${baseName}.xlsx`,
+        columns: [
+          { key: 'sku', header: 'sku', width: 22, isText: true },
+          { key: 'nama_produk', header: 'nama_produk', width: 36 },
+          { key: 'kategori', header: 'kategori', width: 22 },
+          { key: 'satuan', header: 'satuan', width: 14 },
+          { key: 'harga_beli', header: 'harga_beli', width: 16, numFmt: '#,##0' },
+          { key: 'harga_jual', header: 'harga_jual', width: 16, numFmt: '#,##0' },
+          { key: 'stok_awal', header: 'stok_awal', width: 14, numFmt: '#,##0' },
+          { key: 'min_stok_alert', header: 'min_stok_alert', width: 16, numFmt: '#,##0' },
+        ],
+        rows: parseResult.analyzedRows,
+      });
+    } catch (error: any) {
+      showToast(error?.message || 'Gagal mengekspor Excel bertanda', 'error');
+    } finally {
+      setIsExportingAnalysis(false);
     }
   };
 
@@ -1140,6 +1168,12 @@ export default function ManajemenProduk() {
 
                 {selectedImportFileName && parseResult && (() => {
                   const readyCount = parseResult.newProducts.length + parseResult.updatedProducts.length;
+                  const totalRawRows = parseResult.totalRawRows ?? parseResult.totalRows;
+                  const skippedRows = parseResult.skippedRows ?? 0;
+                  const duplicateMergedCount = parseResult.duplicateMergedCount ?? 0;
+                  const unmatchedCategoriesCount = parseResult.unmatchedCategories?.length ?? 0;
+                  const hasDiscrepancies =
+                    skippedRows > 0 || duplicateMergedCount > 0 || unmatchedCategoriesCount > 0;
                   const autoSkuCount = parseResult.autoSkuCount ?? 0;
                   const allParsedProducts = [...parseResult.newProducts, ...parseResult.updatedProducts];
                   const filteredPreview =
@@ -1153,7 +1187,7 @@ export default function ManajemenProduk() {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-medium text-on-surface truncate">{selectedImportFileName}</span>
                         <span className="font-semibold text-primary shrink-0">
-                          {readyCount.toLocaleString('id-ID')} / {parseResult.totalRows.toLocaleString('id-ID')} baris siap impor
+                          {readyCount.toLocaleString('id-ID')} / {totalRawRows.toLocaleString('id-ID')} baris siap impor
                           {autoSkuCount > 0 && (
                             <span className="text-indigo-700 font-medium">
                               {' '}• {autoSkuCount.toLocaleString('id-ID')} SKU dibuat otomatis
@@ -1161,19 +1195,60 @@ export default function ManajemenProduk() {
                           )}
                         </span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-4 text-on-surface-variant">
-                        <span>Produk Baru: <strong className="text-primary">{parseResult.newProducts.length.toLocaleString('id-ID')}</strong></span>
-                        <span>Produk Lama (Update): <strong className="text-secondary">{parseResult.updatedProducts.length.toLocaleString('id-ID')}</strong></span>
-                        {autoSkuCount > 0 && (
-                          <span className="inline-flex items-center gap-1 text-indigo-700">
-                            SKU Otomatis: <strong>{autoSkuCount.toLocaleString('id-ID')}</strong>
-                          </span>
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-on-surface-variant">
+                        <div className="flex flex-wrap items-center gap-4">
+                          <span>Produk Baru: <strong className="text-primary">{parseResult.newProducts.length.toLocaleString('id-ID')}</strong></span>
+                          <span>Produk Lama (Update): <strong className="text-secondary">{parseResult.updatedProducts.length.toLocaleString('id-ID')}</strong></span>
+                          {autoSkuCount > 0 && (
+                            <span className="inline-flex items-center gap-1 text-indigo-700">
+                              SKU Otomatis: <strong>{autoSkuCount.toLocaleString('id-ID')}</strong>
+                            </span>
+                          )}
+                        </div>
+                        {(parseResult.analyzedRows?.length ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleExportMarkedAnalysis}
+                            disabled={isExportingAnalysis || isImporting}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
+                              hasDiscrepancies
+                                ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                                : 'bg-surface-container-low border-outline-variant text-on-surface hover:bg-surface-container'
+                            }`}
+                          >
+                            <span className="material-symbols-outlined text-[16px]">
+                              {isExportingAnalysis ? 'refresh' : 'download'}
+                            </span>
+                            Export Excel Bertanda (.xlsx)
+                          </button>
                         )}
                       </div>
-                      {(parseResult.unmatchedCategories?.length ?? 0) > 0 && (
-                        <div className="bg-amber-50 border border-amber-300 rounded-md p-2 text-amber-900 text-xs">
-                          <span className="font-medium">{parseResult.unmatchedCategories!.length} kategori belum terdaftar (dilewati):</span>{' '}
-                          {parseResult.unmatchedCategories!.join(', ')}
+                      {hasDiscrepancies && (
+                        <div className="bg-amber-50 border border-amber-300 rounded-md p-2.5 text-amber-900 text-xs flex flex-col gap-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold">Analisa Selisih Data:</span>
+                            {skippedRows > 0 && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-100 text-red-900 border border-red-200 font-medium">
+                                {skippedRows.toLocaleString('id-ID')} Dilewati (Kosong / Tanpa Nama)
+                              </span>
+                            )}
+                            {duplicateMergedCount > 0 && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-medium">
+                                {duplicateMergedCount.toLocaleString('id-ID')} SKU Duplikat (Ditimpa Baris Bawah)
+                              </span>
+                            )}
+                            {unmatchedCategoriesCount > 0 && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-medium">
+                                {unmatchedCategoriesCount.toLocaleString('id-ID')} Kategori Tidak Terdaftar
+                              </span>
+                            )}
+                          </div>
+                          {unmatchedCategoriesCount > 0 && (
+                            <div>
+                              <span className="font-medium">Kategori dilewati:</span>{' '}
+                              {parseResult.unmatchedCategories!.join(', ')}
+                            </div>
+                          )}
                         </div>
                       )}
                       {readyCount === 0 ? (
