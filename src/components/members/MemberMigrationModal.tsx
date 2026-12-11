@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { X, AlertTriangle, CheckCircle, Upload, Loader2, Info, Eye } from 'lucide-react';
+import { X, AlertTriangle, CheckCircle, Upload, Loader2, Info, Eye, Download } from 'lucide-react';
 import { MemberParseResult } from '../../services/memberExcelService';
 import { TierRate, computeReverseWajibBreakdown, ReverseWajibBreakdownResult } from '../../utils/memberMigrationParser';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
+import { exportMarkedImportAnalysisExcel, type MarkedImportRow } from '../../utils/markedExcelAnalysisExporter';
 
 interface Props {
   isOpen: boolean;
@@ -29,6 +30,7 @@ export default function MemberMigrationModal({
     tgl_awal_anggota: string | null;
     breakdown: ReverseWajibBreakdownResult;
   } | null>(null);
+  const [isExportingAnalysis, setIsExportingAnalysis] = useState(false);
 
   if (!isOpen || !parseResult) return null;
 
@@ -43,6 +45,101 @@ export default function MemberMigrationModal({
   const countWithDifference = rowBreakdowns.filter(b => b.row.jumlah_simpanan_wajib > 0 && b.breakdown.hasDifference).length;
   const countPre2020 = rowBreakdowns.filter(b => b.row.jumlah_simpanan_wajib > 0 && b.breakdown.isPre2020Member).length;
   const countBalanced = rowBreakdowns.filter(b => b.row.jumlah_simpanan_wajib > 0 && !b.breakdown.hasDifference && !b.breakdown.isPre2020Member).length;
+  const skippedRowsCount = parseResult.skippedRows ?? errors.length;
+  const duplicateMergedCount = parseResult.duplicateMergedCount ?? 0;
+
+  const handleExportMarkedAnalysis = async () => {
+    const breakdownByNrp = new Map<string, ReverseWajibBreakdownResult>();
+    for (const item of rowBreakdowns) {
+      breakdownByNrp.set(item.row.nrp, item.breakdown);
+    }
+
+    const markedRows: Array<MarkedImportRow<Record<string, unknown>>> =
+      parseResult.analyzedRows && parseResult.analyzedRows.length > 0
+        ? parseResult.analyzedRows.map((item) => {
+            if (item.status !== 'VALID') return item;
+            const nrpVal = String(item.data?.nrp ?? '');
+            const bd = breakdownByNrp.get(nrpVal);
+            const wajibVal = Number(item.data?.jumlah_simpanan_wajib ?? 0);
+            if (bd && wajibVal > 0 && bd.hasDifference) {
+              return {
+                ...item,
+                reasonCode: 'WAJIB_TARIF_SELISIH',
+                reasonLabel: `Siap impor (Selisih tarif Wajib: ${bd.difference > 0 ? '+' : ''}${bd.difference}, ekspektasi ${bd.monthsCount} bln: ${bd.calculatedTotal})`,
+              };
+            }
+            if (bd && wajibVal > 0 && bd.isPre2020Member) {
+              return {
+                ...item,
+                reasonCode: 'WAJIB_PRA_2020',
+                reasonLabel: `Siap impor (Historis Pra-2020: utuh ${bd.pre2020LumpSum} + ${bd.monthsCount} bln)`,
+              };
+            }
+            return item;
+          })
+        : rowBreakdowns.map(({ row, breakdown }, idx) => {
+            const hasDiff = row.jumlah_simpanan_wajib > 0 && breakdown.hasDifference;
+            const isPre = row.jumlah_simpanan_wajib > 0 && breakdown.isPre2020Member;
+            return {
+              excelRowNumber: idx + 2,
+              data: {
+                nomor_referensi: row.nomor_referensi ?? '',
+                nrp: row.nrp,
+                nama: row.nama,
+                satker: row.satker ?? '',
+                tanggal_lahir: row.tanggal_lahir ?? '',
+                bank_account_number: row.bank_account_number ?? '',
+                membership_status: row.membership_status,
+                tgl_awal_anggota: row.tgl_awal_anggota ?? '',
+                jumlah_simpanan_pokok: row.jumlah_simpanan_pokok,
+                jumlah_simpanan_wajib: row.jumlah_simpanan_wajib,
+                jumlah_simpanan_belanja: row.jumlah_simpanan_belanja,
+                jumlah_simpanan_lebaran: row.jumlah_simpanan_lebaran,
+                jumlah_pinjaman: row.jumlah_pinjaman,
+                tgl_awal_pinjaman: row.tgl_awal_pinjaman ?? '',
+                tenor: row.tenor,
+                sisa_pinjaman: row.sisa_pinjaman,
+              },
+              status: 'VALID' as const,
+              reasonCode: hasDiff ? 'WAJIB_TARIF_SELISIH' : isPre ? 'WAJIB_PRA_2020' : 'VALID',
+              reasonLabel: hasDiff
+                ? `Siap impor (Selisih tarif Wajib: ${breakdown.difference > 0 ? '+' : ''}${breakdown.difference}, ekspektasi ${breakdown.monthsCount} bln: ${breakdown.calculatedTotal})`
+                : isPre
+                  ? `Siap impor (Historis Pra-2020: utuh ${breakdown.pre2020LumpSum} + ${breakdown.monthsCount} bln)`
+                  : 'Siap impor',
+            };
+          });
+
+    if (markedRows.length === 0) return;
+
+    setIsExportingAnalysis(true);
+    try {
+      await exportMarkedImportAnalysisExcel({
+        fileName: 'Analisa_Migrasi_Anggota.xlsx',
+        columns: [
+          { key: 'nomor_referensi', header: 'nomor_referensi', width: 18, isText: true },
+          { key: 'nrp', header: 'nrp', width: 16, isText: true },
+          { key: 'nama', header: 'nama', width: 28 },
+          { key: 'satker', header: 'satker', width: 16 },
+          { key: 'tanggal_lahir', header: 'tanggal_lahir', width: 14 },
+          { key: 'bank_account_number', header: 'bank_account_number', width: 22, isText: true },
+          { key: 'membership_status', header: 'membership_status', width: 18 },
+          { key: 'tgl_awal_anggota', header: 'tgl_awal_anggota', width: 16 },
+          { key: 'jumlah_simpanan_pokok', header: 'jumlah_simpanan_pokok', width: 20, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_wajib', header: 'jumlah_simpanan_wajib', width: 20, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_belanja', header: 'jumlah_simpanan_belanja', width: 20, numFmt: '#,##0' },
+          { key: 'jumlah_simpanan_lebaran', header: 'jumlah_simpanan_lebaran', width: 20, numFmt: '#,##0' },
+          { key: 'jumlah_pinjaman', header: 'jumlah_pinjaman', width: 18, numFmt: '#,##0' },
+          { key: 'tgl_awal_pinjaman', header: 'tgl_awal_pinjaman', width: 16 },
+          { key: 'tenor', header: 'tenor', width: 10, numFmt: '#,##0' },
+          { key: 'sisa_pinjaman', header: 'sisa_pinjaman', width: 18, numFmt: '#,##0' },
+        ],
+        rows: markedRows,
+      });
+    } finally {
+      setIsExportingAnalysis(false);
+    }
+  };
 
   const totalPokok = rows.reduce((sum, r) => sum + r.jumlah_simpanan_pokok, 0);
   const totalWajib = rows.reduce((sum, r) => sum + r.jumlah_simpanan_wajib, 0);
@@ -135,21 +232,48 @@ export default function MemberMigrationModal({
           </div>
 
           {/* Audit Rekonsiliasi Tarif Bertingkat Simpanan Wajib */}
-          <div className="flex flex-wrap items-center gap-2 mb-6 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-            <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-              <Info className="w-4 h-4 text-slate-500" />
-              Audit Tarif Bertingkat Simpanan Wajib:
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-medium">
-              Seimbang: {countBalanced}
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-medium">
-              Historis Pra-2020: {countPre2020}
-            </span>
-            {countWithDifference > 0 && (
-              <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-semibold animate-pulse">
-                Terdapat Selisih: {countWithDifference} anggota
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-6 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+                <Info className="w-4 h-4 text-slate-500" />
+                Audit Tarif Bertingkat Simpanan Wajib:
               </span>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-medium">
+                Seimbang: {countBalanced}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-medium">
+                Historis Pra-2020: {countPre2020}
+              </span>
+              {countWithDifference > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-semibold animate-pulse">
+                  Terdapat Selisih: {countWithDifference} anggota
+                </span>
+              )}
+              {skippedRowsCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-semibold">
+                  Dilewati: {skippedRowsCount}
+                </span>
+              )}
+              {duplicateMergedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                  Duplikat NRP: {duplicateMergedCount}
+                </span>
+              )}
+            </div>
+            {((parseResult.analyzedRows?.length ?? 0) > 0 || rows.length > 0) && (
+              <button
+                type="button"
+                onClick={handleExportMarkedAnalysis}
+                disabled={isExportingAnalysis || isImporting}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isExportingAnalysis ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>Export Excel Bertanda (.xlsx)</span>
+              </button>
             )}
           </div>
 

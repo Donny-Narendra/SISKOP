@@ -42,8 +42,10 @@ import {
   TierRate,
   SanitizedMigrationMemberRow,
   downloadMemberImportTemplate,
-  parseMemberImportExcel,
+  parseMemberImportExcelWithAnalysis,
+  type MemberImportAnalysisResult,
 } from '../../utils/memberMigrationParser';
+import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
 
 export type MemberExcelExportType =
   | 'all'
@@ -344,6 +346,8 @@ export default function ManajemenAnggota({
   const memberImportInputRef = useRef<HTMLInputElement>(null);
   const [isMemberImportModalOpen, setIsMemberImportModalOpen] = useState(initialMemberImportModalOpen);
   const [memberImportRows, setMemberImportRows] = useState<SanitizedMigrationMemberRow[]>([]);
+  const [memberImportAnalysis, setMemberImportAnalysis] = useState<MemberImportAnalysisResult | null>(null);
+  const [isExportingMemberAnalysis, setIsExportingMemberAnalysis] = useState<boolean>(false);
   const [memberImportFileName, setMemberImportFileName] = useState<string>('');
   const [memberImportError, setMemberImportError] = useState<string | null>(null);
   const [isDownloadingMemberTemplate, setIsDownloadingMemberTemplate] = useState<boolean>(false);
@@ -688,6 +692,7 @@ export default function ManajemenAnggota({
     if (isImporting) return;
     setIsMemberImportModalOpen(false);
     setMemberImportRows([]);
+    setMemberImportAnalysis(null);
     setMemberImportFileName('');
     setMemberImportError(null);
     if (memberImportInputRef.current) {
@@ -711,14 +716,33 @@ export default function ManajemenAnggota({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = await parseMemberImportExcel(file);
-      setMemberImportRows(parsed);
+      const analysis = await parseMemberImportExcelWithAnalysis(file);
+      setMemberImportRows(analysis.rows);
+      setMemberImportAnalysis(analysis);
       setMemberImportFileName(file.name);
-      setMemberImportError(null);
-      showToast(`Berhasil membaca ${parsed.length} baris data anggota dari ${file.name}.`, 'info');
+      if (analysis.rows.length === 0) {
+        setMemberImportError(
+          'Semua baris pada file tidak valid atau dilewati. Silakan unduh Excel Bertanda (.xlsx) untuk memeriksa detailnya.'
+        );
+        showToast(
+          `0 baris valid dari ${file.name} (${analysis.skippedRows} baris dilewati). Unduh Excel Bertanda untuk memperbaiki.`,
+          'warning'
+        );
+      } else {
+        setMemberImportError(null);
+        if (analysis.skippedRows > 0 || analysis.mergedRows > 0) {
+          showToast(
+            `Terbaca ${analysis.rows.length} baris valid dari ${file.name} (${analysis.skippedRows} dilewati, ${analysis.mergedRows} duplikat NRP digabung).`,
+            'warning'
+          );
+        } else {
+          showToast(`Berhasil membaca ${analysis.rows.length} baris data anggota dari ${file.name}.`, 'info');
+        }
+      }
     } catch (err: any) {
       const message = err?.message || 'Gagal memproses file Excel data anggota';
       setMemberImportRows([]);
+      setMemberImportAnalysis(null);
       setMemberImportFileName('');
       setMemberImportError(message);
       showToast(message, 'error');
@@ -726,6 +750,32 @@ export default function ManajemenAnggota({
       if (memberImportInputRef.current) {
         memberImportInputRef.current.value = '';
       }
+    }
+  };
+
+  const handleExportMarkedMemberImport = async () => {
+    if (!memberImportAnalysis?.analyzedRows?.length) return;
+    setIsExportingMemberAnalysis(true);
+    try {
+      const baseName = (memberImportFileName || 'data_induk_anggota').replace(/\.[^.]+$/, '') || 'data_induk_anggota';
+      await exportMarkedImportAnalysisExcel({
+        fileName: `Analisa_Import_Anggota_${baseName}.xlsx`,
+        columns: [
+          { key: 'nomor_referensi', header: 'nomor_referensi', width: 20, isText: true },
+          { key: 'nrp', header: 'nrp', width: 18, isText: true },
+          { key: 'nama', header: 'nama', width: 30 },
+          { key: 'satker', header: 'satker', width: 18 },
+          { key: 'tanggal_lahir', header: 'tanggal_lahir', width: 16 },
+          { key: 'bank_account_number', header: 'bank_account_number', width: 24, isText: true },
+          { key: 'membership_status', header: 'membership_status', width: 20 },
+          { key: 'tgl_awal_anggota', header: 'tgl_awal_anggota', width: 18 },
+        ],
+        rows: memberImportAnalysis.analyzedRows,
+      });
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal mengekspor Excel bertanda data anggota', 'error');
+    } finally {
+      setIsExportingMemberAnalysis(false);
     }
   };
 
@@ -771,6 +821,7 @@ export default function ManajemenAnggota({
       const importedCount = memberImportRows.length;
       setIsMemberImportModalOpen(false);
       setMemberImportRows([]);
+      setMemberImportAnalysis(null);
       setMemberImportFileName('');
       setMemberImportError(null);
       await fetchMembers();
@@ -1859,10 +1910,65 @@ export default function ManajemenAnggota({
                       Pratinjau Data Anggota ({memberImportRows.length} Anggota)
                     </h4>
                   </div>
-                  <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-semibold">
-                    Saldo Awal: Rp 0 (Default Anggota Baru)
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-semibold">
+                      Saldo Awal: Rp 0 (Default Anggota Baru)
+                    </span>
+                    {memberImportAnalysis && memberImportAnalysis.analyzedRows.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleExportMarkedMemberImport}
+                        disabled={isExportingMemberAnalysis || isImporting}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-50 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isExportingMemberAnalysis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Export Excel Bertanda (.xlsx)</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {memberImportAnalysis && (memberImportAnalysis.skippedRows > 0 || memberImportAnalysis.mergedRows > 0) && (
+                  <div className="p-3.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                        Analisa Selisih Data Induk Anggota (Total {memberImportAnalysis.totalRawRows.toLocaleString('id-ID')} baris)
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">
+                          Siap Impor: {memberImportAnalysis.validRowCount.toLocaleString('id-ID')}
+                        </span>
+                        {memberImportAnalysis.skippedRows > 0 && (
+                          <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
+                            Dilewati: {memberImportAnalysis.skippedRows.toLocaleString('id-ID')}
+                          </span>
+                        )}
+                        {memberImportAnalysis.mergedRows > 0 && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
+                            Duplikat NRP Digabung: {memberImportAnalysis.mergedRows.toLocaleString('id-ID')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {Object.keys(memberImportAnalysis.skipSummaryByReason).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(memberImportAnalysis.skipSummaryByReason).map(([code, item]) => (
+                          <span
+                            key={code}
+                            className="inline-flex items-center px-2 py-0.5 rounded bg-white/80 border border-amber-200 text-amber-900 font-medium"
+                          >
+                            {item.label}: {item.count.toLocaleString('id-ID')}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {memberImportRows.length === 0 ? (
                   <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg bg-slate-50/50">

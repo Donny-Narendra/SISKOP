@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
 import { parseBirthDateInput } from '../utils/dateUtils';
+import type { MarkedImportRow } from '../utils/markedExcelAnalysisExporter';
 import {
   MEMBER_IMPORT_TEMPLATE_FILENAME,
   MEMBER_IMPORT_TEMPLATE_SAMPLE_ROWS,
@@ -40,6 +41,10 @@ export interface MigrationRowData {
 export interface MemberParseResult {
   rows: MigrationRowData[];
   errors: string[];
+  analyzedRows?: Array<MarkedImportRow<Record<string, unknown>>>;
+  skippedRows?: number;
+  duplicateMergedCount?: number;
+  totalRawRows?: number;
 }
 
 export const buildMemberTemplateWorkbook = async (): Promise<ExcelJS.Workbook> => {
@@ -178,6 +183,10 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
 
   const rows: MigrationRowData[] = [];
   const errors: string[] = [];
+  const analyzedRows: Array<MarkedImportRow<Record<string, unknown>>> = [];
+  const lastValidByNrp = new Map<string, number>();
+  let skippedRows = 0;
+  let duplicateMergedCount = 0;
 
   const headers: { [key: string]: number } = {};
   worksheet.getRow(1).eachCell((cell, colNumber) => {
@@ -204,36 +213,21 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
       return val === null || val === undefined ? null : val;
     };
 
-    const nrp = getVal('nrp')?.toString().trim();
-    const nama = getVal('nama')?.toString().trim();
-    const rawStatus = getVal('membership_status')?.toString().trim();
-
-    if (!nrp || !nama) {
-      errors.push(`Baris ${rowNumber}: NRP dan Nama wajib diisi.`);
-      return;
-    }
-
-    let membership_status = 'ACTIVE';
-    if (rawStatus) {
-      const upperStatus = rawStatus.toUpperCase();
-      if (allowedStatus.includes(upperStatus)) membership_status = upperStatus;
-      else {
-        errors.push(`Baris ${rowNumber}: membership_status tidak valid.`);
-        return;
-      }
-    }
-
+    const nomorReferensi = getVal('nomor_referensi')?.toString().trim() || '';
+    const nrp = getVal('nrp')?.toString().trim() || '';
+    const nama = getVal('nama')?.toString().trim() || '';
+    const rawStatus = getVal('membership_status')?.toString().trim() || '';
+    const satker = normalizeSatker(
+      getVal('satker') ?? getVal('tempat_tugas') ?? getVal('unit_kerja') ?? getVal('satuan_kerja')
+    );
+    const tanggalLahir = parseBirthDateInput(
+      getVal('tanggal_lahir') ?? getVal('tanggal lahir') ?? getVal('tgl_lahir')
+    );
     const tgl_awal_anggota = parseDate(getVal('tgl_awal_anggota'));
     const jumlah_simpanan_pokok = parseAmount(getVal('jumlah_simpanan_pokok'));
     const jumlah_simpanan_wajib = parseAmount(getVal('jumlah_simpanan_wajib'));
     const jumlah_simpanan_belanja = parseAmount(getVal('jumlah_simpanan_belanja'));
     const jumlah_simpanan_lebaran = parseAmount(getVal('jumlah_simpanan_lebaran'));
-
-    // Hilangkan rumus pembagian bulanan simpanan wajib: murni As-Is apa adanya dari Excel
-    const wajib_per_bulan = jumlah_simpanan_wajib;
-    const belanja_per_bulan = jumlah_simpanan_belanja;
-    const lebaran_per_bulan = jumlah_simpanan_lebaran;
-    const n_bulan_simpanan = 1;
 
     const sanitizedLoan = sanitizeMigrationLoanRow({
       bank_account_number: getVal('bank_account_number'),
@@ -251,6 +245,62 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
       sisa_pinjaman,
     } = sanitizedLoan;
 
+    const snapshotData: Record<string, unknown> = {
+      nomor_referensi: nomorReferensi,
+      nrp,
+      nama,
+      satker: satker ?? '',
+      tanggal_lahir: tanggalLahir ?? '',
+      bank_account_number: bank_account_number ?? '',
+      membership_status: rawStatus,
+      tgl_awal_anggota: tgl_awal_anggota ?? '',
+      jumlah_simpanan_pokok,
+      jumlah_simpanan_wajib,
+      jumlah_simpanan_belanja,
+      jumlah_simpanan_lebaran,
+      jumlah_pinjaman,
+      tgl_awal_pinjaman: tgl_awal_pinjaman ?? '',
+      tenor,
+      sisa_pinjaman,
+    };
+
+    if (!nrp || !nama) {
+      errors.push(`Baris ${rowNumber}: NRP dan Nama wajib diisi.`);
+      skippedRows += 1;
+      analyzedRows.push({
+        excelRowNumber: rowNumber,
+        data: snapshotData,
+        status: 'SKIPPED',
+        reasonCode: 'MISSING_NRP_OR_NAME',
+        reasonLabel: 'NRP dan Nama wajib diisi',
+      });
+      return;
+    }
+
+    let membership_status = 'ACTIVE';
+    if (rawStatus) {
+      const upperStatus = rawStatus.toUpperCase();
+      if (allowedStatus.includes(upperStatus)) membership_status = upperStatus;
+      else {
+        errors.push(`Baris ${rowNumber}: membership_status tidak valid.`);
+        skippedRows += 1;
+        analyzedRows.push({
+          excelRowNumber: rowNumber,
+          data: snapshotData,
+          status: 'SKIPPED',
+          reasonCode: 'INVALID_STATUS',
+          reasonLabel: 'membership_status tidak valid',
+        });
+        return;
+      }
+    }
+
+    // Hilangkan rumus pembagian bulanan simpanan wajib: murni As-Is apa adanya dari Excel
+    const wajib_per_bulan = jumlah_simpanan_wajib;
+    const belanja_per_bulan = jumlah_simpanan_belanja;
+    const lebaran_per_bulan = jumlah_simpanan_lebaran;
+    const n_bulan_simpanan = 1;
+
     let n_bulan_pinjaman = 1;
     let sudah_diangsur = 0;
     let angsuran_lampau_per_bulan = 0;
@@ -267,16 +317,12 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
       angsuran_lampau_per_bulan = Math.floor(sudah_diangsur / n_bulan_pinjaman);
     }
 
-    rows.push({
-      nomor_referensi: getVal('nomor_referensi')?.toString().trim() || null,
+    const rowData: MigrationRowData = {
+      nomor_referensi: nomorReferensi || null,
       nrp,
       nama,
-      satker: normalizeSatker(
-        getVal('satker') ?? getVal('tempat_tugas') ?? getVal('unit_kerja') ?? getVal('satuan_kerja')
-      ),
-      tanggal_lahir: parseBirthDateInput(
-        getVal('tanggal_lahir') ?? getVal('tanggal lahir') ?? getVal('tgl_lahir')
-      ),
+      satker,
+      tanggal_lahir: tanggalLahir,
       bank_account_number,
       membership_status,
       tgl_awal_anggota,
@@ -294,12 +340,45 @@ export const parseMemberUpload = async (file: File): Promise<MemberParseResult> 
       lebaran_per_bulan,
       n_bulan_pinjaman,
       sudah_diangsur,
-      angsuran_lampau_per_bulan
+      angsuran_lampau_per_bulan,
+    };
+
+    rows.push(rowData);
+
+    const prevIdx = lastValidByNrp.get(nrp);
+    if (prevIdx !== undefined) {
+      analyzedRows[prevIdx] = {
+        ...analyzedRows[prevIdx],
+        status: 'MERGED_DUPLICATE',
+        reasonCode: 'DUPLICATE_NRP',
+        reasonLabel: 'NRP duplikat di file Excel — baris terakhir digunakan',
+      };
+      duplicateMergedCount += 1;
+    }
+
+    const analyzedIndex = analyzedRows.length;
+    analyzedRows.push({
+      excelRowNumber: rowNumber,
+      data: {
+        ...snapshotData,
+        membership_status,
+      },
+      status: 'VALID',
+      reasonCode: 'VALID',
+      reasonLabel: 'Siap impor',
     });
+    lastValidByNrp.set(nrp, analyzedIndex);
   });
 
   if (rows.length === 0) throw new Error('Tidak ada data valid yang ditemukan.');
-  return { rows, errors };
+  return {
+    rows,
+    errors,
+    analyzedRows,
+    skippedRows,
+    duplicateMergedCount,
+    totalRawRows: analyzedRows.length,
+  };
 };
 
 export const executeMigration = async (

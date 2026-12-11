@@ -5,6 +5,7 @@
 
 import ExcelJS from 'exceljs';
 import { parseBirthDateInput } from './dateUtils';
+import type { MarkedImportRow } from './markedExcelAnalysisExporter';
 
 export interface MigrationLoanSchedule {
   period_number: number;
@@ -340,34 +341,54 @@ function extractExcelCellValue(cell: ExcelJS.Cell): unknown {
   return val === null || val === undefined ? null : val;
 }
 
-/**
- * Mem-parsing file Excel Import Data Induk Anggota (7 kolom profil) dengan validasi header ketat.
- * Seluruh nilai simpanan & pinjaman di-nolkan sehingga hanya memproses profil induk anggota.
- */
-export async function parseMemberImportExcel(
-  fileOrBuffer: File | ArrayBuffer | Uint8Array
-): Promise<SanitizedMigrationMemberRow[]> {
-  let buffer: any;
+export interface MemberImportAnalysisResult {
+  rows: SanitizedMigrationMemberRow[];
+  analyzedRows: Array<MarkedImportRow<Record<string, unknown>>>;
+  totalRawRows: number;
+  validRowCount: number;
+  skippedRows: number;
+  mergedRows: number;
+  skipSummaryByReason: Record<string, { label: string; count: number }>;
+}
+
+const ALLOWED_MEMBER_STATUSES = [
+  'ACTIVE',
+  'SUSPENDED',
+  'PENDING_RESIGNED',
+  'READY_TO_RESIGN',
+  'RESIGNED',
+  'BLOCKED',
+] as const;
+
+async function toExcelArrayBuffer(fileOrBuffer: File | ArrayBuffer | Uint8Array): Promise<ArrayBuffer> {
   if (fileOrBuffer instanceof ArrayBuffer) {
-    buffer = fileOrBuffer;
-  } else if (ArrayBuffer.isView(fileOrBuffer)) {
-    buffer = fileOrBuffer.buffer.slice(
+    return fileOrBuffer;
+  }
+  if (ArrayBuffer.isView(fileOrBuffer)) {
+    return fileOrBuffer.buffer.slice(
       fileOrBuffer.byteOffset,
       fileOrBuffer.byteOffset + fileOrBuffer.byteLength
-    );
-  } else if (typeof (fileOrBuffer as File)?.arrayBuffer === 'function') {
-    buffer = await (fileOrBuffer as File).arrayBuffer();
-  } else if (typeof FileReader !== 'undefined') {
-    buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    ) as ArrayBuffer;
+  }
+  if (typeof (fileOrBuffer as File)?.arrayBuffer === 'function') {
+    return await (fileOrBuffer as File).arrayBuffer();
+  }
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (e) => resolve(e.target?.result as ArrayBuffer);
       reader.onerror = () => reject(new Error('Gagal membaca file Excel'));
       reader.readAsArrayBuffer(fileOrBuffer as File);
     });
-  } else {
-    throw new Error('Format input file Excel tidak didukung.');
   }
+  throw new Error('Format input file Excel tidak didukung.');
+}
 
+async function loadValidatedMemberImportSheet(fileOrBuffer: File | ArrayBuffer | Uint8Array): Promise<{
+  worksheet: ExcelJS.Worksheet;
+  headerMap: Record<string, number>;
+}> {
+  const buffer = await toExcelArrayBuffer(fileOrBuffer);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
 
@@ -388,38 +409,81 @@ export async function parseMemberImportExcel(
   });
 
   validateMemberImportHeaders(rawHeaders);
+  return { worksheet, headerMap };
+}
 
-  const allowedStatus = ['ACTIVE', 'SUSPENDED', 'PENDING_RESIGNED', 'READY_TO_RESIGN', 'RESIGNED', 'BLOCKED'];
+function readRawMemberImportRow(row: ExcelJS.Row, headerMap: Record<string, number>) {
+  const getVal = (colName: string): unknown => {
+    const idx = headerMap[colName];
+    if (!idx) return null;
+    return extractExcelCellValue(row.getCell(idx));
+  };
+
+  const rawNomorReferensi = getVal('nomor_referensi');
+  const rawNrp = getVal('nrp');
+  const rawNama = getVal('nama');
+  const rawSatker = getVal('satker');
+  const rawTanggalLahir = getVal('tanggal_lahir');
+  const rawBank = getVal('bank_account_number');
+  const rawStatus = getVal('membership_status');
+  const rawTgl = getVal('tgl_awal_anggota');
+
+  const nomor_referensi =
+    rawNomorReferensi !== null && rawNomorReferensi !== undefined
+      ? String(rawNomorReferensi).trim()
+      : '';
+  const nrp = rawNrp !== null && rawNrp !== undefined ? String(rawNrp).trim() : '';
+  const nama = rawNama !== null && rawNama !== undefined ? String(rawNama).trim() : '';
+
+  const isBlank =
+    !nomor_referensi &&
+    !nrp &&
+    !nama &&
+    !rawSatker &&
+    !rawTanggalLahir &&
+    !rawBank &&
+    !rawStatus &&
+    !rawTgl;
+
+  return {
+    isBlank,
+    nomor_referensi,
+    nrp,
+    nama,
+    rawSatker,
+    rawTanggalLahir,
+    rawBank,
+    rawStatus,
+    rawTgl,
+  };
+}
+
+/**
+ * Mem-parsing file Excel Import Data Induk Anggota (7 kolom profil) dengan validasi header ketat.
+ * Seluruh nilai simpanan & pinjaman di-nolkan sehingga hanya memproses profil induk anggota.
+ */
+export async function parseMemberImportExcel(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array
+): Promise<SanitizedMigrationMemberRow[]> {
+  const { worksheet, headerMap } = await loadValidatedMemberImportSheet(fileOrBuffer);
   const rows: SanitizedMigrationMemberRow[] = [];
 
   worksheet.eachRow((row, rowNumber) => {
     if (rowNumber === 1) return;
 
-    const getVal = (colName: string): unknown => {
-      const idx = headerMap[colName];
-      if (!idx) return null;
-      return extractExcelCellValue(row.getCell(idx));
-    };
+    const extracted = readRawMemberImportRow(row, headerMap);
+    if (extracted.isBlank) return;
 
-    const rawNomorReferensi = getVal('nomor_referensi');
-    const rawNrp = getVal('nrp');
-    const rawNama = getVal('nama');
-    const rawSatker = getVal('satker');
-    const rawTanggalLahir = getVal('tanggal_lahir');
-    const rawBank = getVal('bank_account_number');
-    const rawStatus = getVal('membership_status');
-    const rawTgl = getVal('tgl_awal_anggota');
-
-    const nomor_referensi =
-      rawNomorReferensi !== null && rawNomorReferensi !== undefined
-        ? String(rawNomorReferensi).trim()
-        : '';
-    const nrp = rawNrp !== null && rawNrp !== undefined ? String(rawNrp).trim() : '';
-    const nama = rawNama !== null && rawNama !== undefined ? String(rawNama).trim() : '';
-
-    if (!nomor_referensi && !nrp && !nama && !rawSatker && !rawTanggalLahir && !rawBank && !rawStatus && !rawTgl) {
-      return;
-    }
+    const {
+      nomor_referensi,
+      nrp,
+      nama,
+      rawSatker,
+      rawTanggalLahir,
+      rawBank,
+      rawStatus,
+      rawTgl,
+    } = extracted;
 
     if (!nrp || !nama) {
       throw new Error(`Baris ${rowNumber}: NRP dan Nama wajib diisi.`);
@@ -428,9 +492,9 @@ export async function parseMemberImportExcel(
     let membership_status = 'ACTIVE';
     if (rawStatus !== null && rawStatus !== undefined && String(rawStatus).trim() !== '') {
       const upperStatus = String(rawStatus).trim().toUpperCase();
-      if (!allowedStatus.includes(upperStatus)) {
+      if (!ALLOWED_MEMBER_STATUSES.includes(upperStatus as (typeof ALLOWED_MEMBER_STATUSES)[number])) {
         throw new Error(
-          `Baris ${rowNumber}: membership_status "${String(rawStatus).trim()}" tidak valid. Gunakan salah satu dari: ${allowedStatus.join(', ')}.`
+          `Baris ${rowNumber}: membership_status "${String(rawStatus).trim()}" tidak valid. Gunakan salah satu dari: ${ALLOWED_MEMBER_STATUSES.join(', ')}.`
         );
       }
       membership_status = upperStatus;
@@ -463,6 +527,182 @@ export async function parseMemberImportExcel(
   }
 
   return rows;
+}
+
+/**
+ * Mem-parsing file Excel Import Data Induk Anggota tanpa throw per baris,
+ * mengumpulkan analisa baris-per-baris (`VALID`, `SKIPPED`, `MERGED_DUPLICATE`)
+ * untuk pratinjau selisih dan Export Excel Bertanda (.xlsx).
+ */
+export async function parseMemberImportExcelWithAnalysis(
+  fileOrBuffer: File | ArrayBuffer | Uint8Array
+): Promise<MemberImportAnalysisResult> {
+  const { worksheet, headerMap } = await loadValidatedMemberImportSheet(fileOrBuffer);
+
+  const analyzedRows: Array<MarkedImportRow<Record<string, unknown>>> = [];
+  const dedupedRows: Array<SanitizedMigrationMemberRow | null> = [];
+  const lastValidByNrp = new Map<string, { analyzedIndex: number; rowIndex: number }>();
+
+  worksheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+
+    const extracted = readRawMemberImportRow(row, headerMap);
+    if (extracted.isBlank) return;
+
+    const {
+      nomor_referensi,
+      nrp,
+      nama,
+      rawSatker,
+      rawTanggalLahir,
+      rawBank,
+      rawStatus,
+      rawTgl,
+    } = extracted;
+
+    const rawStatusStr =
+      rawStatus !== null && rawStatus !== undefined ? String(rawStatus).trim() : '';
+    const rawSnapshot: Record<string, unknown> = {
+      nomor_referensi,
+      nrp,
+      nama,
+      satker:
+        normalizeSatker(rawSatker) ??
+        (rawSatker !== null && rawSatker !== undefined ? String(rawSatker).trim() : ''),
+      tanggal_lahir:
+        parseBirthDateInput(rawTanggalLahir) ??
+        (rawTanggalLahir !== null && rawTanggalLahir !== undefined
+          ? String(rawTanggalLahir).trim()
+          : ''),
+      bank_account_number:
+        sanitizeBankAccountNumber(rawBank) ??
+        (rawBank !== null && rawBank !== undefined ? String(rawBank).trim() : ''),
+      membership_status: rawStatusStr,
+      tgl_awal_anggota:
+        sanitizeDateString(rawTgl) ??
+        (rawTgl !== null && rawTgl !== undefined ? String(rawTgl).trim() : ''),
+    };
+
+    if (!nrp || !nama) {
+      analyzedRows.push({
+        excelRowNumber: rowNumber,
+        data: rawSnapshot,
+        status: 'SKIPPED',
+        reasonCode: 'MISSING_NRP_OR_NAME',
+        reasonLabel: 'NRP dan Nama wajib diisi',
+      });
+      return;
+    }
+
+    let membership_status = 'ACTIVE';
+    if (rawStatusStr !== '') {
+      const upperStatus = rawStatusStr.toUpperCase();
+      if (!ALLOWED_MEMBER_STATUSES.includes(upperStatus as (typeof ALLOWED_MEMBER_STATUSES)[number])) {
+        analyzedRows.push({
+          excelRowNumber: rowNumber,
+          data: rawSnapshot,
+          status: 'SKIPPED',
+          reasonCode: 'INVALID_STATUS',
+          reasonLabel: 'membership_status tidak valid',
+        });
+        return;
+      }
+      membership_status = upperStatus;
+    }
+
+    const sanitized = sanitizeMigrationMemberRow({
+      nomor_referensi,
+      nrp,
+      nama,
+      satker: rawSatker,
+      tanggal_lahir: rawTanggalLahir,
+      bank_account_number: rawBank,
+      membership_status,
+      tgl_awal_anggota: rawTgl,
+      jumlah_simpanan_pokok: 0,
+      jumlah_simpanan_wajib: 0,
+      jumlah_simpanan_belanja: 0,
+      jumlah_simpanan_lebaran: 0,
+      jumlah_pinjaman: 0,
+      tgl_awal_pinjaman: null,
+      tenor: 0,
+      sisa_pinjaman: 0,
+    });
+
+    const prev = lastValidByNrp.get(sanitized.nrp);
+    if (prev) {
+      analyzedRows[prev.analyzedIndex] = {
+        ...analyzedRows[prev.analyzedIndex],
+        status: 'MERGED_DUPLICATE',
+        reasonCode: 'DUPLICATE_NRP',
+        reasonLabel: 'NRP duplikat di file Excel — baris terakhir digunakan',
+      };
+      dedupedRows[prev.rowIndex] = null;
+    }
+
+    const rowIndex = dedupedRows.length;
+    dedupedRows.push(sanitized);
+
+    const analyzedIndex = analyzedRows.length;
+    analyzedRows.push({
+      excelRowNumber: rowNumber,
+      data: {
+        nomor_referensi: sanitized.nomor_referensi,
+        nrp: sanitized.nrp,
+        nama: sanitized.nama,
+        satker: sanitized.satker ?? '',
+        tanggal_lahir: sanitized.tanggal_lahir ?? '',
+        bank_account_number: sanitized.bank_account_number ?? '',
+        membership_status: sanitized.membership_status,
+        tgl_awal_anggota: sanitized.tgl_awal_anggota ?? '',
+      },
+      status: 'VALID',
+      reasonCode: 'VALID',
+      reasonLabel: 'Siap impor',
+    });
+
+    lastValidByNrp.set(sanitized.nrp, { analyzedIndex, rowIndex });
+  });
+
+  if (analyzedRows.length === 0) {
+    throw new Error('Tidak ada data anggota valid yang ditemukan di dalam file Excel.');
+  }
+
+  const rows = dedupedRows.filter(
+    (r): r is SanitizedMigrationMemberRow => r !== null
+  );
+
+  let validRowCount = 0;
+  let skippedRows = 0;
+  let mergedRows = 0;
+  const skipSummaryByReason: Record<string, { label: string; count: number }> = {};
+
+  for (const item of analyzedRows) {
+    if (item.status === 'VALID') {
+      validRowCount += 1;
+      continue;
+    }
+    if (item.status === 'SKIPPED') {
+      skippedRows += 1;
+    } else if (item.status === 'MERGED_DUPLICATE') {
+      mergedRows += 1;
+    }
+    const code = item.reasonCode || item.status;
+    if (!skipSummaryByReason[code]) {
+      skipSummaryByReason[code] = { label: item.reasonLabel, count: 0 };
+    }
+    skipSummaryByReason[code].count += 1;
+  }
+
+  return {
+    rows,
+    analyzedRows,
+    totalRawRows: analyzedRows.length,
+    validRowCount,
+    skippedRows,
+    mergedRows,
+    skipSummaryByReason,
+  };
 }
 
 export interface SanitizedMigrationMemberRow extends SanitizedMigrationLoan {
