@@ -44,7 +44,8 @@ import {
   RefreshCw,
   Palette,
   RotateCcw,
-  Globe
+  Globe,
+  Pencil
 } from 'lucide-react';
 import {
   getPosSettings,
@@ -54,6 +55,7 @@ import {
 import {
   getRateTiers,
   addRateTier,
+  updateRateTier,
   deleteRateTier,
   SavingsRateTier
 } from '../../services/savingsRateService';
@@ -329,6 +331,18 @@ export default function PengaturanKoperasi({
     is_forever: true,
     end_year: new Date().getFullYear() + 1,
     end_month: 12,
+    monthly_rate: '',
+    notes: ''
+  });
+  const [editingTier, setEditingTier] = useState<SavingsRateTier | null>(null);
+  const [isSavingEditTier, setIsSavingEditTier] = useState(false);
+  const [editTierForm, setEditTierForm] = useState({
+    deposit_type_code: 'WAJIB',
+    start_year: new Date().getFullYear(),
+    start_month: new Date().getMonth() + 1,
+    is_forever: true,
+    end_year: '',
+    end_month: '',
     monthly_rate: '',
     notes: ''
   });
@@ -722,6 +736,101 @@ export default function PengaturanKoperasi({
       await loadRateTiers();
     } catch (err: any) {
       showToast(err.message || 'Gagal menghapus tarif simpanan', 'error');
+    }
+  };
+
+  const handleOpenEditTier = (tier: SavingsRateTier) => {
+    const hasEnd =
+      tier.end_year !== null &&
+      tier.end_year !== undefined &&
+      tier.end_month !== null &&
+      tier.end_month !== undefined;
+    const normalizedCode = (tier.deposit_type_code || 'WAJIB').toUpperCase();
+    setEditingTier(tier);
+    setEditTierForm({
+      deposit_type_code: normalizedCode === 'SP' ? 'POKOK' : normalizedCode,
+      start_year: Number(tier.start_year),
+      start_month: Number(tier.start_month),
+      is_forever: !hasEnd,
+      end_year: hasEnd ? String(tier.end_year) : '',
+      end_month: hasEnd ? String(tier.end_month) : '',
+      monthly_rate: String(tier.monthly_rate ?? ''),
+      notes: tier.notes || ''
+    });
+  };
+
+  const handleSaveEditTier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTier || isSavingEditTier) {
+      return;
+    }
+
+    const rate = Number(editTierForm.monthly_rate);
+    if (!Number.isFinite(rate) || rate <= 0) {
+      showToast('Nominal tarif iuran harus lebih besar dari 0', 'warning');
+      return;
+    }
+
+    const startYear = Number(editTierForm.start_year);
+    const startMonth = Number(editTierForm.start_month);
+    if (!Number.isInteger(startYear) || startYear < 1900 || startYear > 2100) {
+      showToast('Tahun mulai berlaku tidak valid', 'warning');
+      return;
+    }
+    if (!Number.isInteger(startMonth) || startMonth < 1 || startMonth > 12) {
+      showToast('Bulan mulai berlaku harus antara 1 sampai 12', 'warning');
+      return;
+    }
+
+    let endYear: number | null = null;
+    let endMonth: number | null = null;
+    if (!editTierForm.is_forever) {
+      const rawEndYear = String(editTierForm.end_year ?? '').trim();
+      const rawEndMonth = String(editTierForm.end_month ?? '').trim();
+      const hasEndYear = rawEndYear !== '';
+      const hasEndMonth = rawEndMonth !== '';
+      if (hasEndYear !== hasEndMonth) {
+        showToast('Bulan dan tahun akhir harus diisi keduanya atau dikosongkan keduanya', 'warning');
+        return;
+      }
+      if (hasEndYear && hasEndMonth) {
+        endYear = Number(rawEndYear);
+        endMonth = Number(rawEndMonth);
+        if (!Number.isInteger(endYear) || endYear < 1900 || endYear > 2100) {
+          showToast('Tahun akhir berlaku tidak valid', 'warning');
+          return;
+        }
+        if (!Number.isInteger(endMonth) || endMonth < 1 || endMonth > 12) {
+          showToast('Bulan akhir berlaku harus antara 1 sampai 12', 'warning');
+          return;
+        }
+        const startIdx = startYear * 12 + startMonth;
+        const endIdx = endYear * 12 + endMonth;
+        if (endIdx < startIdx) {
+          showToast('Periode akhir tidak boleh lebih awal dari periode mulai', 'warning');
+          return;
+        }
+      }
+    }
+
+    setIsSavingEditTier(true);
+    try {
+      await updateRateTier(editingTier.id, {
+        deposit_type_code: editTierForm.deposit_type_code,
+        start_year: startYear,
+        start_month: startMonth,
+        end_year: endYear,
+        end_month: endMonth,
+        monthly_rate: rate,
+        notes: editTierForm.notes.trim() || null
+      });
+      setEditingTier(null);
+      showToast('Tarif simpanan berhasil diperbarui!', 'success');
+      await loadRateTiers();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memperbarui tarif simpanan', 'error');
+    } finally {
+      setIsSavingEditTier(false);
     }
   };
 
@@ -1620,14 +1729,27 @@ export default function PengaturanKoperasi({
                                 )}
                               </td>
                               <td className="py-3.5 px-4 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteTier(tier)}
-                                  title="Hapus tarif ini"
-                                  className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditTier(tier)}
+                                    aria-label="Edit tarif"
+                                    title="Edit tarif"
+                                    disabled={isSavingEditTier}
+                                    className="p-1.5 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTier(tier)}
+                                    title="Hapus tarif ini"
+                                    disabled={isSavingEditTier}
+                                    className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -2287,6 +2409,245 @@ export default function PengaturanKoperasi({
                     <>
                       <Save className="w-3.5 h-3.5" />
                       <span>Simpan Tarif</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Dialog Form Edit Tarif Simpanan */}
+      {editingTier && (
+        <div
+          data-testid="edit-rate-tier-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+        >
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 max-w-lg w-full overflow-hidden">
+            {/* Modal Header */}
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
+                  <Layers className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-base">Edit Tarif Simpanan</h3>
+                  <p className="text-xs text-slate-500">Perbarui nominal iuran atau rentang periode tarif simpanan</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isSavingEditTier) setEditingTier(null);
+                }}
+                disabled={isSavingEditTier}
+                aria-label="Tutup modal edit tarif"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body Form */}
+            <form onSubmit={handleSaveEditTier} noValidate className="p-6 space-y-4 text-sm">
+              {/* Jenis Simpanan */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Jenis Simpanan <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  name="deposit_type_code"
+                  aria-label="Jenis Simpanan"
+                  value={editTierForm.deposit_type_code}
+                  onChange={e => setEditTierForm({ ...editTierForm, deposit_type_code: e.target.value })}
+                  disabled={isSavingEditTier}
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 font-medium text-slate-800"
+                >
+                  <option value="POKOK">Simpanan Pokok</option>
+                  <option value="WAJIB">Simpanan Wajib</option>
+                  <option value="BELANJA">Simpanan Belanja</option>
+                  <option value="LEBARAN">Simpanan Hari Raya (Lebaran)</option>
+                </select>
+              </div>
+
+              {/* Periode Mulai */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Periode Mulai Berlaku <span className="text-rose-500">*</span>
+                </label>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Bulan Mulai</label>
+                    <select
+                      name="start_month"
+                      aria-label="Bulan Mulai"
+                      value={editTierForm.start_month}
+                      onChange={e => setEditTierForm({ ...editTierForm, start_month: Number(e.target.value) })}
+                      disabled={isSavingEditTier}
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800"
+                    >
+                      {MONTH_NAMES.map((name, idx) => (
+                        <option key={idx + 1} value={idx + 1}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Tahun Mulai</label>
+                    <input
+                      name="start_year"
+                      aria-label="Tahun Mulai"
+                      type="number"
+                      min="1900"
+                      max="2100"
+                      value={editTierForm.start_year}
+                      onChange={e => setEditTierForm({ ...editTierForm, start_year: Number(e.target.value) })}
+                      disabled={isSavingEditTier}
+                      required
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800 font-medium"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Berlaku Seterusnya Checkbox */}
+              <div className="pt-1">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    name="is_forever"
+                    aria-label="Berlaku Seterusnya"
+                    type="checkbox"
+                    checked={editTierForm.is_forever}
+                    onChange={e =>
+                      setEditTierForm({
+                        ...editTierForm,
+                        is_forever: e.target.checked,
+                        ...(e.target.checked ? { end_year: '', end_month: '' } : {})
+                      })
+                    }
+                    disabled={isSavingEditTier}
+                    className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300 cursor-pointer"
+                  />
+                  <span className="text-xs font-semibold text-slate-700">Berlaku Seterusnya (Open-Ended)</span>
+                </label>
+                <p className="text-[11px] text-slate-400 ml-6.5 mt-0.5">
+                  Tarif aktif terus digunakan hingga ada penyesuaian tarif berikutnya di masa depan.
+                </p>
+              </div>
+
+              {/* Periode Akhir (Hanya jika is_forever == false) */}
+              {!editTierForm.is_forever && (
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                    Periode Akhir Berlaku (Opsional)
+                  </label>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">Bulan Akhir</label>
+                      <select
+                        name="end_month"
+                        aria-label="Bulan Akhir"
+                        value={editTierForm.end_month}
+                        onChange={e => setEditTierForm({ ...editTierForm, end_month: e.target.value })}
+                        disabled={isSavingEditTier}
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800"
+                      >
+                        <option value="">-- Pilih Bulan --</option>
+                        {MONTH_NAMES.map((name, idx) => (
+                          <option key={idx + 1} value={String(idx + 1)}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-500 mb-1">Tahun Akhir</label>
+                      <input
+                        name="end_year"
+                        aria-label="Tahun Akhir"
+                        type="number"
+                        min="1900"
+                        max="2100"
+                        value={editTierForm.end_year}
+                        onChange={e => setEditTierForm({ ...editTierForm, end_year: e.target.value })}
+                        disabled={isSavingEditTier}
+                        placeholder="Contoh: 2026"
+                        className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800 font-medium"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Nominal Iuran */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
+                  {editTierForm.deposit_type_code === 'POKOK'
+                    ? 'Nominal Simpanan Pokok (Rp) '
+                    : 'Nominal Iuran Bulanan (Rp) '}
+                  <span className="text-rose-500">*</span>
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-2.5 text-xs font-semibold text-slate-400">Rp</span>
+                  <input
+                    name="monthly_rate"
+                    aria-label="Nominal Iuran Bulanan"
+                    type="number"
+                    min="1"
+                    step="any"
+                    value={editTierForm.monthly_rate}
+                    onChange={e => setEditTierForm({ ...editTierForm, monthly_rate: e.target.value })}
+                    disabled={isSavingEditTier}
+                    required
+                    placeholder={editTierForm.deposit_type_code === 'POKOK' ? 'Contoh: 100000' : 'Contoh: 200000'}
+                    className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800 font-semibold"
+                  />
+                </div>
+              </div>
+
+              {/* Catatan / Dasar Keputusan */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
+                  Catatan / Dasar Keputusan (Opsional)
+                </label>
+                <input
+                  name="notes"
+                  aria-label="Catatan / Dasar Keputusan"
+                  type="text"
+                  value={editTierForm.notes}
+                  onChange={e => setEditTierForm({ ...editTierForm, notes: e.target.value })}
+                  disabled={isSavingEditTier}
+                  placeholder="Contoh: Kenaikan tarif berdasarkan RAT Tahun Buku 2024"
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-800"
+                />
+              </div>
+
+              {/* Modal Actions */}
+              <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setEditingTier(null)}
+                  disabled={isSavingEditTier}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEditTier}
+                  className="px-5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingEditTier ? (
+                    <>
+                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>Menyimpan...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Simpan Perubahan</span>
                     </>
                   )}
                 </button>
