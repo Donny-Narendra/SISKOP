@@ -1,6 +1,132 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+interface EffectRecord {
+  deps?: readonly unknown[];
+  cleanup?: void | (() => void);
+}
+
+const hookHarness = vi.hoisted(() => ({
+  active: false,
+  index: 0,
+  effectIndex: 0,
+  states: [] as unknown[],
+  effects: [] as EffectRecord[],
+  pendingEffects: [] as Array<{
+    idx: number;
+    effect: () => void | (() => void);
+    deps?: readonly unknown[];
+  }>,
+  beginRender() {
+    this.index = 0;
+    this.effectIndex = 0;
+    this.pendingEffects = [];
+  },
+  flushEffects() {
+    const queue = this.pendingEffects.splice(0);
+    for (const item of queue) {
+      const prev = this.effects[item.idx];
+      if (typeof prev?.cleanup === 'function') {
+        prev.cleanup();
+      }
+      const cleanup = item.effect();
+      this.effects[item.idx] = {
+        deps: item.deps,
+        cleanup,
+      };
+    }
+  },
+  reset() {
+    for (const record of this.effects) {
+      if (typeof record?.cleanup === 'function') {
+        record.cleanup();
+      }
+    }
+    this.active = false;
+    this.index = 0;
+    this.effectIndex = 0;
+    this.states = [];
+    this.effects = [];
+    this.pendingEffects = [];
+  },
+}));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+
+  const useStateMock = ((initialState?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useState(initialState);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] =
+        typeof initialState === 'function'
+          ? (initialState as () => unknown)()
+          : initialState;
+    }
+    const setState = (next: unknown) => {
+      hookHarness.states[idx] =
+        typeof next === 'function'
+          ? (next as (prev: unknown) => unknown)(hookHarness.states[idx])
+          : next;
+    };
+    return [hookHarness.states[idx], setState];
+  }) as typeof actual.useState;
+
+  const useRefMock = ((initialValue?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useRef(initialValue);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] = { current: initialValue };
+    }
+    return hookHarness.states[idx];
+  }) as typeof actual.useRef;
+
+  const useEffectMock: typeof actual.useEffect = (effect, deps) => {
+    if (!hookHarness.active) {
+      return actual.useEffect(effect, deps);
+    }
+    const idx = hookHarness.effectIndex++;
+    const prev = hookHarness.effects[idx];
+    const shouldRun =
+      !prev ||
+      !deps ||
+      !prev.deps ||
+      deps.length !== prev.deps.length ||
+      deps.some((dep, i) => !Object.is(dep, prev.deps![i]));
+
+    if (shouldRun) {
+      hookHarness.pendingEffects.push({ idx, effect, deps });
+    }
+  };
+
+  const useContextMock: typeof actual.useContext = (context) => {
+    if (!hookHarness.active) {
+      return actual.useContext(context);
+    }
+    return (context as unknown as { _currentValue?: unknown })?._currentValue as never;
+  };
+
+  return {
+    ...actual,
+    useState: useStateMock,
+    useRef: useRefMock,
+    useEffect: useEffectMock,
+    useContext: useContextMock,
+    default: {
+      ...((actual as { default?: Record<string, unknown> }).default ?? actual),
+      useState: useStateMock,
+      useRef: useRefMock,
+      useEffect: useEffectMock,
+      useContext: useContextMock,
+    },
+  };
+});
+
 import PengaturanKoperasi, {
   formatRupiah,
   formatPeriod,
@@ -156,9 +282,20 @@ vi.mock('../../services/savingsRateService', async (importOriginal) => {
       id: 'tier-new-id',
       ...payload
     })),
+    updateRateTier: vi.fn().mockImplementation((id, updates) => Promise.resolve({
+      ...(mockTiers.find((t) => t.id === id) || mockTiers[0]),
+      id,
+      ...updates
+    })),
     deleteRateTier: vi.fn().mockResolvedValue(true)
   };
 });
+
+vi.mock('../../services/posSettingsService', () => ({
+  getPosSettings: vi.fn().mockResolvedValue({ daily_opname_quota: 15 }),
+  updatePosSettings: vi.fn().mockResolvedValue({ success: true, data: { daily_opname_quota: 15 } }),
+  DEFAULT_POS_SETTINGS: { daily_opname_quota: 15 }
+}));
 
 vi.mock('../../services/systemResetService', async (importOriginal) => {
   const actual = await importOriginal<typeof systemResetService>();
@@ -753,6 +890,315 @@ describe('PengaturanKoperasi Component - Rate Tiers Configuration UI', () => {
       expect(htmlEnabled).toContain('data-testid="btn-confirm-clear-audit"');
       expect(htmlEnabled).not.toContain('data-testid="btn-confirm-clear-audit" disabled=""');
       expect(htmlEnabled).toContain('Ya, Bersihkan Semua Audit Logs');
+    });
+  });
+
+  describe('Edit Rate Tier Modal & Actions', () => {
+    interface ElementNode {
+      type: unknown;
+      props: Record<string, any>;
+    }
+
+    const isElementNode = (node: unknown): node is ElementNode =>
+      Boolean(node && typeof node === 'object' && 'type' in node && 'props' in node);
+
+    const findElements = (
+      node: unknown,
+      predicate: (el: ElementNode) => boolean,
+      acc: ElementNode[] = []
+    ): ElementNode[] => {
+      if (!node) return acc;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          findElements(child, predicate, acc);
+        }
+        return acc;
+      }
+      if (!isElementNode(node)) return acc;
+      if (predicate(node)) {
+        acc.push(node);
+      }
+      if (node.props?.children !== undefined) {
+        findElements(node.props.children, predicate, acc);
+      }
+      return acc;
+    };
+
+    const findElement = (
+      node: unknown,
+      predicate: (el: ElementNode) => boolean
+    ): ElementNode | undefined => findElements(node, predicate)[0];
+
+    const collectText = (node: unknown): string => {
+      if (node === null || node === undefined || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(collectText).join(' ');
+      if (isElementNode(node)) return collectText(node.props?.children);
+      return '';
+    };
+
+    const flushPromises = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    const renderInteractive = () => {
+      hookHarness.beginRender();
+      const tree = PengaturanKoperasi({
+        initialLoading: false,
+        initialRateTiers: mockTiers
+      });
+      hookHarness.flushEffects();
+      return tree;
+    };
+
+    const mountInteractive = async () => {
+      hookHarness.active = true;
+      let tree = renderInteractive();
+      await flushPromises();
+      tree = renderInteractive();
+      return tree;
+    };
+
+    afterEach(() => {
+      hookHarness.reset();
+    });
+
+    it('renders Edit tarif button per tier row in static markup', () => {
+      const html = renderToStaticMarkup(
+        <PengaturanKoperasi initialLoading={false} initialRateTiers={mockTiers} />
+      );
+      const matches = html.match(/aria-label="Edit tarif"/g) || [];
+      expect(matches).toHaveLength(mockTiers.length);
+    });
+
+    it('clicking "Edit tarif" on a tier opens the modal pre-filled with its monthly_rate and start period', async () => {
+      let tree = await mountInteractive();
+      const editButtons = findElements(
+        tree,
+        (el) => el.type === 'button' && el.props['aria-label'] === 'Edit tarif'
+      );
+      expect(editButtons).toHaveLength(mockTiers.length);
+
+      // Click Edit on tier-wajib-1 (2024-01 to 2025-10, monthly_rate 150000)
+      editButtons[1].props.onClick();
+      tree = renderInteractive();
+
+      const modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      expect(modal).toBeDefined();
+      expect(collectText(modal)).toContain('Edit Tarif Simpanan');
+
+      const typeSelect = findElement(
+        modal,
+        (el) => el.type === 'select' && el.props.name === 'deposit_type_code'
+      );
+      const startMonthSelect = findElement(
+        modal,
+        (el) => el.type === 'select' && el.props.name === 'start_month'
+      );
+      const startYearInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'start_year'
+      );
+      const endMonthSelect = findElement(
+        modal,
+        (el) => el.type === 'select' && el.props.name === 'end_month'
+      );
+      const endYearInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'end_year'
+      );
+      const rateInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'monthly_rate'
+      );
+
+      expect(typeSelect?.props.value).toBe('WAJIB');
+      expect(startMonthSelect?.props.value).toBe(1);
+      expect(startYearInput?.props.value).toBe(2024);
+      expect(endMonthSelect?.props.value).toBe('10');
+      expect(endYearInput?.props.value).toBe('2025');
+      expect(rateInput?.props.value).toBe('150000');
+    });
+
+    it('changing monthly_rate and saving calls updateRateTier with tier id and new rate, shows success toast, and reloads tiers', async () => {
+      let tree = await mountInteractive();
+      vi.mocked(savingsRateService.getRateTiers).mockClear();
+
+      const editButtons = findElements(
+        tree,
+        (el) => el.type === 'button' && el.props['aria-label'] === 'Edit tarif'
+      );
+      // Click Edit on tier-wajib-2 (open-ended, start 2025-11, rate 200000)
+      editButtons[2].props.onClick();
+      tree = renderInteractive();
+
+      let modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const rateInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'monthly_rate'
+      );
+      rateInput!.props.onChange({ target: { value: '225000' } });
+      tree = renderInteractive();
+
+      modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const form = findElement(modal, (el) => el.type === 'form');
+      await form!.props.onSubmit({ preventDefault: vi.fn() });
+      tree = renderInteractive();
+
+      expect(savingsRateService.updateRateTier).toHaveBeenCalledTimes(1);
+      expect(savingsRateService.updateRateTier).toHaveBeenCalledWith('tier-wajib-2', {
+        deposit_type_code: 'WAJIB',
+        start_year: 2025,
+        start_month: 11,
+        end_year: null,
+        end_month: null,
+        monthly_rate: 225000,
+        notes: 'Tarif Simpanan Wajib Baru (Rp 200.000)'
+      });
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'Tarif simpanan berhasil diperbarui!',
+        'success'
+      );
+      expect(savingsRateService.getRateTiers).toHaveBeenCalledTimes(1);
+      expect(
+        findElement(tree, (el) => el.props['data-testid'] === 'edit-rate-tier-modal')
+      ).toBeUndefined();
+    });
+
+    it('when updateRateTier rejects, shows error toast with message and keeps modal open', async () => {
+      vi.mocked(savingsRateService.updateRateTier).mockRejectedValueOnce(
+        new Error('Server gagal memperbarui tarif')
+      );
+
+      let tree = await mountInteractive();
+      const editButtons = findElements(
+        tree,
+        (el) => el.type === 'button' && el.props['aria-label'] === 'Edit tarif'
+      );
+      editButtons[2].props.onClick();
+      tree = renderInteractive();
+
+      const modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const form = findElement(modal, (el) => el.type === 'form');
+      await form!.props.onSubmit({ preventDefault: vi.fn() });
+      tree = renderInteractive();
+
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'Server gagal memperbarui tarif',
+        'error'
+      );
+      const stillOpenModal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      expect(stillOpenModal).toBeDefined();
+    });
+
+    it('when monthly_rate = 0, shows warning toast and does not call updateRateTier', async () => {
+      let tree = await mountInteractive();
+      const editButtons = findElements(
+        tree,
+        (el) => el.type === 'button' && el.props['aria-label'] === 'Edit tarif'
+      );
+      editButtons[2].props.onClick();
+      tree = renderInteractive();
+
+      let modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const rateInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'monthly_rate'
+      );
+      rateInput!.props.onChange({ target: { value: '0' } });
+      tree = renderInteractive();
+
+      modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const form = findElement(modal, (el) => el.type === 'form');
+      await form!.props.onSubmit({ preventDefault: vi.fn() });
+      tree = renderInteractive();
+
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'Nominal tarif iuran harus lebih besar dari 0',
+        'warning'
+      );
+      expect(savingsRateService.updateRateTier).not.toHaveBeenCalled();
+      expect(
+        findElement(tree, (el) => el.props['data-testid'] === 'edit-rate-tier-modal')
+      ).toBeDefined();
+    });
+
+    it('validates end_year/end_month both-or-neither and end period >= start period', async () => {
+      let tree = await mountInteractive();
+      const editButtons = findElements(
+        tree,
+        (el) => el.type === 'button' && el.props['aria-label'] === 'Edit tarif'
+      );
+      // Open closed tier-wajib-1 (start 2024-01, end 2025-10)
+      editButtons[1].props.onClick();
+      tree = renderInteractive();
+
+      // Clear only end_year while end_month remains '10'
+      let modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      const endYearInput = findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'end_year'
+      );
+      endYearInput!.props.onChange({ target: { value: '' } });
+      tree = renderInteractive();
+
+      modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      let form = findElement(modal, (el) => el.type === 'form');
+      await form!.props.onSubmit({ preventDefault: vi.fn() });
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'Bulan dan tahun akhir harus diisi keduanya atau dikosongkan keduanya',
+        'warning'
+      );
+      expect(savingsRateService.updateRateTier).not.toHaveBeenCalled();
+
+      // Set end_year before start_year (2023 < 2024)
+      mockShowToast.mockClear();
+      modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      findElement(
+        modal,
+        (el) => el.type === 'input' && el.props.name === 'end_year'
+      )!.props.onChange({ target: { value: '2023' } });
+      tree = renderInteractive();
+
+      modal = findElement(
+        tree,
+        (el) => el.props['data-testid'] === 'edit-rate-tier-modal'
+      );
+      form = findElement(modal, (el) => el.type === 'form');
+      await form!.props.onSubmit({ preventDefault: vi.fn() });
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'Periode akhir tidak boleh lebih awal dari periode mulai',
+        'warning'
+      );
+      expect(savingsRateService.updateRateTier).not.toHaveBeenCalled();
     });
   });
 });
