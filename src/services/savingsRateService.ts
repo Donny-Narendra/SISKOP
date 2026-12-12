@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { loadSyncedMasterData, type SyncVersionsResponse } from '../utils/masterSyncCache';
 import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
 
 export type DepositTypeCode = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN';
@@ -861,7 +862,12 @@ export function buildSavingsRateResolver(
  * lalu mengembalikan resolver sinkron getRateForPeriod, hasActiveTier, dan resolveMemberRate.
  */
 export async function loadSavingsRateConfig(
-  forceRefresh = false
+  forceRefresh = false,
+  options?: {
+    useSyncedDepositTypes?: boolean;
+    forceDepositTypesRefresh?: boolean;
+    prefetchedVersions?: SyncVersionsResponse | null;
+  }
 ): Promise<SavingsRateResolver> {
   const [tiers, memberLebaranRates] = await Promise.all([
     getRateTiers(undefined, forceRefresh).catch(() => [] as SavingsRateTier[]),
@@ -869,7 +875,34 @@ export async function loadSavingsRateConfig(
   ]);
 
   let depositTypes: DepositTypeRateRef[] = [];
-  if (!forceRefresh && cachedDepositTypes !== null) {
+  if (options?.useSyncedDepositTypes) {
+    try {
+      const syncRes = await loadSyncedMasterData<DepositTypeRateRef[]>({
+        tableName: 'deposit_types',
+        forceRefresh: options.forceDepositTypesRefresh ?? false,
+        prefetchedVersions: options.prefetchedVersions,
+        fetcher: async () => {
+          const resp = await apiFetch<{ types?: DepositTypeRateRef[] }>('/api/deposits/types', {
+            method: 'GET',
+          });
+          return Array.isArray(resp?.types) ? resp.types : [];
+        },
+      });
+      depositTypes = syncRes.data.filter(
+        (row: any) =>
+          row &&
+          typeof row === 'object' &&
+          ('code' in row || 'name' in row) &&
+          !('commitment_amount' in row)
+      );
+      cachedDepositTypes = depositTypes;
+    } catch (err) {
+      console.warn('Gagal memuat deposit_types di loadSavingsRateConfig:', err);
+    }
+    if (cachedDepositTypes === null) {
+      cachedDepositTypes = depositTypes;
+    }
+  } else if (!forceRefresh && cachedDepositTypes !== null) {
     depositTypes = cachedDepositTypes;
   } else {
     try {

@@ -1,4 +1,10 @@
 import { apiFetch } from '../lib/apiClient';
+import {
+  loadSyncedMasterData,
+  invalidateMasterCache,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import { normalizeSatker } from '../utils/memberMigrationParser';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
 
@@ -134,6 +140,10 @@ export async function batchUpdateMemberSatker(
 
     processed += chunk.length;
     onProgress?.(Math.min(processed, total), total);
+  }
+
+  if (updatedCount > 0 || (processed > 0 && errors.length === 0)) {
+    await invalidateMasterCache('anggota');
   }
 
   return { updatedCount, errors };
@@ -494,17 +504,33 @@ export async function getPinjamanById(id: string) {
   return res.loan;
 }
 
-export async function getLoanTypes(): Promise<LoanType[]> {
-  const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
-    '/api/loans/products',
-    { method: 'GET' }
-  );
-  const raw = Array.isArray(res?.loan_types)
-    ? res.loan_types
-    : Array.isArray(res?.products)
-      ? res.products
-      : [];
-  return raw
+export async function getLoanTypes(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}): Promise<LoanType[]> {
+  const syncRes = await loadSyncedMasterData<LoanType[]>({
+    tableName: 'loan_types',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: async () => {
+      const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
+        '/api/loans/products',
+        { method: 'GET' }
+      );
+      return Array.isArray(res?.loan_types)
+        ? res.loan_types
+        : Array.isArray(res?.products)
+          ? res.products
+          : [];
+    },
+  });
+  options?.onSyncMeta?.({
+    version: syncRes.version,
+    source: syncRes.source,
+    syncedAt: syncRes.syncedAt,
+  });
+  return syncRes.data
     .map((lt) => ({
       ...lt,
       max_duration_months: Number(lt.max_duration_months ?? 24),
@@ -522,6 +548,7 @@ export async function addLoanType(loanType: Omit<LoanType, 'id'>): Promise<LoanT
       body: JSON.stringify(loanType),
     }
   );
+  await invalidateMasterCache('loan_types');
   return (res.loan_type ?? res.product) as LoanType;
 }
 
@@ -533,6 +560,7 @@ export async function updateLoanType(id: string, updates: Partial<Omit<LoanType,
       body: JSON.stringify({ id, ...updates }),
     }
   );
+  await invalidateMasterCache('loan_types');
   return (res.loan_type ?? res.product) as LoanType;
 }
 
@@ -542,6 +570,7 @@ export async function deleteLoanType(id: string, soft: boolean = false): Promise
   await apiFetch(`/api/loans/products?${qs.toString()}`, {
     method: 'DELETE',
   });
+  await invalidateMasterCache('loan_types');
 }
 
 export async function getLoans(memberId: string): Promise<Loan[]> {

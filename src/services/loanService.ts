@@ -1,5 +1,13 @@
 import { apiFetch } from '../lib/apiClient';
 import {
+  loadSyncedMasterData,
+  getCachedMasterIfFresh,
+  getServerSyncVersions,
+  invalidateMasterCache,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
+import {
   getActiveSavingsRateTiers,
   loadSavingsRateConfig,
   resolveMemberSavingsRate,
@@ -373,11 +381,65 @@ export const calculateRemainingInstallmentDeficit = (
   return Math.max(0, Math.round(target - paid));
 };
 
-export async function getActiveLoanTypes(): Promise<LoanType[]> {
+export async function getActiveLoanTypes(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}): Promise<LoanType[]> {
+  let serverVersion: number | undefined;
+  const prefetchedVersion = options?.prefetchedVersions?.versions?.loan_types;
+  if (
+    typeof prefetchedVersion === 'number' &&
+    Number.isFinite(prefetchedVersion) &&
+    prefetchedVersion >= 0
+  ) {
+    serverVersion = prefetchedVersion;
+  }
+
+  if (!options?.forceRefresh) {
+    if (serverVersion === undefined) {
+      const versionsRes = await getServerSyncVersions(['loan_types']);
+      const fetchedVersion = versionsRes?.versions?.loan_types;
+      if (
+        typeof fetchedVersion === 'number' &&
+        Number.isFinite(fetchedVersion) &&
+        fetchedVersion >= 0
+      ) {
+        serverVersion = fetchedVersion;
+      }
+    }
+
+    if (
+      typeof serverVersion === 'number' &&
+      Number.isFinite(serverVersion) &&
+      serverVersion >= 0
+    ) {
+      const hit = await getCachedMasterIfFresh<LoanType[]>('loan_types', serverVersion);
+      if (hit) {
+        options?.onSyncMeta?.({
+          version: hit.version,
+          source: hit.source,
+          syncedAt: hit.syncedAt,
+        });
+        return hit.data.filter((lt) => Boolean(lt.is_active));
+      }
+    }
+  }
+
   const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
     '/api/loans/products?active_only=true',
     { method: 'GET' }
   );
+  options?.onSyncMeta?.({
+    version:
+      typeof serverVersion === 'number' &&
+      Number.isFinite(serverVersion) &&
+      serverVersion >= 0
+        ? serverVersion
+        : 0,
+    source: 'network',
+    syncedAt: new Date().toISOString(),
+  });
   return res.products || res.loan_types || [];
 }
 
@@ -782,6 +844,7 @@ export async function bulkImportLoanTypes(
     method: 'POST',
     body: JSON.stringify({ items }),
   });
+  await invalidateMasterCache('loan_types');
   return {
     success: Boolean(res?.success ?? true),
     imported: Number(res?.imported ?? 0),
@@ -798,12 +861,29 @@ export const loanService = {
   bulkSettleLoanInstallments,
   bulkImportLoanTypes,
 
-  async getAllLoanTypes(): Promise<LoanType[]> {
-    const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
-      '/api/loans/products',
-      { method: 'GET' }
-    );
-    return res.products || res.loan_types || [];
+  async getAllLoanTypes(options?: {
+    forceRefresh?: boolean;
+    prefetchedVersions?: SyncVersionsResponse | null;
+    onSyncMeta?: (meta: SyncMetadata) => void;
+  }): Promise<LoanType[]> {
+    const syncRes = await loadSyncedMasterData<LoanType[]>({
+      tableName: 'loan_types',
+      forceRefresh: options?.forceRefresh,
+      prefetchedVersions: options?.prefetchedVersions,
+      fetcher: async () => {
+        const res = await apiFetch<{ products?: LoanType[]; loan_types?: LoanType[] }>(
+          '/api/loans/products',
+          { method: 'GET' }
+        );
+        return res.products || res.loan_types || [];
+      },
+    });
+    options?.onSyncMeta?.({
+      version: syncRes.version,
+      source: syncRes.source,
+      syncedAt: syncRes.syncedAt,
+    });
+    return syncRes.data;
   },
 
   async createLoanProduct(payload: Omit<LoanType, 'id'>): Promise<LoanType> {
@@ -814,6 +894,7 @@ export const loanService = {
         body: JSON.stringify(payload),
       }
     );
+    await invalidateMasterCache('loan_types');
     return (res.product || res.loan_type) as LoanType;
   },
 
@@ -828,6 +909,7 @@ export const loanService = {
         body: JSON.stringify({ id, ...updates }),
       }
     );
+    await invalidateMasterCache('loan_types');
     return (res.product || res.loan_type) as LoanType;
   },
 
@@ -837,6 +919,7 @@ export const loanService = {
     await apiFetch<{ success?: boolean }>(`/api/loans/products?${qs.toString()}`, {
       method: 'DELETE',
     });
+    await invalidateMasterCache('loan_types');
   },
 
   async getLoanApplications(statusTab: LoanApplicationStatusTab = 'PENDING') {

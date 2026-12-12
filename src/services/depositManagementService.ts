@@ -3,6 +3,12 @@
 
 import { apiFetch } from '../lib/apiClient';
 import {
+  loadSyncedMasterData,
+  invalidateMasterCache,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
+import {
   getRateTiers,
   buildSavingsRateResolver,
   loadSavingsRateConfig,
@@ -76,12 +82,30 @@ export interface MonthlyDepositCommitment {
   };
 }
 
-export async function getDepositTypes(): Promise<DepositType[]> {
-  const res = await apiFetch<{ types?: DepositType[] }>('/api/deposits/types', {
-    method: 'GET',
+export async function getDepositTypes(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}): Promise<DepositType[]> {
+  const syncRes = await loadSyncedMasterData<DepositType[]>({
+    tableName: 'deposit_types',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: async () => {
+      const res = await apiFetch<{ types?: DepositType[] }>('/api/deposits/types', {
+        method: 'GET',
+      });
+      return (res?.types || []) as DepositType[];
+    },
   });
 
-  const depositTypes = (res?.types || []) as DepositType[];
+  options?.onSyncMeta?.({
+    version: syncRes.version,
+    source: syncRes.source,
+    syncedAt: syncRes.syncedAt,
+  });
+
+  const depositTypes = syncRes.data;
 
   try {
     const today = new Date();
@@ -118,6 +142,7 @@ export async function addDepositType(depositType: Omit<DepositType, 'id'>): Prom
     body: JSON.stringify(dbPayload),
   });
   clearTierCache();
+  await invalidateMasterCache('deposit_types');
   return res.type;
 }
 
@@ -128,6 +153,7 @@ export async function updateDepositType(id: string, updates: Partial<Omit<Deposi
     body: JSON.stringify({ id, ...dbUpdates }),
   });
   clearTierCache();
+  await invalidateMasterCache('deposit_types');
   return res.type;
 }
 
@@ -136,6 +162,7 @@ export async function deleteDepositType(id: string): Promise<void> {
     method: 'DELETE',
   });
   clearTierCache();
+  await invalidateMasterCache('deposit_types');
 }
 
 export interface BulkImportDepositTypeItem {
@@ -167,6 +194,7 @@ export async function bulkImportDepositTypes(
     body: JSON.stringify({ items }),
   });
   clearTierCache();
+  await invalidateMasterCache('deposit_types');
   return {
     success: Boolean(res?.success ?? true),
     imported: Number(res?.imported ?? 0),
