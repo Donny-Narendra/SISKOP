@@ -6,6 +6,7 @@ import {
   computeCriticalStockDelta,
   isProductCritical,
 } from '../../lib/dashboardMetrics';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ProductJoinedRow {
@@ -226,6 +227,8 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     await updateStmt.run();
   }
 
+  await bumpSyncVersion(env.DB, 'products');
+
   const updated = await fetchProductById(env.DB, id);
   const serialized = updated ? serializeProduct(updated) : null;
 
@@ -288,6 +291,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       await deactivateStmt.run();
     }
 
+    await bumpSyncVersion(env.DB, 'products');
+
     await writeAuditLog(env.DB, {
       userId: data.user.id,
       userEmail: data.user.email,
@@ -347,6 +352,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     }
     throw err;
   }
+
+  await bumpSyncVersion(env.DB, 'products');
 
   await writeAuditLog(env.DB, {
     userId: data.user.id,

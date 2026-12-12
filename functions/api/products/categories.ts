@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody } from '../../lib/d1Helpers';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CategoryRow {
@@ -147,7 +148,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
-      await executeChunkedBatch(env.DB, statements, 60);
+      const batchResults = await executeChunkedBatch(env.DB, statements, 60);
+      const hasMetaChanges = batchResults.some((r) => typeof r.meta?.changes === 'number');
+      const totalChanges = batchResults.reduce(
+        (sum, r) => sum + Number(r.meta?.changes ?? 0),
+        0
+      );
+      if (!hasMetaChanges || totalChanges > 0) {
+        await bumpSyncVersion(env.DB, 'products');
+      }
     }
 
     return jsonResponse(
@@ -193,6 +202,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   )
     .bind(id, name, description, nowIso, nowIso)
     .run();
+
+  await bumpSyncVersion(env.DB, 'products');
 
   const created: CategoryRow = {
     id,
@@ -279,6 +290,8 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     .bind(name, nextDescription, nowIso, id)
     .run();
 
+  await bumpSyncVersion(env.DB, 'products');
+
   const updated: CategoryRow = {
     ...existing,
     name,
@@ -334,6 +347,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   await env.DB.prepare('DELETE FROM product_categories WHERE id = ?').bind(id).run();
+
+  await bumpSyncVersion(env.DB, 'products');
 
   await writeAuditLog(env.DB, {
     userId: data.user.id,

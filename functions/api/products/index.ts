@@ -6,6 +6,7 @@ import {
   isProductCritical,
   safeRecalculateDashboardMetrics,
 } from '../../lib/dashboardMetrics';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ProductJoinedRow {
@@ -254,6 +255,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       const updatedCount = Number(res.meta?.changes ?? 0);
       if (updatedCount > 0) {
+        await bumpSyncVersion(env.DB, 'products');
         await safeRecalculateDashboardMetrics(env.DB);
       }
 
@@ -298,6 +300,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         ).bind(nowIso),
       ]);
       const deletedCount = Number(batchResults[0]?.meta?.changes ?? 0);
+      if (deletedCount > 0) {
+        await bumpSyncVersion(env.DB, 'products');
+      }
 
       await writeAuditLog(env.DB, {
         userId: data.user.id,
@@ -473,6 +478,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     if (writtenCount > 0) {
+      await bumpSyncVersion(env.DB, 'products');
       await safeRecalculateDashboardMetrics(env.DB);
     }
 
@@ -614,6 +620,23 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     await insertStmt.run();
   }
 
+  await bumpSyncVersion(env.DB, 'products');
+
+  let syncVersion: number | null = null;
+  try {
+    const verRow = await env.DB.prepare(
+      'SELECT version FROM sync_versions WHERE table_name = ? LIMIT 1'
+    )
+      .bind('products')
+      .first<{ version: number }>();
+    const parsed = Number(verRow?.version);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      syncVersion = parsed;
+    }
+  } catch {
+    // Fail open if sync_versions table is absent in legacy test mocks
+  }
+
   const product = serializeProduct({
     id,
     sku,
@@ -641,5 +664,5 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     notes: `Tambah produk baru: ${sku} - ${name}`,
   });
 
-  return jsonResponse({ product }, 201);
+  return jsonResponse({ product, sync_version: syncVersion }, 201);
 };
