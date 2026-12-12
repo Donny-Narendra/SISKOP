@@ -5,6 +5,7 @@ import AdminLayout from '../../components/layout/AdminLayout';
 import { ProductCategory, getProductCategories, addProductCategory, updateProductCategory, deleteProductCategory } from '../../services/koperasiService';
 import CategoryImportModal from '../../components/categories/CategoryImportModal';
 import { exportCategoryTemplate, parseCategoryUpload, batchInsertCategories, normalizeCategoryName, CategoryImportProgress, ParseResult } from '../../services/categoryExcelService';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenKategori() {
@@ -142,11 +143,7 @@ export default function ManajemenKategori() {
       const result = await batchInsertCategories(parseResult.newCategories, (progress) => {
         setImportProgress(progress);
       });
-      try {
-        localStorage.removeItem('siskop_pos_catalog_cache_v1');
-      } catch {
-        // ignore storage errors
-      }
+      await invalidateMasterCache('products');
       const insertedCount = result.inserted;
       const skippedCount = parseResult.duplicateCategories.length + result.skipped;
       setIsImportModalOpen(false);

@@ -14,6 +14,7 @@ import {
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts, ProductParseResult } from '../../services/productExcelService';
 import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
 import { useFeedback } from '../../context/FeedbackContext';
 
 export default function ManajemenProduk() {
@@ -335,11 +336,7 @@ export default function ManajemenProduk() {
       const result = await batchUpsertProducts(parseResult, (progress) => {
         setImportProgress(progress);
       });
-      try {
-        localStorage.removeItem('siskop_pos_catalog_cache_v1');
-      } catch {
-        // ignore storage errors
-      }
+      await invalidateMasterCache('products');
       setIsTemplateModalOpen(false);
       resetImportModalState();
       await fetchProducts();
