@@ -7,6 +7,7 @@ import {
   getServerSyncVersions,
   invalidateMasterCache,
   LEGACY_POS_CATALOG_CACHE_KEY,
+  LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY,
   loadSyncedMasterData,
   markMasterVersionChecked,
   MASTER_SYNC_DB_NAME,
@@ -1013,10 +1014,13 @@ describe('masterSyncCache', () => {
       expect(removeItem).toHaveBeenCalledTimes(2);
       expect(removeItem).toHaveBeenLastCalledWith('siskop_pos_catalog_cache_v1');
 
-      // 3. clearAllMasterSyncCache() removes legacy key
+      // 3. clearAllMasterSyncCache() removes both legacy keys
       await clearAllMasterSyncCache();
-      expect(removeItem).toHaveBeenCalledTimes(3);
-      expect(removeItem).toHaveBeenLastCalledWith('siskop_pos_catalog_cache_v1');
+      expect(removeItem).toHaveBeenCalledTimes(4);
+      expect(
+        removeItem.mock.calls.filter(([key]) => key === 'siskop_pos_catalog_cache_v1')
+      ).toHaveLength(3);
+      expect(removeItem).toHaveBeenCalledWith('simkop_savings_rate_tiers');
     });
 
     it('safely ignores errors if localStorage.removeItem throws during legacy cleanup', async () => {
@@ -1035,7 +1039,126 @@ describe('masterSyncCache', () => {
       await expect(invalidateMasterCache('products')).resolves.toBeUndefined();
       await expect(clearAllMasterSyncCache()).resolves.toBeUndefined();
 
+      expect(removeItem).toHaveBeenCalledTimes(4);
+      expect(removeItem).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
+      expect(removeItem).toHaveBeenCalledWith('simkop_savings_rate_tiers');
+    });
+  });
+
+  describe("'savings_rate_tiers' sync and legacy localStorage cleanup", () => {
+    it("supports cold/warm sync and version bump revalidation for 'savings_rate_tiers'", async () => {
+      let nowMs = 1_700_004_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const mockIdb = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+
+      let serverVersion = 1;
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { savings_rate_tiers: serverVersion },
+          updatedAt: { savings_rate_tiers: '2026-12-12T01:00:00Z' },
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const tiersV1 = [{ id: 'tier-1', deposit_type_code: 'WAJIB', amount: 50000 }];
+      const tiersV2 = [{ id: 'tier-1', deposit_type_code: 'WAJIB', amount: 75000 }];
+      const fetcher = vi.fn().mockResolvedValueOnce(tiersV1).mockResolvedValueOnce(tiersV2);
+
+      const cold = await loadSyncedMasterData({
+        tableName: 'savings_rate_tiers',
+        fetcher,
+      });
+      expect(cold).toMatchObject({ data: tiersV1, version: 1, source: 'network' });
+      expect(mockIdb.backingStore.get('savings_rate_tiers')).toMatchObject({
+        tableName: 'savings_rate_tiers',
+        version: 1,
+        data: tiersV1,
+      });
+
+      const warm = await loadSyncedMasterData({
+        tableName: 'savings_rate_tiers',
+        fetcher,
+      });
+      expect(warm).toMatchObject({ data: tiersV1, version: 1, source: 'cache' });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      serverVersion = 2;
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const bumped = await loadSyncedMasterData({
+        tableName: 'savings_rate_tiers',
+        fetcher,
+      });
+      expect(bumped).toMatchObject({ data: tiersV2, version: 2, source: 'network' });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it("cleans up legacy localStorage 'simkop_savings_rate_tiers' on loadSyncedMasterData('savings_rate_tiers') and not when loading 'anggota'", async () => {
+      const removeItem = vi.fn();
+      vi.stubGlobal('localStorage', { removeItem });
+      vi.stubGlobal(
+        'fetch',
+        mockFetchJson({
+          versions: { anggota: 1, savings_rate_tiers: 1 },
+          updatedAt: {},
+        })
+      );
+
+      expect(LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY).toBe('simkop_savings_rate_tiers');
+
+      await loadSyncedMasterData({
+        tableName: 'anggota',
+        fetcher: vi.fn().mockResolvedValue(['A1']),
+      });
+      expect(removeItem).not.toHaveBeenCalled();
+
+      await loadSyncedMasterData({
+        tableName: 'savings_rate_tiers',
+        fetcher: vi.fn().mockResolvedValue(['T1']),
+      });
+      expect(removeItem).toHaveBeenCalledTimes(1);
+      expect(removeItem).toHaveBeenLastCalledWith('simkop_savings_rate_tiers');
+    });
+
+    it("cleans up legacy localStorage 'simkop_savings_rate_tiers' on invalidateMasterCache('savings_rate_tiers') and clearAllMasterSyncCache()", async () => {
+      const removeItem = vi.fn();
+      vi.stubGlobal('localStorage', { removeItem });
+
+      await invalidateMasterCache('anggota');
+      expect(removeItem).not.toHaveBeenCalled();
+
+      await invalidateMasterCache('savings_rate_tiers');
+      expect(removeItem).toHaveBeenCalledTimes(1);
+      expect(removeItem).toHaveBeenLastCalledWith('simkop_savings_rate_tiers');
+
+      await clearAllMasterSyncCache();
       expect(removeItem).toHaveBeenCalledTimes(3);
+      expect(removeItem).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
+      expect(removeItem).toHaveBeenCalledWith('simkop_savings_rate_tiers');
+    });
+
+    it("safely ignores errors if localStorage.removeItem throws during 'savings_rate_tiers' legacy cleanup", async () => {
+      const removeItem = vi.fn(() => {
+        throw new Error('SecurityError: storage disabled');
+      });
+      vi.stubGlobal('localStorage', { removeItem });
+      vi.stubGlobal(
+        'fetch',
+        mockFetchJson({ versions: { savings_rate_tiers: 1 }, updatedAt: {} })
+      );
+
+      await expect(
+        loadSyncedMasterData({
+          tableName: 'savings_rate_tiers',
+          fetcher: vi.fn().mockResolvedValue(['T1']),
+        })
+      ).resolves.toMatchObject({ data: ['T1'], version: 1 });
+      await expect(invalidateMasterCache('savings_rate_tiers')).resolves.toBeUndefined();
+      await expect(clearAllMasterSyncCache()).resolves.toBeUndefined();
+
+      expect(removeItem).toHaveBeenCalledTimes(4);
+      expect(removeItem).toHaveBeenCalledWith('simkop_savings_rate_tiers');
       expect(removeItem).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
     });
   });

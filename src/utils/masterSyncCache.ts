@@ -5,8 +5,14 @@ export const MASTER_SYNC_DB_VERSION = 1;
 export const MASTER_SYNC_STORE_NAME = 'master_tables';
 export const VERSION_CHECK_COOLDOWN_MS = 15_000;
 export const LEGACY_POS_CATALOG_CACHE_KEY = 'siskop_pos_catalog_cache_v1';
+export const LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY = 'simkop_savings_rate_tiers';
 
-export type SyncMasterTable = 'anggota' | 'deposit_types' | 'loan_types' | 'products';
+export type SyncMasterTable =
+  | 'anggota'
+  | 'deposit_types'
+  | 'loan_types'
+  | 'products'
+  | 'savings_rate_tiers';
 
 export interface SyncVersionsResponse {
   versions: Record<string, number>;
@@ -58,13 +64,25 @@ function normalizeRequestedTables(tables: SyncMasterTable[]): SyncMasterTable[] 
   return Array.from(new Set(tables)).sort();
 }
 
-function cleanupLegacyPosCatalogCache(): void {
+const LEGACY_TABLE_STORAGE_KEYS: Partial<Record<SyncMasterTable, string>> = {
+  products: LEGACY_POS_CATALOG_CACHE_KEY,
+  savings_rate_tiers: LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY,
+};
+
+function removeLegacyStorageKey(storageKey: string): void {
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') {
-      localStorage.removeItem(LEGACY_POS_CATALOG_CACHE_KEY);
+      localStorage.removeItem(storageKey);
     }
   } catch {
     // Ignore storage access errors in restricted/SSR contexts
+  }
+}
+
+function cleanupLegacyTableStorage(tableName: SyncMasterTable): void {
+  const legacyKey = LEGACY_TABLE_STORAGE_KEYS[tableName];
+  if (legacyKey) {
+    removeLegacyStorageKey(legacyKey);
   }
 }
 
@@ -454,9 +472,7 @@ export async function getCachedMasterIfFresh<T>(
 export async function loadSyncedMasterData<T>(
   options: LoadSyncedMasterOptions<T>
 ): Promise<SyncedMasterLoadResult<T>> {
-  if (options.tableName === 'products') {
-    cleanupLegacyPosCatalogCache();
-  }
+  cleanupLegacyTableStorage(options.tableName);
 
   const prefetchedVersion = options.prefetchedVersions?.versions?.[options.tableName];
   const hasPrefetchedVersion = isValidSyncVersion(prefetchedVersion);
@@ -563,9 +579,7 @@ export async function patchCachedMasterData<T>(
  * Removes a single master table entry from both in-memory fallback and IndexedDB.
  */
 export async function invalidateMasterCache(tableName: SyncMasterTable): Promise<void> {
-  if (tableName === 'products') {
-    cleanupLegacyPosCatalogCache();
-  }
+  cleanupLegacyTableStorage(tableName);
 
   memoryFallbackCache.delete(tableName);
   failedIdbTables.delete(tableName);
@@ -582,7 +596,8 @@ export async function invalidateMasterCache(tableName: SyncMasterTable): Promise
  * Purges all cached master tables (PII protection on logout, session expiry, or account switch).
  */
 export async function clearAllMasterSyncCache(): Promise<void> {
-  cleanupLegacyPosCatalogCache();
+  removeLegacyStorageKey(LEGACY_POS_CATALOG_CACHE_KEY);
+  removeLegacyStorageKey(LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY);
   memoryFallbackCache.clear();
   failedIdbTables.clear();
   inFlightVersionRequests.clear();
