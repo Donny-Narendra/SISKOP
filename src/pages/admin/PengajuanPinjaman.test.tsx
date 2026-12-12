@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import PengajuanPinjaman, {
   SimulationPanel,
   formatCurrency,
@@ -10,9 +10,13 @@ import PengajuanPinjaman, {
   isBackdatedLoanDate,
   computeInstallmentScheduleRange,
   isActiveApplicantMember,
+  fetchSyncedActiveLoanApplicants,
+  fetchSyncedActiveLoanTypes,
 } from './PengajuanPinjaman';
 import { loanService, MIN_REMAINING_THP } from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
+import { apiFetch } from '../../lib/apiClient';
+import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
 
 // Mock AdminLayout
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -1576,6 +1580,138 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(html).toContain('79060276');
       expect(html).toContain('Sertu Agus');
       expect(html).toContain('Satker: PITU');
+    });
+  });
+
+  describe('Phase 112 Sync Integration & Manual Refresh', () => {
+    const mockedApiFetch = vi.mocked(apiFetch);
+
+    beforeEach(async () => {
+      await clearAllMasterSyncCache();
+      mockedApiFetch.mockReset();
+      mockedApiFetch.mockResolvedValue({});
+      vi.unstubAllGlobals();
+    });
+
+    afterEach(async () => {
+      await clearAllMasterSyncCache();
+      mockedApiFetch.mockReset();
+      mockedApiFetch.mockResolvedValue({});
+      vi.unstubAllGlobals();
+    });
+
+    it('renders Segarkan daftar anggota RefreshCw button inside Anggota Pemohon header', () => {
+      const html = renderToStaticMarkup(<PengajuanPinjaman />);
+
+      expect(html).toContain('Anggota Pemohon');
+      expect(html).toContain('title="Segarkan daftar anggota"');
+      expect(html).toContain('aria-label="Segarkan daftar anggota"');
+      expect(html).toMatch(
+        /Anggota Pemohon[\s\S]*title="Segarkan daftar anggota"[\s\S]*aria-label="Segarkan daftar anggota"/
+      );
+    });
+
+    it('rejects BLOCKED alongside RESIGNED, KELUAR, NONAKTIF, and SUSPENDED in isActiveApplicantMember', () => {
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'ACTIVE' })).toBe(true);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'BLOCKED' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'RESIGNED' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'KELUAR' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'nonaktif', membership_status: 'ACTIVE' })).toBe(false);
+      expect(isActiveApplicantMember({ status: 'aktif', membership_status: 'SUSPENDED' })).toBe(false);
+    });
+
+    it('shares single anggota cache via masterSyncCache within 15s cooldown and re-fetches on forceRefresh', async () => {
+      let version = 5;
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith('/api/sync/versions')) {
+          return new Response(
+            JSON.stringify({
+              versions: { anggota: version, loan_types: 1 },
+              updatedAt: { anggota: '2026-12-12T03:00:00.000Z' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      });
+      vi.stubGlobal('fetch', fetchSpy);
+
+      mockedApiFetch.mockImplementation(async (endpoint) => {
+        if (endpoint === '/api/members') {
+          return {
+            members: [
+              { id: 'm-1', nrp: '1001', nama: 'Aktif Satu', status: 'aktif', membership_status: 'ACTIVE' },
+              { id: 'm-2', nrp: '1002', nama: 'Diblokir', status: 'aktif', membership_status: 'BLOCKED' },
+              { id: 'm-3', nrp: '1003', nama: 'Resign', status: 'nonaktif', membership_status: 'RESIGNED' },
+            ],
+          };
+        }
+        return {};
+      });
+
+      const first = await fetchSyncedActiveLoanApplicants();
+      expect(first.map((m) => m.id)).toEqual(['m-1']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const warm = await fetchSyncedActiveLoanApplicants();
+      expect(warm.map((m) => m.id)).toEqual(['m-1']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      version = 6;
+      mockedApiFetch.mockResolvedValueOnce({
+        members: [
+          { id: 'm-1', nrp: '1001', nama: 'Aktif Satu', status: 'aktif', membership_status: 'ACTIVE' },
+          { id: 'm-4', nrp: '1004', nama: 'Aktif Baru', status: 'aktif', membership_status: 'ACTIVE' },
+          { id: 'm-5', nrp: '1005', nama: 'Suspended', status: 'aktif', membership_status: 'SUSPENDED' },
+        ],
+      });
+
+      const refreshed = await fetchSyncedActiveLoanApplicants({ forceRefresh: true });
+      expect(refreshed.map((m) => m.id)).toEqual(['m-1', 'm-4']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('populates loan_types cache, filters inactive rows in memory, and hits warm cache within 15s', async () => {
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith('/api/sync/versions')) {
+          return new Response(
+            JSON.stringify({
+              versions: { anggota: 1, loan_types: 3 },
+              updatedAt: { loan_types: '2026-12-12T03:00:00.000Z' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      });
+      vi.stubGlobal('fetch', fetchSpy);
+
+      mockedApiFetch.mockImplementation(async (endpoint) => {
+        if (endpoint === '/api/loans/products') {
+          return {
+            loan_types: [
+              { id: 'lt-1', name: 'Pinjaman Reguler', max_duration_months: 24, is_active: true },
+              { id: 'lt-2', name: 'Pinjaman Nonaktif', max_duration_months: 12, is_active: false },
+              { id: 'lt-3', name: 'Pembiayaan Barang', max_duration_months: 18, is_active: 1 },
+            ],
+          };
+        }
+        return {};
+      });
+
+      const firstTypes = await fetchSyncedActiveLoanTypes();
+      expect(firstTypes.map((lt) => lt.id)).toEqual(['lt-3', 'lt-1']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/loans/products', { method: 'GET' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const secondTypes = await fetchSyncedActiveLoanTypes();
+      expect(secondTypes.map((lt) => lt.id)).toEqual(['lt-3', 'lt-1']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
   });
 });
