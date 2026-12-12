@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface SavingsRateTierRow {
@@ -205,24 +206,27 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const id =
       typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
 
-    await context.env.DB.prepare(
+    const insertStmt = context.env.DB.prepare(
       `INSERT INTO savings_rate_tiers (
          id, deposit_type_code, start_year, start_month, end_year, end_month, monthly_rate, notes, created_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        id,
-        depositTypeCode,
-        startYear,
-        startMonth,
-        endYear,
-        endMonth,
-        monthlyRate,
-        notes,
-        nowIso,
-        nowIso
-      )
-      .run();
+    ).bind(
+      id,
+      depositTypeCode,
+      startYear,
+      startMonth,
+      endYear,
+      endMonth,
+      monthlyRate,
+      notes,
+      nowIso,
+      nowIso
+    );
+
+    await context.env.DB.batch([
+      insertStmt,
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     const created = await context.env.DB.prepare(
       'SELECT * FROM savings_rate_tiers WHERE id = ? LIMIT 1'
@@ -440,24 +444,27 @@ async function handleUpdateRate(
       return jsonResponse({ error: 'monthly_rate harus lebih besar dari 0.' }, 400);
     }
 
-    await context.env.DB.prepare(
+    const updateStmt = context.env.DB.prepare(
       `UPDATE savings_rate_tiers
        SET deposit_type_code = ?, start_year = ?, start_month = ?,
            end_year = ?, end_month = ?, monthly_rate = ?, notes = ?, updated_at = ?
        WHERE id = ?`
-    )
-      .bind(
-        nextCode,
-        nextStartYear,
-        nextStartMonth,
-        nextEndYear,
-        nextEndMonth,
-        nextMonthlyRate,
-        nextNotes,
-        nowIso,
-        id
-      )
-      .run();
+    ).bind(
+      nextCode,
+      nextStartYear,
+      nextStartMonth,
+      nextEndYear,
+      nextEndMonth,
+      nextMonthlyRate,
+      nextNotes,
+      nowIso,
+      id
+    );
+
+    await context.env.DB.batch([
+      updateStmt,
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     const updated = await context.env.DB.prepare(
       'SELECT * FROM savings_rate_tiers WHERE id = ? LIMIT 1'
@@ -621,9 +628,14 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       return jsonResponse({ error: 'Tier tarif simpanan tidak ditemukan.' }, 404);
     }
 
-    await context.env.DB.prepare('DELETE FROM savings_rate_tiers WHERE id = ?')
-      .bind(id)
-      .run();
+    const deleteStmt = context.env.DB.prepare(
+      'DELETE FROM savings_rate_tiers WHERE id = ?'
+    ).bind(id);
+
+    await context.env.DB.batch([
+      deleteStmt,
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     await writeAuditLog(context.env.DB, {
       userId: actor.id,
