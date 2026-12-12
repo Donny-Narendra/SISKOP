@@ -13,6 +13,7 @@ import {
   pickEarliestDate,
   resolveRepaymentEffectiveYmd,
 } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface LoanRow {
@@ -180,8 +181,8 @@ async function appendResignCheckStatement(
   excludedLoanId: string,
   isAllPaid: boolean,
   nowIso: string
-) {
-  if (!isAllPaid || !memberId) return;
+): Promise<number | null> {
+  if (!isAllPaid || !memberId) return null;
   const otherRunning = await db
     .prepare(
       `SELECT id FROM loans
@@ -203,7 +204,10 @@ async function appendResignCheckStatement(
         )
         .bind(nowIso, memberId)
     );
+    return statements.length - 1;
   }
+
+  return null;
 }
 
 function computeLoanCompletionState(loan: LoanRow, schedules: ScheduleRow[]) {
@@ -483,6 +487,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const statements: D1PreparedStatement[] = [];
+    const resignStmtIndices: number[] = [];
     let totalInstallmentsPaid = 0;
     let totalAmountCollected = 0;
     let successCount = 0;
@@ -604,7 +609,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
              WHERE id = ?`
           ).bind(completion.newStatus, completion.sisaPinjaman, nowIso, loan.id)
         );
-        await appendResignCheckStatement(
+        const resignIdx = await appendResignCheckStatement(
           env.DB,
           statements,
           loan.member_id,
@@ -612,6 +617,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           completion.isAllPaid,
           nowIso
         );
+        if (resignIdx !== null) {
+          resignStmtIndices.push(resignIdx);
+        }
       }
       successCount += 1;
     }
@@ -625,7 +633,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       if (dirtyStmt) {
         statements.push(dirtyStmt);
       }
-      await executeChunkedBatch(env.DB, statements, 40);
+      const batchResults = await executeChunkedBatch(env.DB, statements, 40);
+      if (
+        resignStmtIndices.some(
+          (idx) => Number(batchResults[idx]?.meta?.changes ?? 0) > 0
+        )
+      ) {
+        await bumpSyncVersion(env.DB, 'anggota');
+      }
       await safeRecalculateDashboardMetrics(env.DB);
     }
 
@@ -856,7 +871,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
          WHERE id = ?`
       ).bind(completion.newStatus, completion.sisaPinjaman, nowIso, loanId)
     );
-    await appendResignCheckStatement(
+    const resignIdx = await appendResignCheckStatement(
       env.DB,
       statements,
       loan.member_id,
@@ -870,7 +885,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       statements.push(dirtyStmt);
     }
 
-    await executeChunkedBatch(env.DB, statements, 40);
+    const batchResults = await executeChunkedBatch(env.DB, statements, 40);
+    if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
+      await bumpSyncVersion(env.DB, 'anggota');
+    }
     await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
@@ -1139,7 +1157,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
          WHERE id = ?`
       ).bind(completion.newStatus, completion.sisaPinjaman, nowIso, loanId)
     );
-    await appendResignCheckStatement(
+    const resignIdx = await appendResignCheckStatement(
       env.DB,
       statements,
       loan.member_id,
@@ -1178,7 +1196,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       statements.push(dirtyStmt);
     }
 
-    await executeChunkedBatch(env.DB, statements, 40);
+    const batchResults = await executeChunkedBatch(env.DB, statements, 40);
+    if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
+      await bumpSyncVersion(env.DB, 'anggota');
+    }
     await safeRecalculateDashboardMetrics(env.DB);
 
     await writeAuditLog(env.DB, {
@@ -1389,7 +1410,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
        WHERE id = ?`
     ).bind(completion.newStatus, completion.sisaPinjaman, nowIso, loanId)
   );
-  await appendResignCheckStatement(
+  const resignIdx = await appendResignCheckStatement(
     env.DB,
     statements,
     loan.member_id,
@@ -1403,7 +1424,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     statements.push(dirtyStmt);
   }
 
-  await executeChunkedBatch(env.DB, statements, 40);
+  const batchResults = await executeChunkedBatch(env.DB, statements, 40);
+  if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
+    await bumpSyncVersion(env.DB, 'anggota');
+  }
   await safeRecalculateDashboardMetrics(env.DB);
 
   await writeAuditLog(env.DB, {

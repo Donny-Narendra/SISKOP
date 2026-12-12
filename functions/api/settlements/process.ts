@@ -8,6 +8,7 @@ import {
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MemberRow {
@@ -364,6 +365,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    await bumpSyncVersion(env.DB, 'anggota');
+
     await writeAuditLog(env.DB, {
       userId: data.user!.id,
       userEmail: data.user!.email,
@@ -580,6 +583,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       409
     );
   }
+
+  await bumpSyncVersion(env.DB, 'anggota');
 
   await safeRecalculateDashboardMetrics(env.DB);
 

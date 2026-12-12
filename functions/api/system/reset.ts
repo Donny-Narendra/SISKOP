@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 const PREVIEW_TABLES = [
@@ -205,6 +206,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         ? Number(batchResults[restoreStatementIndex]?.meta?.changes ?? 0)
         : 0;
 
+    if (restoredMembersCount > 0) {
+      await bumpSyncVersion(context.env.DB, 'anggota');
+    }
+
     await writeAuditLog(context.env.DB, {
       userId: context.data.user!.id,
       userEmail: context.data.user!.email,
@@ -292,6 +297,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    let anggotaDeleteIndex = -1;
     for (const table of ALL_MEMBERS_TABLES_DELETE_ORDER) {
       if (!existingTables.has(table)) continue;
       if (table === 'loans') {
@@ -301,11 +307,25 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           )
         );
       }
+      if (table === 'anggota') {
+        anggotaDeleteIndex = statements.length;
+      }
       statements.push(context.env.DB.prepare(`DELETE FROM ${table}`));
     }
 
     const batchResults =
       statements.length > 0 ? await context.env.DB.batch(statements) : [];
+
+    const anggotaDeletedChanges =
+      anggotaDeleteIndex >= 0
+        ? batchResults[anggotaDeleteIndex]?.meta?.changes !== undefined
+          ? Number(batchResults[anggotaDeleteIndex].meta.changes)
+          : membersDeleted
+        : 0;
+
+    if (anggotaDeletedChanges > 0) {
+      await bumpSyncVersion(context.env.DB, 'anggota');
+    }
 
     await safeRecalculateDashboardMetrics(context.env.DB);
 
