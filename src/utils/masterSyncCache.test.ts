@@ -1,0 +1,507 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient';
+import {
+  clearAllMasterSyncCache,
+  getCachedMasterIfFresh,
+  getServerSyncVersions,
+  invalidateMasterCache,
+  loadSyncedMasterData,
+  MASTER_SYNC_DB_NAME,
+  MASTER_SYNC_DB_VERSION,
+  MASTER_SYNC_STORE_NAME,
+} from './masterSyncCache';
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function mockFetchJson(body: unknown, status = 200) {
+  return vi.fn().mockImplementation(() => Promise.resolve(makeJsonResponse(body, status)));
+}
+
+function createMockIndexedDB(options?: { failOnOpen?: boolean; failOnPut?: boolean }) {
+  const backingStore = new Map<string, unknown>();
+  const storeNames = new Set<string>();
+  const spies = {
+    open: vi.fn(),
+    createObjectStore: vi.fn(),
+    put: vi.fn(),
+    get: vi.fn(),
+    delete: vi.fn(),
+    clear: vi.fn(),
+  };
+
+  const makeRequest = <T>(executor: () => T, forceError?: boolean): IDBRequest<T> => {
+    const req = {
+      result: undefined as unknown as T,
+      error: null,
+      onsuccess: null as ((ev: Event) => void) | null,
+      onerror: null as ((ev: Event) => void) | null,
+    } as unknown as IDBRequest<T>;
+
+    queueMicrotask(() => {
+      if (forceError) {
+        (req as unknown as { error: Error }).error = new Error('IDB request failed');
+        req.onerror?.({} as Event);
+        return;
+      }
+      try {
+        (req as unknown as { result: T }).result = executor();
+        req.onsuccess?.({} as Event);
+      } catch (err) {
+        (req as unknown as { error: unknown }).error = err;
+        req.onerror?.({} as Event);
+      }
+    });
+
+    return req;
+  };
+
+  const db = {
+    objectStoreNames: {
+      contains: (name: string) => storeNames.has(name),
+    },
+    createObjectStore: (name: string, opts?: IDBObjectStoreParameters) => {
+      spies.createObjectStore(name, opts);
+      storeNames.add(name);
+      return {};
+    },
+    transaction: (_storeName: string, _mode: IDBTransactionMode) => {
+      const store = {
+        get: (key: string) => {
+          spies.get(key);
+          return makeRequest(() => backingStore.get(key));
+        },
+        put: (value: { tableName: string }) => {
+          spies.put(value);
+          return makeRequest(() => {
+            backingStore.set(value.tableName, value);
+            return value.tableName;
+          }, options?.failOnPut);
+        },
+        delete: (key: string) => {
+          spies.delete(key);
+          return makeRequest(() => {
+            backingStore.delete(key);
+            return undefined;
+          });
+        },
+        clear: () => {
+          spies.clear();
+          return makeRequest(() => {
+            backingStore.clear();
+            return undefined;
+          });
+        },
+      };
+      return {
+        objectStore: () => store,
+        onerror: null,
+        onabort: null,
+      };
+    },
+    close: vi.fn(),
+    onversionchange: null,
+    onclose: null,
+  };
+
+  const idbFactory = {
+    open: (name: string, version?: number) => {
+      spies.open(name, version);
+      const req = {
+        result: db,
+        error: null,
+        onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((ev: Event) => void) | null,
+        onerror: null as ((ev: Event) => void) | null,
+        onblocked: null as ((ev: Event) => void) | null,
+      } as unknown as IDBOpenDBRequest;
+
+      queueMicrotask(() => {
+        if (options?.failOnOpen) {
+          (req as unknown as { error: Error }).error = new Error('IDB open blocked');
+          req.onerror?.({} as Event);
+          return;
+        }
+        if (!storeNames.has(MASTER_SYNC_STORE_NAME)) {
+          req.onupgradeneeded?.({} as IDBVersionChangeEvent);
+        }
+        req.onsuccess?.({} as Event);
+      });
+
+      return req;
+    },
+  } as unknown as IDBFactory;
+
+  return { idbFactory, backingStore, storeNames, spies };
+}
+
+describe('masterSyncCache', () => {
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    await clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    await clearAllMasterSyncCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('performs cold network fetch, caches result, and serves cache hit on matching version with 0 fetcher calls', async () => {
+    const fetchMock = mockFetchJson({
+      versions: { anggota: 1 },
+      updatedAt: { anggota: '2026-12-12T01:00:00Z' },
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const payloadV1 = [{ id: 'm1', nama: 'Budi' }];
+    const fetcher = vi.fn().mockResolvedValue(payloadV1);
+
+    // 1. Cold cache
+    const firstResult = await loadSyncedMasterData({
+      tableName: 'anggota',
+      fetcher,
+    });
+
+    expect(firstResult.data).toEqual(payloadV1);
+    expect(firstResult.version).toBe(1);
+    expect(firstResult.source).toBe('network');
+    expect(typeof firstResult.syncedAt).toBe('string');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/sync/versions?tables=anggota',
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      })
+    );
+
+    // 2. Warm cache hit at version 1
+    fetcher.mockClear();
+    const secondResult = await loadSyncedMasterData({
+      tableName: 'anggota',
+      fetcher,
+    });
+
+    expect(secondResult.data).toEqual(payloadV1);
+    expect(secondResult.version).toBe(1);
+    expect(secondResult.source).toBe('cache');
+    expect(secondResult.syncedAt).toBe(firstResult.syncedAt);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('re-fetches when server version bumps and when forceRefresh is true', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ versions: { anggota: 1 }, updatedAt: { anggota: 't1' } })
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ versions: { anggota: 2 }, updatedAt: { anggota: 't2' } })
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ versions: { anggota: 2 }, updatedAt: { anggota: 't2' } })
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ versions: { anggota: 2 }, updatedAt: { anggota: 't2' } })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const v1Data = [{ id: 'm1', nama: 'Lama' }];
+    const v2Data = [{ id: 'm1', nama: 'Baru' }];
+    const v2ForcedData = [{ id: 'm1', nama: 'Paksa Segar' }];
+
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(v1Data)
+      .mockResolvedValueOnce(v2Data)
+      .mockResolvedValueOnce(v2ForcedData);
+
+    // Cold v1
+    const res1 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+    expect(res1).toMatchObject({ data: v1Data, version: 1, source: 'network' });
+
+    // Server bumped to v2 -> invalidates stale v1 and re-fetches
+    const res2 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+    expect(res2).toMatchObject({ data: v2Data, version: 2, source: 'network' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    // Next check at v2 hits cache
+    const res2Cached = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+    expect(res2Cached).toMatchObject({ data: v2Data, version: 2, source: 'cache' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    // forceRefresh: true bypasses warm v2 cache
+    const resForced = await loadSyncedMasterData({
+      tableName: 'anggota',
+      fetcher,
+      forceRefresh: true,
+    });
+    expect(resForced).toMatchObject({ data: v2ForcedData, version: 2, source: 'network' });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it('deduplicates concurrent in-flight getServerSyncVersions calls including subset coverage', async () => {
+    let resolveFetch!: (res: Response) => void;
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p1 = getServerSyncVersions(['loan_types', 'deposit_types']);
+    const p2 = getServerSyncVersions(['deposit_types', 'loan_types']);
+    const pSubset = getServerSyncVersions(['deposit_types']);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/sync/versions?tables=deposit_types%2Cloan_types',
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      })
+    );
+
+    resolveFetch(
+      makeJsonResponse({
+        versions: { deposit_types: 4, loan_types: 7 },
+        updatedAt: { deposit_types: '2026-12-12T00:00:00Z', loan_types: '2026-12-12T00:00:00Z' },
+      })
+    );
+
+    const [r1, r2, rSubset] = await Promise.all([p1, p2, pSubset]);
+    expect(r1?.versions).toEqual({ deposit_types: 4, loan_types: 7 });
+    expect(r2).toEqual(r1);
+    expect(rSubset).toEqual(r1);
+
+    // Empty table list resolves immediately without fetch
+    const empty = await getServerSyncVersions([]);
+    expect(empty).toEqual({ versions: {}, updatedAt: {} });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses prefetchedVersions without extra version fetch and supports getCachedMasterIfFresh', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fetcher = vi.fn().mockResolvedValue([{ id: 'lt-1', name: 'Reguler' }]);
+    const result = await loadSyncedMasterData({
+      tableName: 'loan_types',
+      fetcher,
+      prefetchedVersions: {
+        versions: { loan_types: 3 },
+        updatedAt: { loan_types: '2026-12-12T00:00:00Z' },
+      },
+    });
+
+    expect(result).toMatchObject({
+      data: [{ id: 'lt-1', name: 'Reguler' }],
+      version: 3,
+      source: 'network',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const freshHit = await getCachedMasterIfFresh('loan_types', 3);
+    expect(freshHit).toMatchObject({
+      data: [{ id: 'lt-1', name: 'Reguler' }],
+      version: 3,
+      source: 'cache',
+    });
+
+    const staleMiss = await getCachedMasterIfFresh('loan_types', 4);
+    expect(staleMiss).toBeNull();
+  });
+
+  it('fails open without throwing when fetch rejects, returns 500, or returns invalid payload', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network offline'))
+      .mockResolvedValueOnce(makeJsonResponse({ error: 'Internal Server Error' }, 500))
+      .mockResolvedValueOnce(makeJsonResponse({}));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(['net-1'])
+      .mockResolvedValueOnce(['net-2'])
+      .mockResolvedValueOnce(['net-3']);
+
+    const r1 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+    const r2 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+    const r3 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+
+    expect(r1).toMatchObject({ data: ['net-1'], version: 0, source: 'network' });
+    expect(r2).toMatchObject({ data: ['net-2'], version: 0, source: 'network' });
+    expect(r3).toMatchObject({ data: ['net-3'], version: 0, source: 'network' });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it('dispatches SESSION_REPLACED_EVENT and fails open on 401 SESSION_REPLACED', async () => {
+    const dispatched: Event[] = [];
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn((ev: Event) => {
+        dispatched.push(ev);
+        return true;
+      }),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        makeJsonResponse(
+          {
+            error: 'Sesi Anda telah digantikan.',
+            code: SESSION_REPLACED_CODE,
+          },
+          401
+        )
+      )
+    );
+
+    const versions = await getServerSyncVersions(['anggota']);
+    expect(versions).toBeNull();
+    expect(dispatched).toHaveLength(1);
+    const customEvent = dispatched[0] as CustomEvent<{ message?: string }>;
+    expect(customEvent.type).toBe(SESSION_REPLACED_EVENT);
+    expect(customEvent.detail?.message).toBe('Sesi Anda telah digantikan.');
+  });
+
+  it('invalidates single table selectively and purges all tables on clearAllMasterSyncCache', async () => {
+    vi.stubGlobal(
+      'fetch',
+      mockFetchJson({
+        versions: { anggota: 1, deposit_types: 1 },
+        updatedAt: {},
+      })
+    );
+
+    const anggotaFetcher = vi.fn().mockResolvedValue(['A']);
+    const depositFetcher = vi.fn().mockResolvedValue(['D']);
+
+    await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+    await loadSyncedMasterData({ tableName: 'deposit_types', fetcher: depositFetcher });
+
+    // Invalidate only 'anggota'
+    await invalidateMasterCache('anggota');
+
+    await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+    await loadSyncedMasterData({ tableName: 'deposit_types', fetcher: depositFetcher });
+
+    expect(anggotaFetcher).toHaveBeenCalledTimes(2);
+    expect(depositFetcher).toHaveBeenCalledTimes(1);
+
+    // Purge ALL tables
+    await clearAllMasterSyncCache();
+
+    await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+    await loadSyncedMasterData({ tableName: 'deposit_types', fetcher: depositFetcher });
+
+    expect(anggotaFetcher).toHaveBeenCalledTimes(3);
+    expect(depositFetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('persists, reads, invalidates, and clears via mocked globalThis.indexedDB objectStore', async () => {
+    const mockIdb = createMockIndexedDB();
+    vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+    vi.stubGlobal(
+      'fetch',
+      mockFetchJson({
+        versions: { anggota: 5, deposit_types: 2 },
+        updatedAt: { anggota: '2026-12-12T00:00:00Z' },
+      })
+    );
+
+    // 1. Fresh DB triggers onupgradeneeded to create master_tables objectStore and persists via put()
+    const depositFetcher = vi.fn().mockResolvedValue([{ id: 'dep-1' }]);
+    const depositRes = await loadSyncedMasterData({
+      tableName: 'deposit_types',
+      fetcher: depositFetcher,
+    });
+    expect(depositRes.source).toBe('network');
+    expect(mockIdb.spies.open).toHaveBeenCalledWith(
+      MASTER_SYNC_DB_NAME,
+      MASTER_SYNC_DB_VERSION
+    );
+    expect(mockIdb.spies.createObjectStore).toHaveBeenCalledWith(MASTER_SYNC_STORE_NAME, {
+      keyPath: 'tableName',
+    });
+    expect(mockIdb.spies.put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tableName: 'deposit_types',
+        version: 2,
+        data: [{ id: 'dep-1' }],
+      })
+    );
+    expect(mockIdb.backingStore.has('deposit_types')).toBe(true);
+
+    // 2. Pre-populated IndexedDB entry is read via store.get() without calling fetcher()
+    mockIdb.backingStore.set('anggota', {
+      tableName: 'anggota',
+      version: 5,
+      data: [{ id: 'from-idb' }],
+      syncedAt: '2026-12-12T00:00:00Z',
+    });
+
+    const anggotaFetcher = vi.fn().mockResolvedValue([{ id: 'from-network' }]);
+    const idbReadResult = await loadSyncedMasterData({
+      tableName: 'anggota',
+      fetcher: anggotaFetcher,
+    });
+
+    expect(mockIdb.spies.get).toHaveBeenCalledWith('anggota');
+    expect(anggotaFetcher).not.toHaveBeenCalled();
+    expect(idbReadResult.data).toEqual([{ id: 'from-idb' }]);
+    expect(idbReadResult.source).toBe('cache');
+
+    // 3. Single invalidation deletes from IDB
+    await invalidateMasterCache('anggota');
+    expect(mockIdb.spies.delete).toHaveBeenCalledWith('anggota');
+    expect(mockIdb.backingStore.has('anggota')).toBe(false);
+    expect(mockIdb.backingStore.has('deposit_types')).toBe(true);
+
+    // 4. Full purge clears IDB store
+    await clearAllMasterSyncCache();
+    expect(mockIdb.spies.clear).toHaveBeenCalled();
+    expect(mockIdb.backingStore.size).toBe(0);
+  });
+
+  it('gracefully falls back to memory Map when indexedDB.open triggers onerror or put fails', async () => {
+    const brokenOpenIdb = createMockIndexedDB({ failOnOpen: true });
+    vi.stubGlobal('indexedDB', brokenOpenIdb.idbFactory);
+    vi.stubGlobal(
+      'fetch',
+      mockFetchJson({
+        versions: { anggota: 1, loan_types: 2 },
+        updatedAt: {},
+      })
+    );
+
+    const anggotaFetcher = vi.fn().mockResolvedValue([{ id: 'mem-1' }]);
+    const first = await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+    const second = await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+
+    expect(first).toMatchObject({ data: [{ id: 'mem-1' }], version: 1, source: 'network' });
+    expect(second).toMatchObject({ data: [{ id: 'mem-1' }], version: 1, source: 'cache' });
+    expect(anggotaFetcher).toHaveBeenCalledTimes(1);
+
+    // Also verify put failure (e.g., private-mode QuotaExceededError) falls back to memory Map
+    const quotaIdb = createMockIndexedDB({ failOnPut: true });
+    vi.stubGlobal('indexedDB', quotaIdb.idbFactory);
+    const loanFetcher = vi.fn().mockResolvedValue([{ id: 'lt-quota' }]);
+
+    const loan1 = await loadSyncedMasterData({ tableName: 'loan_types', fetcher: loanFetcher });
+    const loan2 = await loadSyncedMasterData({ tableName: 'loan_types', fetcher: loanFetcher });
+
+    expect(loan1).toMatchObject({ data: [{ id: 'lt-quota' }], version: 2, source: 'network' });
+    expect(loan2).toMatchObject({ data: [{ id: 'lt-quota' }], version: 2, source: 'cache' });
+    expect(loanFetcher).toHaveBeenCalledTimes(1);
+  });
+});
