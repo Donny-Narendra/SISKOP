@@ -5,6 +5,7 @@ import {
   SESSION_REPLACED_EVENT,
   verifyActiveSession as verifyActiveSessionRequest,
 } from '../lib/apiClient';
+import { clearAllMasterSyncCache } from '../utils/masterSyncCache';
 
 export const SESSION_HEARTBEAT_INTERVAL_MS = 120_000;
 export const SESSION_ROUTE_CHECK_COOLDOWN_MS = 15_000;
@@ -80,9 +81,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(normalized);
         return normalized;
       }
+      void clearAllMasterSyncCache().catch(() => {});
       setUser(null);
       return null;
     } catch (err) {
+      void clearAllMasterSyncCache().catch(() => {});
       if (err instanceof ApiError && err.status === 401) {
         setUser(null);
         return null;
@@ -106,6 +109,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setSessionReplacedMessage(null);
           setUser(normalizeAuthUser(data.user));
         } else {
+          void clearAllMasterSyncCache().catch(() => {});
           setUser(null);
         }
       } catch (err) {
@@ -113,6 +117,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!(err instanceof ApiError && err.status === 401)) {
           console.warn('Gagal memeriksa sesi autentikasi:', err);
         }
+        void clearAllMasterSyncCache().catch(() => {});
         setUser(null);
       } finally {
         if (active) {
@@ -138,6 +143,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSessionReplacedMessage(
         customEvent.detail?.message || DEFAULT_SESSION_REPLACED_MESSAGE
       );
+      void clearAllMasterSyncCache().catch(() => {});
       setUser(null);
     };
 
@@ -161,6 +167,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       lastHeartbeatAtRef.current = Date.now();
       const isValid = await verifyActiveSessionRequest();
       if (!isValid) {
+        await clearAllMasterSyncCache().catch(() => {});
         setUser(null);
         return false;
       }
@@ -213,6 +220,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ email, password }),
     });
     const normalized = normalizeAuthUser(data.user);
+    await clearAllMasterSyncCache().catch(() => {});
     lastHeartbeatAtRef.current = Date.now();
     setSessionReplacedMessage(null);
     setIsManualLogout(false);
@@ -226,6 +234,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify(payload),
     });
     const normalized = normalizeAuthUser(data.user);
+    await clearAllMasterSyncCache().catch(() => {});
     lastHeartbeatAtRef.current = Date.now();
     setSessionReplacedMessage(null);
     setIsManualLogout(false);
@@ -241,6 +250,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Tetap bersihkan state lokal meskipun permintaan logout gagal
     } finally {
+      await clearAllMasterSyncCache().catch(() => {});
       lastHeartbeatAtRef.current = 0;
       setSessionReplacedMessage(null);
       setIsManualLogout(true);
