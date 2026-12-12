@@ -1,0 +1,205 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { AppPagesFunction, AuthUser } from '../../lib/types';
+import { onRequestGet } from './versions';
+
+interface SyncVersionMockRow {
+  table_name: string;
+  version: number;
+  updated_at: string;
+}
+
+function makeOperatorUser(): AuthUser {
+  return {
+    id: 'user-1',
+    email: 'operator@siskop.test',
+    full_name: 'Operator Koperasi',
+    role: 'operator',
+    is_active: true,
+    can_access_pos: true,
+    can_access_opname: false,
+    opname_only: false,
+    restrictions: [],
+  };
+}
+
+function makeMockDb(rows: SyncVersionMockRow[]) {
+  const executedQueries: Array<{ method: 'all' | 'first' | 'run'; sql: string; bindings: unknown[] }> =
+    [];
+
+  const db = {
+    prepare(sql: string) {
+      return {
+        bind(...bindings: unknown[]) {
+          return {
+            async all<T = unknown>() {
+              executedQueries.push({ method: 'all', sql, bindings });
+              const filtered = rows.filter((r) => bindings.includes(r.table_name));
+              return { results: filtered as unknown as T[], success: true };
+            },
+            async first<T = unknown>() {
+              executedQueries.push({ method: 'first', sql, bindings });
+              return null as T;
+            },
+            async run() {
+              executedQueries.push({ method: 'run', sql, bindings });
+              return { success: true, meta: { changes: 0 } };
+            },
+          };
+        },
+      };
+    },
+    async batch() {
+      throw new Error('batch() must not be called in GET /api/sync/versions');
+    },
+    executedQueries,
+  };
+
+  return db;
+}
+
+function makeGetContext(
+  url: string,
+  db: ReturnType<typeof makeMockDb>,
+  user?: AuthUser
+): Parameters<AppPagesFunction>[0] {
+  return {
+    request: new Request(url, { method: 'GET' }),
+    env: {
+      DB: db as unknown as D1Database,
+      JWT_SECRET: 'test-secret',
+      ASSETS: { fetch: async () => new Response() },
+    },
+    data: user ? { user, sessionId: 'sess-1' } : {},
+    params: {},
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+    next: async () => new Response(),
+    functionPath: '/api/sync/versions',
+  };
+}
+
+describe('functions/api/sync/versions onRequestGet', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns 401 when context.data.user is absent and executes zero DB queries', async () => {
+    const db = makeMockDb([
+      { table_name: 'anggota', version: 3, updated_at: '2026-12-12 01:00:00' },
+    ]);
+
+    const res = await onRequestGet(makeGetContext('https://example.com/api/sync/versions', db));
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain('Unauthorized');
+    expect(db.executedQueries).toHaveLength(0);
+  });
+
+  it('returns 400 when ?tables= contains only non-whitelisted tables', async () => {
+    const db = makeMockDb([]);
+    const res = await onRequestGet(
+      makeGetContext(
+        'https://example.com/api/sync/versions?tables=users,loans',
+        db,
+        makeOperatorUser()
+      )
+    );
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain('tidak valid');
+    expect(db.executedQueries).toHaveLength(0);
+  });
+
+  it('returns all 3 whitelisted tables with Cache-Control: no-store by default', async () => {
+    const db = makeMockDb([
+      { table_name: 'anggota', version: 5, updated_at: '2026-12-12 01:00:00' },
+      { table_name: 'deposit_types', version: 2, updated_at: '2026-12-12 01:05:00' },
+      { table_name: 'loan_types', version: 4, updated_at: '2026-12-12 01:10:00' },
+    ]);
+
+    const res = await onRequestGet(
+      makeGetContext('https://example.com/api/sync/versions', db, makeOperatorUser())
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = (await res.json()) as {
+      versions: Record<string, number>;
+      updatedAt: Record<string, string>;
+    };
+
+    expect(body).toEqual({
+      versions: {
+        anggota: 5,
+        deposit_types: 2,
+        loan_types: 4,
+      },
+      updatedAt: {
+        anggota: '2026-12-12 01:00:00',
+        deposit_types: '2026-12-12 01:05:00',
+        loan_types: '2026-12-12 01:10:00',
+      },
+    });
+    expect(db.executedQueries).toHaveLength(1);
+    expect(db.executedQueries[0]?.bindings).toEqual(['anggota', 'deposit_types', 'loan_types']);
+  });
+
+  it('filters subset ?tables=deposit_types,loan_types,unknown_table and defaults missing rows to 0', async () => {
+    const db = makeMockDb([
+      { table_name: 'anggota', version: 9, updated_at: '2026-12-12 01:00:00' },
+      { table_name: 'deposit_types', version: 7, updated_at: '2026-12-12 01:20:00' },
+      // loan_types intentionally missing from DB
+    ]);
+
+    const res = await onRequestGet(
+      makeGetContext(
+        'https://example.com/api/sync/versions?tables=deposit_types,loan_types,unknown_table',
+        db,
+        makeOperatorUser()
+      )
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = (await res.json()) as {
+      versions: Record<string, number>;
+      updatedAt: Record<string, string>;
+    };
+
+    expect(body).toEqual({
+      versions: {
+        deposit_types: 7,
+        loan_types: 0,
+      },
+      updatedAt: {
+        deposit_types: '2026-12-12 01:20:00',
+        loan_types: '',
+      },
+    });
+    expect(db.executedQueries).toHaveLength(1);
+    expect(db.executedQueries[0]?.bindings).toEqual(['deposit_types', 'loan_types']);
+  });
+
+  it('executes strictly one read-only SELECT query with zero write statements', async () => {
+    const db = makeMockDb([
+      { table_name: 'anggota', version: 1, updated_at: '2026-12-12 00:00:00' },
+    ]);
+
+    const res = await onRequestGet(
+      makeGetContext('https://example.com/api/sync/versions?tables=anggota', db, makeOperatorUser())
+    );
+
+    expect(res.status).toBe(200);
+    expect(db.executedQueries).toHaveLength(1);
+    const query = db.executedQueries[0]!;
+    expect(query.method).toBe('all');
+    const normalizedSql = query.sql.trim().toUpperCase();
+    expect(normalizedSql.startsWith('SELECT ')).toBe(true);
+    expect(normalizedSql).not.toMatch(/\bINSERT\b/);
+    expect(normalizedSql).not.toMatch(/\bUPDATE\b/);
+    expect(normalizedSql).not.toMatch(/\bDELETE\b/);
+    expect(normalizedSql).not.toMatch(/\bREPLACE\b/);
+    expect(normalizedSql).not.toContain('AUDIT_LOGS');
+  });
+});
