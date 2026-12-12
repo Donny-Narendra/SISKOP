@@ -1886,15 +1886,15 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 112: Gunakan Cache `anggota` Terpadu (`masterSyncCache.ts` + `sync_versions`) untuk Pencarian Anggota di 4 Loket Transaksi (`/admin/kasir`, `/admin/setoran`, `/admin/penarikan-simpanan`, `/admin/pengajuan-pinjaman`)
-**Status:** ⬜ Not Started
+**Status:** ✅ Complete
 **Objective:** Menghubungkan seluruh komponen pencarian/pemilih anggota pada 4 halaman loket transaksi — Kasir POS (`/admin/kasir`), Terima Setoran (`/admin/setoran`), Penarikan Simpanan (`/admin/penarikan-simpanan`), dan Pengajuan Pinjaman (`/admin/pengajuan-pinjaman`) — ke sumber cache tunggal `'anggota'` di `src/utils/masterSyncCache.ts` (dengan 15s in-memory version-check cooldown) melalui helper terpusat `getSyncedMembers` & `getSyncedActiveMembers`, sementara saldo simpanan, sisa limit kredit/bon toko, dan pinjaman aktif sejenis per anggota terpilih tetap diambil secara real-time dari D1.
 **Depends on:** Phase 111
 
 **Plans:**
-- [ ] Plan 112.1: (Wave 1) Add 15s version-check cooldown, centralized `getSyncedMembers`/`getSyncedActiveMembers` helpers, and search helper compatibility with tests
-- [ ] Plan 112.2: (Wave 2) Connect Kasir POS (`/admin/kasir`) to `getSyncedActiveMembers`, `filterAndRankMembers`, and `RefreshCw` button while keeping `getMemberFinancials` live
-- [ ] Plan 112.3: (Wave 2) Connect Terima Setoran (`/admin/setoran`) and Penarikan Simpanan (`/admin/penarikan-simpanan`) to `getSyncedActiveMembers` with `RefreshCw` manual refresh buttons and live D1 queries
-- [ ] Plan 112.4: (Wave 3) Connect Pengajuan Pinjaman (`/admin/pengajuan-pinjaman`) to `getSyncedActiveMembers` and synced `loan_types` cache + full Vitest, build, and Functions typecheck verification
+- [x] Plan 112.1: (Wave 1) Add 15s version-check cooldown, centralized `getSyncedMembers`/`getSyncedActiveMembers` helpers, and search helper compatibility with tests
+- [x] Plan 112.2: (Wave 2) Connect Kasir POS (`/admin/kasir`) to `getSyncedActiveMembers`, `filterAndRankMembers`, and `RefreshCw` button while keeping `getMemberFinancials` live
+- [x] Plan 112.3: (Wave 2) Connect Terima Setoran (`/admin/setoran`) and Penarikan Simpanan (`/admin/penarikan-simpanan`) to `getSyncedActiveMembers` with `RefreshCw` manual refresh buttons and live D1 queries
+- [x] Plan 112.4: (Wave 3) Connect Pengajuan Pinjaman (`/admin/pengajuan-pinjaman`) to `getSyncedActiveMembers` and synced `loan_types` cache + full Vitest, build, and Functions typecheck verification
 
 ---
 
