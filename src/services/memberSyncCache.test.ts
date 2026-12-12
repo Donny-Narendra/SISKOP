@@ -11,7 +11,10 @@ vi.mock('../lib/apiClient', async () => {
 import { apiFetch } from '../lib/apiClient';
 import {
   clearAllMasterSyncCache,
+  getCachedMasterIfFresh,
+  invalidateMasterCache,
   loadSyncedMasterData,
+  VERSION_CHECK_COOLDOWN_MS,
   type SyncMetadata,
 } from '../utils/masterSyncCache';
 import {
@@ -21,6 +24,8 @@ import {
   fetchAllAnggotaPaged,
   fetchAnggota,
   getAnggota,
+  getSyncedActiveMembers,
+  getSyncedMembers,
   importMembersChunked,
   RESET_MEMBERS_CONFIRMATION_PHRASE,
   resetAllMembersData,
@@ -115,6 +120,9 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
 
   describe('fetchAllAnggotaPaged & getAnggota caching', () => {
     it('serves cold network fetch on v1, warm cache hit with 0 /api/members calls, re-fetches on v2, and respects forceRefresh', async () => {
+      let nowMs = 1_700_000_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
       const v1Members: Anggota[] = [
         { id: 'm-1', nrp: '1001', nama: 'Kopda Satu' },
         { id: 'm-2', nrp: '1002', nama: 'Sertu Dua' },
@@ -166,7 +174,8 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
       expect(fetchSpy).toHaveBeenCalledTimes(fetchCallsBeforePrefetch);
       expect(metaEvents[2]).toMatchObject({ version: 1, source: 'cache' });
 
-      // 4. Server version bumped to v2 -> re-fetches /api/members once
+      // 4. Server version bumped to v2 after cooldown expires -> re-fetches /api/members once
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
       serverVersions.anggota = 2;
       const third = await fetchAllAnggotaPaged({
         onSyncMeta: (meta) => metaEvents.push(meta),
@@ -452,6 +461,209 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
       expect(stillCached).toEqual(base);
       expect(meta[0]).toMatchObject({ version: 1, source: 'cache' });
       expect(mockedApiFetch).toHaveBeenCalledTimes(2); // 1 initial GET + 1 failed POST
+    });
+  });
+
+  describe('getSyncedMembers & getSyncedActiveMembers', () => {
+    it('shares the single anggota cache entry within 15s (1 /api/members & 1 /api/sync/versions) and filters active members in memory', async () => {
+      let nowMs = 1_700_000_500_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const fullDataset: Anggota[] = [
+        {
+          id: 'm-active-1',
+          nomor_referensi: 'REF-001',
+          nrp: '100001',
+          nama: 'Kopda Aktif Satu',
+          satker: 'PITU',
+          thp: 5200000,
+          master_thp: 5500000,
+          take_home_pay: 5200000,
+          angsuran_lain_lain: 250000,
+          membership_status: 'ACTIVE',
+          status: 'aktif',
+          bank_account_number: '1122334455',
+        },
+        {
+          id: 'm-active-2',
+          nomor_referensi: '002',
+          nrp: '100002',
+          nama: 'Sertu Aktif Legacy',
+          satker: 'NGAWI',
+          master_thp: 4800000,
+          take_home_pay: 4800000,
+          membership_status: undefined,
+          status: 'AKTIF',
+          bank_account_number: null,
+        },
+        {
+          id: 'm-active-3',
+          nomor_referensi: '003',
+          nrp: '100003',
+          nama: 'Serka Kosong Status',
+          satker: 'GENENG',
+          master_thp: 6000000,
+          take_home_pay: 6000000,
+          status: '',
+          bank_account_number: '9988776655',
+        },
+        {
+          id: 'm-resigned',
+          nomor_referensi: '004',
+          nrp: '100004',
+          nama: 'Anggota Resigned',
+          satker: 'PITU',
+          membership_status: 'RESIGNED',
+          status: 'nonaktif',
+        },
+        {
+          id: 'm-suspended',
+          nomor_referensi: '005',
+          nrp: '100005',
+          nama: 'Anggota Suspended',
+          satker: 'PITU',
+          membership_status: 'SUSPENDED',
+          status: 'aktif',
+        },
+        {
+          id: 'm-pending',
+          nomor_referensi: '006',
+          nrp: '100006',
+          nama: 'Anggota Pending Resigned',
+          membership_status: 'PENDING_RESIGNED',
+          status: 'aktif',
+        },
+        {
+          id: 'm-ready',
+          nomor_referensi: '007',
+          nrp: '100007',
+          nama: 'Anggota Ready To Resign',
+          membership_status: 'READY_TO_RESIGN',
+          status: 'aktif',
+        },
+        {
+          id: 'm-blocked',
+          nomor_referensi: '008',
+          nrp: '100008',
+          nama: 'Anggota Blocked',
+          membership_status: 'BLOCKED',
+          status: 'aktif',
+        },
+        {
+          id: 'm-nonaktif',
+          nomor_referensi: '009',
+          nrp: '100009',
+          nama: 'Anggota Nonaktif',
+          membership_status: 'ACTIVE',
+          status: 'nonaktif',
+        },
+      ];
+
+      mockedApiFetch.mockResolvedValueOnce({ members: fullDataset });
+
+      const allMeta: SyncMetadata[] = [];
+      const allMembers = await getSyncedMembers({
+        onSyncMeta: (meta) => allMeta.push(meta),
+      });
+      expect(allMembers).toHaveLength(fullDataset.length);
+      expect(allMeta[0]).toMatchObject({ version: 1, source: 'network' });
+
+      // Within 15s cooldown -> getSyncedActiveMembers reuses 'anggota' cache with 0 extra network calls
+      nowMs += 4_000;
+      const activeMeta: SyncMetadata[] = [];
+      const activeMembers = await getSyncedActiveMembers({
+        onSyncMeta: (meta) => activeMeta.push(meta),
+      });
+
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(mockedApiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/sync/versions?tables=anggota',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(activeMeta[0]).toMatchObject({ version: 1, source: 'cache' });
+
+      // Active-only filtering excludes RESIGNED, SUSPENDED, PENDING_RESIGNED, READY_TO_RESIGN, BLOCKED, NONAKTIF
+      expect(activeMembers.map((m) => m.id)).toEqual([
+        'm-active-1',
+        'm-active-2',
+        'm-active-3',
+      ]);
+
+      // All required columns preserved untouched on both getSyncedMembers & getSyncedActiveMembers
+      expect(allMembers[0]).toEqual(fullDataset[0]);
+      expect(activeMembers[0]).toEqual({
+        id: 'm-active-1',
+        nomor_referensi: 'REF-001',
+        nrp: '100001',
+        nama: 'Kopda Aktif Satu',
+        satker: 'PITU',
+        thp: 5200000,
+        master_thp: 5500000,
+        take_home_pay: 5200000,
+        angsuran_lain_lain: 250000,
+        membership_status: 'ACTIVE',
+        status: 'aktif',
+        bank_account_number: '1122334455',
+      });
+
+      // Underlying single 'anggota' cache still retains the full dataset (no partial active-only overwrite)
+      const rawCached = await getCachedMasterIfFresh<Anggota[]>('anggota', 1);
+      expect(rawCached?.data).toHaveLength(fullDataset.length);
+    });
+
+    it('bypasses 15s cooldown on forceRefresh: true and resets cooldown on invalidateMasterCache & clearAllMasterSyncCache', async () => {
+      let nowMs = 1_700_000_600_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const batch1: Anggota[] = [
+        { id: 'm-1', nrp: '101', nama: 'Anggota Satu', status: 'aktif', membership_status: 'ACTIVE' },
+      ];
+      const batch2: Anggota[] = [
+        { id: 'm-1', nrp: '101', nama: 'Anggota Satu Segar', status: 'aktif', membership_status: 'ACTIVE' },
+      ];
+      const batch3: Anggota[] = [
+        { id: 'm-1', nrp: '101', nama: 'Anggota Setelah Invalidate', status: 'aktif', membership_status: 'ACTIVE' },
+      ];
+      const batch4: Anggota[] = [
+        { id: 'm-1', nrp: '101', nama: 'Anggota Setelah ClearAll', status: 'aktif', membership_status: 'ACTIVE' },
+      ];
+
+      mockedApiFetch
+        .mockResolvedValueOnce({ members: batch1 })
+        .mockResolvedValueOnce({ members: batch2 })
+        .mockResolvedValueOnce({ members: batch3 })
+        .mockResolvedValueOnce({ members: batch4 });
+
+      // 1. Initial load
+      const r1 = await getSyncedActiveMembers();
+      expect(r1).toEqual(batch1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+
+      // 2. forceRefresh: true within 2s bypasses cooldown -> hits /api/sync/versions & /api/members
+      nowMs += 2_000;
+      const r2 = await getSyncedActiveMembers({ forceRefresh: true });
+      expect(r2).toEqual(batch2);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(2);
+
+      // 3. invalidateMasterCache('anggota') within 2s resets cooldown -> hits server immediately
+      nowMs += 2_000;
+      await invalidateMasterCache('anggota');
+      const r3 = await getSyncedActiveMembers();
+      expect(r3).toEqual(batch3);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(3);
+
+      // 4. clearAllMasterSyncCache() within 2s resets cooldown -> hits server immediately
+      nowMs += 2_000;
+      await clearAllMasterSyncCache();
+      const r4 = await getSyncedActiveMembers();
+      expect(r4).toEqual(batch4);
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(4);
     });
   });
 });

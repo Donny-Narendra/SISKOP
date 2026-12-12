@@ -5,10 +5,13 @@ vi.mock('../lib/apiClient', () => ({
 }));
 
 import { apiFetch } from '../lib/apiClient';
+import { clearAllMasterSyncCache } from '../utils/masterSyncCache';
 import {
   importMembersChunked,
   fetchAllAnggotaPaged,
   getAnggota,
+  getSyncedMembers,
+  getSyncedActiveMembers,
   getDepositTypes,
   getCommitmentStats,
   catatRestockFaktur,
@@ -60,6 +63,57 @@ describe('koperasiService - Cloudflare D1 API Integration', () => {
       const result = await getAnggota();
       expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
       expect(result).toEqual(dummyData);
+    });
+
+    it('getSyncedMembers & getSyncedActiveMembers dari facade koperasiService harus menggunakan cache anggota terpadu dan memfilter aktif di memori', async () => {
+      await clearAllMasterSyncCache();
+      try {
+        const fetchMock = vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              versions: { anggota: 1 },
+              updatedAt: { anggota: '2026-12-12T00:00:00Z' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const dataset = [
+          {
+            id: 'm-aktif',
+            nomor_referensi: '001',
+            nrp: '111',
+            nama: 'Anggota Aktif',
+            satker: 'PITU',
+            status: 'aktif',
+            membership_status: 'ACTIVE',
+          },
+          {
+            id: 'm-resigned',
+            nomor_referensi: '002',
+            nrp: '222',
+            nama: 'Anggota Keluar',
+            satker: 'PITU',
+            status: 'nonaktif',
+            membership_status: 'RESIGNED',
+          },
+        ];
+
+        vi.mocked(apiFetch).mockResolvedValueOnce({ members: dataset });
+
+        const all = await getSyncedMembers();
+        const active = await getSyncedActiveMembers();
+
+        expect(all).toEqual(dataset);
+        expect(active).toEqual([dataset[0]]);
+        expect(apiFetch).toHaveBeenCalledTimes(1);
+        expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        await clearAllMasterSyncCache();
+        vi.unstubAllGlobals();
+      }
     });
 
     it('importMembersChunked harus menangani array input kosong dengan anggun', async () => {
