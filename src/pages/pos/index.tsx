@@ -39,6 +39,13 @@ import {
 import { apiFetch } from '../../lib/apiClient';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { getSyncedActiveMembers, Produk, type Anggota } from '../../services/koperasiService';
+import { getSyncedPosCatalog } from '../../services/productService';
+import {
+  getServerSyncVersions,
+  patchCachedMasterData,
+  type SyncedMasterLoadResult,
+  type SyncVersionsResponse,
+} from '../../utils/masterSyncCache';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
   DEFAULT_MAX_LOAN_AGE_YEARS,
@@ -59,40 +66,230 @@ export interface CartItem {
   product_id?: string;
 }
 
-const POS_CATALOG_CACHE_KEY = 'siskop_pos_catalog_cache_v1';
+export const POS_CATALOG_AUTO_SYNC_INTERVAL_MS = 120_000;
 
-function loadPosCatalogCache(): Produk[] {
-  try {
-    const raw = localStorage.getItem(POS_CATALOG_CACHE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.products)) {
-      return parsed.products;
-    }
-    if (Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {
-    // ignore invalid cache
-  }
-  return [];
+export interface CatalogStockDeductionItem {
+  id?: string;
+  product_id?: string;
+  barcode?: string;
+  qty: number;
 }
 
-function savePosCatalogCache(list: Produk[]) {
-  try {
-    localStorage.setItem(
-      POS_CATALOG_CACHE_KEY,
-      JSON.stringify({ updatedAt: Date.now(), products: list })
-    );
-  } catch {
-    // ignore quota errors
+export interface LoadProductCatalogOptions {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  showFeedback?: boolean;
+  background?: boolean;
+}
+
+export function applyCatalogStockDeduction(
+  list: Produk[],
+  deductItems: CatalogStockDeductionItem[],
+  options?: { activeInStockOnly?: boolean }
+): Produk[] {
+  if (!Array.isArray(list)) return [];
+  if (!deductItems || deductItems.length === 0) {
+    return options?.activeInStockOnly
+      ? list.filter((prod) => prod.is_active && prod.stock > 0)
+      : list;
   }
+  const updated = list.map((prod) => {
+    const matchedQty = deductItems.reduce((sum, item) => {
+      const isMatch =
+        item.product_id === prod.id ||
+        item.id === prod.id ||
+        (Boolean(item.barcode) && prod.sku === item.barcode);
+      return isMatch ? sum + Number(item.qty || 0) : sum;
+    }, 0);
+    if (matchedQty <= 0) return prod;
+    return {
+      ...prod,
+      stock: Math.max(0, Number(prod.stock ?? 0) - matchedQty),
+    };
+  });
+  return options?.activeInStockOnly
+    ? updated.filter((prod) => prod.is_active && prod.stock > 0)
+    : updated;
+}
+
+export function applyCatalogPriceUpdate(
+  list: Produk[],
+  productId: string,
+  newPrice: number,
+  targetBarcode?: string
+): Produk[] {
+  if (!Array.isArray(list)) return [];
+  return list.map((prod) =>
+    prod.id === productId || (Boolean(targetBarcode) && prod.sku === targetBarcode)
+      ? { ...prod, sell_price: newPrice }
+      : prod
+  );
+}
+
+export function applyQuickAddProductToCatalog(
+  list: Produk[],
+  createdProduct: Produk,
+  options?: { activeInStockOnly?: boolean }
+): Produk[] {
+  const safeList = Array.isArray(list) ? list : [];
+  const exists = safeList.some(
+    (p) => p.id === createdProduct.id || p.sku === createdProduct.sku
+  );
+  const next = exists
+    ? safeList.map((p) =>
+        p.id === createdProduct.id || p.sku === createdProduct.sku ? createdProduct : p
+      )
+    : [createdProduct, ...safeList];
+  return options?.activeInStockOnly
+    ? next.filter((p) => p.is_active && p.stock > 0)
+    : next;
 }
 
 export async function fetchSyncedActivePosMembers(options?: {
   forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
 }): Promise<Anggota[]> {
-  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+  const nextOptions: {
+    forceRefresh?: boolean;
+    prefetchedVersions?: SyncVersionsResponse | null;
+  } = {
+    forceRefresh: options?.forceRefresh,
+  };
+  if (options?.prefetchedVersions !== undefined) {
+    nextOptions.prefetchedVersions = options.prefetchedVersions;
+  }
+  return getSyncedActiveMembers(nextOptions);
+}
+
+export async function fetchSyncedPosCatalogData(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+}): Promise<SyncedMasterLoadResult<Produk[]>> {
+  const nextOptions: {
+    forceRefresh?: boolean;
+    prefetchedVersions?: SyncVersionsResponse | null;
+  } = {};
+  if (options?.forceRefresh !== undefined) {
+    nextOptions.forceRefresh = options.forceRefresh;
+  }
+  if (options?.prefetchedVersions !== undefined) {
+    nextOptions.prefetchedVersions = options.prefetchedVersions;
+  }
+  return getSyncedPosCatalog(nextOptions);
+}
+
+export async function loadPosInitialMasterSync(deps?: {
+  loadCatalog?: (options: { prefetchedVersions: SyncVersionsResponse | null }) => Promise<unknown>;
+  loadMembers?: (options: { prefetchedVersions: SyncVersionsResponse | null }) => Promise<unknown>;
+}): Promise<{
+  prefetchedVersions: SyncVersionsResponse | null;
+}> {
+  const prefetchedVersions = await getServerSyncVersions(['anggota', 'products']).catch(() => null);
+  const loadCatalog = deps?.loadCatalog ?? ((opts) => fetchSyncedPosCatalogData(opts));
+  const loadMembers = deps?.loadMembers ?? ((opts) => fetchSyncedActivePosMembers(opts));
+  await Promise.all([
+    loadCatalog({ prefetchedVersions }),
+    loadMembers({ prefetchedVersions }),
+  ]);
+  return { prefetchedVersions };
+}
+
+export function resolveCatalogSyncToast(
+  syncRes: SyncedMasterLoadResult<Produk[]>,
+  options?: Pick<LoadProductCatalogOptions, 'showFeedback' | 'background'>
+): { message: string; type: 'success' | 'info' } | null {
+  if (options?.showFeedback) {
+    return {
+      message: `Katalog disinkronkan (${syncRes.data.length} produk aktif).`,
+      type: 'success',
+    };
+  }
+  if (options?.background && syncRes.source === 'network') {
+    return {
+      message: `Katalog produk diperbarui otomatis (v${syncRes.version})`,
+      type: 'info',
+    };
+  }
+  return null;
+}
+
+export async function executePosCatalogSync(params: {
+  options?: LoadProductCatalogOptions;
+  isSyncingRef: { current: boolean };
+  onProducts: (products: Produk[]) => void;
+  onToast: (message: string, type: 'success' | 'info' | 'error') => void;
+  onRefreshingChange?: (refreshing: boolean) => void;
+}): Promise<SyncedMasterLoadResult<Produk[]> | null> {
+  const { options, isSyncingRef, onProducts, onToast, onRefreshingChange } = params;
+  if (options?.background && isSyncingRef.current) {
+    return null;
+  }
+
+  isSyncingRef.current = true;
+  if (!options?.background) {
+    onRefreshingChange?.(true);
+  }
+
+  try {
+    const syncRes = await fetchSyncedPosCatalogData({
+      forceRefresh: options?.forceRefresh,
+      prefetchedVersions: options?.prefetchedVersions,
+    });
+    onProducts(syncRes.data);
+    const toast = resolveCatalogSyncToast(syncRes, options);
+    if (toast) {
+      onToast(toast.message, toast.type);
+    }
+    return syncRes;
+  } catch (err) {
+    console.warn('Gagal memuat katalog produk POS:', err);
+    if (options?.showFeedback) {
+      onToast('Gagal menyinkronkan katalog produk.', 'error');
+    }
+    return null;
+  } finally {
+    isSyncingRef.current = false;
+    if (!options?.background) {
+      onRefreshingChange?.(false);
+    }
+  }
+}
+
+export function registerPosCatalogAutoSync(
+  onSync: () => void,
+  env?: {
+    doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
+    win?: Pick<Window, 'addEventListener' | 'removeEventListener' | 'setInterval' | 'clearInterval'>;
+  }
+): () => void {
+  const doc = env?.doc ?? (typeof document !== 'undefined' ? document : undefined);
+  const win = env?.win ?? (typeof window !== 'undefined' ? window : undefined);
+
+  const isVisible = () => !doc || doc.visibilityState === 'visible';
+
+  const handleVisibilityChange = () => {
+    if (isVisible()) {
+      onSync();
+    }
+  };
+
+  const handleFocusOrInterval = () => {
+    if (isVisible()) {
+      onSync();
+    }
+  };
+
+  doc?.addEventListener('visibilitychange', handleVisibilityChange);
+  win?.addEventListener('focus', handleFocusOrInterval);
+  const intervalId = win?.setInterval(handleFocusOrInterval, POS_CATALOG_AUTO_SYNC_INTERVAL_MS);
+
+  return () => {
+    doc?.removeEventListener('visibilitychange', handleVisibilityChange);
+    win?.removeEventListener('focus', handleFocusOrInterval);
+    if (intervalId !== undefined) {
+      win?.clearInterval(intervalId);
+    }
+  };
 }
 
 export default function POSPage() {
@@ -154,49 +351,27 @@ export default function POSPage() {
   const [isRefreshingCatalog, setIsRefreshingCatalog] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const isCatalogSyncingRef = useRef(false);
 
-  const loadProductCatalog = useCallback(async (options?: { showFeedback?: boolean }) => {
-    setIsRefreshingCatalog(true);
-    try {
-      const res = await apiFetch<{ products?: Produk[] }>(
-        '/api/products?active_only=true&in_stock=true',
-        { method: 'GET' }
-      );
-      const activeProducts = (res?.products ?? []).filter(p => p.is_active && p.stock > 0);
-      setProducts(activeProducts);
-      savePosCatalogCache(activeProducts);
-      if (options?.showFeedback) {
-        showToast(`Katalog disinkronkan (${activeProducts.length} produk aktif).`, 'success');
-      }
-    } catch (err) {
-      console.warn('Gagal memuat katalog produk POS:', err);
-      if (options?.showFeedback) {
-        showToast('Gagal menyinkronkan katalog produk.', 'error');
-      }
-    } finally {
-      setIsRefreshingCatalog(false);
-    }
-  }, [showToast]);
+  const loadProductCatalog = useCallback(
+    async (options?: LoadProductCatalogOptions) => {
+      await executePosCatalogSync({
+        options,
+        isSyncingRef: isCatalogSyncingRef,
+        onProducts: setProducts,
+        onToast: showToast,
+        onRefreshingChange: setIsRefreshingCatalog,
+      });
+    },
+    [showToast]
+  );
 
-  const syncLocalCatalogStock = useCallback((deductItems: Array<{ id?: string; product_id?: string; barcode?: string; qty: number }>) => {
+  const syncLocalCatalogStock = useCallback((deductItems: CatalogStockDeductionItem[]) => {
     if (!deductItems || deductItems.length === 0) return;
-    setProducts((prev) => {
-      const next = prev
-        .map((prod) => {
-          const matchedQty = deductItems.reduce((sum, item) => {
-            const isMatch =
-              item.product_id === prod.id ||
-              item.id === prod.id ||
-              (item.barcode && prod.sku === item.barcode);
-            return isMatch ? sum + Number(item.qty || 0) : sum;
-          }, 0);
-          if (matchedQty <= 0) return prod;
-          return { ...prod, stock: Math.max(0, prod.stock - matchedQty) };
-        })
-        .filter((prod) => prod.is_active && prod.stock > 0);
-      savePosCatalogCache(next);
-      return next;
-    });
+    setProducts((prev) => applyCatalogStockDeduction(prev, deductItems, { activeInStockOnly: true }));
+    void patchCachedMasterData<Produk[]>('products', (cached) =>
+      applyCatalogStockDeduction(cached, deductItems)
+    );
   }, []);
 
   const refreshParkedCount = useCallback(async () => {
@@ -209,13 +384,18 @@ export default function POSPage() {
   }, []);
 
   const loadActivePosMembers = useCallback(
-    async (options?: { forceRefresh?: boolean; showFeedback?: boolean }) => {
+    async (options?: {
+      forceRefresh?: boolean;
+      prefetchedVersions?: SyncVersionsResponse | null;
+      showFeedback?: boolean;
+    }) => {
       if (options?.forceRefresh) {
         setIsRefreshingMembers(true);
       }
       try {
         const activeMembers = await fetchSyncedActivePosMembers({
           forceRefresh: options?.forceRefresh,
+          prefetchedVersions: options?.prefetchedVersions,
         });
         setMembers(activeMembers);
         if (options?.showFeedback) {
@@ -326,14 +506,18 @@ export default function POSPage() {
     }).catch(err => {
       console.warn('Gagal memuat pengaturan POS:', err);
     });
-    const cachedProducts = loadPosCatalogCache();
-    if (cachedProducts.length > 0) {
-      setProducts(cachedProducts);
-    }
-    loadProductCatalog();
+    void loadPosInitialMasterSync({
+      loadCatalog: (opts) => loadProductCatalog(opts),
+      loadMembers: (opts) => loadActivePosMembers(opts),
+    });
     refreshParkedCount();
-    void loadActivePosMembers();
   }, [loadProductCatalog, loadActivePosMembers, refreshParkedCount, showToast]);
+
+  useEffect(() => {
+    return registerPosCatalogAutoSync(() => {
+      void loadProductCatalog({ background: true });
+    });
+  }, [loadProductCatalog]);
 
   const effectivePrinterUserId = currentCashier?.id || auth?.user?.id || null;
 
@@ -643,7 +827,7 @@ export default function POSPage() {
       setInitialPaymentMethod('Tunai');
     }
     refreshParkedCount();
-    loadProductCatalog();
+    void loadProductCatalog({ forceRefresh: true });
     setTimeout(() => searchInputRef.current?.focus(), 100);
   };
 
@@ -722,7 +906,7 @@ export default function POSPage() {
                 setQuickAddInitialQuery(q);
                 setModals(m => ({ ...m, quickAdd: true }));
               }}
-              onRefreshCatalog={() => void loadProductCatalog({ showFeedback: true })}
+              onRefreshCatalog={() => void loadProductCatalog({ forceRefresh: true, showFeedback: true })}
               isRefreshingCatalog={isRefreshingCatalog}
               onOpenCamera={() => {
                 if (!activeShift) {
@@ -900,7 +1084,7 @@ export default function POSPage() {
         onClose={() => {
           setModals(m => ({...m, parked: false}));
           refreshParkedCount();
-          loadProductCatalog();
+          void loadProductCatalog({ forceRefresh: true });
           setTimeout(() => searchInputRef.current?.focus(), 100);
         }}
         onReload={handleReloadParked}
@@ -957,15 +1141,10 @@ export default function POSPage() {
                 : cartItem
             )
           );
-          setProducts((prev) => {
-            const next = prev.map((prod) =>
-              prod.id === productId || (targetBarcode && prod.sku === targetBarcode)
-                ? { ...prod, sell_price: newPrice }
-                : prod
-            );
-            savePosCatalogCache(next);
-            return next;
-          });
+          setProducts((prev) => applyCatalogPriceUpdate(prev, productId, newPrice, targetBarcode));
+          void patchCachedMasterData<Produk[]>('products', (cached) =>
+            applyCatalogPriceUpdate(cached, productId, newPrice, targetBarcode)
+          );
         }}
       />
       {/* Modal Tambah Barang Cepat dari Kasir (0 extra D1 read) */}
@@ -976,15 +1155,15 @@ export default function POSPage() {
           setModals(m => ({ ...m, quickAdd: false }));
           setTimeout(() => searchInputRef.current?.focus(), 100);
         }}
-        onCreated={(createdProduct, qtyToCart) => {
-          setProducts((prev) => {
-            const exists = prev.some((p) => p.id === createdProduct.id || p.sku === createdProduct.sku);
-            const next = exists
-              ? prev.map((p) => (p.id === createdProduct.id ? createdProduct : p))
-              : [createdProduct, ...prev];
-            savePosCatalogCache(next);
-            return next;
-          });
+        onCreated={(createdProduct, qtyToCart, syncVersion) => {
+          setProducts((prev) =>
+            applyQuickAddProductToCatalog(prev, createdProduct, { activeInStockOnly: true })
+          );
+          void patchCachedMasterData<Produk[]>(
+            'products',
+            (cached) => applyQuickAddProductToCatalog(cached, createdProduct),
+            syncVersion
+          );
 
           setCart((prev) => {
             const existingIdx = prev.findIndex(
