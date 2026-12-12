@@ -6,7 +6,7 @@ interface QuickAddProductModalProps {
   isOpen: boolean;
   initialQuery: string;
   onClose: () => void;
-  onCreated: (newProduct: Produk, qtyToCart: number) => void;
+  onCreated: (newProduct: Produk, qtyToCart: number, syncVersion?: number) => void;
 }
 
 const QUICK_UNITS = ['buah', 'pcs', 'pack', 'renteng', 'botol'];
@@ -93,7 +93,7 @@ export default function QuickAddProductModal({
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ product?: Produk }>('/api/products', {
+      const res = await apiFetch<{ product?: Produk; sync_version?: number | null }>('/api/products', {
         method: 'POST',
         body: JSON.stringify({
           sku: sku.trim() || undefined,
@@ -111,7 +111,12 @@ export default function QuickAddProductModal({
         throw new Error('Respons server tidak mengembalikan data produk.');
       }
 
-      onCreated(res.product, parsedQty);
+      const syncVersion =
+        typeof res.sync_version === 'number' && Number.isFinite(res.sync_version)
+          ? res.sync_version
+          : undefined;
+
+      onCreated(res.product, parsedQty, syncVersion);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menyimpan produk baru.';
       setErrorMsg(msg);
