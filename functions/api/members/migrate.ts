@@ -14,6 +14,7 @@ import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface MigrationRowInput {
@@ -363,7 +364,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (fastStatements.length > 0) {
-      await executeChunkedBatch(context.env.DB, fastStatements, 60);
+      const fastResults = await executeChunkedBatch(context.env.DB, fastStatements, 60);
+      const memberChanges = fastResults.reduce(
+        (sum, r) => sum + Number(r.meta?.changes ?? 0),
+        0
+      );
+      if (memberChanges > 0) {
+        await bumpSyncVersion(context.env.DB, 'anggota');
+      }
       await safeRecalculateDashboardMetrics(context.env.DB);
     }
 
@@ -440,10 +448,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   ];
 
   const seedStatements: D1PreparedStatement[] = [];
+  const depositSeedIndices: number[] = [];
+  let loanSeedIndex: number | null = null;
   if (hasAnySavings) {
     for (const spec of standardDepositSpecs) {
       if (!findDepositType(depositTypesList, spec.keyword)) {
         const newTypeId = crypto.randomUUID();
+        depositSeedIndices.push(seedStatements.length);
         seedStatements.push(
           context.env.DB.prepare(
             `INSERT OR IGNORE INTO deposit_types (
@@ -472,6 +483,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   if (!defaultLoanTypeId && hasAnyLoans) {
     defaultLoanTypeId = crypto.randomUUID();
+    loanSeedIndex = seedStatements.length;
     seedStatements.push(
       context.env.DB.prepare(
         `INSERT OR IGNORE INTO loan_types (
@@ -482,7 +494,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   if (seedStatements.length > 0) {
-    await executeChunkedBatch(context.env.DB, seedStatements, 60);
+    const seedResults = await executeChunkedBatch(context.env.DB, seedStatements, 60);
+    if (depositSeedIndices.some((idx) => Number(seedResults[idx]?.meta?.changes ?? 0) > 0)) {
+      await bumpSyncVersion(context.env.DB, 'deposit_types');
+    }
+    if (loanSeedIndex !== null && Number(seedResults[loanSeedIndex]?.meta?.changes ?? 0) > 0) {
+      await bumpSyncVersion(context.env.DB, 'loan_types');
+    }
   }
 
   const typePokok = findDepositType(depositTypesList, 'POKOK');
@@ -516,6 +534,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const statements: D1PreparedStatement[] = [];
+  const memberStmtIndices: number[] = [];
   let processedCount = 0;
   let minAffectedDate: string | null = null;
   let hasHistoricalOverwrite = false;
@@ -547,6 +566,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       memberIdByNrp.set(nrp, memberId);
     }
 
+    memberStmtIndices.push(statements.length);
     statements.push(
       context.env.DB.prepare(memberUpsertSql).bind(
         memberId,
@@ -869,7 +889,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (dirtyStmt) {
       statements.push(dirtyStmt);
     }
-    await executeChunkedBatch(context.env.DB, statements, 60);
+    const fullResults = await executeChunkedBatch(context.env.DB, statements, 60);
+    if (memberStmtIndices.some((idx) => Number(fullResults[idx]?.meta?.changes ?? 0) > 0)) {
+      await bumpSyncVersion(context.env.DB, 'anggota');
+    }
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
 

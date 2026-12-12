@@ -1,6 +1,7 @@
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 const VALID_FINANCING_SCHEMES = new Set(['CASH_ZERO_INTEREST', 'GOODS_MARKUP']);
@@ -174,6 +175,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         imported += 1;
       }
     });
+  }
+
+  if (imported + updated > 0) {
+    await bumpSyncVersion(context.env.DB, 'loan_types');
   }
 
   return jsonResponse(

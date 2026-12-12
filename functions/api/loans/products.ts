@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface LoanTypeDbRow {
@@ -168,6 +169,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     )
     .run();
 
+  await bumpSyncVersion(context.env.DB, 'loan_types');
+
   const created = await context.env.DB.prepare('SELECT * FROM loan_types WHERE id = ? LIMIT 1')
     .bind(id)
     .first<LoanTypeDbRow>();
@@ -299,6 +302,8 @@ async function handleUpdateLoanType(
     )
     .run();
 
+  await bumpSyncVersion(context.env.DB, 'loan_types');
+
   const updated = await context.env.DB.prepare('SELECT * FROM loan_types WHERE id = ? LIMIT 1')
     .bind(id)
     .first<LoanTypeDbRow>();
@@ -387,6 +392,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
           .bind(nowIso, id)
           .run();
 
+        await bumpSyncVersion(context.env.DB, 'loan_types');
+
         return jsonResponse({ success: true, deactivated: true }, 200);
       }
 
@@ -394,6 +401,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     }
 
     await context.env.DB.prepare('DELETE FROM loan_types WHERE id = ?').bind(id).run();
+
+    await bumpSyncVersion(context.env.DB, 'loan_types');
 
     return jsonResponse({ success: true }, 200);
   } catch (err: unknown) {
