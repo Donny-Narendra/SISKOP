@@ -111,7 +111,7 @@ export async function getDepositTypes(options?: {
     const today = new Date();
     const currentYear = today.getFullYear();
     const currentMonth = today.getMonth() + 1;
-    const tiers = await getRateTiers(undefined, true);
+    const tiers = await getRateTiers(undefined, false);
     const { getRateForPeriod, hasActiveTier } = buildSavingsRateResolver(tiers, depositTypes);
 
     return depositTypes.map((dt) => {
@@ -220,7 +220,7 @@ export async function ensureMandatoryDepositsAndEnroll(_memberId: string) {
 export async function getMemberDepositBills(memberId: string, month: number, year: number) {
   const dTypes = await getDepositTypes();
   const [tiers, memberLebaranRates, depositData] = await Promise.all([
-    getRateTiers(undefined, true).catch(() => []),
+    getRateTiers(undefined, false).catch(() => []),
     getMemberLebaranRates(memberId, true).catch(() => []),
     apiFetch<{ accounts?: MemberDeposit[]; transactions?: DepositTransaction[] }>(
       `/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`,

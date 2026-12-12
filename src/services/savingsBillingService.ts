@@ -300,7 +300,7 @@ export async function getAggregateSavingsBills(
     apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>('/api/deposits?view=all', {
       method: 'GET',
     }),
-    getRateTiers(undefined, true).catch(() => [] as SavingsRateTier[]),
+    getRateTiers(undefined, false).catch(() => [] as SavingsRateTier[]),
     getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
     getActivePokokTariff().catch(() => 0),
     apiFetch<{ key?: string; value?: string | null; setting?: { value?: string | null } | null }>(

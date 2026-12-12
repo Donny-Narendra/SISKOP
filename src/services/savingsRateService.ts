@@ -1,6 +1,11 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
-import { loadSyncedMasterData, type SyncVersionsResponse } from '../utils/masterSyncCache';
+import {
+  invalidateMasterCache,
+  LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY,
+  loadSyncedMasterData,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
 
 export type DepositTypeCode = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN';
@@ -97,7 +102,7 @@ export interface SavingsRateResolver {
 export const DEFAULT_RATE_TIERS: SavingsRateTier[] = [];
 export const DEFAULT_TIERS: SavingsRateTier[] = DEFAULT_RATE_TIERS;
 
-export const SAVINGS_RATE_TIERS_STORAGE_KEY = 'simkop_savings_rate_tiers';
+export const SAVINGS_RATE_TIERS_STORAGE_KEY = LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY;
 export const MEMBER_LEBARAN_RATES_STORAGE_KEY = 'simkop_member_lebaran_rates';
 
 let cachedRateTiers: SavingsRateTier[] | null = null;
@@ -146,33 +151,6 @@ function getStorage(): Storage | null {
   return null;
 }
 
-export function getStoredLocalRateTiers(): SavingsRateTier[] | null {
-  try {
-    const storage = getStorage();
-    if (storage) {
-      const stored = storage.getItem(SAVINGS_RATE_TIERS_STORAGE_KEY);
-      if (stored) {
-        return JSON.parse(stored) as SavingsRateTier[];
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to parse stored savings rate tiers:', err);
-  }
-  return null;
-}
-
-export function saveStoredLocalRateTiers(tiers: SavingsRateTier[]): void {
-  try {
-    const storage = getStorage();
-    if (storage) {
-      storage.setItem(SAVINGS_RATE_TIERS_STORAGE_KEY, JSON.stringify(tiers));
-    }
-  } catch (err) {
-    console.warn('Failed to save savings rate tiers locally:', err);
-  }
-  cachedRateTiers = [...tiers];
-}
-
 export function getStoredLocalMemberLebaranRates(): MemberLebaranRate[] | null {
   try {
     const storage = getStorage();
@@ -211,6 +189,7 @@ export function clearTierCache(): void {
       storage.removeItem(MEMBER_LEBARAN_RATES_STORAGE_KEY);
     } catch {}
   }
+  void invalidateMasterCache('savings_rate_tiers');
 }
 
 export function setCachedDepositTypes(depositTypes: DepositTypeRateRef[] | null): void {
@@ -243,50 +222,50 @@ export function sortRateTiers(tiers: SavingsRateTier[]): SavingsRateTier[] {
   });
 }
 
+function filterTiersByDepositTypeCode(
+  tiers: SavingsRateTier[],
+  normalizedCode?: string
+): SavingsRateTier[] {
+  const filtered = normalizedCode
+    ? tiers.filter((t) => String(t.deposit_type_code || '').toUpperCase() === normalizedCode)
+    : tiers;
+  return sortRateTiers(filtered);
+}
+
+async function fetchAllRateTiersFromApi(): Promise<SavingsRateTier[]> {
+  const resp = await apiFetch<{ tiers?: SavingsRateTier[] }>('/api/deposits/rates?scope=tiers', {
+    method: 'GET',
+  });
+  const data = Array.isArray(resp?.tiers) ? resp.tiers : [];
+  const validRows = data.filter(
+    (row: unknown): row is SavingsRateTier =>
+      Boolean(row) &&
+      typeof row === 'object' &&
+      'deposit_type_code' in row &&
+      'start_year' in row &&
+      'monthly_rate' in row
+  );
+  return sortRateTiers(validRows);
+}
+
 /**
- * Mengambil daftar tier tarif simpanan terurut kronologis
+ * Mengambil daftar tier tarif simpanan terurut kronologis melalui masterSyncCache (IndexedDB + sync_versions)
  */
 export async function getRateTiers(depositTypeCode?: string, forceRefresh = false): Promise<SavingsRateTier[]> {
   const normalizedCode = depositTypeCode ? depositTypeCode.toUpperCase() : undefined;
 
-  if (!forceRefresh && cachedRateTiers !== null) {
-    const filtered = normalizedCode 
-      ? cachedRateTiers.filter(t => t.deposit_type_code.toUpperCase() === normalizedCode)
-      : cachedRateTiers;
-    return sortRateTiers(filtered);
-  }
-
   try {
-    const url = normalizedCode
-      ? `/api/deposits/rates?scope=tiers&deposit_type_code=${encodeURIComponent(normalizedCode)}`
-      : '/api/deposits/rates?scope=tiers';
-    const resp = await apiFetch<{ tiers?: SavingsRateTier[] }>(url, { method: 'GET' });
-    const data = Array.isArray(resp?.tiers) ? resp.tiers : [];
-
-    const rawResult = data.filter(
-      (row: any) =>
-        row &&
-        typeof row === 'object' &&
-        'deposit_type_code' in row &&
-        'start_year' in row &&
-        'monthly_rate' in row
-    );
-    const result = normalizedCode
-      ? rawResult.filter(t => String(t.deposit_type_code || '').toUpperCase() === normalizedCode)
-      : rawResult;
-    if (!normalizedCode) {
-      cachedRateTiers = result;
-      saveStoredLocalRateTiers(result);
-    }
-    return sortRateTiers(result);
+    const res = await loadSyncedMasterData<SavingsRateTier[]>({
+      tableName: 'savings_rate_tiers',
+      fetcher: fetchAllRateTiersFromApi,
+      forceRefresh,
+    });
+    cachedRateTiers = Array.isArray(res.data) ? res.data : [];
+    return filterTiersByDepositTypeCode(cachedRateTiers, normalizedCode);
   } catch (err) {
     console.error('Exception saat memuat savings_rate_tiers:', err);
-    const stored = getStoredLocalRateTiers();
-    if (stored !== null) {
-      const filtered = normalizedCode
-        ? stored.filter(t => t.deposit_type_code.toUpperCase() === normalizedCode)
-        : stored;
-      return sortRateTiers(filtered);
+    if (cachedRateTiers !== null) {
+      return filterTiersByDepositTypeCode(cachedRateTiers, normalizedCode);
     }
     return [];
   }
@@ -304,53 +283,45 @@ export async function addRateTier(payload: AddRateTierPayload): Promise<SavingsR
   const endMonth = payload.end_month !== null && payload.end_month !== undefined ? Number(payload.end_month) : null;
   const monthlyRate = Number(payload.monthly_rate);
 
-  // Ambil semua tier aktif saat ini
-  const allTiers = await getRateTiers(undefined, false);
+  // Ambil semua tier terbaru dari server sebelum menghitung pemotongan tier terbuka
+  const allTiers = await getRateTiers(undefined, true);
 
   // Cari tier terbuka untuk jenis simpanan yang sama
   const targetPeriodIndex = startYear * 12 + startMonth;
   const previousMonthInfo = getPreviousMonth(startYear, startMonth);
 
-  const updatedTiers: SavingsRateTier[] = [];
-
   for (const existing of allTiers) {
     if (existing.deposit_type_code.toUpperCase() === code) {
       const existingStartIndex = existing.start_year * 12 + existing.start_month;
-      
+
       // Jika tier lama bersifat terbuka (open-ended) dan dimulai sebelum tier baru
       if (existing.end_year === null && existingStartIndex < targetPeriodIndex) {
-        const cutTier: SavingsRateTier = {
-          ...existing,
-          end_year: previousMonthInfo.year,
-          end_month: previousMonthInfo.month,
-          updated_at: new Date().toISOString()
-        };
-
-        // Update tier lama di Cloudflare D1
         try {
           await apiFetch<{ success?: boolean; tier?: SavingsRateTier }>('/api/deposits/rates', {
             method: 'PUT',
             body: JSON.stringify({
               target: 'tier',
-              id: cutTier.id,
-              end_year: cutTier.end_year,
-              end_month: cutTier.end_month,
+              id: existing.id,
+              end_year: previousMonthInfo.year,
+              end_month: previousMonthInfo.month,
             }),
           });
         } catch (err) {
-          console.warn('Failed to update cut tier via /api/deposits/rates:', err);
+          const msg = err instanceof Error ? err.message : String(err || 'Terjadi kesalahan');
+          throw new Error(`Gagal memotong periode tier lama: ${msg}`);
         }
-
-        updatedTiers.push(cutTier);
-        continue;
       }
     }
-    updatedTiers.push(existing);
   }
 
-  // Buat tier baru
-  const newTierId = payload.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `tier-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`);
-  const newTier: SavingsRateTier = {
+  // Buat payload tier baru
+  const newTierId =
+    payload.id ||
+    (typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `tier-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`);
+  const nowIso = new Date().toISOString();
+  const localTierFallback: SavingsRateTier = {
     id: newTierId,
     deposit_type_code: code,
     start_year: startYear,
@@ -359,37 +330,37 @@ export async function addRateTier(payload: AddRateTierPayload): Promise<SavingsR
     end_month: endMonth,
     monthly_rate: monthlyRate,
     notes: payload.notes || null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
+    created_at: nowIso,
+    updated_at: nowIso,
   };
 
-  // Simpan tier baru ke Cloudflare D1
-  try {
-    const resp = await apiFetch<{ success?: boolean; tier?: SavingsRateTier }>('/api/deposits/rates', {
-      method: 'POST',
-      body: JSON.stringify({
-        target: 'tier',
-        id: newTier.id,
-        deposit_type_code: newTier.deposit_type_code,
-        start_year: newTier.start_year,
-        start_month: newTier.start_month,
-        end_year: newTier.end_year,
-        end_month: newTier.end_month,
-        monthly_rate: newTier.monthly_rate,
-        notes: newTier.notes,
-      }),
-    });
-    if (resp?.tier?.id) {
-      newTier.id = resp.tier.id;
-    }
-  } catch (err) {
-    console.warn('Failed to insert new tier via /api/deposits/rates, saving locally:', err);
-  }
+  // Simpan tier baru ke Cloudflare D1 (biarkan error merambat jika gagal)
+  const resp = await apiFetch<{ success?: boolean; tier?: SavingsRateTier }>('/api/deposits/rates', {
+    method: 'POST',
+    body: JSON.stringify({
+      target: 'tier',
+      id: localTierFallback.id,
+      deposit_type_code: localTierFallback.deposit_type_code,
+      start_year: localTierFallback.start_year,
+      start_month: localTierFallback.start_month,
+      end_year: localTierFallback.end_year,
+      end_month: localTierFallback.end_month,
+      monthly_rate: localTierFallback.monthly_rate,
+      notes: localTierFallback.notes,
+    }),
+  });
 
-  updatedTiers.push(newTier);
-  saveStoredLocalRateTiers(updatedTiers);
+  const createdTier: SavingsRateTier = resp?.tier
+    ? {
+        ...localTierFallback,
+        ...resp.tier,
+      }
+    : localTierFallback;
 
-  return newTier;
+  cachedRateTiers = null;
+  await invalidateMasterCache('savings_rate_tiers');
+
+  return createdTier;
 }
 
 /**
@@ -408,14 +379,9 @@ export async function updateRateTier(
     }),
   });
 
-  const updatedTier = resp.tier;
-  const current = (cachedRateTiers !== null ? cachedRateTiers : getStoredLocalRateTiers()) || [];
-  const nextList = current.map((t) => (t.id === id ? updatedTier : t));
-  if (!nextList.some((t) => t.id === id)) {
-    nextList.push(updatedTier);
-  }
-  saveStoredLocalRateTiers(sortRateTiers(nextList));
-  return updatedTier;
+  cachedRateTiers = null;
+  await invalidateMasterCache('savings_rate_tiers');
+  return resp.tier;
 }
 
 /**
@@ -427,10 +393,8 @@ export async function deleteRateTier(id: string): Promise<boolean> {
     { method: 'DELETE' }
   );
 
-  const current = (cachedRateTiers !== null ? cachedRateTiers : getStoredLocalRateTiers()) || [];
-  const updated = current.filter(t => t.id !== id);
-  cachedRateTiers = updated;
-  saveStoredLocalRateTiers(updated);
+  cachedRateTiers = null;
+  await invalidateMasterCache('savings_rate_tiers');
   return true;
 }
 
@@ -479,7 +443,7 @@ export function hasActiveTierForPeriod(
   month: number,
   tiers?: SavingsRateTier[]
 ): boolean {
-  const tierList = tiers !== undefined ? tiers : (cachedRateTiers ?? getStoredLocalRateTiers() ?? []);
+  const tierList = tiers !== undefined ? tiers : (cachedRateTiers ?? []);
   return findMatchingTiersForPeriod(depositTypeCode, year, month, tierList).length > 0;
 }
 
@@ -499,7 +463,7 @@ export function resolveSavingsMonthlyRate(
   const canonicalCode = normalizeDepositTypeCode(depositTypeCode);
   if (!rawCode && !canonicalCode) return 0;
 
-  const tierList = tiers !== undefined ? tiers : (cachedRateTiers ?? getStoredLocalRateTiers() ?? []);
+  const tierList = tiers !== undefined ? tiers : (cachedRateTiers ?? []);
   const typeList = depositTypes !== undefined ? depositTypes : (cachedDepositTypes ?? []);
 
   // 1. Cek apakah ada rentang aktif pada savings_rate_tiers (/admin/pengaturan)
@@ -828,7 +792,7 @@ export function buildSavingsRateResolver(
   depositTypes?: DepositTypeRateRef[],
   memberLebaranRates?: MemberLebaranRate[]
 ): SavingsRateResolver {
-  const resolvedTiers = tiers !== undefined ? tiers : (cachedRateTiers ?? getStoredLocalRateTiers() ?? []);
+  const resolvedTiers = tiers !== undefined ? tiers : (cachedRateTiers ?? []);
   const resolvedDepositTypes = depositTypes !== undefined ? depositTypes : (cachedDepositTypes ?? []);
   const resolvedPersonalRates =
     memberLebaranRates !== undefined
