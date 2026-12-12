@@ -1,6 +1,7 @@
 import { apiFetch } from '../lib/apiClient';
 import { getShiftHistory, CashierShift } from './cashierShiftService';
 import type { ParsedSalesInvoice } from '../utils/retailImporter';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export type { CashierShift };
 
@@ -456,12 +457,8 @@ export async function importHistoricalSalesBatch(
     }
   }
 
-  if (
-    createdProducts > 0 &&
-    typeof localStorage !== 'undefined' &&
-    typeof localStorage.removeItem === 'function'
-  ) {
-    localStorage.removeItem('siskop_pos_catalog_cache_v1');
+  if (createdProducts > 0) {
+    await invalidateMasterCache('products');
   }
 
   onProgress?.({

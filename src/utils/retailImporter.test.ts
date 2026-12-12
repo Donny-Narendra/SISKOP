@@ -15,6 +15,7 @@ import {
   type HistoricalSalesImportProgress,
 } from '../services/retail-report.service';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from './masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -338,6 +339,7 @@ describe('fetchAllPaged, checkDuplicateHistoricalSalesInvoices & importHistorica
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -394,6 +396,7 @@ describe('fetchAllPaged, checkDuplicateHistoricalSalesInvoices & importHistorica
   });
 
   it('importHistoricalSalesBatch returns zeroed result for empty input and sequentially chunks requests with cache invalidation', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
     const emptyResult = await importHistoricalSalesBatch([], { syncToCashFlow: false });
     expect(emptyResult).toEqual({
       importedInvoices: 0,
@@ -404,6 +407,7 @@ describe('fetchAllPaged, checkDuplicateHistoricalSalesInvoices & importHistorica
       syncedCashFlowCount: 0,
     });
     expect(apiFetch).not.toHaveBeenCalled();
+    expect(invalidateSpy).not.toHaveBeenCalled();
 
     const removeItemMock = vi.fn();
     vi.stubGlobal('localStorage', {
@@ -473,12 +477,15 @@ describe('fetchAllPaged, checkDuplicateHistoricalSalesInvoices & importHistorica
       replacedInvoices: 0,
       syncedCashFlowCount: 2,
     });
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith('products');
     expect(removeItemMock).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
     expect(progressEvents[0].stage).toBe('sales');
     expect(progressEvents[progressEvents.length - 1].stage).toBe('done');
   });
 
   it('importHistoricalSalesBatch caps each chunk to <= 200 invoices even when each invoice has 1 item', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
     const invoices: ParsedSalesInvoice[] = Array.from({ length: 250 }, (_, idx) => ({
       notaNo: `INV-SINGLE-${idx + 1}`,
       saleDate: '2026-05-04',
@@ -523,5 +530,6 @@ describe('fetchAllPaged, checkDuplicateHistoricalSalesInvoices & importHistorica
     expect(body2.invoices).toHaveLength(50);
     expect(result.importedInvoices).toBe(250);
     expect(result.importedItems).toBe(250);
+    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 });

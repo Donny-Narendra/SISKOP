@@ -1,5 +1,12 @@
 import { apiFetch } from '../lib/apiClient';
 import { generateDeterministicAutoSku } from '../utils/autoSku';
+import {
+  invalidateMasterCache,
+  loadSyncedMasterData,
+  type SyncedMasterLoadResult,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import type { Produk } from './koperasiService';
 
 export { generateDeterministicAutoSku } from '../utils/autoSku';
@@ -115,6 +122,12 @@ export async function fetchProductsPage(params: {
   };
 }
 
+export interface ProductSyncOptions {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}
+
 /**
  * Mengambil seluruh baris produk dari D1 via GET /api/products.
  */
@@ -123,6 +136,50 @@ export async function fetchAllProductsPaged(): Promise<Produk[]> {
     method: 'GET',
   });
   return (res.products ?? []).map(normalizeProductRow);
+}
+
+/**
+ * Mengambil seluruh daftar produk dari cache `'products'` terpadu (`masterSyncCache.ts`)
+ * berbasis dirty-flag `sync_versions` dengan normalisasi tipe numerik/boolean.
+ */
+export async function getSyncedProducts(
+  options?: ProductSyncOptions
+): Promise<SyncedMasterLoadResult<Produk[]>> {
+  const result = await loadSyncedMasterData<Produk[]>({
+    tableName: 'products',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: fetchAllProductsPaged,
+  });
+
+  const normalizedData = Array.isArray(result.data)
+    ? result.data.map(normalizeProductRow)
+    : [];
+
+  options?.onSyncMeta?.({
+    version: result.version,
+    source: result.source,
+    syncedAt: result.syncedAt,
+  });
+
+  return {
+    ...result,
+    data: normalizedData,
+  };
+}
+
+/**
+ * Mengambil katalog aktif siap jual (`is_active && stock > 0`) untuk kasir POS
+ * dengan memfilter cache `'products'` terpadu di memori browser (0 cache duplikat).
+ */
+export async function getSyncedPosCatalog(
+  options?: ProductSyncOptions
+): Promise<SyncedMasterLoadResult<Produk[]>> {
+  const result = await getSyncedProducts(options);
+  return {
+    ...result,
+    data: result.data.filter((p) => p.is_active && p.stock > 0),
+  };
 }
 
 /**
@@ -238,6 +295,8 @@ export async function importProductsFromExcel(
     });
   }
 
+  await invalidateMasterCache('products');
+
   return {
     totalCount,
     duplicateMergedCount,
@@ -261,6 +320,7 @@ export async function deleteAllProductsInventory(): Promise<number> {
     body: JSON.stringify({ action: 'delete_all' }),
   });
 
+  await invalidateMasterCache('products');
   return Number(res.deletedCount ?? 0);
 }
 
@@ -275,6 +335,7 @@ export async function bulkSetAllProductStock(targetStock: number = 100): Promise
       target_stock: targetStock,
     }),
   });
+  await invalidateMasterCache('products');
 }
 
 /**
