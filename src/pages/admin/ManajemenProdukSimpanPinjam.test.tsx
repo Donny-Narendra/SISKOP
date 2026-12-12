@@ -1,4 +1,4 @@
-import React from 'react';
+﻿import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import ManajemenProdukSimpanPinjam, { loadMasterSimpanPinjamData } from './ManajemenProdukSimpanPinjam';
@@ -197,7 +197,7 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
       if (url.startsWith('/api/sync/versions')) {
         return new Response(
           JSON.stringify({
-            versions: { deposit_types: 7, loan_types: 9 },
+            versions: { deposit_types: 7, loan_types: 9, savings_rate_tiers: 3 },
             updatedAt: {
               deposit_types: '2026-12-12T01:00:00.000Z',
               loan_types: '2026-12-12T01:05:00.000Z',
@@ -266,7 +266,7 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
     const firstSyncCalls = requestedUrls.filter((u) => u.startsWith('/api/sync/versions'));
     expect(firstSyncCalls).toHaveLength(1);
     expect(decodeURIComponent(firstSyncCalls[0])).toBe(
-      '/api/sync/versions?tables=deposit_types,loan_types'
+      '/api/sync/versions?tables=deposit_types,loan_types,savings_rate_tiers'
     );
     expect(requestedUrls.filter((u) => u === '/api/deposits/types')).toHaveLength(1);
     expect(requestedUrls.filter((u) => u === '/api/loans/products')).toHaveLength(1);
@@ -282,10 +282,11 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
     const secondSyncCalls = requestedUrls.filter((u) => u.startsWith('/api/sync/versions'));
     expect(secondSyncCalls).toHaveLength(1);
     expect(decodeURIComponent(secondSyncCalls[0])).toBe(
-      '/api/sync/versions?tables=deposit_types,loan_types'
+      '/api/sync/versions?tables=deposit_types,loan_types,savings_rate_tiers'
     );
     expect(requestedUrls.filter((u) => u === '/api/deposits/types')).toHaveLength(0);
     expect(requestedUrls.filter((u) => u === '/api/loans/products')).toHaveLength(0);
+    expect(requestedUrls.filter((u) => u.startsWith('/api/deposits/rates'))).toHaveLength(0);
 
     // 3. Manual resync (forceRefresh: true) -> strictly 1 sync/versions call + fresh master table requests
     requestedUrls.length = 0;

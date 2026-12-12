@@ -251,7 +251,11 @@ async function fetchAllRateTiersFromApi(): Promise<SavingsRateTier[]> {
 /**
  * Mengambil daftar tier tarif simpanan terurut kronologis melalui masterSyncCache (IndexedDB + sync_versions)
  */
-export async function getRateTiers(depositTypeCode?: string, forceRefresh = false): Promise<SavingsRateTier[]> {
+export async function getRateTiers(
+  depositTypeCode?: string,
+  forceRefresh = false,
+  options?: { prefetchedVersions?: SyncVersionsResponse | null }
+): Promise<SavingsRateTier[]> {
   const normalizedCode = depositTypeCode ? depositTypeCode.toUpperCase() : undefined;
 
   try {
@@ -259,6 +263,7 @@ export async function getRateTiers(depositTypeCode?: string, forceRefresh = fals
       tableName: 'savings_rate_tiers',
       fetcher: fetchAllRateTiersFromApi,
       forceRefresh,
+      prefetchedVersions: options?.prefetchedVersions,
     });
     cachedRateTiers = Array.isArray(res.data) ? res.data : [];
     return filterTiersByDepositTypeCode(cachedRateTiers, normalizedCode);

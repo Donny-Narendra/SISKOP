@@ -485,7 +485,7 @@ describe('savingsMatrixExporter', () => {
       expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
       expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', { method: 'GET' });
       expect(apiFetch).toHaveBeenCalledWith(
-        '/api/deposits/rates?scope=tiers&deposit_type_code=WAJIB',
+        '/api/deposits/rates?scope=tiers',
         { method: 'GET' }
       );
       expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all', { method: 'GET' });

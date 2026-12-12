@@ -111,7 +111,9 @@ export async function getDepositTypes(options?: {
     const today = new Date();
     const currentYear = today.getFullYear();
     const currentMonth = today.getMonth() + 1;
-    const tiers = await getRateTiers(undefined, false);
+    const tiers = await getRateTiers(undefined, false, {
+      prefetchedVersions: options?.prefetchedVersions,
+    });
     const { getRateForPeriod, hasActiveTier } = buildSavingsRateResolver(tiers, depositTypes);
 
     return depositTypes.map((dt) => {

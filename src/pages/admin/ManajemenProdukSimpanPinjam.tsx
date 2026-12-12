@@ -54,7 +54,11 @@ export interface MasterSimpanPinjamLoadResult {
 export async function loadMasterSimpanPinjamData(options?: {
   forceRefresh?: boolean;
 }): Promise<MasterSimpanPinjamLoadResult> {
-  const prefetchedVersions = await getServerSyncVersions(['deposit_types', 'loan_types']);
+  const prefetchedVersions = await getServerSyncVersions([
+    'deposit_types',
+    'loan_types',
+    'savings_rate_tiers',
+  ]);
   let depositSyncMeta: SyncMetadata | null = null;
   let loanSyncMeta: SyncMetadata | null = null;
 
