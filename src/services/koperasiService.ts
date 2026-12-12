@@ -328,6 +328,7 @@ export async function addProductCategory(name: string): Promise<ProductCategory>
     method: 'POST',
     body: JSON.stringify({ name }),
   });
+  await invalidateMasterCache('products');
   return res.category;
 }
 
@@ -336,6 +337,7 @@ export async function updateProductCategory(id: string, name: string): Promise<P
     method: 'PUT',
     body: JSON.stringify({ id, name }),
   });
+  await invalidateMasterCache('products');
   return res.category;
 }
 
@@ -343,6 +345,7 @@ export async function deleteProductCategory(id: string): Promise<void> {
   await apiFetch(`/api/products/categories?id=${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  await invalidateMasterCache('products');
 }
 
 export interface Produk {
@@ -381,6 +384,7 @@ export async function addProduk(produk: Omit<Produk, 'id' | 'created_at' | 'upda
     method: 'POST',
     body: JSON.stringify(produk),
   });
+  await invalidateMasterCache('products');
   return res.product;
 }
 
@@ -389,6 +393,7 @@ export async function updateProduk(id: string, updates: Partial<Omit<Produk, 'id
     method: 'PUT',
     body: JSON.stringify(updates),
   });
+  await invalidateMasterCache('products');
   return res.product;
 }
 
@@ -396,6 +401,7 @@ export async function deleteProduk(id: string): Promise<void> {
   await apiFetch(`/api/products/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  await invalidateMasterCache('products');
 }
 
 // ==========================================
