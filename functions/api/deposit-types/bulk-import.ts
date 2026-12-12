@@ -1,6 +1,7 @@
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 const VALID_FREQUENCIES = new Set(['one_time', 'once', 'monthly', 'yearly', 'voluntary']);
@@ -153,6 +154,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         imported += 1;
       }
     });
+  }
+
+  if (imported + updated > 0) {
+    await bumpSyncVersion(context.env.DB, 'deposit_types');
   }
 
   return jsonResponse(

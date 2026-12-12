@@ -12,6 +12,7 @@ import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface ImportRowInput {
@@ -332,7 +333,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
     if (seedTypeStatements.length > 0) {
-      await executeChunkedBatch(env.DB, seedTypeStatements, 60);
+      const seedResults = await executeChunkedBatch(env.DB, seedTypeStatements, 60);
+      const seededCount = seedResults.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+      if (seededCount > 0) {
+        await bumpSyncVersion(env.DB, 'deposit_types');
+      }
     }
 
     const typePokok = findDepositTypeByHints(depositTypesList, '', 'POKOK');

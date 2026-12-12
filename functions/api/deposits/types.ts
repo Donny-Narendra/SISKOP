@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
+import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface DepositTypeDbRow {
@@ -99,6 +100,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     .bind(id, code, name, rawFreq, defaultAmount, canBeWithdrawn, isActive, nowIso, nowIso)
     .run();
 
+  await bumpSyncVersion(context.env.DB, 'deposit_types');
+
   const created = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
     .bind(id)
     .first<DepositTypeDbRow>();
@@ -176,6 +179,8 @@ async function handleUpdateDepositType(
   )
     .bind(nextCode, nextName, nextFreq, nextDefault, nextCanWithdraw, nextIsActive, nowIso, id)
     .run();
+
+  await bumpSyncVersion(context.env.DB, 'deposit_types');
 
   const updated = await context.env.DB.prepare('SELECT * FROM deposit_types WHERE id = ? LIMIT 1')
     .bind(id)
@@ -261,6 +266,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
         'DELETE FROM member_deposits WHERE deposit_type_id = ? AND balance = 0'
       ).bind(id),
       context.env.DB.prepare('DELETE FROM deposit_types WHERE id = ?').bind(id),
+      bumpSyncVersionStmt(context.env.DB, 'deposit_types'),
     ]);
 
     return jsonResponse({ success: true }, 200);
