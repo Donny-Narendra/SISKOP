@@ -6,6 +6,7 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export const onRequestPost: AppPagesFunction = async ({ request, env, data }) => {
@@ -73,6 +74,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     const results = await executeChunkedBatch(env.DB, statements, 60);
     const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+
+    if (updatedCount > 0) {
+      await bumpSyncVersion(env.DB, 'anggota');
+    }
 
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
@@ -211,6 +216,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     const results = await executeChunkedBatch(env.DB, statements, 60);
     const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+
+    if (updatedCount > 0) {
+      await bumpSyncVersion(env.DB, 'anggota');
+    }
 
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
@@ -477,7 +486,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     );
 
     if (statements.length > 0) {
-      await executeChunkedBatch(env.DB, statements, 60);
+      const results = await executeChunkedBatch(env.DB, statements, 60);
+      const totalChanges = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+      if (totalChanges > 0) {
+        await bumpSyncVersion(env.DB, 'anggota');
+      }
       await safeRecalculateDashboardMetrics(env.DB);
     }
 

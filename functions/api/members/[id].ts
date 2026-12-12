@@ -2,6 +2,7 @@ import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 import type { MemberRow } from './index';
 
@@ -237,6 +238,8 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     .bind(...bindings)
     .run();
 
+  await bumpSyncVersion(context.env.DB, 'anggota');
+
   if (body.status !== undefined || body.membership_status !== undefined) {
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
@@ -285,6 +288,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   await context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId).run();
+  await bumpSyncVersion(context.env.DB, 'anggota');
   await safeRecalculateDashboardMetrics(context.env.DB);
 
   await writeAuditLog(context.env.DB, {
