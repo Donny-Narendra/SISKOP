@@ -111,11 +111,12 @@ describe('functions/api/sync/versions onRequestGet', () => {
     expect(db.executedQueries).toHaveLength(0);
   });
 
-  it('returns all 3 whitelisted tables with Cache-Control: no-store by default', async () => {
+  it('returns all 4 whitelisted tables with Cache-Control: no-store by default', async () => {
     const db = makeMockDb([
       { table_name: 'anggota', version: 5, updated_at: '2026-12-12 01:00:00' },
       { table_name: 'deposit_types', version: 2, updated_at: '2026-12-12 01:05:00' },
       { table_name: 'loan_types', version: 4, updated_at: '2026-12-12 01:10:00' },
+      { table_name: 'products', version: 3, updated_at: '2026-12-12 01:15:00' },
     ]);
 
     const res = await onRequestGet(
@@ -134,15 +135,22 @@ describe('functions/api/sync/versions onRequestGet', () => {
         anggota: 5,
         deposit_types: 2,
         loan_types: 4,
+        products: 3,
       },
       updatedAt: {
         anggota: '2026-12-12 01:00:00',
         deposit_types: '2026-12-12 01:05:00',
         loan_types: '2026-12-12 01:10:00',
+        products: '2026-12-12 01:15:00',
       },
     });
     expect(db.executedQueries).toHaveLength(1);
-    expect(db.executedQueries[0]?.bindings).toEqual(['anggota', 'deposit_types', 'loan_types']);
+    expect(db.executedQueries[0]?.bindings).toEqual([
+      'anggota',
+      'deposit_types',
+      'loan_types',
+      'products',
+    ]);
   });
 
   it('filters subset ?tables=deposit_types,loan_types,unknown_table and defaults missing rows to 0', async () => {
@@ -201,5 +209,45 @@ describe('functions/api/sync/versions onRequestGet', () => {
     expect(normalizedSql).not.toMatch(/\bDELETE\b/);
     expect(normalizedSql).not.toMatch(/\bREPLACE\b/);
     expect(normalizedSql).not.toContain('AUDIT_LOGS');
+  });
+
+  it('supports combined ?tables=anggota,products in a single read-only SELECT query', async () => {
+    const db = makeMockDb([
+      { table_name: 'anggota', version: 9, updated_at: '2026-12-12 02:00:00' },
+      { table_name: 'deposit_types', version: 2, updated_at: '2026-12-12 01:05:00' },
+      { table_name: 'products', version: 6, updated_at: '2026-12-12 02:05:00' },
+    ]);
+
+    const res = await onRequestGet(
+      makeGetContext(
+        'https://example.com/api/sync/versions?tables=anggota,products',
+        db,
+        makeOperatorUser()
+      )
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = (await res.json()) as {
+      versions: Record<string, number>;
+      updatedAt: Record<string, string>;
+    };
+    expect(body).toEqual({
+      versions: {
+        anggota: 9,
+        products: 6,
+      },
+      updatedAt: {
+        anggota: '2026-12-12 02:00:00',
+        products: '2026-12-12 02:05:00',
+      },
+    });
+    expect(db.executedQueries).toHaveLength(1);
+    const query = db.executedQueries[0]!;
+    expect(query.method).toBe('all');
+    expect(query.bindings).toEqual(['anggota', 'products']);
+    const normalizedSql = query.sql.trim().toUpperCase();
+    expect(normalizedSql.startsWith('SELECT ')).toBe(true);
+    expect(normalizedSql).not.toMatch(/\b(INSERT|UPDATE|DELETE|REPLACE)\b/);
   });
 });
