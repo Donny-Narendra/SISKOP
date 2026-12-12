@@ -1911,6 +1911,16 @@ updated: 2026-10-30T20:50:00+07:00
 - [x] Plan 113.5: (Wave 2) Wire `invalidateMasterCache('products')` into `koperasiService`, `categoryExcelService`, `purchaseInvoiceService`, `purchaseReturnService`, `stockOpnameService`, and `posSettingsService` + tests
 - [x] Plan 113.6: (Wave 3) Wire `/admin/kasir` (`POSPage`, `QuickAddProductModal`, `ProductSearchInput`) to combined `anggota`+`products` mount prefetch, `patchCachedMasterData`, and non-destructive background auto-sync + full verification
 
+### Phase 114: Integrasikan `savings_rate_tiers` ke `sync_versions` (`masterSyncCache.ts`), Perbaiki Fallback Error `addRateTier`, dan Aktifkan Tombol Edit Tier di `/admin/pengaturan`
+**Status:** 📋 Planned
+**Objective:** Mendaftarkan `'savings_rate_tiers'` ke `sync_versions` (migrasi `0016`, whitelist `SyncMasterTable`, bump atomik via `DB.batch` pada POST/PUT/PATCH/DELETE tier di `functions/api/deposits/rates.ts`), memindahkan cache tier dari `localStorage` (`simkop_savings_rate_tiers`) ke `loadSyncedMasterData` (`IndexedDB`) dengan satu entri cache bersama untuk semua jenis simpanan, menghapus *silent fallback* pada `addRateTier()` (termasuk pemotongan tier lama), dan menambahkan aksi Edit tier di `/admin/pengaturan` yang memanggil `updateRateTier()`.
+**Depends on:** Phase 113
+
+**Plans:**
+- [ ] Plan 114.1: (Wave 1) Migration `0016` seed `'savings_rate_tiers'`, whitelist in `syncVersion.ts`, and atomic `bumpSyncVersionStmt` in `rates.ts` tier mutations + backend tests
+- [ ] Plan 114.2: (Wave 1) Extend `masterSyncCache.ts` for `'savings_rate_tiers'` + legacy key cleanup, migrate `getRateTiers()` to `loadSyncedMasterData`, remove `addRateTier` silent fallbacks, invalidate after mutations + unit tests
+- [ ] Plan 114.3: (Wave 2) Add Edit tier modal in `PengaturanKoperasi.tsx` wired to `updateRateTier()` + component test + full build verification
+
 ---
 
 ## Wave Execution Plan

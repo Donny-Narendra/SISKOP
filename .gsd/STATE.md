@@ -1,7 +1,10 @@
-## Current Position
-- **Phase**: 113 — Hubungkan Katalog Produk Kasir POS (`products`) ke `sync_versions` (Dirty Flag) & Cache Lokal `masterSyncCache.ts` (completed)
-- **Task**: All 3 waves (6 plans, 15 tasks) complete and verified
-- **Status**: Verified
+﻿## Current Position
+- **Phase**: 114 - Integrasikan `savings_rate_tiers` ke `sync_versions`, perbaiki fallback `addRateTier`, dan tombol Edit tier di `/admin/pengaturan`
+- **Task**: Planning complete (3 plans, 2 waves)
+- **Status**: Ready for execution
+
+## Next Steps
+1. /execute 114
 
 ## Last Session Summary
 Phase 113 executed and verified across 3 waves (6 plans, 15 tasks, 21/21 must-haves PASS in `.gsd/phases/113/VERIFICATION.md`):
