@@ -12,6 +12,7 @@ import { apiFetch } from '../lib/apiClient';
 import {
   clearAllMasterSyncCache,
   loadSyncedMasterData,
+  VERSION_CHECK_COOLDOWN_MS,
   type SyncMetadata,
 } from '../utils/masterSyncCache';
 import {
@@ -121,6 +122,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
     ];
 
     it('caches raw deposit_types on v1 and re-enriches with updated rate tiers on cache hit without calling /api/deposits/types', async () => {
+      let nowMs = 1_700_000_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
       let currentWajibTierRate = 250000;
 
       mockedApiFetch.mockImplementation(async (url: string) => {
@@ -181,7 +184,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
       expect(getApiUrls().filter((u) => u === '/api/deposits/types')).toHaveLength(2);
       expect(metaEvents[2]).toMatchObject({ version: 1, source: 'network' });
 
-      // 4. Server version bumped to v2 -> re-fetches /api/deposits/types
+      // 4. Server version bumped to v2 after cooldown expires -> re-fetches /api/deposits/types
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
       serverVersions.deposit_types = 2;
       await getDepositTypes({
         onSyncMeta: (meta) => metaEvents.push(meta),
@@ -191,6 +195,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
     });
 
     it('fails open on sync error and preserves deposit_types cache when a mutation rejects', async () => {
+      let nowMs = 1_700_000_100_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
       mockedApiFetch.mockImplementation(async (url: string, opts?: RequestInit) => {
         if (url === '/api/deposits/types' && (!opts?.method || opts.method === 'GET')) {
           return { types: rawTypesV1 };
@@ -221,7 +227,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
       expect(stillWarm).toHaveLength(2);
       expect(getGetApiUrls().filter((u) => u === '/api/deposits/types')).toHaveLength(1);
 
-      // Fail-open when /api/sync/versions rejects
+      // Fail-open when /api/sync/versions rejects after cooldown expires
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
       vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Sync service offline')));
       const failOpenMeta: SyncMetadata[] = [];
       const fallback = await getDepositTypes({ onSyncMeta: (m) => failOpenMeta.push(m) });
@@ -365,6 +372,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
     ];
 
     it('caches full loan_types via getLoanTypes() and reuses cache in getActiveLoanTypes() with 0 extra D1 calls', async () => {
+      let nowMs = 1_700_000_200_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
       mockedApiFetch.mockImplementation(async (url: string) => {
         if (url === '/api/loans/products') {
           return { products: fullLoanTypesV1, loan_types: fullLoanTypesV1 };
@@ -387,8 +396,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
       expect(getApiUrls().filter((u) => u === '/api/loans/products')).toHaveLength(1);
       expect(metaEvents[1]).toMatchObject({ version: 1, source: 'cache' });
 
-      // 3. Subsequent getActiveLoanTypes() hits warm 'loan_types' cache with 0 calls to ?active_only=true
-      //    and returns ONLY is_active === true rows
+      // 3. Subsequent getActiveLoanTypes() hits warm 'loan_types' cache within 15s cooldown
+      //    with 0 calls to ?active_only=true and 0 extra /api/sync/versions calls
       const activeMeta: SyncMetadata[] = [];
       const activeOnly = await getActiveLoanTypes({
         onSyncMeta: (m) => activeMeta.push(m),
@@ -396,6 +405,7 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
       expect(activeOnly).toHaveLength(1);
       expect(activeOnly[0].id).toBe('lt-reg');
       expect(getApiUrls().filter((u) => u.includes('/api/loans/products'))).toHaveLength(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(activeMeta[0]).toMatchObject({ version: 1, source: 'cache' });
 
       // 4. loanService.getAllLoanTypes() also shares the same warm cache
@@ -414,7 +424,8 @@ describe('productSyncCache - deposit_types, loan_types & satker batch sync cache
       expect(activeMeta[1]).toMatchObject({ version: 0, source: 'network' });
       expect(getApiUrls()).toContain('/api/loans/products?active_only=true');
 
-      // 6. Server version bump (v2) causes getLoanTypes() to re-fetch full list
+      // 6. Server version bump (v2) after cooldown expires causes getLoanTypes() to re-fetch full list
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
       serverVersions.loan_types = 2;
       const v2List: LoanType[] = [
         ...fullLoanTypesV1,

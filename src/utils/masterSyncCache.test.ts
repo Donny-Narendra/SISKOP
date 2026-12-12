@@ -3,12 +3,15 @@ import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient'
 import {
   clearAllMasterSyncCache,
   getCachedMasterIfFresh,
+  getCachedMasterWithinCooldown,
   getServerSyncVersions,
   invalidateMasterCache,
   loadSyncedMasterData,
+  markMasterVersionChecked,
   MASTER_SYNC_DB_NAME,
   MASTER_SYNC_DB_VERSION,
   MASTER_SYNC_STORE_NAME,
+  VERSION_CHECK_COOLDOWN_MS,
 } from './masterSyncCache';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
@@ -197,13 +200,13 @@ describe('masterSyncCache', () => {
   });
 
   it('re-fetches when server version bumps and when forceRefresh is true', async () => {
+    let nowMs = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
         makeJsonResponse({ versions: { anggota: 1 }, updatedAt: { anggota: 't1' } })
-      )
-      .mockResolvedValueOnce(
-        makeJsonResponse({ versions: { anggota: 2 }, updatedAt: { anggota: 't2' } })
       )
       .mockResolvedValueOnce(
         makeJsonResponse({ versions: { anggota: 2 }, updatedAt: { anggota: 't2' } })
@@ -227,17 +230,20 @@ describe('masterSyncCache', () => {
     const res1 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
     expect(res1).toMatchObject({ data: v1Data, version: 1, source: 'network' });
 
+    // Advance past 15s cooldown so server bump to v2 is detected
+    nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+
     // Server bumped to v2 -> invalidates stale v1 and re-fetches
     const res2 = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
     expect(res2).toMatchObject({ data: v2Data, version: 2, source: 'network' });
     expect(fetcher).toHaveBeenCalledTimes(2);
 
-    // Next check at v2 hits cache
+    // Next check at v2 hits cache (within cooldown)
     const res2Cached = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
     expect(res2Cached).toMatchObject({ data: v2Data, version: 2, source: 'cache' });
     expect(fetcher).toHaveBeenCalledTimes(2);
 
-    // forceRefresh: true bypasses warm v2 cache
+    // forceRefresh: true bypasses warm v2 cache & cooldown
     const resForced = await loadSyncedMasterData({
       tableName: 'anggota',
       fetcher,
@@ -245,6 +251,7 @@ describe('masterSyncCache', () => {
     });
     expect(resForced).toMatchObject({ data: v2ForcedData, version: 2, source: 'network' });
     expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('deduplicates concurrent in-flight getServerSyncVersions calls including subset coverage', async () => {
@@ -503,5 +510,202 @@ describe('masterSyncCache', () => {
     expect(loan1).toMatchObject({ data: [{ id: 'lt-quota' }], version: 2, source: 'network' });
     expect(loan2).toMatchObject({ data: [{ id: 'lt-quota' }], version: 2, source: 'cache' });
     expect(loanFetcher).toHaveBeenCalledTimes(1);
+  });
+
+  describe('15-second version-check cooldown', () => {
+    it('skips GET /api/sync/versions within 15s (<15_000ms) and checks again after >=15_000ms', async () => {
+      let nowMs = 1_700_000_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      let serverVersion = 1;
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { anggota: serverVersion },
+          updatedAt: { anggota: '2026-12-12T00:00:00Z' },
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce([{ id: 'm1', nama: 'V1' }])
+        .mockResolvedValueOnce([{ id: 'm1', nama: 'V2' }]);
+
+      // Cold load at t = 0
+      const cold = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+      expect(cold).toMatchObject({ data: [{ id: 'm1', nama: 'V1' }], version: 1, source: 'network' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // Even if server bumped to v2, within +14_999 ms cooldown returns cache with 0 /api/sync/versions calls
+      serverVersion = 2;
+      nowMs += VERSION_CHECK_COOLDOWN_MS - 1;
+      const withinCooldown = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+      expect(withinCooldown).toMatchObject({
+        data: [{ id: 'm1', nama: 'V1' }],
+        version: 1,
+        source: 'cache',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // At exactly +15_000 ms elapsed from initial check, cooldown expires -> checks server & fetches v2
+      nowMs += 1;
+      const afterCooldown = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+      expect(afterCooldown).toMatchObject({
+        data: [{ id: 'm1', nama: 'V2' }],
+        version: 2,
+        source: 'network',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('bypasses cooldown on forceRefresh: true and checks /api/sync/versions + fetcher', async () => {
+      let nowMs = 1_700_000_100_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({ versions: { anggota: 1 }, updatedAt: {} })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce([{ id: 'm1', nama: 'Initial' }])
+        .mockResolvedValueOnce([{ id: 'm1', nama: 'Forced' }]);
+
+      await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      nowMs += 2_000; // only 2s later
+      const forced = await loadSyncedMasterData({
+        tableName: 'anggota',
+        fetcher,
+        forceRefresh: true,
+      });
+      expect(forced).toMatchObject({
+        data: [{ id: 'm1', nama: 'Forced' }],
+        version: 1,
+        source: 'network',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('resets cooldown selectively on invalidateMasterCache and globally on clearAllMasterSyncCache', async () => {
+      let nowMs = 1_700_000_200_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('anggota')) {
+          return makeJsonResponse({ versions: { anggota: 1 }, updatedAt: {} });
+        }
+        return makeJsonResponse({ versions: { deposit_types: 1 }, updatedAt: {} });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const anggotaFetcher = vi
+        .fn()
+        .mockResolvedValueOnce(['A1'])
+        .mockResolvedValueOnce(['A2'])
+        .mockResolvedValueOnce(['A3']);
+      const depositFetcher = vi
+        .fn()
+        .mockResolvedValueOnce(['D1'])
+        .mockResolvedValueOnce(['D2']);
+
+      await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+      await loadSyncedMasterData({ tableName: 'deposit_types', fetcher: depositFetcher });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Invalidate ONLY 'anggota' within 5s
+      nowMs += 5_000;
+      await invalidateMasterCache('anggota');
+
+      // 'anggota' cooldown is reset -> hits /api/sync/versions + fetcher
+      const aAfterInv = await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+      expect(aAfterInv).toMatchObject({ data: ['A2'], source: 'network' });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // 'deposit_types' cooldown is STILL active -> 0 /api/sync/versions calls
+      const dStillWarm = await loadSyncedMasterData({
+        tableName: 'deposit_types',
+        fetcher: depositFetcher,
+      });
+      expect(dStillWarm).toMatchObject({ data: ['D1'], source: 'cache' });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // clearAllMasterSyncCache resets cooldown for ALL tables
+      nowMs += 1_000;
+      await clearAllMasterSyncCache();
+
+      const aAfterClear = await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+      const dAfterClear = await loadSyncedMasterData({
+        tableName: 'deposit_types',
+        fetcher: depositFetcher,
+      });
+      expect(aAfterClear).toMatchObject({ data: ['A3'], source: 'network' });
+      expect(dAfterClear).toMatchObject({ data: ['D2'], source: 'network' });
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    });
+
+    it('isolates cooldown per tableName (anggota cooldown does not block deposit_types)', async () => {
+      let nowMs = 1_700_000_300_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { anggota: 1, deposit_types: 1 },
+          updatedAt: {},
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const anggotaFetcher = vi.fn().mockResolvedValue(['A1']);
+      const depositFetcher = vi.fn().mockResolvedValue(['D1']);
+
+      await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 3s later: anggota hits cooldown, deposit_types still performs its initial version check
+      nowMs += 3_000;
+      const aHit = await loadSyncedMasterData({ tableName: 'anggota', fetcher: anggotaFetcher });
+      expect(aHit.source).toBe('cache');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const dCold = await loadSyncedMasterData({
+        tableName: 'deposit_types',
+        fetcher: depositFetcher,
+      });
+      expect(dCold.source).toBe('network');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('falls back to network if local cache entry is missing during cooldown', async () => {
+      const nowMs = 1_700_000_400_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({ versions: { anggota: 3 }, updatedAt: {} })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      // Mark cooldown active even though cache is empty
+      markMasterVersionChecked('anggota');
+      expect(await getCachedMasterWithinCooldown('anggota')).toBeNull();
+
+      const fetcher = vi.fn().mockResolvedValue([{ id: 'm-recovered' }]);
+      const res = await loadSyncedMasterData({ tableName: 'anggota', fetcher });
+
+      expect(res).toMatchObject({
+        data: [{ id: 'm-recovered' }],
+        version: 3,
+        source: 'network',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
   });
 });

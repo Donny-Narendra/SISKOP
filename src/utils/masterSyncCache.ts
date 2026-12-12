@@ -3,6 +3,7 @@ import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient'
 export const MASTER_SYNC_DB_NAME = 'siskop_master_cache_v1';
 export const MASTER_SYNC_DB_VERSION = 1;
 export const MASTER_SYNC_STORE_NAME = 'master_tables';
+export const VERSION_CHECK_COOLDOWN_MS = 15_000;
 
 export type SyncMasterTable = 'anggota' | 'deposit_types' | 'loan_types';
 
@@ -43,6 +44,7 @@ interface InFlightVersionEntry {
 const memoryFallbackCache = new Map<SyncMasterTable, MasterCacheEntry<unknown>>();
 const failedIdbTables = new Set<SyncMasterTable>();
 const inFlightVersionRequests = new Map<string, InFlightVersionEntry>();
+const lastVersionCheckedAt = new Map<SyncMasterTable, number>();
 
 let cachedIdbFactory: IDBFactory | null = null;
 let cachedOpenPromise: Promise<IDBDatabase | null> | null = null;
@@ -373,6 +375,43 @@ export async function getServerSyncVersions(
 }
 
 /**
+ * Records that `tableName` has just verified or refreshed its server sync version.
+ */
+export function markMasterVersionChecked(tableName: SyncMasterTable): void {
+  lastVersionCheckedAt.set(tableName, Date.now());
+}
+
+/**
+ * Returns cached master table data immediately if `tableName` was verified within
+ * `VERSION_CHECK_COOLDOWN_MS` and a valid local cache entry exists.
+ */
+export async function getCachedMasterWithinCooldown<T>(
+  tableName: SyncMasterTable
+): Promise<SyncedMasterLoadResult<T> | null> {
+  const lastChecked = lastVersionCheckedAt.get(tableName);
+  if (lastChecked === undefined) {
+    return null;
+  }
+
+  const elapsed = Date.now() - lastChecked;
+  if (elapsed < 0 || elapsed >= VERSION_CHECK_COOLDOWN_MS) {
+    return null;
+  }
+
+  const cached = await readCacheEntry<T>(tableName);
+  if (cached && cached.data !== undefined && isValidSyncVersion(cached.version)) {
+    return {
+      data: cached.data,
+      version: cached.version,
+      source: 'cache',
+      syncedAt: cached.syncedAt,
+    };
+  }
+
+  return null;
+}
+
+/**
  * Returns a cached master entry only if its stored version strictly matches `serverVersion`.
  * Useful for filtered read-only consumers (e.g., active loan types) to reuse full-table cache.
  */
@@ -405,9 +444,16 @@ export async function loadSyncedMasterData<T>(
   options: LoadSyncedMasterOptions<T>
 ): Promise<SyncedMasterLoadResult<T>> {
   const prefetchedVersion = options.prefetchedVersions?.versions?.[options.tableName];
-  let serverVersion: number | undefined = isValidSyncVersion(prefetchedVersion)
-    ? prefetchedVersion
-    : undefined;
+  const hasPrefetchedVersion = isValidSyncVersion(prefetchedVersion);
+
+  if (!options.forceRefresh && !hasPrefetchedVersion) {
+    const cooldownHit = await getCachedMasterWithinCooldown<T>(options.tableName);
+    if (cooldownHit) {
+      return cooldownHit;
+    }
+  }
+
+  let serverVersion: number | undefined = hasPrefetchedVersion ? prefetchedVersion : undefined;
 
   if (serverVersion === undefined) {
     const response = await getServerSyncVersions([options.tableName]);
@@ -430,6 +476,7 @@ export async function loadSyncedMasterData<T>(
   if (!options.forceRefresh) {
     const cached = await readCacheEntry<T>(options.tableName);
     if (cached && cached.version === serverVersion && cached.data !== undefined) {
+      markMasterVersionChecked(options.tableName);
       return {
         data: cached.data,
         version: cached.version,
@@ -447,6 +494,7 @@ export async function loadSyncedMasterData<T>(
     data,
     syncedAt,
   });
+  markMasterVersionChecked(options.tableName);
 
   return {
     data,
@@ -462,6 +510,7 @@ export async function loadSyncedMasterData<T>(
 export async function invalidateMasterCache(tableName: SyncMasterTable): Promise<void> {
   memoryFallbackCache.delete(tableName);
   failedIdbTables.delete(tableName);
+  lastVersionCheckedAt.delete(tableName);
 
   try {
     await runStoreOperation('readwrite', (store) => store.delete(tableName));
@@ -477,6 +526,7 @@ export async function clearAllMasterSyncCache(): Promise<void> {
   memoryFallbackCache.clear();
   failedIdbTables.clear();
   inFlightVersionRequests.clear();
+  lastVersionCheckedAt.clear();
 
   try {
     await runStoreOperation('readwrite', (store) => store.clear());

@@ -2,8 +2,10 @@ import { apiFetch } from '../lib/apiClient';
 import {
   loadSyncedMasterData,
   getCachedMasterIfFresh,
+  getCachedMasterWithinCooldown,
   getServerSyncVersions,
   invalidateMasterCache,
+  markMasterVersionChecked,
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
@@ -398,6 +400,16 @@ export async function getActiveLoanTypes(options?: {
 
   if (!options?.forceRefresh) {
     if (serverVersion === undefined) {
+      const cooldownHit = await getCachedMasterWithinCooldown<LoanType[]>('loan_types');
+      if (cooldownHit) {
+        options?.onSyncMeta?.({
+          version: cooldownHit.version,
+          source: cooldownHit.source,
+          syncedAt: cooldownHit.syncedAt,
+        });
+        return cooldownHit.data.filter((lt) => Boolean(lt.is_active));
+      }
+
       const versionsRes = await getServerSyncVersions(['loan_types']);
       const fetchedVersion = versionsRes?.versions?.loan_types;
       if (
@@ -416,6 +428,7 @@ export async function getActiveLoanTypes(options?: {
     ) {
       const hit = await getCachedMasterIfFresh<LoanType[]>('loan_types', serverVersion);
       if (hit) {
+        markMasterVersionChecked('loan_types');
         options?.onSyncMeta?.({
           version: hit.version,
           source: hit.source,
