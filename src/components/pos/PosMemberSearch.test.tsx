@@ -113,6 +113,71 @@ describe('PosMemberSearch - Multi-field POS member autosuggest', () => {
       expect(res.items).toHaveLength(15);
       expect(res.totalMatches).toBe(22);
     });
+
+    it('ranks exact nomor_referensi and NRP matches ahead of partial substring matches while keeping Satker and REF- prefix matching', () => {
+      const rankingMembers: PosMember[] = [
+        {
+          id: 'mem-sub-ref',
+          nomor_referensi: 'REF-900',
+          nrp: '70010020',
+          nama: 'BUDI SUBSTRING 002',
+          satker: 'PITU',
+        },
+        {
+          id: 'mem-prefix-ref',
+          nomor_referensi: 'REF-0021',
+          nrp: '70020030',
+          nama: 'ANDI PREFIX',
+          satker: 'NGAWI',
+        },
+        {
+          id: 'mem-exact-ref',
+          nomor_referensi: 'REF-002',
+          nrp: '70030040',
+          nama: 'CITRA EXACT REF',
+          satker: 'GENENG',
+        },
+        {
+          id: 'mem-sub-nrp',
+          nomor_referensi: 'REF-810',
+          nrp: '118502095499',
+          nama: 'DEDI SUBSTRING NRP',
+          satker: 'PITU',
+        },
+        {
+          id: 'mem-exact-nrp',
+          nomor_referensi: 'REF-811',
+          nrp: '85020954',
+          nama: 'EKO EXACT NRP',
+          satker: 'PITU',
+        },
+      ];
+
+      const refRanked = filterPosMembers(rankingMembers, '002');
+      expect(refRanked.totalMatches).toBe(3);
+      expect(refRanked.items.map((m) => m.id)).toEqual([
+        'mem-exact-ref',
+        'mem-prefix-ref',
+        'mem-sub-ref',
+      ]);
+
+      const refPrefixSearch = filterPosMembers(rankingMembers, 'REF-002');
+      expect(refPrefixSearch.items.map((m) => m.id)).toEqual([
+        'mem-exact-ref',
+        'mem-prefix-ref',
+      ]);
+
+      const nrpRanked = filterPosMembers(rankingMembers, '85020954');
+      expect(nrpRanked.totalMatches).toBe(2);
+      expect(nrpRanked.items.map((m) => m.id)).toEqual([
+        'mem-exact-nrp',
+        'mem-sub-nrp',
+      ]);
+
+      const satkerMatched = filterPosMembers(rankingMembers, 'pitu');
+      expect(satkerMatched.totalMatches).toBe(3);
+      expect(satkerMatched.items.every((m) => m.satker === 'PITU')).toBe(true);
+    });
   });
 
   describe('getNextHighlightedIndex keyboard navigation', () => {
