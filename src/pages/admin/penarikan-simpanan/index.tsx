@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
 import { useAuth } from '../../../contexts/AuthContext';
-import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X } from 'lucide-react';
+import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X, RefreshCw } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
 import { bulkWithdrawalService } from '../../../services/bulkWithdrawalService';
-import { getAnggota } from '../../../services/koperasiService';
+import { getSyncedActiveMembers, type Anggota } from '../../../services/koperasiService';
 import WithdrawalReceiptModal from '../../../components/withdrawal/WithdrawalReceiptModal';
 import BulkLebaranTab from './BulkLebaranTab';
 import LebaranDatesTab from './LebaranDatesTab';
@@ -16,15 +16,10 @@ import {
   formatMemberSatker,
 } from '../../../utils/memberSearchHelper';
 
-interface Anggota {
-  id: string;
-  nomor_referensi?: string | number | null;
-  nama: string;
-  nrp: string;
-  satker?: string | null;
-  tanggal_lahir?: string | null;
-  bank_account_number?: string;
-  bank_name?: string | null;
+export async function fetchSyncedActiveWithdrawalMembers(options?: {
+  forceRefresh?: boolean;
+}): Promise<Anggota[]> {
+  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
 }
 
 export default function PenarikanSimpanan() {
@@ -33,10 +28,19 @@ export default function PenarikanSimpanan() {
   const [cyclesCount, setCyclesCount] = useState<number>(0);
   const [members, setMembers] = useState<Anggota[]>([]);
   const [isLoadingMembers, setIsLoadingMembers] = useState(false);
+  const [isRefreshingMembers, setIsRefreshingMembers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [selectedAnggota, setSelectedAnggota] = useState<Anggota | null>(null);
   const memberDropdownRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   
   const [withdrawableSavings, setWithdrawableSavings] = useState<WithdrawableDeposit[]>([]);
   const [lockedSavings, setLockedSavings] = useState<LockedDeposit[]>([]);
@@ -67,31 +71,40 @@ export default function PenarikanSimpanan() {
     loadCycleHistory();
   }, []);
 
+  const loadActiveMembers = useCallback(async (options?: { forceRefresh?: boolean }) => {
+    if (options?.forceRefresh) {
+      setIsRefreshingMembers(true);
+    } else {
+      setIsLoadingMembers(true);
+    }
+    try {
+      const activeOnly = await fetchSyncedActiveWithdrawalMembers({
+        forceRefresh: options?.forceRefresh,
+      });
+      if (!isMountedRef.current) return;
+      setMembers(activeOnly);
+    } catch (err) {
+      console.error('Error loading anggota:', err);
+    } finally {
+      if (isMountedRef.current) {
+        if (options?.forceRefresh) {
+          setIsRefreshingMembers(false);
+        } else {
+          setIsLoadingMembers(false);
+        }
+      }
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
-    const loadActiveMembers = async () => {
-      setIsLoadingMembers(true);
-      try {
-        const anggotaList = await getAnggota();
-        if (!active) return;
-        const activeOnly = (anggotaList || []).filter(
-          (m: any) =>
-            (!m.status || String(m.status).toLowerCase() === 'aktif') &&
-            (!m.membership_status || String(m.membership_status).toUpperCase() === 'ACTIVE')
-        );
-        setMembers(activeOnly);
-      } catch (err) {
-        console.error('Error loading anggota:', err);
-      } finally {
-        if (active) setIsLoadingMembers(false);
-      }
-    };
-
-    loadActiveMembers();
+    if (active) {
+      void loadActiveMembers();
+    }
     return () => {
       active = false;
     };
-  }, []);
+  }, [loadActiveMembers]);
 
   useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
@@ -196,7 +209,7 @@ export default function PenarikanSimpanan() {
           memberId: selectedAnggota.id,
           memberName: selectedAnggota.nama,
           nrp: selectedAnggota.nrp,
-          bankAccount: selectedAnggota.bank_account_number,
+          bankAccount: selectedAnggota.bank_account_number ?? undefined,
           amount: amountNum,
           transactionDate: new Date().toISOString().slice(0, 10),
           notes: `Pencairan Manual ${selectedDeposit.deposit_name} (${methodText})`
@@ -293,38 +306,50 @@ export default function PenarikanSimpanan() {
           <div className="space-y-6">
             {/* Search Bar */}
             <div ref={memberDropdownRef} className="relative z-10 max-w-2xl">
-              <div className="relative flex items-center">
-                <Search className="absolute left-4 text-slate-400 w-5 h-5 pointer-events-none" />
-                <input
-                  type="text"
-                  placeholder={
-                    isLoadingMembers
-                      ? 'Memuat daftar anggota...'
-                      : 'Cari No. Referensi, NRP, Nama, atau Satker Anggota...'
-                  }
-                  value={searchQuery}
-                  onFocus={() => setIsDropdownOpen(true)}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setIsDropdownOpen(true);
-                  }}
-                  className="w-full pl-12 pr-10 py-3 bg-white border border-slate-200 rounded-xl shadow-sm focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
-                />
-                {isLoadingMembers ? (
-                  <div className="absolute right-4 w-5 h-5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-                ) : searchQuery ? (
-                  <button
-                    type="button"
-                    aria-label="Hapus pencarian anggota"
-                    onClick={() => {
-                      setSearchQuery('');
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 flex items-center">
+                  <Search className="absolute left-4 text-slate-400 w-5 h-5 pointer-events-none" />
+                  <input
+                    type="text"
+                    placeholder={
+                      isLoadingMembers
+                        ? 'Memuat daftar anggota...'
+                        : 'Cari No. Referensi, NRP, Nama, atau Satker Anggota...'
+                    }
+                    value={searchQuery}
+                    onFocus={() => setIsDropdownOpen(true)}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
                       setIsDropdownOpen(true);
                     }}
-                    className="absolute right-3 p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                ) : null}
+                    className="w-full pl-12 pr-10 py-3 bg-white border border-slate-200 rounded-xl shadow-sm focus:ring-2 focus:ring-emerald-500 focus:border-transparent outline-none transition-all"
+                  />
+                  {isLoadingMembers ? (
+                    <div className="absolute right-4 w-5 h-5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
+                  ) : searchQuery ? (
+                    <button
+                      type="button"
+                      aria-label="Hapus pencarian anggota"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setIsDropdownOpen(true);
+                      }}
+                      className="absolute right-3 p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadActiveMembers({ forceRefresh: true })}
+                  disabled={isLoadingMembers || isRefreshingMembers}
+                  title="Segarkan daftar anggota"
+                  aria-label="Segarkan daftar anggota"
+                  className="inline-flex items-center justify-center p-3 bg-white border border-slate-200 rounded-xl shadow-sm text-slate-600 hover:text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50/60 disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-5 h-5 ${isRefreshingMembers ? 'animate-spin' : ''}`} />
+                </button>
               </div>
 
               {isDropdownOpen && !isLoadingMembers && (
