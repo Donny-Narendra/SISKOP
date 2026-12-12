@@ -8,6 +8,7 @@ import {
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 import {
   deferMissedOperatorTasksInDb,
@@ -604,6 +605,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       if (dirtyStmt) {
         statements.push(dirtyStmt);
       }
+      statements.push(bumpSyncVersionStmt(env.DB, 'products'));
     }
 
     await executeChunkedBatch(env.DB, statements);

@@ -3,6 +3,7 @@ import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt, extractValidYmd } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PurchaseReturnRow {
@@ -609,6 +610,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (dirtyStmt) {
       statements.push(dirtyStmt);
     }
+
+    statements.push(bumpSyncVersionStmt(env.DB, 'products'));
 
     return statements;
   };

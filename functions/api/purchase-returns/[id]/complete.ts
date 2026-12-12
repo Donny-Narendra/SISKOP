@@ -3,6 +3,7 @@ import { jsonResponse } from '../../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
+import { bumpSyncVersionStmt } from '../../../lib/syncVersion';
 import type { AppPagesFunction } from '../../../lib/types';
 import type { PurchaseReturnRow } from '../index';
 
@@ -147,6 +148,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
   if (dirtyStmt) {
     statements.push(dirtyStmt);
+  }
+
+  if (returnItems.length > 0 && totalRestockedQty > 0) {
+    statements.push(bumpSyncVersionStmt(env.DB, 'products'));
   }
 
   try {

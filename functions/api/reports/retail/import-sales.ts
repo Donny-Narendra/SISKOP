@@ -5,6 +5,7 @@ import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../../lib/syncVersion';
 import type { AppPagesFunction } from '../../../lib/types';
 
 const IN_CLAUSE_BATCH_SIZE = 80;
@@ -439,6 +440,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   await executeChunkedBatch(env.DB, writeStmts, D1_WRITE_BATCH_SIZE);
+
+  if (createdProducts > 0) {
+    await bumpSyncVersion(env.DB, 'products');
+  }
 
   return jsonResponse(
     {
