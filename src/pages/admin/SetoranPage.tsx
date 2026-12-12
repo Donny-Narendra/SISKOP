@@ -21,7 +21,7 @@ import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { apiFetch } from '../../lib/apiClient';
-import { Anggota, getAnggota } from '../../services/koperasiService';
+import { Anggota, getSyncedActiveMembers } from '../../services/koperasiService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
   calculateMemberCumulativeBills,
@@ -67,6 +67,12 @@ function computeFifoPreview(item: MemberBillingItem, payAmount: number): FifoPre
   return result;
 }
 
+export async function fetchSyncedActiveSetoranMembers(options?: {
+  forceRefresh?: boolean;
+}): Promise<Anggota[]> {
+  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+}
+
 export const SetoranPage: React.FC = () => {
   const { showToast } = useFeedback();
 
@@ -76,10 +82,19 @@ export const SetoranPage: React.FC = () => {
 
   const [members, setMembers] = useState<Anggota[]>([]);
   const [loadingMembers, setLoadingMembers] = useState<boolean>(true);
+  const [isRefreshingMembers, setIsRefreshingMembers] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedMember, setSelectedMember] = useState<Anggota | null>(null);
   const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
   const memberDropdownRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
@@ -133,55 +148,77 @@ export const SetoranPage: React.FC = () => {
 
   const auth = useOptionalAuth();
 
-  // Load current operator profile & members list on mount
-  useEffect(() => {
-    let active = true;
-
-    const init = async () => {
-      try {
+  const loadActiveMembers = useCallback(
+    async (options?: { forceRefresh?: boolean; showFeedback?: boolean }) => {
+      if (options?.forceRefresh) {
+        setIsRefreshingMembers(true);
+      } else {
         setLoadingMembers(true);
-        const [anggotaList, meRes] = await Promise.all([
-          getAnggota(),
-          auth?.user
-            ? Promise.resolve({ user: auth.user })
-            : apiFetch<{ user?: { id: string; email?: string; full_name?: string } }>(
-                '/api/auth/me',
-                { method: 'GET' }
-              ).catch(() => null),
-        ]);
+      }
 
-        if (!active) return;
-        const activeMembers = (anggotaList || []).filter((m) => {
-          const st = (m.status || 'aktif').toLowerCase();
-          const mst = (m.membership_status || 'ACTIVE').toUpperCase();
-          return st === 'aktif' && mst === 'ACTIVE';
+      try {
+        const activeMembers = await fetchSyncedActiveSetoranMembers({
+          forceRefresh: options?.forceRefresh,
         });
+        if (!isMountedRef.current) return;
         setMembers(activeMembers);
-
-        const user = meRes?.user;
-        if (user && active) {
-          setCashierInfo({
-            id: user.id,
-            name: user.full_name || user.email || 'Admin SIMKOP',
-          });
+        if (options?.showFeedback) {
+          showToast(
+            `Daftar anggota disegarkan (${activeMembers.length} anggota aktif).`,
+            'success'
+          );
         }
       } catch (err: any) {
-        if (active) {
+        if (isMountedRef.current) {
           showToast(
             `Gagal memuat daftar anggota: ${err?.message || 'Unknown error'}`,
             'error'
           );
         }
       } finally {
-        if (active) setLoadingMembers(false);
+        if (isMountedRef.current) {
+          if (options?.forceRefresh) {
+            setIsRefreshingMembers(false);
+          } else {
+            setLoadingMembers(false);
+          }
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Load current operator profile & members list on mount
+  useEffect(() => {
+    let active = true;
+
+    const init = async () => {
+      const [, meRes] = await Promise.all([
+        loadActiveMembers(),
+        auth?.user
+          ? Promise.resolve({ user: auth.user })
+          : apiFetch<{ user?: { id: string; email?: string; full_name?: string } }>(
+              '/api/auth/me',
+              { method: 'GET' }
+            ).catch(() => null),
+      ]);
+
+      if (!active) return;
+
+      const user = meRes?.user;
+      if (user) {
+        setCashierInfo({
+          id: user.id,
+          name: user.full_name || user.email || 'Admin SIMKOP',
+        });
       }
     };
 
-    init();
+    void init();
     return () => {
       active = false;
     };
-  }, [showToast]);
+  }, [loadActiveMembers]);
 
   const filteredMembers = useMemo(() => {
     const isShowingSelectedLabel =
@@ -367,9 +404,22 @@ export const SetoranPage: React.FC = () => {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
             {/* Searchable Member Selector */}
             <div ref={memberDropdownRef} className="lg:col-span-7 relative">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                Cari &amp; Pilih Anggota (No. Ref / NRP / Nama / Satker)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Cari &amp; Pilih Anggota (No. Ref / NRP / Nama / Satker)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void loadActiveMembers({ forceRefresh: true, showFeedback: true })}
+                  disabled={loadingMembers || isRefreshingMembers}
+                  title="Segarkan daftar anggota"
+                  aria-label="Segarkan daftar anggota"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-300 text-[11px] font-semibold text-slate-600 hover:text-emerald-700 disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isRefreshingMembers ? 'animate-spin' : ''}`} />
+                  <span>Segarkan</span>
+                </button>
+              </div>
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
