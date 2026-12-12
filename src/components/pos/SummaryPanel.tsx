@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { RefreshCw } from 'lucide-react';
 import PosMemberSearch from './PosMemberSearch';
 
 export default function SummaryPanel({
@@ -18,6 +19,8 @@ export default function SummaryPanel({
   memberFinancials = null,
   isLoadingFinancials = false,
   defaultMemberMode,
+  onRefreshMembers,
+  isRefreshingMembers = false,
 }: any) {
   const [isMemberMode, setIsMemberMode] = useState<boolean>(
     defaultMemberMode ?? selectedMember !== null
@@ -64,14 +67,28 @@ export default function SummaryPanel({
   return (
     <aside className="lg:col-span-4 flex flex-col gap-3 sticky top-16">
       <div className="bg-surface-container-lowest border border-outline-variant/50 rounded-xl p-3.5 shadow-sm">
-        <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center justify-between gap-2 mb-2">
           <div className="flex items-center gap-1.5">
             <span className="material-symbols-outlined text-secondary text-[20px]">badge</span>
             <span className="font-title-sm text-title-sm text-primary">Identitas Anggota Koperasi</span>
           </div>
-          <div className="inline-flex rounded-lg p-0.5 bg-surface-container border border-outline-variant/30 text-label-sm font-label-sm">
-            <button className={`px-2.5 py-1 rounded ${isMemberMode ? 'bg-surface-container-lowest text-primary font-bold shadow-xs' : 'text-on-surface-variant hover:text-primary'}`} onClick={() => handleSetMemberMode(true)}>Anggota</button>
-            <button className={`px-2.5 py-1 rounded ${!isMemberMode ? 'bg-surface-container-lowest text-primary font-bold shadow-xs' : 'text-on-surface-variant hover:text-primary'}`} onClick={() => handleSetMemberMode(false)}>Non-Anggota</button>
+          <div className="flex items-center gap-1.5">
+            {isMemberMode && onRefreshMembers && (
+              <button
+                type="button"
+                onClick={onRefreshMembers}
+                disabled={isRefreshingMembers}
+                title="Segarkan daftar anggota"
+                aria-label="Segarkan daftar anggota"
+                className="inline-flex items-center justify-center p-1.5 rounded-lg border border-outline-variant/40 bg-surface-container text-on-surface-variant hover:text-primary hover:border-secondary/60 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingMembers ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+            <div className="inline-flex rounded-lg p-0.5 bg-surface-container border border-outline-variant/30 text-label-sm font-label-sm">
+              <button className={`px-2.5 py-1 rounded ${isMemberMode ? 'bg-surface-container-lowest text-primary font-bold shadow-xs' : 'text-on-surface-variant hover:text-primary'}`} onClick={() => handleSetMemberMode(true)}>Anggota</button>
+              <button className={`px-2.5 py-1 rounded ${!isMemberMode ? 'bg-surface-container-lowest text-primary font-bold shadow-xs' : 'text-on-surface-variant hover:text-primary'}`} onClick={() => handleSetMemberMode(false)}>Non-Anggota</button>
+            </div>
           </div>
         </div>
         <div className={`p-3 rounded-lg bg-surface-container-low border border-secondary/30 relative ${!isMemberMode ? 'opacity-40' : ''}`}>

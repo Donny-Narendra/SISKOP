@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, X, MapPin } from 'lucide-react';
 import type { MemberFinancials } from '../../services/posCreditService';
+import { filterAndRankMembers } from '../../utils/memberSearchHelper';
 
 export interface PosMember {
   id: string;
@@ -47,42 +48,16 @@ export function filterPosMembers(
     };
   }
 
-  const qNoPrefix = q.replace(/^ref[-\s]?/i, '');
-
-  const matched = members.filter((m) => {
-    if (String(m.id || '').toLowerCase().includes(q)) {
-      return true;
-    }
-
-    const refRaw = getMemberRefValue(m).toLowerCase();
-    if (refRaw) {
-      if (refRaw.includes(q)) {
-        return true;
-      }
-      const refNoPrefix = refRaw.replace(/^ref[-\s]?/i, '');
-      if (qNoPrefix.length > 0 && refNoPrefix.includes(qNoPrefix)) {
-        return true;
-      }
-    }
-
-    if (String(m.nrp || '').toLowerCase().includes(q)) {
-      return true;
-    }
-
-    if (String(m.nama || '').toLowerCase().includes(q)) {
-      return true;
-    }
-
-    if (String(m.satker || '').toLowerCase().includes(q)) {
-      return true;
-    }
-
-    return false;
-  });
+  const rankedPrimary = filterAndRankMembers(members, query);
+  const matchedIds = new Set(rankedPrimary.map((m) => m.id));
+  const idMatches = members.filter(
+    (m) => !matchedIds.has(m.id) && String(m.id || '').toLowerCase().includes(q)
+  );
+  const combined = [...rankedPrimary, ...idMatches];
 
   return {
-    items: matched.slice(0, limit),
-    totalMatches: matched.length,
+    items: combined.slice(0, limit),
+    totalMatches: combined.length,
   };
 }
 

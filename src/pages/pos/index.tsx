@@ -38,7 +38,7 @@ import {
 } from '../../services/stockOpnameService';
 import { apiFetch } from '../../lib/apiClient';
 import { useOptionalAuth } from '../../contexts/AuthContext';
-import { Produk } from '../../services/koperasiService';
+import { getSyncedActiveMembers, Produk, type Anggota } from '../../services/koperasiService';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
   DEFAULT_MAX_LOAN_AGE_YEARS,
@@ -89,6 +89,12 @@ function savePosCatalogCache(list: Produk[]) {
   }
 }
 
+export async function fetchSyncedActivePosMembers(options?: {
+  forceRefresh?: boolean;
+}): Promise<Anggota[]> {
+  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+}
+
 export default function POSPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -96,8 +102,9 @@ export default function POSPage() {
   const { showToast } = useFeedback();
   const auth = useOptionalAuth();
   const [products, setProducts] = useState<Produk[]>([]);
-  const [members, setMembers] = useState<any[]>([]);
-  const [selectedMember, setSelectedMember] = useState<any | null>(null);
+  const [members, setMembers] = useState<Anggota[]>([]);
+  const [selectedMember, setSelectedMember] = useState<Anggota | null>(null);
+  const [isRefreshingMembers, setIsRefreshingMembers] = useState(false);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [activeItemForQty, setActiveItemForQty] = useState<Omit<CartItem, 'qty'> | null>(null);
   const [qtyModalMode, setQtyModalMode] = useState<'add' | 'edit'>('add');
@@ -201,6 +208,39 @@ export default function POSPage() {
     }
   }, []);
 
+  const loadActivePosMembers = useCallback(
+    async (options?: { forceRefresh?: boolean; showFeedback?: boolean }) => {
+      if (options?.forceRefresh) {
+        setIsRefreshingMembers(true);
+      }
+      try {
+        const activeMembers = await fetchSyncedActivePosMembers({
+          forceRefresh: options?.forceRefresh,
+        });
+        setMembers(activeMembers);
+        if (options?.showFeedback) {
+          showToast(
+            `Daftar anggota disegarkan (${activeMembers.length} anggota aktif).`,
+            'success'
+          );
+        }
+      } catch (err) {
+        console.warn('Gagal memuat daftar anggota POS:', err);
+        if (!options?.forceRefresh) {
+          setMembers([]);
+        }
+        if (options?.showFeedback) {
+          showToast('Gagal menyegarkan daftar anggota.', 'error');
+        }
+      } finally {
+        if (options?.forceRefresh) {
+          setIsRefreshingMembers(false);
+        }
+      }
+    },
+    [showToast]
+  );
+
   const loadOperatorOpnameTasks = useCallback(async (operatorId?: string) => {
     if (!operatorId || operatorId === '00000000-0000-0000-0000-000000000000') return;
     setIsLoadingOpname(true);
@@ -292,28 +332,8 @@ export default function POSPage() {
     }
     loadProductCatalog();
     refreshParkedCount();
-
-    const loadActivePosMembers = async () => {
-      const filterActive = (rows: any[] | null | undefined) =>
-        (rows || []).filter((m: any) => {
-          const st = (m.status || 'aktif').toLowerCase();
-          const mst = (m.membership_status || 'ACTIVE').toUpperCase();
-          return st === 'aktif' && mst === 'ACTIVE';
-        });
-
-      try {
-        const res = await apiFetch<{ members?: any[] }>('/api/members?status=aktif', {
-          method: 'GET',
-        });
-        setMembers(filterActive(res.members));
-      } catch (err) {
-        console.warn('Gagal memuat daftar anggota POS:', err);
-        setMembers([]);
-      }
-    };
-
-    loadActivePosMembers();
-  }, [loadProductCatalog, refreshParkedCount, showToast]);
+    void loadActivePosMembers();
+  }, [loadProductCatalog, loadActivePosMembers, refreshParkedCount, showToast]);
 
   const effectivePrinterUserId = currentCashier?.id || auth?.user?.id || null;
 
@@ -748,6 +768,8 @@ export default function POSPage() {
             cart={cart}
             members={members}
             selectedMember={selectedMember}
+            onRefreshMembers={() => void loadActivePosMembers({ forceRefresh: true, showFeedback: true })}
+            isRefreshingMembers={isRefreshingMembers}
             memberDiscountPercentage={memberDiscountPercentage}
             selectedPaymentType={initialPaymentMethod}
             onPaymentTypeChange={setInitialPaymentMethod}
