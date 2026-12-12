@@ -7,7 +7,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   X,
+  RefreshCw,
 } from 'lucide-react';
+import { getServerSyncVersions, type SyncMetadata } from '../../utils/masterSyncCache';
 import { 
   getDepositTypes, 
   addDepositType, 
@@ -42,10 +44,50 @@ import {
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
 
+export interface MasterSimpanPinjamLoadResult {
+  depositTypes: DepositType[];
+  loanTypes: LoanType[];
+  depositSyncMeta: SyncMetadata | null;
+  loanSyncMeta: SyncMetadata | null;
+}
+
+export async function loadMasterSimpanPinjamData(options?: {
+  forceRefresh?: boolean;
+}): Promise<MasterSimpanPinjamLoadResult> {
+  const prefetchedVersions = await getServerSyncVersions(['deposit_types', 'loan_types']);
+  let depositSyncMeta: SyncMetadata | null = null;
+  let loanSyncMeta: SyncMetadata | null = null;
+
+  const [depositTypes, loanTypes] = await Promise.all([
+    getDepositTypes({
+      forceRefresh: options?.forceRefresh,
+      prefetchedVersions,
+      onSyncMeta: (m) => {
+        depositSyncMeta = m;
+      },
+    }),
+    getLoanTypes({
+      forceRefresh: options?.forceRefresh,
+      prefetchedVersions,
+      onSyncMeta: (m) => {
+        loanSyncMeta = m;
+      },
+    }),
+  ]);
+
+  return {
+    depositTypes,
+    loanTypes,
+    depositSyncMeta,
+    loanSyncMeta,
+  };
+}
+
 export interface ManajemenProdukSimpanPinjamProps {
   initialDepositTypes?: DepositType[];
   initialLoanTypes?: LoanType[];
   initialLoading?: boolean;
+  initialSyncStatus?: SyncMetadata | null;
 }
 
 const getFrequencyLabel = (freq?: string): string => {
@@ -61,6 +103,7 @@ export default function ManajemenProdukSimpanPinjam({
   initialDepositTypes,
   initialLoanTypes,
   initialLoading,
+  initialSyncStatus = null,
 }: ManajemenProdukSimpanPinjamProps = {}) {
   const { showToast, showConfirm } = useFeedback();
   const [activeTab, setActiveTab] = useState<'simpanan' | 'pinjaman'>('simpanan');
@@ -70,6 +113,14 @@ export default function ManajemenProdukSimpanPinjam({
   const [loanTypes, setLoanTypes] = useState<LoanType[]>(initialLoanTypes || []);
   const [loading, setLoading] = useState(initialLoading ?? (initialDepositTypes === undefined));
   const [error, setError] = useState('');
+  const [syncMetaByTab, setSyncMetaByTab] = useState<{
+    deposit: SyncMetadata | null;
+    loan: SyncMetadata | null;
+  }>({
+    deposit: initialSyncStatus ?? null,
+    loan: initialSyncStatus ?? null,
+  });
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
   
   // Modal States
   const [isDepositModalOpen, setDepositModalOpen] = useState(false);
@@ -101,22 +152,33 @@ export default function ManajemenProdukSimpanPinjam({
     }
   }, []);
 
-  const fetchData = async () => {
-    setLoading(true);
+  const fetchData = async (forceRefresh = false) => {
+    if (forceRefresh) {
+      setIsManualSyncing(true);
+    } else if (depositTypes.length === 0 && loanTypes.length === 0) {
+      setLoading(true);
+    }
     setError('');
     try {
-      const [dTypes, lTypes] = await Promise.all([
-        getDepositTypes(),
-        getLoanTypes()
-      ]);
-      setDepositTypes(dTypes);
-      setLoanTypes(lTypes);
+      const res = await loadMasterSimpanPinjamData({ forceRefresh });
+      setDepositTypes(res.depositTypes);
+      setLoanTypes(res.loanTypes);
+      setSyncMetaByTab({
+        deposit: res.depositSyncMeta,
+        loan: res.loanSyncMeta,
+      });
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
+      setIsManualSyncing(false);
     }
   };
+
+  const activeSyncMeta =
+    activeTab === 'pinjaman'
+      ? (syncMetaByTab.loan ?? syncMetaByTab.deposit)
+      : (syncMetaByTab.deposit ?? syncMetaByTab.loan);
 
   // Deposit Handlers
   const openDepositModal = (type?: DepositType) => {
@@ -153,7 +215,7 @@ export default function ManajemenProdukSimpanPinjam({
       }
       clearTierCache();
       setDepositModalOpen(false);
-      fetchData();
+      await fetchData(true);
     } catch (err: any) {
       showToast(err.message || 'Gagal menyimpan jenis simpanan', 'error');
     }
@@ -170,7 +232,7 @@ export default function ManajemenProdukSimpanPinjam({
       try {
         await deleteDepositType(id);
         showToast('Jenis simpanan berhasil dihapus', 'success');
-        fetchData();
+        await fetchData(true);
       } catch (err: any) {
         showToast(err.message || 'Gagal menghapus jenis simpanan', 'error');
       }
@@ -245,7 +307,7 @@ export default function ManajemenProdukSimpanPinjam({
       setImportDepositModalOpen(false);
       setImportParseResult(null);
       setImportFileName('');
-      await fetchData();
+      await fetchData(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengimpor data Jenis Simpanan', 'error');
     } finally {
@@ -323,7 +385,7 @@ export default function ManajemenProdukSimpanPinjam({
         showToast('Jenis pinjaman berhasil ditambahkan', 'success');
       }
       setLoanModalOpen(false);
-      fetchData();
+      await fetchData(true);
     } catch (err: any) {
       showToast(err.message || 'Gagal menyimpan jenis pinjaman', 'error');
     }
@@ -344,7 +406,7 @@ export default function ManajemenProdukSimpanPinjam({
     try {
       await deleteLoanType(id);
       showToast('Jenis pinjaman berhasil dihapus', 'success');
-      fetchData();
+      await fetchData(true);
     } catch (err: any) {
       const errMessage = err?.message || 'Gagal menghapus jenis pinjaman';
       const isInUseConflict =
@@ -375,7 +437,7 @@ export default function ManajemenProdukSimpanPinjam({
               `Status jenis pinjaman "${targetLoanType.name}" berhasil diubah menjadi Nonaktif.`,
               'success'
             );
-            fetchData();
+            await fetchData(true);
           } catch (deactivateErr: any) {
             showToast(
               deactivateErr?.message || 'Gagal mengubah status jenis pinjaman menjadi Nonaktif',
@@ -455,7 +517,7 @@ export default function ManajemenProdukSimpanPinjam({
       setImportLoanModalOpen(false);
       setImportLoanParseResult(null);
       setImportLoanFileName('');
-      await fetchData();
+      await fetchData(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengimpor data Jenis Pinjaman', 'error');
     } finally {
@@ -470,10 +532,49 @@ export default function ManajemenProdukSimpanPinjam({
   return (
     <AdminLayout>
       <div className="space-y-6 max-w-6xl mx-auto">
-        <div className="flex flex-col gap-2">
-        <h1 className="text-display-sm font-display-sm text-primary">Master Produk Simpan Pinjam</h1>
-        <p className="text-body-lg text-on-surface-variant">Konfigurasi jenis simpanan dan pinjaman dinamis untuk anggota koperasi.</p>
-      </div>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex flex-col gap-1">
+            <h1 className="text-display-sm font-display-sm text-primary">Master Produk Simpan Pinjam</h1>
+            <p className="text-body-lg text-on-surface-variant">Konfigurasi jenis simpanan dan pinjaman dinamis untuk anggota koperasi.</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeSyncMeta && (
+              <span
+                data-testid="sync-status-badge"
+                title={`Terakhir sinkron: ${activeSyncMeta.syncedAt}`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border ${
+                  activeSyncMeta.source === 'cache'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-sky-50 text-sky-700 border-sky-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    activeSyncMeta.source === 'cache' ? 'bg-emerald-500' : 'bg-sky-500'
+                  }`}
+                />
+                {activeSyncMeta.source === 'cache'
+                  ? `Cache Lokal v${activeSyncMeta.version}`
+                  : `Tersinkron Online v${activeSyncMeta.version}`}
+              </span>
+            )}
+
+            <button
+              type="button"
+              data-testid="manual-resync-button"
+              onClick={() => void fetchData(true)}
+              disabled={loading || isManualSyncing}
+              title="Sinkronkan ulang jenis simpanan dan pinjaman dari server"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-outline-variant/40 bg-surface-container-low text-on-surface hover:bg-surface-container text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 shrink-0 ${isManualSyncing ? 'animate-spin' : ''}`}
+              />
+              <span>Sinkronkan Ulang</span>
+            </button>
+          </div>
+        </div>
 
       {error && (
         <div className="bg-error-container text-on-error-container p-4 rounded-xl text-body-md font-medium">
