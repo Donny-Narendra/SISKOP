@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   getRateTiers,
   addRateTier,
@@ -29,6 +29,11 @@ import {
 } from './savingsRateService';
 import { apiFetch } from '../lib/apiClient';
 import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
+import {
+  clearAllMasterSyncCache,
+  invalidateMasterCache,
+  VERSION_CHECK_COOLDOWN_MS,
+} from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -37,6 +42,18 @@ vi.mock('../lib/apiClient', () => ({
 vi.mock('./bulkWithdrawalService', () => ({
   getLastCompletedLebaranCycle: vi.fn().mockResolvedValue(null),
 }));
+
+vi.mock('../utils/masterSyncCache', async () => {
+  const actual = await vi.importActual<typeof import('../utils/masterSyncCache')>(
+    '../utils/masterSyncCache'
+  );
+  return {
+    ...actual,
+    invalidateMasterCache: vi.fn((...args: Parameters<typeof actual.invalidateMasterCache>) =>
+      actual.invalidateMasterCache(...args)
+    ),
+  };
+});
 
 // Mock localStorage for test environment
 const mockStorage: Record<string, string> = {};
@@ -61,10 +78,49 @@ Object.defineProperty(globalThis, 'localStorage', {
 });
 
 describe('savingsRateService', () => {
-  beforeEach(() => {
+  let serverVersions: Record<string, number>;
+
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
     localStorageMock.clear();
     clearTierCache();
+    await clearAllMasterSyncCache();
+    vi.mocked(invalidateMasterCache).mockClear();
+    localStorageMock.clear();
+    localStorageMock.setItem.mockClear();
+    localStorageMock.removeItem.mockClear();
+
+    serverVersions = {
+      savings_rate_tiers: 1,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/api/sync/versions')) {
+          return new Response(
+            JSON.stringify({
+              versions: serverVersions,
+              updatedAt: { savings_rate_tiers: '2026-12-12T00:00:00.000Z' },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      })
+    );
+  });
+
+  afterEach(async () => {
+    clearTierCache();
+    await clearAllMasterSyncCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('getPreviousMonth', () => {
@@ -229,7 +285,7 @@ describe('savingsRateService', () => {
   });
 
   describe('getRateTiers', () => {
-    it('should fetch rate tiers from /api/deposits/rates when available and cache them', async () => {
+    it('should fetch rate tiers from /api/deposits/rates without writing to localStorage and serve subsequent calls from cache', async () => {
       const dbTiers: SavingsRateTier[] = [
         {
           id: 'db-1',
@@ -258,17 +314,115 @@ describe('savingsRateService', () => {
       expect(tiers).toHaveLength(2);
       expect(tiers[0].monthly_rate).toBe(150000);
       expect(tiers[1].monthly_rate).toBe(200000);
-      expect(localStorageMock.setItem).toHaveBeenCalledWith(
-        SAVINGS_RATE_TIERS_STORAGE_KEY,
-        expect.any(String)
-      );
+      expect(localStorageMock.setItem).not.toHaveBeenCalled();
+      expect(localStorage.getItem(SAVINGS_RATE_TIERS_STORAGE_KEY)).toBeNull();
+
+      const cachedTiers = await getRateTiers(undefined, false);
+      expect(cachedTiers).toHaveLength(2);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
     });
 
-    it('should return stored local tiers when API fails if localStorage has data, or empty array if empty', async () => {
+    it('should issue only ONE tier GET for getRateTiers("WAJIB") and getRateTiers("POKOK") and filter in memory', async () => {
+      const mixedTiers: SavingsRateTier[] = [
+        {
+          id: 'tier-wajib-1',
+          deposit_type_code: 'WAJIB',
+          start_year: 2024,
+          start_month: 1,
+          end_year: null,
+          end_month: null,
+          monthly_rate: 200000
+        },
+        {
+          id: 'tier-pokok-1',
+          deposit_type_code: 'POKOK',
+          start_year: 2024,
+          start_month: 1,
+          end_year: null,
+          end_month: null,
+          monthly_rate: 100000
+        }
+      ];
+
+      vi.mocked(apiFetch).mockResolvedValue({ tiers: mixedTiers, memberRates: [] });
+
+      const wajibTiers = await getRateTiers('WAJIB');
+      const pokokTiers = await getRateTiers('POKOK');
+
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/rates?scope=tiers', { method: 'GET' });
+      expect(wajibTiers).toHaveLength(1);
+      expect(wajibTiers[0].deposit_type_code).toBe('WAJIB');
+      expect(pokokTiers).toHaveLength(1);
+      expect(pokokTiers[0].deposit_type_code).toBe('POKOK');
+    });
+
+    it('should serve from cache when server version is unchanged and refetch when server version bumps', async () => {
+      let nowMs = 1_700_000_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const v1Tiers: SavingsRateTier[] = [
+        {
+          id: 'tier-v1',
+          deposit_type_code: 'WAJIB',
+          start_year: 2025,
+          start_month: 1,
+          end_year: null,
+          end_month: null,
+          monthly_rate: 200000,
+        },
+      ];
+      const v2Tiers: SavingsRateTier[] = [
+        {
+          id: 'tier-v1',
+          deposit_type_code: 'WAJIB',
+          start_year: 2025,
+          start_month: 1,
+          end_year: null,
+          end_month: null,
+          monthly_rate: 250000,
+        },
+      ];
+
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({ tiers: v1Tiers })
+        .mockResolvedValueOnce({ tiers: v2Tiers });
+
+      const first = await getRateTiers();
+      expect(first[0].monthly_rate).toBe(200000);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      // Advance past cooldown with same server version -> still served from cache (no second GET)
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const secondSameVersion = await getRateTiers();
+      expect(secondSameVersion[0].monthly_rate).toBe(200000);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      // Server bumps version -> next load after cooldown refetches
+      serverVersions.savings_rate_tiers = 2;
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const thirdBumped = await getRateTiers();
+      expect(thirdBumped[0].monthly_rate).toBe(250000);
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should return empty array when API fails and no cached tiers exist (no localStorage fallback)', async () => {
+      mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify([
+        {
+          id: 'stale-local',
+          deposit_type_code: 'WAJIB',
+          start_year: 2024,
+          start_month: 1,
+          end_year: null,
+          end_month: null,
+          monthly_rate: 999999,
+        },
+      ]);
       vi.mocked(apiFetch).mockRejectedValue(new Error('Network error'));
 
       const tiers = await getRateTiers(undefined, true);
       expect(tiers).toEqual([]);
+      expect(localStorage.getItem(SAVINGS_RATE_TIERS_STORAGE_KEY)).toBeNull();
     });
 
     it('should return empty array when table is empty and not resurrect default tiers', async () => {
@@ -281,34 +435,10 @@ describe('savingsRateService', () => {
     it('should have empty DEFAULT_RATE_TIERS and DEFAULT_TIERS constants without static mock data', () => {
       expect(DEFAULT_RATE_TIERS).toEqual([]);
     });
-
-    it('should filter by depositTypeCode when specified', async () => {
-      const sampleTiers: SavingsRateTier[] = [
-        {
-          id: 'tier-wajib-1',
-          deposit_type_code: 'WAJIB',
-          start_year: 2024,
-          start_month: 1,
-          end_year: null,
-          end_month: null,
-          monthly_rate: 200000
-        }
-      ];
-
-      vi.mocked(apiFetch).mockResolvedValue({ tiers: sampleTiers, memberRates: [] });
-
-      const wajibTiers = await getRateTiers('WAJIB', true);
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/deposits/rates?scope=tiers&deposit_type_code=WAJIB',
-        { method: 'GET' }
-      );
-      expect(wajibTiers).toHaveLength(1);
-      expect(wajibTiers.every(t => t.deposit_type_code === 'WAJIB')).toBe(true);
-    });
   });
 
   describe('addRateTier, updateRateTier, and Anti-Overlap Resolver', () => {
-    it('should automatically cut prior open-ended tier to 1 month before new tier start', async () => {
+    it('should automatically cut prior open-ended tier to 1 month before new tier start and invalidate cache', async () => {
       const initialTiers: SavingsRateTier[] = [
         {
           id: 'initial-wajib-open',
@@ -320,8 +450,6 @@ describe('savingsRateService', () => {
           monthly_rate: 150000
         }
       ];
-
-      mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
       const putCalls: any[] = [];
       const postCalls: any[] = [];
@@ -363,6 +491,7 @@ describe('savingsRateService', () => {
         notes: 'Tarif Baru'
       });
 
+      expect(newTier.id).toBe('new-wajib-tier');
       expect(newTier.monthly_rate).toBe(200000);
       expect(newTier.start_year).toBe(2025);
       expect(newTier.start_month).toBe(11);
@@ -380,12 +509,9 @@ describe('savingsRateService', () => {
         deposit_type_code: 'WAJIB',
         monthly_rate: 200000
       });
-
-      const stored = JSON.parse(mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY]) as SavingsRateTier[];
-      const cutPrior = stored.find(t => t.id === 'initial-wajib-open');
-      expect(cutPrior).toBeDefined();
-      expect(cutPrior?.end_year).toBe(2025);
-      expect(cutPrior?.end_month).toBe(10);
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(1);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('savings_rate_tiers');
+      expect(localStorage.getItem(SAVINGS_RATE_TIERS_STORAGE_KEY)).toBeNull();
     });
 
     it('should correctly cut across year boundaries when new tier starts in January', async () => {
@@ -400,8 +526,6 @@ describe('savingsRateService', () => {
           monthly_rate: 200000
         }
       ];
-
-      mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
 
       const putCalls: any[] = [];
       vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
@@ -444,9 +568,78 @@ describe('savingsRateService', () => {
         end_year: 2026,
         end_month: 12
       });
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(1);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('savings_rate_tiers');
     });
 
-    it('should update an existing tier via PUT /api/deposits/rates', async () => {
+    it('should reject and NOT write to localStorage or invalidate cache when addRateTier POST fails', async () => {
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        const method = opts?.method || 'GET';
+        if (url.startsWith('/api/deposits/rates') && method === 'GET') {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits/rates' && method === 'POST') {
+          throw new Error('Server D1 write error');
+        }
+        return {};
+      });
+
+      await expect(
+        addRateTier({
+          deposit_type_code: 'WAJIB',
+          start_year: 2026,
+          start_month: 1,
+          monthly_rate: 300000,
+        })
+      ).rejects.toThrow('Server D1 write error');
+
+      expect(invalidateMasterCache).not.toHaveBeenCalled();
+      expect(localStorage.getItem('simkop_savings_rate_tiers')).toBeNull();
+      expect(localStorageMock.setItem).not.toHaveBeenCalled();
+    });
+
+    it('should reject and never call POST when cutting the prior open-ended tier PUT fails', async () => {
+      const openTier: SavingsRateTier = {
+        id: 'open-wajib',
+        deposit_type_code: 'WAJIB',
+        start_year: 2024,
+        start_month: 1,
+        end_year: null,
+        end_month: null,
+        monthly_rate: 150000,
+      };
+      const postCalls: any[] = [];
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        const method = opts?.method || 'GET';
+        if (url.startsWith('/api/deposits/rates') && method === 'GET') {
+          return { tiers: [openTier], memberRates: [] };
+        }
+        if (url === '/api/deposits/rates' && method === 'PUT') {
+          throw new Error('PUT conflict');
+        }
+        if (url === '/api/deposits/rates' && method === 'POST') {
+          postCalls.push(opts?.body);
+          return { success: true };
+        }
+        return {};
+      });
+
+      await expect(
+        addRateTier({
+          deposit_type_code: 'WAJIB',
+          start_year: 2026,
+          start_month: 1,
+          monthly_rate: 250000,
+        })
+      ).rejects.toThrow('Gagal memotong periode tier lama: PUT conflict');
+
+      expect(postCalls).toHaveLength(0);
+      expect(invalidateMasterCache).not.toHaveBeenCalled();
+      expect(localStorage.getItem('simkop_savings_rate_tiers')).toBeNull();
+    });
+
+    it('should update an existing tier via PUT /api/deposits/rates and invalidate cache', async () => {
       const updated: SavingsRateTier = {
         id: 'tier-1',
         deposit_type_code: 'WAJIB',
@@ -464,34 +657,14 @@ describe('savingsRateService', () => {
         body: JSON.stringify({ target: 'tier', id: 'tier-1', monthly_rate: 275000 }),
       });
       expect(res.monthly_rate).toBe(275000);
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(1);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('savings_rate_tiers');
+      expect(localStorageMock.setItem).not.toHaveBeenCalled();
     });
   });
 
   describe('deleteRateTier', () => {
-    it('should remove tier from database and local storage', async () => {
-      const initialTiers: SavingsRateTier[] = [
-        {
-          id: 'tier-to-delete',
-          deposit_type_code: 'WAJIB',
-          start_year: 2024,
-          start_month: 1,
-          end_year: 2025,
-          end_month: 10,
-          monthly_rate: 150000
-        },
-        {
-          id: 'tier-to-keep',
-          deposit_type_code: 'WAJIB',
-          start_year: 2025,
-          start_month: 11,
-          end_year: null,
-          end_month: null,
-          monthly_rate: 200000
-        }
-      ];
-
-      mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
-
+    it('should delete tier from database and invalidate masterSyncCache without touching localStorage', async () => {
       vi.mocked(apiFetch).mockResolvedValue({ success: true });
 
       const success = await deleteRateTier('tier-to-delete');
@@ -500,28 +673,14 @@ describe('savingsRateService', () => {
         '/api/deposits/rates?id=tier-to-delete&target=tier',
         { method: 'DELETE' }
       );
-
-      const stored = JSON.parse(mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY]) as SavingsRateTier[];
-      expect(stored).toHaveLength(1);
-      expect(stored[0].id).toBe('tier-to-keep');
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(1);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('savings_rate_tiers');
+      expect(localStorageMock.setItem).not.toHaveBeenCalled();
+      expect(localStorage.getItem(SAVINGS_RATE_TIERS_STORAGE_KEY)).toBeNull();
     });
 
     it('should allow deleting all tiers until empty and subsequent getRateTiers returns empty array without reseeding', async () => {
-      const initialTiers: SavingsRateTier[] = [
-        {
-          id: 'last-tier',
-          deposit_type_code: 'WAJIB',
-          start_year: 2024,
-          start_month: 1,
-          end_year: null,
-          end_month: null,
-          monthly_rate: 150000
-        }
-      ];
-
-      mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY] = JSON.stringify(initialTiers);
-
-      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+      vi.mocked(apiFetch).mockImplementation(async (_url: string, opts?: RequestInit) => {
         if (opts?.method === 'DELETE') {
           return { success: true };
         }
@@ -529,17 +688,18 @@ describe('savingsRateService', () => {
       });
 
       await deleteRateTier('last-tier');
-      const remainingStored = JSON.parse(mockStorage[SAVINGS_RATE_TIERS_STORAGE_KEY]) as SavingsRateTier[];
-      expect(remainingStored).toHaveLength(0);
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(1);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('savings_rate_tiers');
 
       const fetched = await getRateTiers(undefined, true);
       expect(fetched).toEqual([]);
     });
 
-    it('should throw error when database delete operation fails', async () => {
+    it('should throw error and skip cache invalidation when database delete operation fails', async () => {
       vi.mocked(apiFetch).mockRejectedValue(new Error('Forbidden: delete not allowed'));
 
       await expect(deleteRateTier('tier-id')).rejects.toThrow('Forbidden: delete not allowed');
+      expect(invalidateMasterCache).not.toHaveBeenCalled();
     });
   });
 
