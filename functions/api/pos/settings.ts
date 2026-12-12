@@ -3,6 +3,7 @@ import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkAllFiscalMonthsDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PosSettingsRow {
@@ -402,6 +403,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     if (cleanedCount > 0) {
       await safeRecalculateDashboardMetrics(context.env.DB);
+      if (restockByProduct.size > 0) {
+        await bumpSyncVersion(context.env.DB, 'products');
+      }
     }
 
     return jsonResponse({ success: true, cleaned_count: cleanedCount }, 200);

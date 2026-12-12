@@ -8,6 +8,7 @@ import {
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface StockMovementRow {
@@ -593,6 +594,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     await executeChunkedBatch(env.DB, statements);
     await safeRecalculateDashboardMetrics(env.DB);
+    await bumpSyncVersion(env.DB, 'products');
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -737,6 +739,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, txDate, nowIso);
   if (dirtyStmt) {
     case2Statements.push(dirtyStmt);
+  }
+  if (qtyIn > 0 || qtyOut > 0) {
+    case2Statements.push(bumpSyncVersionStmt(env.DB, 'products'));
   }
 
   try {
