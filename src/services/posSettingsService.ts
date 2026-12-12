@@ -1,4 +1,5 @@
 import { ApiError, apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export interface POSSettings {
   id?: number;
@@ -246,6 +247,10 @@ export async function cleanupExpiredParkedSales(): Promise<{
 
     const rawCount = res?.cleaned_count ?? res?.cleanedCount ?? 0;
     const cleanedCount = Number.isFinite(Number(rawCount)) ? Number(rawCount) : 0;
+
+    if (res?.success !== false && cleanedCount > 0) {
+      await invalidateMasterCache('products');
+    }
 
     return {
       success: res?.success !== false,

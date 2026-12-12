@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { getProductCategories } from './koperasiService';
 
 /**
@@ -200,6 +201,10 @@ export async function batchInsertCategories(
       processedCount,
       totalCount,
     });
+  }
+
+  if (totalInserted > 0) {
+    await invalidateMasterCache('products');
   }
 
   return {
