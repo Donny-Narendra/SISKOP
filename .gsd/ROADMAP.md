@@ -1899,17 +1899,17 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 113: Hubungkan Katalog Produk Kasir POS (`products`) ke `sync_versions` (Dirty Flag) & Cache Lokal `masterSyncCache.ts`
-**Status:** ⬜ Not Started
+**Status:** ✅ Complete
 **Objective:** Menambahkan `'products'` pada tabel `sync_versions` D1 dan memigrasikan cache katalog produk Kasir POS (`siskop_pos_catalog_cache_v1`) ke engine terpadu `src/utils/masterSyncCache.ts` (`IndexedDB`) dengan helper `patchCachedMasterData`, hook dirty-flag pada seluruh mutasi produk/stok masuk/kategori (tanpa membebani `POST /api/pos/checkout`), serta sinkronisasi otomatis non-destruktif saat mount, tab focus, dan interval 120 detik di `/admin/kasir`.
 **Depends on:** Phase 112
 
 **Plans:**
-- [ ] Plan 113.1: (Wave 1) Seed `'products'` `sync_versions` migration `0015`, whitelist `'products'` in `syncVersion` & `/api/sync/versions` tests, and wire `products`/`categories` mutation bumps (`+ sync_version` on single-create)
-- [ ] Plan 113.2: (Wave 2) Wire conditional `'products'` sync bumps into `stock-movements`, `pos/settings` cleanup, `purchase-returns`, `stock-opname`, and `retail/import-sales` (excluding `checkout` & `parked-notes`) + backend tests
-- [ ] Plan 113.3: (Wave 1) Extend `masterSyncCache.ts` for `'products'`, implement `patchCachedMasterData`, and clean up legacy `siskop_pos_catalog_cache_v1` on init/invalidate/clearAll + unit tests
-- [ ] Plan 113.4: (Wave 2) Add `getSyncedProducts` & `getSyncedPosCatalog` in `productService.ts` and replace legacy `siskop_pos_catalog_cache_v1` removals in `ManajemenProduk`, `ManajemenKategori`, and `retail-report.service` + tests
-- [ ] Plan 113.5: (Wave 2) Wire `invalidateMasterCache('products')` into `koperasiService`, `categoryExcelService`, `purchaseInvoiceService`, `purchaseReturnService`, `stockOpnameService`, and `posSettingsService` + tests
-- [ ] Plan 113.6: (Wave 3) Wire `/admin/kasir` (`POSPage`, `QuickAddProductModal`, `ProductSearchInput`) to combined `anggota`+`products` mount prefetch, `patchCachedMasterData`, and non-destructive background auto-sync + full verification
+- [x] Plan 113.1: (Wave 1) Seed `'products'` `sync_versions` migration `0015`, whitelist `'products'` in `syncVersion` & `/api/sync/versions` tests, and wire `products`/`categories` mutation bumps (`+ sync_version` on single-create)
+- [x] Plan 113.2: (Wave 2) Wire conditional `'products'` sync bumps into `stock-movements`, `pos/settings` cleanup, `purchase-returns`, `stock-opname`, and `retail/import-sales` (excluding `checkout` & `parked-notes`) + backend tests
+- [x] Plan 113.3: (Wave 1) Extend `masterSyncCache.ts` for `'products'`, implement `patchCachedMasterData`, and clean up legacy `siskop_pos_catalog_cache_v1` on init/invalidate/clearAll + unit tests
+- [x] Plan 113.4: (Wave 2) Add `getSyncedProducts` & `getSyncedPosCatalog` in `productService.ts` and replace legacy `siskop_pos_catalog_cache_v1` removals in `ManajemenProduk`, `ManajemenKategori`, and `retail-report.service` + tests
+- [x] Plan 113.5: (Wave 2) Wire `invalidateMasterCache('products')` into `koperasiService`, `categoryExcelService`, `purchaseInvoiceService`, `purchaseReturnService`, `stockOpnameService`, and `posSettingsService` + tests
+- [x] Plan 113.6: (Wave 3) Wire `/admin/kasir` (`POSPage`, `QuickAddProductModal`, `ProductSearchInput`) to combined `anggota`+`products` mount prefetch, `patchCachedMasterData`, and non-destructive background auto-sync + full verification
 
 ---
 
