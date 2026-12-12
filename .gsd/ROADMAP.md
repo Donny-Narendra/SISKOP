@@ -1870,18 +1870,18 @@ updated: 2026-10-30T20:50:00+07:00
 ---
 
 ### Phase 111: Terapkan Mekanisme `sync_versions` (Dirty Flag) + Cache Lokal Browser (`IndexedDB`) pada `/admin/anggota` dan `/admin/master-simpan-pinjam`
-**Status:** ⬜ Planned
+**Status:** ✅ Complete
 **Objective:** Menerapkan pola Version-Based Cache Sync (`sync_versions` / Dirty Flag) antara Cloudflare D1 dan Cache Lokal Browser (`IndexedDB` dengan fallback aman) khusus untuk 3 tabel master (`anggota`, `deposit_types`, dan `loan_types`), menekan Rows Read D1 saat refresh halaman dari ratusan/ribuan baris menjadi hanya 1–3 row reads, lengkap dengan indikator status sinkronisasi, tombol Sinkronkan Ulang, serta pembersihan PII otomatis saat Logout.
 **Depends on:** Phase 110
 
 **Plans:**
-- [ ] Plan 111.1: (Wave 1) Create `0014_create_sync_versions.sql` (local D1), `functions/lib/syncVersion.ts`, and read-only `GET /api/sync/versions` endpoint with unit tests
-- [ ] Plan 111.2: (Wave 2) Wire conditional single-bump `'anggota'` dirty-flag hooks into members, batch, settlements, repayments, and system reset endpoints + tests
-- [ ] Plan 111.3: (Wave 2) Wire conditional dirty-flag hooks into `deposit_types`, `loan_types`, bulk imports, and `members/migrate.ts` + update/add backend tests
-- [ ] Plan 111.4: (Wave 2) Build native IndexedDB + fallback `src/utils/masterSyncCache.ts` engine and hook `clearAllMasterSyncCache()` into all `src/contexts/AuthContext.tsx` logout/session paths + tests
-- [ ] Plan 111.5: (Wave 3) Integrate `'anggota'` sync cache and mutation invalidations across `memberService`, `memberExcelService`, `settlementService`, `systemResetService`, and `salaryImportService` + tests
-- [ ] Plan 111.6: (Wave 3) Integrate raw `'deposit_types'`, `'loan_types'`, and satker sync cache + mutation invalidations across `depositManagementService`, `savingsRateService`, `loanService`, and `koperasiService` + tests
-- [ ] Plan 111.7: (Wave 4) Integrate sync status badges, manual Sinkronkan Ulang buttons, combined version prefetch, and post-write `forceRefresh` on `/admin/anggota` & `/admin/master-simpan-pinjam` + full verification
+- [x] Plan 111.1: (Wave 1) Create `0014_create_sync_versions.sql` (local D1), `functions/lib/syncVersion.ts`, and read-only `GET /api/sync/versions` endpoint with unit tests
+- [x] Plan 111.2: (Wave 2) Wire conditional single-bump `'anggota'` dirty-flag hooks into members, batch, settlements, repayments, and system reset endpoints + tests
+- [x] Plan 111.3: (Wave 2) Wire conditional dirty-flag hooks into `deposit_types`, `loan_types`, bulk imports, and `members/migrate.ts` + update/add backend tests
+- [x] Plan 111.4: (Wave 2) Build native IndexedDB + fallback `src/utils/masterSyncCache.ts` engine and hook `clearAllMasterSyncCache()` into all `src/contexts/AuthContext.tsx` logout/session paths + tests
+- [x] Plan 111.5: (Wave 3) Integrate `'anggota'` sync cache and mutation invalidations across `memberService`, `memberExcelService`, `settlementService`, `systemResetService`, and `salaryImportService` + tests
+- [x] Plan 111.6: (Wave 3) Integrate raw `'deposit_types'`, `'loan_types'`, and satker sync cache + mutation invalidations across `depositManagementService`, `savingsRateService`, `loanService`, and `koperasiService` + tests
+- [x] Plan 111.7: (Wave 4) Integrate sync status badges, manual Sinkronkan Ulang buttons, combined version prefetch, and post-write `forceRefresh` on `/admin/anggota` & `/admin/master-simpan-pinjam` + full verification
 
 ---
 
