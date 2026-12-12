@@ -4,7 +4,6 @@ import {
   loanService,
   MIN_REMAINING_THP,
   calculateTHPEligibility,
-  getActiveLoanTypes,
   getLoanSettings,
   isGoodsMarkupLoanType,
   calculateGoodsMarkupScheduleSplit,
@@ -12,14 +11,14 @@ import {
   computeRealRemainingPrincipal,
   computeEarliestUnpaidScheduleInfo
 } from '../../services/loanService';
-import { LoanType, FinancingScheme } from '../../services/koperasiService';
-import { extractMemberTHP, getAnggota } from '../../services/memberService';
+import { getLoanTypes, LoanType, FinancingScheme } from '../../services/koperasiService';
+import { extractMemberTHP, getSyncedActiveMembers, isActiveSyncedMember } from '../../services/memberService';
 import {
   getMemberLebaranRates,
   loadSavingsRateConfig,
   resolveMemberSavingsRate
 } from '../../services/savingsRateService';
-import { Loader2, Plus, Calculator, AlertCircle, CheckCircle } from 'lucide-react';
+import { Loader2, Plus, Calculator, AlertCircle, CheckCircle, RefreshCw } from 'lucide-react';
 import MemberSelectAutosuggest from '../../components/common/MemberSelectAutosuggest';
 import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loanEligibility';
 
@@ -109,37 +108,24 @@ export const calculateAvailableTenors = (maxTenor?: number): number[] => {
   return tenors.length > 0 ? tenors : [6];
 };
 
-const INACTIVE_MEMBER_STATUS_VALUES = new Set([
-  'NONAKTIF',
-  'INACTIVE',
-  'RESIGNED',
-  'KELUAR',
-  'SUSPENDED',
-  'PENDING_RESIGNED',
-  'READY_TO_RESIGN',
-  'BERHENTI',
-]);
-
 export function isActiveApplicantMember(member: {
   status?: string | null;
   membership_status?: string | null;
 }): boolean {
-  const rawStatus = String(member.status ?? '').trim().toUpperCase();
-  const rawMembership = String(member.membership_status ?? '').trim().toUpperCase();
+  return isActiveSyncedMember(member);
+}
 
-  if (INACTIVE_MEMBER_STATUS_VALUES.has(rawStatus) || INACTIVE_MEMBER_STATUS_VALUES.has(rawMembership)) {
-    return false;
-  }
+export async function fetchSyncedActiveLoanApplicants(options?: {
+  forceRefresh?: boolean;
+}) {
+  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+}
 
-  if (rawMembership && rawMembership !== 'ACTIVE' && rawMembership !== 'AKTIF') {
-    return false;
-  }
-
-  if (rawStatus && rawStatus !== 'AKTIF' && rawStatus !== 'ACTIVE') {
-    return false;
-  }
-
-  return true;
+export async function fetchSyncedActiveLoanTypes(options?: {
+  forceRefresh?: boolean;
+}): Promise<LoanType[]> {
+  const allTypes = await getLoanTypes({ forceRefresh: options?.forceRefresh });
+  return allTypes.filter((lt) => Boolean(lt.is_active));
 }
 
 export interface ActiveLoanBreakdownItem {
@@ -694,6 +680,7 @@ export default function PengajuanPinjaman({
   const [loanTypes, setLoanTypes] = useState<LoanType[]>(initialLoanTypes || []);
   const [selectedLoanTypeId, setSelectedLoanTypeId] = useState<string>(initialSelectedLoanTypeId || '');
   const [anggotaList, setAnggotaList] = useState<any[]>(initialAnggotaList || []);
+  const [isRefreshingMembers, setIsRefreshingMembers] = useState<boolean>(false);
   const [selectedAnggota, setSelectedAnggota] = useState<string>(initialSelectedAnggota || '');
   const [loanDate, setLoanDate] = useState<string>(() => initialLoanDate || getTodayLocalIso());
   
@@ -832,7 +819,7 @@ export default function PengajuanPinjaman({
 
   async function loadLoanTypes() {
     try {
-      const types = await getActiveLoanTypes();
+      const types = await fetchSyncedActiveLoanTypes();
       if (types) setLoanTypes(types);
     } catch (err) {
       console.error('Gagal memuat jenis pinjaman:', err);
@@ -849,15 +836,23 @@ export default function PengajuanPinjaman({
     }
   }, [selectedAnggota]);
 
-  async function loadAnggota() {
+  async function loadAnggota(options?: { forceRefresh?: boolean }) {
+    if (options?.forceRefresh) {
+      setIsRefreshingMembers(true);
+    }
     try {
-      const data = await getAnggota();
-      if (data && data.length > 0) {
-        const activeOnly = data.filter((m: any) => isActiveApplicantMember(m));
+      const activeOnly = await fetchSyncedActiveLoanApplicants({
+        forceRefresh: options?.forceRefresh,
+      });
+      if (Array.isArray(activeOnly)) {
         setAnggotaList(activeOnly);
       }
     } catch (err) {
       console.error('Gagal memuat daftar anggota:', err);
+    } finally {
+      if (options?.forceRefresh) {
+        setIsRefreshingMembers(false);
+      }
     }
   }
 
@@ -1194,9 +1189,24 @@ export default function PengajuanPinjaman({
 
             <form onSubmit={handleSubmit} className="space-y-6">
               <div>
-                <label className="block text-sm font-semibold text-slate-700 mb-1.5">
-                  Anggota Pemohon <span className="text-rose-500">*</span>
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-sm font-semibold text-slate-700">
+                    Anggota Pemohon <span className="text-rose-500">*</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void loadAnggota({ forceRefresh: true })}
+                    disabled={isRefreshingMembers}
+                    title="Segarkan daftar anggota"
+                    aria-label="Segarkan daftar anggota"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-300 text-xs font-semibold text-slate-600 hover:text-emerald-700 disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isRefreshingMembers ? 'animate-spin' : ''}`}
+                    />
+                    <span>Segarkan</span>
+                  </button>
+                </div>
                 <MemberSelectAutosuggest
                   members={anggotaList}
                   selectedMemberId={selectedAnggota}
