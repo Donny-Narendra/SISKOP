@@ -946,4 +946,49 @@ describe('ManajemenAnggota Page - Component & Comprehensive Export Integration',
       }
     });
   });
+
+  describe('Master Sync Status Badge & Manual Resync Button', () => {
+    it('always renders Sinkronkan Ulang button in the header and omits sync badge when initialSyncStatus is null', () => {
+      const html = renderToStaticMarkup(<ManajemenAnggota />);
+
+      expect(html).toContain('data-testid="manual-resync-button"');
+      expect(html).toContain('Sinkronkan Ulang');
+      expect(html).not.toContain('data-testid="sync-status-badge"');
+    });
+
+    it('renders Cache Lokal v3 badge when initialSyncStatus source is cache', () => {
+      const html = renderToStaticMarkup(
+        <ManajemenAnggota
+          initialSyncStatus={{
+            version: 3,
+            source: 'cache',
+            syncedAt: '2026-12-12T00:00:00.000Z',
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="sync-status-badge"');
+      expect(html).toContain('Cache Lokal v3');
+      expect(html).toContain('bg-emerald-50');
+      expect(html).toContain('data-testid="manual-resync-button"');
+      expect(html).toContain('Sinkronkan Ulang');
+    });
+
+    it('renders Tersinkron Online v4 badge when initialSyncStatus source is network', () => {
+      const html = renderToStaticMarkup(
+        <ManajemenAnggota
+          initialSyncStatus={{
+            version: 4,
+            source: 'network',
+            syncedAt: '2026-12-12T00:00:00.000Z',
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="sync-status-badge"');
+      expect(html).toContain('Tersinkron Online v4');
+      expect(html).toContain('bg-sky-50');
+      expect(html).toContain('data-testid="manual-resync-button"');
+    });
+  });
 });

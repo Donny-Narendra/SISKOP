@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { getAnggota, fetchAllAnggotaPaged, updateAnggota, Anggota, LoanType } from '../../services/koperasiService';
-import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown, MapPin } from 'lucide-react';
+import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown, MapPin, RefreshCw } from 'lucide-react';
+import { getServerSyncVersions, type SyncMetadata } from '../../utils/masterSyncCache';
 import {
   getMembersTemplateExportData,
   createMember,
@@ -268,6 +269,7 @@ export interface ManajemenAnggotaProps {
   initialLebaranRateMember?: Anggota | null;
   initialMemberLebaranRateMap?: Record<string, MemberLebaranRateDisplay>;
   initialAuditLoggingEnabled?: boolean;
+  initialSyncStatus?: SyncMetadata | null;
 }
 
 export default function ManajemenAnggota({
@@ -282,11 +284,14 @@ export default function ManajemenAnggota({
   initialLebaranRateMember = null,
   initialMemberLebaranRateMap,
   initialAuditLoggingEnabled = true,
+  initialSyncStatus = null,
 }: ManajemenAnggotaProps = {}) {
   const { showToast } = useFeedback();
   const [anggotaList, setAnggotaList] = useState<Anggota[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncMetadata | null>(initialSyncStatus ?? null);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [search, setSearch] = useState('');
   const [satkerFilter, setSatkerFilter] = useState<string>('ALL');
   const [activePokokRate, setActivePokokRate] = useState<number | null>(initialActivePokokRate ?? null);
@@ -439,14 +444,32 @@ export default function ManajemenAnggota({
     loadData();
   }, []);
 
-  async function loadData() {
+  async function loadData(forceRefresh = false) {
     try {
-      setLoading(true);
+      if (forceRefresh) {
+        setIsManualSyncing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      const prefetchedVersions = await getServerSyncVersions([
+        'anggota',
+        'deposit_types',
+        'loan_types',
+      ]);
       const [data, rates, loanTypes, rateConfig] = await Promise.all([
-        fetchAllAnggotaPaged(),
+        fetchAllAnggotaPaged({
+          forceRefresh,
+          prefetchedVersions,
+          onSyncMeta: (meta) => setSyncStatus(meta),
+        }),
         initialActivePokokRate !== undefined ? Promise.resolve(null) : getActiveSavingsRateTiers().catch(() => null),
-        getActiveLoanTypes().catch(() => []),
-        loadSavingsRateConfig(true).catch(() => null),
+        getActiveLoanTypes({ forceRefresh, prefetchedVersions }).catch(() => []),
+        loadSavingsRateConfig(true, {
+          useSyncedDepositTypes: true,
+          forceDepositTypesRefresh: forceRefresh,
+          prefetchedVersions,
+        }).catch(() => null),
       ]);
       setAnggotaList(data);
       setIsAuditLoggingEnabledState(initialAuditLoggingEnabled);
@@ -461,10 +484,11 @@ export default function ManajemenAnggota({
       setError(err.message || 'Gagal memuat data');
     } finally {
       setLoading(false);
+      setIsManualSyncing(false);
     }
   }
 
-  const fetchMembers = loadData;
+  const fetchMembers = (forceRefresh = false) => loadData(forceRefresh);
 
   const handleOpenAddModal = () => {
     setEditingAnggota(null);
@@ -565,7 +589,7 @@ export default function ManajemenAnggota({
         showToast('Anggota baru berhasil ditambahkan.', 'success');
       }
       setShowModal(false);
-      await loadData();
+      await loadData(true);
     } catch (err: any) {
       showToast(err.message || 'Gagal menyimpan anggota', 'error');
     } finally {
@@ -674,7 +698,7 @@ export default function ManajemenAnggota({
         setImportProgress({ current, total });
       });
       setIsImportModalOpen(false);
-      await fetchMembers();
+      await fetchMembers(true);
       const totalAnggota = parseResult.rows.length;
       const totalPinjaman = parseResult.rows.filter(r => r.jumlah_pinjaman > 0).length;
       const message = totalPinjaman > 0
@@ -698,7 +722,7 @@ export default function ManajemenAnggota({
           setAnggotaList([]);
           setCurrentPage(1);
           setIsResetModalOpen(false);
-          await fetchMembers();
+          await fetchMembers(true);
         },
         RESET_MEMBERS_CONFIRMATION_PHRASE
       );
@@ -843,7 +867,7 @@ export default function ManajemenAnggota({
       setMemberImportAnalysis(null);
       setMemberImportFileName('');
       setMemberImportError(null);
-      await fetchMembers();
+      await fetchMembers(true);
       showToast(`Berhasil mengimpor ${importedCount} data induk anggota!`, 'success');
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengimpor data anggota', 'error');
@@ -986,7 +1010,7 @@ export default function ManajemenAnggota({
       setInitialSavingsDate(getDefaultPriorYearEndIso());
       setWasDateSnappedToMonthEnd(false);
       setIsInitialSavingsConfirmed(false);
-      await fetchMembers();
+      await fetchMembers(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyimpan saldo awal simpanan', 'error');
     } finally {
@@ -1144,7 +1168,7 @@ export default function ManajemenAnggota({
       setInitialLoansFileName('');
       setInitialLoansError(null);
       setIsInitialLoansConfirmed(false);
-      await fetchMembers();
+      await fetchMembers(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyimpan saldo awal pinjaman', 'error');
     } finally {
@@ -1174,9 +1198,48 @@ export default function ManajemenAnggota({
 
   return (
     <AdminLayout>
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold text-[var(--color-text)]">Manajemen Anggota</h1>
-        <p className="text-[var(--color-text-secondary)]">Kelola data induk anggota koperasi</p>
+      <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-[var(--color-text)]">Manajemen Anggota</h1>
+          <p className="text-[var(--color-text-secondary)]">Kelola data induk anggota koperasi</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {syncStatus && (
+            <span
+              data-testid="sync-status-badge"
+              title={`Terakhir sinkron: ${syncStatus.syncedAt}`}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border ${
+                syncStatus.source === 'cache'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-sky-50 text-sky-700 border-sky-200'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  syncStatus.source === 'cache' ? 'bg-emerald-500' : 'bg-sky-500'
+                }`}
+              />
+              {syncStatus.source === 'cache'
+                ? `Cache Lokal v${syncStatus.version}`
+                : `Tersinkron Online v${syncStatus.version}`}
+            </span>
+          )}
+
+          <button
+            type="button"
+            data-testid="manual-resync-button"
+            onClick={() => void loadData(true)}
+            disabled={loading || isManualSyncing}
+            title="Sinkronkan ulang data master dari server"
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 shrink-0 ${isManualSyncing ? 'animate-spin' : ''}`}
+            />
+            <span>Sinkronkan Ulang</span>
+          </button>
+        </div>
       </div>
 
       {auditSuspendedBanner}
@@ -1833,20 +1896,20 @@ export default function ManajemenAnggota({
         isOpen={Boolean(selectedMemberForLebaranRate)}
         member={selectedMemberForLebaranRate}
         onClose={() => setSelectedMemberForLebaranRate(null)}
-        onSuccess={fetchMembers}
+        onSuccess={() => fetchMembers(true)}
       />
 
       <BulkLebaranRateImportModal
         isOpen={isBulkLebaranModalOpen}
         onClose={() => setIsBulkLebaranModalOpen(false)}
-        onSuccess={fetchMembers}
+        onSuccess={() => fetchMembers(true)}
       />
 
       <BatchUpdateSatkerModal
         isOpen={isBatchSatkerModalOpen}
         onClose={() => setIsBatchSatkerModalOpen(false)}
         members={anggotaList}
-        onSuccess={fetchMembers}
+        onSuccess={() => fetchMembers(true)}
       />
 
       <MemberSuspensionModal
@@ -1854,7 +1917,7 @@ export default function ManajemenAnggota({
         member={selectedMemberForStatus}
         onClose={() => setSelectedMemberForStatus(null)}
         onSuccess={async (newStatus, updatedMember) => {
-          await fetchMembers();
+          await fetchMembers(true);
           showToast(
             newStatus === 'SUSPENDED'
               ? `Keanggotaan ${updatedMember.nama} berhasil dibekukan sementara.`
