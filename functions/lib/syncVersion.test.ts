@@ -52,14 +52,22 @@ describe('functions/lib/syncVersion', () => {
     vi.restoreAllMocks();
   });
 
-  it('exposes the 4 allowed master tables and validates them strictly', () => {
-    expect(ALLOWED_SYNC_TABLES).toEqual(['anggota', 'deposit_types', 'loan_types', 'products']);
+  it('exposes the 5 allowed master tables and validates them strictly', () => {
+    expect(ALLOWED_SYNC_TABLES).toEqual([
+      'anggota',
+      'deposit_types',
+      'loan_types',
+      'products',
+      'savings_rate_tiers',
+    ]);
 
     expect(isAllowedSyncTable('anggota')).toBe(true);
     expect(isAllowedSyncTable('deposit_types')).toBe(true);
     expect(isAllowedSyncTable('loan_types')).toBe(true);
     expect(isAllowedSyncTable('products')).toBe(true);
+    expect(isAllowedSyncTable('savings_rate_tiers')).toBe(true);
 
+    expect(isAllowedSyncTable('savings_rate_tier')).toBe(false);
     expect(isAllowedSyncTable('users')).toBe(false);
     expect(isAllowedSyncTable('anggota ')).toBe(false);
     expect(isAllowedSyncTable('products ')).toBe(false);
@@ -69,15 +77,15 @@ describe('functions/lib/syncVersion', () => {
 
   it('parseSyncTablesParam defaults to all tables when null or blank', () => {
     expect(parseSyncTablesParam(null)).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products'],
+      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
       hadExplicitInput: false,
     });
     expect(parseSyncTablesParam('')).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products'],
+      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
       hadExplicitInput: false,
     });
     expect(parseSyncTablesParam('   ')).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products'],
+      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
       hadExplicitInput: false,
     });
   });
@@ -104,19 +112,28 @@ describe('functions/lib/syncVersion', () => {
       tables: ['anggota', 'products'],
       hadExplicitInput: true,
     });
+
+    expect(parseSyncTablesParam('savings_rate_tiers')).toEqual({
+      tables: ['savings_rate_tiers'],
+      hadExplicitInput: true,
+    });
   });
 
-  it('bumpSyncVersionStmt supports products alongside existing master tables', async () => {
+  it('bumpSyncVersionStmt supports products and savings_rate_tiers alongside existing master tables', async () => {
     const db = makeMockDb();
-    const stmt = bumpSyncVersionStmt(db as unknown as D1Database, 'products');
+    const productsStmt = bumpSyncVersionStmt(db as unknown as D1Database, 'products');
+    const tiersStmt = bumpSyncVersionStmt(db as unknown as D1Database, 'savings_rate_tiers');
 
-    await stmt.run();
+    await productsStmt.run();
+    await tiersStmt.run();
 
-    expect(db.executed).toHaveLength(1);
-    const [{ sql, bindings }] = db.executed;
-    expect(sql).toContain('INSERT INTO sync_versions');
-    expect(sql).toContain('ON CONFLICT(table_name) DO UPDATE SET');
-    expect(bindings).toEqual(['products']);
+    expect(db.executed).toHaveLength(2);
+    expect(db.executed[0]?.sql).toContain('INSERT INTO sync_versions');
+    expect(db.executed[0]?.sql).toContain('ON CONFLICT(table_name) DO UPDATE SET');
+    expect(db.executed[0]?.bindings).toEqual(['products']);
+    expect(db.executed[1]?.sql).toContain('INSERT INTO sync_versions');
+    expect(db.executed[1]?.sql).toContain('ON CONFLICT(table_name) DO UPDATE SET');
+    expect(db.executed[1]?.bindings).toEqual(['savings_rate_tiers']);
   });
 
   it('bumpSyncVersionStmt uses ON CONFLICT(table_name) DO UPDATE without INSERT OR REPLACE or audit_logs', async () => {
