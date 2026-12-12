@@ -2,6 +2,7 @@
 // Domain service untuk pengelolaan Faktur Pembelian (Restock) dan Riwayat Pergerakan Stok Barang Masuk
 
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import {
   formatCompactRegister,
   getNextCompactRegister,
@@ -133,6 +134,8 @@ export async function catatRestockFaktur(
       })),
     }),
   });
+
+  await invalidateMasterCache('products');
 
   return {
     ...faktur,

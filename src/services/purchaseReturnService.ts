@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import {
   generateNextCompactRegister,
   getNextCompactRegister,
@@ -450,6 +451,8 @@ export async function createPurchaseReturn(
       );
     }
 
+    await invalidateMasterCache('products');
+
     return formatReturnRecord(res.data);
   } catch (err: any) {
     if (isApiError(err)) {
@@ -596,6 +599,10 @@ export async function completeReturnClaim(
 
     if (!res) {
       return await executeFallbackCompleteReturnClaim(returnId, userId, notes);
+    }
+
+    if (res.success !== false) {
+      await invalidateMasterCache('products');
     }
 
     return res;

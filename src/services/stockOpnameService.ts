@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export type OpnameCycleStatus = 'active' | 'completed';
 
@@ -949,6 +950,10 @@ export async function resolveOpnameTask(params: {
       ...(notes !== undefined ? { notes: notes.trim() || null } : {}),
     }),
   });
+
+  if (res?.task && Number(res.task.applied_delta ?? 0) !== 0) {
+    await invalidateMasterCache('products');
+  }
 
   return res.task;
 }
