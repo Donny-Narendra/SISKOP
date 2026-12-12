@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export interface DepositSettlementDetail {
   deposit_name: string;
@@ -127,6 +128,7 @@ export const settlementService = {
         notes,
       }),
     });
+    await invalidateMasterCache('anggota');
     return true;
   },
 
@@ -143,6 +145,7 @@ export const settlementService = {
         notes,
       }),
     });
+    await invalidateMasterCache('anggota');
     return true;
   },
 
@@ -162,6 +165,7 @@ export const settlementService = {
         notes: 'Pelunasan otomatis melalui kliring anggota keluar',
       }),
     });
+    await invalidateMasterCache('anggota');
     return true;
   },
 

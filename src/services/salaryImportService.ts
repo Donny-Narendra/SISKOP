@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import {
   matchesSatkerFilter,
   getSatkerFileSlug,
@@ -516,6 +517,7 @@ export const applySalaryReconciliation = async (
   let processed = 0;
   let updatedCount = 0;
   let skippedCount = 0;
+  let hadSuccessfulBatch = false;
 
   onProgress?.({
     processed: 0,
@@ -600,6 +602,7 @@ export const applySalaryReconciliation = async (
           }),
         });
         updatedCount += Number(res?.updatedCount ?? batchItems.length);
+        hadSuccessfulBatch = true;
         if (Array.isArray(res?.errors) && res.errors.length > 0) {
           errors.push(...res.errors);
         }
@@ -625,6 +628,10 @@ export const applySalaryReconciliation = async (
 
   if (errors.length > 0) {
     throw new Error(errors.join('; '));
+  }
+
+  if (updatedCount > 0 || hadSuccessfulBatch) {
+    await invalidateMasterCache('anggota');
   }
 
   return true;
@@ -674,6 +681,8 @@ export const confirmSalaryReconciliation = async (payload: FinalReconciliationPa
         }),
       });
     }
+
+    await invalidateMasterCache('anggota');
 
     return true;
   } catch (error) {

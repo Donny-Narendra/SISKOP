@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export const RESET_CONFIRMATION_PHRASE = 'RESET DATA TRANSAKSI' as const;
 
@@ -125,6 +126,7 @@ export async function executeSystemTransactionalReset(
   });
 
   clearTransactionalLocalCaches();
+  await invalidateMasterCache('anggota');
 
   const payload = data && typeof data === 'object' ? data : {};
   const truncatedTables = Array.isArray(payload.truncated_tables)

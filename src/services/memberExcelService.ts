@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { parseBirthDateInput } from '../utils/dateUtils';
 import type { MarkedImportRow } from '../utils/markedExcelAnalysisExporter';
 import {
@@ -430,6 +431,21 @@ export const executeMigration = async (
 
     processedCount += chunk.length;
     onProgress?.(Math.min(processedCount, uniqueRows.length), uniqueRows.length);
+  }
+
+  await invalidateMasterCache('anggota');
+  const hasPositiveSavings = uniqueRows.some(
+    (r) =>
+      (Number(r.jumlah_simpanan_pokok) || 0) > 0 ||
+      (Number(r.jumlah_simpanan_wajib) || 0) > 0 ||
+      (Number(r.jumlah_simpanan_belanja) || 0) > 0 ||
+      (Number(r.jumlah_simpanan_lebaran) || 0) > 0
+  );
+  if (hasPositiveSavings) {
+    await invalidateMasterCache('deposit_types');
+  }
+  if (hasAnyLoans) {
+    await invalidateMasterCache('loan_types');
   }
 };
 

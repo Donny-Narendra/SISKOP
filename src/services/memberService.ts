@@ -1,4 +1,10 @@
 import { apiFetch } from '../lib/apiClient';
+import {
+  loadSyncedMasterData,
+  invalidateMasterCache,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import { getActiveSavingsRateTiers } from './savingsRateService';
 import { normalizeName, type InitialSavingsRow } from '../utils/initialSavingsParser';
 import { normalizeSatker } from '../utils/memberMigrationParser';
@@ -140,6 +146,8 @@ export async function createMember(input: CreateMemberInput): Promise<Anggota> {
     body: JSON.stringify(anggotaPayload),
   });
 
+  await invalidateMasterCache('anggota');
+
   return res.member;
 }
 
@@ -183,18 +191,38 @@ export async function getAnggotaWithSimpanan(): Promise<AnggotaWithSimpanan[]> {
 
 // --- Anggota CRUD ---
 
+export interface MasterFetchOptions {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}
+
 /**
- * Memuat seluruh anggota koperasi dari Cloudflare D1 `/api/members` tanpa batas 1.000 baris.
+ * Memuat seluruh anggota koperasi dari Cloudflare D1 `/api/members` tanpa batas 1.000 baris,
+ * dengan sinkronisasi cache lokal IndexedDB berbasis dirty-flag `sync_versions`.
  */
-export async function fetchAllAnggotaPaged(): Promise<Anggota[]> {
-  const res = await apiFetch<{ members?: Anggota[] }>('/api/members', { method: 'GET' });
-  return Array.isArray(res?.members) ? res.members : [];
+export async function fetchAllAnggotaPaged(options?: MasterFetchOptions): Promise<Anggota[]> {
+  const result = await loadSyncedMasterData<Anggota[]>({
+    tableName: 'anggota',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: async () => {
+      const res = await apiFetch<{ members?: Anggota[] }>('/api/members', { method: 'GET' });
+      return Array.isArray(res?.members) ? res.members : [];
+    },
+  });
+  options?.onSyncMeta?.({
+    version: result.version,
+    source: result.source,
+    syncedAt: result.syncedAt,
+  });
+  return result.data;
 }
 
 export const fetchAnggota = fetchAllAnggotaPaged;
 
-export async function getAnggota(): Promise<Anggota[]> {
-  return fetchAllAnggotaPaged();
+export async function getAnggota(options?: MasterFetchOptions): Promise<Anggota[]> {
+  return fetchAllAnggotaPaged(options);
 }
 
 export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Promise<Anggota> {
@@ -203,6 +231,7 @@ export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Prom
     method: 'POST',
     body: JSON.stringify(insertPayload),
   });
+  await invalidateMasterCache('anggota');
   return res.member;
 }
 
@@ -235,6 +264,7 @@ export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, '
       body: JSON.stringify(payload),
     }
   );
+  await invalidateMasterCache('anggota');
   return res.member;
 }
 
@@ -269,12 +299,14 @@ export async function updateMemberSuspensionStatus(
       }),
     }
   );
+  await invalidateMasterCache('anggota');
 }
 
 export async function deleteAnggota(id: string): Promise<void> {
   await apiFetch<{ success?: boolean }>(`/api/members/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+  await invalidateMasterCache('anggota');
 }
 
 // --- Mass Member Chunked Import & Auto-Provisioning Engine ---
@@ -486,6 +518,10 @@ export async function importMembersChunked(
     }
 
     onProgress?.(result.totalProcessed, totalCount);
+  }
+
+  if (dedupedByNrp.size > 0) {
+    await invalidateMasterCache('anggota');
   }
 
   return result;
@@ -1095,6 +1131,8 @@ export async function resetAllMembersData(
       confirmation_phrase: trimmedPhrase,
     }),
   });
+
+  await invalidateMasterCache('anggota');
 
   await syncOpeningSavingsBalanceToCashFlow().catch((cfErr) => {
     console.warn('Gagal menyinkronkan cash_flow setelah reset anggota:', cfErr);
