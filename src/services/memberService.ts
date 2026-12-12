@@ -43,13 +43,16 @@ export interface Anggota {
   nama: string;
   satker?: string | null;
   tanggal_lahir?: string | null;
+  tgl_awal_anggota?: string | null;
   status?: string;
   membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED' | 'BLOCKED';
   suspended_at?: string | null;
   suspension_reason?: string | null;
   master_thp?: number;
   take_home_pay?: number;
-  bank_account_number?: string;
+  thp?: number;
+  angsuran_lain_lain?: number;
+  bank_account_number?: string | null;
   bank_name?: string | null;
   created_at?: string;
 }
@@ -223,6 +226,63 @@ export const fetchAnggota = fetchAllAnggotaPaged;
 
 export async function getAnggota(options?: MasterFetchOptions): Promise<Anggota[]> {
   return fetchAllAnggotaPaged(options);
+}
+
+const INACTIVE_SYNCED_MEMBER_STATUSES = new Set([
+  'NONAKTIF',
+  'INACTIVE',
+  'RESIGNED',
+  'KELUAR',
+  'SUSPENDED',
+  'PENDING_RESIGNED',
+  'READY_TO_RESIGN',
+  'BERHENTI',
+  'BLOCKED',
+]);
+
+/**
+ * Memeriksa apakah anggota dari cache master `'anggota'` berstatus aktif untuk loket transaksi.
+ */
+export function isActiveSyncedMember(member: {
+  status?: string | null;
+  membership_status?: string | null;
+}): boolean {
+  if (!member) return false;
+  const rawStatus = String(member.status ?? '').trim().toUpperCase();
+  const rawMembership = String(member.membership_status ?? '').trim().toUpperCase();
+
+  if (
+    INACTIVE_SYNCED_MEMBER_STATUSES.has(rawStatus) ||
+    INACTIVE_SYNCED_MEMBER_STATUSES.has(rawMembership)
+  ) {
+    return false;
+  }
+
+  if (rawMembership !== '' && rawMembership !== 'ACTIVE' && rawMembership !== 'AKTIF') {
+    return false;
+  }
+
+  if (rawStatus !== '' && rawStatus !== 'AKTIF' && rawStatus !== 'ACTIVE') {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Mengambil seluruh daftar anggota dari cache `'anggota'` terpadu (`masterSyncCache.ts`).
+ */
+export async function getSyncedMembers(options?: MasterFetchOptions): Promise<Anggota[]> {
+  return fetchAllAnggotaPaged(options);
+}
+
+/**
+ * Mengambil daftar anggota aktif dari cache `'anggota'` terpadu dan memfilternya di memori browser
+ * (0 query D1 tambahan, 0 entri cache duplikat).
+ */
+export async function getSyncedActiveMembers(options?: MasterFetchOptions): Promise<Anggota[]> {
+  const members = await getSyncedMembers(options);
+  return members.filter((member) => isActiveSyncedMember(member));
 }
 
 export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Promise<Anggota> {
@@ -589,6 +649,7 @@ export function extractMemberTHP(member: any): number {
   const candidates = [
     member.master_thp,
     member.take_home_pay,
+    member.thp,
     member.gaji_pokok,
     member.base_salary,
     member.salary,
@@ -599,7 +660,14 @@ export function extractMemberTHP(member: any): number {
       if (num > 0) return num;
     }
   }
-  const rawThp = member.master_thp ?? member.take_home_pay ?? member.gaji_pokok ?? member.base_salary ?? member.salary ?? 0;
+  const rawThp =
+    member.master_thp ??
+    member.take_home_pay ??
+    member.thp ??
+    member.gaji_pokok ??
+    member.base_salary ??
+    member.salary ??
+    0;
   return cleanThpNumber(rawThp);
 }
 
