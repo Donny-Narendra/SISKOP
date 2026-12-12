@@ -11,6 +11,43 @@ interface QuickAddProductModalProps {
 
 const QUICK_UNITS = ['buah', 'pcs', 'pack', 'renteng', 'botol'];
 
+export async function submitQuickAddProduct(params: {
+  sku?: string;
+  name: string;
+  sellPrice: number;
+  buyPrice: number;
+  stock: number;
+  unit: string;
+  qtyToCart: number;
+  onCreated: (newProduct: Produk, qtyToCart: number, syncVersion?: number) => void;
+}): Promise<{ product: Produk; syncVersion?: number }> {
+  const res = await apiFetch<{ product?: Produk; sync_version?: number | null }>('/api/products', {
+    method: 'POST',
+    body: JSON.stringify({
+      sku: params.sku?.trim() || undefined,
+      name: params.name,
+      sell_price: params.sellPrice,
+      buy_price: params.buyPrice,
+      stock: params.stock,
+      unit: params.unit,
+      min_stock_alert: 0,
+      is_active: true,
+    }),
+  });
+
+  if (!res?.product) {
+    throw new Error('Respons server tidak mengembalikan data produk.');
+  }
+
+  const syncVersion =
+    typeof res.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
+
+  params.onCreated(res.product, params.qtyToCart, syncVersion);
+  return { product: res.product, syncVersion };
+}
+
 export default function QuickAddProductModal({
   isOpen,
   initialQuery,
@@ -93,30 +130,16 @@ export default function QuickAddProductModal({
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ product?: Produk; sync_version?: number | null }>('/api/products', {
-        method: 'POST',
-        body: JSON.stringify({
-          sku: sku.trim() || undefined,
-          name: trimmedName,
-          sell_price: parsedSellPrice,
-          buy_price: parsedBuyPrice,
-          stock: parsedStock,
-          unit: trimmedUnit,
-          min_stock_alert: 0,
-          is_active: true,
-        }),
+      await submitQuickAddProduct({
+        sku,
+        name: trimmedName,
+        sellPrice: parsedSellPrice,
+        buyPrice: parsedBuyPrice,
+        stock: parsedStock,
+        unit: trimmedUnit,
+        qtyToCart: parsedQty,
+        onCreated,
       });
-
-      if (!res?.product) {
-        throw new Error('Respons server tidak mengembalikan data produk.');
-      }
-
-      const syncVersion =
-        typeof res.sync_version === 'number' && Number.isFinite(res.sync_version)
-          ? res.sync_version
-          : undefined;
-
-      onCreated(res.product, parsedQty, syncVersion);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menyimpan produk baru.';
       setErrorMsg(msg);

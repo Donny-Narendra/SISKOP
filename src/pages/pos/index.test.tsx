@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const {
   mockNavigate,
@@ -92,13 +92,70 @@ vi.mock('../../services/posPrinterService', async (importOriginal) => {
   };
 });
 
-import POSPage, { fetchSyncedActivePosMembers } from './index';
+import POSPage, {
+  POS_CATALOG_AUTO_SYNC_INTERVAL_MS,
+  applyCatalogPriceUpdate,
+  applyCatalogStockDeduction,
+  applyQuickAddProductToCatalog,
+  executePosCatalogSync,
+  fetchSyncedActivePosMembers,
+  fetchSyncedPosCatalogData,
+  loadPosInitialMasterSync,
+  registerPosCatalogAutoSync,
+  type CartItem,
+} from './index';
+import { submitQuickAddProduct } from '../../components/pos/QuickAddProductModal';
 import { getMemberFinancials } from '../../services/posCreditService';
+import type { Produk } from '../../services/koperasiService';
+import {
+  LEGACY_POS_CATALOG_CACHE_KEY,
+  clearAllMasterSyncCache,
+  getCachedMasterIfFresh,
+  patchCachedMasterData,
+} from '../../utils/masterSyncCache';
 
-describe('POSPage (/admin/kasir) - Synced Active Members & Live Financials', () => {
-  beforeEach(() => {
+function makeVersionsResponse(versions: Record<string, number>): Response {
+  const updatedAt: Record<string, string> = {};
+  for (const key of Object.keys(versions)) {
+    updatedAt[key] = '2026-12-12T04:00:00.000Z';
+  }
+  return new Response(JSON.stringify({ versions, updatedAt }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeProduct(overrides: Partial<Produk> = {}): Produk {
+  return {
+    id: 'prod-1',
+    sku: '8991000001',
+    name: 'Kopi Susu',
+    category_id: 'cat-1',
+    category_name: 'Minuman',
+    unit: 'pcs',
+    buy_price: 4000,
+    sell_price: 6000,
+    stock: 15,
+    min_stock_alert: 5,
+    is_active: true,
+    ...overrides,
+  };
+}
+
+describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live Financials', () => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    mockApiFetch.mockReset();
     mockApiFetch.mockResolvedValue({});
+    await clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await clearAllMasterSyncCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('fetchSyncedActivePosMembers delegates to getSyncedActiveMembers without direct /api/members?status=aktif call', async () => {
@@ -134,13 +191,15 @@ describe('POSPage (/admin/kasir) - Synced Active Members & Live Financials', () 
     expect(mockApiFetch).not.toHaveBeenCalled();
   });
 
-  it('renders Identitas Anggota Koperasi section and Segarkan daftar anggota button in POSPage', () => {
+  it('renders Identitas Anggota Koperasi section, Segarkan daftar anggota button, and accessible Refresh Katalog button in POSPage', () => {
     const html = renderToStaticMarkup(<POSPage />);
 
     expect(html).toContain('Identitas Anggota Koperasi');
     expect(html).toContain('title="Segarkan daftar anggota"');
     expect(html).toContain('aria-label="Segarkan daftar anggota"');
     expect(html).toContain('lucide-refresh-cw');
+    expect(html).toContain('aria-label="Refresh Katalog"');
+    expect(html).toContain('Refresh Katalog');
   });
 
   it('keeps getMemberFinancials uncached and live from D1 for a selected member', async () => {
@@ -162,5 +221,348 @@ describe('POSPage (/admin/kasir) - Synced Active Members & Live Financials', () 
       remainingCreditLimit: 1100000,
       thpSafetyThreshold: 1500000,
     });
+  });
+
+  it('combines anggota and products into 1 getServerSyncVersions call on mount without writing legacy localStorage', async () => {
+    const serverVersions = { anggota: 4, products: 9 };
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/sync/versions')) {
+        return makeVersionsResponse(serverVersions);
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const setItemSpy = vi.fn();
+    const removeItemSpy = vi.fn();
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn(() => null),
+      setItem: setItemSpy,
+      removeItem: removeItemSpy,
+    });
+
+    const sampleMembers = [
+      {
+        id: 'mem-001',
+        nomor_referensi: 'REF-001',
+        nrp: '85020954',
+        nama: 'HARIYANTO',
+        satker: 'PITU',
+        status: 'aktif',
+        membership_status: 'ACTIVE' as const,
+      },
+    ];
+    mockGetSyncedActiveMembers.mockResolvedValue(sampleMembers);
+
+    const activeProduct = makeProduct({ id: 'p-1', sku: 'SKU-1', stock: 10, is_active: true });
+    const zeroStockProduct = makeProduct({ id: 'p-0', sku: 'SKU-0', stock: 0, is_active: true });
+    const inactiveProduct = makeProduct({ id: 'p-off', sku: 'SKU-OFF', stock: 5, is_active: false });
+    mockApiFetch.mockResolvedValueOnce({
+      products: [activeProduct, zeroStockProduct, inactiveProduct],
+    });
+
+    const { prefetchedVersions } = await loadPosInitialMasterSync();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const versionUrl = decodeURIComponent(String(fetchSpy.mock.calls[0][0]));
+    expect(versionUrl).toBe('/api/sync/versions?tables=anggota,products');
+
+    expect(prefetchedVersions?.versions).toEqual(serverVersions);
+    expect(mockGetSyncedActiveMembers).toHaveBeenCalledTimes(1);
+    expect(mockGetSyncedActiveMembers).toHaveBeenCalledWith({
+      forceRefresh: undefined,
+      prefetchedVersions,
+    });
+
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+    expect(mockApiFetch).toHaveBeenCalledWith('/api/products', { method: 'GET' });
+
+    const cachedCatalog = await fetchSyncedPosCatalogData();
+    expect(cachedCatalog.source).toBe('cache');
+    expect(cachedCatalog.version).toBe(9);
+    expect(cachedCatalog.data).toEqual([activeProduct]);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    expect(setItemSpy).not.toHaveBeenCalledWith(LEGACY_POS_CATALOG_CACHE_KEY, expect.anything());
+    expect(removeItemSpy).toHaveBeenCalledWith(LEGACY_POS_CATALOG_CACHE_KEY);
+  });
+
+  it('forwards sync_version from QuickAddProductModal POST /api/products to patchCachedMasterData with 0 extra GET /api/products', async () => {
+    const serverVersions = { products: 9 };
+    const fetchSpy = vi.fn(async () => makeVersionsResponse(serverVersions));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const existingProduct = makeProduct({ id: 'p-1', sku: 'SKU-1', name: 'Kopi Susu', stock: 8 });
+    mockApiFetch.mockResolvedValueOnce({ products: [existingProduct] });
+
+    const initial = await fetchSyncedPosCatalogData();
+    expect(initial.source).toBe('network');
+    expect(initial.version).toBe(9);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    const createdProduct = makeProduct({
+      id: 'p-quick',
+      sku: '8998888123456',
+      name: 'Teh Hijau',
+      sell_price: 7500,
+      buy_price: 5000,
+      stock: 5,
+    });
+    mockApiFetch.mockResolvedValueOnce({
+      product: createdProduct,
+      sync_version: 10,
+    });
+
+    let reactProducts: Produk[] = initial.data;
+    let patchPromise: Promise<unknown> | null = null;
+
+    await submitQuickAddProduct({
+      sku: '8998888123456',
+      name: 'Teh Hijau',
+      sellPrice: 7500,
+      buyPrice: 5000,
+      stock: 5,
+      unit: 'pcs',
+      qtyToCart: 2,
+      onCreated: (newProduct, qtyToCart, syncVersion) => {
+        expect(qtyToCart).toBe(2);
+        expect(syncVersion).toBe(10);
+        reactProducts = applyQuickAddProductToCatalog(reactProducts, newProduct, {
+          activeInStockOnly: true,
+        });
+        patchPromise = patchCachedMasterData<Produk[]>(
+          'products',
+          (cached) => applyQuickAddProductToCatalog(cached, newProduct),
+          syncVersion
+        );
+      },
+    });
+
+    await patchPromise;
+
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+    expect(mockApiFetch).toHaveBeenLastCalledWith('/api/products', {
+      method: 'POST',
+      body: JSON.stringify({
+        sku: '8998888123456',
+        name: 'Teh Hijau',
+        sell_price: 7500,
+        buy_price: 5000,
+        stock: 5,
+        unit: 'pcs',
+        min_stock_alert: 0,
+        is_active: true,
+      }),
+    });
+
+    expect(reactProducts.map((p) => p.id)).toEqual(['p-quick', 'p-1']);
+
+    serverVersions.products = 10;
+    const afterQuickAdd = await fetchSyncedPosCatalogData({
+      prefetchedVersions: { versions: { products: 10 }, updatedAt: {} },
+    });
+    expect(afterQuickAdd.source).toBe('cache');
+    expect(afterQuickAdd.version).toBe(10);
+    expect(afterQuickAdd.data.map((p) => p.id)).toEqual(['p-quick', 'p-1']);
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('patches stock deduction and inline price edits into IndexedDB cache without dropping zero-stock rows or triggering GET /api/products', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => makeVersionsResponse({ products: 5 })));
+
+    const p1 = makeProduct({ id: 'p-1', sku: 'SKU-1', stock: 10, sell_price: 6000 });
+    const p2 = makeProduct({ id: 'p-2', sku: 'SKU-2', stock: 2, sell_price: 12000 });
+    const pInactive = makeProduct({ id: 'p-off', sku: 'SKU-OFF', stock: 4, is_active: false });
+    mockApiFetch.mockResolvedValueOnce({ products: [p1, p2, pInactive] });
+
+    const loaded = await fetchSyncedPosCatalogData();
+    expect(loaded.data.map((p) => p.id)).toEqual(['p-1', 'p-2']);
+
+    const deductItems = [
+      { product_id: 'p-1', qty: 3 },
+      { id: 'p-2', qty: 2 },
+    ];
+    const nextReactProducts = applyCatalogStockDeduction(loaded.data, deductItems, {
+      activeInStockOnly: true,
+    });
+    expect(nextReactProducts).toHaveLength(1);
+    expect(nextReactProducts[0].stock).toBe(7);
+
+    await patchCachedMasterData<Produk[]>('products', (cached) =>
+      applyCatalogStockDeduction(cached, deductItems)
+    );
+
+    const fullCachedAfterStock = await getCachedMasterIfFresh<Produk[]>('products', 5);
+    expect(fullCachedAfterStock?.data.find((p) => p.id === 'p-1')?.stock).toBe(7);
+    expect(fullCachedAfterStock?.data.find((p) => p.id === 'p-2')?.stock).toBe(0);
+    expect(fullCachedAfterStock?.data.find((p) => p.id === 'p-off')?.is_active).toBe(false);
+
+    const priceUpdatedReact = applyCatalogPriceUpdate(nextReactProducts, 'p-1', 7200, 'SKU-1');
+    expect(priceUpdatedReact[0].sell_price).toBe(7200);
+
+    await patchCachedMasterData<Produk[]>('products', (cached) =>
+      applyCatalogPriceUpdate(cached, 'p-1', 7200, 'SKU-1')
+    );
+
+    const catalogAfterPatches = await fetchSyncedPosCatalogData({
+      prefetchedVersions: { versions: { products: 5 }, updatedAt: {} },
+    });
+    expect(catalogAfterPatches.source).toBe('cache');
+    expect(catalogAfterPatches.data).toHaveLength(1);
+    expect(catalogAfterPatches.data[0].sell_price).toBe(7200);
+    expect(catalogAfterPatches.data[0].stock).toBe(7);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs non-destructive background auto-sync with network-only toast, re-entrancy guard, and tab-focus/interval listeners', async () => {
+    const serverVersions = { products: 5 };
+    const fetchSpy = vi.fn(async () => makeVersionsResponse(serverVersions));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const pInitial = makeProduct({ id: 'p-1', name: 'Kopi Susu', sell_price: 6000 });
+    const pUpdated = makeProduct({ id: 'p-1', name: 'Kopi Susu', sell_price: 6500 });
+    mockApiFetch
+      .mockResolvedValueOnce({ products: [pInitial] })
+      .mockResolvedValueOnce({ products: [pUpdated] })
+      .mockResolvedValueOnce({ products: [pUpdated] });
+
+    const activeCart: CartItem[] = [
+      {
+        id: 'p-1',
+        product_id: 'p-1',
+        barcode: pInitial.sku,
+        name: pInitial.name,
+        unit: pInitial.unit,
+        price: 6000,
+        stock: 15,
+        qty: 2,
+      },
+    ];
+    let productsState: Produk[] = [];
+    const toastCalls: Array<{ message: string; type: string }> = [];
+    const isSyncingRef = { current: false };
+
+    await executePosCatalogSync({
+      isSyncingRef,
+      onProducts: (next) => {
+        productsState = next;
+      },
+      onToast: (message, type) => toastCalls.push({ message, type }),
+    });
+    expect(toastCalls).toEqual([]);
+    expect(productsState).toHaveLength(1);
+
+    await executePosCatalogSync({
+      options: { background: true },
+      isSyncingRef,
+      onProducts: (next) => {
+        productsState = next;
+      },
+      onToast: (message, type) => toastCalls.push({ message, type }),
+    });
+    expect(toastCalls).toEqual([]);
+    expect(activeCart).toHaveLength(1);
+
+    // Simulate overlapping background sync while another sync is active
+    isSyncingRef.current = true;
+    const skipped = await executePosCatalogSync({
+      options: { background: true },
+      isSyncingRef,
+      onProducts: (next) => {
+        productsState = next;
+      },
+      onToast: (message, type) => toastCalls.push({ message, type }),
+    });
+    expect(skipped).toBeNull();
+    isSyncingRef.current = false;
+
+    // Advance past 15s cooldown and bump server version -> background sync detects network update
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Date.now() + 20_000));
+    serverVersions.products = 6;
+
+    await executePosCatalogSync({
+      options: { background: true },
+      isSyncingRef,
+      onProducts: (next) => {
+        productsState = next;
+      },
+      onToast: (message, type) => toastCalls.push({ message, type }),
+    });
+
+    expect(productsState[0].sell_price).toBe(6500);
+    expect(activeCart[0].qty).toBe(2);
+    expect(activeCart[0].price).toBe(6000);
+    expect(toastCalls).toEqual([
+      {
+        message: 'Katalog produk diperbarui otomatis (v6)',
+        type: 'info',
+      },
+    ]);
+
+    // Manual Refresh Katalog triggers forceRefresh + success toast
+    await executePosCatalogSync({
+      options: { forceRefresh: true, showFeedback: true },
+      isSyncingRef,
+      onProducts: (next) => {
+        productsState = next;
+      },
+      onToast: (message, type) => toastCalls.push({ message, type }),
+    });
+    expect(toastCalls[1]).toEqual({
+      message: 'Katalog disinkronkan (1 produk aktif).',
+      type: 'success',
+    });
+
+    // Verify registerPosCatalogAutoSync visibility, focus, 120s interval & cleanup
+    const docListeners = new Map<string, EventListener>();
+    const winListeners = new Map<string, EventListener>();
+    const fakeDoc = {
+      visibilityState: 'hidden' as DocumentVisibilityState,
+      addEventListener: vi.fn((ev: string, fn: EventListenerOrEventListenerObject) => {
+        docListeners.set(ev, fn as EventListener);
+      }),
+      removeEventListener: vi.fn((ev: string) => {
+        docListeners.delete(ev);
+      }),
+    };
+    const fakeWin = {
+      addEventListener: vi.fn((ev: string, fn: EventListenerOrEventListenerObject) => {
+        winListeners.set(ev, fn as EventListener);
+      }),
+      removeEventListener: vi.fn((ev: string) => {
+        winListeners.delete(ev);
+      }),
+      setInterval: vi.fn((fn: TimerHandler, ms?: number) =>
+        globalThis.setInterval(fn, ms)
+      ) as unknown as Window['setInterval'],
+      clearInterval: vi.fn((id?: number) =>
+        globalThis.clearInterval(id)
+      ) as unknown as Window['clearInterval'],
+    };
+
+    const syncTriggerSpy = vi.fn();
+    const cleanup = registerPosCatalogAutoSync(syncTriggerSpy, {
+      doc: fakeDoc,
+      win: fakeWin,
+    });
+
+    docListeners.get('visibilitychange')?.({} as Event);
+    winListeners.get('focus')?.({} as Event);
+    vi.advanceTimersByTime(POS_CATALOG_AUTO_SYNC_INTERVAL_MS);
+    expect(syncTriggerSpy).not.toHaveBeenCalled();
+
+    fakeDoc.visibilityState = 'visible';
+    docListeners.get('visibilitychange')?.({} as Event);
+    winListeners.get('focus')?.({} as Event);
+    vi.advanceTimersByTime(POS_CATALOG_AUTO_SYNC_INTERVAL_MS);
+    expect(syncTriggerSpy).toHaveBeenCalledTimes(3);
+
+    cleanup();
+    expect(fakeDoc.removeEventListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+    expect(fakeWin.removeEventListener).toHaveBeenCalledWith('focus', expect.any(Function));
+    expect(fakeWin.clearInterval).toHaveBeenCalledTimes(1);
   });
 });
