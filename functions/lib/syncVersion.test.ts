@@ -1,0 +1,148 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import {
+  ALLOWED_SYNC_TABLES,
+  bumpSyncVersion,
+  bumpSyncVersionStmt,
+  isAllowedSyncTable,
+  parseSyncTablesParam,
+  type SyncMasterTable,
+} from './syncVersion';
+
+interface RecordedStatement {
+  sql: string;
+  bindings: unknown[];
+}
+
+function makeMockDb(options?: { rejectRun?: boolean; throwPrepare?: boolean }) {
+  const executed: RecordedStatement[] = [];
+  let runCalls = 0;
+
+  const db = {
+    prepare(sql: string) {
+      if (options?.throwPrepare) {
+        throw new Error('no such table: sync_versions');
+      }
+      return {
+        bind(...bindings: unknown[]) {
+          const stmt = {
+            sql,
+            bindings,
+            async run() {
+              runCalls += 1;
+              executed.push({ sql, bindings });
+              if (options?.rejectRun) {
+                throw new Error('D1_ERROR: no such table: sync_versions');
+              }
+              return { success: true, meta: { changes: 1 } };
+            },
+          };
+          return stmt;
+        },
+      };
+    },
+    executed,
+    getRunCalls: () => runCalls,
+  };
+
+  return db;
+}
+
+describe('functions/lib/syncVersion', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('exposes the 3 allowed master tables and validates them strictly', () => {
+    expect(ALLOWED_SYNC_TABLES).toEqual(['anggota', 'deposit_types', 'loan_types']);
+
+    expect(isAllowedSyncTable('anggota')).toBe(true);
+    expect(isAllowedSyncTable('deposit_types')).toBe(true);
+    expect(isAllowedSyncTable('loan_types')).toBe(true);
+
+    expect(isAllowedSyncTable('users')).toBe(false);
+    expect(isAllowedSyncTable('anggota ')).toBe(false);
+    expect(isAllowedSyncTable('')).toBe(false);
+    expect(isAllowedSyncTable('toString')).toBe(false);
+  });
+
+  it('parseSyncTablesParam defaults to all tables when null or blank', () => {
+    expect(parseSyncTablesParam(null)).toEqual({
+      tables: ['anggota', 'deposit_types', 'loan_types'],
+      hadExplicitInput: false,
+    });
+    expect(parseSyncTablesParam('')).toEqual({
+      tables: ['anggota', 'deposit_types', 'loan_types'],
+      hadExplicitInput: false,
+    });
+    expect(parseSyncTablesParam('   ')).toEqual({
+      tables: ['anggota', 'deposit_types', 'loan_types'],
+      hadExplicitInput: false,
+    });
+  });
+
+  it('parseSyncTablesParam trims, filters unknown tables, and deduplicates preserving order', () => {
+    expect(
+      parseSyncTablesParam(' loan_types , users , deposit_types , loan_types , anggota ')
+    ).toEqual({
+      tables: ['loan_types', 'deposit_types', 'anggota'],
+      hadExplicitInput: true,
+    });
+
+    expect(parseSyncTablesParam('users,loans')).toEqual({
+      tables: [],
+      hadExplicitInput: true,
+    });
+
+    expect(parseSyncTablesParam(', ,')).toEqual({
+      tables: [],
+      hadExplicitInput: true,
+    });
+  });
+
+  it('bumpSyncVersionStmt uses ON CONFLICT(table_name) DO UPDATE without INSERT OR REPLACE or audit_logs', async () => {
+    const db = makeMockDb();
+    const stmt = bumpSyncVersionStmt(db as unknown as D1Database, 'deposit_types');
+
+    await stmt.run();
+
+    expect(db.executed).toHaveLength(1);
+    const [{ sql, bindings }] = db.executed;
+    expect(sql).toContain('INSERT INTO sync_versions');
+    expect(sql).toContain('ON CONFLICT(table_name) DO UPDATE SET');
+    expect(sql).toContain('version = sync_versions.version + 1');
+    expect(sql).toContain("updated_at = datetime('now')");
+    expect(sql).not.toContain('INSERT OR REPLACE');
+    expect(sql).not.toContain('audit_logs');
+    expect(bindings).toEqual(['deposit_types']);
+  });
+
+  it('bumpSyncVersionStmt rejects non-whitelisted tables at runtime', () => {
+    const db = makeMockDb();
+    expect(() =>
+      bumpSyncVersionStmt(db as unknown as D1Database, 'users' as SyncMasterTable)
+    ).toThrow();
+  });
+
+  it('bumpSyncVersion executes .run() once and handles rejections without throwing', async () => {
+    const okDb = makeMockDb();
+    await expect(
+      bumpSyncVersion(okDb as unknown as D1Database, 'anggota')
+    ).resolves.toBeUndefined();
+    expect(okDb.getRunCalls()).toBe(1);
+    expect(okDb.executed[0]?.bindings).toEqual(['anggota']);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const failingRunDb = makeMockDb({ rejectRun: true });
+    await expect(
+      bumpSyncVersion(failingRunDb as unknown as D1Database, 'loan_types')
+    ).resolves.toBeUndefined();
+    expect(failingRunDb.getRunCalls()).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    const throwingPrepareDb = makeMockDb({ throwPrepare: true });
+    await expect(
+      bumpSyncVersion(throwingPrepareDb as unknown as D1Database, 'anggota')
+    ).resolves.toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+  });
+});
