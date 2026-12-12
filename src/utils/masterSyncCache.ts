@@ -4,8 +4,9 @@ export const MASTER_SYNC_DB_NAME = 'siskop_master_cache_v1';
 export const MASTER_SYNC_DB_VERSION = 1;
 export const MASTER_SYNC_STORE_NAME = 'master_tables';
 export const VERSION_CHECK_COOLDOWN_MS = 15_000;
+export const LEGACY_POS_CATALOG_CACHE_KEY = 'siskop_pos_catalog_cache_v1';
 
-export type SyncMasterTable = 'anggota' | 'deposit_types' | 'loan_types';
+export type SyncMasterTable = 'anggota' | 'deposit_types' | 'loan_types' | 'products';
 
 export interface SyncVersionsResponse {
   versions: Record<string, number>;
@@ -55,6 +56,16 @@ function isValidSyncVersion(value: unknown): value is number {
 
 function normalizeRequestedTables(tables: SyncMasterTable[]): SyncMasterTable[] {
   return Array.from(new Set(tables)).sort();
+}
+
+function cleanupLegacyPosCatalogCache(): void {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') {
+      localStorage.removeItem(LEGACY_POS_CATALOG_CACHE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted/SSR contexts
+  }
 }
 
 function openMasterSyncDatabase(): Promise<IDBDatabase | null> {
@@ -443,6 +454,10 @@ export async function getCachedMasterIfFresh<T>(
 export async function loadSyncedMasterData<T>(
   options: LoadSyncedMasterOptions<T>
 ): Promise<SyncedMasterLoadResult<T>> {
+  if (options.tableName === 'products') {
+    cleanupLegacyPosCatalogCache();
+  }
+
   const prefetchedVersion = options.prefetchedVersions?.versions?.[options.tableName];
   const hasPrefetchedVersion = isValidSyncVersion(prefetchedVersion);
 
@@ -505,9 +520,53 @@ export async function loadSyncedMasterData<T>(
 }
 
 /**
+ * Patches an existing cached master table entry in place (IndexedDB + memory fallback)
+ * without triggering a network fetch. Returns `null` if no cached entry exists yet.
+ */
+export async function patchCachedMasterData<T>(
+  tableName: SyncMasterTable,
+  updater: (currentData: T) => T,
+  overrideVersion?: number
+): Promise<SyncedMasterLoadResult<T> | null> {
+  const existing = await readCacheEntry<T>(tableName);
+  if (!existing || existing.data === undefined) {
+    return null;
+  }
+
+  const nextData = updater(existing.data);
+  const nextVersion =
+    isValidSyncVersion(overrideVersion) && (overrideVersion > 0 || existing.version === 0)
+      ? overrideVersion
+      : existing.version;
+  const syncedAt = new Date().toISOString();
+
+  await writeCacheEntry({
+    tableName,
+    version: nextVersion,
+    data: nextData,
+    syncedAt,
+  });
+
+  if (isValidSyncVersion(overrideVersion) && overrideVersion > 0) {
+    markMasterVersionChecked(tableName);
+  }
+
+  return {
+    data: nextData,
+    version: nextVersion,
+    source: 'cache',
+    syncedAt,
+  };
+}
+
+/**
  * Removes a single master table entry from both in-memory fallback and IndexedDB.
  */
 export async function invalidateMasterCache(tableName: SyncMasterTable): Promise<void> {
+  if (tableName === 'products') {
+    cleanupLegacyPosCatalogCache();
+  }
+
   memoryFallbackCache.delete(tableName);
   failedIdbTables.delete(tableName);
   lastVersionCheckedAt.delete(tableName);
@@ -523,6 +582,7 @@ export async function invalidateMasterCache(tableName: SyncMasterTable): Promise
  * Purges all cached master tables (PII protection on logout, session expiry, or account switch).
  */
 export async function clearAllMasterSyncCache(): Promise<void> {
+  cleanupLegacyPosCatalogCache();
   memoryFallbackCache.clear();
   failedIdbTables.clear();
   inFlightVersionRequests.clear();

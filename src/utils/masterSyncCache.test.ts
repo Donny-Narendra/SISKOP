@@ -6,11 +6,13 @@ import {
   getCachedMasterWithinCooldown,
   getServerSyncVersions,
   invalidateMasterCache,
+  LEGACY_POS_CATALOG_CACHE_KEY,
   loadSyncedMasterData,
   markMasterVersionChecked,
   MASTER_SYNC_DB_NAME,
   MASTER_SYNC_DB_VERSION,
   MASTER_SYNC_STORE_NAME,
+  patchCachedMasterData,
   VERSION_CHECK_COOLDOWN_MS,
 } from './masterSyncCache';
 
@@ -706,6 +708,335 @@ describe('masterSyncCache', () => {
       });
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("'products' sync, patchCachedMasterData, and legacy localStorage cleanup", () => {
+    it("supports cold/warm sync for 'products' both solo and combined with 'anggota'", async () => {
+      let nowMs = 1_700_001_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const mockIdb = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('anggota%2Cproducts')) {
+          return makeJsonResponse({
+            versions: { anggota: 2, products: 4 },
+            updatedAt: {
+              anggota: '2026-12-12T00:00:00Z',
+              products: '2026-12-12T00:05:00Z',
+            },
+          });
+        }
+        return makeJsonResponse({
+          versions: { products: 4 },
+          updatedAt: { products: '2026-12-12T00:05:00Z' },
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const combined = await getServerSyncVersions(['products', 'anggota']);
+      expect(combined?.versions).toEqual({ anggota: 2, products: 4 });
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/sync/versions?tables=anggota%2Cproducts',
+        expect.objectContaining({
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+        })
+      );
+
+      const productsV4 = [{ id: 'p1', sku: 'SKU-1', stock: 12 }];
+      const fetcher = vi.fn().mockResolvedValue(productsV4);
+
+      const cold = await loadSyncedMasterData({
+        tableName: 'products',
+        fetcher,
+        prefetchedVersions: combined,
+      });
+      expect(cold).toMatchObject({
+        data: productsV4,
+        version: 4,
+        source: 'network',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockIdb.backingStore.get('products')).toMatchObject({
+        tableName: 'products',
+        version: 4,
+        data: productsV4,
+      });
+
+      // Warm solo hit within cooldown -> 0 network version calls, 0 fetcher calls
+      const warmCooldown = await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(warmCooldown).toMatchObject({
+        data: productsV4,
+        version: 4,
+        source: 'cache',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Solo check after cooldown -> hits /api/sync/versions?tables=products, still 0 fetcher calls
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const warmAfterCooldown = await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(warmAfterCooldown).toMatchObject({
+        data: productsV4,
+        version: 4,
+        source: 'cache',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        '/api/sync/versions?tables=products',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('patchCachedMasterData preserves version and cooldown when overrideVersion is omitted or 0 (IDB + memory fallback)', async () => {
+      let nowMs = 1_700_002_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const mockIdb = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({ versions: { products: 3 }, updatedAt: {} })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const initialProducts = [
+        { id: 'p1', stock: 10 },
+        { id: 'p2', stock: 5 },
+      ];
+      const fetcher = vi.fn().mockResolvedValue(initialProducts);
+
+      await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Advance 14s (still within 15s cooldown from initial load)
+      nowMs += VERSION_CHECK_COOLDOWN_MS - 1_000;
+      fetchMock.mockClear();
+
+      // Patch locally without overrideVersion (e.g., POS checkout stock deduction)
+      const patched = await patchCachedMasterData<typeof initialProducts>('products', (items) =>
+        items.map((item) => (item.id === 'p1' ? { ...item, stock: item.stock - 2 } : item))
+      );
+
+      expect(patched).toMatchObject({
+        data: [
+          { id: 'p1', stock: 8 },
+          { id: 'p2', stock: 5 },
+        ],
+        version: 3,
+        source: 'cache',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mockIdb.backingStore.get('products')).toMatchObject({
+        tableName: 'products',
+        version: 3,
+        data: [
+          { id: 'p1', stock: 8 },
+          { id: 'p2', stock: 5 },
+        ],
+      });
+
+      // Passing overrideVersion=0 (fail-open) must also preserve existing valid version > 0
+      const patchedWithZero = await patchCachedMasterData<typeof initialProducts>(
+        'products',
+        (items) => items.map((item) => (item.id === 'p2' ? { ...item, stock: 4 } : item)),
+        0
+      );
+      expect(patchedWithZero?.version).toBe(3);
+
+      // Advance 1,001ms -> 15,001ms since initial check, only 1,001ms since patch.
+      // Because local patch did not refresh cooldown, version check runs now!
+      nowMs += 1_001;
+      const loaded = await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(loaded).toMatchObject({
+        data: [
+          { id: 'p1', stock: 8 },
+          { id: 'p2', stock: 4 },
+        ],
+        version: 3,
+        source: 'cache',
+      });
+
+      // Also verify memory-only fallback path (e.g., IDB open blocked / QuotaExceeded)
+      await clearAllMasterSyncCache();
+      const brokenIdb = createMockIndexedDB({ failOnOpen: true });
+      vi.stubGlobal('indexedDB', brokenIdb.idbFactory);
+      const memFetcher = vi.fn().mockResolvedValue([{ id: 'pm1', stock: 7 }]);
+      await loadSyncedMasterData({ tableName: 'products', fetcher: memFetcher });
+
+      const memPatched = await patchCachedMasterData<Array<{ id: string; stock: number }>>(
+        'products',
+        (items) => items.map((item) => ({ ...item, stock: item.stock - 3 }))
+      );
+      expect(memPatched).toMatchObject({
+        data: [{ id: 'pm1', stock: 4 }],
+        version: 3,
+        source: 'cache',
+      });
+
+      const memFresh = await getCachedMasterIfFresh<Array<{ id: string; stock: number }>>(
+        'products',
+        3
+      );
+      expect(memFresh).toMatchObject({
+        data: [{ id: 'pm1', stock: 4 }],
+        version: 3,
+        source: 'cache',
+      });
+    });
+
+    it('patchCachedMasterData updates version and refreshes cooldown when overrideVersion > 0', async () => {
+      let nowMs = 1_700_003_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const mockIdb = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(makeJsonResponse({ versions: { products: 4 }, updatedAt: {} }))
+        .mockResolvedValueOnce(makeJsonResponse({ versions: { products: 5 }, updatedAt: {} }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fetcher = vi.fn().mockResolvedValue([{ id: 'p1', stock: 10 }]);
+      await loadSyncedMasterData({ tableName: 'products', fetcher });
+
+      // Cooldown expires
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      fetchMock.mockClear();
+      fetcher.mockClear();
+
+      // QuickAddProductModal passes server-confirmed sync_version = 5
+      const patched = await patchCachedMasterData<Array<{ id: string; stock: number }>>(
+        'products',
+        (items) => [{ id: 'p2', stock: 25 }, ...items],
+        5
+      );
+      expect(patched).toMatchObject({
+        data: [
+          { id: 'p2', stock: 25 },
+          { id: 'p1', stock: 10 },
+        ],
+        version: 5,
+        source: 'cache',
+      });
+      expect(mockIdb.backingStore.get('products')).toMatchObject({
+        tableName: 'products',
+        version: 5,
+      });
+
+      // Subsequent load within cooldown sees version 5 from cache with 0 network & 0 fetcher calls
+      nowMs += 2_000;
+      const hitWithinCooldown = await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(hitWithinCooldown).toMatchObject({
+        data: [
+          { id: 'p2', stock: 25 },
+          { id: 'p1', stock: 10 },
+        ],
+        version: 5,
+        source: 'cache',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+
+      // After cooldown expires and server reports v5, still 0 fetcher calls
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const hitAfterCooldown = await loadSyncedMasterData({ tableName: 'products', fetcher });
+      expect(hitAfterCooldown).toMatchObject({
+        data: [
+          { id: 'p2', stock: 25 },
+          { id: 'p1', stock: 10 },
+        ],
+        version: 5,
+        source: 'cache',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('patchCachedMasterData returns null cleanly without writing partial data when cache is absent', async () => {
+      const mockIdb = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', mockIdb.idbFactory);
+
+      const updater = vi.fn((items: Array<{ id: string }>) => items);
+      const result = await patchCachedMasterData('products', updater);
+
+      expect(result).toBeNull();
+      expect(updater).not.toHaveBeenCalled();
+      expect(mockIdb.spies.put).not.toHaveBeenCalled();
+      expect(mockIdb.backingStore.has('products')).toBe(false);
+    });
+
+    it("cleans up legacy localStorage 'siskop_pos_catalog_cache_v1' on products init, invalidateMasterCache('products'), and clearAllMasterSyncCache", async () => {
+      const removeItem = vi.fn();
+      vi.stubGlobal('localStorage', { removeItem });
+      vi.stubGlobal(
+        'fetch',
+        mockFetchJson({
+          versions: { anggota: 1, products: 1 },
+          updatedAt: {},
+        })
+      );
+
+      expect(LEGACY_POS_CATALOG_CACHE_KEY).toBe('siskop_pos_catalog_cache_v1');
+
+      // Non-products load does NOT remove legacy POS catalog key
+      await loadSyncedMasterData({
+        tableName: 'anggota',
+        fetcher: vi.fn().mockResolvedValue(['A1']),
+      });
+      expect(removeItem).not.toHaveBeenCalled();
+
+      // 1. Products cache initialization removes legacy key
+      await loadSyncedMasterData({
+        tableName: 'products',
+        fetcher: vi.fn().mockResolvedValue(['P1']),
+      });
+      expect(removeItem).toHaveBeenCalledTimes(1);
+      expect(removeItem).toHaveBeenLastCalledWith('siskop_pos_catalog_cache_v1');
+
+      // Invalidate non-products does NOT remove legacy key
+      await invalidateMasterCache('anggota');
+      expect(removeItem).toHaveBeenCalledTimes(1);
+
+      // 2. invalidateMasterCache('products') removes legacy key
+      await invalidateMasterCache('products');
+      expect(removeItem).toHaveBeenCalledTimes(2);
+      expect(removeItem).toHaveBeenLastCalledWith('siskop_pos_catalog_cache_v1');
+
+      // 3. clearAllMasterSyncCache() removes legacy key
+      await clearAllMasterSyncCache();
+      expect(removeItem).toHaveBeenCalledTimes(3);
+      expect(removeItem).toHaveBeenLastCalledWith('siskop_pos_catalog_cache_v1');
+    });
+
+    it('safely ignores errors if localStorage.removeItem throws during legacy cleanup', async () => {
+      const removeItem = vi.fn(() => {
+        throw new Error('SecurityError: storage disabled');
+      });
+      vi.stubGlobal('localStorage', { removeItem });
+      vi.stubGlobal('fetch', mockFetchJson({ versions: { products: 1 }, updatedAt: {} }));
+
+      await expect(
+        loadSyncedMasterData({
+          tableName: 'products',
+          fetcher: vi.fn().mockResolvedValue(['P1']),
+        })
+      ).resolves.toMatchObject({ data: ['P1'], version: 1 });
+      await expect(invalidateMasterCache('products')).resolves.toBeUndefined();
+      await expect(clearAllMasterSyncCache()).resolves.toBeUndefined();
+
+      expect(removeItem).toHaveBeenCalledTimes(3);
+      expect(removeItem).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
     });
   });
 });
