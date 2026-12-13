@@ -1,4 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { parseDepositSummaryJson } from '../shared/engines/depositSummaryEngine';
 import { matchDepositType, parseCutoffDateInfo, resolveCutoffDateInfo } from './complianceService';
 import { ensureMandatoryDepositsAndEnroll } from './depositManagementService';
 import { getInitialLoansCutOffDate, parseLoanCutoffDateInfo } from './loanMatrixService';
@@ -367,10 +369,10 @@ export async function calculateMemberCumulativeBills(
     console.warn('ensureMandatoryDepositsAndEnroll warning:', err);
   }
 
-  // 2. Fetch deposits (types, member accounts, transactions), rate tiers, active loans in parallel from D1
+  // 2. Fetch realtime member deposits (?realtime=1), rate tiers, active loans in parallel from D1
   const [depositsRes, rateTiers, activePokokRate, memberLebaranRates, loansRes] = await Promise.all([
     apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>(
-      `/api/deposits?view=all&member_id=${encodeURIComponent(memberRecord.id)}`,
+      `/api/deposits?view=all&member_id=${encodeURIComponent(memberRecord.id)}&realtime=1`,
       { method: 'GET' }
     ),
     getRateTiers(undefined, false),
@@ -444,11 +446,32 @@ export async function calculateMemberCumulativeBills(
   const pokokType = matchDepositType(depositTypes, ['POKOK'], ['pokok']);
   if (pokokType) {
     const account = accountByTypeId.get(pokokType.id);
+    const pokokMonthlySummary = parseDepositSummaryJson(
+      account?.monthly_summary ?? account?.monthly_summary_json
+    );
+    const hasPokokMonthly = Object.keys(pokokMonthlySummary).length > 0;
     const txs = account ? txsByAccountId.get(account.id) || [] : [];
-    const netPokokPaid = txs.reduce((sum: number, tx: any) => {
-      const amt = Number(tx.amount || 0);
-      return tx.transaction_type === 'withdrawal' ? sum - amt : sum + amt;
-    }, 0);
+    const hasEngine2Pokok =
+      hasPokokMonthly ||
+      Number(account?.total_in_all_time || 0) > 0 ||
+      (txs.length === 0 && Number(account?.balance || 0) > 0);
+    const netPokokPaid = hasEngine2Pokok
+      ? Math.max(
+          0,
+          Number(
+            account?.balance ??
+              (Number(account?.total_in_all_time || 0) -
+                Number(account?.total_out_all_time || 0))
+          ),
+          Object.values(pokokMonthlySummary).reduce(
+            (sum, b) => sum + Number(b.in || 0) - Number(b.out || 0),
+            0
+          )
+        )
+      : txs.reduce((sum: number, tx: any) => {
+          const amt = Number(tx.amount || 0);
+          return tx.transaction_type === 'withdrawal' ? sum - amt : sum + amt;
+        }, 0);
 
     const resolvedPokok = getRateForPeriod('POKOK', selectedYear, selectedMonth);
     const targetPokok =
@@ -518,23 +541,39 @@ export async function calculateMemberCumulativeBills(
     const canonicalCode = getCanonicalDepositCode(dt);
     // Skip purely voluntary savings with no tariff configured
     const account = accountByTypeId.get(dt.id);
+    const monthlySummary = parseDepositSummaryJson(
+      account?.monthly_summary ?? account?.monthly_summary_json
+    );
+    const hasMonthlySummary = Object.keys(monthlySummary).length > 0;
     const txs = account ? txsByAccountId.get(account.id) || [] : [];
 
     const paidByPeriod = new Map<string, number>();
     const matrixSettledPeriods = new Set<string>();
-    for (const tx of txs) {
-      if (!isRoutineMonthlyDepositTx(tx)) continue;
-      const txYear = Number(tx.for_year ?? tx.period_year);
-      const txMonth = Number(tx.for_month ?? tx.period_month);
-      const key = `${txYear}-${txMonth}`;
-      paidByPeriod.set(key, (paidByPeriod.get(key) || 0) + Number(tx.amount || 0));
-      const desc = String(tx.description || '').toLowerCase();
-      if (
-        desc.includes('buku besar') ||
-        desc.includes('setoran rutin') ||
-        desc.includes('matriks')
-      ) {
-        matrixSettledPeriods.add(key);
+    if (hasMonthlySummary) {
+      for (const [pKey, bucket] of Object.entries(monthlySummary)) {
+        const mMatch = pKey.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+        if (!mMatch) continue;
+        const key = `${Number(mMatch[1])}-${Number(mMatch[2])}`;
+        paidByPeriod.set(key, (paidByPeriod.get(key) || 0) + Math.max(0, Number(bucket.in || 0)));
+        if (bucket.paid) {
+          matrixSettledPeriods.add(key);
+        }
+      }
+    } else {
+      for (const tx of txs) {
+        if (!isRoutineMonthlyDepositTx(tx)) continue;
+        const txYear = Number(tx.for_year ?? tx.period_year);
+        const txMonth = Number(tx.for_month ?? tx.period_month);
+        const key = `${txYear}-${txMonth}`;
+        paidByPeriod.set(key, (paidByPeriod.get(key) || 0) + Number(tx.amount || 0));
+        const desc = String(tx.description || '').toLowerCase();
+        if (
+          desc.includes('buku besar') ||
+          desc.includes('setoran rutin') ||
+          desc.includes('matriks')
+        ) {
+          matrixSettledPeriods.add(key);
+        }
       }
     }
 
@@ -562,7 +601,8 @@ export async function calculateMemberCumulativeBills(
 
       const periodKey = `${year}-${month}`;
       const paid = paidByPeriod.get(periodKey) || 0;
-      const isMatrixSettled = paid > 0 && matrixSettledPeriods.has(periodKey);
+      const isMatrixSettled =
+        (paid > 0 || hasMonthlySummary) && matrixSettledPeriods.has(periodKey);
       const remaining = isMatrixSettled ? 0 : Math.max(0, rate - paid);
       if (remaining > 0) {
         const isArrears = p < selectedPeriodIndex;
@@ -1034,12 +1074,13 @@ export async function processMemberPayment(
     }
   }
 
-  // 2. Persist savings atomically via POST /api/deposits/transactions (also updates balance & cash_flow)
+  // 2. Persist savings atomically via POST /api/deposits/transactions (also updates Engine 2 JSON & cash_flow)
   if (depositBatchItems.length > 0) {
     await apiFetch('/api/deposits/transactions', {
       method: 'POST',
       body: JSON.stringify({ items: depositBatchItems }),
     });
+    await invalidateMasterCache('member_deposits');
   }
 
   // 3. Persist loan repayments atomically via POST /api/loans/repayments (also updates schedules, loan, & cash_flow)

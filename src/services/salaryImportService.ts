@@ -2,6 +2,11 @@ import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
 import { invalidateMasterCache } from '../utils/masterSyncCache';
 import {
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+} from './depositManagementService';
+import {
   matchesSatkerFilter,
   getSatkerFileSlug,
   SATKER_ALL,
@@ -816,7 +821,8 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     .sort((a, b) => String(a.nama || '').localeCompare(String(b.nama || ''), 'id-ID'));
 
   const [
-    depositTypes,
+    syncedDepositTypes,
+    syncedMemberDeposits,
     rateTiers,
     memberLebaranRates,
     periodDepositTxs,
@@ -824,9 +830,8 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     storeCreditRes,
     activeFailedDebits,
   ] = await Promise.all([
-    apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' })
-      .then((r) => (Array.isArray(r?.types) ? r.types : []))
-      .catch(() => []),
+    getDepositTypes().catch(() => [] as any[]),
+    getSyncedMemberDeposits().catch(() => [] as any[]),
     getRateTiers(undefined, false).catch(() => []),
     getMemberLebaranRates().catch(() => []),
     apiFetch<{ transactions?: any[] }>(
@@ -851,6 +856,13 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       .catch(() => []),
   ]);
 
+  let depositTypes = Array.isArray(syncedDepositTypes) ? syncedDepositTypes : [];
+  if (depositTypes.length === 0) {
+    depositTypes = await apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' })
+      .then((r) => (Array.isArray(r?.types) ? r.types : []))
+      .catch(() => []);
+  }
+
   const unpaidStoreCreditSchedules = (storeCreditRes?.schedules || []).filter(
     (s: any) =>
       Number(s?.due_year) === year &&
@@ -868,13 +880,49 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     ['unpaid', 'partial'].includes(String(s?.status || '').toLowerCase())
   );
 
-  // 1. Paid savings for (year, month) per member & deposit code
+  // 1. Paid savings for (year, month) per member & deposit code (Engine 2 monthly_summary_json + archive fallback)
   const typeCodeById = new Map<string, string>();
   for (const dt of depositTypes) {
     typeCodeById.set(dt.id, normalizeDepositTypeCode(dt.code || dt.name));
   }
   const rateResolver = buildSavingsRateResolver(rateTiers, depositTypes, memberLebaranRates);
   const paidSavingsMap = new Map<string, { wajib: number; belanja: number; lebaran: number }>();
+  const settledSavingsMap = new Map<string, { wajib: boolean; belanja: boolean; lebaran: boolean }>();
+  const engine2MemberTypeSet = new Set<string>();
+  const targetPeriodKey = `${year}-${String(month).padStart(2, '0')}`;
+
+  for (const acc of syncedMemberDeposits || []) {
+    const mId = acc?.member_id;
+    const tCode =
+      typeCodeById.get(acc?.deposit_type_id) ||
+      normalizeDepositTypeCode(acc?.deposit_type_code || acc?.deposit_types?.code || '');
+    if (!mId || !tCode) continue;
+
+    const monthlySummary = parseMonthlySummary(acc?.monthly_summary ?? acc?.monthly_summary_json);
+    const hasEngine2 =
+      Object.keys(monthlySummary).length > 0 || Number(acc?.total_in_all_time || 0) > 0;
+    if (!hasEngine2) continue;
+
+    engine2MemberTypeSet.add(`${mId}::${tCode}`);
+    const bucket = monthlySummary[targetPeriodKey];
+    if (!bucket) continue;
+
+    const curPaid = paidSavingsMap.get(mId) || { wajib: 0, belanja: 0, lebaran: 0 };
+    const curSettled = settledSavingsMap.get(mId) || { wajib: false, belanja: false, lebaran: false };
+    const amt = Math.max(0, Number(bucket.in || 0));
+    if (tCode === 'WAJIB') {
+      curPaid.wajib += amt;
+      if (bucket.paid) curSettled.wajib = true;
+    } else if (tCode === 'BELANJA') {
+      curPaid.belanja += amt;
+      if (bucket.paid) curSettled.belanja = true;
+    } else if (tCode === 'LEBARAN') {
+      curPaid.lebaran += amt;
+      if (bucket.paid) curSettled.lebaran = true;
+    }
+    paidSavingsMap.set(mId, curPaid);
+    settledSavingsMap.set(mId, curSettled);
+  }
 
   for (const tx of periodDepositTxs) {
     if (String(tx?.transaction_type || '').toLowerCase() !== 'deposit') continue;
@@ -882,6 +930,7 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     const mId = tx?.member_id ?? md?.member_id;
     const tCode = typeCodeById.get(tx?.deposit_type_id ?? md?.deposit_type_id);
     if (!mId || !tCode) continue;
+    if (engine2MemberTypeSet.has(`${mId}::${tCode}`)) continue;
     const cur = paidSavingsMap.get(mId) || { wajib: 0, belanja: 0, lebaran: 0 };
     const amt = Number(tx.amount || 0);
     if (tCode === 'WAJIB') cur.wajib += amt;
@@ -1027,16 +1076,20 @@ export async function exportPayrollBillingBySatkerExcel(params: {
   targetMembers.forEach((m, idx) => {
     const isSuspended = String(m.membership_status || '').toUpperCase() === 'SUSPENDED';
     const paid = paidSavingsMap.get(m.id) || { wajib: 0, belanja: 0, lebaran: 0 };
+    const settled = settledSavingsMap.get(m.id) || { wajib: false, belanja: false, lebaran: false };
 
-    const dueW = isSuspended
-      ? 0
-      : Math.max(0, rateResolver.getRateForPeriod('WAJIB', year, month) - paid.wajib);
-    const dueB = isSuspended
-      ? 0
-      : Math.max(0, rateResolver.getRateForPeriod('BELANJA', year, month) - paid.belanja);
-    const dueL = isSuspended
-      ? 0
-      : Math.max(0, rateResolver.resolveMemberRate(m.id, 'LEBARAN', year, month) - paid.lebaran);
+    const dueW =
+      isSuspended || settled.wajib
+        ? 0
+        : Math.max(0, rateResolver.getRateForPeriod('WAJIB', year, month) - paid.wajib);
+    const dueB =
+      isSuspended || settled.belanja
+        ? 0
+        : Math.max(0, rateResolver.getRateForPeriod('BELANJA', year, month) - paid.belanja);
+    const dueL =
+      isSuspended || settled.lebaran
+        ? 0
+        : Math.max(0, rateResolver.resolveMemberRate(m.id, 'LEBARAN', year, month) - paid.lebaran);
 
     const dueLoan = loanDueByMember.get(m.id) || 0;
     const dueBon = bonDueByMember.get(m.id) || 0;

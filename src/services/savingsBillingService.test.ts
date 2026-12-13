@@ -7,6 +7,7 @@ import {
 } from './savingsBillingService';
 import { clearTierCache } from './savingsRateService';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -836,5 +837,96 @@ describe('savingsBillingService — Aggregate Arrears & Billing', () => {
     );
     expect(wajibRow!.unpaidMonthsCount).toBe(11);
     expect(wajibRow!.unpaidMonthsSummary).toBe('Jan-26 s/d Nov-26');
+  });
+
+  it('resolves Engine 2 monthly_summary_json and total_in_all_time via synced cache (keeping BELANJA paid: true at balance 0) and invalidates member_deposits on paySavingsBillArrears', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+    resetTables({
+      system_settings: [
+        { key: 'initial_savings_effective_date', value: '2026-10-01' },
+      ],
+      member_deposits: [
+        {
+          id: 'md-pokok-e2',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-pokok',
+          balance: 500000,
+          total_in_all_time: 500000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 500000, out: 0, end_bal: 500000, paid: true },
+          }),
+        },
+        {
+          id: 'md-wajib-e2',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-wajib',
+          balance: 200000,
+          total_in_all_time: 200000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 200000, out: 0, end_bal: 200000, paid: true },
+          }),
+        },
+        {
+          id: 'md-belanja-e2',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-belanja',
+          balance: 0,
+          total_in_all_time: 50000,
+          total_out_all_time: 50000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 25000, out: 25000, end_bal: 0, paid: true },
+            '2026-11': { in: 25000, out: 25000, end_bal: 0, paid: true },
+          }),
+        },
+        {
+          id: 'md-lebaran-e2',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-lebaran',
+          balance: 50000,
+          total_in_all_time: 50000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 50000, out: 0, end_bal: 50000, paid: true },
+          }),
+        },
+      ],
+      deposit_transactions: [],
+    });
+
+    const prevImpl = vi.mocked(apiFetch).getMockImplementation()!;
+    const calledUrls: string[] = [];
+    vi.mocked(apiFetch).mockImplementation(async (rawUrl: string, options?: RequestInit) => {
+      calledUrls.push(rawUrl);
+      if (rawUrl === '/api/deposits?view=accounts&scope=active') {
+        return { accounts: tables.member_deposits };
+      }
+      return prevImpl(rawUrl, options);
+    });
+
+    const dataset = await getAggregateSavingsBills(11, 2026);
+    expect(calledUrls.some((u) => u === '/api/deposits?view=all')).toBe(false);
+
+    const pokokRow = dataset.rows.find((r) => r.deposit_code === 'POKOK');
+    const belanjaRow = dataset.rows.find((r) => r.deposit_code === 'BELANJA');
+    const wajibRow = dataset.rows.find((r) => r.deposit_code === 'WAJIB');
+
+    expect(pokokRow?.status).toBe('LUNAS');
+    expect(belanjaRow?.status).toBe('LUNAS');
+    expect(wajibRow?.remainingArrears).toBe(200000);
+
+    const payRes = await paySavingsBillArrears({
+      bill: wajibRow!,
+      paymentAmount: 200000,
+      paymentMethod: 'tunai',
+      referenceNo: 'KS2611-0099',
+    });
+
+    expect(payRes.success).toBe(true);
+    const postTxCall = vi
+      .mocked(apiFetch)
+      .mock.calls.find(([u, o]) => u === '/api/deposits/transactions' && o?.method === 'POST');
+    const postBody = JSON.parse((postTxCall?.[1] as RequestInit).body as string);
+    expect(postBody.batch_ref).toBe('KS2611-0099');
+    expect(postBody.reference_no).toBe('KS2611-0099');
+    expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
   });
 });

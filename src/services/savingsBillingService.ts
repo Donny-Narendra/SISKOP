@@ -1,5 +1,12 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { CutoffDateInfo, parseCutoffDateInfo } from './complianceService';
+import {
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+  parseYearlySummary,
+} from './depositManagementService';
 import {
   getActivePokokTariff,
   getMemberLebaranRates,
@@ -290,16 +297,16 @@ export async function getAggregateSavingsBills(
 
   const [
     activeMembers,
-    depositRes,
+    syncedTypes,
+    syncedAccounts,
     rateTiers,
     memberLebaranRates,
     activePokokRate,
     cutoffSettingRes,
   ] = await Promise.all([
     fetchActiveMembersResilient(),
-    apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>('/api/deposits?view=all', {
-      method: 'GET',
-    }),
+    getDepositTypes().catch(() => [] as any[]),
+    getSyncedMemberDeposits().catch(() => [] as any[]),
     getRateTiers(undefined, false).catch(() => [] as SavingsRateTier[]),
     getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
     getActivePokokTariff().catch(() => 0),
@@ -309,11 +316,37 @@ export async function getAggregateSavingsBills(
     ).catch(() => null),
   ]);
 
-  const depositTypes = (Array.isArray(depositRes?.types) ? depositRes.types : []).filter(
-    (dt: any) => dt?.is_active !== false
-  );
-  const memberDeposits = Array.isArray(depositRes?.accounts) ? depositRes.accounts : [];
-  const allTransactions = Array.isArray(depositRes?.transactions) ? depositRes.transactions : [];
+  const hasAccountSummary = (md: any): boolean =>
+    Object.keys(parseMonthlySummary(md?.monthly_summary ?? md?.monthly_summary_json)).length > 0 ||
+    Object.keys(parseYearlySummary(md?.yearly_summary ?? md?.yearly_summary_json)).length > 0 ||
+    Number(md?.total_in_all_time || 0) > 0;
+
+  let rawDepositTypes: any[] = Array.isArray(syncedTypes) ? syncedTypes : [];
+  let memberDeposits: any[] = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+  let allTransactions: any[] = [];
+
+  if (
+    rawDepositTypes.length === 0 ||
+    memberDeposits.length === 0 ||
+    !memberDeposits.some(hasAccountSummary)
+  ) {
+    const depositRes = await apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>(
+      '/api/deposits?view=all',
+      { method: 'GET' }
+    );
+    if (rawDepositTypes.length === 0 && Array.isArray(depositRes?.types)) {
+      rawDepositTypes = depositRes.types;
+    }
+    const respAccounts = Array.isArray(depositRes?.accounts) ? depositRes.accounts : [];
+    if (memberDeposits.length === 0) {
+      memberDeposits = respAccounts;
+    } else if (!memberDeposits.some(hasAccountSummary) && respAccounts.some(hasAccountSummary)) {
+      memberDeposits = respAccounts;
+    }
+    allTransactions = Array.isArray(depositRes?.transactions) ? depositRes.transactions : [];
+  }
+
+  const depositTypes = rawDepositTypes.filter((dt: any) => dt?.is_active !== false);
 
   // Tentukan tanggal cut-off aktual selaras dengan /admin/compliance-matrix & /admin/setoran
   // Prioritas: system_settings (initial_savings_effective_date) -> transaksi Saldo Awal -> fallback 1 Januari tahun terpilih
@@ -341,11 +374,65 @@ export async function getAggregateSavingsBills(
     mdByMemberType.set(`${memberId}::${dtId}`, mdId);
   }
 
-  // Indeks mutasi setoran & pelacakan saldo awal / setoran matriks
+  // Indeks mutasi setoran & pelacakan saldo awal / setoran matriks dari Engine 2 JSON + arsip
   const pokokNetPaidByMemberType = new Map<string, number>();
   const paidByMemberTypePeriod = new Map<string, number>();
   const matrixSettledKeys = new Set<string>();
   const hasOpeningOrEarlyTxByMember = new Set<string>();
+  const engine2PairSet = new Set<string>();
+
+  for (const md of memberDeposits) {
+    if (!md?.member_id || !md?.deposit_type_id || !hasAccountSummary(md)) continue;
+    const memberId = String(md.member_id);
+    const dtId = String(md.deposit_type_id);
+    const pairKey = `${memberId}::${dtId}`;
+    engine2PairSet.add(pairKey);
+
+    const dt = dtById.get(dtId);
+    const canonicalCode = dt
+      ? getCanonicalDepositCode(dt)
+      : normalizeDepositTypeCode(md.deposit_type_code || md.deposit_types?.code || '');
+    const monthlySummary = parseMonthlySummary(md.monthly_summary ?? md.monthly_summary_json);
+
+    if (canonicalCode === 'POKOK') {
+      const summaryNet = Object.values(monthlySummary).reduce(
+        (sum, b) => sum + Number(b.in || 0) - Number(b.out || 0),
+        0
+      );
+      const netPokok = Math.max(
+        0,
+        Number(md.balance ?? 0),
+        Number(md.total_in_all_time ?? 0) - Number(md.total_out_all_time ?? 0),
+        summaryNet
+      );
+      pokokNetPaidByMemberType.set(pairKey, netPokok);
+      continue;
+    }
+
+    for (const [pKey, bucket] of Object.entries(monthlySummary)) {
+      const pMatch = pKey.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+      if (!pMatch) continue;
+      const fy = Number(pMatch[1]);
+      const fm = Number(pMatch[2]);
+      const isOpeningRef = Boolean(
+        bucket.refs?.some((r) => r.toUpperCase().startsWith('SALDO-AWAL'))
+      );
+
+      if (isOpeningRef || fy * 12 + fm <= resolvedCutoffIndex) {
+        hasOpeningOrEarlyTxByMember.add(memberId);
+      }
+      if (isOpeningRef) continue;
+
+      const periodKey = `${memberId}::${dtId}::${fy}-${fm}`;
+      paidByMemberTypePeriod.set(
+        periodKey,
+        (paidByMemberTypePeriod.get(periodKey) || 0) + Math.max(0, Number(bucket.in || 0))
+      );
+      if (bucket.paid) {
+        matrixSettledKeys.add(periodKey);
+      }
+    }
+  }
 
   for (const tx of allTransactions) {
     const mdInfo = tx?.member_deposit_id
@@ -356,6 +443,7 @@ export async function getAggregateSavingsBills(
     if (!mdInfo) continue;
 
     const { member_id: memberId, deposit_type_id: dtId } = mdInfo;
+    if (engine2PairSet.has(`${memberId}::${dtId}`)) continue;
     const dt = dtById.get(dtId);
     const canonicalCode = dt ? getCanonicalDepositCode(dt) : '';
     const amount = Number(tx?.amount || 0);
@@ -493,7 +581,9 @@ export async function getAggregateSavingsBills(
 
           const periodKey = `${memberId}::${dtId}::${y}-${mo}`;
           const paidForMonth = paidByMemberTypePeriod.get(periodKey) || 0;
-          const isMatrixSettled = paidForMonth > 0 && matrixSettledKeys.has(periodKey);
+          const isMatrixSettled =
+            (paidForMonth > 0 || engine2PairSet.has(`${memberId}::${dtId}`)) &&
+            matrixSettledKeys.has(periodKey);
           const shortfall = isMatrixSettled ? 0 : Math.max(0, expectedRate - paidForMonth);
 
           if (p === selectedPeriodIndex) {
@@ -842,9 +932,13 @@ export async function paySavingsBillArrears(
     method: 'POST',
     body: JSON.stringify({
       transaction_type: 'deposit',
+      batch_ref: effectiveRefNo,
+      reference_no: effectiveRefNo,
       items,
     }),
   });
+
+  await invalidateMasterCache('member_deposits');
 
   const createdTxs = Array.isArray(res?.transactions)
     ? res.transactions

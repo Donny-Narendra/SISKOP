@@ -8,6 +8,7 @@ import {
   parseSalaryReconciliationFile,
   buildSalaryReconciliationWorkbook,
   downloadSalaryReconciliationTemplate,
+  exportPayrollBillingBySatkerExcel,
   cleanNumber,
   resolveMemberSalary,
   MemberSalaryAccountItem,
@@ -587,6 +588,118 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
         skippedCount: 1,
         currentLabel: 'Tidak Terdaftar (NRP: 99999)',
       });
+    });
+  });
+
+  describe('exportPayrollBillingBySatkerExcel (Engine 2)', () => {
+    it('deducts paid savings from Engine 2 monthly_summary_json even when periodDepositTxs archive is empty', async () => {
+      const originalWindow = (globalThis as any).window;
+      const originalDocument = (globalThis as any).document;
+      const mockAnchor = {
+        href: '',
+        download: '',
+        click: vi.fn(),
+        parentNode: { removeChild: vi.fn() },
+      };
+      (globalThis as any).window = {
+        URL: {
+          createObjectURL: vi.fn(() => 'blob:mock'),
+          revokeObjectURL: vi.fn(),
+        },
+      };
+      (globalThis as any).document = {
+        createElement: vi.fn(() => mockAnchor),
+        body: { appendChild: vi.fn() },
+      };
+
+      try {
+        vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+          if (url === '/api/deposits/types') {
+            return {
+              types: [
+                { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 200000, is_active: true },
+                { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja', frequency_type: 'monthly', default_amount: 50000, is_active: true },
+                { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Lebaran', frequency_type: 'monthly', default_amount: 100000, is_active: true },
+              ],
+            };
+          }
+          if (url === '/api/deposits?view=accounts&scope=active') {
+            return {
+              accounts: [
+                {
+                  id: 'md-w',
+                  member_id: 'm-1',
+                  deposit_type_id: 'dt-wajib',
+                  deposit_type_code: 'WAJIB',
+                  total_in_all_time: 200000,
+                  monthly_summary_json: JSON.stringify({
+                    '2026-11': { in: 200000, out: 0, end_bal: 200000, paid: true },
+                  }),
+                },
+                {
+                  id: 'md-b',
+                  member_id: 'm-1',
+                  deposit_type_id: 'dt-belanja',
+                  deposit_type_code: 'BELANJA',
+                  total_in_all_time: 50000,
+                  total_out_all_time: 50000,
+                  balance: 0,
+                  monthly_summary_json: JSON.stringify({
+                    '2026-11': { in: 50000, out: 50000, end_bal: 0, paid: true },
+                  }),
+                },
+              ],
+            };
+          }
+          if (url.startsWith('/api/deposits?view=transactions')) {
+            return { transactions: [] };
+          }
+          if (url.startsWith('/api/deposits/rates')) {
+            return { tiers: [], memberRates: [] };
+          }
+          if (url.startsWith('/api/loans/matrix')) {
+            return { loans: [], schedules: [] };
+          }
+          if (url.startsWith('/api/store-credit')) {
+            return { plans: [], schedules: [] };
+          }
+          if (url.startsWith('/api/failed-debits')) {
+            return { records: [] };
+          }
+          return {};
+        });
+
+        const res = await exportPayrollBillingBySatkerExcel({
+          year: 2026,
+          month: 11,
+          selectedSatker: 'ALL',
+          members: [
+            {
+              id: 'm-1',
+              nrp: '10001',
+              nama: 'Budi Engine2',
+              satker: 'IT',
+              status: 'aktif',
+              membership_status: 'ACTIVE',
+            },
+          ],
+        });
+
+        // WAJIB (200k) and BELANJA (50k, even at balance 0) are paid in Engine 2, leaving only LEBARAN (100k)
+        expect(res.exportedCount).toBe(1);
+        expect(res.totalBill).toBe(100000);
+      } finally {
+        if (originalWindow === undefined) {
+          delete (globalThis as any).window;
+        } else {
+          (globalThis as any).window = originalWindow;
+        }
+        if (originalDocument === undefined) {
+          delete (globalThis as any).document;
+        } else {
+          (globalThis as any).document = originalDocument;
+        }
+      }
     });
   });
 });

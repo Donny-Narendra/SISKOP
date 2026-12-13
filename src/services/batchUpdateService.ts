@@ -1,6 +1,12 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
+import {
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+} from './depositManagementService';
 import {
   getActivePokokTariff,
   getRateTiers,
@@ -67,6 +73,12 @@ export interface MemberDepositItem {
   id: string;
   member_id: string;
   deposit_type_id?: string;
+  deposit_type_code?: string | null;
+  balance?: number;
+  total_in_all_time?: number;
+  total_out_all_time?: number;
+  monthly_summary_json?: string | Record<string, any>;
+  monthly_summary?: Record<string, any>;
   deposit_types?: DepositTypeItem | DepositTypeItem[] | null;
 }
 
@@ -153,7 +165,7 @@ export function buildSavingsTemplateRows(
   for (const m of members) {
     const memberDeps = deposits.filter(d => d.member_id === m.id);
 
-    // 1. Akumulasi pembayaran Simpanan Pokok historis & profil
+    // 1. Akumulasi pembayaran Simpanan Pokok historis, Engine 2, & profil
     const memberPokokDeps = memberDeps.filter(dep => isPokokDepositType(getDepositTypeInfo(dep)));
     const memberPokokDepIds = new Set(memberPokokDeps.map(dep => dep.id));
 
@@ -172,8 +184,28 @@ export function buildSavingsTemplateRows(
       return sum;
     }, 0);
 
+    const e2PokokPaid = memberPokokDeps.reduce((sum, dep) => {
+      const ms = parseMonthlySummary(dep.monthly_summary ?? dep.monthly_summary_json);
+      const hasMs = Object.keys(ms).length > 0;
+      if (!hasMs && !(Number(dep.total_in_all_time || 0) > 0) && !(Number(dep.balance || 0) > 0)) {
+        return sum;
+      }
+      const sumFromMs = Object.values(ms).reduce(
+        (s, b) => s + Number(b.in || 0) - Number(b.out || 0),
+        0
+      );
+      return (
+        sum +
+        Math.max(
+          0,
+          Number(dep.balance ?? (Number(dep.total_in_all_time || 0) - Number(dep.total_out_all_time || 0))),
+          sumFromMs
+        )
+      );
+    }, 0);
+
     const profilePokok = Number(m.jumlah_simpanan_pokok) || 0;
-    const totalPokokPaid = Math.max(0, Math.max(paidPokok, profilePokok));
+    const totalPokokPaid = Math.max(0, Math.max(paidPokok, e2PokokPaid, profilePokok));
     const isPokokLunas = totalPokokPaid >= effectivePokokTarget;
 
     // 2. Baris Simpanan Rutin Bulanan
@@ -209,15 +241,30 @@ export function buildSavingsTemplateRows(
         );
         const expected = resolvedRate > 0 ? resolvedRate : (dt?.default_amount || 0);
 
-        const memberTxs = txsForMonth.filter(tx => tx.member_deposit_id === dep.id);
-        const paid = memberTxs.reduce((sum, tx) => {
-          const amt = Number(tx.amount) || 0;
-          if (tx.transaction_type === 'withdrawal') {
-            return sum - amt;
-          }
-          return sum + amt;
-        }, 0);
-        const effectivePaid = Math.max(0, paid);
+        const depMonthlySummary = parseMonthlySummary(
+          dep.monthly_summary ?? dep.monthly_summary_json
+        );
+        const hasEngine2Summary =
+          Object.keys(depMonthlySummary).length > 0 || Number(dep.total_in_all_time || 0) > 0;
+        const periodKey = `${year}-${String(month).padStart(2, '0')}`;
+        const bucket = depMonthlySummary[periodKey];
+
+        let effectivePaid = 0;
+        let isPaidInEngine2 = false;
+        if (hasEngine2Summary) {
+          effectivePaid = Math.max(0, Number(bucket?.in ?? 0));
+          isPaidInEngine2 = Boolean(bucket?.paid);
+        } else {
+          const memberTxs = txsForMonth.filter(tx => tx.member_deposit_id === dep.id);
+          const paid = memberTxs.reduce((sum, tx) => {
+            const amt = Number(tx.amount) || 0;
+            if (tx.transaction_type === 'withdrawal') {
+              return sum - amt;
+            }
+            return sum + amt;
+          }, 0);
+          effectivePaid = Math.max(0, paid);
+        }
 
         rows.push({
           nrp: m.nrp,
@@ -228,7 +275,11 @@ export function buildSavingsTemplateRows(
           tahun: year,
           kode_simpanan: typeCode,
           telah_dibayar: effectivePaid,
-          jumlah_bayar: expected > effectivePaid ? expected - effectivePaid : 0
+          jumlah_bayar: isPaidInEngine2
+            ? 0
+            : expected > effectivePaid
+              ? expected - effectivePaid
+              : 0
         });
       }
     } else {
@@ -320,31 +371,53 @@ export const generateSavingsBatchTemplate = async (
     { header: 'Jumlah Bayar', key: 'jumlah_bayar', width: 20 },
   ];
 
-  const [membersRes, depositsRes, rateTiers, memberLebaranRates] = await Promise.all([
+  const [membersRes, syncedTypes, syncedAccounts, rateTiers, memberLebaranRates] = await Promise.all([
     apiFetch<{ members?: MemberBatchItem[] }>('/api/members?status=aktif', { method: 'GET' }).catch(
       (err) => {
         console.error('Error fetching anggota:', err);
         return { members: [] as MemberBatchItem[] };
       }
     ),
-    apiFetch<{
+    getDepositTypes().catch(() => [] as DepositTypeItem[]),
+    getSyncedMemberDeposits().catch(() => [] as MemberDepositItem[]),
+    getRateTiers(undefined, false).catch(() => []),
+    getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
+  ]);
+
+  const hasEngine2SummaryOnList = (list: MemberDepositItem[]) =>
+    list.some(
+      (d) =>
+        Object.keys(parseMonthlySummary(d?.monthly_summary ?? d?.monthly_summary_json)).length > 0 ||
+        Number(d?.total_in_all_time || 0) > 0
+    );
+
+  let depositTypes: DepositTypeItem[] = Array.isArray(syncedTypes) ? syncedTypes : [];
+  let deposits: MemberDepositItem[] = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+  let allTxs: Array<DepositTransactionItem & { period_month?: number | null; period_year?: number | null }> = [];
+
+  if (depositTypes.length === 0 || deposits.length === 0 || !hasEngine2SummaryOnList(deposits)) {
+    const depositsRes = await apiFetch<{
       accounts?: MemberDepositItem[];
       transactions?: Array<DepositTransactionItem & { period_month?: number | null; period_year?: number | null }>;
       types?: DepositTypeItem[];
     }>('/api/deposits?view=all', { method: 'GET' }).catch((err) => {
       console.error('Error fetching savings batch template data:', err);
       return { accounts: [], transactions: [], types: [] };
-    }),
-    getRateTiers(undefined, false).catch(() => []),
-    getMemberLebaranRates(undefined, true).catch(() => [] as MemberLebaranRate[]),
-  ]);
+    });
+
+    if (depositTypes.length === 0 && Array.isArray(depositsRes?.types)) {
+      depositTypes = depositsRes.types;
+    }
+    const respAccounts = Array.isArray(depositsRes?.accounts) ? depositsRes.accounts : [];
+    if (deposits.length === 0) {
+      deposits = respAccounts;
+    } else if (!hasEngine2SummaryOnList(deposits) && hasEngine2SummaryOnList(respAccounts)) {
+      deposits = respAccounts;
+    }
+    allTxs = Array.isArray(depositsRes?.transactions) ? depositsRes.transactions : [];
+  }
 
   const members: MemberBatchItem[] = Array.isArray(membersRes?.members) ? membersRes.members : [];
-  const deposits: MemberDepositItem[] = Array.isArray(depositsRes?.accounts)
-    ? depositsRes.accounts
-    : [];
-  const depositTypes: DepositTypeItem[] = Array.isArray(depositsRes?.types) ? depositsRes.types : [];
-  const allTxs = Array.isArray(depositsRes?.transactions) ? depositsRes.transactions : [];
 
   const txs = allTxs.filter((tx) => {
     const txMonth = Number(tx.for_month ?? tx.period_month ?? 0);
@@ -516,13 +589,18 @@ export const parseBatchUpdateFile = async (file: File, type: 'savings' | 'loans'
     };
 
     if (type === 'savings') {
-        const [membersRes, accountsRes] = await Promise.all([
+        const [membersRes, syncedAccounts] = await Promise.all([
             apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' }),
-            apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', { method: 'GET' }),
+            getSyncedMemberDeposits().catch(() => [] as any[]),
         ]);
+        let accountsList = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+        if (accountsList.length === 0) {
+            const accountsRes = await apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', { method: 'GET' });
+            accountsList = Array.isArray(accountsRes?.accounts) ? accountsRes.accounts : [];
+        }
 
         const accountsByMemberId = new Map<string, any[]>();
-        for (const acc of accountsRes?.accounts || []) {
+        for (const acc of accountsList) {
             if (!acc?.member_id) continue;
             const list = accountsByMemberId.get(acc.member_id) || [];
             list.push(acc);
@@ -684,6 +762,7 @@ export const executeBatchUpdate = async (
         }));
 
         const CHUNK_SIZE = 250;
+        const batchRef = `BATCH-${year}-${String(month).padStart(2, '0')}`;
         let processed = 0;
         onProgress?.(0, importRows.length);
 
@@ -693,12 +772,15 @@ export const executeBatchUpdate = async (
                 method: 'POST',
                 body: JSON.stringify({
                     mode: 'salary_deduction',
+                    batch_ref: batchRef,
                     rows: chunk,
                 }),
             });
             processed = Math.min(processed + chunk.length, importRows.length);
             onProgress?.(processed, importRows.length);
         }
+
+        await invalidateMasterCache('member_deposits');
 
         return {
             success: true,

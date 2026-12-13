@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 import { getNextCompactRegister } from '../utils/receiptGenerator';
 
 interface MockTables {
@@ -1047,5 +1048,87 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       amount: 200000,
       transaction_date: '2026-02-28',
     });
+  });
+
+  it('fetches realtime=1, resolves POKOK and BELANJA (paid: true even when balance/end_bal === 0) from monthly_summary_json, and invalidates member_deposits cache after payment', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+    resetTables({
+      system_settings: [
+        { setting_key: 'initial_savings_effective_date', setting_value: '2026-10-01' },
+      ],
+      member_deposits: [
+        {
+          id: 'md-pokok',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-pokok',
+          balance: 500000,
+          total_in_all_time: 500000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 500000, out: 0, end_bal: 500000, paid: true },
+          }),
+        },
+        {
+          id: 'md-wajib',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-wajib',
+          balance: 200000,
+          total_in_all_time: 200000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 200000, out: 0, end_bal: 200000, paid: true },
+          }),
+        },
+        {
+          id: 'md-belanja',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-belanja',
+          balance: 0,
+          total_in_all_time: 50000,
+          total_out_all_time: 50000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 25000, out: 25000, end_bal: 0, paid: true },
+            '2026-11': { in: 25000, out: 25000, end_bal: 0, paid: true },
+          }),
+        },
+        {
+          id: 'md-lebaran',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-lebaran',
+          balance: 50000,
+          total_in_all_time: 50000,
+          monthly_summary_json: JSON.stringify({
+            '2026-10': { in: 50000, out: 0, end_bal: 50000, paid: true },
+          }),
+        },
+      ],
+      deposit_transactions: [],
+      loans: [],
+      loan_schedules: [],
+    });
+
+    const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
+
+    const depositGetCall = vi
+      .mocked(apiFetch)
+      .mock.calls.find(([url]) => String(url).includes('/api/deposits?view=all&member_id=mem-1'));
+    expect(depositGetCall?.[0]).toContain('realtime=1');
+
+    expect(summary.settledItems.some((s) => s.code === 'POKOK')).toBe(true);
+    expect(summary.settledItems.some((s) => s.code === 'BELANJA')).toBe(true);
+    expect(summary.items.find((i) => i.code === 'POKOK')).toBeUndefined();
+    expect(summary.items.find((i) => i.code === 'BELANJA')).toBeUndefined();
+
+    const wajib = summary.items.find((i) => i.code === 'WAJIB')!;
+    expect(wajib.totalDue).toBe(200000);
+    expect(wajib.unpaidMonths.map((m) => m.label)).toEqual(['Nov 2026']);
+
+    await processMemberPayment({
+      member: summary.member,
+      items: [{ item: wajib, payAmount: 200000 }],
+      paymentMethod: 'tunai',
+      selectedYear: 2026,
+      selectedMonth: 11,
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
   });
 });

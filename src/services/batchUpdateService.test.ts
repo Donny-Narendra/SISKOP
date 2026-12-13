@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 import {
   isPokokDepositType,
   getDepositTypeSortOrder,
@@ -799,6 +800,83 @@ describe('batchUpdateService - Conditional Pokok Logic & Template Generation', (
         transaction_date: '2026-11-30',
         notes: 'Batch Update Correction 11/2026',
       });
+    });
+
+    it('buildSavingsTemplateRows reads Engine 2 monthly_summary_json and executeBatchUpdate sends batch_ref & invalidates member_deposits cache', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const rows = buildSavingsTemplateRows(
+        [{ id: 'm-e2', nrp: '2001', nama: 'Engine2 User', bank_account_number: '999' }],
+        [
+          {
+            id: 'md-pokok',
+            member_id: 'm-e2',
+            deposit_type_id: 'dt-pokok',
+            balance: 100000,
+            total_in_all_time: 100000,
+            monthly_summary_json: JSON.stringify({ '2026-01': { in: 100000, out: 0, end_bal: 100000, paid: true } }),
+          },
+          {
+            id: 'md-wajib',
+            member_id: 'm-e2',
+            deposit_type_id: 'dt-wajib',
+            balance: 200000,
+            total_in_all_time: 200000,
+            monthly_summary_json: JSON.stringify({ '2026-11': { in: 200000, out: 0, end_bal: 200000, paid: true } }),
+          },
+          {
+            id: 'md-belanja',
+            member_id: 'm-e2',
+            deposit_type_id: 'dt-belanja',
+            balance: 0,
+            total_in_all_time: 50000,
+            monthly_summary_json: JSON.stringify({ '2026-11': { in: 20000, out: 20000, end_bal: 0, paid: false } }),
+          },
+        ],
+        [
+          { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok', default_amount: 100000, frequency_type: 'one_time' },
+          { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 200000, frequency_type: 'monthly' },
+          { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000, frequency_type: 'monthly' },
+        ],
+        [],
+        [],
+        100000,
+        11,
+        2026
+      );
+
+      expect(rows.find((r) => r.kode_simpanan === 'POKOK')).toBeUndefined();
+      expect(rows.find((r) => r.kode_simpanan === 'WAJIB')).toMatchObject({
+        telah_dibayar: 200000,
+        jumlah_bayar: 0,
+      });
+      expect(rows.find((r) => r.kode_simpanan === 'BELANJA')).toMatchObject({
+        telah_dibayar: 20000,
+        jumlah_bayar: 30000,
+      });
+
+      vi.mocked(apiFetch).mockResolvedValue({ success: true, importedCount: 1 });
+      await executeBatchUpdate(
+        [
+          {
+            nrp: '2001',
+            nama: 'Engine2 User',
+            nomor_rekening: '999',
+            periode: '11/2026',
+            jenis_tagihan: 'BELANJA',
+            nominal_lama: 20000,
+            nominal_baru: 30000,
+            status: 'READY',
+            member_id: 'm-e2',
+          },
+        ],
+        'savings',
+        11,
+        2026
+      );
+
+      const postBody = JSON.parse((vi.mocked(apiFetch).mock.calls[0][1] as RequestInit).body as string);
+      expect(postBody.batch_ref).toBe('BATCH-2026-11');
+      expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
     });
   });
 });
