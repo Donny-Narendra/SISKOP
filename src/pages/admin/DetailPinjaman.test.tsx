@@ -178,4 +178,150 @@ describe('DetailPinjaman Bulk Audit Settlement Helpers & Modal', () => {
     );
     expect(rejectedHtml).not.toContain('data-testid="btn-open-loan-journal"');
   });
+
+  it('expands 200-month Engine 1 virtual schedule with viewport pagination, summary section, and Lunas Kompensasi Top-Up vs Lunas Reguler badges', () => {
+    const loan200 = {
+      id: 'loan-200',
+      member_id: 'm-1',
+      loan_number: 'LN-200-001',
+      loan_type_code: 'REGULER',
+      status: 'active',
+      principal_amount: 200000000,
+      tenor: 200,
+      agreed_tenor_months: 200,
+      first_due_period: '2026-02',
+      monthly_installment: 1000000,
+      last_installment_amount: 1000000,
+      paid_terms_count: 1,
+      paid_principal: 1000000,
+      remaining_principal: 199000000,
+      payment_history_json: JSON.stringify([
+        {
+          ref: 'PAY-2026-001',
+          date: '2026-02-28',
+          period: '2026-02',
+          kind: 'REGULAR',
+          from_term: 1,
+          to_term: 1,
+          amount: 1000000,
+        },
+      ]),
+      monthly_summary_json: JSON.stringify({
+        '2026-02': { paid: 1000000, remaining: 199000000, terms_paid: 1 },
+      }),
+      yearly_summary_json: JSON.stringify({
+        '2026': { disbursed: 200000000, paid: 1000000, end_remaining: 199000000, terms_paid: 1 },
+      }),
+      anggota: { nama: 'Sertu Tenor Panjang', nrp: '200100' },
+    };
+
+    const html200 = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman initialPinjaman={loan200} initialSchedules={[]} />
+      </MemoryRouter>
+    );
+
+    expect(html200).toContain('data-testid="schedule-large-tenor-controls"');
+    expect(html200).toContain('Tenor Panjang (200 Bulan)');
+    expect(html200).toContain('data-testid="schedule-year-filter"');
+    expect(html200).toContain('data-testid="btn-toggle-show-all-schedules"');
+    expect(html200).toContain('Hal 1/9');
+    expect(html200).toContain('data-testid="loan-yearly-monthly-summary-section"');
+    expect(html200).toContain('Ringkasan Tahunan &amp; Bulanan');
+    expect(html200).toContain('data-testid="btn-cancel-payment-PAY-2026-001"');
+    expect(html200).toContain('Cancel Pembayaran');
+    expect(html200).not.toContain('Gagal Debet');
+
+    const topupPaidLoan = {
+      id: 'loan-topup-paid',
+      member_id: 'm-1',
+      loan_number: 'LN-OLD-TOPUP',
+      loan_type_code: 'REGULER',
+      status: 'paid',
+      closed_at: '2026-04-10',
+      closed_reason: 'TOPUP_SETTLED',
+      principal_amount: 6000000,
+      tenor: 6,
+      first_due_period: '2026-02',
+      monthly_installment: 1000000,
+      last_installment_amount: 1000000,
+      payment_history_json: JSON.stringify([
+        {
+          ref: 'PAY-1',
+          date: '2026-02-28',
+          period: '2026-02',
+          kind: 'REGULAR',
+          from_term: 1,
+          to_term: 1,
+          amount: 1000000,
+        },
+        {
+          ref: 'TOPUP-2026-001',
+          date: '2026-04-10',
+          period: '2026-04',
+          kind: 'KOMPENSASI_TOPUP',
+          from_term: 2,
+          to_term: 6,
+          amount: 5000000,
+          notes: 'Kompensasi Top-Up Pinjaman Baru',
+        },
+      ]),
+      monthly_summary_json: '{}',
+      yearly_summary_json: JSON.stringify({
+        '2026': { disbursed: 6000000, paid: 6000000, end_remaining: 0, terms_paid: 6 },
+      }),
+    };
+
+    const topupPaidHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman initialPinjaman={topupPaidLoan} initialSchedules={[]} />
+      </MemoryRouter>
+    );
+
+    expect(topupPaidHtml).toContain('data-testid="badge-paid-kind"');
+    expect(topupPaidHtml).toContain('Lunas Kompensasi Top-Up');
+    expect(topupPaidHtml).toContain('data-testid="topup-settlement-range-info"');
+    expect(topupPaidHtml).toContain('Ke-2 s/d 6');
+    expect(topupPaidHtml).toContain('data-testid="monthly-summary-pruned-note"');
+    expect(topupPaidHtml).not.toContain('btn-cancel-payment-TOPUP-2026-001');
+
+    const regularPaidHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-reg-paid',
+            member_id: 'm-1',
+            loan_type_code: 'REGULER',
+            status: 'paid',
+            closed_reason: 'LUNAS_NORMAL',
+            principal_amount: 2000000,
+            tenor: 2,
+            first_due_period: '2026-02',
+            monthly_installment: 1000000,
+            last_installment_amount: 1000000,
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'PAY-1',
+                date: '2026-02-28',
+                period: '2026-02',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 2,
+                amount: 2000000,
+              },
+            ]),
+            monthly_summary_json: JSON.stringify({
+              '2026-02': { paid: 2000000, remaining: 0, terms_paid: 2 },
+            }),
+            yearly_summary_json: JSON.stringify({
+              '2026': { disbursed: 2000000, paid: 2000000, end_remaining: 0, terms_paid: 2 },
+            }),
+          }}
+          initialSchedules={[]}
+        />
+      </MemoryRouter>
+    );
+
+    expect(regularPaidHtml).toContain('Lunas Reguler');
+  });
 });

@@ -327,4 +327,93 @@ describe('LoanDetailModal Component', () => {
     expect(html).toContain('Rp 346.666');
     expect(html).toContain('Pokok Rp 343.234 + Margin Rp 3.432');
   });
+
+  it('generates 200-month virtual schedule, renders Engine 1 summaries, and distinguishes Lunas Kompensasi Top-Up vs Lunas Reguler', () => {
+    const loan200Html = renderToStaticMarkup(
+      <LoanDetailModal
+        isOpen={true}
+        loanId="loan-modal-200"
+        onClose={vi.fn()}
+        initialPinjaman={{
+          id: 'loan-modal-200',
+          member_id: 'm-200',
+          loan_number: 'LN-MODAL-200',
+          loan_type_code: 'REGULER',
+          status: 'active',
+          principal_amount: 200000000,
+          tenor: 200,
+          agreed_tenor_months: 200,
+          first_due_period: '2026-01',
+          monthly_installment: 1000000,
+          last_installment_amount: 1000000,
+          payment_history_json: JSON.stringify([
+            {
+              ref: 'PAY-MODAL-1',
+              date: '2026-01-31',
+              period: '2026-01',
+              kind: 'REGULAR',
+              from_term: 1,
+              to_term: 1,
+              amount: 1000000,
+            },
+          ]),
+          monthly_summary_json: JSON.stringify({
+            '2026-01': { paid: 1000000, remaining: 199000000, terms_paid: 1 },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { disbursed: 200000000, paid: 1000000, end_remaining: 199000000, terms_paid: 1 },
+          }),
+        }}
+        initialSchedules={[]}
+      />
+    );
+
+    expect(loan200Html).toContain('1 dari 200 periode terbayar');
+    expect(loan200Html).toContain('data-testid="schedule-large-tenor-controls"');
+    expect(loan200Html).toContain('Hal 1/9');
+    expect(loan200Html).toContain('data-testid="loan-yearly-monthly-summary-section"');
+    expect(loan200Html).toContain('Cancel Pembayaran');
+    expect(loan200Html).not.toContain('Gagal Debet');
+
+    const topupPaidHtml = renderToStaticMarkup(
+      <LoanDetailModal
+        isOpen={true}
+        loanId="loan-modal-topup"
+        onClose={vi.fn()}
+        initialPinjaman={{
+          id: 'loan-modal-topup',
+          member_id: 'm-1',
+          loan_type_code: 'REGULER',
+          status: 'paid',
+          closed_reason: 'TOPUP_SETTLED',
+          principal_amount: 4000000,
+          tenor: 4,
+          first_due_period: '2026-02',
+          monthly_installment: 1000000,
+          last_installment_amount: 1000000,
+          payment_history_json: JSON.stringify([
+            {
+              ref: 'TOPUP-REF-1',
+              date: '2026-03-01',
+              period: '2026-03',
+              kind: 'KOMPENSASI_TOPUP',
+              from_term: 1,
+              to_term: 4,
+              amount: 4000000,
+            },
+          ]),
+          monthly_summary_json: '{}',
+          yearly_summary_json: JSON.stringify({
+            '2026': { disbursed: 4000000, paid: 4000000, end_remaining: 0, terms_paid: 4 },
+          }),
+        }}
+        initialSchedules={[]}
+      />
+    );
+
+    expect(topupPaidHtml).toContain('Lunas Kompensasi Top-Up');
+    expect(topupPaidHtml).toContain('data-testid="topup-settlement-range-info"');
+    expect(topupPaidHtml).toContain('Ke-1 s/d 4');
+    expect(topupPaidHtml).toContain('data-testid="monthly-summary-pruned-note"');
+  });
 });

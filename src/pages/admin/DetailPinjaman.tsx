@@ -3,6 +3,16 @@ import { useParams, useNavigate } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { loanService } from '../../services/loanService';
 import {
+  type LoanPaymentHistoryEntry,
+} from '../../shared/engines/loanScheduleEngine';
+import {
+  extractScheduleYear,
+  getLoanPaidBadgeInfo,
+  LoanEngineSummarySection,
+  LoanScheduleViewportBar,
+  resolveEngine1DisplaySchedules,
+} from '../../components/loans/LoanDetailModal';
+import {
   ArrowLeft,
   Loader2,
   DollarSign,
@@ -534,10 +544,10 @@ export default function DetailPinjaman({
 }: DetailPinjamanProps = {}) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { showToast } = useFeedback();
+  const { showToast, showConfirm } = useFeedback();
 
   const [pinjaman, setPinjaman] = useState<any>(initialPinjaman);
-  const [schedules, setSchedules] = useState<any[]>(initialSchedules);
+  const [rawSchedules, setRawSchedules] = useState<any[]>(initialSchedules);
   const [loading, setLoading] = useState(!initialPinjaman);
   const [error, setError] = useState<string | null>(null);
 
@@ -549,11 +559,15 @@ export default function DetailPinjaman({
   const [journalRelatedItems, setJournalRelatedItems] = useState<CashFlowReferenceModalItem[]>([]);
   const [journalContractLabel, setJournalContractLabel] = useState<string>('');
   const [loadingJournal, setLoadingJournal] = useState<boolean>(false);
+  const [cancellingRef, setCancellingRef] = useState<string | null>(null);
+  const [scheduleYearFilter, setScheduleYearFilter] = useState<string>('ALL');
+  const [scheduleShowAll, setScheduleShowAll] = useState<boolean>(false);
+  const [schedulePage, setSchedulePage] = useState<number>(1);
 
   useEffect(() => {
     if (initialPinjaman) {
       setPinjaman(initialPinjaman);
-      setSchedules(initialSchedules);
+      setRawSchedules(initialSchedules);
       setLoading(false);
       return;
     }
@@ -568,18 +582,59 @@ export default function DetailPinjaman({
       setError(null);
       setSelectedInstallmentIds([]);
       setRangeSelectValue('');
+      setScheduleYearFilter('ALL');
+      setScheduleShowAll(false);
+      setSchedulePage(1);
 
       const pinjamanData = await loanService.getLoanById(loanId);
       setPinjaman(pinjamanData);
 
-      const schedulesData = await loanService.getLoanSchedules(loanId);
-      setSchedules(schedulesData || []);
+      const schedulesData =
+        Array.isArray(pinjamanData?.loan_schedules) && pinjamanData.loan_schedules.length > 0
+          ? pinjamanData.loan_schedules
+          : await loanService.getLoanSchedules(loanId);
+      setRawSchedules(schedulesData || []);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
   };
+
+  const schedules = useMemo(
+    () => resolveEngine1DisplaySchedules(pinjaman, rawSchedules),
+    [pinjaman, rawSchedules]
+  );
+
+  const scheduleYears = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of schedules) {
+      const y = extractScheduleYear(item);
+      if (y) set.add(y);
+    }
+    return Array.from(set).sort();
+  }, [schedules]);
+
+  const filteredSchedules = useMemo(() => {
+    if (scheduleYearFilter === 'ALL') return schedules;
+    return schedules.filter((item) => extractScheduleYear(item) === scheduleYearFilter);
+  }, [schedules, scheduleYearFilter]);
+
+  const SCHEDULE_PAGE_SIZE = 24;
+  const totalSchedulePages = Math.max(
+    1,
+    Math.ceil(filteredSchedules.length / SCHEDULE_PAGE_SIZE)
+  );
+  const safeSchedulePage = Math.min(schedulePage, totalSchedulePages);
+  const scheduleStartIdx =
+    schedules.length > 24 && !scheduleShowAll
+      ? (safeSchedulePage - 1) * SCHEDULE_PAGE_SIZE
+      : 0;
+  const scheduleEndIdx =
+    schedules.length > 24 && !scheduleShowAll
+      ? Math.min(scheduleStartIdx + SCHEDULE_PAGE_SIZE, filteredSchedules.length)
+      : filteredSchedules.length;
+  const visibleSchedules = filteredSchedules.slice(scheduleStartIdx, scheduleEndIdx);
 
   const unpaidInstallments = useMemo(
     () => schedules.filter((s) => isScheduleUnpaid(s)),
@@ -699,6 +754,32 @@ export default function DetailPinjaman({
     await loadData(id);
   };
 
+  const handleCancelRegularPayment = async (entry: LoanPaymentHistoryEntry) => {
+    const loanId = String(pinjaman?.id || id || '');
+    if (!loanId || !entry?.ref || cancellingRef) return;
+    const confirmed = await showConfirm({
+      title: 'Konfirmasi Cancel Pembayaran',
+      message: `Apakah Anda yakin ingin melakukan Cancel Pembayaran untuk referensi ${entry.ref} (Termin ke-${entry.from_term}${entry.to_term > entry.from_term ? ` s/d ${entry.to_term}` : ''}, Rp ${entry.amount.toLocaleString('id-ID')})?`,
+      confirmText: 'Ya, Cancel Pembayaran',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
+
+    setCancellingRef(entry.ref);
+    try {
+      await loanService.cancelLoanPayment({
+        loanId,
+        ref: entry.ref,
+      });
+      showToast('Cancel Pembayaran berhasil diproses.', 'success');
+      await loadData(loanId);
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memproses Cancel Pembayaran.', 'error');
+    } finally {
+      setCancellingRef(null);
+    }
+  };
+
   const handleOpenLoanJournal = async () => {
     const loanId = String(pinjaman?.id || id || '');
     const loanNumber = String(pinjaman?.loan_number || '');
@@ -747,13 +828,19 @@ export default function DetailPinjaman({
     );
   }
 
-  const schedule = schedules;
+  const schedule = visibleSchedules;
   const lunasCount = schedules.filter(s => s.status === 'paid').length;
   const sisaCicilan = Math.max(0, (pinjaman.tenor || 0) - lunasCount);
   const totalPaid = schedules.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
   const totalTarget = schedules.reduce((sum, s) => sum + Number(s.target_amount || 0), 0);
   const principalAmount = Number(pinjaman.principal_amount || pinjaman.amount || totalTarget);
   const sisaPinjaman = Math.max(0, principalAmount - totalPaid);
+  const rawStatusLower = String(pinjaman.status || '').trim().toLowerCase();
+  const isPaidContract =
+    ['paid', 'paid_off', 'completed', 'lunas'].includes(rawStatusLower) && sisaPinjaman <= 0;
+  const paidBadgeInfo = isPaidContract ? getLoanPaidBadgeInfo(pinjaman) : null;
+  const isTopUpOrKliringClosed =
+    paidBadgeInfo?.kind === 'TOPUP_SETTLED' || paidBadgeInfo?.kind === 'KLIRING_SETTLED';
 
   return (
     <AdminLayout>
@@ -805,7 +892,14 @@ export default function DetailPinjaman({
           <div className="grid grid-cols-1 md:grid-cols-5 gap-6">
             <div>
               <p className="text-sm text-gray-500 mb-1">Status Pinjaman</p>
-              <StatusBadge status={pinjaman.status} />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusBadge status={pinjaman.status} />
+                {paidBadgeInfo && (
+                  <span data-testid="badge-paid-kind" className={paidBadgeInfo.className}>
+                    {paidBadgeInfo.label}
+                  </span>
+                )}
+              </div>
             </div>
             <div>
               <p className="text-sm text-gray-500 mb-1">Jenis Pinjaman</p>
@@ -836,6 +930,41 @@ export default function DetailPinjaman({
             </div>
           </div>
         </div>
+
+        {/* Info Kompensasi Top-Up 1 Entri Rentang jika Lunas Kompensasi Top-Up */}
+        {paidBadgeInfo?.kind === 'TOPUP_SETTLED' && paidBadgeInfo.settlementEntry && (
+          <div
+            data-testid="topup-settlement-range-info"
+            className="bg-amber-50/80 rounded-xl border border-amber-200 p-4 text-xs sm:text-sm text-amber-950 space-y-1"
+          >
+            <div className="font-bold text-amber-900">
+              Pelunasan Kompensasi Top-Up (1 Entri Rentang)
+            </div>
+            <p>
+              Termin{' '}
+              <strong>
+                Ke-{paidBadgeInfo.settlementEntry.from_term} s/d {paidBadgeInfo.settlementEntry.to_term}
+              </strong>{' '}
+              • Nominal{' '}
+              <strong>
+                Rp {paidBadgeInfo.settlementEntry.amount.toLocaleString('id-ID')}
+              </strong>{' '}
+              • Tanggal {paidBadgeInfo.settlementEntry.date} • Ref{' '}
+              <span className="font-mono">{paidBadgeInfo.settlementEntry.ref}</span>
+            </p>
+            {paidBadgeInfo.settlementEntry.notes && (
+              <p className="text-xs text-amber-800">{paidBadgeInfo.settlementEntry.notes}</p>
+            )}
+          </div>
+        )}
+
+        {/* Ringkasan Tahunan & Bulanan Engine 1 */}
+        <LoanEngineSummarySection
+          pinjaman={pinjaman}
+          isTopUpOrKliringClosed={isTopUpOrKliringClosed}
+          onCancelRegularPayment={handleCancelRegularPayment}
+          cancellingRef={cancellingRef}
+        />
 
         {/* Jadwal Angsuran Table */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
@@ -914,6 +1043,27 @@ export default function DetailPinjaman({
               </div>
             )}
           </div>
+
+          <LoanScheduleViewportBar
+            totalSchedules={schedules.length}
+            filteredCount={filteredSchedules.length}
+            years={scheduleYears}
+            selectedYear={scheduleYearFilter}
+            onSelectYear={(yr) => {
+              setScheduleYearFilter(yr);
+              setSchedulePage(1);
+            }}
+            showAll={scheduleShowAll}
+            onToggleShowAll={() => {
+              setScheduleShowAll((prev) => !prev);
+              setSchedulePage(1);
+            }}
+            currentPage={safeSchedulePage}
+            totalPages={totalSchedulePages}
+            startIndex={scheduleStartIdx}
+            endIndex={scheduleEndIdx}
+            onPageChange={setSchedulePage}
+          />
 
           <div className="overflow-x-auto">
             <table className="w-full text-left">

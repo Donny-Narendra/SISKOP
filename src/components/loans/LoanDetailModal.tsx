@@ -1,7 +1,20 @@
-import React, { useState, useEffect } from 'react';
-import { loanService, isGoodsMarkupLoan } from '../../services/loanService';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  loanService,
+  isGoodsMarkupLoan,
+  rebalanceGoodsMarkupSchedulePortions,
+} from '../../services/loanService';
+import {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  parseLoanMonthlySummaryJson,
+  parseLoanPaymentHistoryJson,
+  parseLoanYearlySummaryJson,
+  type LoanPaymentHistoryEntry,
+} from '../../shared/engines/loanScheduleEngine';
 import { apiFetch } from '../../lib/apiClient';
-import { X, Loader2, DollarSign, BookOpen } from 'lucide-react';
+import { X, Loader2, DollarSign, BookOpen, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react';
 import StatusBadge, { StatusType } from '../ui/StatusBadge';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -171,6 +184,568 @@ export function computeScheduleDisplayPortions(
   return { principalPortion: effectiveAmt, marginPortion: 0 };
 }
 
+export function hasEngine1LoanPayload(loan: any): boolean {
+  if (!loan || typeof loan !== 'object') return false;
+  return Boolean(
+    (typeof loan.first_due_period === 'string' && loan.first_due_period.trim()) ||
+      Number(loan.monthly_installment ?? 0) > 0 ||
+      Number(loan.last_installment_amount ?? 0) > 0 ||
+      typeof loan.payment_history_json === 'string' ||
+      typeof loan.monthly_summary_json === 'string' ||
+      typeof loan.yearly_summary_json === 'string' ||
+      Array.isArray(loan.payment_history) ||
+      (typeof loan.loan_type_code === 'string' && loan.loan_type_code.trim()) ||
+      (loan.remaining_principal !== undefined && loan.remaining_principal !== null)
+  );
+}
+
+export function resolveEngine1DisplaySchedules(pinjaman: any, rawSchedules: any[]): any[] {
+  const existing = Array.isArray(rawSchedules) ? rawSchedules : [];
+  if (!pinjaman || typeof pinjaman !== 'object') {
+    return existing;
+  }
+
+  const rawStatus = String(pinjaman.status || '').trim().toLowerCase();
+  const isUnapproved = ['pending', 'draft', 'rejected', 'ditolak', 'cancelled'].includes(rawStatus);
+  if (isUnapproved && existing.length === 0) {
+    return existing;
+  }
+
+  const expectedTenor = Math.max(
+    0,
+    Math.trunc(Number(pinjaman.agreed_tenor_months ?? pinjaman.tenor ?? 0) || 0)
+  );
+  const hasEngine1 = hasEngine1LoanPayload(pinjaman);
+
+  if (hasEngine1 && (existing.length === 0 || (expectedTenor > 0 && existing.length < expectedTenor))) {
+    const principal = Math.round(Number(pinjaman.principal_amount ?? pinjaman.amount ?? 0) || 0);
+    const loanId = String(pinjaman.id ?? '').trim();
+    if (!loanId || principal <= 0) {
+      return existing;
+    }
+
+    const state = hydrateLoanEngineStateFromRow({
+      ...pinjaman,
+      id: loanId,
+      member_id: String(pinjaman.member_id ?? ''),
+      principal_amount: principal,
+    });
+    const virtualRows = generateVirtualLoanSchedule(state);
+    const baseRows = virtualRows.map((v) => {
+      const yr = Number(v.due_period.slice(0, 4));
+      const mo = Number(v.due_period.slice(5, 7));
+      const lastDay =
+        Number.isInteger(yr) && Number.isInteger(mo) && mo >= 1 && mo <= 12
+          ? new Date(Date.UTC(yr, mo, 0)).getUTCDate()
+          : 1;
+      const dueDateIso = `${v.due_period}-${String(lastDay).padStart(2, '0')}`;
+      return {
+        id: formatVirtualLoanScheduleId(loanId, v.term_number),
+        loan_id: loanId,
+        period_number: v.term_number,
+        term_number: v.term_number,
+        due_date: dueDateIso,
+        due_period: v.due_period,
+        target_amount: v.target_amount,
+        principal_portion: v.target_amount,
+        margin_portion: 0,
+        paid_amount: v.paid_amount,
+        status: v.status === 'PAID' ? 'paid' : 'unpaid',
+        paid_at: v.payment_date,
+        payment_ref: v.payment_ref,
+        payment_kind: v.payment_kind,
+      };
+    });
+
+    const totalMargin = Math.round(Number(pinjaman.markup_amount ?? 0) || 0);
+    if (isGoodsMarkupLoan(pinjaman) && totalMargin > 0 && baseRows.length > 0) {
+      return rebalanceGoodsMarkupSchedulePortions(baseRows, principal, totalMargin);
+    }
+    return baseRows;
+  }
+
+  return existing;
+}
+
+export interface LoanPaidBadgeInfo {
+  kind: 'TOPUP_SETTLED' | 'KLIRING_SETTLED' | 'REGULAR_PAID';
+  label: 'Lunas Kompensasi Top-Up' | 'Lunas Kompensasi Kliring' | 'Lunas Reguler';
+  className: string;
+  settlementEntry: LoanPaymentHistoryEntry | null;
+}
+
+export function getLoanPaidBadgeInfo(pinjaman: any): LoanPaidBadgeInfo {
+  const paymentHistory = parseLoanPaymentHistoryJson(
+    pinjaman?.payment_history_json ?? pinjaman?.payment_history
+  );
+  const closedReason = String(pinjaman?.closed_reason || '').trim().toUpperCase();
+  const topUpEntry = paymentHistory.find((e) => e.kind === 'KOMPENSASI_TOPUP') ?? null;
+  const kliringEntry = paymentHistory.find((e) => e.kind === 'KOMPENSASI_KLIRING') ?? null;
+
+  if (closedReason === 'TOPUP_SETTLED' || topUpEntry) {
+    return {
+      kind: 'TOPUP_SETTLED',
+      label: 'Lunas Kompensasi Top-Up',
+      className:
+        'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200',
+      settlementEntry: topUpEntry,
+    };
+  }
+  if (closedReason.includes('KLIRING') || kliringEntry) {
+    return {
+      kind: 'KLIRING_SETTLED',
+      label: 'Lunas Kompensasi Kliring',
+      className:
+        'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200',
+      settlementEntry: kliringEntry,
+    };
+  }
+  return {
+    kind: 'REGULAR_PAID',
+    label: 'Lunas Reguler',
+    className:
+      'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200',
+    settlementEntry: null,
+  };
+}
+
+export function extractScheduleYear(item: any): string {
+  const period = typeof item?.due_period === 'string' ? item.due_period.trim() : '';
+  if (/^\d{4}/.test(period)) return period.slice(0, 4);
+  const dueDate = typeof item?.due_date === 'string' ? item.due_date.trim() : '';
+  if (/^\d{4}/.test(dueDate)) return dueDate.slice(0, 4);
+  return '';
+}
+
+export interface LoanScheduleViewportBarProps {
+  totalSchedules: number;
+  filteredCount: number;
+  years: string[];
+  selectedYear: string;
+  onSelectYear: (year: string) => void;
+  showAll: boolean;
+  onToggleShowAll: () => void;
+  currentPage: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+  onPageChange: (nextPage: number) => void;
+}
+
+export function LoanScheduleViewportBar({
+  totalSchedules,
+  filteredCount,
+  years,
+  selectedYear,
+  onSelectYear,
+  showAll,
+  onToggleShowAll,
+  currentPage,
+  totalPages,
+  startIndex,
+  endIndex,
+  onPageChange,
+}: LoanScheduleViewportBarProps) {
+  if (totalSchedules <= 24) return null;
+  return (
+    <div
+      data-testid="schedule-large-tenor-controls"
+      className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-semibold text-slate-700">
+          Tenor Panjang ({totalSchedules} Bulan):
+        </span>
+        <select
+          data-testid="schedule-year-filter"
+          aria-label="Filter Tahun Jadwal Angsuran"
+          value={selectedYear}
+          onChange={(e) => onSelectYear(e.target.value)}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          <option value="ALL">Semua Tahun ({totalSchedules} termin)</option>
+          {years.map((yr) => (
+            <option key={yr} value={yr}>
+              Tahun {yr}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          data-testid="btn-toggle-show-all-schedules"
+          onClick={onToggleShowAll}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+        >
+          {showAll ? 'Mode Halaman (24/hal)' : `Tampilkan Semua (${filteredCount})`}
+        </button>
+      </div>
+
+      <div className="flex items-center gap-2 text-slate-600">
+        <span>
+          Menampilkan{' '}
+          <strong className="text-slate-900">
+            {filteredCount === 0 ? 0 : startIndex + 1}–{endIndex}
+          </strong>{' '}
+          dari <strong className="text-slate-900">{filteredCount}</strong> termin
+        </span>
+        {!showAll && totalPages > 1 && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onPageChange(Math.max(1, currentPage - 1))}
+              disabled={currentPage <= 1}
+              className="inline-flex items-center gap-0.5 h-7 px-2 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              Prev
+            </button>
+            <span className="px-1.5 font-semibold text-slate-700">
+              Hal {currentPage}/{totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
+              disabled={currentPage >= totalPages}
+              className="inline-flex items-center gap-0.5 h-7 px-2 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Next
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface LoanEngineSummarySectionProps {
+  pinjaman: any;
+  isTopUpOrKliringClosed?: boolean;
+  onCancelRegularPayment?: (entry: LoanPaymentHistoryEntry) => Promise<void> | void;
+  cancellingRef?: string | null;
+}
+
+export function LoanEngineSummarySection({
+  pinjaman,
+  isTopUpOrKliringClosed = false,
+  onCancelRegularPayment,
+  cancellingRef = null,
+}: LoanEngineSummarySectionProps) {
+  const [activeSubView, setActiveSubView] = useState<'ALL' | 'YEARLY' | 'MONTHLY' | 'HISTORY'>('ALL');
+
+  const yearlySummary = useMemo(
+    () => parseLoanYearlySummaryJson(pinjaman?.yearly_summary_json ?? pinjaman?.yearly_summary),
+    [pinjaman?.yearly_summary_json, pinjaman?.yearly_summary]
+  );
+  const monthlySummary = useMemo(
+    () => parseLoanMonthlySummaryJson(pinjaman?.monthly_summary_json ?? pinjaman?.monthly_summary),
+    [pinjaman?.monthly_summary_json, pinjaman?.monthly_summary]
+  );
+  const paymentHistory = useMemo(
+    () => parseLoanPaymentHistoryJson(pinjaman?.payment_history_json ?? pinjaman?.payment_history),
+    [pinjaman?.payment_history_json, pinjaman?.payment_history]
+  );
+
+  const yearlyEntries = useMemo(
+    () => Object.entries(yearlySummary).sort((a, b) => a[0].localeCompare(b[0])),
+    [yearlySummary]
+  );
+  const monthlyEntries = useMemo(
+    () => Object.entries(monthlySummary).sort((a, b) => a[0].localeCompare(b[0])),
+    [monthlySummary]
+  );
+
+  const txCountByYear = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of paymentHistory) {
+      const yr =
+        (typeof entry.period === 'string' && entry.period.length >= 4 ? entry.period.slice(0, 4) : '') ||
+        (typeof entry.date === 'string' && entry.date.length >= 4 ? entry.date.slice(0, 4) : '');
+      if (yr) {
+        map.set(yr, (map.get(yr) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [paymentHistory]);
+
+  const yearsWithPrunedMonthly = useMemo(
+    () =>
+      yearlyEntries
+        .filter(([yr, bucket]) => {
+          const hasMonthlyForYear = monthlyEntries.some(([mKey]) => mKey.startsWith(`${yr}-`));
+          return (
+            !hasMonthlyForYear &&
+            (bucket.paid > 0 || bucket.terms_paid > 0 || bucket.disbursed > 0)
+          );
+        })
+        .map(([yr]) => yr),
+    [yearlyEntries, monthlyEntries]
+  );
+
+  if (
+    !hasEngine1LoanPayload(pinjaman) &&
+    yearlyEntries.length === 0 &&
+    monthlyEntries.length === 0 &&
+    paymentHistory.length === 0
+  ) {
+    return null;
+  }
+
+  return (
+    <section
+      data-testid="loan-yearly-monthly-summary-section"
+      className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden"
+    >
+      <div className="px-5 py-3.5 border-b border-gray-100 bg-gray-50 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-base font-semibold text-gray-900">
+            Ringkasan Tahunan &amp; Bulanan
+          </h3>
+          <p className="text-xs text-gray-500">
+            Agregat tahunan permanen, rincian bulanan, dan riwayat pembayaran Engine 1.
+          </p>
+        </div>
+        <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-semibold">
+          {(
+            [
+              ['ALL', 'Semua'],
+              ['YEARLY', `Tahunan (${yearlyEntries.length})`],
+              ['MONTHLY', `Bulanan (${monthlyEntries.length})`],
+              ['HISTORY', `Riwayat (${paymentHistory.length})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveSubView(key)}
+              className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                activeSubView === key
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="p-5 space-y-5 text-xs sm:text-sm">
+        {(activeSubView === 'ALL' || activeSubView === 'YEARLY') && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Ringkasan Tahunan (Permanen)
+            </h4>
+            {yearlyEntries.length === 0 ? (
+              <p className="text-xs text-slate-500 italic">
+                Belum ada ringkasan tahunan tercatat.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Tahun</th>
+                      <th className="px-3 py-2 font-semibold text-right">Dicairkan</th>
+                      <th className="px-3 py-2 font-semibold text-right">Total Dibayar</th>
+                      <th className="px-3 py-2 font-semibold text-center">Termin Lunas</th>
+                      <th className="px-3 py-2 font-semibold text-center">Jml Transaksi</th>
+                      <th className="px-3 py-2 font-semibold text-right">Sisa Akhir Tahun</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {yearlyEntries.map(([yr, bucket]) => (
+                      <tr key={yr} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2 font-mono font-bold text-slate-900">{yr}</td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-700">
+                          Rp {bucket.disbursed.toLocaleString('id-ID')}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums font-semibold text-emerald-700">
+                          Rp {bucket.paid.toLocaleString('id-ID')}
+                        </td>
+                        <td className="px-3 py-2 text-center font-medium text-slate-800">
+                          {bucket.terms_paid}
+                        </td>
+                        <td className="px-3 py-2 text-center font-medium text-slate-700">
+                          {txCountByYear.get(yr) ?? 0}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums font-semibold text-slate-900">
+                          Rp {bucket.end_remaining.toLocaleString('id-ID')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(activeSubView === 'ALL' || activeSubView === 'MONTHLY') && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Ringkasan Bulanan
+            </h4>
+            {yearsWithPrunedMonthly.length > 0 && (
+              <div
+                data-testid="monthly-summary-pruned-note"
+                className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed"
+              >
+                Catatan Arsip: Sebagian rincian bulanan tahun lampau ({yearsWithPrunedMonthly.join(', ')}) telah diringkas ke arsip permanen tahunan agar data tetap ringan.
+              </div>
+            )}
+            {monthlyEntries.length === 0 ? (
+              yearsWithPrunedMonthly.length === 0 ? (
+                <p className="text-xs text-slate-500 italic">
+                  Belum ada mutasi ringkasan bulanan.
+                </p>
+              ) : null
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg max-h-56 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Periode</th>
+                      <th className="px-3 py-2 font-semibold text-right">Dibayar</th>
+                      <th className="px-3 py-2 font-semibold text-center">Termin Dibayar</th>
+                      <th className="px-3 py-2 font-semibold text-right">Sisa Pokok</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {monthlyEntries.map(([periodKey, bucket]) => (
+                      <tr key={periodKey} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2 font-mono font-semibold text-slate-900">
+                          {periodKey}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-emerald-700 font-semibold">
+                          Rp {bucket.paid.toLocaleString('id-ID')}
+                        </td>
+                        <td className="px-3 py-2 text-center text-slate-700">
+                          {bucket.terms_paid}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-900">
+                          Rp {bucket.remaining.toLocaleString('id-ID')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(activeSubView === 'ALL' || activeSubView === 'HISTORY') && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Riwayat Transaksi Pembayaran ({paymentHistory.length})
+            </h4>
+            {paymentHistory.length === 0 ? (
+              <p className="text-xs text-slate-500 italic">
+                Belum ada transaksi pembayaran tercatat.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-lg max-h-64 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Referensi</th>
+                      <th className="px-3 py-2 font-semibold">Tanggal / Periode</th>
+                      <th className="px-3 py-2 font-semibold">Jenis</th>
+                      <th className="px-3 py-2 font-semibold">Termin</th>
+                      <th className="px-3 py-2 font-semibold text-right">Nominal</th>
+                      {onCancelRegularPayment && (
+                        <th className="px-3 py-2 font-semibold text-right">Aksi</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {paymentHistory.map((entry, idx) => {
+                      const rangeLabel =
+                        entry.from_term === entry.to_term
+                          ? `Ke-${entry.from_term}`
+                          : `Ke-${entry.from_term} s/d ${entry.to_term}`;
+                      const kindLabel =
+                        entry.kind === 'KOMPENSASI_TOPUP'
+                          ? 'Kompensasi Top-Up'
+                          : entry.kind === 'KOMPENSASI_KLIRING'
+                            ? 'Kompensasi Kliring'
+                            : 'Reguler';
+                      const canCancelEntry =
+                        Boolean(onCancelRegularPayment) &&
+                        entry.kind === 'REGULAR' &&
+                        !isTopUpOrKliringClosed;
+                      return (
+                        <tr key={`${entry.ref}-${idx}`} className="hover:bg-slate-50/70">
+                          <td className="px-3 py-2">
+                            <div className="font-mono font-semibold text-slate-900">
+                              {entry.ref || '-'}
+                            </div>
+                            {entry.notes && (
+                              <div className="text-[11px] text-slate-500 truncate max-w-[220px]">
+                                {entry.notes}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-slate-700">
+                            <div>{entry.date || '-'}</div>
+                            <div className="font-mono text-[11px] text-slate-500">
+                              {entry.period || '-'}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                entry.kind === 'KOMPENSASI_TOPUP'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : entry.kind === 'KOMPENSASI_KLIRING'
+                                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {kindLabel}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 font-medium text-slate-800">{rangeLabel}</td>
+                          <td className="px-3 py-2 text-right font-semibold tabular-nums text-emerald-700">
+                            Rp {entry.amount.toLocaleString('id-ID')}
+                          </td>
+                          {onCancelRegularPayment && (
+                            <td className="px-3 py-2 text-right">
+                              {canCancelEntry ? (
+                                <button
+                                  type="button"
+                                  data-testid={`btn-cancel-payment-${entry.ref}`}
+                                  onClick={() => void onCancelRegularPayment(entry)}
+                                  disabled={cancellingRef === entry.ref}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                                >
+                                  {cancellingRef === entry.ref ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <RotateCcw className="w-3 h-3" />
+                                  )}
+                                  Cancel Pembayaran
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 // Helper modal for partial payments
 function PartialPaymentModal({ 
   isOpen, 
@@ -297,14 +872,22 @@ export default function LoanDetailModal({
   onOpenCashFlowJournal,
   loadingJournal = false,
 }: LoanDetailModalProps) {
+  const { showToast, showConfirm } = useFeedback();
   const [pinjaman, setPinjaman] = useState<any>(initialPinjaman);
   const [schedules, setSchedules] = useState<any[]>(initialSchedules);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activePayment, setActivePayment] = useState<any | null>(null);
+  const [cancellingRef, setCancellingRef] = useState<string | null>(null);
+  const [scheduleYearFilter, setScheduleYearFilter] = useState<string>('ALL');
+  const [scheduleShowAll, setScheduleShowAll] = useState<boolean>(false);
+  const [schedulePage, setSchedulePage] = useState<number>(1);
 
   useEffect(() => {
     if (isOpen && loanId) {
+      setScheduleYearFilter('ALL');
+      setScheduleShowAll(false);
+      setSchedulePage(1);
       loadData(loanId);
     } else {
       setPinjaman(null);
@@ -318,10 +901,11 @@ export default function LoanDetailModal({
     try {
       setLoading(true);
       setError(null);
-      const [pinjamanData, schedulesData] = await Promise.all([
-        loanService.getLoanById(targetId),
-        loanService.getLoanSchedules(targetId)
-      ]);
+      const pinjamanData = await loanService.getLoanById(targetId);
+      const schedulesData =
+        Array.isArray(pinjamanData?.loan_schedules) && pinjamanData.loan_schedules.length > 0
+          ? pinjamanData.loan_schedules
+          : await loanService.getLoanSchedules(targetId);
       const safeSchedules = schedulesData || [];
       let finalSchedules = safeSchedules;
       let normalizedPinjaman = pinjamanData;
@@ -401,16 +985,79 @@ export default function LoanDetailModal({
     onSuccess?.();
   };
 
+  const handleCancelRegularPayment = async (entry: LoanPaymentHistoryEntry) => {
+    if (!loanId || !entry?.ref || cancellingRef) return;
+    const confirmed = await showConfirm({
+      title: 'Konfirmasi Cancel Pembayaran',
+      message: `Apakah Anda yakin ingin melakukan Cancel Pembayaran untuk referensi ${entry.ref} (Termin ke-${entry.from_term}${entry.to_term > entry.from_term ? ` s/d ${entry.to_term}` : ''}, Rp ${entry.amount.toLocaleString('id-ID')})?`,
+      confirmText: 'Ya, Cancel Pembayaran',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
+
+    setCancellingRef(entry.ref);
+    try {
+      await loanService.cancelLoanPayment({
+        loanId,
+        ref: entry.ref,
+      });
+      showToast('Cancel Pembayaran berhasil diproses.', 'success');
+      await loadData(loanId);
+      onSuccess?.();
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal memproses Cancel Pembayaran.', 'error');
+    } finally {
+      setCancellingRef(null);
+    }
+  };
+
+  const schedule = useMemo(
+    () => resolveEngine1DisplaySchedules(pinjaman, schedules),
+    [pinjaman, schedules]
+  );
+
+  const scheduleYears = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of schedule) {
+      const y = extractScheduleYear(item);
+      if (y) set.add(y);
+    }
+    return Array.from(set).sort();
+  }, [schedule]);
+
+  const filteredSchedule = useMemo(() => {
+    if (scheduleYearFilter === 'ALL') return schedule;
+    return schedule.filter((item) => extractScheduleYear(item) === scheduleYearFilter);
+  }, [schedule, scheduleYearFilter]);
+
+  const SCHEDULE_PAGE_SIZE = 24;
+  const totalSchedulePages = Math.max(
+    1,
+    Math.ceil(filteredSchedule.length / SCHEDULE_PAGE_SIZE)
+  );
+  const safeSchedulePage = Math.min(schedulePage, totalSchedulePages);
+  const scheduleStartIdx =
+    schedule.length > 24 && !scheduleShowAll
+      ? (safeSchedulePage - 1) * SCHEDULE_PAGE_SIZE
+      : 0;
+  const scheduleEndIdx =
+    schedule.length > 24 && !scheduleShowAll
+      ? Math.min(scheduleStartIdx + SCHEDULE_PAGE_SIZE, filteredSchedule.length)
+      : filteredSchedule.length;
+  const visibleSchedule = filteredSchedule.slice(scheduleStartIdx, scheduleEndIdx);
+
   if (!isOpen) return null;
 
-  const schedule = schedules;
-  const lunasCount = schedules.filter(s => getInstallmentPeriodStatus(s).isPaid).length;
+  const lunasCount = schedule.filter(s => getInstallmentPeriodStatus(s).isPaid).length;
   const sisaCicilan = Math.max(0, (pinjaman?.tenor || 0) - lunasCount);
-  const totalPaid = schedules.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
-  const totalTarget = schedules.reduce((sum, s) => sum + Number(s.target_amount || 0), 0);
+  const totalPaid = schedule.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
+  const totalTarget = schedule.reduce((sum, s) => sum + Number(s.target_amount || 0), 0);
   const principalAmount = Number(pinjaman?.principal_amount || pinjaman?.amount || totalTarget);
   const sisaPinjaman = Math.max(0, principalAmount - totalPaid);
   const contractStatus = resolveLoanContractStatus(pinjaman, schedule, sisaPinjaman);
+  const paidBadgeInfo = contractStatus === 'lunas' ? getLoanPaidBadgeInfo(pinjaman) : null;
+  const isTopUpOrKliringClosed =
+    paidBadgeInfo?.kind === 'TOPUP_SETTLED' || paidBadgeInfo?.kind === 'KLIRING_SETTLED';
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 overflow-y-auto">
@@ -478,7 +1125,14 @@ export default function LoanDetailModal({
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
                   <div>
                     <p className="text-xs text-gray-500 mb-1">Status Pinjaman</p>
-                    <StatusBadge status={contractStatus} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge status={contractStatus} />
+                      {paidBadgeInfo && (
+                        <span data-testid="badge-paid-kind" className={paidBadgeInfo.className}>
+                          {paidBadgeInfo.label}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <p className="text-xs text-gray-500 mb-1">Jenis Pinjaman</p>
@@ -509,6 +1163,32 @@ export default function LoanDetailModal({
                   </div>
                 </div>
               </div>
+
+              {paidBadgeInfo?.kind === 'TOPUP_SETTLED' && paidBadgeInfo.settlementEntry && (
+                <div
+                  data-testid="topup-settlement-range-info"
+                  className="bg-amber-50/80 rounded-xl border border-amber-200 p-4 text-xs sm:text-sm text-amber-950 space-y-1"
+                >
+                  <div className="font-bold text-amber-900">
+                    Pelunasan Kompensasi Top-Up (1 Entri Rentang)
+                  </div>
+                  <p>
+                    Termin{' '}
+                    <strong>
+                      Ke-{paidBadgeInfo.settlementEntry.from_term} s/d {paidBadgeInfo.settlementEntry.to_term}
+                    </strong>{' '}
+                    • Nominal{' '}
+                    <strong>
+                      Rp {paidBadgeInfo.settlementEntry.amount.toLocaleString('id-ID')}
+                    </strong>{' '}
+                    • Tanggal {paidBadgeInfo.settlementEntry.date} • Ref{' '}
+                    <span className="font-mono">{paidBadgeInfo.settlementEntry.ref}</span>
+                  </p>
+                  {paidBadgeInfo.settlementEntry.notes && (
+                    <p className="text-xs text-amber-800">{paidBadgeInfo.settlementEntry.notes}</p>
+                  )}
+                </div>
+              )}
 
               {/* Ringkasan Pembiayaan Barang (Murabahah) jika berlaku */}
               {isGoodsMarkupLoan(pinjaman) && (
@@ -597,6 +1277,14 @@ export default function LoanDetailModal({
                 </div>
               )}
 
+              {/* Ringkasan Tahunan & Bulanan Engine 1 */}
+              <LoanEngineSummarySection
+                pinjaman={pinjaman}
+                isTopUpOrKliringClosed={isTopUpOrKliringClosed}
+                onCancelRegularPayment={handleCancelRegularPayment}
+                cancellingRef={cancellingRef}
+              />
+
               {/* Jadwal Angsuran Table */}
               <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
                 <div className="px-5 py-3 border-b border-gray-100 flex justify-between items-center bg-gray-50">
@@ -605,6 +1293,26 @@ export default function LoanDetailModal({
                     {lunasCount} dari {schedule.length} periode terbayar
                   </span>
                 </div>
+                <LoanScheduleViewportBar
+                  totalSchedules={schedule.length}
+                  filteredCount={filteredSchedule.length}
+                  years={scheduleYears}
+                  selectedYear={scheduleYearFilter}
+                  onSelectYear={(yr) => {
+                    setScheduleYearFilter(yr);
+                    setSchedulePage(1);
+                  }}
+                  showAll={scheduleShowAll}
+                  onToggleShowAll={() => {
+                    setScheduleShowAll((prev) => !prev);
+                    setSchedulePage(1);
+                  }}
+                  currentPage={safeSchedulePage}
+                  totalPages={totalSchedulePages}
+                  startIndex={scheduleStartIdx}
+                  endIndex={scheduleEndIdx}
+                  onPageChange={setSchedulePage}
+                />
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead className="bg-gray-50 text-gray-600">
@@ -619,7 +1327,7 @@ export default function LoanDetailModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {schedule.map((item) => {
+                      {visibleSchedule.map((item) => {
                         const statusInfo = getInstallmentPeriodStatus(item);
                         const { principalPortion, marginPortion } = computeScheduleDisplayPortions(item, pinjaman);
                         return (
