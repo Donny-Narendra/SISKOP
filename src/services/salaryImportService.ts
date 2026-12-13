@@ -1,6 +1,23 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getCachedMasterWithinCooldown,
+  getServerSyncVersions,
+  invalidateMasterCache,
+} from '../utils/masterSyncCache';
+import {
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  isValidPeriodKey,
+} from '../shared/engines/loanScheduleEngine';
+import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
+import { type InitialLoanRow } from '../utils/initialLoansParser';
+import {
+  getSyncedActiveLoans,
+  normalizeEngine1LoanRow,
+  type InitialLoansSyncResult,
+  type Loan,
+} from './loanService';
 import {
   getDepositTypes,
   getSyncedMemberDeposits,
@@ -826,7 +843,7 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     rateTiers,
     memberLebaranRates,
     periodDepositTxs,
-    loanMatrixRes,
+    syncedActiveLoansResult,
     storeCreditRes,
     activeFailedDebits,
   ] = await Promise.all([
@@ -843,10 +860,26 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     )
       .then((r) => (Array.isArray(r?.transactions) ? r.transactions : []))
       .catch(() => []),
-    apiFetch<{ loans?: any[]; schedules?: any[] }>(
-      `/api/loans/matrix?year=${encodeURIComponent(String(year))}`,
-      { method: 'GET' }
-    ).catch(() => ({ loans: [], schedules: [] })),
+    (async (): Promise<Loan[]> => {
+      try {
+        const cooldownHit = await getCachedMasterWithinCooldown<Loan[]>('active_loans').catch(
+          () => null
+        );
+        if (cooldownHit && Array.isArray(cooldownHit.data)) {
+          return cooldownHit.data;
+        }
+        const versionsRes = await getServerSyncVersions(['active_loans']).catch(() => null);
+        if (
+          typeof versionsRes?.versions?.active_loans === 'number' &&
+          Number.isFinite(versionsRes.versions.active_loans)
+        ) {
+          return await getSyncedActiveLoans({ prefetchedVersions: versionsRes });
+        }
+      } catch {
+        // Fallback ke /api/loans/matrix di bawah
+      }
+      return [];
+    })(),
     apiFetch<{ plans?: any[]; schedules?: any[] }>(
       '/api/store-credit?plan_status=active',
       { method: 'GET' }
@@ -855,6 +888,20 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       .then((r) => (Array.isArray(r?.records) ? r.records : []))
       .catch(() => []),
   ]);
+
+  const hasEngine1SyncedLoans =
+    Array.isArray(syncedActiveLoansResult) &&
+    syncedActiveLoansResult.length > 0 &&
+    syncedActiveLoansResult.some(
+      (l) => Boolean(l?.first_due_period) || l?.monthly_installment !== undefined
+    );
+
+  const loanMatrixRes = hasEngine1SyncedLoans
+    ? { loans: syncedActiveLoansResult, schedules: [] as any[] }
+    : await apiFetch<{ loans?: any[]; schedules?: any[] }>(
+        `/api/loans/matrix?year=${encodeURIComponent(String(year))}`,
+        { method: 'GET' }
+      ).catch(() => ({ loans: [], schedules: [] }));
 
   let depositTypes = Array.isArray(syncedDepositTypes) ? syncedDepositTypes : [];
   if (depositTypes.length === 0) {
@@ -939,16 +986,44 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     paidSavingsMap.set(mId, cur);
   }
 
-  // 2. Loan installments for (year, month)
+  // 2. Loan installments for (year, month) — Engine 1 virtual schedule + paralel beda jenis
   const loanOwnerMap = new Map<string, string>();
   const loansWithSchedules = new Set<string>();
+  const engine1LoanIds = new Set<string>();
   for (const l of activeLoans) {
     if (l.id && l.member_id) loanOwnerMap.set(l.id, l.member_id);
   }
   const loanDueByMember = new Map<string, number>();
   const ymPrefix = `${year}-${String(month).padStart(2, '0')}`;
 
+  for (const l of activeLoans) {
+    const hasEngine1 =
+      (typeof l.first_due_period === 'string' && isValidPeriodKey(l.first_due_period.trim())) ||
+      Number(l.monthly_installment ?? 0) > 0;
+    if (!hasEngine1 || !l.id || !l.member_id) continue;
+
+    engine1LoanIds.add(l.id);
+    loansWithSchedules.add(l.id);
+    const normalized = normalizeEngine1LoanRow(l);
+    const state = hydrateLoanEngineStateFromRow({
+      ...normalized,
+      id: String(l.id),
+      member_id: String(l.member_id),
+      principal_amount: Math.max(
+        0,
+        Math.round(Number(normalized.principal_amount ?? normalized.amount ?? 0) || 0)
+      ),
+    });
+    const virtualRows = generateVirtualLoanSchedule(state);
+    for (const v of virtualRows) {
+      if (v.due_period === ymPrefix && v.status === 'UNPAID' && v.target_amount > 0) {
+        loanDueByMember.set(l.member_id, (loanDueByMember.get(l.member_id) || 0) + v.target_amount);
+      }
+    }
+  }
+
   for (const sched of unpaidLoanSchedules) {
+    if (sched.loan_id && engine1LoanIds.has(sched.loan_id)) continue;
     const ownerId = sched.member_id || loanOwnerMap.get(sched.loan_id);
     if (!ownerId) continue;
     if (sched.loan_id) loansWithSchedules.add(sched.loan_id);
@@ -1182,4 +1257,343 @@ export async function exportPayrollBillingBySatkerExcel(params: {
   window.URL.revokeObjectURL(url);
 
   return { exportedCount: targetMembers.length, totalBill: grandTotal };
+}
+
+export interface LoanPayrollDeductionRow {
+  loanId?: string;
+  memberId?: string;
+  nrp?: string;
+  loanTypeCode?: string;
+  amount?: number;
+  count?: number;
+  period?: string;
+  paymentDate?: string;
+  satker?: string;
+  ref?: string;
+  notes?: string;
+}
+
+export interface ImportLoanPayrollDeductionsParams {
+  rows: LoanPayrollDeductionRow[];
+  year: number;
+  month: number;
+  batchRef?: string;
+  paymentMethod?: string;
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+  onProgress?: (progress: SalaryImportProgress) => void;
+}
+
+export interface ImportLoanPayrollDeductionsResult {
+  success: boolean;
+  totalProcessed: number;
+  totalInstallmentsPaid: number;
+  totalAmountCollected: number;
+  cashFlowRefs: string[];
+  batchRef: string;
+}
+
+/**
+ * Mengirimkan batch angsuran potong gaji bulanan Engine 1 ke `POST /api/loans/repayments`
+ * (`action: 'batch_fifo'`), mendukung pinjaman paralel lewat `loan_type_code` dan
+ * menginvalidasi cache `'active_loans'` setelah selesai.
+ */
+export async function importLoanPayrollDeductions(
+  params: ImportLoanPayrollDeductionsParams
+): Promise<ImportLoanPayrollDeductionsResult> {
+  const {
+    rows,
+    year,
+    month,
+    batchRef,
+    paymentMethod = 'potong_gaji',
+    recordCashFlow = true,
+    auditMode = false,
+    onProgress,
+  } = params;
+
+  const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
+  const resolvedBatchRef =
+    (batchRef || '').trim() || `PAYROLL-LOAN-${year}-${String(month).padStart(2, '0')}`;
+
+  // Resolve member_id by NRP in 1 request if any row only supplies NRP
+  const needsMemberLookup = rows.some((r) => !r.loanId && !r.memberId && Boolean(r.nrp));
+  const memberIdByNrp = new Map<string, string>();
+  if (needsMemberLookup) {
+    const membersRes = await apiFetch<{ members?: Array<{ id: string; nrp: string }> }>(
+      '/api/members',
+      { method: 'GET' }
+    );
+    for (const m of membersRes?.members || []) {
+      const cleanNrp = normalizeNrpValue(m.nrp);
+      if (cleanNrp && m.id) {
+        memberIdByNrp.set(cleanNrp, m.id);
+        memberIdByNrp.set(stripLeadingZeros(cleanNrp), m.id);
+      }
+    }
+  }
+
+  // Deduplicate by loan_id or (member_id, loan_type_code) keeping latest row
+  const deduped = new Map<string, Record<string, unknown>>();
+  for (const r of rows) {
+    const cleanLoanId = String(r.loanId || '').trim();
+    const cleanNrp = normalizeNrpValue(r.nrp);
+    const resolvedMemberId =
+      String(r.memberId || '').trim() ||
+      (cleanNrp ? memberIdByNrp.get(cleanNrp) ?? memberIdByNrp.get(stripLeadingZeros(cleanNrp)) ?? '' : '');
+    const cleanTypeCode = String(r.loanTypeCode || '').trim().toUpperCase();
+
+    if (!cleanLoanId && !resolvedMemberId) continue;
+
+    const dedupeKey = cleanLoanId
+      ? `loan:${cleanLoanId}`
+      : `member:${resolvedMemberId}::${cleanTypeCode || 'DEFAULT'}`;
+
+    deduped.set(dedupeKey, {
+      ...(cleanLoanId ? { loan_id: cleanLoanId } : {}),
+      ...(resolvedMemberId ? { member_id: resolvedMemberId } : {}),
+      ...(cleanTypeCode ? { loan_type_code: cleanTypeCode } : {}),
+      ...(r.amount !== undefined ? { amount: Math.round(Number(r.amount)) } : {}),
+      ...(r.count !== undefined ? { count: r.count } : {}),
+      ...(r.period ? { period: r.period } : {}),
+      ...(r.paymentDate ? { payment_date: r.paymentDate } : {}),
+      ...(r.satker ? { satker: r.satker } : {}),
+      ...(r.ref ? { ref: r.ref } : {}),
+      ...(r.notes ? { notes: r.notes } : {}),
+    });
+  }
+
+  const items = Array.from(deduped.values());
+  const total = items.length;
+  onProgress?.({
+    processed: 0,
+    total,
+    currentLabel: 'Memproses angsuran potong gaji pinjaman...',
+    updatedCount: 0,
+    skippedCount: Math.max(0, rows.length - total),
+  });
+
+  if (total === 0) {
+    return {
+      success: true,
+      totalProcessed: 0,
+      totalInstallmentsPaid: 0,
+      totalAmountCollected: 0,
+      cashFlowRefs: [],
+      batchRef: resolvedBatchRef,
+    };
+  }
+
+  const CHUNK_SIZE = 250;
+  let processed = 0;
+  let totalInstallmentsPaid = 0;
+  let totalAmountCollected = 0;
+  const cashFlowRefs = new Set<string>();
+
+  for (let i = 0; i < total; i += CHUNK_SIZE) {
+    const chunk = items.slice(i, i + CHUNK_SIZE);
+    const res = await apiFetch<{
+      success?: boolean;
+      totalInstallmentsPaid?: number;
+      totalAmountCollected?: number;
+      cashFlowRefs?: string[];
+    }>('/api/loans/repayments', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'batch_fifo',
+        batch_ref: resolvedBatchRef,
+        year,
+        month,
+        cutoff_date: effectivePeriodDate,
+        payment_method: paymentMethod,
+        record_cash_flow: auditMode ? false : recordCashFlow,
+        ...(auditMode ? { audit_mode: true } : {}),
+        items: chunk,
+      }),
+    });
+
+    processed = Math.min(processed + chunk.length, total);
+    totalInstallmentsPaid += Number(res?.totalInstallmentsPaid ?? 0);
+    totalAmountCollected += Number(res?.totalAmountCollected ?? 0);
+    for (const ref of res?.cashFlowRefs || []) {
+      if (ref) cashFlowRefs.add(ref);
+    }
+
+    onProgress?.({
+      processed,
+      total,
+      currentLabel: `Memproses angsuran pinjaman (${processed}/${total})...`,
+      updatedCount: processed,
+      skippedCount: Math.max(0, rows.length - total),
+    });
+  }
+
+  await invalidateMasterCache('active_loans');
+
+  return {
+    success: true,
+    totalProcessed: total,
+    totalInstallmentsPaid,
+    totalAmountCollected,
+    cashFlowRefs: Array.from(cashFlowRefs),
+    batchRef: resolvedBatchRef,
+  };
+}
+
+export interface CancelLoanPayrollDeductionsParams {
+  batchRef?: string;
+  loanIds?: string[];
+  period?: string;
+  items?: Array<{ loanId?: string; termNumber?: number; period?: string; ref?: string }>;
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+}
+
+/**
+ * Membatalkan batch angsuran potong gaji pinjaman menggunakan `action: 'cancel_pembayaran'`
+ * dan menginvalidasi cache `'active_loans'`.
+ */
+export async function cancelLoanPayrollDeductions(
+  params: CancelLoanPayrollDeductionsParams
+): Promise<Record<string, unknown>> {
+  const payload: Record<string, unknown> = {
+    action: 'cancel_pembayaran',
+  };
+  if (params.batchRef) payload.batch_ref = params.batchRef;
+  if (Array.isArray(params.loanIds) && params.loanIds.length > 0) {
+    payload.loan_ids = params.loanIds;
+  }
+  if (params.period) payload.period = params.period;
+  if (Array.isArray(params.items) && params.items.length > 0) {
+    payload.items = params.items.map((item) => ({
+      ...(item.loanId ? { loan_id: item.loanId } : {}),
+      ...(item.termNumber !== undefined ? { term_number: item.termNumber } : {}),
+      ...(item.period ? { period: item.period } : {}),
+      ...(item.ref ? { ref: item.ref } : {}),
+    }));
+  }
+  if (params.recordCashFlow !== undefined) payload.record_cash_flow = params.recordCashFlow;
+  if (params.auditMode !== undefined) payload.audit_mode = params.auditMode;
+
+  const res = await apiFetch<Record<string, unknown>>('/api/loans/repayments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  await invalidateMasterCache('active_loans');
+  return res;
+}
+
+export interface ImportInitialLoansEngine1Params {
+  rows: Array<
+    InitialLoanRow & {
+      loan_type_code?: string;
+      first_due_period?: string;
+      member_id?: string;
+    }
+  >;
+  effectiveDate?: string;
+  mode?: 'replace' | 'full' | 'append' | 'strict' | 'audit' | 'saldo_awal_tanpa_kas';
+  recordCashFlow?: boolean;
+  batchRef?: string;
+  skipNameCheck?: boolean;
+  onProgress?: (current: number, total: number) => void;
+}
+
+/**
+ * Mengimpor saldo awal pinjaman Engine 1 (mendukung paralel beda `loan_type_code`)
+ * ke `POST /api/loans/import` dan menginvalidasi cache `'active_loans'`.
+ */
+export async function importInitialLoansEngine1(
+  params: ImportInitialLoansEngine1Params
+): Promise<InitialLoansSyncResult> {
+  const {
+    rows,
+    effectiveDate,
+    mode,
+    recordCashFlow = true,
+    batchRef,
+    skipNameCheck,
+    onProgress,
+  } = params;
+
+  const trimmedEffective =
+    typeof effectiveDate === 'string' && effectiveDate.trim()
+      ? effectiveDate.trim()
+      : new Date().toISOString().slice(0, 10);
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return {
+      insertedCount: 0,
+      skippedCount: 0,
+      skippedNrps: [],
+      effectiveDate: trimmedEffective,
+    };
+  }
+
+  const deduped = new Map<string, (typeof rows)[number]>();
+  const keyless: Array<(typeof rows)[number]> = [];
+  for (const row of rows) {
+    const nrpKey = normalizeNrpValue(row.nrp);
+    const typeKey = String(
+      row.loan_type_code || row.jenis_pinjaman || row.loan_type_id || ''
+    )
+      .trim()
+      .toUpperCase();
+    if (nrpKey && typeKey) {
+      deduped.set(`${nrpKey}::${typeKey}`, row);
+    } else {
+      keyless.push(row);
+    }
+  }
+  const uniqueRows = [...deduped.values(), ...keyless];
+
+  const CHUNK_SIZE = 50;
+  let insertedCount = 0;
+  let skippedCount = 0;
+  const skippedNrps: string[] = [];
+  let resolvedEffectiveDate = trimmedEffective;
+  let processed = 0;
+
+  onProgress?.(0, uniqueRows.length);
+
+  for (let i = 0; i < uniqueRows.length; i += CHUNK_SIZE) {
+    const chunk = uniqueRows.slice(i, i + CHUNK_SIZE);
+    const res = await apiFetch<{
+      insertedCount?: number;
+      skippedCount?: number;
+      skippedNrps?: string[];
+      effectiveDate?: string;
+    }>('/api/loans/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        rows: chunk,
+        effective_date: trimmedEffective,
+        record_cash_flow: recordCashFlow,
+        ...(mode ? { mode } : {}),
+        ...(batchRef ? { batch_ref: batchRef } : {}),
+        ...(skipNameCheck !== undefined ? { skip_name_check: skipNameCheck } : {}),
+      }),
+    });
+
+    insertedCount += Number(res?.insertedCount ?? 0);
+    skippedCount += Number(res?.skippedCount ?? 0);
+    if (Array.isArray(res?.skippedNrps)) {
+      skippedNrps.push(...res.skippedNrps);
+    }
+    if (res?.effectiveDate) {
+      resolvedEffectiveDate = res.effectiveDate;
+    }
+
+    processed = Math.min(processed + chunk.length, uniqueRows.length);
+    onProgress?.(processed, uniqueRows.length);
+  }
+
+  await invalidateMasterCache('active_loans');
+
+  return {
+    insertedCount,
+    skippedCount,
+    skippedNrps,
+    effectiveDate: resolvedEffectiveDate,
+  };
 }

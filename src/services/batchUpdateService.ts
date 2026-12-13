@@ -1,7 +1,19 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getCachedMasterWithinCooldown,
+  getServerSyncVersions,
+  invalidateMasterCache,
+} from '../utils/masterSyncCache';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
+import {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  isValidPeriodKey,
+  parseVirtualLoanScheduleId,
+} from '../shared/engines/loanScheduleEngine';
+import { getSyncedActiveLoans, normalizeEngine1LoanRow, type Loan } from './loanService';
 import {
   getDepositTypes,
   getSyncedMemberDeposits,
@@ -341,6 +353,88 @@ function matchesDueDatePeriod(dueDate: unknown, month: number, year: number): bo
   return d.getMonth() + 1 === month && d.getFullYear() === year;
 }
 
+function getLastDayOfMonthIsoFromPeriod(periodKey: string): string {
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7));
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return `${periodKey}-01`;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function hasGenuineEngine1LoanShape(rawLoan: any): boolean {
+  if (!rawLoan || typeof rawLoan !== 'object') return false;
+  if (
+    typeof rawLoan.first_due_period === 'string' &&
+    isValidPeriodKey(rawLoan.first_due_period.trim())
+  ) {
+    return true;
+  }
+  if (
+    rawLoan.monthly_installment !== undefined &&
+    rawLoan.monthly_installment !== null &&
+    Number(rawLoan.monthly_installment) > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof rawLoan.payment_history_json === 'string' &&
+    rawLoan.payment_history_json.trim().length > 0 &&
+    rawLoan.payment_history_json.trim() !== '[]'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildEngine1SchedulesForBatch(loan: any): any[] {
+  if (!loan?.id) return [];
+  const normalized = normalizeEngine1LoanRow(loan);
+  const state = hydrateLoanEngineStateFromRow({
+    ...normalized,
+    id: String(loan.id),
+    member_id: String(normalized.member_id ?? loan.member_id ?? ''),
+    principal_amount: Math.max(
+      0,
+      Math.round(Number(normalized.principal_amount ?? normalized.amount ?? 0) || 0)
+    ),
+  });
+  const virtualRows = generateVirtualLoanSchedule(state);
+  return virtualRows.map((v) => ({
+    id: formatVirtualLoanScheduleId(String(loan.id), v.term_number),
+    loan_id: String(loan.id),
+    period_number: v.term_number,
+    term_number: v.term_number,
+    due_date: getLastDayOfMonthIsoFromPeriod(v.due_period),
+    due_period: v.due_period,
+    target_amount: v.target_amount,
+    paid_amount: v.paid_amount,
+    status: v.status === 'PAID' ? 'paid' : 'unpaid',
+  }));
+}
+
+async function readActiveLoansCacheSafely(): Promise<Loan[] | null> {
+  try {
+    const cooldownHit = await getCachedMasterWithinCooldown<Loan[]>('active_loans').catch(
+      () => null
+    );
+    if (cooldownHit && Array.isArray(cooldownHit.data)) {
+      return cooldownHit.data;
+    }
+    const versionsRes = await getServerSyncVersions(['active_loans']).catch(() => null);
+    if (
+      typeof versionsRes?.versions?.active_loans === 'number' &&
+      Number.isFinite(versionsRes.versions.active_loans)
+    ) {
+      return await getSyncedActiveLoans({ prefetchedVersions: versionsRes });
+    }
+  } catch {
+    // Fallback aman ke fetch server langsung bila cache/sync tidak tersedia
+  }
+  return null;
+}
+
 function normalizeCanonicalDepositAlias(code?: string | null): string {
   const upper = String(code || '').trim().toUpperCase();
   if (upper === 'SP' || upper === 'POKOK') return 'POKOK';
@@ -497,14 +591,39 @@ export const downloadBatchTemplate = async (type: 'savings' | 'loans', month: nu
     ];
 
     try {
-      const loansRes = await apiFetch<{ loans?: any[] }>('/api/loans?status=ACTIVE', {
-        method: 'GET',
-      });
-      const activeLoans = Array.isArray(loansRes?.loans) ? loansRes.loans : [];
+      let activeLoans: any[] = (await readActiveLoansCacheSafely()) ?? [];
+      if (activeLoans.length === 0) {
+        const scopeRes = await apiFetch<{ loans?: any[] }>('/api/loans?scope=active', {
+          method: 'GET',
+        }).catch(() => null);
+        if (Array.isArray(scopeRes?.loans) && scopeRes.loans.length > 0) {
+          activeLoans = scopeRes.loans;
+        } else {
+          const loansRes = await apiFetch<{ loans?: any[] }>('/api/loans?status=ACTIVE', {
+            method: 'GET',
+          });
+          activeLoans = Array.isArray(loansRes?.loans) ? loansRes.loans : [];
+        }
+      }
 
       const loanDetails: Array<{ loan: any; schedules: any[] }> = [];
-      for (let i = 0; i < activeLoans.length; i += 10) {
-        const chunk = activeLoans.slice(i, i + 10);
+      const legacyToFetch: any[] = [];
+
+      for (const loan of activeLoans) {
+        if (Array.isArray(loan.loan_schedules) && loan.loan_schedules.length > 0) {
+          loanDetails.push({ loan, schedules: loan.loan_schedules });
+        } else if (hasGenuineEngine1LoanShape(loan)) {
+          loanDetails.push({
+            loan: normalizeEngine1LoanRow(loan),
+            schedules: buildEngine1SchedulesForBatch(loan),
+          });
+        } else {
+          legacyToFetch.push(loan);
+        }
+      }
+
+      for (let i = 0; i < legacyToFetch.length; i += 10) {
+        const chunk = legacyToFetch.slice(i, i + 10);
         const fetched = await Promise.all(
           chunk.map(async (loan) => {
             try {
@@ -513,11 +632,17 @@ export const downloadBatchTemplate = async (type: 'savings' | 'loans', month: nu
                 { method: 'GET' }
               );
               const detailLoan = detailRes?.loan ?? loan;
-              const schedules = Array.isArray(detailRes?.schedules)
+              const rawScheds = Array.isArray(detailRes?.schedules)
                 ? detailRes.schedules
                 : Array.isArray(detailLoan?.loan_schedules)
                   ? detailLoan.loan_schedules
                   : [];
+              const schedules =
+                rawScheds.length > 0
+                  ? rawScheds
+                  : hasGenuineEngine1LoanShape(detailLoan)
+                    ? buildEngine1SchedulesForBatch(detailLoan)
+                    : [];
               return { loan: detailLoan, schedules };
             } catch {
               return { loan, schedules: [] as any[] };
@@ -527,13 +652,27 @@ export const downloadBatchTemplate = async (type: 'savings' | 'loans', month: nu
         loanDetails.push(...fetched);
       }
 
+      const targetPeriod = `${year}-${String(month).padStart(2, '0')}`;
       for (const { loan, schedules } of loanDetails) {
-        const member = loan.anggota;
+        const member =
+          loan.anggota ||
+          loan.member ||
+          (loan.member_nrp || loan.member_nama
+            ? {
+                nrp: loan.member_nrp,
+                nama: loan.member_nama,
+                bank_account_number: loan.member_bank_account_number ?? null,
+              }
+            : null);
         if (!member) continue;
 
-        const currentSchedule = schedules.find((s: any) =>
-          matchesDueDatePeriod(s?.due_date, month, year)
-        );
+        const currentSchedule =
+          schedules.find((s: any) =>
+            matchesDueDatePeriod(s?.due_period ?? s?.due_date, month, year)
+          ) ??
+          (loan.next_unpaid_period === targetPeriod
+            ? schedules.find((s: any) => s?.status !== 'paid')
+            : undefined);
         const target = currentSchedule ? Number(currentSchedule.target_amount ?? 0) : 0;
         const paid = currentSchedule ? Number(currentSchedule.paid_amount ?? 0) : 0;
 
@@ -790,31 +929,58 @@ export const executeBatchUpdate = async (
             message: `Update massal simpanan berhasil diproses (${recurringRows.length} simpanan rutin, ${pokokRows.length} simpanan pokok).`
         };
     } else {
-        // Loans via Cloudflare D1 /api/loans/:id + /api/loans/repayments
+        // Loans Engine 1: gunakan cache 'active_loans' / virtual schedule + batch_fifo (1 kas konsolidasi),
+        // dengan fallback kompatibel untuk jadwal legacy.
         const uniqueLoanIds = Array.from(
             new Set(validRows.map((r) => String(r.ref_id || '').trim()).filter(Boolean))
         );
 
+        const loanById = new Map<string, any>();
         const schedulesByLoanId = new Map<string, any[]>();
-        for (let i = 0; i < uniqueLoanIds.length; i += 10) {
-            const chunk = uniqueLoanIds.slice(i, i + 10);
+
+        const cachedLoans = await readActiveLoansCacheSafely();
+        if (Array.isArray(cachedLoans) && cachedLoans.length > 0) {
+            for (const cLoan of cachedLoans) {
+                if (!cLoan?.id) continue;
+                loanById.set(cLoan.id, cLoan);
+                if (hasGenuineEngine1LoanShape(cLoan)) {
+                    schedulesByLoanId.set(cLoan.id, buildEngine1SchedulesForBatch(cLoan));
+                }
+            }
+        }
+
+        const missingLoanIds = uniqueLoanIds.filter((id) => !schedulesByLoanId.has(id));
+        for (let i = 0; i < missingLoanIds.length; i += 10) {
+            const chunk = missingLoanIds.slice(i, i + 10);
             await Promise.all(
                 chunk.map(async (loanId) => {
                     const detailRes = await apiFetch<{ loan?: any; schedules?: any[] }>(
                         `/api/loans/${encodeURIComponent(loanId)}`,
                         { method: 'GET' }
                     );
-                    const schedules = Array.isArray(detailRes?.schedules)
+                    const detailLoan = detailRes?.loan;
+                    if (detailLoan) {
+                        loanById.set(loanId, detailLoan);
+                    }
+                    const rawScheds = Array.isArray(detailRes?.schedules)
                         ? detailRes.schedules
-                        : Array.isArray(detailRes?.loan?.loan_schedules)
-                          ? detailRes.loan.loan_schedules
+                        : Array.isArray(detailLoan?.loan_schedules)
+                          ? detailLoan.loan_schedules
                           : [];
+                    const schedules =
+                        rawScheds.length > 0
+                            ? rawScheds
+                            : hasGenuineEngine1LoanShape(detailLoan)
+                              ? buildEngine1SchedulesForBatch(detailLoan)
+                              : [];
                     schedulesByLoanId.set(loanId, schedules);
                 })
             );
         }
 
+        const targetPeriod = `${year}-${String(month).padStart(2, '0')}`;
         const effectiveTxDate = getEffectivePeriodDateIso(year, month);
+        const engine1FifoItems: Array<Record<string, unknown>> = [];
         let processedLoans = 0;
         onProgress?.(0, validRows.length);
 
@@ -822,13 +988,97 @@ export const executeBatchUpdate = async (
             const loanId = String(r.ref_id || '').trim();
             if (!loanId) continue;
 
+            const loan = loanById.get(loanId);
             const schedules = schedulesByLoanId.get(loanId) || [];
-            const sched = schedules.find((s) => matchesDueDatePeriod(s?.due_date, month, year));
-            if (!sched) continue;
+            const sched =
+                schedules.find((s) =>
+                    matchesDueDatePeriod(s?.due_period ?? s?.due_date, month, year)
+                ) ??
+                (loan?.next_unpaid_period === targetPeriod
+                    ? schedules.find((s) => s?.status !== 'paid')
+                    : undefined);
 
-            const currentPaid = Number(sched.paid_amount ?? 0);
+            const isEngine1Row =
+                hasGenuineEngine1LoanShape(loan) ||
+                Boolean(sched?.id && parseVirtualLoanScheduleId(String(sched.id)));
+
+            if (!sched && !isEngine1Row) continue;
+
+            const currentPaid = Number(sched?.paid_amount ?? 0);
             const delta = r.nominal_baru - currentPaid;
             if (delta === 0) continue;
+
+            if (isEngine1Row) {
+                const parsedVirt = sched?.id
+                    ? parseVirtualLoanScheduleId(String(sched.id))
+                    : null;
+                const resolvedTermNumber =
+                    parsedVirt?.termNumber ??
+                    (sched?.term_number !== undefined
+                        ? Number(sched.term_number)
+                        : sched?.period_number !== undefined
+                          ? Number(sched.period_number)
+                          : undefined);
+
+                if (delta < 0 && sched) {
+                    await apiFetch('/api/loans/repayments', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            action: 'cancel_pembayaran',
+                            loan_id: sched.loan_id || loanId,
+                            schedule_id: sched.id,
+                            ...(resolvedTermNumber !== undefined
+                                ? { term_number: resolvedTermNumber }
+                                : {}),
+                            period: targetPeriod,
+                        }),
+                    });
+                    if (r.nominal_baru > 0) {
+                        engine1FifoItems.push({
+                            loan_id: sched.loan_id || loanId,
+                            ...(loan?.loan_type_code
+                                ? { loan_type_code: loan.loan_type_code }
+                                : {}),
+                            schedule_id: sched.id,
+                            ...(resolvedTermNumber !== undefined
+                                ? { term_number: resolvedTermNumber }
+                                : {}),
+                            period: targetPeriod,
+                            amount: Math.round(r.nominal_baru),
+                            payment_date: effectiveTxDate,
+                            ...(loan?.anggota?.satker || loan?.member_satker
+                                ? { satker: loan.anggota?.satker ?? loan.member_satker }
+                                : {}),
+                            notes: `Batch Update Potong Gaji ${month}/${year}`,
+                        });
+                    } else {
+                        processedLoans++;
+                        onProgress?.(processedLoans, validRows.length);
+                    }
+                } else if (delta > 0) {
+                    const effectiveSchedId =
+                        sched?.id ??
+                        (resolvedTermNumber !== undefined
+                            ? formatVirtualLoanScheduleId(loanId, resolvedTermNumber)
+                            : undefined);
+                    engine1FifoItems.push({
+                        loan_id: sched?.loan_id || loanId,
+                        ...(loan?.loan_type_code ? { loan_type_code: loan.loan_type_code } : {}),
+                        ...(effectiveSchedId ? { schedule_id: effectiveSchedId } : {}),
+                        ...(resolvedTermNumber !== undefined
+                            ? { term_number: resolvedTermNumber }
+                            : {}),
+                        period: targetPeriod,
+                        amount: Math.round(delta),
+                        payment_date: effectiveTxDate,
+                        ...(loan?.anggota?.satker || loan?.member_satker
+                            ? { satker: loan.anggota?.satker ?? loan.member_satker }
+                            : {}),
+                        notes: `Batch Update Potong Gaji ${month}/${year}`,
+                    });
+                }
+                continue;
+            }
 
             if (delta > 0) {
                 await apiFetch('/api/loans/repayments', {
@@ -869,6 +1119,31 @@ export const executeBatchUpdate = async (
             processedLoans++;
             onProgress?.(processedLoans, validRows.length);
         }
+
+        if (engine1FifoItems.length > 0) {
+            const CHUNK_SIZE = 250;
+            const batchRef = `BATCH-LOAN-${year}-${String(month).padStart(2, '0')}`;
+            for (let i = 0; i < engine1FifoItems.length; i += CHUNK_SIZE) {
+                const chunk = engine1FifoItems.slice(i, i + CHUNK_SIZE);
+                await apiFetch('/api/loans/repayments', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        action: 'batch_fifo',
+                        batch_ref: batchRef,
+                        year,
+                        month,
+                        cutoff_date: effectiveTxDate,
+                        payment_method: 'potong_gaji',
+                        record_cash_flow: true,
+                        items: chunk,
+                    }),
+                });
+                processedLoans += chunk.length;
+                onProgress?.(processedLoans, validRows.length);
+            }
+        }
+
+        await invalidateMasterCache('active_loans');
 
         return {
             success: true,

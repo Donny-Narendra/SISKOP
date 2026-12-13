@@ -2,7 +2,9 @@ import ExcelJS from 'exceljs';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { apiFetch } from '../lib/apiClient';
-import { calculateRepaymentPortions } from './loanService';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { isValidPeriodKey, parseLoanPaymentHistoryJson } from '../shared/engines/loanScheduleEngine';
+import { buildVirtualSchedulesForLoanRow, calculateRepaymentPortions } from './loanService';
 import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
 import type { KoperasiProfile } from './settingsService';
 import { formatTanggalLahirWithAge } from '../utils/dateUtils';
@@ -50,8 +52,10 @@ export interface PaidOffLoanReportRow {
   nrp: string;
   tanggal_lahir: string | null;
   loanTypeId: string;
-  loanTypeCode: string;
+  loanTypeCode?: string | null;
   loanTypeName: string;
+  closedReason?: string | null;
+  closedAt?: string | null;
   financingScheme?: 'CASH_ZERO_INTEREST' | 'GOODS_MARKUP' | string | null;
   itemDescription?: string | null;
   costPrice?: number;
@@ -218,6 +222,31 @@ function chunkArray<T>(items: T[], size: number): T[][] {
   return chunks;
 }
 
+function hasEngine1PaidOffShape(loan: any): boolean {
+  if (!loan || typeof loan !== 'object') return false;
+  if (typeof loan.first_due_period === 'string' && isValidPeriodKey(loan.first_due_period.trim())) {
+    return true;
+  }
+  if (
+    loan.monthly_installment !== undefined &&
+    loan.monthly_installment !== null &&
+    Number(loan.monthly_installment) > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof loan.payment_history_json === 'string' &&
+    loan.payment_history_json.trim().length > 0 &&
+    loan.payment_history_json.trim() !== '[]'
+  ) {
+    return true;
+  }
+  if (typeof loan.closed_reason === 'string' && loan.closed_reason.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
 export async function getLoanTypesForFilter(): Promise<LoanTypeOption[]> {
   try {
     const res = await apiFetch<{
@@ -314,8 +343,15 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
 
   for (const loan of candidateLoans) {
     if (!loan?.id) continue;
+    const isEngine1 = hasEngine1PaidOffShape(loan);
     const rawScheds = Array.isArray(loan.loan_schedules) ? loan.loan_schedules : [];
-    for (const s of rawScheds) {
+    const effectiveScheds =
+      rawScheds.length > 0
+        ? rawScheds
+        : isEngine1
+          ? buildVirtualSchedulesForLoanRow(loan)
+          : [];
+    for (const s of effectiveScheds) {
       if (s?.id) {
         if (seenScheduleIds.has(s.id)) continue;
         seenScheduleIds.add(s.id);
@@ -326,7 +362,22 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     }
 
     const rawRepays = Array.isArray(loan.loan_repayments) ? loan.loan_repayments : [];
-    for (const r of rawRepays) {
+    const effectiveRepays =
+      rawRepays.length > 0
+        ? rawRepays
+        : typeof loan.payment_history_json === 'string' && loan.payment_history_json.trim()
+          ? parseLoanPaymentHistoryJson(loan.payment_history_json).map((h, idx) => ({
+              id: `virt-rep-${loan.id}-${idx + 1}`,
+              loan_id: loan.id,
+              schedule_id: `virt:${loan.id}:${h.from_term}`,
+              amount_paid: h.amount,
+              payment_date: h.date,
+              payment_method: h.method || null,
+              receipt_number: h.ref || null,
+              notes: h.notes || null,
+            }))
+          : [];
+    for (const r of effectiveRepays) {
       if (r?.id) {
         if (seenRepaymentIds.has(r.id)) continue;
         seenRepaymentIds.add(r.id);
@@ -339,6 +390,7 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
 
   const rows: PaidOffLoanReportRow[] = [];
   const mismarkedLoansToRepair: Array<{ id: string; actualRemaining: number }> = [];
+  let didPatchLoanStatus = false;
 
   for (const loan of candidateLoans) {
     const loanSchedules = (schedulesByLoan.get(loan.id) || []).slice().sort(
@@ -362,7 +414,14 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
       (sum, s) => sum + Number(s.paid_amount || 0),
       0
     );
-    const totalPaidComputed = Math.max(totalPaidFromRepayments, totalPaidFromSchedules);
+    const engine1PaidPrincipal = hasEngine1PaidOffShape(loan)
+      ? Math.max(0, Number(loan.paid_principal || 0))
+      : 0;
+    const totalPaidComputed = Math.max(
+      totalPaidFromRepayments,
+      totalPaidFromSchedules,
+      engine1PaidPrincipal
+    );
     const unpaidCount = loanSchedules.filter((s) => !isScheduleSettled(s)).length;
 
     const isExplicitCompleted =
@@ -404,6 +463,7 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
           method: 'PATCH',
           body: JSON.stringify({ status: 'completed', sisa_pinjaman: 0 }),
         });
+        didPatchLoanStatus = true;
       } catch {
         // Non-blocking synchronization
       }
@@ -427,7 +487,11 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
       typeof loan.item_description === 'string' && loan.item_description.trim()
         ? loan.item_description.trim()
         : null;
-    const loanTypeCodeUpper = String(relLoanType?.code || '').trim().toUpperCase();
+    const loanTypeCodeUpper = String(
+      relLoanType?.code || loan.loan_type_code || loan.loanTypeCode || ''
+    )
+      .trim()
+      .toUpperCase();
     const financingScheme =
       relLoanType?.financing_scheme ||
       (costPrice > 0 ||
@@ -541,7 +605,11 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     // Tentukan tanggal pelunasan terakhir (dibatasi maksimal hari ini agar tidak tampil tanggal masa depan)
     const todayYmd = getLocalTodayYmd();
     let paidOffDate: string | null = null;
-    if (loanRepayments.length > 0) {
+    const rawExplicitClosedAt = loan.closed_at || loan.closedAt || loan.paid_off_at || null;
+    if (rawExplicitClosedAt) {
+      paidOffDate = clampIsoOrYmdToToday(rawExplicitClosedAt, todayYmd);
+    }
+    if (!paidOffDate && loanRepayments.length > 0) {
       const sortedRepayDates = loanRepayments
         .map((r) => clampIsoOrYmdToToday(r.payment_date, todayYmd))
         .filter((d): d is string => Boolean(d))
@@ -578,6 +646,17 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
       continue;
     }
 
+    const resolvedClosedReason =
+      typeof (loan.closed_reason ?? loan.closedReason) === 'string' &&
+      String(loan.closed_reason ?? loan.closedReason).trim()
+        ? String(loan.closed_reason ?? loan.closedReason).trim()
+        : null;
+    const resolvedClosedAt =
+      typeof (loan.closed_at ?? loan.closedAt) === 'string' &&
+      String(loan.closed_at ?? loan.closedAt).trim()
+        ? String(loan.closed_at ?? loan.closedAt).trim()
+        : paidOffDate;
+
     rows.push({
       id: loan.id,
       loanId: loan.id,
@@ -587,8 +666,10 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
       nrp: relMember?.nrp || '-',
       tanggal_lahir: relMember?.tanggal_lahir ?? null,
       loanTypeId: relLoanType?.id || loan.loan_type_id || '',
-      loanTypeCode: relLoanType?.code || '',
-      loanTypeName: relLoanType?.name || loan.loanTypeName || 'Pinjaman Reguler',
+      loanTypeCode: relLoanType?.code || loan.loan_type_code || loan.loanTypeCode || '',
+      loanTypeName: relLoanType?.name || loan.loanTypeName || loan.loan_type_name || 'Pinjaman Reguler',
+      closedReason: resolvedClosedReason,
+      closedAt: resolvedClosedAt,
       financingScheme,
       itemDescription,
       costPrice,
@@ -622,6 +703,7 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
                   sisa_pinjaman: item.actualRemaining,
                 }),
               });
+              didPatchLoanStatus = true;
             } catch {
               // Non-blocking per-loan repair
             }
@@ -631,6 +713,10 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     } catch {
       // Non-blocking auto-repair fallback
     }
+  }
+
+  if (didPatchLoanStatus) {
+    await invalidateMasterCache('active_loans');
   }
 
   // Urutkan berdasarkan tanggal pelunasan terbaru (DESC), lalu nama anggota (ASC)

@@ -1,9 +1,21 @@
 import { apiFetch } from '../lib/apiClient';
 import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { parseDepositSummaryJson } from '../shared/engines/depositSummaryEngine';
+import {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  isValidPeriodKey,
+  parseVirtualLoanScheduleId,
+} from '../shared/engines/loanScheduleEngine';
 import { matchDepositType, parseCutoffDateInfo, resolveCutoffDateInfo } from './complianceService';
 import { ensureMandatoryDepositsAndEnroll } from './depositManagementService';
 import { getInitialLoansCutOffDate, parseLoanCutoffDateInfo } from './loanMatrixService';
+import {
+  getRealtimeMemberLoans,
+  getSyncedActiveLoans,
+  normalizeEngine1LoanRow,
+} from './loanService';
 import {
   getActivePokokTariff,
   getRateTiers,
@@ -60,6 +72,7 @@ export interface UnpaidMonthBreakdown {
   scheduleId?: string;
   commitmentId?: string;
   periodNumber?: number;
+  duePeriod?: string;
 }
 
 export interface MemberBillingItem {
@@ -70,6 +83,7 @@ export interface MemberBillingItem {
   depositTypeId?: string;
   memberDepositId?: string | null;
   loanId?: string;
+  loanTypeCode?: string;
   loanTenor?: number;
   loanTotalRemaining?: number;
   totalDue: number;
@@ -242,7 +256,7 @@ function resolveSchedulePeriod(
     };
   }
 
-  const parsedDue = parseDateToYearMonth(sched.due_date);
+  const parsedDue = parseDateToYearMonth(sched.due_period ?? sched.due_date);
   if (parsedDue) {
     return {
       year: parsedDue.year,
@@ -266,6 +280,89 @@ function resolveSchedulePeriod(
   const year = now.getFullYear();
   const month = now.getMonth() + 1;
   return { year, month, periodIndex: year * 12 + month };
+}
+
+function getLastDayOfMonthIsoFromPeriod(periodKey: string): string {
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7));
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return `${periodKey}-01`;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function hasGenuineEngine1Shape(rawLoan: any): boolean {
+  if (!rawLoan || typeof rawLoan !== 'object') return false;
+  if (
+    typeof rawLoan.first_due_period === 'string' &&
+    isValidPeriodKey(rawLoan.first_due_period.trim())
+  ) {
+    return true;
+  }
+  if (
+    rawLoan.monthly_installment !== undefined &&
+    rawLoan.monthly_installment !== null &&
+    Number(rawLoan.monthly_installment) > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof rawLoan.payment_history_json === 'string' &&
+    rawLoan.payment_history_json.trim().length > 0 &&
+    rawLoan.payment_history_json.trim() !== '[]'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildVirtualSchedulesForSetoranLoan(loan: any): any[] {
+  if (!loan?.id) return [];
+  const normalized = normalizeEngine1LoanRow(loan);
+  const state = hydrateLoanEngineStateFromRow({
+    ...normalized,
+    id: String(loan.id),
+    member_id: String(normalized.member_id ?? loan.member_id ?? ''),
+    principal_amount: Math.max(
+      0,
+      Math.round(Number(normalized.principal_amount ?? normalized.amount ?? 0) || 0)
+    ),
+  });
+  const virtualRows = generateVirtualLoanSchedule(state);
+  return virtualRows.map((v) => ({
+    id: formatVirtualLoanScheduleId(String(loan.id), v.term_number),
+    loan_id: String(loan.id),
+    period_number: v.term_number,
+    term_number: v.term_number,
+    due_date: getLastDayOfMonthIsoFromPeriod(v.due_period),
+    due_period: v.due_period,
+    due_year: Number(v.due_period.slice(0, 4)),
+    due_month: Number(v.due_period.slice(5, 7)),
+    target_amount: v.target_amount,
+    paid_amount: v.paid_amount,
+    status: v.status === 'PAID' ? 'paid' : 'unpaid',
+  }));
+}
+
+export async function fetchMemberActiveLoansForSetoran(memberId: string): Promise<any[]> {
+  const cleanId = String(memberId ?? '').trim();
+  if (!cleanId) return [];
+  try {
+    const res = await apiFetch<{ loans?: any[] }>(
+      `/api/loans?member_id=${encodeURIComponent(cleanId)}&status=ACTIVE&realtime=1`,
+      { method: 'GET' }
+    );
+    if (Array.isArray(res?.loans)) {
+      return res.loans;
+    }
+  } catch {
+    // Fallback ke getRealtimeMemberLoans / cache active_loans
+  }
+  const rt = await getRealtimeMemberLoans(cleanId).catch(() => []);
+  if (rt.length > 0) return rt;
+  const cached = await getSyncedActiveLoans().catch(() => []);
+  return cached.filter((l) => l.member_id === cleanId);
 }
 
 /**
@@ -662,16 +759,32 @@ export async function calculateMemberCumulativeBills(
 
   const loanDetailsList = await Promise.all(
     activeLoans.map(async (loan: any) => {
+      if (Array.isArray(loan.loan_schedules) && loan.loan_schedules.length > 0) {
+        return { loan, schedules: loan.loan_schedules };
+      }
+      if (hasGenuineEngine1Shape(loan)) {
+        return {
+          loan: normalizeEngine1LoanRow(loan),
+          schedules: buildVirtualSchedulesForSetoranLoan(loan),
+        };
+      }
       const detailRes = await apiFetch<{ loan?: any; schedules?: any[] }>(
         `/api/loans/${encodeURIComponent(loan.id)}`,
         { method: 'GET' }
       );
-      const schedules = Array.isArray(detailRes?.schedules)
+      const detailLoan = detailRes?.loan ?? loan;
+      const rawScheds = Array.isArray(detailRes?.schedules)
         ? detailRes.schedules
-        : Array.isArray(detailRes?.loan?.loan_schedules)
-          ? detailRes.loan.loan_schedules
+        : Array.isArray(detailLoan?.loan_schedules)
+          ? detailLoan.loan_schedules
           : [];
-      return { loan: detailRes?.loan ?? loan, schedules };
+      const schedules =
+        rawScheds.length > 0
+          ? rawScheds
+          : hasGenuineEngine1Shape(detailLoan)
+            ? buildVirtualSchedulesForSetoranLoan(detailLoan)
+            : [];
+      return { loan: detailLoan, schedules };
     })
   );
 
@@ -721,6 +834,7 @@ export async function calculateMemberCumulativeBills(
         statusLabel: isArrears ? 'Tunggakan' : 'Bulan Ini',
         scheduleId: sched.id,
         periodNumber: periodNum || undefined,
+        ...(sched.due_period ? { duePeriod: String(sched.due_period) } : {}),
       });
     }
 
@@ -743,14 +857,21 @@ export async function calculateMemberCumulativeBills(
         .reduce((s, m) => s + m.remaining, 0);
       const currentMonthAmount = totalDue - arrearsAmount;
 
+      const resolvedTypeCode = String(
+        loan.loan_type_code || loan.loan_types?.code || ''
+      )
+        .trim()
+        .toUpperCase();
+
       items.push({
         id: `loan:${loan.id}`,
         category: 'loan',
         code: 'PINJAMAN',
         name: `Angsuran ${loanLabel}`,
         loanId: loan.id,
-        loanTenor: Number(loan.tenor || 0) || undefined,
-        loanTotalRemaining: Number(loan.sisa_pinjaman ?? totalDue),
+        ...(resolvedTypeCode ? { loanTypeCode: resolvedTypeCode } : {}),
+        loanTenor: Number(loan.tenor || loan.agreed_tenor_months || 0) || undefined,
+        loanTotalRemaining: Number(loan.remaining_principal ?? loan.sisa_pinjaman ?? totalDue),
         totalDue,
         arrearsAmount,
         currentMonthAmount,
@@ -1031,11 +1152,15 @@ export async function processMemberPayment(
             plannedLoanScheduleCount > 1
               ? `${receiptNo}-L${loanScheduleRowIndex}`
               : receiptNo;
+          const parsedVirt = parseVirtualLoanScheduleId(m.scheduleId);
+          const periodKey =
+            m.duePeriod || `${m.year}-${String(m.month).padStart(2, '0')}`;
 
           loanPaymentPayloads.push({
             action: 'pay',
             loan_id: item.loanId,
             schedule_id: m.scheduleId,
+            ...(parsedVirt ? { term_number: parsedVirt.termNumber, period: periodKey } : {}),
             amount_paid: alloc,
             payment_method: paymentMethod,
             receipt_number: rowReceiptNo,
@@ -1083,12 +1208,15 @@ export async function processMemberPayment(
     await invalidateMasterCache('member_deposits');
   }
 
-  // 3. Persist loan repayments atomically via POST /api/loans/repayments (also updates schedules, loan, & cash_flow)
+  // 3. Persist loan repayments atomically via POST /api/loans/repayments (Engine 1 JSON + cash_flow)
   for (const repaymentPayload of loanPaymentPayloads) {
     await apiFetch('/api/loans/repayments', {
       method: 'POST',
       body: JSON.stringify(repaymentPayload),
     });
+  }
+  if (loanPaymentPayloads.length > 0) {
+    await invalidateMasterCache('active_loans');
   }
 
   // 4. Load official koperasi profile for receipt header
