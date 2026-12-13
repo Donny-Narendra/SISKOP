@@ -2194,9 +2194,14 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 **Objective:** Membangun fondasi arsitektur 3 Mesin ("1 Baris + JSON") secara aditif (Expand -> Backfill) tanpa mengubah endpoint/UI produksi eksisting: migrasi `0017_three_engine_schema_expand.sql` (`--local`), whitelist `sync_versions` (`active_loans`, `member_deposits`, `flexible_credits`), 3 pure calculation engines (`src/shared/engines/`) + unit test Vitest, serta skrip backfill idempoten dengan gerbang rekonsiliasi selisih **Rp 0**.
 
 ### Phase 116 (3-Engine Fase 2): Cutover Mesin 2 — Simpanan (`member_deposits`)
-**Status:** ⬜ Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 115
 **Objective:** Cutover setoran batch + **cancel pembayaran**, pemakaian POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, dan cache lokal `member_deposits`.
+**Deliverables (Waves 1–7, Plans 116-1 s/d 116-11):**
+- Engine 2 + helper D1 (`src/shared/engines/depositSummaryEngine.ts`, `functions/lib/depositEngineD1.ts`), `deposit_types.usage_mode`, zero `audit_logs` & zero `deposit_transactions` writes
+- Cutover endpoint `/api/deposits/transactions`, `/api/deposits/batch` (+ `cancel_pembayaran`), `/api/deposits/import`, `/api/deposits/lebaran-payout` (+ `cancel_pencairan` & fix urutan FK insert siklus), dan `/api/pos/checkout` (`paid_deposit` atomik 0 baris `cash_flow`, 0 bump `sync_versions`)
+- Cutover service & UI frontend: cache lokal `masterSyncCache` (`member_deposits`), penguncian `KHUSUS_BELANJA_POS` di `/admin/penarikan-simpanan`, `Cancel Pembayaran` & `Cancel Pencairan`, serta update real-time POS Belanja
+- 160/160 berkas Vitest (2.218 tests) + 4/4 skenario E2E D1 lokal (`wrangler pages dev dist --local` + `siskop-db --local`) tercatat di `.gsd/phases/116/E2E-REPORT.md` & rekonsiliasi Rp 0
 
 ### Phase 117 (3-Engine Fase 3): Cutover Mesin 1 — Pinjaman Berjadwal (`loans`)
 **Status:** ⬜ Planned

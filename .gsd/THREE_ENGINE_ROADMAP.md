@@ -1,6 +1,6 @@
 # Master Roadmap 5 Fase — Arsitektur 3 Mesin "1 Baris + JSON" SISKOP
 
-> **Status:** Fase 1 ✅ Complete (Siap menuju Fase 2 — Simpanan)  
+> **Status:** Fase 2 ✅ Complete (Siap menuju Fase 3 — Pinjaman Berjadwal)  
 > **Pola Migrasi:** Expand → Backfill → Switch → Archive  
 > **Target Database:** Cloudflare D1 (`siskop-db`, migrasi lokal `--local` only hingga persetujuan eksplisit `--remote`)
 
@@ -56,7 +56,7 @@
 | Fase | Nama | Fokus Utama | Status |
 |---|---|---|---|
 | **Fase 1** | Fondasi, Skema Aditif, Pure Engines, & Backfill Rp 0 | Roadmap GSD, `0017_three_engine_schema_expand.sql` (`--local`), `sync_versions` 3 mesin, 3 pure TS engines (`src/shared/engines/`) + Vitest, skrip backfill idempoten + gerbang rekonsiliasi selisih **Rp 0** | ✅ Complete |
-| **Fase 2** | Cutover Mesin 2 — Simpanan (`member_deposits`) | Migrasi endpoint setoran batch + **cancel pembayaran**, POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, cache lokal `member_deposits` | ⬜ Planned |
+| **Fase 2** | Cutover Mesin 2 — Simpanan (`member_deposits`) | Migrasi endpoint setoran batch + **cancel pembayaran**, POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, cache lokal `member_deposits` | ✅ Complete |
 | **Fase 3** | Cutover Mesin 1 — Pinjaman Berjadwal (`loans`) | Stop tulis `loan_schedules`, jadwal virtual 1..200, angsuran FIFO batch + **cancel pembayaran**, Top-Up 1 baris rentang, pruning arsip `monthly_summary_json`, cache lokal `active_loans` | ⬜ Planned |
 | **Fase 4** | Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`) | Penyatuan `BON_TOKO`, `DANA_TALANGAN`, `BAYAR_SENDIRI`, akumulasi + manual `due_date` + overdue Admin override, Angsuran ke-n, siklus `PAID`, cache lokal `flexible_credits` | ⬜ Planned |
 | **Fase 5** | Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive | Perluasan CHECK `RESIGNED_DEBT`, penutupan atomik 3 mesin -> `SISA_KLIRING` + pembekuan SHU di `member_settlements`, integrasi Tabel 3B `/admin/tutup-bulan` & RAT, arsip tabel lama | ⬜ Planned |
