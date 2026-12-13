@@ -13,7 +13,79 @@ export type SyncMasterTable =
   | 'loan_types'
   | 'products'
   | 'savings_rate_tiers'
+  | 'active_loans'
   | 'member_deposits';
+
+export const ACTIVE_LOANS_SYNC_ENDPOINT = '/api/loans?scope=active';
+
+export interface MasterSyncTableConfig<T = unknown> {
+  tableName: SyncMasterTable;
+  endpoint: string;
+  extractArray: (payload: unknown) => T[];
+}
+
+export function extractArrayPayload<T = unknown>(
+  payload: unknown,
+  preferredKeys: readonly string[] = []
+): T[] {
+  if (Array.isArray(payload)) {
+    return payload as T[];
+  }
+  if (payload && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    for (const key of preferredKeys) {
+      if (Array.isArray(record[key])) {
+        return record[key] as T[];
+      }
+    }
+    if (Array.isArray(record.data)) {
+      return record.data as T[];
+    }
+  }
+  return [];
+}
+
+export function extractActiveLoansPayload<T = unknown>(payload: unknown): T[] {
+  return extractArrayPayload<T>(payload, ['loans']);
+}
+
+export const MASTER_SYNC_TABLE_CONFIGS: Record<SyncMasterTable, MasterSyncTableConfig> = {
+  anggota: {
+    tableName: 'anggota',
+    endpoint: '/api/members',
+    extractArray: (payload) => extractArrayPayload(payload, ['members', 'anggota']),
+  },
+  deposit_types: {
+    tableName: 'deposit_types',
+    endpoint: '/api/deposits/types',
+    extractArray: (payload) => extractArrayPayload(payload, ['types', 'deposit_types']),
+  },
+  loan_types: {
+    tableName: 'loan_types',
+    endpoint: '/api/loans/products',
+    extractArray: (payload) => extractArrayPayload(payload, ['products', 'loan_types']),
+  },
+  products: {
+    tableName: 'products',
+    endpoint: '/api/products',
+    extractArray: (payload) => extractArrayPayload(payload, ['products']),
+  },
+  savings_rate_tiers: {
+    tableName: 'savings_rate_tiers',
+    endpoint: '/api/deposits/rates',
+    extractArray: (payload) => extractArrayPayload(payload, ['tiers']),
+  },
+  active_loans: {
+    tableName: 'active_loans',
+    endpoint: ACTIVE_LOANS_SYNC_ENDPOINT,
+    extractArray: extractActiveLoansPayload,
+  },
+  member_deposits: {
+    tableName: 'member_deposits',
+    endpoint: '/api/deposits?view=accounts&scope=active',
+    extractArray: (payload) => extractArrayPayload(payload, ['accounts']),
+  },
+};
 
 export interface SyncVersionsResponse {
   versions: Record<string, number>;
