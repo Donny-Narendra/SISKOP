@@ -4,6 +4,7 @@ import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Help
 import { buildPosSaleMetricUpdate, computeCriticalStockDelta } from '../../lib/dashboardMetrics';
 import { hydrateDepositEngineState } from '../../lib/depositEngineD1';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import { computeMemberMonthlyLoanDueFromRows, type LoanD1Row } from '../../lib/loanEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CheckoutItemInput {
@@ -390,20 +391,24 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   let hasActivePlanToSupersede = false;
 
   if (paidCredit > 0 && memberId && member) {
-    const ymPrefix = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
-    const [cicilanRow, rutinRow, activePlanRow, salesCreditRow, paymentsRow] = await Promise.all([
+    const [activeLoansRes, rutinRow, activePlanRow, salesCreditRow, paymentsRow] = await Promise.all([
       env.DB.prepare(
-        `SELECT COALESCE(SUM(MAX(0, ls.target_amount - ls.paid_amount)), 0) AS total_due
-         FROM loan_schedules ls
-         JOIN loans l ON l.id = ls.loan_id
+        `SELECT l.id, l.member_id, l.loan_number, l.loan_type_id, l.loan_type_code,
+                l.principal_amount, l.amount, l.tenor, l.agreed_tenor_months, l.status,
+                l.start_date, l.transaction_date, l.disbursed_at, l.approved_at,
+                l.created_at, l.updated_at, l.first_due_period, l.monthly_installment,
+                l.last_installment_amount, l.paid_terms_count, l.paid_principal,
+                l.remaining_principal, l.sisa_pinjaman, l.monthly_target,
+                l.planned_installment_amount, l.next_unpaid_period,
+                l.payment_history_json, l.monthly_summary_json, l.yearly_summary_json,
+                lt.code AS lt_code
+         FROM loans l
+         LEFT JOIN loan_types lt ON lt.id = l.loan_type_id
          WHERE l.member_id = ?
-           AND LOWER(l.status) IN ('active', 'approved', 'berjalan', 'disbursed')
-           AND ls.status != 'paid'
-           AND ls.due_date >= ?
-           AND ls.due_date <= ?`
+           AND LOWER(l.status) IN ('active', 'approved', 'berjalan', 'disbursed')`
       )
-        .bind(memberId, `${ymPrefix}-01`, `${ymPrefix}-31`)
-        .first<{ total_due: number }>(),
+        .bind(memberId)
+        .all<LoanD1Row>(),
       env.DB.prepare(
         `SELECT COALESCE(SUM(dt.default_amount), 0) AS total_rutin
          FROM member_deposits md
@@ -457,9 +462,19 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       previousUnpaidBalance = Math.max(0, totalCredit - totalPaid);
     }
 
-    const thp = Math.max(0, Number(member.take_home_pay ?? 0));
-    const cicilanBulanIni = Math.max(0, Number(cicilanRow?.total_due ?? 0));
-    const simpananRutin = Math.max(0, Number(rutinRow?.total_rutin ?? 0));
+    const thp = Math.max(0, toIntRupiah(member.take_home_pay, 0));
+    const cicilanBulanIni = Math.max(
+      0,
+      toIntRupiah(
+        computeMemberMonthlyLoanDueFromRows(
+          activeLoansRes.results ?? [],
+          periodYear,
+          periodMonth
+        ).totalDue,
+        0
+      )
+    );
+    const simpananRutin = Math.max(0, toIntRupiah(rutinRow?.total_rutin, 0));
     const remainingCreditLimit = Math.max(
       0,
       thp - (cicilanBulanIni + simpananRutin) - THP_SAFETY_THRESHOLD - previousUnpaidBalance

@@ -1,4 +1,10 @@
+import {
+  generateVirtualLoanSchedule,
+  isValidPeriodKey,
+  parseLoanPaymentHistoryJson,
+} from '../../src/shared/engines/loanScheduleEngine';
 import { getTodayJakartaIso, toIntRupiah } from './d1Helpers';
+import { hydrateLoanEngineState, type LoanD1Row } from './loanEngineD1';
 
 export interface DashboardMetricsRow {
   id: string;
@@ -85,6 +91,54 @@ export function computeCriticalStockDelta(
   return nextCritical - prevCritical;
 }
 
+export interface ActiveLoanMetricRow extends LoanD1Row {
+  member_membership_status: string | null;
+}
+
+interface PaidOffLoanMetricRow {
+  id: string;
+  closed_at: string | null;
+  payment_history_json: string | null;
+  updated_at: string | null;
+  disbursed_at: string | null;
+  approved_at: string | null;
+  created_at: string | null;
+}
+
+function extractValidYmdPrefix(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+function resolvePaidOffYmdFromLoanRow(row: PaidOffLoanMetricRow): string | null {
+  const explicitClosed = extractValidYmdPrefix(row.closed_at);
+  if (explicitClosed) {
+    return explicitClosed;
+  }
+
+  const history = parseLoanPaymentHistoryJson(row.payment_history_json);
+  let latestHistoryYmd: string | null = null;
+  for (const entry of history) {
+    const entryYmd = extractValidYmdPrefix(entry.date);
+    if (entryYmd && (!latestHistoryYmd || entryYmd > latestHistoryYmd)) {
+      latestHistoryYmd = entryYmd;
+    }
+  }
+  if (latestHistoryYmd) {
+    return latestHistoryYmd;
+  }
+
+  return (
+    extractValidYmdPrefix(row.updated_at) ??
+    extractValidYmdPrefix(row.disbursed_at) ??
+    extractValidYmdPrefix(row.approved_at) ??
+    extractValidYmdPrefix(row.created_at) ??
+    null
+  );
+}
+
 export async function recalculateDashboardMetrics(db: D1Database): Promise<DashboardMetricsRow> {
   const now = new Date();
   const todayWib = getTodayWib(now);
@@ -96,12 +150,11 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
   const [
     activeMembersRow,
     todayPosRevenueRow,
-    activeLoansRow,
-    paidOffLoansRow,
+    activeLoansRes,
+    paidOffLoansRes,
     criticalStockRow,
     parkedNotesRow,
     wajibPaidRow,
-    installmentRow,
     savingsRow,
   ] = await Promise.all([
     db
@@ -126,82 +179,32 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
       .first<{ total_today: number }>(),
     db
       .prepare(
-        `WITH active_loans_per_loan AS (
-           SELECT
-             l.id,
-             CASE
-               WHEN COALESCE(l.principal_amount, 0) > 0 THEN COALESCE(l.principal_amount, 0)
-               ELSE COALESCE(l.amount, 0)
-             END AS base_amt,
-             COALESCE(l.sisa_pinjaman, 0) AS sisa_pinjaman,
-             COUNT(ls.id) AS sched_cnt,
-             COALESCE(SUM(COALESCE(ls.target_amount, 0)), 0) AS sum_target,
-             COALESCE(SUM(COALESCE(ls.paid_amount, 0)), 0) AS sum_paid
-           FROM loans l
-           JOIN anggota a ON a.id = l.member_id
-           LEFT JOIN loan_schedules ls ON ls.loan_id = l.id
-           WHERE LOWER(COALESCE(l.status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
-             AND LOWER(COALESCE(a.status, '')) = 'aktif'
-           GROUP BY l.id
-         )
-         SELECT
-           COUNT(*) AS active_loans_count,
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN sched_cnt > 0 THEN MAX(0, MAX(base_amt, sum_target) - sum_paid)
-                 ELSE MAX(0, CASE WHEN sisa_pinjaman > 0 THEN sisa_pinjaman ELSE base_amt END)
-               END
-             ),
-             0
-           ) AS active_loans_balance
-         FROM active_loans_per_loan`
+        `SELECT
+           l.id, l.loan_number, l.member_id, l.loan_type_id, l.loan_type_code,
+           l.principal_amount, l.amount, l.tenor, l.agreed_tenor_months,
+           l.monthly_target, l.planned_installment_amount, l.sisa_pinjaman, l.status,
+           l.start_date, l.transaction_date, l.disbursed_at, l.approved_at,
+           l.created_at, l.updated_at,
+           l.first_due_period, l.monthly_installment, l.last_installment_amount,
+           l.paid_terms_count, l.paid_principal, l.remaining_principal, l.next_unpaid_period,
+           l.closed_at, l.closed_reason,
+           l.payment_history_json, l.monthly_summary_json, l.yearly_summary_json,
+           a.membership_status AS member_membership_status,
+           lt.code AS lt_code
+         FROM loans l
+         JOIN anggota a ON a.id = l.member_id
+         LEFT JOIN loan_types lt ON lt.id = l.loan_type_id
+         WHERE LOWER(COALESCE(l.status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
+           AND LOWER(COALESCE(a.status, '')) = 'aktif'`
       )
-      .first<{ active_loans_count: number; active_loans_balance: number }>(),
+      .all<ActiveLoanMetricRow>(),
     db
       .prepare(
-        `WITH paid_off_loan_dates AS (
-           SELECT
-             l.id,
-             COALESCE(
-               (
-                 SELECT MAX(
-                   CASE
-                     WHEN substr(TRIM(COALESCE(NULLIF(TRIM(lr.transaction_date), ''), lr.payment_date, '')), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-                     THEN substr(TRIM(COALESCE(NULLIF(TRIM(lr.transaction_date), ''), lr.payment_date, '')), 1, 10)
-                     ELSE NULL
-                   END
-                 )
-                 FROM loan_repayments lr
-                 WHERE lr.loan_id = l.id
-               ),
-               (
-                 SELECT MAX(
-                   CASE
-                     WHEN substr(TRIM(COALESCE(ls.due_date, '')), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-                     THEN substr(TRIM(COALESCE(ls.due_date, '')), 1, 10)
-                     ELSE NULL
-                   END
-                 )
-                 FROM loan_schedules ls
-                 WHERE ls.loan_id = l.id
-               ),
-               CASE
-                 WHEN substr(TRIM(COALESCE(NULLIF(TRIM(l.updated_at), ''), NULLIF(TRIM(l.disbursed_at), ''), l.created_at, '')), 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-                 THEN substr(TRIM(COALESCE(NULLIF(TRIM(l.updated_at), ''), NULLIF(TRIM(l.disbursed_at), ''), l.created_at, '')), 1, 10)
-                 ELSE NULL
-               END
-             ) AS paid_off_ymd
-           FROM loans l
-           WHERE LOWER(COALESCE(l.status, '')) IN ('completed', 'paid_off', 'paid')
-         )
-         SELECT COUNT(*) AS cnt
-         FROM paid_off_loan_dates
-         WHERE paid_off_ymd IS NOT NULL
-           AND CAST(substr(MIN(paid_off_ymd, ?), 1, 4) AS INTEGER) = ?`
+        `SELECT id, closed_at, payment_history_json, updated_at, disbursed_at, approved_at, created_at
+         FROM loans
+         WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid_off', 'paid')`
       )
-      .bind(todayWib, currentYearWib)
-      .first<{ cnt: number }>(),
+      .all<PaidOffLoanMetricRow>(),
     db
       .prepare(
         `SELECT COUNT(*) AS cnt
@@ -250,53 +253,6 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
       )
       .bind(currentMonthWib, currentYearWib)
       .first<{ cnt: number }>(),
-    db
-      .prepare(
-        `SELECT
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN LOWER(COALESCE(ls.status, '')) = 'paid'
-                   OR (
-                     COALESCE(ls.target_amount, 0) > 0
-                     AND (
-                       COALESCE(ls.paid_amount, 0) >= COALESCE(ls.target_amount, 0)
-                       OR ABS(COALESCE(ls.target_amount, 0) - COALESCE(ls.paid_amount, 0)) <= 5
-                     )
-                   )
-                 THEN 1
-                 ELSE 0
-               END
-             ),
-             0
-           ) AS installment_paid_count,
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN LOWER(COALESCE(ls.status, '')) = 'paid'
-                   OR (
-                     COALESCE(ls.target_amount, 0) > 0
-                     AND (
-                       COALESCE(ls.paid_amount, 0) >= COALESCE(ls.target_amount, 0)
-                       OR ABS(COALESCE(ls.target_amount, 0) - COALESCE(ls.paid_amount, 0)) <= 5
-                     )
-                   )
-                 THEN 0
-                 ELSE 1
-               END
-             ),
-             0
-           ) AS installment_unpaid_count
-         FROM loan_schedules ls
-         JOIN loans l ON l.id = ls.loan_id
-         JOIN anggota a ON a.id = l.member_id
-         WHERE LOWER(COALESCE(l.status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
-           AND LOWER(COALESCE(a.status, '')) = 'aktif'
-           AND UPPER(COALESCE(a.membership_status, 'ACTIVE')) = 'ACTIVE'
-           AND substr(COALESCE(ls.due_date, ''), 1, 7) = ?`
-      )
-      .bind(currentPeriodWib)
-      .first<{ installment_paid_count: number; installment_unpaid_count: number }>(),
     db
       .prepare(
         `WITH deposit_tx_agg AS (
@@ -359,6 +315,61 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
       }>(),
   ]);
 
+  let activeLoansCount = 0;
+  let activeLoansBalance = 0;
+  let installmentPaidCount = 0;
+  let installmentUnpaidCount = 0;
+
+  for (const loanRow of activeLoansRes.results ?? []) {
+    const state = hydrateLoanEngineState(loanRow);
+    activeLoansCount += 1;
+    activeLoansBalance += Math.max(0, toIntRupiah(state.remaining_principal, 0));
+
+    const membershipUpper = String(loanRow.member_membership_status || 'ACTIVE')
+      .trim()
+      .toUpperCase();
+    if (membershipUpper !== 'ACTIVE') {
+      continue;
+    }
+
+    const principal = toIntRupiah(loanRow.principal_amount || loanRow.amount || 0, 0);
+    if (principal <= 0) {
+      continue;
+    }
+
+    const virtualSchedule = generateVirtualLoanSchedule(state);
+    const currentDueTerm = virtualSchedule.find((v) => v.due_period === currentPeriodWib);
+    if (!currentDueTerm) {
+      continue;
+    }
+
+    const isPaidInCurrentPeriod =
+      currentDueTerm.status === 'PAID' ||
+      (state.payment_history.length === 0 &&
+        state.paid_terms_count > 0 &&
+        currentDueTerm.term_number <= state.paid_terms_count) ||
+      (state.next_unpaid_period !== null &&
+        isValidPeriodKey(state.next_unpaid_period) &&
+        currentDueTerm.due_period < state.next_unpaid_period) ||
+      (state.remaining_principal === 0 && state.paid_principal > 0);
+
+    if (isPaidInCurrentPeriod) {
+      installmentPaidCount += 1;
+    } else {
+      installmentUnpaidCount += 1;
+    }
+  }
+
+  let paidOffLoansYearCount = 0;
+  for (const paidRow of paidOffLoansRes.results ?? []) {
+    const paidOffYmd = resolvePaidOffYmdFromLoanRow(paidRow);
+    if (!paidOffYmd) continue;
+    const clampedYmd = paidOffYmd > todayWib ? todayWib : paidOffYmd;
+    if (Number(clampedYmd.slice(0, 4)) === currentYearWib) {
+      paidOffLoansYearCount += 1;
+    }
+  }
+
   const activeMembersCount = Math.max(0, toIntRupiah(activeMembersRow?.cnt, 0));
   const wajibPaidCount = Math.max(0, toIntRupiah(wajibPaidRow?.cnt, 0));
   const wajibUnpaidCount = Math.max(0, activeMembersCount - wajibPaidCount);
@@ -367,17 +378,17 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
     id: 'default',
     today_date: todayWib,
     today_pos_revenue: Math.max(0, toIntRupiah(todayPosRevenueRow?.total_today, 0)),
-    active_loans_count: Math.max(0, toIntRupiah(activeLoansRow?.active_loans_count, 0)),
-    active_loans_balance: Math.max(0, toIntRupiah(activeLoansRow?.active_loans_balance, 0)),
-    paid_off_loans_year_count: Math.max(0, toIntRupiah(paidOffLoansRow?.cnt, 0)),
+    active_loans_count: activeLoansCount,
+    active_loans_balance: activeLoansBalance,
+    paid_off_loans_year_count: paidOffLoansYearCount,
     critical_stock_count: Math.max(0, toIntRupiah(criticalStockRow?.cnt, 0)),
     parked_notes_count: Math.max(0, toIntRupiah(parkedNotesRow?.cnt, 0)),
     current_period: currentPeriodWib,
     current_year: currentYearWib,
     wajib_paid_count: wajibPaidCount,
     wajib_unpaid_count: wajibUnpaidCount,
-    installment_paid_count: Math.max(0, toIntRupiah(installmentRow?.installment_paid_count, 0)),
-    installment_unpaid_count: Math.max(0, toIntRupiah(installmentRow?.installment_unpaid_count, 0)),
+    installment_paid_count: installmentPaidCount,
+    installment_unpaid_count: installmentUnpaidCount,
     savings_pokok_total: Math.max(0, toIntRupiah(savingsRow?.savings_pokok_total, 0)),
     savings_wajib_total: Math.max(0, toIntRupiah(savingsRow?.savings_wajib_total, 0)),
     savings_belanja_total: Math.max(0, toIntRupiah(savingsRow?.savings_belanja_total, 0)),
