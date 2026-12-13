@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import {
   loanService,
+  getRealtimeMemberLoans,
   MIN_REMAINING_THP,
   calculateTHPEligibility,
   getLoanSettings,
@@ -132,6 +133,7 @@ export interface ActiveLoanBreakdownItem {
   id: string;
   loanNumber: string;
   loanTypeId?: string;
+  loanTypeCode?: string;
   typeName: string;
   tenor: number;
   monthlyInstallment: number;
@@ -545,7 +547,8 @@ export async function submitLoanApplication(
     costPrice?: number;
     markupAmount?: number;
   },
-  transactionDate?: string
+  transactionDate?: string,
+  loanTypeCode?: string
 ) {
   const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
 
@@ -569,10 +572,28 @@ export async function submitLoanApplication(
   }
 
   const trimmedTxDate = typeof transactionDate === 'string' ? transactionDate.trim() : '';
+  const cleanLoanTypeCode =
+    typeof loanTypeCode === 'string' && loanTypeCode.trim()
+      ? loanTypeCode.trim().toUpperCase()
+      : undefined;
 
   if (isGoodsMarkup) {
     const totalAkad = Math.round(Number(goodsOptions?.costPrice || 0)) + Math.round(Number(goodsOptions?.markupAmount ?? 0));
     const effectivePurpose = purpose.trim() || `Pembiayaan Barang: ${String(goodsOptions?.itemDescription || '').trim()}`;
+    if (cleanLoanTypeCode) {
+      return await loanService.applyLoan(
+        selectedAnggota,
+        effectivePurpose,
+        totalAkad,
+        Number(tenor),
+        selectedLoanTypeId,
+        minThreshold ?? MIN_REMAINING_THP,
+        topUpOptions,
+        goodsOptions,
+        trimmedTxDate || undefined,
+        cleanLoanTypeCode
+      );
+    }
     return trimmedTxDate
       ? await loanService.applyLoan(
           selectedAnggota,
@@ -595,6 +616,21 @@ export async function submitLoanApplication(
           topUpOptions,
           goodsOptions
         );
+  }
+
+  if (cleanLoanTypeCode) {
+    return await loanService.applyLoan(
+      selectedAnggota,
+      purpose,
+      Number(amount),
+      Number(tenor),
+      selectedLoanTypeId,
+      minThreshold ?? MIN_REMAINING_THP,
+      topUpOptions,
+      undefined,
+      trimmedTxDate || undefined,
+      cleanLoanTypeCode
+    );
   }
 
   if (trimmedTxDate) {
@@ -888,27 +924,85 @@ export default function PengajuanPinjaman({
       const now = new Date();
       const currentYear = now.getFullYear();
       const currentMonth = now.getMonth() + 1;
+      const fetchRealtimeLoansWithFallback = async (): Promise<any[]> => {
+        try {
+          if (typeof getRealtimeMemberLoans === 'function') {
+            return await getRealtimeMemberLoans(memberId);
+          }
+        } catch (err) {
+          console.warn('Gagal memuat pinjaman real-time anggota, beralih ke fallback:', err);
+        }
+        if (typeof loanService.getActiveLoansWithSchedulesByMember === 'function') {
+          return loanService.getActiveLoansWithSchedulesByMember(memberId).catch((err) => {
+            console.error('Gagal memuat rincian pinjaman aktif:', err);
+            return [];
+          });
+        }
+        return [];
+      };
+
       const [rateConfig, personalLebaranRates, runningLoans] = await Promise.all([
         loadSavingsRateConfig().catch(() => null),
         getMemberLebaranRates(undefined, true).catch(() => []),
-        loanService.getActiveLoansWithSchedulesByMember(memberId).catch((err) => {
-          console.error('Gagal memuat rincian pinjaman aktif:', err);
-          return [];
-        }),
+        fetchRealtimeLoansWithFallback(),
       ]);
 
       const breakdown: ActiveLoanBreakdownItem[] = (runningLoans || [])
         .filter((loan: any) => !loan?.status || isRunningLoanStatus(loan.status))
         .map((loan: any) => {
           const principal = Number(loan.principal_amount ?? loan.amount ?? 0);
-          const months = Number(loan.agreed_tenor_months ?? loan.tenor ?? 1);
+          const months = Math.max(1, Number(loan.agreed_tenor_months ?? loan.tenor ?? 1));
           const actualRemainingPrincipal = computeRealRemainingPrincipal(loan);
           const scheduleInfo = computeEarliestUnpaidScheduleInfo(loan);
 
+          const resolvedTypeCode =
+            String(loan.loan_type_code || loan.loan_types?.code || loan.lt_code || '')
+              .trim()
+              .toUpperCase() || undefined;
+
+          let minAllowedDateIso = scheduleInfo.minAllowedDateIso;
+          let earliestUnpaidPeriodLabel = scheduleInfo.earliestUnpaidPeriodLabel;
+          let minAllowedDateLabel = scheduleInfo.minAllowedDateLabel;
+          let unpaidCount = scheduleInfo.unpaidCount;
+
+          const nextUnpaid =
+            typeof loan.next_unpaid_period === 'string' &&
+            /^\d{4}-(0[1-9]|1[0-2])$/.test(loan.next_unpaid_period.trim())
+              ? loan.next_unpaid_period.trim()
+              : null;
+
+          if (nextUnpaid) {
+            const y = Number(nextUnpaid.slice(0, 4));
+            const m = Number(nextUnpaid.slice(5, 7));
+            const monthName = ID_MONTH_NAMES[m - 1];
+            const monthPadded = String(m).padStart(2, '0');
+            minAllowedDateIso = `${y}-${monthPadded}-01`;
+            earliestUnpaidPeriodLabel = `${monthName} ${y}`;
+            minAllowedDateLabel = `01 ${monthName} ${y}`;
+          }
+
+          if (
+            (!Array.isArray(loan.loan_schedules) || loan.loan_schedules.length === 0) &&
+            loan.paid_terms_count !== undefined &&
+            loan.paid_terms_count !== null
+          ) {
+            unpaidCount = Math.max(0, months - Math.max(0, Number(loan.paid_terms_count) || 0));
+          }
+
           const monthlyInstallment = Math.round(
-            Number(loan.planned_installment_amount ?? loan.monthly_target ?? (months > 0 ? principal / months : 0))
+            Number(
+              loan.monthly_installment ??
+                loan.planned_installment_amount ??
+                loan.monthly_target ??
+                (months > 0 ? principal / months : 0)
+            )
           );
-          const typeName = loan.loan_types?.name || 'Pinjaman Koperasi';
+          const typeName =
+            loan.loan_types?.name ||
+            loan.loan_type_name ||
+            (resolvedTypeCode === 'BAYAR_SENDIRI'
+              ? 'Bayar Sendiri (Mandiri)'
+              : resolvedTypeCode || 'Pinjaman Koperasi');
 
           return {
             id: String(loan.id),
@@ -918,14 +1012,15 @@ export default function PengajuanPinjaman({
               : loan.loan_types?.id
                 ? String(loan.loan_types.id)
                 : undefined,
+            loanTypeCode: resolvedTypeCode,
             typeName,
             tenor: months,
             monthlyInstallment,
             remainingPrincipal: actualRemainingPrincipal,
-            unpaidCount: scheduleInfo.unpaidCount,
-            earliestUnpaidPeriodLabel: scheduleInfo.earliestUnpaidPeriodLabel,
-            minAllowedDateIso: scheduleInfo.minAllowedDateIso,
-            minAllowedDateLabel: scheduleInfo.minAllowedDateLabel,
+            unpaidCount,
+            earliestUnpaidPeriodLabel,
+            minAllowedDateIso,
+            minAllowedDateLabel,
           };
         })
         .filter((item) => item.remainingPrincipal > 0);
@@ -987,14 +1082,28 @@ export default function PengajuanPinjaman({
       ? calculateGoodsMarkupScheduleSplit(numericCostPrice, computedMarkupAmount, effectiveTenor)[0]
       : null;
 
-  const sameTypeActiveLoans = selectedLoanTypeId
-    ? activeLoanBreakdown.filter(
-        (item) =>
-          item.loanTypeId &&
-          String(item.loanTypeId) === String(selectedLoanTypeId) &&
-          Number(item.remainingPrincipal || 0) > 0
-      )
-    : [];
+  const selectedLoanTypeCode = selectedLoanType?.code
+    ? String(selectedLoanType.code).trim().toUpperCase()
+    : selectedLoanTypeId && String(selectedLoanTypeId).trim().toUpperCase() === 'BAYAR_SENDIRI'
+      ? 'BAYAR_SENDIRI'
+      : '';
+
+  const isSameTypeActiveItem = (item: ActiveLoanBreakdownItem): boolean => {
+    if (!selectedLoanTypeId && !selectedLoanTypeCode) return false;
+    if (Number(item.remainingPrincipal || 0) <= 0) return false;
+    if (selectedLoanTypeCode && item.loanTypeCode) {
+      return item.loanTypeCode.toUpperCase() === selectedLoanTypeCode;
+    }
+    return Boolean(item.loanTypeId && String(item.loanTypeId) === String(selectedLoanTypeId));
+  };
+
+  const sameTypeActiveLoans =
+    selectedLoanTypeId || selectedLoanTypeCode
+      ? activeLoanBreakdown.filter(isSameTypeActiveItem)
+      : [];
+  const parallelOtherTypeLoans = activeLoanBreakdown.filter(
+    (item) => Number(item.remainingPrincipal || 0) > 0 && !isSameTypeActiveItem(item)
+  );
   const sameTypeSettlementTotal = sameTypeActiveLoans.reduce(
     (sum, item) => sum + Number(item.remainingPrincipal || 0),
     0
@@ -1128,7 +1237,8 @@ export default function PengajuanPinjaman({
         minRemainingThp,
         topUpOptions,
         goodsOptions,
-        loanDate
+        loanDate,
+        selectedLoanTypeCode || undefined
       );
       setSuccess(
         isGoodsMarkup
@@ -1245,6 +1355,81 @@ export default function PengajuanPinjaman({
                     </div>
                   </div>
                 )}
+
+                {selectedAnggota && activeLoanBreakdown.length > 0 && (
+                  <div
+                    data-testid="parallel-active-loans-panel"
+                    className="mt-3 p-4 rounded-xl bg-sky-50/80 border border-sky-200 text-xs space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="font-bold text-sky-900">
+                        Pinjaman Aktif Paralel Anggota ({activeLoanBreakdown.length} Akad Aktif)
+                      </div>
+                      {selectedLoanType && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                            sameTypeActiveLoans.length > 0
+                              ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                              : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                          }`}
+                        >
+                          {sameTypeActiveLoans.length > 0
+                            ? 'Jenis Sama: Mode Top-Up Kompensasi'
+                            : `Paralel dengan ${parallelOtherTypeLoans.length} Akad Jenis Lain`}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sky-800 leading-relaxed">
+                      Anggota <strong>tetap dapat mengajukan jenis pinjaman lain secara paralel</strong>{' '}
+                      (berdasarkan kode jenis <code className="font-mono text-[11px] bg-white/80 px-1 rounded">loan_type_code</code> berbeda) selama sisa THP memenuhi syarat. Pengajuan pada jenis pinjaman yang sama otomatis menggunakan mode <strong>Top-Up Kompensasi</strong>.
+                    </p>
+                    <div className="space-y-1.5 pt-1">
+                      {activeLoanBreakdown.map((item) => {
+                        const isSameType = isSameTypeActiveItem(item);
+                        return (
+                          <div
+                            key={item.id}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border ${
+                              isSameType
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                                : 'bg-white border-sky-200/80 text-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
+                              <span className="font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                {item.loanTypeCode || item.typeName}
+                              </span>
+                              <span className="font-semibold text-slate-900">{item.typeName}</span>
+                              <span className="font-mono text-[11px] text-slate-500">({item.loanNumber})</span>
+                              {isSameType ? (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                                  Top-Up Kompensasi
+                                </span>
+                              ) : selectedLoanType ? (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                  Paralel Tetap Berjalan
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-3 text-[11px] shrink-0">
+                              <span>
+                                Sisa Pokok:{' '}
+                                <strong className="text-slate-900 tabular-nums">
+                                  {formatCurrency(item.remainingPrincipal)}
+                                </strong>
+                              </span>
+                              {Number(item.unpaidCount || 0) > 0 && (
+                                <span className="text-slate-500">
+                                  ({item.unpaidCount} termin tersisa)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1266,7 +1451,7 @@ export default function PengajuanPinjaman({
                     ))}
                   </select>
                   {selectedLoanType && (
-                    <div className="mt-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       {isGoodsMarkup ? (
                         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
                           Pembiayaan Barang (Markup Margin) — 0% Bunga (Murabahah)
@@ -1274,6 +1459,14 @@ export default function PengajuanPinjaman({
                       ) : (
                         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
                           0% Bunga — Tanpa Biaya Tambahan
+                        </span>
+                      )}
+                      {selectedLoanTypeCode === 'BAYAR_SENDIRI' && (
+                        <span
+                          data-testid="badge-bayar-sendiri"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200"
+                        >
+                          BAYAR_SENDIRI (Pembayaran Mandiri)
                         </span>
                       )}
                     </div>

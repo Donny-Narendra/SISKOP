@@ -1714,4 +1714,68 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe('Phase 117 Engine 1: Parallel Multi-Type Loans, Top-Up by loan_type_code, & BAYAR_SENDIRI', () => {
+    it('renders parallel-active-loans-panel allowing parallel different loan_type_code without triggering Top-Up settlement', () => {
+      const loanTypes: LoanType[] = [
+        { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler', max_duration_months: 24, is_active: true },
+        { id: 'lt-khusus', code: 'KHUSUS', name: 'Pinjaman Khusus', max_duration_months: 12, is_active: true },
+        { id: 'lt-bs', code: 'BAYAR_SENDIRI', name: 'Bayar Sendiri (Mandiri)', max_duration_months: 12, is_active: true },
+      ];
+      const activeRegulerBreakdown = [
+        {
+          id: 'loan-reg-1',
+          loanNumber: 'LN-REG-001',
+          loanTypeId: 'lt-reg',
+          loanTypeCode: 'REGULER',
+          typeName: 'Pinjaman Reguler',
+          tenor: 12,
+          monthlyInstallment: 500000,
+          remainingPrincipal: 4000000,
+          unpaidCount: 8,
+          earliestUnpaidPeriodLabel: 'September 2026',
+          minAllowedDateIso: '2026-09-01',
+          minAllowedDateLabel: '01 September 2026',
+        },
+      ];
+
+      const parallelHtml = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '1001', nama: 'Budi Paralel' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-khusus"
+          initialAmount={3000000}
+          initialTenor={6}
+          initialActiveLoanBreakdown={activeRegulerBreakdown}
+          initialThpData={{
+            master_thp: 6000000,
+            active_installments: 500000,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 5300000,
+          }}
+        />
+      );
+
+      expect(parallelHtml).toContain('data-testid="parallel-active-loans-panel"');
+      expect(parallelHtml).toContain('tetap dapat mengajukan jenis pinjaman lain secara paralel');
+      expect(parallelHtml).toContain('Paralel Tetap Berjalan');
+      expect(parallelHtml).toContain('REGULER');
+      expect(parallelHtml).not.toContain('data-testid="same-type-active-loan-alert"');
+
+      const bayarSendiriHtml = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '1001', nama: 'Budi Paralel' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-bs"
+          initialActiveLoanBreakdown={activeRegulerBreakdown}
+        />
+      );
+      expect(bayarSendiriHtml).toContain('Bayar Sendiri (Mandiri)');
+      expect(bayarSendiriHtml).toContain('data-testid="badge-bayar-sendiri"');
+      expect(bayarSendiriHtml).toContain('BAYAR_SENDIRI (Pembayaran Mandiri)');
+    });
+  });
 });

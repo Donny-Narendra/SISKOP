@@ -647,4 +647,72 @@ describe('ApprovalPinjaman Page Component', () => {
       expect(msg).toContain('2026-01-15');
     });
   });
+
+  describe('Phase 117 Engine 1: Approval Review Modal with Parallel Loans & Top-Up Compensation', () => {
+    it('renders approval-review-modal with live parallel active loans and Top-Up compensation panel', () => {
+      const pendingTopupLoan = {
+        id: 'loan-new-topup',
+        loan_number: 'LN-2026-NEW',
+        member_id: 'm-1',
+        loan_type_id: 'lt-reg',
+        loan_type_code: 'REGULER',
+        refinanced_loan_id: 'loan-old-reg',
+        topup_settlement_amount: 1500000,
+        topup_old_loan_numbers: ['LN-2026-OLD'],
+        amount: 5000000,
+        principal_amount: 5000000,
+        tenor: 10,
+        status: 'pending',
+        transaction_date: '2026-12-01',
+        loan_types: { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler' },
+        anggota: { id: 'm-1', nrp: '11111', nama: 'Sertu Andi' },
+      };
+
+      const realtimeLoans = [
+        {
+          id: 'loan-old-reg',
+          loan_number: 'LN-2026-OLD',
+          member_id: 'm-1',
+          loan_type_code: 'REGULER',
+          status: 'active',
+          principal_amount: 3000000,
+          remaining_principal: 1500000,
+          tenor: 12,
+          paid_terms_count: 6,
+        },
+        {
+          id: 'loan-parallel-khusus',
+          loan_number: 'LN-2026-KHS',
+          member_id: 'm-1',
+          loan_type_code: 'KHUSUS',
+          status: 'active',
+          principal_amount: 4000000,
+          remaining_principal: 2000000,
+          tenor: 8,
+          paid_terms_count: 4,
+        },
+      ];
+
+      const html = renderToStaticMarkup(
+        <ApprovalPinjaman
+          initialTab="PENDING"
+          initialPinjamanList={[pendingTopupLoan]}
+          initialReviewLoan={pendingTopupLoan}
+          initialReviewRealtimeLoans={realtimeLoans}
+        />
+      );
+
+      expect(html).toContain('data-testid="approval-review-modal"');
+      expect(html).toContain('data-testid="approval-parallel-loans-panel"');
+      expect(html).toContain('data-testid="approval-topup-compensation-panel"');
+      expect(html).toContain('LN-2026-OLD');
+      expect(html).toContain('LN-2026-KHS');
+      expect(html).toContain('Paralel Tetap Berjalan');
+      expect(html).toContain('Jenis Sama (Top-Up)');
+      expect(html).toContain('1.500.000');
+      expect(html).toContain('3.500.000');
+      expect(html).toContain('otomatis dilunasi kompensasi sebelum akad baru ini diaktifkan');
+      expect(html).toContain('data-testid="btn-confirm-approve-loan"');
+    });
+  });
 });

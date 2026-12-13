@@ -1,7 +1,15 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { loanService, LoanApplicationStatusTab, LoanType, isGoodsMarkupLoan } from '../../services/loanService';
+import {
+  loanService,
+  getRealtimeMemberLoans,
+  isRunningLoanStatus,
+  computeRealRemainingPrincipal,
+  LoanApplicationStatusTab,
+  LoanType,
+  isGoodsMarkupLoan,
+} from '../../services/loanService';
 import { Loader2, CheckCircle, XCircle, Download, FileText, Eye, Search, ChevronLeft, ChevronRight, RotateCcw, AlertTriangle, X, BookOpen } from 'lucide-react';
 import StatusBadge, { StatusType } from '../../components/ui/StatusBadge';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
@@ -90,6 +98,8 @@ interface ApprovalPinjamanProps {
   initialTab?: LoanApplicationStatusTab;
   initialPinjamanList?: any[];
   initialCounts?: { pending: number; approved: number };
+  initialReviewLoan?: any;
+  initialReviewRealtimeLoans?: any[];
 }
 
 interface ApprovalPinjamanContentProps extends ApprovalPinjamanProps {
@@ -103,6 +113,8 @@ function ApprovalPinjamanContent({
   initialTab = 'PENDING',
   initialPinjamanList,
   initialCounts,
+  initialReviewLoan,
+  initialReviewRealtimeLoans,
   urlTab = null,
   urlLoanNo = '',
   urlOpenDetail = false,
@@ -132,6 +144,11 @@ function ApprovalPinjamanContent({
   const [journalRelatedItems, setJournalRelatedItems] = useState<CashFlowReferenceModalItem[]>([]);
   const [journalContractLabel, setJournalContractLabel] = useState<string>('');
   const [loadingJournalLoanId, setLoadingJournalLoanId] = useState<string | null>(null);
+  const [reviewModalLoan, setReviewModalLoan] = useState<any | null>(initialReviewLoan ?? null);
+  const [reviewRealtimeLoans, setReviewRealtimeLoans] = useState<any[]>(
+    initialReviewRealtimeLoans ?? []
+  );
+  const [reviewRealtimeLoading, setReviewRealtimeLoading] = useState<boolean>(false);
 
   const isApprovedOrCompletedLoan = (loan: any): boolean => {
     const s = String(loan?.status || '').trim().toLowerCase();
@@ -249,9 +266,87 @@ function ApprovalPinjamanContent({
     }
   }
 
+  const refreshCountsAfterDecision = async () => {
+    const refreshPromises: Promise<any>[] = [loadData(activeTab)];
+    if (activeTab !== 'PENDING') {
+      refreshPromises.push(
+        loanService.getLoanApplications('PENDING')
+          .then(res => {
+            if (res) setCounts(prev => ({ ...prev, pending: res.length }));
+          })
+          .catch(() => {})
+      );
+    }
+    if (activeTab !== 'APPROVED') {
+      refreshPromises.push(
+        loanService.getLoanApplications('APPROVED')
+          .then(res => {
+            if (res) setCounts(prev => ({ ...prev, approved: res.length }));
+          })
+          .catch(() => {})
+      );
+    }
+    await Promise.all(refreshPromises);
+  };
+
+  const openApprovalReviewModal = async (targetLoan: any) => {
+    setReviewModalLoan(targetLoan);
+    setReviewRealtimeLoans([]);
+    const memberId = String(targetLoan?.member_id || targetLoan?.anggota?.id || '').trim();
+    if (!memberId) return;
+
+    setReviewRealtimeLoading(true);
+    try {
+      let liveLoans: any[] = [];
+      if (typeof getRealtimeMemberLoans === 'function') {
+        liveLoans = await getRealtimeMemberLoans(memberId);
+      } else if (typeof loanService.getActiveLoansWithSchedulesByMember === 'function') {
+        liveLoans = await loanService.getActiveLoansWithSchedulesByMember(memberId);
+      }
+      const activeOnly = (Array.isArray(liveLoans) ? liveLoans : []).filter((item: any) => {
+        if (!item || String(item.id) === String(targetLoan?.id)) return false;
+        if (item.status && !isRunningLoanStatus(item.status)) return false;
+        const rem =
+          typeof computeRealRemainingPrincipal === 'function'
+            ? computeRealRemainingPrincipal(item)
+            : Number(item.remaining_principal ?? item.sisa_pinjaman ?? item.amount ?? 0);
+        return rem > 0;
+      });
+      setReviewRealtimeLoans(activeOnly);
+    } catch (err) {
+      console.warn('Gagal memuat pinjaman aktif paralel secara real-time, menggunakan data pengajuan:', err);
+      setReviewRealtimeLoans([]);
+    } finally {
+      setReviewRealtimeLoading(false);
+    }
+  };
+
+  const executeApproveLoan = async (targetLoan: any) => {
+    const id = String(targetLoan?.id || '');
+    if (!id) return;
+    try {
+      setActionLoading(id);
+      const effectiveTxDate = toDateInputValue(targetLoan?.transaction_date);
+      await loanService.approveLoan(id, effectiveTxDate || undefined);
+      setReviewModalLoan(null);
+      setReviewRealtimeLoans([]);
+      showToast('Pengajuan pinjaman berhasil disetujui dan diaktifkan.', 'success');
+      await refreshCountsAfterDecision();
+    } catch (err: any) {
+      showToast(err.message || 'Terjadi kesalahan', 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleAction = async (id: string, action: 'approved' | 'rejected') => {
     const isApprove = action === 'approved';
     const targetLoan = pinjamanList.find((item) => String(item.id) === String(id));
+    if (isApprove && targetLoan) {
+      await openApprovalReviewModal(targetLoan);
+      return;
+    }
+
     const confirmMessage = buildApprovalConfirmMessage(targetLoan, action, formatRupiah);
 
     const confirmed = await showConfirm({
@@ -274,26 +369,7 @@ function ApprovalPinjamanContent({
         await loanService.rejectLoan(id);
         showToast('Pinjaman berhasil ditolak', 'success');
       }
-      const refreshPromises: Promise<any>[] = [loadData(activeTab)];
-      if (activeTab !== 'PENDING') {
-        refreshPromises.push(
-          loanService.getLoanApplications('PENDING')
-            .then(res => {
-              if (res) setCounts(prev => ({ ...prev, pending: res.length }));
-            })
-            .catch(() => {})
-        );
-      }
-      if (activeTab !== 'APPROVED') {
-        refreshPromises.push(
-          loanService.getLoanApplications('APPROVED')
-            .then(res => {
-              if (res) setCounts(prev => ({ ...prev, approved: res.length }));
-            })
-            .catch(() => {})
-        );
-      }
-      await Promise.all(refreshPromises);
+      await refreshCountsAfterDecision();
     } catch (err: any) {
       showToast(err.message || 'Terjadi kesalahan', 'error');
     } finally {
@@ -308,13 +384,18 @@ function ApprovalPinjamanContent({
 
     try {
       setResettingLoans(true);
-      const data = await apiFetch<{ success: boolean; message?: string }>(
-        '/api/loans/revert-pending',
-        {
-          method: 'POST',
-          body: JSON.stringify({ confirmation_phrase: resetConfirmText.trim() }),
-        }
-      );
+      const data =
+        typeof loanService.revertPendingLoan === 'function'
+          ? await loanService.revertPendingLoan({
+              confirmationPhrase: resetConfirmText.trim(),
+            })
+          : await apiFetch<{ success: boolean; message?: string }>(
+              '/api/loans/revert-pending',
+              {
+                method: 'POST',
+                body: JSON.stringify({ confirmation_phrase: resetConfirmText.trim() }),
+              }
+            );
       if (data && data.success === false) {
         throw new Error(data.message || 'Gagal mengembalikan pinjaman ke status Pending.');
       }
@@ -957,6 +1038,277 @@ function ApprovalPinjamanContent({
           setJournalContractLabel('');
         }}
       />
+
+      {reviewModalLoan && (() => {
+        const targetTypeCode = String(
+          reviewModalLoan?.loan_type_code || reviewModalLoan?.loan_types?.code || ''
+        )
+          .trim()
+          .toUpperCase();
+        const targetTypeId = String(
+          reviewModalLoan?.loan_type_id || reviewModalLoan?.loan_types?.id || ''
+        ).trim();
+        const targetRefId = String(reviewModalLoan?.refinanced_loan_id || '').trim();
+
+        const liveSameTypeLoans = reviewRealtimeLoans.filter((item: any) => {
+          if (targetRefId && String(item.id) === targetRefId) return true;
+          const itemCode = String(
+            item?.loan_type_code || item?.loan_types?.code || item?.lt_code || ''
+          )
+            .trim()
+            .toUpperCase();
+          if (targetTypeCode && itemCode) return itemCode === targetTypeCode;
+          const itemTypeId = String(item?.loan_type_id || item?.loan_types?.id || '').trim();
+          return Boolean(targetTypeId && itemTypeId && itemTypeId === targetTypeId);
+        });
+        const liveParallelLoans = reviewRealtimeLoans.filter(
+          (item: any) => !liveSameTypeLoans.some((s: any) => String(s.id) === String(item.id))
+        );
+
+        const isGoods = isGoodsMarkupLoan(reviewModalLoan);
+        const principalAmt = Number(
+          reviewModalLoan?.principal_amount ?? reviewModalLoan?.amount ?? 0
+        );
+        const grossDisbursement = isGoods
+          ? Number(
+              reviewModalLoan?.cost_price ??
+                Math.max(0, principalAmt - Number(reviewModalLoan?.markup_amount || 0))
+            )
+          : principalAmt;
+
+        const liveSameTypeRemaining = liveSameTypeLoans.reduce(
+          (sum: number, item: any) =>
+            sum +
+            (typeof computeRealRemainingPrincipal === 'function'
+              ? computeRealRemainingPrincipal(item)
+              : Number(item?.remaining_principal ?? item?.sisa_pinjaman ?? 0)),
+          0
+        );
+        const fallbackSettlement = Number(reviewModalLoan?.topup_settlement_amount || 0);
+        const effectiveSettlement =
+          liveSameTypeRemaining > 0 ? liveSameTypeRemaining : fallbackSettlement;
+        const netDisbursement = Math.max(0, grossDisbursement - effectiveSettlement);
+
+        const oldLoanNumbers =
+          liveSameTypeLoans.length > 0
+            ? liveSameTypeLoans
+                .map((item: any) => String(item.loan_number || item.id))
+                .join(', ')
+            : Array.isArray(reviewModalLoan?.topup_old_loan_numbers) &&
+                reviewModalLoan.topup_old_loan_numbers.length > 0
+              ? reviewModalLoan.topup_old_loan_numbers.join(', ')
+              : targetRefId || '-';
+
+        const hasTopUpCompensation =
+          Boolean(targetRefId) ||
+          effectiveSettlement > 0 ||
+          liveSameTypeLoans.length > 0;
+        const isApprovingThisLoan = actionLoading === String(reviewModalLoan.id);
+
+        return (
+          <div
+            data-testid="approval-review-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="approval-review-modal-title"
+          >
+            <div className="w-full max-w-xl rounded-2xl bg-white shadow-xl border border-slate-200 overflow-hidden max-h-[90vh] flex flex-col">
+              <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50">
+                <div>
+                  <h2 id="approval-review-modal-title" className="text-base font-bold text-slate-900">
+                    Tinjauan Persetujuan Pinjaman
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {reviewModalLoan?.anggota?.nama || reviewModalLoan?.member_nama || '-'} •{' '}
+                    <span className="font-mono">{reviewModalLoan?.loan_number || reviewModalLoan?.id}</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isApprovingThisLoan) {
+                      setReviewModalLoan(null);
+                      setReviewRealtimeLoans([]);
+                    }
+                  }}
+                  disabled={isApprovingThisLoan}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50"
+                  aria-label="Tutup modal tinjauan approval"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto text-sm">
+                <div className="grid grid-cols-2 gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                  <div>
+                    <div className="text-slate-500">Jenis Pinjaman</div>
+                    <div className="font-semibold text-slate-900 mt-0.5">
+                      {reviewModalLoan?.loan_types?.name ||
+                        reviewModalLoan?.loan_type_name ||
+                        targetTypeCode ||
+                        'Pinjaman Koperasi'}
+                      {targetTypeCode ? (
+                        <span className="ml-1.5 font-mono text-[11px] px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                          {targetTypeCode}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Plafon / Nilai Akad</div>
+                    <div className="font-bold text-slate-900 mt-0.5 tabular-nums">
+                      {formatRupiah(principalAmt)} ({reviewModalLoan?.tenor || reviewModalLoan?.agreed_tenor_months || 0} Bln)
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  data-testid="approval-parallel-loans-panel"
+                  className="p-3.5 rounded-xl bg-sky-50/70 border border-sky-200 text-xs space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sky-900">
+                      Ringkasan Pinjaman Aktif Paralel Anggota (Real-Time)
+                    </span>
+                    {reviewRealtimeLoading && (
+                      <span className="inline-flex items-center gap-1 text-sky-700">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Memuat...
+                      </span>
+                    )}
+                  </div>
+
+                  {!reviewRealtimeLoading && reviewRealtimeLoans.length === 0 ? (
+                    <p className="text-sky-800">
+                      Anggota tidak memiliki pinjaman aktif lain saat ini.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {reviewRealtimeLoans.map((item: any) => {
+                        const isSame = liveSameTypeLoans.some(
+                          (s: any) => String(s.id) === String(item.id)
+                        );
+                        const rem =
+                          typeof computeRealRemainingPrincipal === 'function'
+                            ? computeRealRemainingPrincipal(item)
+                            : Number(item?.remaining_principal ?? item?.sisa_pinjaman ?? 0);
+                        const itemTypeCode = String(
+                          item?.loan_type_code || item?.loan_types?.code || item?.lt_code || 'REGULER'
+                        )
+                          .trim()
+                          .toUpperCase();
+                        return (
+                          <div
+                            key={item.id}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border ${
+                              isSame
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                                : 'bg-white border-sky-200 text-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px]">
+                                {itemTypeCode}
+                              </span>
+                              <span className="font-semibold text-slate-900">
+                                {item.loan_number || item.id}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  isSame
+                                    ? 'bg-indigo-100 text-indigo-800'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                }`}
+                              >
+                                {isSame ? 'Jenis Sama (Top-Up)' : 'Paralel Tetap Berjalan'}
+                              </span>
+                            </div>
+                            <span className="font-semibold tabular-nums">
+                              Sisa Pokok: {formatRupiah(rem)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {liveParallelLoans.length > 0 && (
+                        <p className="text-[11px] text-sky-800 pt-0.5">
+                          Pinjaman paralel dengan kode jenis berbeda tetap berjalan beriringan setelah akad ini disetujui.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {hasTopUpCompensation && (
+                  <div
+                    data-testid="approval-topup-compensation-panel"
+                    className="p-4 rounded-xl bg-indigo-50 border border-indigo-200 text-xs space-y-2"
+                  >
+                    <div className="font-bold text-indigo-950">
+                      Panel Kompensasi Top-Up Pinjaman Sejenis
+                    </div>
+                    <div className="space-y-1 text-indigo-900">
+                      <div className="flex justify-between gap-2">
+                        <span>Nomor Akad Lama:</span>
+                        <span className="font-mono font-bold">{oldLoanNumbers}</span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span>Nilai Pencairan Pinjaman Baru:</span>
+                        <span className="font-semibold tabular-nums">{formatRupiah(grossDisbursement)}</span>
+                      </div>
+                      <div className="flex justify-between gap-2 text-rose-700">
+                        <span>Sisa Pokok Kompensasi:</span>
+                        <span className="font-bold tabular-nums">- {formatRupiah(effectiveSettlement)}</span>
+                      </div>
+                      <div className="flex justify-between gap-2 pt-1.5 border-t border-indigo-200 text-emerald-800 font-bold text-sm">
+                        <span>Pencairan Bersih Diterima:</span>
+                        <span className="tabular-nums">{formatRupiah(netDisbursement)}</span>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-indigo-800 bg-white/80 rounded-lg p-2 border border-indigo-200/80 leading-relaxed">
+                      <strong>Konfirmasi Otomatis:</strong> Akad lama ({oldLoanNumbers}) akan otomatis dilunasi kompensasi sebelum akad baru ini diaktifkan.
+                    </p>
+                  </div>
+                )}
+
+                <p className="text-xs text-slate-600 leading-relaxed bg-amber-50/70 border border-amber-200 rounded-xl p-3">
+                  {buildApprovalConfirmMessage(reviewModalLoan, 'approved', formatRupiah)}
+                </p>
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  data-testid="btn-cancel-approve-modal"
+                  onClick={() => {
+                    setReviewModalLoan(null);
+                    setReviewRealtimeLoans([]);
+                  }}
+                  disabled={isApprovingThisLoan}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition-colors disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-confirm-approve-loan"
+                  onClick={() => void executeApproveLoan(reviewModalLoan)}
+                  disabled={isApprovingThisLoan}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors disabled:opacity-50"
+                >
+                  {isApprovingThisLoan ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle className="w-3.5 h-3.5" />
+                  )}
+                  Setujui &amp; Aktifkan
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {isResetModalOpen && (
         <div
