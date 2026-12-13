@@ -2,6 +2,15 @@ import { apiFetch } from '../lib/apiClient';
 import { getMemberFinancials } from './posCreditService';
 import { getLocalActiveShift, getActiveShiftId, saveLocalActiveShift } from './cashierShiftService';
 import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
+import { patchCachedMasterData } from '../utils/masterSyncCache';
+import {
+  applyPosBelanjaSpend,
+  inferDepositUsageMode,
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
+  type DepositEngineState,
+} from '../shared/engines/depositSummaryEngine';
+import type { MemberDeposit } from './depositManagementService';
 import { CheckoutResult } from '../types/pos';
 
 export interface CheckoutPayload {
@@ -62,6 +71,204 @@ function syncLocalActiveShiftCashSales(shiftId: string, addedCash: number): void
     }
   } catch {
     // ignore local cache update failures
+  }
+}
+
+function buildUpdatedBelanjaAccount(
+  acc: MemberDeposit,
+  spentAmount: number,
+  periodKey: string,
+  yearKey: string,
+  saleRef?: string
+): MemberDeposit {
+  const resolvedCode = String(acc.deposit_type_code || acc.deposit_types?.code || '')
+    .trim()
+    .toUpperCase();
+  const currentBalance = Math.max(0, Math.trunc(Number(acc.balance ?? 0)) || 0);
+  const currentTotalIn = Math.max(0, Math.trunc(Number(acc.total_in_all_time ?? 0)) || 0);
+  const currentTotalOut = Math.max(0, Math.trunc(Number(acc.total_out_all_time ?? 0)) || 0);
+  const parsedMonthly =
+    acc.monthly_summary && Object.keys(acc.monthly_summary).length > 0
+      ? parseDepositSummaryJson(acc.monthly_summary)
+      : parseDepositSummaryJson(acc.monthly_summary_json);
+  const parsedYearly =
+    acc.yearly_summary && Object.keys(acc.yearly_summary).length > 0
+      ? parseDepositYearlySummaryJson(acc.yearly_summary)
+      : parseDepositYearlySummaryJson(acc.yearly_summary_json);
+
+  const expectedBalance = Math.max(0, currentBalance - spentAmount);
+  const expectedTotalOut = currentTotalOut + spentAmount;
+
+  if (currentBalance >= spentAmount) {
+    try {
+      const engineState: DepositEngineState = {
+        id: acc.id,
+        member_id: acc.member_id,
+        deposit_type_code: resolvedCode || 'BELANJA',
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        balance: currentBalance,
+        total_in_all_time: currentTotalIn,
+        total_out_all_time: currentTotalOut,
+        last_paid_period: acc.last_paid_period ?? null,
+        custom_monthly_rate:
+          acc.custom_monthly_rate === null || acc.custom_monthly_rate === undefined
+            ? null
+            : Math.trunc(Number(acc.custom_monthly_rate)) || 0,
+        status: 'ACTIVE',
+        monthly_summary: parsedMonthly,
+        yearly_summary: parsedYearly,
+      };
+
+      const nextState = applyPosBelanjaSpend(engineState, spentAmount, periodKey, saleRef);
+
+      // Reconcile balance & yearly end_bal when local cache held partial/empty monthly_summary
+      if (nextState.balance !== expectedBalance) {
+        const nextMonthly = { ...nextState.monthly_summary };
+        const curMonthBucket = nextMonthly[periodKey];
+        if (curMonthBucket) {
+          nextMonthly[periodKey] = {
+            ...curMonthBucket,
+            end_bal: expectedBalance,
+          };
+        }
+        const prevYearBucket = parsedYearly[yearKey] ?? {
+          in: 0,
+          out: 0,
+          end_bal: currentBalance,
+          paid_months: 0,
+        };
+        const nextYearly = {
+          ...parsedYearly,
+          [yearKey]: {
+            ...prevYearBucket,
+            out: prevYearBucket.out + spentAmount,
+            end_bal: expectedBalance,
+            paid_months:
+              nextState.yearly_summary[yearKey]?.paid_months ?? prevYearBucket.paid_months,
+          },
+        };
+
+        return {
+          ...acc,
+          balance: expectedBalance,
+          total_out_all_time: expectedTotalOut,
+          monthly_summary: nextMonthly,
+          yearly_summary: nextYearly,
+          monthly_summary_json: JSON.stringify(nextMonthly),
+          yearly_summary_json: JSON.stringify(nextYearly),
+        };
+      }
+
+      return {
+        ...acc,
+        balance: nextState.balance,
+        total_in_all_time: nextState.total_in_all_time,
+        total_out_all_time: Math.max(nextState.total_out_all_time, expectedTotalOut),
+        last_paid_period: nextState.last_paid_period,
+        monthly_summary: nextState.monthly_summary,
+        yearly_summary: nextState.yearly_summary,
+        monthly_summary_json: JSON.stringify(nextState.monthly_summary),
+        yearly_summary_json: JSON.stringify(nextState.yearly_summary),
+      };
+    } catch {
+      // Fallback to direct decrement below
+    }
+  }
+
+  const prevMonthBucket = parsedMonthly[periodKey] ?? {
+    in: 0,
+    out: 0,
+    end_bal: currentBalance,
+    paid: false,
+  };
+  const nextRefs = prevMonthBucket.refs ? [...prevMonthBucket.refs] : [];
+  if (saleRef) {
+    nextRefs.push(saleRef);
+  }
+  const nextMonthly = {
+    ...parsedMonthly,
+    [periodKey]: {
+      in: prevMonthBucket.in,
+      out: prevMonthBucket.out + spentAmount,
+      end_bal: expectedBalance,
+      paid: prevMonthBucket.paid,
+      ...(nextRefs.length > 0 ? { refs: nextRefs } : {}),
+    },
+  };
+  const prevYearBucket = parsedYearly[yearKey] ?? {
+    in: 0,
+    out: 0,
+    end_bal: currentBalance,
+    paid_months: 0,
+  };
+  const nextYearly = {
+    ...parsedYearly,
+    [yearKey]: {
+      ...prevYearBucket,
+      out: prevYearBucket.out + spentAmount,
+      end_bal: expectedBalance,
+    },
+  };
+
+  return {
+    ...acc,
+    balance: expectedBalance,
+    total_out_all_time: expectedTotalOut,
+    monthly_summary: nextMonthly,
+    yearly_summary: nextYearly,
+    monthly_summary_json: JSON.stringify(nextMonthly),
+    yearly_summary_json: JSON.stringify(nextYearly),
+  };
+}
+
+async function patchMemberBelanjaCacheAfterCheckout(params: {
+  memberId: string;
+  paidDeposit: number;
+  transactionDate?: string | null;
+  saleRef?: string;
+}): Promise<void> {
+  const spentAmount = Math.trunc(Number(params.paidDeposit || 0));
+  if (!params.memberId || spentAmount <= 0) return;
+
+  const { periodYear, periodMonth } = resolvePosTransactionDate(params.transactionDate);
+  const periodKey = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
+  const yearKey = String(periodYear);
+
+  try {
+    // Preserve cached sync version (POS checkout does not bump server sync_versions)
+    await patchCachedMasterData<MemberDeposit[]>('member_deposits', (cachedAccounts) => {
+      if (!Array.isArray(cachedAccounts) || cachedAccounts.length === 0) {
+        return cachedAccounts;
+      }
+
+      let patchedAny = false;
+      const nextAccounts = cachedAccounts.map((acc) => {
+        if (!acc || acc.member_id !== params.memberId) {
+          return acc;
+        }
+        if (acc.is_terminated || String(acc.status || 'ACTIVE').toUpperCase() === 'CLOSED') {
+          return acc;
+        }
+
+        const resolvedCode = String(acc.deposit_type_code || acc.deposit_types?.code || '')
+          .trim()
+          .toUpperCase();
+        const resolvedUsageMode = inferDepositUsageMode(
+          resolvedCode,
+          acc.usage_mode ?? acc.deposit_types?.usage_mode ?? null
+        );
+        if (resolvedUsageMode !== 'KHUSUS_BELANJA_POS') {
+          return acc;
+        }
+
+        patchedAny = true;
+        return buildUpdatedBelanjaAccount(acc, spentAmount, periodKey, yearKey, params.saleRef);
+      });
+
+      return patchedAny ? nextAccounts : cachedAccounts;
+    });
+  } catch {
+    // Non-throwing local cache patch after confirmed checkout
   }
 }
 
@@ -142,6 +349,15 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
 
     if (settledCash > 0 && settledShiftId && resolvedSaleId) {
       syncLocalActiveShiftCashSales(settledShiftId, settledCash);
+    }
+
+    if (payload.paidDeposit > 0 && payload.memberId) {
+      await patchMemberBelanjaCacheAfterCheckout({
+        memberId: payload.memberId,
+        paidDeposit: payload.paidDeposit,
+        transactionDate: effectiveTxDate,
+        saleRef: resolvedSaleNumber || resolvedSaleId || undefined,
+      });
     }
 
     return {

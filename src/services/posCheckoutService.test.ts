@@ -3,6 +3,8 @@ import { processCheckout, resolvePosTransactionDate } from './posCheckoutService
 import { apiFetch, ApiError } from '../lib/apiClient';
 import * as cashierShiftService from './cashierShiftService';
 import * as posCreditService from './posCreditService';
+import * as masterSyncCache from '../utils/masterSyncCache';
+import type { MemberDeposit } from './depositManagementService';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -19,12 +21,14 @@ vi.mock('../lib/apiClient', () => ({
 }));
 
 describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
   it('should call POST /api/pos/checkout with full payload on cash checkout and update local active shift cash sales', async () => {
@@ -514,6 +518,194 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
       expect(fallback.periodYear).toBeGreaterThanOrEqual(2024);
       expect(fallback.periodMonth).toBeGreaterThanOrEqual(1);
       expect(fallback.periodMonth).toBeLessThanOrEqual(12);
+    });
+  });
+
+  describe('In-place local member_deposits cache patch on paidDeposit > 0', () => {
+    it('patches BELANJA account in place via patchCachedMasterData without version bump, network reload, or breaking paid: true when balance hits 0', async () => {
+      const initialAccounts: MemberDeposit[] = [
+        {
+          id: 'md-wajib-1',
+          member_id: 'member-belanja-1',
+          deposit_type_id: 'dt-wajib',
+          deposit_type_code: 'WAJIB',
+          usage_mode: 'TIDAK_DITARIK',
+          balance: 500000,
+          total_in_all_time: 500000,
+          total_out_all_time: 0,
+          last_paid_period: '2026-12',
+          status: 'ACTIVE',
+          monthly_summary_json: JSON.stringify({
+            '2026-12': { in: 500000, out: 0, end_bal: 500000, paid: true },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { in: 500000, out: 0, end_bal: 500000, paid_months: 1 },
+          }),
+        },
+        {
+          id: 'md-belanja-1',
+          member_id: 'member-belanja-1',
+          deposit_type_id: 'dt-belanja',
+          deposit_type_code: 'BELANJA',
+          usage_mode: 'KHUSUS_BELANJA_POS',
+          balance: 100000,
+          total_in_all_time: 100000,
+          total_out_all_time: 0,
+          last_paid_period: '2026-12',
+          status: 'ACTIVE',
+          monthly_summary_json: JSON.stringify({
+            '2026-12': { in: 100000, out: 0, end_bal: 100000, paid: true },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { in: 100000, out: 0, end_bal: 100000, paid_months: 1 },
+          }),
+        },
+        {
+          id: 'md-belanja-other',
+          member_id: 'member-other',
+          deposit_type_id: 'dt-belanja',
+          deposit_type_code: 'BELANJA',
+          usage_mode: 'KHUSUS_BELANJA_POS',
+          balance: 200000,
+          total_in_all_time: 200000,
+          total_out_all_time: 0,
+          last_paid_period: '2026-12',
+          status: 'ACTIVE',
+          monthly_summary_json: JSON.stringify({
+            '2026-12': { in: 200000, out: 0, end_bal: 200000, paid: true },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { in: 200000, out: 0, end_bal: 200000, paid_months: 1 },
+          }),
+        },
+      ];
+
+      await masterSyncCache.loadSyncedMasterData<MemberDeposit[]>({
+        tableName: 'member_deposits',
+        prefetchedVersions: { versions: { member_deposits: 7 }, updatedAt: {} },
+        fetcher: async () => initialAccounts,
+      });
+
+      const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedMasterData');
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+        belanjaBalance: 100000,
+        remainingCreditLimit: 500000,
+        thpSafetyThreshold: 1500000,
+      });
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-pos-belanja-full',
+        sale_number: 'POS2612-0088',
+      });
+
+      const res = await processCheckout({
+        memberId: 'member-belanja-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Beras', qty: 2, price: 50000 }],
+        subtotal: 100000,
+        discount: 0,
+        totalAmount: 100000,
+        paidCash: 0,
+        paidDeposit: 100000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+        transactionDate: '2026-12-13',
+      });
+
+      expect(res.success).toBe(true);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      // Must NOT pass overrideVersion (3rd argument)
+      expect(patchSpy.mock.calls[0]?.[0]).toBe('member_deposits');
+      expect(patchSpy.mock.calls[0]?.[2]).toBeUndefined();
+
+      const cachedAfter = await masterSyncCache.getCachedMasterWithinCooldown<MemberDeposit[]>(
+        'member_deposits'
+      );
+      expect(cachedAfter?.version).toBe(7);
+      const updatedBelanja = cachedAfter?.data.find((d) => d.id === 'md-belanja-1');
+      expect(updatedBelanja?.balance).toBe(0);
+      expect(updatedBelanja?.total_out_all_time).toBe(100000);
+      expect(updatedBelanja?.monthly_summary?.['2026-12']).toEqual({
+        in: 100000,
+        out: 100000,
+        end_bal: 0,
+        paid: true,
+        refs: ['POS2612-0088'],
+      });
+      expect(JSON.parse(String(updatedBelanja?.monthly_summary_json))['2026-12'].paid).toBe(true);
+      expect(JSON.parse(String(updatedBelanja?.yearly_summary_json))['2026']).toEqual({
+        in: 100000,
+        out: 100000,
+        end_bal: 0,
+        paid_months: 1,
+      });
+
+      // Other accounts untouched
+      expect(cachedAfter?.data.find((d) => d.id === 'md-wajib-1')?.balance).toBe(500000);
+      expect(cachedAfter?.data.find((d) => d.id === 'md-belanja-other')?.balance).toBe(200000);
+    });
+
+    it('does not patch member_deposits cache on cash-only checkout (paidDeposit === 0)', async () => {
+      const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedMasterData');
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-cash-only',
+        sale_number: 'POS2612-0089',
+      });
+
+      const res = await processCheckout({
+        memberId: 'member-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 15000 }],
+        subtotal: 15000,
+        discount: 0,
+        totalAmount: 15000,
+        paidCash: 15000,
+        paidDeposit: 0,
+        paidCredit: 0,
+        paymentScheme: 'cash',
+      });
+
+      expect(res.success).toBe(true);
+      expect(patchSpy).not.toHaveBeenCalled();
+    });
+
+    it('keeps checkout successful when patchCachedMasterData rejects or cache is empty', async () => {
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+        belanjaBalance: 80000,
+        remainingCreditLimit: 500000,
+        thpSafetyThreshold: 1500000,
+      });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-safe-patch',
+        sale_number: 'POS2612-0090',
+      });
+      vi.spyOn(masterSyncCache, 'patchCachedMasterData').mockRejectedValueOnce(
+        new Error('IDB readwrite error')
+      );
+
+      const res = await processCheckout({
+        memberId: 'member-belanja-2',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Sabun', qty: 1, price: 20000 }],
+        subtotal: 20000,
+        discount: 0,
+        totalAmount: 20000,
+        paidCash: 0,
+        paidDeposit: 20000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.saleId).toBe('sale-safe-patch');
     });
   });
 });

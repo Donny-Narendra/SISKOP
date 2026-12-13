@@ -3,6 +3,11 @@ import {
   simulateLebaranDisbursement,
   createDisbursementDraft,
   approveAndExecuteDisbursement,
+  executeLebaranMassPayout,
+  cancelLebaranPayoutCycle,
+  cancelCompletedDisbursement,
+  cancelCompletedLebaranPayout,
+  cancelMemberLebaranPayout,
   rejectDisbursementDraft,
   getLebaranDisbursementCycles,
   getLastCompletedLebaranCycle,
@@ -19,6 +24,7 @@ import {
   bulkWithdrawalService,
 } from './bulkWithdrawalService';
 import { ApiError, apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', async (importActual) => {
   const actual = await importActual<typeof import('../lib/apiClient')>();
@@ -27,6 +33,10 @@ vi.mock('../lib/apiClient', async (importActual) => {
     apiFetch: vi.fn(),
   };
 });
+
+vi.mock('../utils/masterSyncCache', () => ({
+  invalidateMasterCache: vi.fn().mockResolvedValue(undefined),
+}));
 
 describe('bulkWithdrawalService', () => {
   beforeEach(() => {
@@ -252,9 +262,10 @@ describe('bulkWithdrawalService', () => {
       expect(res.executionMode).toBe('rpc');
       expect(res.totalMembers).toBe(42);
       expect(res.totalAmount).toBe(105000000);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
     });
 
-    it('propagates API error when cycle is already COMPLETED or REJECTED', async () => {
+    it('propagates API error when cycle is already COMPLETED or REJECTED without invalidating cache', async () => {
       vi.mocked(apiFetch).mockRejectedValue(
         new ApiError(
           400,
@@ -265,6 +276,150 @@ describe('bulkWithdrawalService', () => {
       await expect(
         approveAndExecuteDisbursement('cycle-02', 'admin-id')
       ).rejects.toThrow('tidak dapat dieksekusi karena berstatus COMPLETED');
+      expect(invalidateMasterCache).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('executeLebaranMassPayout & cancelLebaranPayoutCycle (cancel pencairan)', () => {
+    it('executeLebaranMassPayout posts action execute to /api/deposits/lebaran-payout and invalidates member_deposits', async () => {
+      vi.mocked(apiFetch).mockResolvedValue({
+        success: true,
+        cycleId: 'cycle-lbr-2026',
+        payoutDate: '2026-03-20',
+        payoutRef: 'LBR-2026-03-20-POLRES',
+        satker: 'POLRES',
+        totalMembers: 18,
+        totalAmount: 36000000,
+        executionMode: 'rpc',
+      });
+
+      const res = await executeLebaranMassPayout({
+        cycleName: 'THR 2026 Satker POLRES',
+        payoutDate: '2026-03-20',
+        satker: 'POLRES',
+        notes: 'Batch 1',
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/lebaran-payout', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'execute',
+          cycle_name: 'THR 2026 Satker POLRES',
+          payout_date: '2026-03-20',
+          satker: 'POLRES',
+          notes: 'Batch 1',
+        }),
+      });
+      expect(res).toEqual({
+        success: true,
+        cycleId: 'cycle-lbr-2026',
+        payoutDate: '2026-03-20',
+        payoutRef: 'LBR-2026-03-20-POLRES',
+        satker: 'POLRES',
+        totalMembers: 18,
+        totalAmount: 36000000,
+        executionMode: 'rpc',
+      });
+      expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
+    });
+
+    it('cancelLebaranPayoutCycle posts action cancel_pencairan for full cycle, maps restored fields, and invalidates member_deposits', async () => {
+      vi.mocked(apiFetch).mockResolvedValue({
+        success: true,
+        cycleId: 'cycle-01',
+        cancelledMembers: 42,
+        restoredAmount: 105000000,
+        cycleStatus: 'REJECTED',
+      });
+
+      const res = await cancelLebaranPayoutCycle({
+        cycleId: 'cycle-01',
+        reason: '  Koreksi tanggal cut-off  ',
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/lebaran-payout', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'cancel_pencairan',
+          cycle_id: 'cycle-01',
+          reason: 'Koreksi tanggal cut-off',
+        }),
+      });
+      expect(res).toEqual({
+        success: true,
+        cycleId: 'cycle-01',
+        cancelledCount: 42,
+        reversedAmount: 105000000,
+        cycleStatus: 'REJECTED',
+      });
+      expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
+    });
+
+    it('cancelMemberLebaranPayout and cancelCompletedDisbursement support per-member cancellation and string signature', async () => {
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          success: true,
+          cycle_id: 'cycle-02',
+          cancelledCount: 1,
+          reversedAmount: 2400000,
+          cycleStatus: 'COMPLETED',
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          cycleId: 'cycle-03',
+          cancelledMembers: 5,
+          restoredAmount: 10000000,
+          cycleStatus: 'REJECTED',
+        });
+
+      const memberRes = await cancelMemberLebaranPayout({
+        cycleId: 'cycle-02',
+        memberId: 'mem-99',
+        reason: 'Salah rekening',
+      });
+
+      expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/deposits/lebaran-payout', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'cancel_pencairan',
+          cycle_id: 'cycle-02',
+          member_id: 'mem-99',
+          reason: 'Salah rekening',
+        }),
+      });
+      expect(memberRes).toEqual({
+        success: true,
+        cycleId: 'cycle-02',
+        cancelledCount: 1,
+        reversedAmount: 2400000,
+        cycleStatus: 'COMPLETED',
+      });
+
+      const cycleRes = await cancelCompletedLebaranPayout('cycle-03', 'Batal massal');
+      expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/deposits/lebaran-payout', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'cancel_pencairan',
+          cycle_id: 'cycle-03',
+          reason: 'Batal massal',
+        }),
+      });
+      expect(cycleRes.cancelledCount).toBe(5);
+      expect(cycleRes.reversedAmount).toBe(10000000);
+      expect(invalidateMasterCache).toHaveBeenCalledTimes(2);
+    });
+
+    it('throws validation errors when cycleId or memberId is missing', async () => {
+      await expect(cancelLebaranPayoutCycle({ cycleId: '' })).rejects.toThrow(
+        'ID siklus pencairan wajib diisi.'
+      );
+      await expect(cancelCompletedDisbursement('')).rejects.toThrow(
+        'ID siklus pencairan wajib diisi.'
+      );
+      await expect(
+        cancelMemberLebaranPayout({ cycleId: 'cycle-1', memberId: '' })
+      ).rejects.toThrow('ID anggota wajib diisi.');
+      expect(apiFetch).not.toHaveBeenCalled();
     });
   });
 
@@ -345,6 +500,11 @@ describe('bulkWithdrawalService', () => {
       expect(typeof bulkWithdrawalService.simulateLebaranDisbursement).toBe('function');
       expect(typeof bulkWithdrawalService.createDisbursementDraft).toBe('function');
       expect(typeof bulkWithdrawalService.approveAndExecuteDisbursement).toBe('function');
+      expect(typeof bulkWithdrawalService.executeLebaranMassPayout).toBe('function');
+      expect(typeof bulkWithdrawalService.cancelLebaranPayoutCycle).toBe('function');
+      expect(typeof bulkWithdrawalService.cancelCompletedDisbursement).toBe('function');
+      expect(typeof bulkWithdrawalService.cancelCompletedLebaranPayout).toBe('function');
+      expect(typeof bulkWithdrawalService.cancelMemberLebaranPayout).toBe('function');
       expect(typeof bulkWithdrawalService.rejectDisbursementDraft).toBe('function');
       expect(typeof bulkWithdrawalService.getLebaranDisbursementCycles).toBe('function');
       expect(typeof bulkWithdrawalService.getLastCompletedLebaranCycle).toBe('function');
@@ -489,6 +649,7 @@ describe('bulkWithdrawalService', () => {
       expect(result.totalCycles).toBe(5);
       expect(result.totalRecipients).toBe(100);
       expect(result.totalAmount).toBe(50000000);
+      expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
     });
 
     it('recordManualLebaranWithdrawal posts record_manual action', async () => {

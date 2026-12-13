@@ -1,4 +1,5 @@
 import { ApiError, apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export type DisbursementCycleStatus = 'DRAFT' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
 export type DisbursementCycleSource = 'HISTORICAL_INPUT' | 'MASSAL' | 'MANUAL';
@@ -98,6 +99,41 @@ export interface ReplayExecutionResult {
   totalRecipients: number;
   totalAmount: number;
   mode: 'rpc' | 'client_fallback';
+}
+
+export interface ExecuteLebaranMassPayoutParams {
+  cycleId?: string;
+  cycleName?: string;
+  cutOffDate?: string;
+  payoutDate?: string;
+  satker?: string;
+  notes?: string;
+  approverId?: string;
+}
+
+export interface ExecuteLebaranMassPayoutResult {
+  success: boolean;
+  cycleId: string;
+  payoutDate?: string;
+  payoutRef?: string;
+  satker?: string | null;
+  totalMembers: number;
+  totalAmount: number;
+  executionMode: 'rpc' | 'client_fallback';
+}
+
+export interface CancelLebaranPayoutParams {
+  cycleId: string;
+  memberId?: string;
+  reason?: string;
+}
+
+export interface CancelLebaranPayoutResult {
+  success: boolean;
+  cycleId: string;
+  cancelledCount: number;
+  reversedAmount: number;
+  cycleStatus?: string;
 }
 
 /**
@@ -513,6 +549,8 @@ export async function approveAndExecuteDisbursement(
     }),
   });
 
+  await invalidateMasterCache('member_deposits');
+
   return {
     success: Boolean(res?.success ?? true),
     cycleId: res?.cycleId || res?.cycle_id || cycleId,
@@ -520,6 +558,147 @@ export async function approveAndExecuteDisbursement(
     totalAmount: Number(res?.totalAmount ?? res?.total_amount ?? 0),
     executionMode: res?.executionMode || 'rpc',
   };
+}
+
+/**
+ * 4b. executeLebaranMassPayout()
+ * Menjalankan pencairan massal 100% Simpanan Lebaran melalui `/api/deposits/lebaran-payout`
+ * (mendukung siklus baru/opsional filter satker) dan menginvalidasi cache `member_deposits`.
+ */
+export async function executeLebaranMassPayout(
+  params: ExecuteLebaranMassPayoutParams = {}
+): Promise<ExecuteLebaranMassPayoutResult> {
+  const rawDate = params.payoutDate || params.cutOffDate;
+  const normalizedDate = rawDate ? normalizeCutOffDateOnly(rawDate) || rawDate : undefined;
+
+  const res = await apiFetch<{
+    success?: boolean;
+    cycleId?: string;
+    cycle_id?: string;
+    payoutDate?: string;
+    payout_date?: string;
+    payoutRef?: string;
+    payout_ref?: string;
+    satker?: string | null;
+    totalMembers?: number;
+    total_members?: number;
+    totalAmount?: number;
+    total_amount?: number;
+    executionMode?: 'rpc' | 'client_fallback';
+  }>('/api/deposits/lebaran-payout', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'execute',
+      cycle_id: params.cycleId?.trim() || undefined,
+      cycle_name: params.cycleName?.trim() || undefined,
+      payout_date: normalizedDate,
+      satker: params.satker?.trim() || undefined,
+      notes: params.notes?.trim() || undefined,
+      approver_id: params.approverId?.trim() || undefined,
+    }),
+  });
+
+  await invalidateMasterCache('member_deposits');
+
+  return {
+    success: Boolean(res?.success ?? true),
+    cycleId: res?.cycleId || res?.cycle_id || params.cycleId || '',
+    payoutDate: res?.payoutDate || res?.payout_date,
+    payoutRef: res?.payoutRef || res?.payout_ref,
+    satker: res?.satker ?? null,
+    totalMembers: Number(res?.totalMembers ?? res?.total_members ?? 0),
+    totalAmount: Number(res?.totalAmount ?? res?.total_amount ?? 0),
+    executionMode: res?.executionMode || 'rpc',
+  };
+}
+
+/**
+ * 4c. cancelLebaranPayoutCycle() / cancelCompletedDisbursement()
+ * Membatalkan pencairan Lebaran yang telah selesai (per siklus atau per anggota)
+ * melalui `POST /api/deposits/lebaran-payout` (`action: 'cancel_pencairan'`) dan
+ * menginvalidasi cache lokal `member_deposits`.
+ */
+export async function cancelLebaranPayoutCycle(
+  params: CancelLebaranPayoutParams
+): Promise<CancelLebaranPayoutResult> {
+  const cycleId = String(params?.cycleId || '').trim();
+  if (!cycleId) {
+    throw new Error('ID siklus pencairan wajib diisi.');
+  }
+
+  const memberId = typeof params.memberId === 'string' ? params.memberId.trim() : '';
+  const reason =
+    typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim() : undefined;
+
+  const res = await apiFetch<{
+    success?: boolean;
+    cycleId?: string;
+    cycle_id?: string;
+    cancelledCount?: number;
+    cancelled_count?: number;
+    cancelledMembers?: number;
+    cancelled_members?: number;
+    reversedAmount?: number;
+    reversed_amount?: number;
+    restoredAmount?: number;
+    restored_amount?: number;
+    cycleStatus?: string;
+    cycle_status?: string;
+  }>('/api/deposits/lebaran-payout', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'cancel_pencairan',
+      cycle_id: cycleId,
+      ...(memberId ? { member_id: memberId } : {}),
+      reason,
+    }),
+  });
+
+  await invalidateMasterCache('member_deposits');
+
+  return {
+    success: Boolean(res?.success ?? true),
+    cycleId: res?.cycleId || res?.cycle_id || cycleId,
+    cancelledCount: Number(
+      res?.cancelledCount ??
+        res?.cancelled_count ??
+        res?.cancelledMembers ??
+        res?.cancelled_members ??
+        0
+    ),
+    reversedAmount: Number(
+      res?.reversedAmount ??
+        res?.reversed_amount ??
+        res?.restoredAmount ??
+        res?.restored_amount ??
+        0
+    ),
+    cycleStatus: res?.cycleStatus || res?.cycle_status,
+  };
+}
+
+export async function cancelCompletedDisbursement(
+  cycleIdOrParams: string | CancelLebaranPayoutParams,
+  reason?: string
+): Promise<CancelLebaranPayoutResult> {
+  const params: CancelLebaranPayoutParams =
+    typeof cycleIdOrParams === 'string'
+      ? { cycleId: cycleIdOrParams, reason }
+      : cycleIdOrParams;
+  return cancelLebaranPayoutCycle(params);
+}
+
+export const cancelCompletedLebaranPayout = cancelCompletedDisbursement;
+
+export async function cancelMemberLebaranPayout(params: {
+  cycleId: string;
+  memberId: string;
+  reason?: string;
+}): Promise<CancelLebaranPayoutResult> {
+  if (!params?.memberId || !params.memberId.trim()) {
+    throw new Error('ID anggota wajib diisi.');
+  }
+  return cancelLebaranPayoutCycle(params);
 }
 
 /**
@@ -738,6 +917,8 @@ export async function executeReplayAllCycles(): Promise<ReplayExecutionResult> {
     method: 'POST',
   });
 
+  await invalidateMasterCache('member_deposits');
+
   return {
     success: Boolean(res?.success ?? true),
     totalCycles: Number(res?.totalCycles ?? res?.total_cycles ?? 0),
@@ -760,6 +941,11 @@ export const bulkWithdrawalService = {
   getLebaranMassDisbursementPreview: simulateLebaranDisbursement,
   createDisbursementDraft,
   approveAndExecuteDisbursement,
+  executeLebaranMassPayout,
+  cancelLebaranPayoutCycle,
+  cancelCompletedDisbursement,
+  cancelCompletedLebaranPayout,
+  cancelMemberLebaranPayout,
   rejectDisbursementDraft,
   getLebaranDisbursementCycles,
   getLastCompletedLebaranCycle,
