@@ -1,9 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { withdrawSavings, getWithdrawableSavings } from './savingsWithdrawalService';
+import {
+  withdrawSavings,
+  getWithdrawableSavings,
+  getLockedSavings,
+  resolveEffectiveUsageMode,
+} from './savingsWithdrawalService';
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
+}));
+
+vi.mock('../utils/masterSyncCache', () => ({
+  invalidateMasterCache: vi.fn().mockResolvedValue(undefined),
 }));
 
 describe('savingsWithdrawalService', () => {
@@ -11,7 +21,30 @@ describe('savingsWithdrawalService', () => {
     vi.clearAllMocks();
   });
 
-  it('getWithdrawableSavings queries GET /api/deposits?view=accounts and filters withdrawable accounts with positive balance', async () => {
+  it('resolveEffectiveUsageMode enforces KHUSUS_BELANJA_POS over legacy can_be_withdrawn and maps non-withdrawable custom types to TIDAK_DITARIK', () => {
+    expect(resolveEffectiveUsageMode({ code: 'BELANJA', can_be_withdrawn: true })).toBe(
+      'KHUSUS_BELANJA_POS'
+    );
+    expect(
+      resolveEffectiveUsageMode({
+        code: 'CUSTOM_POS',
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        can_be_withdrawn: true,
+      })
+    ).toBe('KHUSUS_BELANJA_POS');
+    expect(resolveEffectiveUsageMode({ code: 'LEBARAN', can_be_withdrawn: true })).toBe(
+      'PENCAIRAN_MASSAL'
+    );
+    expect(
+      resolveEffectiveUsageMode({
+        code: 'CUSTOM_MASS',
+        usage_mode: 'PENCAIRAN_MASSAL',
+        can_be_withdrawn: false,
+      })
+    ).toBe('TIDAK_DITARIK');
+  });
+
+  it('getWithdrawableSavings queries GET /api/deposits?view=accounts&member_id=...&realtime=1 and blocks BELANJA and TIDAK_DITARIK even if can_be_withdrawn=true', async () => {
     (apiFetch as any).mockResolvedValue({
       accounts: [
         {
@@ -24,6 +57,31 @@ describe('savingsWithdrawalService', () => {
             code: 'LEBARAN',
             name: 'Simpanan Lebaran',
             can_be_withdrawn: true,
+          },
+        },
+        {
+          id: 'md-bel-01',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-bel',
+          balance: 750000,
+          deposit_types: {
+            id: 'dt-bel',
+            code: 'BELANJA',
+            name: 'Simpanan Belanja',
+            can_be_withdrawn: true, // legacy flag must still be blocked
+          },
+        },
+        {
+          id: 'md-custom-pos',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-cpos',
+          balance: 300000,
+          deposit_types: {
+            id: 'dt-cpos',
+            code: 'VOUCHER',
+            name: 'Simpanan Voucher POS',
+            can_be_withdrawn: true,
+            usage_mode: 'KHUSUS_BELANJA_POS',
           },
         },
         {
@@ -48,6 +106,20 @@ describe('savingsWithdrawalService', () => {
             code: 'SW',
             name: 'Simpanan Wajib',
             can_be_withdrawn: false,
+            usage_mode: 'TIDAK_DITARIK',
+          },
+        },
+        {
+          id: 'md-wajib-legacy',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-wajib2',
+          balance: 500000,
+          deposit_types: {
+            id: 'dt-wajib2',
+            code: 'WAJIB',
+            name: 'Simpanan Wajib II',
+            can_be_withdrawn: true,
+            usage_mode: 'TIDAK_DITARIK',
           },
         },
       ],
@@ -56,7 +128,7 @@ describe('savingsWithdrawalService', () => {
     const result = await getWithdrawableSavings('mem-1');
 
     expect(apiFetch).toHaveBeenCalledWith(
-      '/api/deposits?view=accounts&member_id=mem-1',
+      '/api/deposits?view=accounts&member_id=mem-1&realtime=1',
       { method: 'GET' }
     );
     expect(result).toEqual([
@@ -70,7 +142,70 @@ describe('savingsWithdrawalService', () => {
     ]);
   });
 
-  it('withdrawSavings posts withdrawal payload with explicit reference_no and description to /api/deposits/transactions', async () => {
+  it('getLockedSavings queries realtime=1 and classifies BELANJA (KHUSUS_BELANJA_POS) and TIDAK_DITARIK with Indonesian lock_reason', async () => {
+    (apiFetch as any).mockResolvedValue({
+      accounts: [
+        { id: 'md-pokok', member_id: 'mem-1', deposit_type_id: 'dt-pokok', balance: 500000 },
+        { id: 'md-belanja', member_id: 'mem-1', deposit_type_id: 'dt-belanja', balance: 250000 },
+        { id: 'md-lebaran', member_id: 'mem-1', deposit_type_id: 'dt-lebaran', balance: 1200000 },
+      ],
+      types: [
+        {
+          id: 'dt-pokok',
+          code: 'POKOK',
+          name: 'Simpanan Pokok',
+          can_be_withdrawn: false,
+          usage_mode: 'TIDAK_DITARIK',
+          is_active: true,
+        },
+        {
+          id: 'dt-belanja',
+          code: 'BELANJA',
+          name: 'Simpanan Belanja',
+          can_be_withdrawn: true,
+          usage_mode: 'KHUSUS_BELANJA_POS',
+          is_active: true,
+        },
+        {
+          id: 'dt-lebaran',
+          code: 'LEBARAN',
+          name: 'Simpanan Lebaran',
+          can_be_withdrawn: true,
+          usage_mode: 'PENCAIRAN_MASSAL',
+          is_active: true,
+        },
+      ],
+    });
+
+    const locked = await getLockedSavings('mem-1');
+
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/deposits?view=all&member_id=mem-1&realtime=1',
+      { method: 'GET' }
+    );
+    expect(locked).toEqual([
+      {
+        deposit_type_id: 'dt-pokok',
+        deposit_name: 'Simpanan Pokok',
+        deposit_code: 'POKOK',
+        saldo: 500000,
+        usage_mode: 'TIDAK_DITARIK',
+        lock_reason:
+          'Tidak dapat ditarik tunai secara reguler (hanya dapat dicairkan saat kliring pengunduran diri).',
+      },
+      {
+        deposit_type_id: 'dt-belanja',
+        deposit_name: 'Simpanan Belanja',
+        deposit_code: 'BELANJA',
+        saldo: 250000,
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        lock_reason:
+          'Khusus Belanja di Kasir POS (tidak dapat ditarik tunai reguler, kecuali saat kliring pengunduran diri).',
+      },
+    ]);
+  });
+
+  it('withdrawSavings posts withdrawal payload with explicit reference_no and description to /api/deposits/transactions and invalidates member_deposits cache', async () => {
     (apiFetch as any).mockResolvedValue({
       success: true,
       transaction: {
@@ -107,6 +242,7 @@ describe('savingsWithdrawalService', () => {
 
     expect(res.id).toBe('tx-atomic-1');
     expect(res.reference_no).toBe('KW-WD-WAWAN-01');
+    expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
   });
 
   it('withdrawSavings formats individual Lebaran cash flow description and generates KS reference_no when omitted', async () => {
@@ -187,5 +323,6 @@ describe('savingsWithdrawalService', () => {
       '/api/deposits/transactions',
       expect.objectContaining({ method: 'POST' })
     );
+    expect(invalidateMasterCache).not.toHaveBeenCalled();
   });
 });
