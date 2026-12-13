@@ -1,3 +1,8 @@
+import {
+  inferDepositUsageMode,
+  isValidDepositUsageMode,
+  type DepositUsageMode,
+} from '../../../src/shared/engines/depositSummaryEngine';
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
@@ -13,6 +18,7 @@ interface BulkDepositTypeInput {
   frequency_type: string;
   default_amount?: number;
   can_be_withdrawn?: boolean | number;
+  usage_mode?: string;
   is_active?: boolean | number;
 }
 
@@ -22,6 +28,7 @@ interface NormalizedDepositTypeItem {
   frequency_type: string;
   default_amount: number;
   can_be_withdrawn: 0 | 1;
+  usage_mode: DepositUsageMode;
   is_active: 0 | 1;
 }
 
@@ -69,8 +76,32 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    const hasExplicitUsageMode =
+      item?.usage_mode !== undefined &&
+      item?.usage_mode !== null &&
+      !(typeof item.usage_mode === 'string' && item.usage_mode.trim() === '');
+
+    if (hasExplicitUsageMode && !isValidDepositUsageMode(item.usage_mode)) {
+      return jsonResponse(
+        {
+          error: `Baris ke-${i + 1} (${code}): usage_mode '${String(item.usage_mode)}' tidak valid.`,
+        },
+        400
+      );
+    }
+
+    const usageMode = inferDepositUsageMode(
+      code,
+      typeof item?.usage_mode === 'string' ? item.usage_mode : null
+    );
     const defaultAmount = Math.max(0, toIntRupiah(item.default_amount, 0));
-    const canBeWithdrawn = toFlag(item.can_be_withdrawn, 0);
+    const canBeWithdrawn: 0 | 1 = hasExplicitUsageMode
+      ? usageMode === 'TIDAK_DITARIK'
+        ? 0
+        : usageMode === 'PENCAIRAN_MASSAL'
+          ? 1
+          : toFlag(item.can_be_withdrawn, 0)
+      : toFlag(item.can_be_withdrawn, usageMode === 'PENCAIRAN_MASSAL' ? 1 : 0);
     const isActive = toFlag(item.is_active, 1);
 
     deduped.set(code, {
@@ -79,6 +110,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       frequency_type: freq,
       default_amount: defaultAmount,
       can_be_withdrawn: canBeWithdrawn,
+      usage_mode: usageMode,
       is_active: isActive,
     });
   }
@@ -105,13 +137,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const nowIso = new Date().toISOString();
   const upsertSql = `
     INSERT INTO deposit_types (
-      id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, code, name, frequency_type, default_amount, can_be_withdrawn, usage_mode, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(code) DO UPDATE SET
       name = excluded.name,
       frequency_type = excluded.frequency_type,
       default_amount = excluded.default_amount,
       can_be_withdrawn = excluded.can_be_withdrawn,
+      usage_mode = excluded.usage_mode,
       is_active = excluded.is_active,
       updated_at = excluded.updated_at
     WHERE
@@ -119,6 +152,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       OR deposit_types.frequency_type IS NOT excluded.frequency_type
       OR deposit_types.default_amount IS NOT excluded.default_amount
       OR deposit_types.can_be_withdrawn IS NOT excluded.can_be_withdrawn
+      OR COALESCE(deposit_types.usage_mode, 'TIDAK_DITARIK') IS NOT excluded.usage_mode
       OR deposit_types.is_active IS NOT excluded.is_active
   `;
 
@@ -136,6 +170,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         item.frequency_type,
         item.default_amount,
         item.can_be_withdrawn,
+        item.usage_mode,
         item.is_active,
         nowIso,
         nowIso

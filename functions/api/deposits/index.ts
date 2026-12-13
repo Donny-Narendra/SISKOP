@@ -1,4 +1,10 @@
+import {
+  inferDepositUsageMode,
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
+} from '../../../src/shared/engines/depositSummaryEngine';
 import { jsonResponse } from '../../lib/auth';
+import { toIntRupiah } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
 
 export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
@@ -8,6 +14,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   const url = new URL(request.url);
   const view = (url.searchParams.get('view') || 'all').trim().toLowerCase();
+  const scope = (url.searchParams.get('scope') || '').trim().toLowerCase();
+  const isRealtime = (url.searchParams.get('realtime') || '').trim() === '1';
   const memberId = (url.searchParams.get('member_id') || '').trim();
   const depositTypeId = (url.searchParams.get('deposit_type_id') || '').trim();
   const yearParam = url.searchParams.get('period_year') || url.searchParams.get('year');
@@ -38,6 +46,11 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       accWhere.push('md.deposit_type_id = ?');
       accBind.push(depositTypeId);
     }
+    if (scope === 'active') {
+      accWhere.push(
+        "COALESCE(md.status, 'ACTIVE') = 'ACTIVE' AND COALESCE(md.is_terminated, 0) = 0"
+      );
+    }
 
     const whereSql = accWhere.length > 0 ? `WHERE ${accWhere.join(' AND ')}` : '';
     const accRes = await env.DB.prepare(
@@ -45,7 +58,15 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
          md.id,
          md.member_id,
          md.deposit_type_id,
+         md.deposit_type_code AS md_deposit_type_code,
          md.balance,
+         md.total_in_all_time,
+         md.total_out_all_time,
+         md.last_paid_period,
+         md.custom_monthly_rate,
+         md.status,
+         md.monthly_summary_json,
+         md.yearly_summary_json,
          md.is_terminated,
          md.created_at,
          md.updated_at,
@@ -54,6 +75,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
          dt.frequency_type,
          dt.default_amount,
          dt.can_be_withdrawn,
+         dt.usage_mode,
          a.nrp AS member_nrp,
          a.nama AS member_nama,
          a.satker AS member_satker,
@@ -67,30 +89,70 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       .bind(...accBind)
       .all<Record<string, unknown>>();
 
-    accounts = (accRes.results ?? []).map((row) => ({
-      id: row.id,
-      member_id: row.member_id,
-      deposit_type_id: row.deposit_type_id,
-      balance: Number(row.balance ?? 0),
-      is_terminated: Number(row.is_terminated) === 1,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-      deposit_types: {
-        id: row.deposit_type_id,
-        code: row.deposit_type_code,
-        name: row.deposit_type_name,
-        frequency_type: row.frequency_type,
-        default_amount: Number(row.default_amount ?? 0),
-        can_be_withdrawn: Number(row.can_be_withdrawn) === 1,
-      },
-      anggota: {
-        id: row.member_id,
-        nrp: row.member_nrp,
-        nama: row.member_nama,
-        satker: row.member_satker,
-        membership_status: row.member_status,
-      },
-    }));
+    accounts = (accRes.results ?? []).map((row) => {
+      const resolvedTypeCode = String(
+        row.md_deposit_type_code || row.deposit_type_code || ''
+      )
+        .trim()
+        .toUpperCase();
+      const resolvedUsageMode = inferDepositUsageMode(
+        resolvedTypeCode,
+        typeof row.usage_mode === 'string' ? row.usage_mode : null
+      );
+      const rawMonthlyJson =
+        typeof row.monthly_summary_json === 'string' && row.monthly_summary_json.trim()
+          ? row.monthly_summary_json
+          : '{}';
+      const rawYearlyJson =
+        typeof row.yearly_summary_json === 'string' && row.yearly_summary_json.trim()
+          ? row.yearly_summary_json
+          : '{}';
+      const monthlySummary = parseDepositSummaryJson(row.monthly_summary_json);
+      const yearlySummary = parseDepositYearlySummaryJson(row.yearly_summary_json);
+      const isClosed =
+        Number(row.is_terminated) === 1 ||
+        String(row.status ?? '').trim().toUpperCase() === 'CLOSED';
+
+      return {
+        id: row.id,
+        member_id: row.member_id,
+        deposit_type_id: row.deposit_type_id,
+        deposit_type_code: resolvedTypeCode,
+        usage_mode: resolvedUsageMode,
+        balance: toIntRupiah(row.balance, 0),
+        total_in_all_time: toIntRupiah(row.total_in_all_time, 0),
+        total_out_all_time: toIntRupiah(row.total_out_all_time, 0),
+        last_paid_period: row.last_paid_period ?? null,
+        custom_monthly_rate:
+          row.custom_monthly_rate === null || row.custom_monthly_rate === undefined
+            ? null
+            : toIntRupiah(row.custom_monthly_rate, 0),
+        status: isClosed ? 'CLOSED' : 'ACTIVE',
+        monthly_summary_json: rawMonthlyJson,
+        yearly_summary_json: rawYearlyJson,
+        monthly_summary: monthlySummary,
+        yearly_summary: yearlySummary,
+        is_terminated: Number(row.is_terminated) === 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        deposit_types: {
+          id: row.deposit_type_id,
+          code: row.deposit_type_code,
+          name: row.deposit_type_name,
+          frequency_type: row.frequency_type,
+          default_amount: Number(row.default_amount ?? 0),
+          can_be_withdrawn: Number(row.can_be_withdrawn) === 1,
+          usage_mode: resolvedUsageMode,
+        },
+        anggota: {
+          id: row.member_id,
+          nrp: row.member_nrp,
+          nama: row.member_nama,
+          satker: row.member_satker,
+          membership_status: row.member_status,
+        },
+      };
+    });
   }
 
   if (needTransactions) {
@@ -165,7 +227,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   if (needTypes) {
     const typesRes = await env.DB.prepare(
-      `SELECT id, code, name, frequency_type, default_amount, can_be_withdrawn, is_active, created_at, updated_at
+      `SELECT id, code, name, frequency_type, default_amount, can_be_withdrawn, usage_mode, is_active, created_at, updated_at
        FROM deposit_types
        ORDER BY name ASC`
     ).all<Record<string, unknown>>();
@@ -174,16 +236,22 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       ...row,
       default_amount: Number(row.default_amount ?? 0),
       can_be_withdrawn: Number(row.can_be_withdrawn) === 1,
+      usage_mode: inferDepositUsageMode(
+        typeof row.code === 'string' ? row.code : null,
+        typeof row.usage_mode === 'string' ? row.usage_mode : null
+      ),
       is_active: Number(row.is_active) === 1,
     }));
   }
 
+  const responseHeaders = isRealtime ? { 'Cache-Control': 'no-store' } : undefined;
+
   if (view === 'accounts') {
-    return jsonResponse({ accounts }, 200);
+    return jsonResponse({ accounts }, 200, responseHeaders);
   }
   if (view === 'transactions') {
-    return jsonResponse({ transactions }, 200);
+    return jsonResponse({ transactions }, 200, responseHeaders);
   }
 
-  return jsonResponse({ accounts, transactions, types }, 200);
+  return jsonResponse({ accounts, transactions, types }, 200, responseHeaders);
 };
