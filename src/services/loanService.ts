@@ -1,5 +1,7 @@
 import { apiFetch } from '../lib/apiClient';
 import {
+  ACTIVE_LOANS_SYNC_ENDPOINT,
+  extractActiveLoansPayload,
   loadSyncedMasterData,
   getCachedMasterIfFresh,
   getCachedMasterWithinCooldown,
@@ -9,6 +11,20 @@ import {
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
+import {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  parseLoanMonthlySummaryJson,
+  parseLoanPaymentHistoryJson,
+  parseLoanYearlySummaryJson,
+  type LoanEngineState,
+  type LoanMonthlySummaryBucket,
+  type LoanPaymentHistoryEntry,
+  type LoanPaymentKind,
+  type LoanYearlySummaryBucket,
+  type VirtualLoanScheduleRow,
+} from '../shared/engines/loanScheduleEngine';
 import {
   getActiveSavingsRateTiers,
   loadSavingsRateConfig,
@@ -37,27 +53,67 @@ export {
   DEFAULT_RAT_NOTES,
   type LoanSettings,
 };
+export {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  parseLoanMonthlySummaryJson,
+  parseLoanPaymentHistoryJson,
+  parseLoanYearlySummaryJson,
+  type LoanEngineState,
+  type LoanMonthlySummaryBucket,
+  type LoanPaymentHistoryEntry,
+  type LoanPaymentKind,
+  type LoanYearlySummaryBucket,
+  type VirtualLoanScheduleRow,
+};
 export type { LoanType, FinancingScheme };
 
 export interface Loan {
   id: string;
   loan_number?: string;
   member_id: string;
+  member_name?: string;
+  member_nama?: string;
+  member_nrp?: string;
+  member_satker?: string | null;
   loan_type_id?: string;
+  loan_type_code?: string | null;
+  loan_type_name?: string | null;
   refinanced_loan_id?: string | null;
   topup_settlement_amount?: number;
   topup_old_loan_numbers?: string[];
+  topup_summary?: ActiveSameTypeLoanSummary | null;
+  refinanced_loan?: any;
+  purpose?: string | null;
   notes: string;
   amount: number;
   principal_amount?: number;
   item_description?: string | null;
   cost_price?: number;
   markup_amount?: number;
+  financing_scheme?: FinancingScheme;
   agreed_tenor_months?: number;
   planned_installment_amount?: number;
   tenor: number;
   monthly_target: number;
   sisa_pinjaman?: number;
+  // Kolom & Ringkasan Mesin 1 (Pinjaman Berjadwal 1 Baris + JSON)
+  first_due_period?: string | null;
+  monthly_installment?: number;
+  last_installment_amount?: number;
+  paid_terms_count?: number;
+  paid_principal?: number;
+  remaining_principal?: number;
+  next_unpaid_period?: string | null;
+  closed_at?: string | null;
+  closed_reason?: string | null;
+  payment_history_json?: string | null;
+  monthly_summary_json?: string | null;
+  yearly_summary_json?: string | null;
+  payment_history?: LoanPaymentHistoryEntry[];
+  monthly_summary?: Record<string, LoanMonthlySummaryBucket>;
+  yearly_summary?: Record<string, LoanYearlySummaryBucket>;
   status:
     | 'draft'
     | 'pending'
@@ -70,8 +126,12 @@ export interface Loan {
     | 'defaulted'
     | 'completed'
     | 'rejected';
+  start_date?: string | null;
   disbursed_at: string | null;
   transaction_date?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  applied_at?: string | null;
   created_at: string;
   updated_at?: string;
   loan_types?: Partial<LoanType> | null;
@@ -84,12 +144,17 @@ export interface LoanSchedule {
   id: string;
   loan_id: string;
   period_number: number;
+  term_number?: number;
   due_date: string;
+  due_period?: string;
   target_amount: number;
   principal_portion?: number;
   margin_portion?: number;
   paid_amount: number;
   status: 'unpaid' | 'partial' | 'paid';
+  paid_at?: string | null;
+  payment_ref?: string | null;
+  payment_kind?: LoanPaymentKind | null;
 }
 
 export interface LoanRepayment {
@@ -106,6 +171,9 @@ export interface LoanRepayment {
   payment_method: string;
   receipt_number?: string | null;
   notes: string | null;
+  kind?: LoanPaymentKind;
+  from_term?: number;
+  to_term?: number;
 }
 
 export interface GoodsMarkupScheduleItem {
@@ -570,6 +638,8 @@ export async function syncInitialLoanBalances(
     onProgress?.(processed, uniqueRows.length);
   }
 
+  await invalidateMasterCache('active_loans');
+
   return {
     insertedCount,
     skippedCount,
@@ -578,10 +648,282 @@ export async function syncInitialLoanBalances(
   };
 }
 
+function getLastDayOfMonthIso(periodKey: string): string {
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7));
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return `${periodKey}-01`;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function resolveRawJsonString(rawJson: unknown, fallbackValue: unknown): string | undefined {
+  if (typeof rawJson === 'string' && rawJson.trim()) {
+    return rawJson;
+  }
+  if (fallbackValue !== undefined && fallbackValue !== null) {
+    return JSON.stringify(fallbackValue);
+  }
+  return undefined;
+}
+
+/**
+ * Menormalkan 1 baris pinjaman (baik dari D1 maupun cache IndexedDB `active_loans`)
+ * agar seluruh kolom & JSON summary Mesin 1 terhidrasi lengkap dan aman dibaca UI.
+ */
+export function normalizeEngine1LoanRow<T extends Record<string, any>>(raw: T): Loan {
+  if (!raw || typeof raw !== 'object') {
+    return raw as unknown as Loan;
+  }
+
+  const ltObj = Array.isArray(raw.loan_types) ? raw.loan_types[0] : raw.loan_types;
+  const resolvedTypeCode =
+    String(raw.loan_type_code ?? ltObj?.code ?? raw.lt_code ?? 'REGULER')
+      .trim()
+      .toUpperCase() || 'REGULER';
+
+  const paymentHistoryJson = resolveRawJsonString(
+    raw.payment_history_json,
+    Array.isArray(raw.payment_history) ? raw.payment_history : undefined
+  );
+  const monthlySummaryJson = resolveRawJsonString(
+    raw.monthly_summary_json,
+    raw.monthly_summary && typeof raw.monthly_summary === 'object'
+      ? raw.monthly_summary
+      : undefined
+  );
+  const yearlySummaryJson = resolveRawJsonString(
+    raw.yearly_summary_json,
+    raw.yearly_summary && typeof raw.yearly_summary === 'object'
+      ? raw.yearly_summary
+      : undefined
+  );
+
+  const hydrated = hydrateLoanEngineStateFromRow({
+    ...raw,
+    id: String(raw.id ?? ''),
+    member_id: String(raw.member_id ?? ''),
+    loan_type_code: resolvedTypeCode,
+    principal_amount: Math.max(0, Math.round(Number(raw.principal_amount ?? raw.amount ?? 0) || 0)),
+    payment_history_json: paymentHistoryJson,
+    monthly_summary_json: monthlySummaryJson,
+    yearly_summary_json: yearlySummaryJson,
+  });
+
+  const statusLower = String(raw.status ?? '').trim().toLowerCase();
+  const isUnapproved =
+    statusLower === 'pending' ||
+    statusLower === 'draft' ||
+    statusLower === 'rejected' ||
+    statusLower === 'ditolak' ||
+    statusLower === 'cancelled';
+
+  const rawFirstDue =
+    typeof raw.first_due_period === 'string' && raw.first_due_period.trim()
+      ? raw.first_due_period.trim()
+      : isUnapproved
+        ? null
+        : hydrated.first_due_period;
+
+  const monthlyInstallment =
+    Number(raw.monthly_installment ?? 0) > 0
+      ? Math.round(Number(raw.monthly_installment))
+      : hydrated.monthly_installment;
+  const lastInstallmentAmount =
+    Number(raw.last_installment_amount ?? 0) > 0
+      ? Math.round(Number(raw.last_installment_amount))
+      : hydrated.last_installment_amount;
+
+  const paidTermsCount = isUnapproved
+    ? 0
+    : raw.paid_terms_count !== undefined && raw.paid_terms_count !== null
+      ? Math.max(0, Math.trunc(Number(raw.paid_terms_count) || 0))
+      : hydrated.paid_terms_count;
+
+  const paidPrincipal = isUnapproved
+    ? 0
+    : raw.paid_principal !== undefined && raw.paid_principal !== null
+      ? Math.max(0, Math.round(Number(raw.paid_principal) || 0))
+      : hydrated.paid_principal;
+
+  const remainingPrincipal = isUnapproved
+    ? Math.max(
+        0,
+        Math.round(
+          Number(
+            raw.remaining_principal ??
+              raw.sisa_pinjaman ??
+              raw.principal_amount ??
+              raw.amount ??
+              0
+          ) || 0
+        )
+      )
+    : hydrated.remaining_principal;
+
+  const nextUnpaidPeriod =
+    raw.next_unpaid_period !== undefined
+      ? raw.next_unpaid_period
+      : isUnapproved
+        ? null
+        : hydrated.next_unpaid_period;
+
+  const closedAt = isUnapproved
+    ? null
+    : raw.closed_at !== undefined
+      ? raw.closed_at
+      : hydrated.closed_at;
+
+  const closedReason = isUnapproved
+    ? null
+    : raw.closed_reason !== undefined
+      ? raw.closed_reason
+      : hydrated.closed_reason;
+
+  return {
+    ...(raw as unknown as Loan),
+    loan_type_code: resolvedTypeCode,
+    first_due_period: rawFirstDue,
+    monthly_installment: monthlyInstallment,
+    last_installment_amount: lastInstallmentAmount,
+    paid_terms_count: paidTermsCount,
+    paid_principal: paidPrincipal,
+    remaining_principal: remainingPrincipal,
+    sisa_pinjaman:
+      raw.sisa_pinjaman !== undefined && raw.sisa_pinjaman !== null
+        ? Math.max(0, Math.round(Number(raw.sisa_pinjaman) || 0))
+        : remainingPrincipal,
+    next_unpaid_period: nextUnpaidPeriod,
+    closed_at: closedAt,
+    closed_reason: closedReason,
+    payment_history_json: paymentHistoryJson ?? JSON.stringify(hydrated.payment_history),
+    monthly_summary_json: monthlySummaryJson ?? JSON.stringify(hydrated.monthly_summary),
+    yearly_summary_json: yearlySummaryJson ?? JSON.stringify(hydrated.yearly_summary),
+    payment_history: Array.isArray(raw.payment_history)
+      ? raw.payment_history
+      : hydrated.payment_history,
+    monthly_summary:
+      raw.monthly_summary && typeof raw.monthly_summary === 'object'
+        ? raw.monthly_summary
+        : hydrated.monthly_summary,
+    yearly_summary:
+      raw.yearly_summary && typeof raw.yearly_summary === 'object'
+        ? raw.yearly_summary
+        : hydrated.yearly_summary,
+  };
+}
+
+/**
+ * Membentuk daftar jadwal virtual Mesin 1 (1..tenor, termasuk tenor 200+ bulan) secara in-memory
+ * dari kolom Engine 1 / JSON tanpa memerlukan tabel fisik `loan_schedules`.
+ */
+export function buildVirtualSchedulesForLoanRow(loan: any): LoanSchedule[] {
+  if (!loan || typeof loan !== 'object') {
+    return [];
+  }
+
+  if (Array.isArray(loan.loan_schedules) && loan.loan_schedules.length > 0) {
+    return loan.loan_schedules as LoanSchedule[];
+  }
+
+  const loanId = String(loan.id ?? '').trim();
+  const principal = Math.round(Number(loan.principal_amount ?? loan.amount ?? 0) || 0);
+  if (!loanId || principal <= 0) {
+    return [];
+  }
+
+  const normalized = normalizeEngine1LoanRow(loan);
+  const state = hydrateLoanEngineStateFromRow({
+    ...normalized,
+    id: loanId,
+    member_id: String(normalized.member_id ?? ''),
+    principal_amount: principal,
+  });
+
+  const virtualRows = generateVirtualLoanSchedule(state);
+  const baseSchedules: LoanSchedule[] = virtualRows.map((v) => ({
+    id: formatVirtualLoanScheduleId(loanId, v.term_number),
+    loan_id: loanId,
+    period_number: v.term_number,
+    term_number: v.term_number,
+    due_date: getLastDayOfMonthIso(v.due_period),
+    due_period: v.due_period,
+    target_amount: v.target_amount,
+    principal_portion: v.target_amount,
+    margin_portion: 0,
+    paid_amount: v.paid_amount,
+    status: v.status === 'PAID' ? 'paid' : 'unpaid',
+    paid_at: v.payment_date,
+    payment_ref: v.payment_ref,
+    payment_kind: v.payment_kind,
+  }));
+
+  const totalMargin = Math.round(Number(loan.markup_amount ?? 0) || 0);
+  if (isGoodsMarkupLoan(loan) && totalMargin > 0 && baseSchedules.length > 0) {
+    return rebalanceGoodsMarkupSchedulePortions(baseSchedules, principal, totalMargin);
+  }
+
+  return baseSchedules;
+}
+
+/**
+ * Mengambil daftar seluruh pinjaman ACTIVE Mesin 1 melalui cache IndexedDB `'active_loans'`
+ * (`GET /api/loans?scope=active`) yang tersinkron otomatis dengan `sync_versions('active_loans')`.
+ */
+export async function getSyncedActiveLoans(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}): Promise<Loan[]> {
+  const syncRes = await loadSyncedMasterData<Loan[]>({
+    tableName: 'active_loans',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: async () => {
+      const res = await apiFetch<unknown>(ACTIVE_LOANS_SYNC_ENDPOINT, { method: 'GET' });
+      return extractActiveLoansPayload<Record<string, any>>(res).map((item) =>
+        normalizeEngine1LoanRow(item)
+      );
+    },
+  });
+
+  options?.onSyncMeta?.({
+    version: syncRes.version,
+    source: syncRes.source,
+    syncedAt: syncRes.syncedAt,
+  });
+
+  return Array.isArray(syncRes.data)
+    ? syncRes.data.map((item) => normalizeEngine1LoanRow(item as Record<string, any>))
+    : [];
+}
+
+/**
+ * Membaca kondisi pinjaman milik 1 anggota secara real-time langsung dari D1
+ * (`GET /api/loans?member_id=...&realtime=1`, bypass cache IndexedDB `'active_loans'`)
+ * untuk validasi pengajuan, approval, dan Top-Up.
+ */
+export async function getRealtimeMemberLoans(memberId: string): Promise<Loan[]> {
+  const cleanMemberId = String(memberId ?? '').trim();
+  if (!cleanMemberId) {
+    return [];
+  }
+
+  const res = await apiFetch<unknown>(
+    `/api/loans?member_id=${encodeURIComponent(cleanMemberId)}&realtime=1`,
+    { method: 'GET', cache: 'no-store' }
+  );
+
+  return extractActiveLoansPayload<Record<string, any>>(res).map((item) =>
+    normalizeEngine1LoanRow(item)
+  );
+}
+
 /**
  * Menghitung sisa kewajiban riil sebuah kontrak pinjaman langsung dari:
  * total_tagihan - SUM(paid_amount) di loan_schedules / loan_installments,
- * dengan fallback ke sisa_pinjaman jika jadwal angsuran belum tersedia.
+ * kolom Mesin 1 (`remaining_principal` / `payment_history_json`), atau fallback `sisa_pinjaman`.
  */
 export function computeRealRemainingPrincipal(loan: any): number {
   const principal = Number(loan?.principal_amount ?? loan?.amount ?? 0);
@@ -620,6 +962,19 @@ export function computeRealRemainingPrincipal(loan: any): number {
       0
     );
     return Math.max(0, Math.round(totalObligation - totalPaidFromInstallments));
+  }
+
+  if (
+    loan?.remaining_principal !== undefined &&
+    loan?.remaining_principal !== null
+  ) {
+    return Math.max(0, Math.round(Number(loan.remaining_principal) || 0));
+  }
+
+  if (typeof loan?.payment_history_json === 'string' && principal > 0) {
+    const history = parseLoanPaymentHistoryJson(loan.payment_history_json);
+    const paidFromHistory = history.reduce((sum, entry) => sum + entry.amount, 0);
+    return Math.max(0, Math.round(principal - paidFromHistory));
   }
 
   return Math.max(0, Math.round(Number(loan?.sisa_pinjaman ?? principal)));
@@ -666,11 +1021,17 @@ export interface ActiveSameTypeLoanSummary {
  * dari jadwal angsuran kontrak pinjaman (`loan_schedules` atau `loan_installments`).
  */
 export function computeEarliestUnpaidScheduleInfo(loan: any): EarliestUnpaidScheduleInfo {
-  const rows: any[] =
+  const rawRows: any[] =
     Array.isArray(loan?.loan_schedules) && loan.loan_schedules.length > 0
       ? loan.loan_schedules
-      : Array.isArray(loan?.loan_installments)
+      : Array.isArray(loan?.loan_installments) && loan.loan_installments.length > 0
         ? loan.loan_installments
+        : [];
+  const rows: any[] =
+    rawRows.length > 0
+      ? rawRows
+      : loan?.id && (loan?.first_due_period || loan?.payment_history_json || Number(loan?.monthly_installment ?? 0) > 0)
+        ? buildVirtualSchedulesForLoanRow(loan)
         : [];
 
   const unfinished = rows.filter((row: any) => {
@@ -820,6 +1181,8 @@ export async function bulkSettleLoanInstallments(
     }),
   });
 
+  await invalidateMasterCache('active_loans');
+
   return {
     settledCount: Number(res.settledCount ?? 0),
     totalAmount: Number(res.totalAmount ?? 0),
@@ -867,12 +1230,284 @@ export async function bulkImportLoanTypes(
   };
 }
 
+export interface CancelLoanPaymentItem {
+  loanId?: string;
+  scheduleId?: string;
+  termNumber?: number;
+  ref?: string;
+  period?: string;
+}
+
+export interface CancelLoanPaymentParams {
+  loanId?: string;
+  scheduleId?: string;
+  termNumber?: number;
+  ref?: string;
+  batchRef?: string;
+  period?: string;
+  periodYear?: number;
+  periodMonth?: number;
+  items?: CancelLoanPaymentItem[];
+  scheduleIds?: string[];
+  loanIds?: string[];
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+}
+
+export interface CancelLoanPaymentResult {
+  success: boolean;
+  action: 'cancel_pembayaran';
+  cancelledCount: number;
+  reversedAmount: number;
+  totalCancelledAmount: number;
+  auditMode: boolean;
+  scheduleId?: string | null;
+  loanId?: string;
+  sisaPinjaman?: number;
+  remainingPrincipal?: number;
+  loanStatus?: string;
+  items?: Array<Record<string, unknown>>;
+}
+
+/**
+ * Membatalkan pembayaran angsuran pinjaman menggunakan action `'cancel_pembayaran'`
+ * (meng rekonstruksi ringkasan bulanan/tahunan serta mengembalikan kas konsolidasi),
+ * lalu menginvalidasi cache `'active_loans'`.
+ */
+export async function cancelLoanPayment(
+  params: CancelLoanPaymentParams
+): Promise<CancelLoanPaymentResult> {
+  const payload: Record<string, unknown> = {
+    action: 'cancel_pembayaran',
+  };
+
+  if (params.loanId) payload.loan_id = String(params.loanId).trim();
+  if (params.scheduleId) payload.schedule_id = String(params.scheduleId).trim();
+  if (params.termNumber !== undefined) payload.term_number = params.termNumber;
+  if (params.ref) payload.ref = String(params.ref).trim();
+  if (params.batchRef) payload.batch_ref = String(params.batchRef).trim();
+  if (params.period) payload.period = String(params.period).trim();
+  if (params.periodYear !== undefined) payload.period_year = params.periodYear;
+  if (params.periodMonth !== undefined) payload.period_month = params.periodMonth;
+  if (Array.isArray(params.scheduleIds) && params.scheduleIds.length > 0) {
+    payload.schedule_ids = params.scheduleIds;
+  }
+  if (Array.isArray(params.loanIds) && params.loanIds.length > 0) {
+    payload.loan_ids = params.loanIds;
+  }
+  if (Array.isArray(params.items) && params.items.length > 0) {
+    payload.items = params.items.map((item) => ({
+      ...(item.loanId ? { loan_id: String(item.loanId).trim() } : {}),
+      ...(item.scheduleId ? { schedule_id: String(item.scheduleId).trim() } : {}),
+      ...(item.termNumber !== undefined ? { term_number: item.termNumber } : {}),
+      ...(item.ref ? { ref: String(item.ref).trim() } : {}),
+      ...(item.period ? { period: String(item.period).trim() } : {}),
+    }));
+  }
+  if (params.recordCashFlow !== undefined) {
+    payload.record_cash_flow = params.recordCashFlow;
+  }
+  if (params.auditMode !== undefined) {
+    payload.audit_mode = params.auditMode;
+  }
+
+  const res = await apiFetch<CancelLoanPaymentResult>('/api/loans/repayments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  await invalidateMasterCache('active_loans');
+  return res;
+}
+
+export interface BatchFifoLoanRepaymentItem {
+  loanId?: string;
+  memberId?: string;
+  loanTypeCode?: string;
+  scheduleId?: string;
+  termNumber?: number;
+  period?: string;
+  amount?: number;
+  count?: number;
+  paymentDate?: string;
+  satker?: string;
+  ref?: string;
+  notes?: string;
+}
+
+export interface BatchFifoLoanRepaymentParams {
+  action?: 'batch_fifo' | 'matrix_bulk_settle';
+  items?: BatchFifoLoanRepaymentItem[];
+  loanIds?: string[];
+  year?: number;
+  month?: number;
+  cutoffDate?: string;
+  paymentMethod?: string;
+  batchRef?: string;
+  satker?: string;
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+  notes?: string;
+}
+
+export interface BatchFifoLoanRepaymentResult {
+  success: boolean;
+  action: string;
+  totalLoans: number;
+  totalSuccess: number;
+  totalFailed: number;
+  totalInstallmentsPaid: number;
+  totalAmountCollected: number;
+  cutoffDate: string;
+  auditMode: boolean;
+  cashFlowRefs: string[];
+  errors: unknown[];
+}
+
+export async function batchFifoLoanRepayments(
+  params: BatchFifoLoanRepaymentParams
+): Promise<BatchFifoLoanRepaymentResult> {
+  const payload: Record<string, unknown> = {
+    action: params.action ?? 'batch_fifo',
+  };
+
+  if (Array.isArray(params.items)) {
+    payload.items = params.items.map((item) => ({
+      ...(item.loanId ? { loan_id: item.loanId } : {}),
+      ...(item.memberId ? { member_id: item.memberId } : {}),
+      ...(item.loanTypeCode ? { loan_type_code: item.loanTypeCode } : {}),
+      ...(item.scheduleId ? { schedule_id: item.scheduleId } : {}),
+      ...(item.termNumber !== undefined ? { term_number: item.termNumber } : {}),
+      ...(item.period ? { period: item.period } : {}),
+      ...(item.amount !== undefined ? { amount: item.amount } : {}),
+      ...(item.count !== undefined ? { count: item.count } : {}),
+      ...(item.paymentDate ? { payment_date: item.paymentDate } : {}),
+      ...(item.satker ? { satker: item.satker } : {}),
+      ...(item.ref ? { ref: item.ref } : {}),
+      ...(item.notes ? { notes: item.notes } : {}),
+    }));
+  }
+  if (Array.isArray(params.loanIds)) payload.loan_ids = params.loanIds;
+  if (params.year !== undefined) payload.year = params.year;
+  if (params.month !== undefined) payload.month = params.month;
+  if (params.cutoffDate) payload.cutoff_date = params.cutoffDate;
+  if (params.paymentMethod) payload.payment_method = params.paymentMethod;
+  if (params.batchRef) payload.batch_ref = params.batchRef;
+  if (params.satker) payload.satker = params.satker;
+  if (params.recordCashFlow !== undefined) payload.record_cash_flow = params.recordCashFlow;
+  if (params.auditMode !== undefined) payload.audit_mode = params.auditMode;
+  if (params.notes) payload.notes = params.notes;
+
+  const res = await apiFetch<BatchFifoLoanRepaymentResult>('/api/loans/repayments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  await invalidateMasterCache('active_loans');
+  return res;
+}
+
+export interface RevertPendingLoanParams {
+  loanId?: string;
+  confirmationPhrase?: string;
+}
+
+export interface RevertPendingLoanResult {
+  success: boolean;
+  revertedCount: number;
+  deletedCashFlow: number;
+  message?: string;
+}
+
+export async function revertPendingLoan(
+  params: RevertPendingLoanParams = {}
+): Promise<RevertPendingLoanResult> {
+  const payload: Record<string, unknown> = {};
+  if (params.loanId) {
+    payload.loan_id = String(params.loanId).trim();
+  }
+  if (params.confirmationPhrase !== undefined) {
+    payload.confirmation_phrase = params.confirmationPhrase;
+  }
+
+  const res = await apiFetch<RevertPendingLoanResult>('/api/loans/revert-pending', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  await invalidateMasterCache('active_loans');
+  return res;
+}
+
+export interface PrunableLoanSummaryYear {
+  year: number;
+  active_count: number;
+  paid_count: number;
+  prunable_count: number;
+  eligible: boolean;
+}
+
+export interface PruneArchivedLoanSummariesResult {
+  success: boolean;
+  year: number;
+  prunedLoansCount: number;
+}
+
+export async function getPrunableLoanSummaryYears(): Promise<PrunableLoanSummaryYear[]> {
+  const res = await apiFetch<{ success?: boolean; years?: PrunableLoanSummaryYear[] }>(
+    '/api/loans/prune-summaries',
+    { method: 'GET' }
+  );
+  return Array.isArray(res?.years) ? res.years : [];
+}
+
+export async function pruneArchivedLoanSummaries(
+  year: number
+): Promise<PruneArchivedLoanSummariesResult> {
+  const res = await apiFetch<PruneArchivedLoanSummariesResult>('/api/loans/prune-summaries', {
+    method: 'POST',
+    body: JSON.stringify({ year }),
+  });
+  await invalidateMasterCache('active_loans');
+  return res;
+}
+
+export interface CreateLoanApplicationParams {
+  memberId: string;
+  purpose: string;
+  amount: number;
+  tenor: number;
+  loanTypeId?: string;
+  loanTypeCode?: string;
+  minThreshold?: number;
+  topUpOptions?: {
+    refinancedLoanId?: string | null;
+    topupSettlementAmount?: number;
+    replacedMonthlyInstallment?: number;
+    minAllowedDateIso?: string | null;
+  };
+  financingScheme?: FinancingScheme;
+  itemDescription?: string;
+  costPrice?: number;
+  markupAmount?: number;
+  transactionDate?: string;
+}
+
 export const loanService = {
   getActiveLoanTypes,
+  getSyncedActiveLoans,
+  getRealtimeMemberLoans,
+  normalizeEngine1LoanRow,
+  buildVirtualSchedulesForLoanRow,
   getActiveSameTypeLoanSummary,
   syncInitialLoanBalances,
   bulkSettleLoanInstallments,
   bulkImportLoanTypes,
+  cancelLoanPayment,
+  batchFifoLoanRepayments,
+  revertPendingLoan,
+  getPrunableLoanSummaryYears,
+  pruneArchivedLoanSummaries,
 
   async getAllLoanTypes(options?: {
     forceRefresh?: boolean;
@@ -951,58 +1586,177 @@ export const loanService = {
     return this.getLoanApplications('ALL');
   },
 
+  async getLoans(statusTab: LoanApplicationStatusTab = 'ALL') {
+    return this.getLoanApplications(statusTab);
+  },
+
   async getActiveLoansWithSchedulesByMember(memberId: string): Promise<Loan[]> {
     if (!memberId) return [];
-    const listRes = await apiFetch<{ loans?: Loan[] }>(
-      `/api/loans?member_id=${encodeURIComponent(memberId)}&status=ACTIVE`,
-      { method: 'GET' }
-    );
-    const activeLoans = (listRes.loans ?? []).filter(
+    const memberLoans = await getRealtimeMemberLoans(memberId);
+    const activeLoans = memberLoans.filter(
       (loan) => !loan?.status || isRunningLoanStatus(loan.status)
     );
     if (activeLoans.length === 0) return [];
 
     const detailed = await Promise.all(
       activeLoans.map(async (loan) => {
+        if (Array.isArray(loan.loan_schedules) && loan.loan_schedules.length > 0) {
+          return loan;
+        }
+        const hasEngine1Shape =
+          Boolean(loan.first_due_period) ||
+          Number(loan.monthly_installment ?? 0) > 0 ||
+          typeof loan.payment_history_json === 'string';
+        if (hasEngine1Shape) {
+          const virtualSchedules = buildVirtualSchedulesForLoanRow(loan);
+          if (virtualSchedules.length > 0) {
+            return {
+              ...loan,
+              loan_schedules: virtualSchedules,
+            };
+          }
+        }
         try {
           const detail = await apiFetch<{ loan?: Loan; schedules?: LoanSchedule[] }>(
             `/api/loans/${encodeURIComponent(loan.id)}`,
             { method: 'GET' }
           );
           if (detail?.loan) {
+            const normalizedDetail = normalizeEngine1LoanRow(detail.loan);
+            const resolvedSchedules =
+              Array.isArray(normalizedDetail.loan_schedules) &&
+              normalizedDetail.loan_schedules.length > 0
+                ? normalizedDetail.loan_schedules
+                : Array.isArray(detail.schedules) && detail.schedules.length > 0
+                  ? detail.schedules
+                  : buildVirtualSchedulesForLoanRow(normalizedDetail);
             return {
-              ...detail.loan,
-              loan_schedules: detail.loan.loan_schedules ?? detail.schedules ?? [],
+              ...normalizedDetail,
+              loan_schedules: resolvedSchedules,
             };
           }
         } catch {
           // Fallback ke data ringkas bila gagal memuat detail jadwal
         }
-        return loan;
+        return {
+          ...loan,
+          loan_schedules: buildVirtualSchedulesForLoanRow(loan),
+        };
       })
     );
     return detailed;
   },
 
-  async getLoanById(id: string) {
-    const res = await apiFetch<{ loan: any }>(`/api/loans/${encodeURIComponent(id)}`, {
+  async getLoanDetail(id: string) {
+    const res = await apiFetch<{
+      loan: any;
+      schedules?: LoanSchedule[];
+      repayments?: LoanRepayment[];
+      refinanced_loan?: any;
+      payment_history?: LoanPaymentHistoryEntry[];
+      monthly_summary?: Record<string, LoanMonthlySummaryBucket>;
+      yearly_summary?: Record<string, LoanYearlySummaryBucket>;
+      closed_reason?: string | null;
+    }>(`/api/loans/${encodeURIComponent(id)}`, {
       method: 'GET',
     });
-    return res.loan;
+
+    const normalizedLoan = res?.loan ? normalizeEngine1LoanRow(res.loan) : null;
+    const schedules =
+      Array.isArray(res?.schedules) && res.schedules.length > 0
+        ? res.schedules
+        : Array.isArray(normalizedLoan?.loan_schedules) && normalizedLoan.loan_schedules.length > 0
+          ? normalizedLoan.loan_schedules
+          : normalizedLoan
+            ? buildVirtualSchedulesForLoanRow(normalizedLoan)
+            : [];
+    const repayments =
+      Array.isArray(res?.repayments) && res.repayments.length > 0
+        ? res.repayments
+        : Array.isArray(normalizedLoan?.loan_repayments)
+          ? normalizedLoan.loan_repayments
+          : [];
+
+    return {
+      ...res,
+      loan: normalizedLoan
+        ? {
+            ...normalizedLoan,
+            loan_schedules: schedules,
+            loan_repayments: repayments,
+          }
+        : null,
+      schedules,
+      repayments,
+    };
+  },
+
+  async getLoanById(id: string) {
+    const res = await apiFetch<{
+      loan: any;
+      schedules?: LoanSchedule[];
+      repayments?: LoanRepayment[];
+    }>(`/api/loans/${encodeURIComponent(id)}`, {
+      method: 'GET',
+    });
+    if (!res?.loan) {
+      return res?.loan;
+    }
+    const normalized = normalizeEngine1LoanRow(res.loan);
+    const schedules =
+      Array.isArray(normalized.loan_schedules) && normalized.loan_schedules.length > 0
+        ? normalized.loan_schedules
+        : Array.isArray(res.schedules) && res.schedules.length > 0
+          ? res.schedules
+          : buildVirtualSchedulesForLoanRow(normalized);
+    const repayments =
+      Array.isArray(normalized.loan_repayments) && normalized.loan_repayments.length > 0
+        ? normalized.loan_repayments
+        : Array.isArray(res.repayments)
+          ? res.repayments
+          : [];
+
+    return {
+      ...normalized,
+      loan_schedules: schedules,
+      loan_repayments: repayments,
+    };
   },
 
   async getLoanSchedules(loanId: string) {
-    const res = await apiFetch<{ schedules?: LoanSchedule[]; loan?: { loan_schedules?: LoanSchedule[] } }>(
-      `/api/loans/${encodeURIComponent(loanId)}`,
-      { method: 'GET' }
-    );
-    return res.schedules ?? res.loan?.loan_schedules ?? [];
+    const res = await apiFetch<{
+      schedules?: LoanSchedule[];
+      loan?: { loan_schedules?: LoanSchedule[] } & Record<string, any>;
+    }>(`/api/loans/${encodeURIComponent(loanId)}`, { method: 'GET' });
+    if (Array.isArray(res?.schedules) && res.schedules.length > 0) {
+      return res.schedules;
+    }
+    if (Array.isArray(res?.loan?.loan_schedules) && res.loan.loan_schedules.length > 0) {
+      return res.loan.loan_schedules;
+    }
+    if (res?.loan) {
+      return buildVirtualSchedulesForLoanRow(res.loan);
+    }
+    return [];
   },
 
   async deleteLoan(loanId: string): Promise<void> {
     await apiFetch<{ success?: boolean }>(`/api/loans/${encodeURIComponent(loanId)}`, {
       method: 'DELETE',
     });
+    await invalidateMasterCache('active_loans');
+  },
+
+  async updateLoan(loanId: string, updates: Record<string, unknown>): Promise<Loan> {
+    const res = await apiFetch<{ success?: boolean; loan: Loan }>(
+      `/api/loans/${encodeURIComponent(loanId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      }
+    );
+    await invalidateMasterCache('active_loans');
+    return normalizeEngine1LoanRow(res.loan);
   },
 
   async getMemberTHP(memberId: string): Promise<{
@@ -1018,8 +1772,8 @@ export const loanService = {
         { method: 'GET' }
       ),
       apiFetch<{ loans?: any[] }>(
-        `/api/loans?member_id=${encodeURIComponent(memberId)}&status=ACTIVE`,
-        { method: 'GET' }
+        `/api/loans?member_id=${encodeURIComponent(memberId)}&status=ACTIVE&realtime=1`,
+        { method: 'GET', cache: 'no-store' }
       ),
       getActiveSavingsRateTiers(new Date().getFullYear(), new Date().getMonth() + 1).catch(
         () => ({} as Record<string, number>)
@@ -1068,7 +1822,13 @@ export const loanService = {
     );
     const activeInstallments = activeLoans.reduce(
       (sum: number, loan: any) =>
-        sum + Number(loan.monthly_target ?? loan.planned_installment_amount ?? 0),
+        sum +
+        Number(
+          loan.monthly_target ??
+            loan.planned_installment_amount ??
+            loan.monthly_installment ??
+            0
+        ),
       0
     );
 
@@ -1201,7 +1961,8 @@ export const loanService = {
       costPrice?: number;
       markupAmount?: number;
     },
-    transactionDate?: string
+    transactionDate?: string,
+    loanTypeCode?: string
   ) {
     const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
     let effectiveAmount = Number(amount || 0);
@@ -1230,9 +1991,7 @@ export const loanService = {
       costPrice = effectiveAmount;
     }
 
-    const monthlyTarget = isGoodsMarkup
-      ? Math.round(effectiveAmount / tenor)
-      : Math.round(effectiveAmount / tenor);
+    const monthlyTarget = Math.round(effectiveAmount / tenor);
     const settlementAmount = Math.max(0, Number(topUpOptions?.topupSettlementAmount || 0));
     const replacedInstallment = Math.max(
       0,
@@ -1262,13 +2021,36 @@ export const loanService = {
       );
     }
 
-    let targetLoanTypeId = loanTypeId;
-    if (!targetLoanTypeId) {
+    const normalizedExplicitTypeCode =
+      typeof loanTypeCode === 'string' && loanTypeCode.trim()
+        ? loanTypeCode.trim().toUpperCase()
+        : typeof loanTypeId === 'string' &&
+            loanTypeId.trim().toUpperCase() === 'BAYAR_SENDIRI'
+          ? 'BAYAR_SENDIRI'
+          : undefined;
+
+    let targetLoanTypeId =
+      typeof loanTypeId === 'string' &&
+      loanTypeId.trim().toUpperCase() !== 'BAYAR_SENDIRI'
+        ? loanTypeId.trim()
+        : undefined;
+    let resolvedLoanTypeCode = normalizedExplicitTypeCode;
+
+    if (!targetLoanTypeId && resolvedLoanTypeCode !== 'BAYAR_SENDIRI') {
       const activeTypes = await getActiveLoanTypes();
       if (!activeTypes || activeTypes.length === 0) {
         throw new Error('Tidak ada Tipe Pinjaman (Loan Type) yang aktif di sistem.');
       }
-      targetLoanTypeId = activeTypes[0].id;
+      const matchedType = resolvedLoanTypeCode
+        ? activeTypes.find(
+            (lt) =>
+              String(lt.code || '').trim().toUpperCase() === resolvedLoanTypeCode
+          ) ?? activeTypes[0]
+        : activeTypes[0];
+      targetLoanTypeId = matchedType.id;
+      if (!resolvedLoanTypeCode && matchedType.code) {
+        resolvedLoanTypeCode = String(matchedType.code).trim().toUpperCase();
+      }
     }
 
     const effectiveNotes = isGoodsMarkup
@@ -1294,7 +2076,8 @@ export const loanService = {
 
     const payload: Record<string, unknown> = {
       member_id: memberId,
-      loan_type_id: targetLoanTypeId,
+      ...(targetLoanTypeId ? { loan_type_id: targetLoanTypeId } : {}),
+      ...(resolvedLoanTypeCode ? { loan_type_code: resolvedLoanTypeCode } : {}),
       principal_amount: effectiveAmount,
       agreed_tenor_months: tenor,
       planned_installment_amount: monthlyTarget,
@@ -1319,28 +2102,11 @@ export const loanService = {
       body: JSON.stringify(payload),
     });
 
+    await invalidateMasterCache('active_loans');
     return res.loan;
   },
 
-  async createLoanApplication(params: {
-    memberId: string;
-    purpose: string;
-    amount: number;
-    tenor: number;
-    loanTypeId?: string;
-    minThreshold?: number;
-    topUpOptions?: {
-      refinancedLoanId?: string | null;
-      topupSettlementAmount?: number;
-      replacedMonthlyInstallment?: number;
-      minAllowedDateIso?: string | null;
-    };
-    financingScheme?: FinancingScheme;
-    itemDescription?: string;
-    costPrice?: number;
-    markupAmount?: number;
-    transactionDate?: string;
-  }) {
+  async createLoanApplication(params: CreateLoanApplicationParams) {
     return this.applyLoan(
       params.memberId,
       params.purpose,
@@ -1357,8 +2123,34 @@ export const loanService = {
             markupAmount: params.markupAmount,
           }
         : undefined,
-      params.transactionDate
+      params.transactionDate,
+      params.loanTypeCode
     );
+  },
+
+  async createLoan(
+    params: CreateLoanApplicationParams | Record<string, unknown>
+  ): Promise<Loan> {
+    if (
+      params &&
+      typeof params === 'object' &&
+      'memberId' in params &&
+      typeof (params as CreateLoanApplicationParams).memberId === 'string'
+    ) {
+      return this.createLoanApplication(params as CreateLoanApplicationParams);
+    }
+    const res = await apiFetch<{ success?: boolean; loan: Loan }>('/api/loans', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    await invalidateMasterCache('active_loans');
+    return res.loan;
+  },
+
+  async submitLoan(
+    params: CreateLoanApplicationParams | Record<string, unknown>
+  ): Promise<Loan> {
+    return this.createLoan(params);
   },
 
   async approveLoan(loanId: string, disbursedDate?: string): Promise<Loan> {
@@ -1373,6 +2165,7 @@ export const loanService = {
         ),
       }
     );
+    await invalidateMasterCache('active_loans');
     return res.loan;
   },
 
@@ -1388,6 +2181,7 @@ export const loanService = {
         body: JSON.stringify(reason ? { reason } : {}),
       }
     );
+    await invalidateMasterCache('active_loans');
     return true;
   },
 
@@ -1414,6 +2208,8 @@ export const loanService = {
         receipt_number: receiptNumber?.trim() || undefined,
       }),
     });
+
+    await invalidateMasterCache('active_loans');
 
     return {
       success: true,
@@ -1452,12 +2248,49 @@ export const loanService = {
       }),
     });
 
+    await invalidateMasterCache('active_loans');
+
     return {
       success: true,
       excess_amount: Number(res.excess_amount ?? 0),
       sisaPinjaman: res.sisaPinjaman !== undefined ? Number(res.sisaPinjaman) : undefined,
       isAllPaid: Boolean(res.isAllPaid),
     };
+  },
+
+  async payLoanInstallment(params: {
+    loanId: string;
+    scheduleId?: string;
+    termNumber?: number;
+    amountPaid?: number;
+    paymentMethod?: string;
+    notes?: string;
+    receiptNumber?: string;
+    effectiveDate?: string;
+    accountingPeriod?: string;
+    auditMode?: boolean;
+  }) {
+    const payload: Record<string, unknown> = {
+      action: 'pay',
+      loan_id: params.loanId,
+      payment_method: params.paymentMethod || 'CASH',
+    };
+    if (params.scheduleId) payload.schedule_id = params.scheduleId;
+    if (params.termNumber !== undefined) payload.term_number = params.termNumber;
+    if (params.amountPaid !== undefined) payload.amount_paid = params.amountPaid;
+    if (params.notes) payload.notes = params.notes;
+    if (params.receiptNumber?.trim()) payload.receipt_number = params.receiptNumber.trim();
+    if (params.effectiveDate) payload.effective_date = params.effectiveDate;
+    if (params.accountingPeriod) payload.accounting_period = params.accountingPeriod;
+    if (params.auditMode !== undefined) payload.audit_mode = params.auditMode;
+
+    const res = await apiFetch<PayScheduleResult & MakePaymentResult>('/api/loans/repayments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+
+    await invalidateMasterCache('active_loans');
+    return res;
   },
 
   async recordLoanRepayment(params: {
