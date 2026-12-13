@@ -539,3 +539,497 @@ export function pruneArchivedLoanMonthlySummary(
     monthly_summary: {},
   };
 }
+
+function toIntLoanRupiah(value: unknown, fallback = 0): number {
+  if (value === null || value === undefined || value === '') {
+    return fallback;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.round(value) : fallback;
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/[^\d.-]/g, '');
+    if (!cleaned) return fallback;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? Math.round(parsed) : fallback;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.round(parsed) : fallback;
+}
+
+function parseJsonObjectSafe(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '{}') return {};
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return null;
+  }
+  return candidate as Record<string, unknown>;
+}
+
+function normalizeLoanPaymentKind(raw: unknown): LoanPaymentKind {
+  if (typeof raw === 'string') {
+    const upper = raw.trim().toUpperCase();
+    if (upper === 'KOMPENSASI_TOPUP' || upper === 'KOMPENSASI_KLIRING') {
+      return upper;
+    }
+  }
+  return 'REGULAR';
+}
+
+/**
+ * Parser aman untuk `loans.payment_history_json` -> `LoanPaymentHistoryEntry[]`.
+ * Toleran terhadap null, string kosong, maupun JSON korup.
+ */
+export function parseLoanPaymentHistoryJson(raw?: unknown): LoanPaymentHistoryEntry[] {
+  if (raw === null || raw === undefined) return [];
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '[]') return [];
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(candidate)) {
+    return [];
+  }
+
+  const result: LoanPaymentHistoryEntry[] = [];
+  for (const item of candidate) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue;
+    }
+    const rawEntry = item as Record<string, unknown>;
+    const ref = typeof rawEntry.ref === 'string' ? rawEntry.ref.trim() : String(rawEntry.ref ?? '').trim();
+    const rawDate = typeof rawEntry.date === 'string' ? rawEntry.date.trim().slice(0, 10) : '';
+    const rawPeriod = typeof rawEntry.period === 'string' ? rawEntry.period.trim() : '';
+    const period = isValidPeriodKey(rawPeriod)
+      ? rawPeriod
+      : rawDate.length >= 7 && isValidPeriodKey(rawDate.slice(0, 7))
+        ? rawDate.slice(0, 7)
+        : '';
+    const date = isValidIsoDate(rawDate) ? rawDate : period ? `${period}-01` : '';
+    const fromTerm = Math.max(1, Math.trunc(Number(rawEntry.from_term ?? 1)) || 1);
+    const toTerm = Math.max(fromTerm, Math.trunc(Number(rawEntry.to_term ?? fromTerm)) || fromTerm);
+    const amount = Math.max(0, toIntLoanRupiah(rawEntry.amount, 0));
+
+    if (!ref && amount <= 0) {
+      continue;
+    }
+
+    const entry: LoanPaymentHistoryEntry = {
+      ref,
+      date,
+      period,
+      kind: normalizeLoanPaymentKind(rawEntry.kind),
+      from_term: fromTerm,
+      to_term: toTerm,
+      amount,
+    };
+
+    if (typeof rawEntry.method === 'string' && rawEntry.method.trim()) {
+      entry.method = rawEntry.method.trim();
+    }
+    if (typeof rawEntry.notes === 'string' && rawEntry.notes.trim()) {
+      entry.notes = rawEntry.notes.trim();
+    }
+
+    result.push(entry);
+  }
+  return result;
+}
+
+/**
+ * Parser aman untuk `loans.monthly_summary_json` -> `Record<YYYY-MM, LoanMonthlySummaryBucket>`.
+ */
+export function parseLoanMonthlySummaryJson(
+  raw?: unknown
+): Record<string, LoanMonthlySummaryBucket> {
+  const parsed = parseJsonObjectSafe(raw);
+  if (!parsed) return {};
+
+  const result: Record<string, LoanMonthlySummaryBucket> = {};
+  for (const [periodKey, value] of Object.entries(parsed)) {
+    const trimmedKey = periodKey.trim();
+    if (!trimmedKey || !value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const rawBucket = value as Record<string, unknown>;
+    result[trimmedKey] = {
+      paid: Math.max(0, toIntLoanRupiah(rawBucket.paid, 0)),
+      remaining: Math.max(0, toIntLoanRupiah(rawBucket.remaining, 0)),
+      terms_paid: Math.max(0, Math.trunc(Number(rawBucket.terms_paid ?? 0)) || 0),
+    };
+  }
+  return result;
+}
+
+/**
+ * Parser aman untuk `loans.yearly_summary_json` -> `Record<YYYY, LoanYearlySummaryBucket>`.
+ */
+export function parseLoanYearlySummaryJson(
+  raw?: unknown
+): Record<string, LoanYearlySummaryBucket> {
+  const parsed = parseJsonObjectSafe(raw);
+  if (!parsed) return {};
+
+  const result: Record<string, LoanYearlySummaryBucket> = {};
+  for (const [yearKey, value] of Object.entries(parsed)) {
+    const trimmedKey = yearKey.trim();
+    if (!trimmedKey || !value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const rawBucket = value as Record<string, unknown>;
+    result[trimmedKey] = {
+      disbursed: Math.max(0, toIntLoanRupiah(rawBucket.disbursed, 0)),
+      paid: Math.max(0, toIntLoanRupiah(rawBucket.paid, 0)),
+      end_remaining: Math.max(0, toIntLoanRupiah(rawBucket.end_remaining, 0)),
+      terms_paid: Math.max(0, Math.trunc(Number(rawBucket.terms_paid ?? 0)) || 0),
+    };
+  }
+  return result;
+}
+
+/**
+ * Menormalkan status pinjaman menjadi status Engine 1 (`'ACTIVE' | 'PAID'`).
+ */
+export function normalizeLoanEngineStatus(status?: string | null): 'ACTIVE' | 'PAID' {
+  const normalized = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (
+    normalized === 'paid' ||
+    normalized === 'paid_off' ||
+    normalized === 'completed' ||
+    normalized === 'lunas'
+  ) {
+    return 'PAID';
+  }
+  return 'ACTIVE';
+}
+
+/**
+ * Mengonversi period key (`YYYY-MM`) ke tanggal awal bulan (`YYYY-MM-01`) untuk sorting/filter periode.
+ */
+export function periodToEffectiveDueDateIso(periodKey: string): string {
+  const trimmed = periodKey.trim();
+  if (!isValidPeriodKey(trimmed)) {
+    throw new Error(`Format periode tidak valid (harus YYYY-MM): ${periodKey}`);
+  }
+  return `${trimmed}-01`;
+}
+
+/**
+ * Menghitung `YYYY-MM` untuk nomor termin `termNumber` (1-based) secara O(1).
+ */
+export function computeTermPeriodKey(firstDuePeriod: string, termNumber: number): string {
+  if (!Number.isInteger(termNumber) || termNumber < 1) {
+    throw new Error(`Nomor termin harus bilangan bulat >= 1: ${termNumber}`);
+  }
+  return addMonthsToPeriod(firstDuePeriod, termNumber - 1);
+}
+
+/**
+ * Membangun ID deterministik untuk baris jadwal virtual Engine 1 (`virt:${loanId}:${termNumber}`).
+ */
+export function formatVirtualLoanScheduleId(loanId: string, termNumber: number): string {
+  const cleanLoanId = String(loanId ?? '').trim();
+  if (!cleanLoanId) {
+    throw new Error('loanId wajib diisi untuk membuat ID jadwal virtual.');
+  }
+  if (!Number.isInteger(termNumber) || termNumber < 1) {
+    throw new Error(`Nomor termin harus bilangan bulat >= 1: ${termNumber}`);
+  }
+  return `virt:${cleanLoanId}:${termNumber}`;
+}
+
+/**
+ * Mem-parse ID jadwal virtual `virt:${loanId}:${termNumber}` -> `{ loanId, termNumber }` atau `null`.
+ */
+export function parseVirtualLoanScheduleId(
+  scheduleId: string
+): { loanId: string; termNumber: number } | null {
+  if (typeof scheduleId !== 'string') return null;
+  const trimmed = scheduleId.trim();
+  if (!trimmed.startsWith('virt:')) return null;
+  const rest = trimmed.slice(5);
+  const lastColon = rest.lastIndexOf(':');
+  if (lastColon <= 0) return null;
+  const loanId = rest.slice(0, lastColon).trim();
+  const termStr = rest.slice(lastColon + 1).trim();
+  if (!loanId || !/^\d+$/.test(termStr)) return null;
+  const termNumber = Number.parseInt(termStr, 10);
+  if (!Number.isInteger(termNumber) || termNumber < 1) return null;
+  return { loanId, termNumber };
+}
+
+export interface HydrateLoanEngineRowInput {
+  id: string;
+  member_id: string;
+  loan_type_code?: string | null;
+  loan_type?: string | null;
+  principal_amount: number;
+  amount?: number | null;
+  tenor_months?: number | null;
+  agreed_tenor_months?: number | null;
+  tenor?: number | null;
+  first_due_period?: string | null;
+  approval_date?: string | null;
+  approved_at?: string | null;
+  disbursement_date?: string | null;
+  disbursed_at?: string | null;
+  transaction_date?: string | null;
+  start_date?: string | null;
+  created_at?: string | null;
+  status?: string | null;
+  monthly_installment?: number | null;
+  last_installment_amount?: number | null;
+  monthly_target?: number | null;
+  paid_terms_count?: number | null;
+  paid_principal?: number | null;
+  remaining_principal?: number | null;
+  sisa_pinjaman?: number | null;
+  next_unpaid_period?: string | null;
+  closed_at?: string | null;
+  closed_reason?: string | null;
+  payment_history_json?: string | null;
+  monthly_summary_json?: string | null;
+  yearly_summary_json?: string | null;
+  updated_at?: string | null;
+}
+
+/**
+ * Mengonversi 1 baris `loans` (dari D1 maupun mock) menjadi `LoanEngineState` Engine 1 yang tervalidasi.
+ */
+export function hydrateLoanEngineStateFromRow(row: HydrateLoanEngineRowInput): LoanEngineState {
+  const principalAmount = Math.max(
+    0,
+    toIntLoanRupiah(row.principal_amount || row.amount || 0, 0)
+  );
+  const rawTenor = row.tenor_months ?? row.agreed_tenor_months ?? row.tenor ?? 1;
+  const tenorMonths = Math.max(1, Math.trunc(Number(rawTenor) || 1));
+
+  const loanTypeCode =
+    String(row.loan_type_code ?? row.loan_type ?? 'REGULER')
+      .trim()
+      .toUpperCase() || 'REGULER';
+
+  const dateCandidates = [
+    row.approval_date,
+    row.approved_at,
+    row.disbursement_date,
+    row.disbursed_at,
+    row.transaction_date,
+    row.created_at,
+  ];
+  let approvalDate = '';
+  for (const candidate of dateCandidates) {
+    if (typeof candidate === 'string') {
+      const sliced = candidate.trim().slice(0, 10);
+      if (isValidIsoDate(sliced)) {
+        approvalDate = sliced;
+        break;
+      }
+    }
+  }
+
+  const rawFirstDue =
+    typeof row.first_due_period === 'string' ? row.first_due_period.trim() : '';
+  const startDatePeriod =
+    typeof row.start_date === 'string' ? row.start_date.trim().slice(0, 7) : '';
+  const disbursementPeriod =
+    typeof row.disbursement_date === 'string'
+      ? row.disbursement_date.trim().slice(0, 7)
+      : typeof row.disbursed_at === 'string'
+        ? row.disbursed_at.trim().slice(0, 7)
+        : '';
+
+  const firstDuePeriod = isValidPeriodKey(rawFirstDue)
+    ? rawFirstDue
+    : isValidPeriodKey(startDatePeriod)
+      ? startDatePeriod
+      : isValidPeriodKey(disbursementPeriod)
+        ? disbursementPeriod
+        : approvalDate
+          ? approvalDate.slice(0, 7)
+          : '1970-01';
+
+  if (!approvalDate) {
+    approvalDate = `${firstDuePeriod}-01`;
+  }
+
+  const rawMonthly = Math.max(
+    0,
+    toIntLoanRupiah(row.monthly_installment ?? row.monthly_target ?? 0, 0)
+  );
+  const rawLast = Math.max(0, toIntLoanRupiah(row.last_installment_amount ?? 0, 0));
+  const { monthlyInstallment, lastInstallmentAmount } =
+    principalAmount > 0 && (rawMonthly <= 0 || rawLast <= 0)
+      ? computeLoanInstallmentAmounts(principalAmount, tenorMonths)
+      : { monthlyInstallment: rawMonthly, lastInstallmentAmount: rawLast };
+
+  const paymentHistory = parseLoanPaymentHistoryJson(row.payment_history_json);
+  const monthlySummary = parseLoanMonthlySummaryJson(row.monthly_summary_json);
+  const yearlySummary = parseLoanYearlySummaryJson(row.yearly_summary_json);
+  const normalizedStatus = normalizeLoanEngineStatus(row.status);
+
+  const hasMonthly = Object.keys(monthlySummary).length > 0;
+  const hasYearly = Object.keys(yearlySummary).length > 0;
+  const isPrunedPaid = normalizedStatus === 'PAID' && !hasMonthly && hasYearly;
+
+  const lastEntryDate =
+    paymentHistory.length > 0 ? paymentHistory[paymentHistory.length - 1]!.date : null;
+  const totalHistoryPaid = paymentHistory.reduce((sum, entry) => sum + entry.amount, 0);
+  const hintPaid =
+    normalizedStatus === 'PAID' ||
+    (principalAmount > 0 && totalHistoryPaid >= principalAmount);
+  const resolvedClosedAt = hintPaid
+    ? (typeof row.closed_at === 'string' && row.closed_at.trim()
+        ? row.closed_at.trim()
+        : lastEntryDate ?? approvalDate)
+    : null;
+  const resolvedClosedReason = hintPaid
+    ? (typeof row.closed_reason === 'string' && row.closed_reason.trim()
+        ? row.closed_reason.trim()
+        : 'LUNAS_NORMAL')
+    : null;
+
+  if (principalAmount > 0 && !hasMonthly && paymentHistory.length > 0 && !isPrunedPaid) {
+    return rebuildLoanSummaries({
+      id: row.id,
+      member_id: row.member_id,
+      loan_type_code: loanTypeCode,
+      principal_amount: principalAmount,
+      tenor_months: tenorMonths,
+      approval_date: approvalDate,
+      first_due_period: firstDuePeriod,
+      monthly_installment: monthlyInstallment,
+      last_installment_amount: lastInstallmentAmount,
+      paid_terms_count: 0,
+      paid_principal: 0,
+      remaining_principal: principalAmount,
+      next_unpaid_period: firstDuePeriod,
+      status: normalizedStatus,
+      closed_at: resolvedClosedAt,
+      closed_reason: resolvedClosedReason,
+      payment_history: paymentHistory,
+      monthly_summary: {},
+      yearly_summary: {},
+    });
+  }
+
+  let remainingPrincipal = 0;
+  let paidPrincipal = 0;
+  let paidTermsCount = 0;
+  let nextUnpaidPeriod: string | null = null;
+
+  if (normalizedStatus === 'PAID') {
+    remainingPrincipal = 0;
+    const rawPaid = toIntLoanRupiah(row.paid_principal, 0);
+    paidPrincipal = rawPaid > 0 ? rawPaid : principalAmount;
+    const rawPaidTerms = Math.trunc(Number(row.paid_terms_count ?? 0) || 0);
+    paidTermsCount = rawPaidTerms > 0 ? Math.min(tenorMonths, rawPaidTerms) : tenorMonths;
+    nextUnpaidPeriod = null;
+  } else {
+    const explicitRemaining =
+      row.remaining_principal !== null && row.remaining_principal !== undefined
+        ? Math.max(0, toIntLoanRupiah(row.remaining_principal, 0))
+        : null;
+    const explicitPaid = Math.max(0, toIntLoanRupiah(row.paid_principal, 0));
+    const legacySisa =
+      row.sisa_pinjaman !== null && row.sisa_pinjaman !== undefined
+        ? Math.max(0, toIntLoanRupiah(row.sisa_pinjaman, 0))
+        : null;
+
+    if (
+      explicitRemaining !== null &&
+      (explicitRemaining > 0 || explicitPaid > 0 || paymentHistory.length > 0)
+    ) {
+      remainingPrincipal = explicitRemaining;
+    } else if (legacySisa !== null && legacySisa > 0) {
+      remainingPrincipal = legacySisa;
+    } else {
+      remainingPrincipal = principalAmount;
+    }
+
+    paidPrincipal =
+      explicitPaid > 0 || remainingPrincipal === principalAmount
+        ? explicitPaid
+        : Math.max(0, principalAmount - remainingPrincipal);
+
+    const rawPaidTerms = Math.trunc(Number(row.paid_terms_count ?? 0) || 0);
+    if (rawPaidTerms > 0) {
+      paidTermsCount = Math.min(tenorMonths, rawPaidTerms);
+    } else if (paymentHistory.length > 0) {
+      const paidTerms = new Set<number>();
+      for (const entry of paymentHistory) {
+        const start = Math.max(1, entry.from_term);
+        const end = Math.min(tenorMonths, entry.to_term);
+        for (let t = start; t <= end; t += 1) {
+          paidTerms.add(t);
+        }
+      }
+      paidTermsCount = paidTerms.size;
+    } else if (monthlyInstallment > 0 && paidPrincipal > 0) {
+      paidTermsCount = Math.min(tenorMonths, Math.floor(paidPrincipal / monthlyInstallment));
+    } else {
+      paidTermsCount = 0;
+    }
+
+    if (remainingPrincipal > 0) {
+      const rawNext =
+        typeof row.next_unpaid_period === 'string' ? row.next_unpaid_period.trim() : '';
+      nextUnpaidPeriod = isValidPeriodKey(rawNext)
+        ? rawNext
+        : addMonthsToPeriod(firstDuePeriod, Math.min(Math.max(0, tenorMonths - 1), paidTermsCount));
+    }
+  }
+
+  const finalStatus: 'ACTIVE' | 'PAID' =
+    remainingPrincipal === 0 && principalAmount > 0 ? 'PAID' : normalizedStatus;
+  const finalClosedAt =
+    finalStatus === 'PAID'
+      ? (resolvedClosedAt ??
+          (typeof row.closed_at === 'string' && row.closed_at.trim()
+            ? row.closed_at.trim()
+            : lastEntryDate ?? approvalDate))
+      : null;
+  const finalClosedReason =
+    finalStatus === 'PAID'
+      ? (resolvedClosedReason ??
+          (typeof row.closed_reason === 'string' && row.closed_reason.trim()
+            ? row.closed_reason.trim()
+            : 'LUNAS_NORMAL'))
+      : null;
+
+  return {
+    id: row.id,
+    member_id: row.member_id,
+    loan_type_code: loanTypeCode,
+    principal_amount: principalAmount,
+    tenor_months: tenorMonths,
+    approval_date: approvalDate,
+    first_due_period: firstDuePeriod,
+    monthly_installment: monthlyInstallment,
+    last_installment_amount: lastInstallmentAmount,
+    paid_terms_count: paidTermsCount,
+    paid_principal: paidPrincipal,
+    remaining_principal: remainingPrincipal,
+    next_unpaid_period: nextUnpaidPeriod,
+    status: finalStatus,
+    closed_at: finalClosedAt,
+    closed_reason: finalClosedReason,
+    payment_history: paymentHistory,
+    monthly_summary: monthlySummary,
+    yearly_summary: yearlySummary,
+  };
+}
