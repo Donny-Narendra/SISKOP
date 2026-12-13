@@ -25,6 +25,14 @@ import {
   LoanGridPeriod,
   MONTH_NAMES,
 } from '../../services/loanMatrixService';
+import {
+  formatVirtualLoanScheduleId,
+  generateVirtualLoanSchedule,
+  hydrateLoanEngineStateFromRow,
+  isValidPeriodKey,
+  parseVirtualLoanScheduleId,
+} from '../../shared/engines/loanScheduleEngine';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { generateLoanReceiptNumber } from '../../utils/receiptGenerator';
 
@@ -103,6 +111,134 @@ export const getImportedRepaidBalance = (loan: any): number => {
 };
 
 
+type Engine1ExtendedGridSummary = LoanInteractiveGridSummary & {
+  loan_type_code?: string | null;
+  loanTypeCode?: string | null;
+  first_due_period?: string | null;
+  monthly_installment?: number | null;
+  last_installment_amount?: number | null;
+  paid_terms_count?: number | null;
+  paid_principal?: number | null;
+  remaining_principal?: number | null;
+  next_unpaid_period?: string | null;
+  status?: string | null;
+  closed_at?: string | null;
+  closed_reason?: string | null;
+  payment_history_json?: string | null;
+  monthly_summary_json?: string | null;
+  yearly_summary_json?: string | null;
+};
+
+function getLastDayOfMonthIsoFromPeriodKey(periodKey: string): string {
+  const year = Number(periodKey.slice(0, 4));
+  const month = Number(periodKey.slice(5, 7));
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return `${periodKey}-01`;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function buildEngine1PeriodsForModal(
+  rawData: Engine1ExtendedGridSummary | null,
+  fallbackLoanId: string
+): LoanGridPeriod[] {
+  if (!rawData) return [];
+  const existingPeriods = Array.isArray(rawData.periods) ? rawData.periods : [];
+  const expectedTenor = Math.max(0, Math.trunc(Number(rawData.tenor || 0)));
+
+  const hasEngine1Metadata =
+    (typeof rawData.first_due_period === 'string' &&
+      isValidPeriodKey(rawData.first_due_period.trim())) ||
+    Number(rawData.monthly_installment || 0) > 0 ||
+    (typeof rawData.payment_history_json === 'string' &&
+      rawData.payment_history_json.trim().length > 0 &&
+      rawData.payment_history_json.trim() !== '[]');
+
+  const needsVirtualReconstruction =
+    hasEngine1Metadata &&
+    expectedTenor > 0 &&
+    existingPeriods.length < expectedTenor;
+
+  if (!needsVirtualReconstruction) {
+    return existingPeriods;
+  }
+
+  const resolvedLoanId = String(rawData.loanId || fallbackLoanId || '').trim();
+  const state = hydrateLoanEngineStateFromRow({
+    id: resolvedLoanId,
+    member_id: String(rawData.memberId || ''),
+    loan_type_code: rawData.loan_type_code ?? rawData.loanTypeCode ?? 'REGULER',
+    principal_amount: Math.max(0, Math.round(Number(rawData.principalAmount || 0))),
+    tenor_months: expectedTenor,
+    first_due_period: rawData.first_due_period ?? null,
+    disbursed_at: rawData.disbursedAt ?? null,
+    monthly_installment: rawData.monthly_installment ?? rawData.monthlyTarget,
+    last_installment_amount: rawData.last_installment_amount ?? null,
+    paid_terms_count: rawData.paid_terms_count ?? null,
+    paid_principal: rawData.paid_principal ?? rawData.totalPaid ?? null,
+    remaining_principal: rawData.remaining_principal ?? rawData.sisaPinjaman ?? null,
+    next_unpaid_period: rawData.next_unpaid_period ?? null,
+    status: rawData.status ?? (rawData.sisaPinjaman === 0 ? 'PAID' : 'ACTIVE'),
+    closed_at: rawData.closed_at ?? null,
+    closed_reason: rawData.closed_reason ?? null,
+    payment_history_json: rawData.payment_history_json ?? null,
+    monthly_summary_json: rawData.monthly_summary_json ?? null,
+    yearly_summary_json: rawData.yearly_summary_json ?? null,
+  });
+
+  const virtualRows = generateVirtualLoanSchedule(state);
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const todayStr = `${currentYear}-${String(currentMonth).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const historyByRef = new Map(state.payment_history.map((entry) => [entry.ref, entry]));
+
+  return virtualRows.map((v) => {
+    const dueDate = getLastDayOfMonthIsoFromPeriodKey(v.due_period);
+    const dueYear = Number(v.due_period.slice(0, 4));
+    const dueMonth = Number(v.due_period.slice(5, 7));
+    const monthName = MONTH_NAMES[dueMonth - 1] || 'Bln';
+    const yearShort = String(dueYear).slice(-2);
+    const matchedEntry = v.payment_ref ? historyByRef.get(v.payment_ref) : undefined;
+    const isPaid = v.status === 'PAID';
+    const status: LoanGridPeriod['status'] = isPaid
+      ? 'PAID'
+      : dueDate > todayStr
+        ? 'PROJECTED'
+        : 'UNPAID';
+
+    return {
+      id: formatVirtualLoanScheduleId(resolvedLoanId, v.term_number),
+      loanId: resolvedLoanId,
+      periodNumber: v.term_number,
+      dueDate,
+      targetAmount: v.target_amount,
+      paidAmount: v.paid_amount,
+      status,
+      label: `Bulan ${v.term_number} [${monthName}-${yearShort}]`,
+      isCurrentMonth: dueYear === currentYear && dueMonth === currentMonth,
+      repayments:
+        isPaid && (matchedEntry || v.payment_ref)
+          ? [
+              {
+                id: v.payment_ref || `${resolvedLoanId}-t${v.term_number}`,
+                amountPaid: v.paid_amount,
+                paymentDate: matchedEntry?.date || v.payment_date || dueDate,
+                paymentMethod: matchedEntry?.method || 'potong_gaji',
+                notes:
+                  matchedEntry?.notes ||
+                  (v.payment_kind && v.payment_kind !== 'REGULAR'
+                    ? `${v.payment_kind} (${v.payment_ref || ''})`
+                    : null),
+                receiptNumber: v.payment_ref || null,
+              },
+            ]
+          : [],
+    };
+  });
+}
+
 export default function LoanScheduleModal({
   loanId,
   memberNrp,
@@ -149,13 +285,23 @@ export default function LoanScheduleModal({
       ? `Pelunasan selisih/kekurangan pembulatan angsuran bulan ke-${initialEvidencePeriod.periodNumber}`
       : ''
   );
+  const [evidenceAuditMode, setEvidenceAuditMode] = useState(false);
+  const [evidenceErrorMessage, setEvidenceErrorMessage] = useState<string | null>(null);
   const [savingEvidence, setSavingEvidence] = useState(false);
 
-  // Sub-modal state: Konfirmasi Pembatalan (Uncheck)
+  // Sub-modal state: Konfirmasi Cancel Pembayaran (Uncheck)
   const [uncheckModalOpen, setUncheckModalOpen] = useState(false);
   const [selectedPeriodForUncheck, setSelectedPeriodForUncheck] = useState<LoanGridPeriod | null>(null);
   const [uncheckReason, setUncheckReason] = useState('');
+  const [uncheckAuditMode, setUncheckAuditMode] = useState(false);
+  const [uncheckErrorMessage, setUncheckErrorMessage] = useState<string | null>(null);
   const [unchecking, setUnchecking] = useState(false);
+
+  // Pagination & Filter Tahun ringan untuk jadwal virtual panjang (> 24 termin, mis. 200 bulan)
+  const [selectedScheduleYear, setSelectedScheduleYear] = useState<string>('ALL');
+  const [schedulePage, setSchedulePage] = useState<number>(1);
+  const [showAllSchedulePeriods, setShowAllSchedulePeriods] = useState<boolean>(false);
+  const [gridErrorMessage, setGridErrorMessage] = useState<string | null>(null);
 
   // Sub-modal state: Riwayat Pembayaran / Bukti Kwitansi
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
@@ -177,6 +323,7 @@ export default function LoanScheduleModal({
 
   // Fetch full data for the loan grid
   const fetchGridData = async () => {
+    setGridErrorMessage(null);
     try {
       const summary = await getLoanInteractiveGrid(loanId);
       setData(summary);
@@ -186,8 +333,9 @@ export default function LoanScheduleModal({
           baselineRepaidBalanceRef.current = computedBaseline;
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error fetching loan interactive grid:', err);
+      setGridErrorMessage(err?.message || 'Gagal memuat data buku bantu angsuran pinjaman.');
     } finally {
       setLoading(false);
     }
@@ -220,49 +368,86 @@ export default function LoanScheduleModal({
     }
   }, [loading, data]);
 
-  // Toggle single period checkbox (satu arah: hanya izinkan pembatalan pada periode yang sudah lunas)
+  // Toggle single period checkbox (satu arah: hanya izinkan Cancel Pembayaran pada periode yang sudah lunas)
   const handleTogglePeriod = (period: LoanGridPeriod) => {
     if (period.status !== 'PAID') return;
     setSelectedPeriodForUncheck(period);
     setUncheckReason('');
+    setUncheckAuditMode(false);
+    setUncheckErrorMessage(null);
     setUncheckModalOpen(true);
   };
 
-  // Submit Evidence
+  // Submit Evidence (pembayaran FIFO / periode terpilih + invalidasi cache active_loans)
   const handleSubmitEvidence = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!selectedPeriodForEvidence) return;
 
     setSavingEvidence(true);
+    setEvidenceErrorMessage(null);
     try {
       const paymentAmount = Math.round(Number(evidenceAmount));
+      const parsedVirt = parseVirtualLoanScheduleId(selectedPeriodForEvidence.id);
+      const resolvedLoanId = selectedPeriodForEvidence.loanId || parsedVirt?.loanId || loanId;
+      const resolvedPeriod =
+        selectedPeriodForEvidence.dueDate && selectedPeriodForEvidence.dueDate.length >= 7
+          ? selectedPeriodForEvidence.dueDate.slice(0, 7)
+          : undefined;
+
       await toggleLoanSchedulePaid(selectedPeriodForEvidence.id, true, {
+        loanId: resolvedLoanId,
+        termNumber: selectedPeriodForEvidence.periodNumber ?? parsedVirt?.termNumber,
+        period: resolvedPeriod,
         amount: paymentAmount > 0 ? paymentAmount : Math.round(Number(selectedPeriodForEvidence.targetAmount || 0)),
         receiptNo: evidenceReceiptNo.trim() || undefined,
         paymentMethod: evidencePaymentMethod,
         notes: evidenceNotes.trim() || undefined,
+        recordCashFlow: !evidenceAuditMode,
+        auditMode: evidenceAuditMode,
       });
 
+      await invalidateMasterCache('active_loans');
       setEvidenceModalOpen(false);
       setSelectedPeriodForEvidence(null);
       await fetchGridData();
       onSuccess?.();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Gagal menyimpan bukti pelunasan angsuran:', err);
+      setEvidenceErrorMessage(err?.message || 'Gagal menyimpan bukti pelunasan angsuran.');
     } finally {
       setSavingEvidence(false);
     }
   };
 
-  // Confirm Uncheck
+  // Confirm Cancel Pembayaran (action: 'cancel_pembayaran' + 409 Conflict guard)
   const handleConfirmUncheck = async () => {
     if (!selectedPeriodForUncheck) return;
     if (!uncheckReason.trim()) return;
 
     const targetPeriodId = selectedPeriodForUncheck.id;
+    const parsedVirt = parseVirtualLoanScheduleId(targetPeriodId);
+    const resolvedLoanId = selectedPeriodForUncheck.loanId || parsedVirt?.loanId || loanId;
+    const resolvedTermNumber =
+      selectedPeriodForUncheck.periodNumber ?? parsedVirt?.termNumber;
+    const resolvedPeriod =
+      selectedPeriodForUncheck.dueDate && selectedPeriodForUncheck.dueDate.length >= 7
+        ? selectedPeriodForUncheck.dueDate.slice(0, 7)
+        : undefined;
+
     setUnchecking(true);
+    setUncheckErrorMessage(null);
     try {
-      await toggleLoanSchedulePaid(targetPeriodId, false);
+      await toggleLoanSchedulePaid(targetPeriodId, false, {
+        loanId: resolvedLoanId,
+        termNumber: resolvedTermNumber,
+        period: resolvedPeriod,
+        notes: uncheckReason.trim(),
+        recordCashFlow: !uncheckAuditMode,
+        auditMode: uncheckAuditMode,
+      });
+
+      await invalidateMasterCache('active_loans');
+
       setData(prev => {
         if (!prev) return null;
         const targetPeriod = prev.periods.find(p => p.id === targetPeriodId);
@@ -291,8 +476,23 @@ export default function LoanScheduleModal({
       setUncheckReason('');
       await fetchGridData();
       onSuccess?.();
-    } catch (err) {
-      console.error('Gagal membatalkan pelunasan angsuran:', err);
+    } catch (err: any) {
+      console.error('Gagal memproses Cancel Pembayaran angsuran:', err);
+      const status = err?.status;
+      const rawMessage =
+        err?.message || 'Gagal memproses Cancel Pembayaran angsuran.';
+      const isConflict =
+        status === 409 ||
+        String(rawMessage).includes('409') ||
+        String(rawMessage).toLowerCase().includes('konflik') ||
+        String(rawMessage).toLowerCase().includes('pinjaman aktif jenis');
+      setUncheckErrorMessage(
+        isConflict
+          ? rawMessage.includes('409')
+            ? rawMessage
+            : `409 Conflict: ${rawMessage}`
+          : rawMessage
+      );
     } finally {
       setUnchecking(false);
     }
@@ -323,7 +523,10 @@ export default function LoanScheduleModal({
     'Awal';
 
   const { visiblePeriods, openingPaidBalance, openingPaidPeriodsCount } = useMemo(() => {
-    const allPeriods = data?.periods || [];
+    const allPeriods = buildEngine1PeriodsForModal(
+      data as Engine1ExtendedGridSummary | null,
+      loanId
+    );
     if (!effectiveCutoffDate) {
       const explicitOpening =
         initialOpeningPaidBalance ?? data?.openingPaidBalance ?? 0;
@@ -360,7 +563,39 @@ export default function LoanScheduleModal({
       openingPaidBalance: computedOpening,
       openingPaidPeriodsCount: computedCount,
     };
-  }, [data, effectiveCutoffDate, initialOpeningPaidBalance]);
+  }, [data, loanId, effectiveCutoffDate, initialOpeningPaidBalance]);
+
+  const availableScheduleYears = useMemo(() => {
+    const yearSet = new Set<string>();
+    for (const p of visiblePeriods) {
+      const y = String(p.dueDate || '').slice(0, 4);
+      if (/^\d{4}$/.test(y)) {
+        yearSet.add(y);
+      }
+    }
+    return Array.from(yearSet).sort();
+  }, [visiblePeriods]);
+
+  const yearFilteredPeriods = useMemo(() => {
+    if (selectedScheduleYear === 'ALL') return visiblePeriods;
+    return visiblePeriods.filter((p) => String(p.dueDate || '').startsWith(selectedScheduleYear));
+  }, [visiblePeriods, selectedScheduleYear]);
+
+  const isLongSchedule = visiblePeriods.length > 24;
+  const SCHEDULE_PAGE_SIZE = 24;
+  const totalSchedulePages = Math.max(
+    1,
+    Math.ceil(yearFilteredPeriods.length / SCHEDULE_PAGE_SIZE)
+  );
+  const safeSchedulePage = Math.min(schedulePage, totalSchedulePages);
+
+  const displayedPeriods = useMemo(() => {
+    if (!isLongSchedule || showAllSchedulePeriods) {
+      return yearFilteredPeriods;
+    }
+    const startIdx = (safeSchedulePage - 1) * SCHEDULE_PAGE_SIZE;
+    return yearFilteredPeriods.slice(startIdx, startIdx + SCHEDULE_PAGE_SIZE);
+  }, [isLongSchedule, showAllSchedulePeriods, yearFilteredPeriods, safeSchedulePage]);
 
   const showOpeningBalanceCol = Boolean(
     initialCutoffDate ||
@@ -498,6 +733,25 @@ export default function LoanScheduleModal({
 
         {/* Modal Main Content: Horizontal Checkbox Grid */}
         <div className="flex-1 overflow-auto p-6 bg-slate-50/40">
+          {gridErrorMessage && (
+            <div
+              data-testid="loan-schedule-modal-error"
+              role="alert"
+              className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="font-medium">{gridErrorMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGridErrorMessage(null)}
+                className="p-1 text-rose-500 hover:text-rose-700 rounded-lg hover:bg-rose-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {loading ? (
             <div className="flex flex-col items-center justify-center py-20 space-y-3">
               <Loader2 className="w-8 h-8 text-emerald-600 animate-spin" />
@@ -520,8 +774,70 @@ export default function LoanScheduleModal({
                       : 'Grid Jadwal Angsuran (Saldo Awal Utuh)'
                     : `Grid Jadwal Angsuran (Periode 1 s/d ${data.tenor})`}
                 </span>
-                <div className="text-[11px] text-slate-500">
-                  Target Angsuran per Bulan: <strong className="font-mono text-slate-800">{formatCurrency(data.monthlyTarget)}</strong>
+                <div className="flex flex-wrap items-center gap-3">
+                  {isLongSchedule && (
+                    <div
+                      data-testid="virtual-schedule-pagination"
+                      className="flex flex-wrap items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1"
+                    >
+                      <select
+                        data-testid="schedule-year-filter"
+                        aria-label="Filter Tahun Jadwal"
+                        value={selectedScheduleYear}
+                        onChange={(e) => {
+                          setSelectedScheduleYear(e.target.value);
+                          setSchedulePage(1);
+                        }}
+                        className="text-[11px] font-semibold text-slate-700 bg-transparent outline-none cursor-pointer"
+                      >
+                        <option value="ALL">Semua Tahun ({visiblePeriods.length} Bln)</option>
+                        {availableScheduleYears.map((yr) => (
+                          <option key={yr} value={yr}>
+                            Tahun {yr}
+                          </option>
+                        ))}
+                      </select>
+                      {!showAllSchedulePeriods && totalSchedulePages > 1 && (
+                        <>
+                          <span className="text-slate-300">|</span>
+                          <button
+                            type="button"
+                            data-testid="schedule-prev-page-btn"
+                            disabled={safeSchedulePage <= 1}
+                            onClick={() => setSchedulePage((p) => Math.max(1, p - 1))}
+                            className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold disabled:opacity-40 cursor-pointer"
+                          >
+                            Prev
+                          </button>
+                          <span className="text-[11px] font-mono text-slate-600">
+                            {safeSchedulePage}/{totalSchedulePages}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="schedule-next-page-btn"
+                            disabled={safeSchedulePage >= totalSchedulePages}
+                            onClick={() =>
+                              setSchedulePage((p) => Math.min(totalSchedulePages, p + 1))
+                            }
+                            className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold disabled:opacity-40 cursor-pointer"
+                          >
+                            Next
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="schedule-toggle-all-btn"
+                        onClick={() => setShowAllSchedulePeriods((v) => !v)}
+                        className="px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-semibold cursor-pointer"
+                      >
+                        {showAllSchedulePeriods ? '24/Hal' : `Semua (${yearFilteredPeriods.length})`}
+                      </button>
+                    </div>
+                  )}
+                  <div className="text-[11px] text-slate-500">
+                    Target Angsuran per Bulan: <strong className="font-mono text-slate-800">{formatCurrency(data.monthlyTarget)}</strong>
+                  </div>
                 </div>
               </div>
 
@@ -544,7 +860,7 @@ export default function LoanScheduleModal({
                           </div>
                         </th>
                       )}
-                      {visiblePeriods.map(period => (
+                      {displayedPeriods.map(period => (
                         <th
                           key={period.id}
                           ref={period.isCurrentMonth ? currentMonthColRef : null}
@@ -597,7 +913,7 @@ export default function LoanScheduleModal({
                         </td>
                       )}
 
-                      {visiblePeriods.map(period => {
+                      {displayedPeriods.map(period => {
                         const isPaid = period.status === 'PAID';
                         const isPartial = period.status === 'PARTIAL';
                         const isUnpaid = period.status === 'UNPAID';
@@ -729,6 +1045,16 @@ export default function LoanScheduleModal({
             </div>
 
             <form onSubmit={handleSubmitEvidence} className="p-6 space-y-4 text-xs">
+              {evidenceErrorMessage && (
+                <div
+                  data-testid="evidence-error-banner"
+                  role="alert"
+                  className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-rose-800 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span className="font-medium">{evidenceErrorMessage}</span>
+                </div>
+              )}
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Nominal Pembayaran (Rp) <span className="text-rose-500">*</span>
@@ -806,6 +1132,19 @@ export default function LoanScheduleModal({
                 />
               </div>
 
+              <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={evidenceAuditMode}
+                  onChange={e => setEvidenceAuditMode(e.target.checked)}
+                  data-testid="evidence-audit-mode-checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 accent-amber-600"
+                />
+                <span className="text-[11px] text-slate-700">
+                  <strong>Mode Audit / Histori Saja</strong> (catat pelunasan jadwal tanpa menambah mutasi kas masuk ke brankas)
+                </span>
+              </label>
+
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -841,7 +1180,7 @@ export default function LoanScheduleModal({
         </div>
       )}
 
-      {/* Sub-Modal 2: Konfirmasi Pembatalan Pelunasan (Uncheck) */}
+      {/* Sub-Modal 2: Konfirmasi Cancel Pembayaran (Uncheck) */}
       {uncheckModalOpen && selectedPeriodForUncheck && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
           <div data-testid="loan-uncheck-modal" className="bg-white rounded-2xl shadow-2xl w-full max-w-md border border-slate-200 overflow-hidden">
@@ -851,7 +1190,7 @@ export default function LoanScheduleModal({
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-slate-800">Batalkan Pelunasan Angsuran</h3>
+                  <h3 className="text-base font-bold text-slate-800">Konfirmasi Cancel Pembayaran</h3>
                   <p className="text-xs text-slate-500">{selectedPeriodForUncheck.label}</p>
                 </div>
               </div>
@@ -860,6 +1199,7 @@ export default function LoanScheduleModal({
                 onClick={() => {
                   setUncheckModalOpen(false);
                   setSelectedPeriodForUncheck(null);
+                  setUncheckErrorMessage(null);
                 }}
                 className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 transition-colors"
               >
@@ -869,15 +1209,28 @@ export default function LoanScheduleModal({
 
             <div className="p-6 space-y-4 text-xs">
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800">
-                <p className="font-semibold">Perhatian:</p>
+                <p className="font-semibold">Perhatian (Cancel Pembayaran Mesin 1):</p>
                 <p className="text-[11px] mt-0.5">
-                  Tindakan ini akan membatalkan status pelunasan periode ini dan menghapus catatan pembayaran terkait pada jadwal ini.
+                  Tindakan ini akan memproses <strong>Cancel Pembayaran</strong> pada periode ini,
+                  mengembalikan status termin ke belum lunas, dan menyesuaikan kas konsolidasi terkait.
+                  Pembatalan pada akad lunas ditolak (409 Conflict) apabila masih ada pinjaman aktif jenis yang sama.
                 </p>
               </div>
 
+              {uncheckErrorMessage && (
+                <div
+                  data-testid="uncheck-error-banner"
+                  role="alert"
+                  className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-rose-800 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span className="font-medium">{uncheckErrorMessage}</span>
+                </div>
+              )}
+
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Alasan Pembatalan <span className="text-rose-500">*</span>
+                  Alasan Cancel Pembayaran <span className="text-rose-500">*</span>
                 </label>
                 <textarea
                   value={uncheckReason}
@@ -890,12 +1243,26 @@ export default function LoanScheduleModal({
                 />
               </div>
 
+              <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={uncheckAuditMode}
+                  onChange={e => setUncheckAuditMode(e.target.checked)}
+                  data-testid="uncheck-audit-mode-checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 accent-amber-600"
+                />
+                <span className="text-[11px] text-slate-700">
+                  <strong>Mode Audit / Histori Saja</strong> (batalkan riwayat termin tanpa mengurangi mutasi kas brankas)
+                </span>
+              </label>
+
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => {
                     setUncheckModalOpen(false);
                     setSelectedPeriodForUncheck(null);
+                    setUncheckErrorMessage(null);
                   }}
                   className="px-4 py-2 border border-slate-200 text-slate-600 rounded-lg hover:bg-slate-50 font-medium"
                 >
@@ -911,12 +1278,12 @@ export default function LoanScheduleModal({
                   {unchecking ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Membatalkan...
+                      Memproses Cancel Pembayaran...
                     </>
                   ) : (
                     <>
                       <Square className="w-3.5 h-3.5" />
-                      Batalkan Pelunasan
+                      Proses Cancel Pembayaran
                     </>
                   )}
                 </button>
