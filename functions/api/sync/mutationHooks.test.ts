@@ -22,13 +22,15 @@ interface MockDbOptions {
   depositTypeByCode?: Record<string, unknown> | null;
   depositTxCount?: number;
   activeBalanceCount?: number;
-  membersList?: Array<{ id: string; nrp: string; nama?: string }>;
-  depositTypesList?: Array<{ id: string; code: string; name: string }>;
+  membersList?: Array<{ id: string; nrp: string; nama?: string; satker?: string | null }>;
+  depositTypesList?: Array<{ id: string; code: string; name: string; usage_mode?: string | null }>;
   loanTypesList?: Array<{ id: string; code: string; name: string; is_active: number }>;
+  memberDepositsList?: Array<Record<string, unknown>>;
   upsertChanges?: number;
   seedDepositChanges?: number;
   seedLoanChanges?: number;
   memberUpsertChanges?: number;
+  memberDepositChanges?: number;
 }
 
 function makeAdminUser(): AuthUser {
@@ -63,11 +65,21 @@ function makeMockDb(options: MockDbOptions = {}) {
           const rows = (options.existingLoanCodes ?? []).map((code) => ({ code }));
           return { results: rows as unknown as T[], success: true };
         }
-        if (sql.includes('SELECT id, nrp, nama FROM anggota') || sql.includes('SELECT id, nrp FROM anggota')) {
+        if (
+          sql.includes('SELECT id, nrp, nama, satker FROM anggota') ||
+          sql.includes('SELECT id, nrp, nama FROM anggota') ||
+          sql.includes('SELECT id, nrp FROM anggota')
+        ) {
           return { results: (options.membersList ?? []) as unknown as T[], success: true };
         }
-        if (sql.includes('SELECT id, code, name FROM deposit_types')) {
+        if (
+          sql.includes('SELECT id, code, name, usage_mode FROM deposit_types') ||
+          sql.includes('SELECT id, code, name FROM deposit_types')
+        ) {
           return { results: (options.depositTypesList ?? []) as unknown as T[], success: true };
+        }
+        if (sql.includes('FROM member_deposits')) {
+          return { results: (options.memberDepositsList ?? []) as unknown as T[], success: true };
         }
         if (sql.includes('FROM loan_types')) {
           return { results: (options.loanTypesList ?? []) as unknown as T[], success: true };
@@ -126,6 +138,12 @@ function makeMockDb(options: MockDbOptions = {}) {
           return { success: true, meta: { changes } };
         }
         if (
+          s.sql.includes('INSERT OR IGNORE INTO member_deposits') ||
+          s.sql.includes('UPDATE member_deposits')
+        ) {
+          return { success: true, meta: { changes: options.memberDepositChanges ?? 1 } };
+        }
+        if (
           s.sql.includes('INSERT INTO deposit_types') ||
           s.sql.includes('INSERT INTO loan_types')
         ) {
@@ -141,6 +159,15 @@ function makeMockDb(options: MockDbOptions = {}) {
     },
     getAuditLogWrites() {
       return executedSql.filter((q) => q.sql.toLowerCase().includes('audit_logs'));
+    },
+    getDepositTransactionWrites() {
+      return executedSql.filter((q) => {
+        const lower = q.sql.toLowerCase();
+        return (
+          lower.includes('deposit_transactions') &&
+          (lower.includes('insert') || lower.includes('update') || lower.includes('delete'))
+        );
+      });
     },
   };
 
@@ -359,11 +386,12 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
   });
 
   describe('functions/api/deposits/import.ts', () => {
-    it('bumps deposit_types once only when opening_balance_sync auto-seed inserts rows', async () => {
+    it('bumps deposit_types and member_deposits when opening_balance_sync auto-seeds types and updates member_deposits with 0 audit_logs and 0 deposit_transactions writes', async () => {
       const seededDb = makeMockDb({
-        membersList: [{ id: 'm-1', nrp: '1001', nama: 'Budi' }],
+        membersList: [{ id: 'm-1', nrp: '1001', nama: 'Budi', satker: 'POLRES' }],
         depositTypesList: [],
         seedDepositChanges: 1,
+        memberDepositChanges: 1,
       });
       const seededRes = await depositsImportPost(
         makeContext('https://example.com/api/deposits/import', 'POST', seededDb, {
@@ -374,25 +402,56 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
       );
 
       expect(seededRes.status).toBe(200);
-      expect(seededDb.getSyncBumps()).toHaveLength(1);
-      expect(seededDb.getSyncBumps()[0]?.bindings).toEqual(['deposit_types']);
+      expect(seededDb.getSyncBumps().map((q) => q.bindings[0])).toEqual([
+        'deposit_types',
+        'member_deposits',
+      ]);
       expect(seededDb.getAuditLogWrites()).toHaveLength(0);
+      expect(seededDb.getDepositTransactionWrites()).toHaveLength(0);
 
-      const unseededDb = makeMockDb({
-        membersList: [{ id: 'm-1', nrp: '1001', nama: 'Budi' }],
-        depositTypesList: [],
+      const existingTypesDb = makeMockDb({
+        membersList: [{ id: 'm-1', nrp: '1001', nama: 'Budi', satker: 'POLRES' }],
+        depositTypesList: [
+          { id: 'dt-sp', code: 'SP', name: 'Simpanan Pokok', usage_mode: 'TIDAK_DITARIK' },
+          { id: 'dt-sw', code: 'SW', name: 'Simpanan Wajib', usage_mode: 'TIDAK_DITARIK' },
+          { id: 'dt-sb', code: 'SB', name: 'Simpanan Belanja', usage_mode: 'KHUSUS_BELANJA_POS' },
+          { id: 'dt-sl', code: 'SL', name: 'Simpanan Lebaran', usage_mode: 'PENCAIRAN_MASSAL' },
+        ],
+        memberDepositsList: [],
         seedDepositChanges: 0,
+        memberDepositChanges: 1,
       });
-      const unseededRes = await depositsImportPost(
-        makeContext('https://example.com/api/deposits/import', 'POST', unseededDb, {
+      const existingTypesRes = await depositsImportPost(
+        makeContext('https://example.com/api/deposits/import', 'POST', existingTypesDb, {
           mode: 'opening_balance_sync',
           effective_date: '2026-01-01',
           rows: [{ nrp: '1001', nama: 'Budi', jumlah_simpanan_pokok: 100000 }],
         })
       );
 
-      expect(unseededRes.status).toBe(200);
-      expect(unseededDb.getSyncBumps()).toHaveLength(0);
+      expect(existingTypesRes.status).toBe(200);
+      expect(existingTypesDb.getSyncBumps().map((q) => q.bindings[0])).toEqual(['member_deposits']);
+      expect(existingTypesDb.getAuditLogWrites()).toHaveLength(0);
+      expect(existingTypesDb.getDepositTransactionWrites()).toHaveLength(0);
+
+      const unchangedDb = makeMockDb({
+        membersList: [{ id: 'm-1', nrp: '1001', nama: 'Budi', satker: 'POLRES' }],
+        depositTypesList: [],
+        seedDepositChanges: 0,
+        memberDepositChanges: 0,
+      });
+      const unchangedRes = await depositsImportPost(
+        makeContext('https://example.com/api/deposits/import', 'POST', unchangedDb, {
+          mode: 'opening_balance_sync',
+          effective_date: '2026-01-01',
+          rows: [{ nrp: '1001', nama: 'Budi', jumlah_simpanan_pokok: 100000 }],
+        })
+      );
+
+      expect(unchangedRes.status).toBe(200);
+      expect(unchangedDb.getSyncBumps()).toHaveLength(0);
+      expect(unchangedDb.getAuditLogWrites()).toHaveLength(0);
+      expect(unchangedDb.getDepositTransactionWrites()).toHaveLength(0);
     });
   });
 

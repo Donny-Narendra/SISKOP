@@ -1164,16 +1164,36 @@ describe('masterSyncCache', () => {
   });
 
   describe("member_deposits table sync & in-place patching", () => {
-    it("loads and caches 'member_deposits' and patches balance in place without extra network fetch", async () => {
-      const { idbFactory } = createMockIndexedDB();
+    it("loads and caches 'member_deposits' and patches balance & monthly_summary_json in place without triggering a network fetch", async () => {
+      const { idbFactory, backingStore } = createMockIndexedDB();
       vi.stubGlobal('indexedDB', idbFactory);
-      vi.stubGlobal(
-        'fetch',
-        mockFetchJson({ versions: { member_deposits: 3 }, updatedAt: {} })
-      );
+      const fetchMock = mockFetchJson({
+        versions: { member_deposits: 3 },
+        updatedAt: { member_deposits: '2026-12-13T00:00:00Z' },
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const initialSummaryJson = JSON.stringify({
+        '2026-03': { in: 150000, out: 0, end_bal: 150000, paid: true, refs: ['BATCH-1'] },
+      });
+      const updatedSummaryJson = JSON.stringify({
+        '2026-03': {
+          in: 150000,
+          out: 50000,
+          end_bal: 100000,
+          paid: true,
+          refs: ['BATCH-1', 'POS2603-0001'],
+        },
+      });
 
       const initialAccounts = [
-        { id: 'md-1', member_id: 'm-1', deposit_type_code: 'BELANJA', balance: 150000 },
+        {
+          id: 'md-1',
+          member_id: 'm-1',
+          deposit_type_code: 'BELANJA',
+          balance: 150000,
+          monthly_summary_json: initialSummaryJson,
+        },
       ];
       const fetcher = vi.fn().mockResolvedValue(initialAccounts);
 
@@ -1183,23 +1203,52 @@ describe('masterSyncCache', () => {
       });
       expect(loaded).toMatchObject({ data: initialAccounts, version: 3, source: 'network' });
       expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockClear();
+      fetcher.mockClear();
 
       const patched = await patchCachedMasterData<typeof initialAccounts>(
         'member_deposits',
         (accounts) =>
-          accounts.map((acc) => (acc.id === 'md-1' ? { ...acc, balance: 100000 } : acc))
+          accounts.map((acc) =>
+            acc.id === 'md-1'
+              ? { ...acc, balance: 100000, monthly_summary_json: updatedSummaryJson }
+              : acc
+          )
       );
       expect(patched).not.toBeNull();
       expect(patched?.data[0].balance).toBe(100000);
+      expect(patched?.data[0].monthly_summary_json).toBe(updatedSummaryJson);
       expect(patched?.version).toBe(3);
+      expect(patched?.source).toBe('cache');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+
+      expect(backingStore.get('member_deposits')).toMatchObject({
+        tableName: 'member_deposits',
+        version: 3,
+        data: [
+          {
+            id: 'md-1',
+            member_id: 'm-1',
+            deposit_type_code: 'BELANJA',
+            balance: 100000,
+            monthly_summary_json: updatedSummaryJson,
+          },
+        ],
+      });
 
       const cached = await loadSyncedMasterData({
         tableName: 'member_deposits',
         fetcher,
       });
       expect(cached.source).toBe('cache');
+      expect(cached.version).toBe(3);
       expect(cached.data[0].balance).toBe(100000);
-      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(cached.data[0].monthly_summary_json).toBe(updatedSummaryJson);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
     });
   });
 });
