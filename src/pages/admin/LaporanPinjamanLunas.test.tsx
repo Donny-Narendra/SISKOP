@@ -249,6 +249,46 @@ describe('LaporanPinjamanLunas Page Component', () => {
     expect(html).toContain('Belum ada data pinjaman lunas yang cocok pada Tahun Fiskal 2026');
     expect(html).toContain('Menampilkan 0-0 dari 0 berkas pinjaman lunas');
   });
+
+  it('renders Lunas Kompensasi Top-Up badge for TOPUP_SETTLED rows and safe prune-summaries React modal', () => {
+    const topupSettledRow: PaidOffLoanReportRow = {
+      ...prabowoRow,
+      id: 'loan-topup-settled-1',
+      loanId: 'loan-topup-settled-1',
+      loanNumber: 'LN-TOPUP-OLD-1',
+      closedReason: 'TOPUP_SETTLED',
+    };
+    const combinedSummary: PaidOffLoansSummary = {
+      totalPaidOffLoans: 2,
+      uniqueMembersCount: 2,
+      totalPrincipalAmount: 48000000,
+      totalPaidAmount: 48000000,
+      rows: [topupSettledRow, { ...prabowoRow, id: 'loan-reg-1', loanId: 'loan-reg-1', closedReason: 'LUNAS_NORMAL' }],
+    };
+
+    const html = renderToStaticMarkup(
+      <LaporanPinjamanLunas
+        initialData={combinedSummary}
+        initialLoanTypes={sampleLoanTypes}
+        initialShowPruneModal={true}
+        initialPruneYears={[
+          { year: 2026, active_count: 2, paid_count: 5, prunable_count: 5, eligible: false },
+          { year: 2024, active_count: 0, paid_count: 10, prunable_count: 4, eligible: true },
+        ]}
+      />
+    );
+
+    expect(html).toContain('data-testid="status-topup-settled-loan-topup-settled-1"');
+    expect(html).toContain('Lunas Kompensasi Top-Up');
+    expect(html).toContain('✓ Lunas Penuh');
+    expect(html).toContain('data-testid="open-prune-summaries-modal-btn"');
+    expect(html).toContain('Ringkas Arsip Tahunan');
+    expect(html).toContain('data-testid="prune-summaries-modal"');
+    expect(html).toContain('Masih Ada Pinjaman Aktif');
+    expect(html).toContain('Siap Diringkas (4 akad)');
+    expect(html).toMatch(/data-testid="btn-execute-prune-2026"[^>]*disabled=""/);
+    expect(html).not.toMatch(/data-testid="btn-execute-prune-2024"[^>]*disabled=""/);
+  });
 });
 
 describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
