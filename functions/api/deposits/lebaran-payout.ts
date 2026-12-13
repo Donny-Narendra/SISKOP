@@ -315,10 +315,6 @@ async function handleExecutePayout(
     ]);
   }
 
-  if (memberStatements.length > 0) {
-    await executeChunkedBatch(context.env.DB, memberStatements, 40);
-  }
-
   const cycleName =
     cycleNameInput ||
     existingCycle?.cycle_name ||
@@ -336,6 +332,36 @@ async function handleExecutePayout(
     : 0;
   const totalCycleMembers = priorCount + batchCount;
   const totalCycleAmount = priorTotal + batchTotal;
+
+  // Parent cycle row MUST be inserted BEFORE child lebaran_disbursement_items rows
+  // so SQLite/D1 foreign key constraint (cycle_id REFERENCES lebaran_disbursement_cycles(id)) passes.
+  if (isNewCycle) {
+    const insertCycleStmt = context.env.DB.prepare(
+      `INSERT INTO lebaran_disbursement_cycles (
+         id, cycle_name, disbursement_date, cut_off_date, source_type,
+         total_members, total_amount, status, notes, created_by, approved_by, approved_at,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'MASSAL', ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      cycleId,
+      cycleName,
+      payoutDate,
+      effectiveTimestamp,
+      totalCycleMembers,
+      totalCycleAmount,
+      cycleNotes,
+      validApproverId,
+      validApproverId,
+      effectiveTimestamp,
+      effectiveTimestamp,
+      nowIso
+    );
+    memberStatements.unshift(insertCycleStmt);
+  }
+
+  if (memberStatements.length > 0) {
+    await executeChunkedBatch(context.env.DB, memberStatements, 40);
+  }
 
   const finalStatements: D1PreparedStatement[] = [];
   let cashFlowId: string | null = null;
@@ -364,30 +390,7 @@ async function handleExecutePayout(
     }
   }
 
-  if (isNewCycle) {
-    finalStatements.push(
-      context.env.DB.prepare(
-        `INSERT INTO lebaran_disbursement_cycles (
-           id, cycle_name, disbursement_date, cut_off_date, source_type,
-           total_members, total_amount, status, notes, created_by, approved_by, approved_at,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'MASSAL', ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        cycleId,
-        cycleName,
-        payoutDate,
-        effectiveTimestamp,
-        totalCycleMembers,
-        totalCycleAmount,
-        cycleNotes,
-        validApproverId,
-        validApproverId,
-        effectiveTimestamp,
-        effectiveTimestamp,
-        nowIso
-      )
-    );
-  } else {
+  if (!isNewCycle) {
     finalStatements.push(
       context.env.DB.prepare(
         `UPDATE lebaran_disbursement_cycles

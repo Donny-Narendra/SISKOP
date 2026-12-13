@@ -625,6 +625,9 @@ function createStatefulEngine2Db(seed?: {
     if (norm.startsWith('INSERT INTO lebaran_disbursement_items')) {
       const [id, cycleId, memberId, nrp, memberName, bankAccount, amountDisbursed, createdAt] =
         bindings;
+      if (!lebaranCycles.some((c) => c.id === String(cycleId))) {
+        throw new Error(`FOREIGN KEY constraint failed: lebaran_disbursement_items.cycle_id (${String(cycleId)})`);
+      }
       lebaranItems.push({
         id: String(id),
         cycle_id: String(cycleId),
