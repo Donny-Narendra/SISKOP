@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { AppPagesFunction, AuthUser } from '../../lib/types';
-import { onRequestDelete, onRequestPost, onRequestPut } from './products';
+import { onRequestDelete, onRequestGet, onRequestPost, onRequestPut } from './products';
 
 function makeAdminUser(): AuthUser {
   return {
@@ -42,6 +42,14 @@ function makeMockDb(options: {
               }
               return null as T;
             },
+            async all<T = unknown>() {
+              executedSql.push({ sql, bindings });
+              if (sql.includes('FROM loan_types')) {
+                const rows = options.loanType ? [options.loanType] : [];
+                return { results: rows as T[], success: true };
+              }
+              return { results: [] as T[], success: true };
+            },
             async run() {
               executedSql.push({ sql, bindings });
               if (sql.includes('DELETE FROM loan_types') && options.throwForeignKeyOnDelete) {
@@ -50,6 +58,14 @@ function makeMockDb(options: {
               return { success: true, meta: { changes: 1 } };
             },
           };
+        },
+        async all<T = unknown>() {
+          executedSql.push({ sql, bindings: [] });
+          if (sql.includes('FROM loan_types')) {
+            const rows = options.loanType ? [options.loanType] : [];
+            return { results: rows as T[], success: true };
+          }
+          return { results: [] as T[], success: true };
         },
       };
     },
@@ -238,5 +254,78 @@ describe('functions/api/loans/products POST & PUT sync_versions hooks', () => {
     const syncBumps = db.executedSql.filter((q) => q.sql.includes('INSERT INTO sync_versions'));
     expect(syncBumps).toHaveLength(1);
     expect(syncBumps[0]?.bindings).toEqual(['loan_types']);
+    expect(db.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(false);
+  });
+
+  it('executes zero audit_logs queries/writes across POST/PUT/DELETE and supports BAYAR_SENDIRI loan_type_code', async () => {
+    const bayarSendiriRow = {
+      id: 'lt-bayar-sendiri',
+      code: 'BAYAR_SENDIRI',
+      name: 'Pinjaman Bayar Sendiri',
+      max_duration_months: 36,
+      financing_scheme: 'CASH_ZERO_INTEREST',
+      default_markup_percent: 0,
+      is_active: 1,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+
+    const getDb = makeMockDb({ loanType: bayarSendiriRow });
+    const getRes = await onRequestGet(
+      makeRequestContext('https://example.com/api/loans/products?active_only=true', 'GET', getDb)
+    );
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as { products: Array<{ code: string }> };
+    expect(getBody.products.map((p) => p.code)).toContain('BAYAR_SENDIRI');
+    expect(getDb.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(false);
+
+    const postDb = makeMockDb({ loanType: bayarSendiriRow, existingByCode: null });
+    const postRes = await onRequestPost(
+      makeRequestContext('https://example.com/api/loans/products', 'POST', postDb, {
+        code: 'bayar_sendiri',
+        name: 'Pinjaman Bayar Sendiri',
+        max_duration_months: 36,
+      })
+    );
+    expect(postRes.status).toBe(201);
+    const insertSql = postDb.executedSql.find((q) => q.sql.includes('INSERT INTO loan_types'));
+    expect(insertSql?.bindings[1]).toBe('BAYAR_SENDIRI');
+    expect(postDb.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(false);
+
+    const putDb = makeMockDb({ loanType: bayarSendiriRow, existingByCode: null });
+    const putRes = await onRequestPut(
+      makeRequestContext('https://example.com/api/loans/products', 'PUT', putDb, {
+        id: 'lt-bayar-sendiri',
+        code: 'BAYAR_SENDIRI',
+        name: 'Pinjaman Bayar Sendiri Updated',
+        max_duration_months: 48,
+      })
+    );
+    expect(putRes.status).toBe(200);
+    expect(putDb.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(false);
+
+    const deleteConflictDb = makeMockDb({ loanType: bayarSendiriRow, usageCount: 1 });
+    const deleteConflictRes = await onRequestDelete(
+      makeDeleteContext('https://example.com/api/loans/products?id=lt-bayar-sendiri', deleteConflictDb)
+    );
+    expect(deleteConflictRes.status).toBe(409);
+    const usageQuery = deleteConflictDb.executedSql.find((q) => q.sql.includes('FROM loans'));
+    expect(usageQuery?.sql).toContain('loan_type_code');
+    expect(usageQuery?.bindings).toEqual(['lt-bayar-sendiri', 'BAYAR_SENDIRI', 'BAYAR_SENDIRI']);
+    expect(deleteConflictDb.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(
+      false
+    );
+
+    const softDeleteDb = makeMockDb({ loanType: bayarSendiriRow, usageCount: 1 });
+    const softDeleteRes = await onRequestDelete(
+      makeDeleteContext(
+        'https://example.com/api/loans/products?id=lt-bayar-sendiri&soft=true',
+        softDeleteDb
+      )
+    );
+    expect(softDeleteRes.status).toBe(200);
+    expect(softDeleteDb.executedSql.some((q) => q.sql.toLowerCase().includes('audit_logs'))).toBe(
+      false
+    );
   });
 });
