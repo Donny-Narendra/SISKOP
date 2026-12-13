@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient';
 import {
+  ACTIVE_LOANS_SYNC_ENDPOINT,
   clearAllMasterSyncCache,
+  extractActiveLoansPayload,
   getCachedMasterIfFresh,
   getCachedMasterWithinCooldown,
   getServerSyncVersions,
@@ -13,8 +15,10 @@ import {
   MASTER_SYNC_DB_NAME,
   MASTER_SYNC_DB_VERSION,
   MASTER_SYNC_STORE_NAME,
+  MASTER_SYNC_TABLE_CONFIGS,
   patchCachedMasterData,
   VERSION_CHECK_COOLDOWN_MS,
+  type SyncMasterTable,
 } from './masterSyncCache';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
@@ -1249,6 +1253,129 @@ describe('masterSyncCache', () => {
       expect(cached.data[0].monthly_summary_json).toBe(updatedSummaryJson);
       expect(fetchMock).not.toHaveBeenCalled();
       expect(fetcher).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("'active_loans' table sync, version bump refresh, and invalidation", () => {
+    it("registers 'active_loans' as a valid SyncMasterTable with '/api/loans?scope=active' and extracts loan arrays", () => {
+      const tableKey: SyncMasterTable = 'active_loans';
+      expect(ACTIVE_LOANS_SYNC_ENDPOINT).toBe('/api/loans?scope=active');
+      expect(MASTER_SYNC_TABLE_CONFIGS[tableKey]).toMatchObject({
+        tableName: 'active_loans',
+        endpoint: '/api/loans?scope=active',
+      });
+      expect(
+        MASTER_SYNC_TABLE_CONFIGS.active_loans.extractArray({
+          loans: [{ id: 'loan-1', status: 'active' }],
+        })
+      ).toEqual([{ id: 'loan-1', status: 'active' }]);
+      expect(
+        extractActiveLoansPayload({ data: [{ id: 'loan-2', status: 'active' }] })
+      ).toEqual([{ id: 'loan-2', status: 'active' }]);
+    });
+
+    it("loads '/api/loans?scope=active', refreshes automatically when sync_versions.active_loans bumps, and clears cache on invalidateMasterCache('active_loans')", async () => {
+      let nowMs = 1_700_005_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore, spies } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      let serverVersion = 1;
+      const v1Loans = [
+        { id: 'loan-1', member_id: 'm-1', remaining_principal: 10_000_000, status: 'active' },
+      ];
+      const v2Loans = [
+        { id: 'loan-1', member_id: 'm-1', remaining_principal: 9_000_000, status: 'active' },
+      ];
+      const v2FreshAfterInvalidate = [
+        { id: 'loan-1', member_id: 'm-1', remaining_principal: 8_000_000, status: 'active' },
+      ];
+
+      let activeLoansPayload = v1Loans;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/sync/versions')) {
+          return makeJsonResponse({
+            versions: { active_loans: serverVersion },
+            updatedAt: { active_loans: '2026-12-14T00:00:00Z' },
+          });
+        }
+        if (url === ACTIVE_LOANS_SYNC_ENDPOINT) {
+          return makeJsonResponse({ loans: activeLoansPayload });
+        }
+        return makeJsonResponse({ error: 'Unexpected URL' }, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fetcher = vi.fn(async () => {
+        const res = await fetch(MASTER_SYNC_TABLE_CONFIGS.active_loans.endpoint, {
+          method: 'GET',
+        });
+        const body = await res.json();
+        return MASTER_SYNC_TABLE_CONFIGS.active_loans.extractArray(body);
+      });
+
+      // 1. Cold load -> checks sync_versions('active_loans') & fetches /api/loans?scope=active
+      const cold = await loadSyncedMasterData({ tableName: 'active_loans', fetcher });
+      expect(cold).toMatchObject({
+        data: v1Loans,
+        version: 1,
+        source: 'network',
+      });
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        '/api/sync/versions?tables=active_loans',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        '/api/loans?scope=active',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(backingStore.get('active_loans')).toMatchObject({
+        tableName: 'active_loans',
+        version: 1,
+        data: v1Loans,
+      });
+
+      // 2. Warm hit within cooldown -> 0 extra network calls
+      const warm = await loadSyncedMasterData({ tableName: 'active_loans', fetcher });
+      expect(warm).toMatchObject({ data: v1Loans, version: 1, source: 'cache' });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // 3. Server bumps sync_versions.active_loans -> after cooldown, auto-refreshes from /api/loans?scope=active
+      serverVersion = 2;
+      activeLoansPayload = v2Loans;
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+
+      const refreshed = await loadSyncedMasterData({ tableName: 'active_loans', fetcher });
+      expect(refreshed).toMatchObject({
+        data: v2Loans,
+        version: 2,
+        source: 'network',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(backingStore.get('active_loans')).toMatchObject({
+        tableName: 'active_loans',
+        version: 2,
+        data: v2Loans,
+      });
+
+      // 4. Explicit invalidateMasterCache('active_loans') removes IDB cache + cooldown even if <15s
+      nowMs += 2_000;
+      activeLoansPayload = v2FreshAfterInvalidate;
+      await invalidateMasterCache('active_loans');
+      expect(spies.delete).toHaveBeenCalledWith('active_loans');
+      expect(backingStore.has('active_loans')).toBe(false);
+
+      const afterInvalidate = await loadSyncedMasterData({ tableName: 'active_loans', fetcher });
+      expect(afterInvalidate).toMatchObject({
+        data: v2FreshAfterInvalidate,
+        version: 2,
+        source: 'network',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(3);
     });
   });
 });
