@@ -14,6 +14,141 @@
 
 export type DepositUsageMode = 'TIDAK_DITARIK' | 'KHUSUS_BELANJA_POS' | 'PENCAIRAN_MASSAL';
 
+export const VALID_DEPOSIT_USAGE_MODES: readonly DepositUsageMode[] = [
+  'TIDAK_DITARIK',
+  'KHUSUS_BELANJA_POS',
+  'PENCAIRAN_MASSAL',
+] as const;
+
+const VALID_DEPOSIT_USAGE_MODE_SET: ReadonlySet<string> = new Set(VALID_DEPOSIT_USAGE_MODES);
+
+/**
+ * Memvalidasi apakah nilai merupakan `DepositUsageMode` yang sah.
+ */
+export function isValidDepositUsageMode(value: unknown): value is DepositUsageMode {
+  return (
+    typeof value === 'string' &&
+    VALID_DEPOSIT_USAGE_MODE_SET.has(value.trim().toUpperCase())
+  );
+}
+
+/**
+ * Menyelesaikan `usage_mode` simpanan secara aman:
+ * - Jika `explicitMode` valid ('TIDAK_DITARIK' | 'KHUSUS_BELANJA_POS' | 'PENCAIRAN_MASSAL'), pakai nilai tersebut.
+ * - Jika tidak, infer dari `code`: BELANJA/SB -> KHUSUS_BELANJA_POS, LEBARAN/SL/SHR -> PENCAIRAN_MASSAL,
+ *   selainnya -> TIDAK_DITARIK.
+ */
+export function inferDepositUsageMode(
+  code?: string | null,
+  explicitMode?: string | null
+): DepositUsageMode {
+  if (typeof explicitMode === 'string') {
+    const normalizedMode = explicitMode.trim().toUpperCase();
+    if (VALID_DEPOSIT_USAGE_MODE_SET.has(normalizedMode)) {
+      return normalizedMode as DepositUsageMode;
+    }
+  }
+
+  const normalizedCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
+  if (normalizedCode === 'BELANJA' || normalizedCode === 'SB') {
+    return 'KHUSUS_BELANJA_POS';
+  }
+  if (
+    normalizedCode === 'LEBARAN' ||
+    normalizedCode === 'SL' ||
+    normalizedCode === 'SHR'
+  ) {
+    return 'PENCAIRAN_MASSAL';
+  }
+  return 'TIDAK_DITARIK';
+}
+
+function parseJsonObjectSafe(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '{}') return {};
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return null;
+  }
+  return candidate as Record<string, unknown>;
+}
+
+/**
+ * Parser aman untuk `member_deposits.monthly_summary_json` -> Record<YYYY-MM, DepositMonthlySummaryBucket>.
+ */
+export function parseDepositSummaryJson(
+  raw: unknown
+): Record<string, DepositMonthlySummaryBucket> {
+  const parsed = parseJsonObjectSafe(raw);
+  if (!parsed) return {};
+
+  const result: Record<string, DepositMonthlySummaryBucket> = {};
+  for (const [periodKey, value] of Object.entries(parsed)) {
+    const trimmedKey = periodKey.trim();
+    if (!trimmedKey || !value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const rawBucket = value as Record<string, unknown>;
+    const amountIn = Math.max(0, Math.trunc(Number(rawBucket.in ?? 0)) || 0);
+    const amountOut = Math.max(0, Math.trunc(Number(rawBucket.out ?? 0)) || 0);
+    const endBal = Math.trunc(Number(rawBucket.end_bal ?? 0)) || 0;
+    const paid = Boolean(rawBucket.paid);
+
+    const bucket: DepositMonthlySummaryBucket = {
+      in: amountIn,
+      out: amountOut,
+      end_bal: endBal,
+      paid,
+    };
+
+    if (Array.isArray(rawBucket.refs)) {
+      const refs = rawBucket.refs
+        .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+        .map((r) => r.trim());
+      if (refs.length > 0) {
+        bucket.refs = refs;
+      }
+    }
+
+    result[trimmedKey] = bucket;
+  }
+  return result;
+}
+
+/**
+ * Parser aman untuk `member_deposits.yearly_summary_json` -> Record<YYYY, DepositYearlySummaryBucket>.
+ */
+export function parseDepositYearlySummaryJson(
+  raw: unknown
+): Record<string, DepositYearlySummaryBucket> {
+  const parsed = parseJsonObjectSafe(raw);
+  if (!parsed) return {};
+
+  const result: Record<string, DepositYearlySummaryBucket> = {};
+  for (const [yearKey, value] of Object.entries(parsed)) {
+    const trimmedKey = yearKey.trim();
+    if (!trimmedKey || !value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const rawBucket = value as Record<string, unknown>;
+    result[trimmedKey] = {
+      in: Math.max(0, Math.trunc(Number(rawBucket.in ?? 0)) || 0),
+      out: Math.max(0, Math.trunc(Number(rawBucket.out ?? 0)) || 0),
+      end_bal: Math.trunc(Number(rawBucket.end_bal ?? 0)) || 0,
+      paid_months: Math.max(0, Math.trunc(Number(rawBucket.paid_months ?? 0)) || 0),
+    };
+  }
+  return result;
+}
+
 export interface DepositMonthlySummaryBucket {
   in: number;
   out: number;
@@ -410,6 +545,71 @@ export function cancelLebaranPayout(
       end_bal: existing.end_bal,
       paid: existing.paid,
       ...(nextRefs.length > 0 ? { refs: nextRefs } : {}),
+    },
+  };
+
+  return rebuildDepositSummaries({
+    ...deposit,
+    monthly_summary: nextMonthly,
+  });
+}
+
+/**
+ * Penarikan tunai/reguler simpanan (non-POS):
+ * - Menolak rekening yang tidak ACTIVE.
+ * - Menolak usage_mode TIDAK_DITARIK (POKOK, WAJIB) & KHUSUS_BELANJA_POS (BELANJA).
+ * - Menambahkan nominal penarikan ke `monthly_summary[periodKey].out`, menjaga flag `paid`,
+ *   menambahkan `ref`, lalu menyusun ulang estafet bulanan/tahunan.
+ */
+export function applyDepositWithdrawal(
+  deposit: DepositEngineState,
+  amount: number,
+  periodKey: string,
+  ref?: string
+): DepositEngineState {
+  if (deposit.status !== 'ACTIVE') {
+    throw new Error(`Rekening simpanan ${deposit.deposit_type_code} tidak aktif.`);
+  }
+  if (deposit.usage_mode === 'KHUSUS_BELANJA_POS') {
+    throw new Error(
+      `Simpanan ${deposit.deposit_type_code} hanya dapat digunakan untuk belanja di Kasir POS (dilarang tarik tunai reguler).`
+    );
+  }
+  if (deposit.usage_mode === 'TIDAK_DITARIK') {
+    throw new Error(
+      `Jenis simpanan ${deposit.deposit_type_code} tidak dapat ditarik secara reguler.`
+    );
+  }
+  assertPositiveInteger(amount, 'Nominal penarikan');
+  assertValidPeriodKey(periodKey);
+
+  if (amount > deposit.balance) {
+    throw new Error(
+      `Saldo Simpanan ${deposit.deposit_type_code} tidak mencukupi (dibutuhkan: ${amount}, saldo: ${deposit.balance}).`
+    );
+  }
+
+  const existing = deposit.monthly_summary[periodKey] ?? {
+    in: 0,
+    out: 0,
+    end_bal: deposit.balance,
+    paid: false,
+    refs: [],
+  };
+
+  const refs = existing.refs ? [...existing.refs] : [];
+  if (ref) {
+    refs.push(ref);
+  }
+
+  const nextMonthly: Record<string, DepositMonthlySummaryBucket> = {
+    ...deposit.monthly_summary,
+    [periodKey]: {
+      in: existing.in,
+      out: existing.out + amount,
+      end_bal: existing.end_bal,
+      paid: existing.paid,
+      ...(refs.length > 0 ? { refs } : {}),
     },
   };
 
