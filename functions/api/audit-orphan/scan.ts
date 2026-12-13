@@ -1,3 +1,4 @@
+import { parseLoanPaymentHistoryJson } from '../../../src/shared/engines/loanScheduleEngine';
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { toIntRupiah } from '../../lib/d1Helpers';
@@ -65,6 +66,7 @@ interface LoanScanRow {
   id: string;
   loan_number: string | null;
   member_id: string;
+  loan_type_code: string | null;
   refinanced_loan_id: string | null;
   topup_settlement_amount: number;
   principal_amount: number;
@@ -76,6 +78,18 @@ interface LoanScanRow {
   transaction_date: string;
   disbursed_at: string | null;
   created_at: string;
+  first_due_period: string | null;
+  monthly_installment: number;
+  last_installment_amount: number;
+  paid_terms_count: number;
+  paid_principal: number;
+  remaining_principal: number;
+  next_unpaid_period: string | null;
+  closed_at: string | null;
+  closed_reason: string | null;
+  payment_history_json: string | null;
+  monthly_summary_json: string | null;
+  yearly_summary_json: string | null;
 }
 
 interface LoanScheduleScanRow {
@@ -202,6 +216,12 @@ function extractReceiptCodes(description: string): string[] {
   return Array.from(new Set(matches.map((m) => m.toUpperCase())));
 }
 
+function extractEngine1BatchRefs(description: string): string[] {
+  const matches =
+    description.match(/\b(PINJ-(?:BATCH|TOPUP|DISB)-[A-Z0-9_-]+)\b/gi) || [];
+  return Array.from(new Set(matches.map((m) => m.toUpperCase())));
+}
+
 function extractCandidateNrps(description: string): string[] {
   if (!description) return [];
   const cleaned = description.replace(
@@ -253,7 +273,8 @@ function isLoanInstallmentCashFlowRow(cf: CashFlowScanRow): boolean {
     catKey === 'ANGSURAN_PEMBIAYAAN_BARANG' ||
     catKey === 'PEMBAYARAN_PINJAMAN' ||
     catKey === 'PELUNASAN_PINJAMAN' ||
-    catKey === 'LOAN_REPAYMENT'
+    catKey === 'LOAN_REPAYMENT' ||
+    catKey === 'LOAN_TOPUP_COMPENSATION'
   ) {
     return true;
   }
@@ -304,11 +325,27 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
   const validLoanIds = new Set<string>();
   const validLoanNumbers = new Set<string>();
   const memberIdsWithLoans = new Set<string>();
+  const validLoanPaymentRefs = new Set<string>();
+  const loanPaymentHistoryByLoanId = new Map<
+    string,
+    ReturnType<typeof parseLoanPaymentHistoryJson>
+  >();
 
   for (const loan of dataset.loans) {
     if (loan.id) validLoanIds.add(loan.id);
     if (loan.loan_number) validLoanNumbers.add(loan.loan_number.trim().toUpperCase());
     if (loan.member_id) memberIdsWithLoans.add(loan.member_id);
+    const history = parseLoanPaymentHistoryJson(loan.payment_history_json);
+    if (loan.id && history.length > 0) {
+      loanPaymentHistoryByLoanId.set(loan.id, history);
+    }
+    for (const entry of history) {
+      const trimmedRef = String(entry.ref || '').trim();
+      if (trimmedRef) {
+        validLoanPaymentRefs.add(trimmedRef);
+        validLoanPaymentRefs.add(trimmedRef.toUpperCase());
+      }
+    }
   }
 
   const validScheduleIds = new Set<string>();
@@ -410,12 +447,36 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
 
     const candidateNrps = extractCandidateNrps(description);
     const hasValidGenericRefId = Boolean(refId) && allValidReferenceIds.has(refId);
+    const refIdUpper = refId.toUpperCase();
+    const isEngine1LoanCategory =
+      catKey === 'LOAN_REPAYMENT' ||
+      catKey === 'LOAN_DISBURSEMENT' ||
+      catKey === 'LOAN_TOPUP_COMPENSATION';
+    const isEngine1BatchRef =
+      refIdUpper.startsWith('PINJ-BATCH-') ||
+      refIdUpper.startsWith('PINJ-TOPUP-') ||
+      refIdUpper.startsWith('PINJ-DISB-');
 
-    if (catKey.includes('PINJAMAN') || catKey.includes('PEMBIAYAAN') || catKey === 'LOAN_REPAYMENT') {
+    if (
+      catKey.includes('PINJAMAN') ||
+      catKey.includes('PEMBIAYAAN') ||
+      isEngine1LoanCategory ||
+      isEngine1BatchRef
+    ) {
       const contractCodes = extractContractCodes(description);
+      const engine1BatchRefsInDesc = extractEngine1BatchRefs(description);
+      const receiptCodesInDesc = extractReceiptCodes(description);
+      const hasValidPaymentRef =
+        Boolean(refId) &&
+        (validLoanPaymentRefs.has(refId) || validLoanPaymentRefs.has(refIdUpper));
       const hasValidRefId =
-        hasValidGenericRefId || (Boolean(refId) && validLoanNumbers.has(refId.toUpperCase()));
+        hasValidGenericRefId ||
+        (Boolean(refId) && validLoanNumbers.has(refIdUpper)) ||
+        hasValidPaymentRef;
       const hasValidContractInDesc = contractCodes.some((code) => validLoanNumbers.has(code));
+      const hasValidPaymentRefInDesc =
+        engine1BatchRefsInDesc.some((code) => validLoanPaymentRefs.has(code)) ||
+        receiptCodesInDesc.some((code) => validLoanPaymentRefs.has(code));
 
       let missingTarget = '';
       let reason = '';
@@ -426,7 +487,7 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       } else if (refId && !hasValidRefId) {
         missingTarget = 'loans / loan_schedules / loan_repayments';
         reason = `reference_id "${refId}" tidak ditemukan pada tabel loans, loan_schedules, maupun loan_repayments.`;
-      } else if (!refId && !hasValidContractInDesc) {
+      } else if (!refId && !hasValidContractInDesc && !hasValidPaymentRefInDesc) {
         if (candidateNrps.length > 0) {
           const matchedMemberWithLoan = candidateNrps.some((nrp) => {
             const mId = nrpToMemberId.get(nrp);
@@ -848,7 +909,13 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
   for (const cf of dataset.cashFlows) {
     if (String(cf.direction || '').trim().toLowerCase() !== 'out') continue;
     const catKey = normalizeCategoryKey(cf.category);
-    if (!catKey.includes('PINJAMAN') && !catKey.includes('PEMBIAYAAN')) continue;
+    if (
+      !catKey.includes('PINJAMAN') &&
+      !catKey.includes('PEMBIAYAAN') &&
+      catKey !== 'LOAN_DISBURSEMENT'
+    ) {
+      continue;
+    }
     const refId = cf.reference_id ? String(cf.reference_id).trim() : '';
     if (refId && loanById.has(refId)) addLoanOutCf(refId, cf);
     for (const code of extractContractCodes(String(cf.description || ''))) {
@@ -1070,7 +1137,15 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       );
     });
     const matchedReps = directReps.length > 0 ? directReps : fallbackReps;
-    const hasReceipt = matchedReps.length > 0;
+    const engine1History = loanPaymentHistoryByLoanId.get(loan.id) ?? [];
+    const matchedEngine1Entries =
+      periodNumber > 0
+        ? engine1History.filter(
+            (entry) => periodNumber >= entry.from_term && periodNumber <= entry.to_term
+          )
+        : [];
+    const hasEngine1HistoryMatch = matchedEngine1Entries.length > 0;
+    const hasReceipt = matchedReps.length > 0 || hasEngine1HistoryMatch;
 
     let hasCashFlow = false;
     if (cfRefIds.has(sch.id)) {
@@ -1081,6 +1156,16 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
           cfRefIds.has(r.id) ||
           (r.receipt_number && cfReceiptCodes.has(r.receipt_number.trim().toUpperCase()))
       )
+    ) {
+      hasCashFlow = true;
+    } else if (
+      matchedEngine1Entries.some((entry) => {
+        const ref = String(entry.ref || '').trim();
+        if (!ref) return false;
+        return cfRefIds.has(ref) || cfReceiptCodes.has(ref.toUpperCase());
+      }) ||
+      (matchedEngine1Entries.some((entry) => entry.kind === 'KOMPENSASI_TOPUP') &&
+        cfRefIds.has(loan.id))
     ) {
       hasCashFlow = true;
     } else if (periodNumber > 0 && cfLoanPeriodKeys.has(`${loanNumberUpper}::${periodNumber}`)) {
@@ -1239,9 +1324,13 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       'SELECT id, direction, amount, category, reference_id, description, transaction_date, created_at FROM cash_flow'
     ).all<CashFlowScanRow>(),
     env.DB.prepare(
-      `SELECT id, loan_number, member_id, refinanced_loan_id, topup_settlement_amount,
+      `SELECT id, loan_number, member_id, loan_type_code, refinanced_loan_id, topup_settlement_amount,
               principal_amount, amount, cost_price, item_description, notes, status,
-              transaction_date, disbursed_at, created_at
+              transaction_date, disbursed_at, created_at,
+              first_due_period, monthly_installment, last_installment_amount,
+              paid_terms_count, paid_principal, remaining_principal, next_unpaid_period,
+              closed_at, closed_reason,
+              payment_history_json, monthly_summary_json, yearly_summary_json
        FROM loans`
     ).all<LoanScanRow>(),
     env.DB.prepare(
