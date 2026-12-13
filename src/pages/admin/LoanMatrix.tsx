@@ -33,11 +33,14 @@ import {
   getLoanMatrixAvailableYears,
   getCumulativePaidUpToMonth,
   bulkCheckAllLoansUpToMonth,
+  batchCancelLoanPayments,
   GetLoanMatrixOptions,
   LoanMatrixMember,
   LoanMatrixSummary,
   MonthLoanCell,
 } from '../../services/loanMatrixService';
+import { ApiError } from '../../lib/apiClient';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
 import { formatCurrency } from '../../utils/formatCurrency';
 import {
   buildSatkerOptions,
@@ -602,7 +605,9 @@ export const fetchLoanMatrixData = async (
 ): Promise<LoanMatrixSummary | null> => {
   setLoading(true);
   try {
-    const hasOptions = Boolean(options?.includeLoanSearch?.trim() || options?.includePaidOff);
+    const hasOptions = Boolean(
+      options?.includeLoanSearch?.trim() || options?.includePaidOff || options?.forceServer
+    );
     const result = hasOptions
       ? await getLoanMatrix(targetYear, options)
       : await getLoanMatrix(targetYear);
@@ -672,8 +677,11 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   });
   const [search, setSearch] = useState(initialSearch ?? urlSearchQuery ?? '');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'UNPAID' | 'FROZEN' | 'PAID'>('ALL');
+  const [loanTypeFilter, setLoanTypeFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState(10);
+  const [inlineErrorMessage, setInlineErrorMessage] = useState<string | null>(null);
+  const [inlineSuccessMessage, setInlineSuccessMessage] = useState<string | null>(null);
   
   const [loading, setLoading] = useState(initialData !== undefined ? false : true);
   const [data, setData] = useState<LoanMatrixSummary | null>(initialData ?? null);
@@ -801,6 +809,21 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     totalAmountCollected?: number;
   } | null>(null);
 
+  // Batch Cancel Pembayaran State (Engine 1)
+  const [selectedLoanIdsForCancel, setSelectedLoanIdsForCancel] = useState<string[]>([]);
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelMode, setCancelMode] = useState<'latest' | 'period'>('latest');
+  const [cancelTargetMonth, setCancelTargetMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [cancelAuditMode, setCancelAuditMode] = useState<boolean>(false);
+  const [cancelReason, setCancelReason] = useState<string>('');
+  const [isCancellingBatch, setIsCancellingBatch] = useState(false);
+  const [cancelErrorMessage, setCancelErrorMessage] = useState<string | null>(null);
+  const [cancelBatchSummary, setCancelBatchSummary] = useState<{
+    cancelledCount: number;
+    totalCancelledAmount: number;
+    auditMode: boolean;
+  } | null>(null);
+
   const formattedCutoffDate = `Jan-${String(year).slice(-2)}`;
 
   const visibleMonths = useMemo(() => {
@@ -880,6 +903,19 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     onYearChange?.(newYear);
   };
 
+  const availableLoanTypes = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of data?.members || []) {
+      const code = String(row.loanTypeCode || row.loan_types?.code || '').trim().toUpperCase();
+      if (!code) continue;
+      const name = String(row.loanTypeName || row.loan_types?.name || code).trim();
+      if (!map.has(code)) {
+        map.set(code, name);
+      }
+    }
+    return Array.from(map.entries()).map(([code, name]) => ({ code, name }));
+  }, [data?.members]);
+
   const filteredMembers = useMemo(() => {
     if (!data) return [];
     const q = search.trim().toLowerCase();
@@ -888,8 +924,10 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
       const rowNoRef = m.nomor_referensi ?? m.anggota?.nomor_referensi ?? '';
       const rowNrp = String(m.anggota?.nrp || m.nrp || '');
       const rowNama = String(m.anggota?.nama || m.nama || '');
+      const rowTypeCode = String(m.loanTypeCode || m.loan_types?.code || '').trim().toUpperCase();
 
       const matchSatker = Boolean(urlTraceRef) ? true : matchesSatkerFilter(rowSatker, selectedSatker);
+      const matchLoanType = loanTypeFilter === 'ALL' || rowTypeCode === loanTypeFilter;
       const matchSearch =
         !q ||
         rowNoRef.toLowerCase().includes(q) ||
@@ -919,13 +957,14 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           Object.values(m.months).some(mo => (mo.status || '').toUpperCase() === 'FROZEN')
         ) : true;
       
-      return matchSatker && matchSearch && matchStatus;
+      return matchSatker && matchLoanType && matchSearch && matchStatus;
     });
-  }, [data, search, statusFilter, selectedSatker, urlTraceRef]);
+  }, [data, search, statusFilter, selectedSatker, loanTypeFilter, urlTraceRef]);
 
   const isUnfilteredView =
     Boolean(data) &&
     selectedSatker === SATKER_ALL &&
+    loanTypeFilter === 'ALL' &&
     statusFilter === 'ALL' &&
     !search.trim() &&
     filteredMembers.length === (data?.members.length ?? 0);
@@ -956,6 +995,8 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
     setIsProcessingBulk(true);
     setIsBulkChecking(true);
     setBulkCheckSummary(null);
+    setInlineErrorMessage(null);
+    setInlineSuccessMessage(null);
     try {
       const res = await bulkCheckAllLoansUpToMonth(
         {
@@ -1007,19 +1048,189 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
       await fetchLoanMatrixData(year, setLoading, setData, matrixFetchOptions);
     } catch (err: any) {
       console.error('Error during bulk check all loans:', err);
+      const errMsg =
+        'Terjadi kesalahan saat memproses centang massal pinjaman: ' +
+        (err?.message || 'Kesalahan sistem');
       if (feedback?.showToast) {
-        feedback.showToast(
-          'Terjadi kesalahan saat memproses centang massal pinjaman: ' + (err?.message || 'Kesalahan sistem'),
-          'error'
-        );
+        feedback.showToast(errMsg, 'error');
       } else {
-        alert('Terjadi kesalahan saat memproses centang massal pinjaman.');
+        setInlineErrorMessage(errMsg);
       }
       setShowCheckAllConfirmModal(false);
     } finally {
       setIsProcessingBulk(false);
       setIsBulkChecking(false);
     }
+  };
+
+  const eligibleCancelRows = useMemo(() => {
+    const source = filteredMembers.length > 0 ? filteredMembers : data?.members || [];
+    return source.filter((row) => {
+      const lid = row.loanId || row.id || Object.values(row.months || {}).find((m) => m?.loanId)?.loanId;
+      if (!lid) return false;
+      return getRowPaidInstallmentsCount(row) > 0 || Number(row.totalPaidAllTime || 0) > 0;
+    });
+  }, [filteredMembers, data?.members]);
+
+  const toggleSelectLoanForCancel = (loanId: string) => {
+    setSelectedLoanIdsForCancel((prev) =>
+      prev.includes(loanId) ? prev.filter((id) => id !== loanId) : [...prev, loanId]
+    );
+  };
+
+  const openCancelPembayaranModal = (preselectedLoanId?: string) => {
+    setCancelErrorMessage(null);
+    setCancelBatchSummary(null);
+    setCancelReason('');
+    setCancelAuditMode(false);
+    if (preselectedLoanId) {
+      setSelectedLoanIdsForCancel([preselectedLoanId]);
+      setCancelMode('latest');
+    } else if (selectedLoanIdsForCancel.length === 0) {
+      const defaultSelected = eligibleCancelRows
+        .slice(0, 20)
+        .map((r) => r.loanId || r.id || '')
+        .filter(Boolean);
+      if (defaultSelected.length > 0) {
+        setSelectedLoanIdsForCancel(defaultSelected);
+      }
+    }
+    setShowCancelModal(true);
+  };
+
+  const resolveCancelTargetForRow = (row: LoanMatrixMember, targetLoanId: string) => {
+    if (cancelMode === 'period') {
+      const periodStr = `${year}-${String(cancelTargetMonth).padStart(2, '0')}`;
+      const cell = row.months?.[cancelTargetMonth];
+      return {
+        loanId: targetLoanId,
+        ...(cell?.scheduleId ? { scheduleId: cell.scheduleId } : {}),
+        ...(cell?.periodNumber ? { termNumber: cell.periodNumber } : {}),
+        period: periodStr,
+      };
+    }
+
+    const paidCells = Object.values(row.months || {})
+      .filter((c) => evaluateInstallmentStatus(c).isPaid)
+      .sort((a, b) => {
+        const ymDiff =
+          ((b.year ?? year) * 100 + b.month) - ((a.year ?? year) * 100 + a.month);
+        if (ymDiff !== 0) return ymDiff;
+        return Number(b.periodNumber || 0) - Number(a.periodNumber || 0);
+      });
+
+    const latestCell = paidCells[0];
+    if (latestCell) {
+      const cellYear = latestCell.year ?? year;
+      const cellPeriod = `${cellYear}-${String(latestCell.month).padStart(2, '0')}`;
+      const fallbackTerm = latestCell.periodNumber ?? Math.max(1, getRowPaidInstallmentsCount(row));
+      return {
+        loanId: targetLoanId,
+        ...(latestCell.scheduleId ? { scheduleId: latestCell.scheduleId } : {}),
+        termNumber: fallbackTerm,
+        period: cellPeriod,
+      };
+    }
+
+    const paidCount = getRowPaidInstallmentsCount(row);
+    if (paidCount > 0) {
+      return {
+        loanId: targetLoanId,
+        termNumber: paidCount,
+      };
+    }
+
+    return {
+      loanId: targetLoanId,
+      period: `${year}-${String(cancelTargetMonth).padStart(2, '0')}`,
+    };
+  };
+
+  const handleExecuteCancelPembayaran = async () => {
+    const selectedIds = Array.from(new Set(selectedLoanIdsForCancel)).filter(Boolean);
+    if (selectedIds.length === 0) {
+      setCancelErrorMessage('Pilih minimal satu akad pinjaman yang memiliki angsuran lunas.');
+      return;
+    }
+
+    const allRowsByLoanId = new Map<string, LoanMatrixMember>();
+    for (const row of data?.members || []) {
+      const lid = row.loanId || row.id || Object.values(row.months || {}).find((m) => m?.loanId)?.loanId;
+      if (lid) allRowsByLoanId.set(lid, row);
+    }
+
+    const items = selectedIds.map((lid) => {
+      const row = allRowsByLoanId.get(lid);
+      if (!row) {
+        return {
+          loanId: lid,
+          period: `${year}-${String(cancelTargetMonth).padStart(2, '0')}`,
+        };
+      }
+      return resolveCancelTargetForRow(row, lid);
+    });
+
+    setIsCancellingBatch(true);
+    setCancelErrorMessage(null);
+    setInlineErrorMessage(null);
+    setInlineSuccessMessage(null);
+
+    try {
+      const res = await batchCancelLoanPayments({
+        items,
+        auditMode: cancelAuditMode,
+        recordCashFlow: !cancelAuditMode,
+      });
+
+      const summary = {
+        cancelledCount: Number(res.cancelledCount || items.length),
+        totalCancelledAmount: Number(res.totalCancelledAmount || res.reversedAmount || 0),
+        auditMode: Boolean(res.auditMode ?? cancelAuditMode),
+      };
+      setCancelBatchSummary(summary);
+      setSelectedLoanIdsForCancel([]);
+
+      const successMsg = `Cancel Pembayaran berhasil untuk ${summary.cancelledCount} entri (Rp ${summary.totalCancelledAmount.toLocaleString('id-ID')})${summary.auditMode ? ' [Mode Audit]' : ''}.`;
+      if (feedback?.showToast) {
+        feedback.showToast(successMsg, 'success');
+      } else {
+        setInlineSuccessMessage(successMsg);
+      }
+
+      await fetchLoanMatrixData(year, setLoading, setData, {
+        ...matrixFetchOptions,
+        forceServer: true,
+      });
+    } catch (err: any) {
+      const status = err instanceof ApiError ? err.status : err?.status;
+      const rawMessage =
+        err?.message || 'Gagal memproses Cancel Pembayaran angsuran.';
+      const isConflict =
+        status === 409 ||
+        String(rawMessage).includes('409') ||
+        String(rawMessage).toLowerCase().includes('konflik') ||
+        String(rawMessage).toLowerCase().includes('pinjaman aktif jenis');
+      const finalMsg = isConflict
+        ? rawMessage.includes('409')
+          ? rawMessage
+          : `409 Conflict: ${rawMessage}`
+        : rawMessage;
+      setCancelErrorMessage(finalMsg);
+      if (feedback?.showToast) {
+        feedback.showToast(finalMsg, 'error');
+      }
+    } finally {
+      setIsCancellingBatch(false);
+    }
+  };
+
+  const handleManualRefreshMatrix = async () => {
+    setInlineErrorMessage(null);
+    await invalidateMasterCache('active_loans');
+    await fetchLoanMatrixData(year, setLoading, setData, {
+      ...matrixFetchOptions,
+      forceServer: true,
+    });
   };
 
   // Unique members count for accurate pagination display
@@ -1031,7 +1242,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
   // Reset page when search or filter changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, statusFilter, selectedSatker]);
+  }, [search, statusFilter, selectedSatker, loanTypeFilter]);
 
   const totalFiltered = filteredMembers.length;
   const totalPages = Math.ceil(totalFiltered / itemsPerPage);
@@ -1347,6 +1558,22 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
               </option>
             )}
           </select>
+          {availableLoanTypes.length > 0 && (
+            <select
+              data-testid="loan-type-filter-select"
+              aria-label="Filter Jenis Pinjaman"
+              value={loanTypeFilter}
+              onChange={(e) => setLoanTypeFilter(e.target.value)}
+              className="border border-slate-300 rounded-lg py-2 px-3 bg-slate-50 text-sm font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
+            >
+              <option value="ALL">Semua Jenis Pinjaman</option>
+              {availableLoanTypes.map((lt) => (
+                <option key={lt.code} value={lt.code}>
+                  {lt.name} ({lt.code})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -1377,6 +1604,21 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
             )}
           </button>
 
+          <button
+            type="button"
+            onClick={() => openCancelPembayaranModal()}
+            disabled={isProcessingBulk || isBulkChecking || isCancellingBatch}
+            title="Cancel Pembayaran angsuran untuk satu atau beberapa pinjaman terpilih"
+            className="flex items-center gap-2 px-3.5 py-2 bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 rounded-lg font-semibold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+            data-testid="open-cancel-pembayaran-modal-btn"
+          >
+            <RotateCcw className="w-4 h-4 text-rose-600" />
+            <span>
+              Cancel Pembayaran
+              {selectedLoanIdsForCancel.length > 0 ? ` (${selectedLoanIdsForCancel.length})` : ''}
+            </span>
+          </button>
+
           <button 
             onClick={handleExportExcel}
             className="flex items-center gap-2 px-4 py-2 bg-slate-700 hover:bg-slate-800 text-white rounded-lg transition-colors shadow-xs"
@@ -1384,6 +1626,18 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           >
             <Download className="w-4 h-4" />
             Export Excel
+          </button>
+
+          <button
+            type="button"
+            onClick={handleManualRefreshMatrix}
+            disabled={loading}
+            title="Muat ulang data pinjaman aktif terbaru dari server"
+            className="flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-lg text-sm font-medium transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+            data-testid="refresh-loan-matrix-btn"
+          >
+            <RotateCcw className={`w-4 h-4 text-slate-600 ${loading ? 'animate-spin' : ''}`} />
+            <span className="hidden xl:inline">Refresh</span>
           </button>
 
           <a
@@ -1441,6 +1695,48 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           <span className="text-slate-600">Di Luar Masa Tenor</span>
         </div>
       </div>
+
+      {/* Inline React Feedback Banners (Pengganti alert/confirm native) */}
+      {inlineErrorMessage && (
+        <div
+          data-testid="loan-matrix-inline-error"
+          role="alert"
+          className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-rose-800 shadow-xs"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="font-medium">{inlineErrorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInlineErrorMessage(null)}
+            className="p-1 text-rose-500 hover:text-rose-700 rounded-lg hover:bg-rose-100 transition-colors cursor-pointer"
+            aria-label="Tutup pesan error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {inlineSuccessMessage && (
+        <div
+          data-testid="loan-matrix-inline-success"
+          className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-800 shadow-xs"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-medium">{inlineSuccessMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInlineSuccessMessage(null)}
+            className="p-1 text-emerald-500 hover:text-emerald-700 rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+            aria-label="Tutup pesan sukses"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Active Trace-Back Panel or Plain URL Query Filter Banner */}
       {urlTraceRef ? (
@@ -1619,6 +1915,23 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                     firstInstallmentLabel,
                   } = getRowComplianceInfo(row, year);
 
+                  const rowLoanTypeCode = String(row.loanTypeCode || row.loan_types?.code || '')
+                    .trim()
+                    .toUpperCase();
+                  const paidInstallmentsForRow = getRowPaidInstallmentsCount(row);
+                  const hasPaidInstallments =
+                    paidInstallmentsForRow > 0 || Number(row.totalPaidAllTime || 0) > 0;
+                  const isSelectedForCancel = Boolean(
+                    targetLoanId && selectedLoanIdsForCancel.includes(targetLoanId)
+                  );
+                  const rowRemainingPrincipal =
+                    row.remainingPrincipalAllTime !== undefined &&
+                    row.remainingPrincipalAllTime !== null
+                      ? Math.max(0, Number(row.remainingPrincipalAllTime))
+                      : row.principalAmount !== undefined
+                        ? Math.max(0, Number(row.principalAmount || 0) - Number(row.totalPaidAllTime || 0))
+                        : null;
+
                   return (
                     <tr
                       key={rowKey}
@@ -1631,8 +1944,28 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                           isUrlMatchedRow ? 'bg-indigo-50' : 'bg-white group-hover:bg-slate-50'
                         }`}
                       >
-                        <div className="font-semibold text-slate-800 truncate" title={row.anggota?.nama || row.nama}>
-                          {row.anggota?.nama || row.nama}
+                        <div className="flex items-start gap-2">
+                          {targetLoanId && (
+                            <input
+                              type="checkbox"
+                              checked={isSelectedForCancel}
+                              disabled={!hasPaidInstallments || isCancellingBatch}
+                              onChange={() => toggleSelectLoanForCancel(targetLoanId)}
+                              data-testid={`select-loan-cancel-${targetLoanId}`}
+                              aria-label={`Pilih ${row.anggota?.nama || row.nama} untuk Cancel Pembayaran`}
+                              title={
+                                hasPaidInstallments
+                                  ? 'Pilih untuk Cancel Pembayaran massal'
+                                  : 'Belum ada angsuran lunas untuk dibatalkan'
+                              }
+                              className="mt-1 h-3.5 w-3.5 rounded border-slate-300 text-rose-600 accent-rose-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-slate-800 truncate" title={row.anggota?.nama || row.nama}>
+                              {row.anggota?.nama || row.nama}
+                            </div>
+                          </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-500 mt-0.5">
                           <span>NRP: {row.anggota?.nrp || row.nrp}</span>
@@ -1674,6 +2007,19 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/80">
                             {row.loanTypeName || row.loan_types?.name || 'Pinjaman Reguler'}
                           </span>
+                          {rowLoanTypeCode && (
+                            <span
+                              data-testid={`loan-type-code-badge-${targetLoanId || rowKey}`}
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                                rowLoanTypeCode === 'PEMBIAYAAN_BARANG' || rowLoanTypeCode === 'GOODS_MARKUP'
+                                  ? 'bg-violet-50 text-violet-700 border-violet-200'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                              title={`Kode Jenis Pinjaman: ${rowLoanTypeCode}`}
+                            >
+                              {rowLoanTypeCode}
+                            </span>
+                          )}
                           {rowLoanNumber && (() => {
                             const contractLoadingKey = `contract-${targetLoanId || rowLoanNumber || rowNrp}`;
                             const isLoadingContract = loadingJournalKey === contractLoadingKey;
@@ -1715,10 +2061,21 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                               Rp {Number(row.totalPaidAllTime || 0).toLocaleString('id-ID')}
                             </span>
                           </div>
+                          {rowRemainingPrincipal !== null && (
+                            <div className="flex items-center justify-between text-[11px] gap-2">
+                              <span className="text-slate-500">Sisa Pokok:</span>
+                              <span
+                                data-testid={`row-remaining-principal-${targetLoanId || rowKey}`}
+                                className="font-semibold text-slate-700 font-mono"
+                              >
+                                Rp {rowRemainingPrincipal.toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                          )}
                           <div className="flex items-center justify-between text-[11px] gap-2">
                             <span className="text-slate-500">Angsuran Lunas:</span>
                             {(() => {
-                              const paidInstallments = getRowPaidInstallmentsCount(row);
+                              const paidInstallments = paidInstallmentsForRow;
                               return (
                                 <span
                                   className={`font-bold px-1.5 py-0.5 rounded ${
@@ -1732,6 +2089,17 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                               );
                             })()}
                           </div>
+                          {!isLoanCompleted && row.nextUnpaidPeriod && (
+                            <div className="flex items-center justify-between text-[11px] gap-2">
+                              <span className="text-slate-500">Periode FIFO:</span>
+                              <span
+                                data-testid={`row-next-unpaid-${targetLoanId || rowKey}`}
+                                className="font-mono font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-1.5 py-0.5 rounded"
+                              >
+                                {row.nextUnpaidPeriod}
+                              </span>
+                            </div>
+                          )}
                           <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
                             <div
                               className="h-full bg-emerald-500 rounded-full transition-all duration-300"
@@ -1954,14 +2322,27 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                       </td>
                       <td className="px-4 py-3 sticky right-0 bg-white group-hover:bg-slate-50 z-10 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.1)] text-center">
                         {targetLoanId ? (
-                          <button 
-                            onClick={() => setSelectedLoan({ loanId: targetLoanId, nrp: row.anggota?.nrp || row.nrp, nama: row.anggota?.nama || row.nama })}
-                            className="inline-flex p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
-                            title="Lihat Buku Bantu Angsuran"
-                            data-testid={`view-ledger-${targetLoanId}`}
-                          >
-                            <Eye className="w-5 h-5" />
-                          </button>
+                          <div className="inline-flex items-center justify-center gap-1">
+                            <button 
+                              onClick={() => setSelectedLoan({ loanId: targetLoanId, nrp: row.anggota?.nrp || row.nrp, nama: row.anggota?.nama || row.nama })}
+                              className="inline-flex p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                              title="Lihat Buku Bantu Angsuran"
+                              data-testid={`view-ledger-${targetLoanId}`}
+                            >
+                              <Eye className="w-5 h-5" />
+                            </button>
+                            {hasPaidInstallments && (
+                              <button
+                                type="button"
+                                onClick={() => openCancelPembayaranModal(targetLoanId)}
+                                className="inline-flex p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                title="Cancel Pembayaran Angsuran"
+                                data-testid={`cancel-pembayaran-row-btn-${targetLoanId}`}
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-slate-300">-</span>
                         )}
@@ -2041,6 +2422,317 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           setJournalContractLabel('');
         }}
       />
+
+      {/* Modal React Khusus: Cancel Pembayaran Angsuran (Batch / Satuan Mesin 1) */}
+      {showCancelModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          data-testid="cancel-pembayaran-modal"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[90vh] overflow-hidden flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-rose-50/70">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shadow-xs">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Cancel Pembayaran Angsuran
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    Pembatalan pembayaran angsuran Mesin 1 (satuan atau batch multi-anggota)
+                  </p>
+                </div>
+              </div>
+              {!isCancellingBatch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCancelModal(false);
+                    setCancelErrorMessage(null);
+                    setCancelBatchSummary(null);
+                  }}
+                  data-testid="close-cancel-pembayaran-modal-btn"
+                  className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-rose-100/60 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto text-xs">
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-1 leading-relaxed">
+                  <p className="font-semibold">Penjelasan Aksi Cancel Pembayaran:</p>
+                  <p>
+                    Tindakan ini melakukan <strong>Cancel Pembayaran</strong> dengan mengembalikan
+                    entri <code>payment_history_json</code> terakhir atau target periode yang dipilih
+                    menjadi belum lunas serta mengurangi nominal kas konsolidasi terkait.
+                  </p>
+                  <p className="text-[11px] text-amber-800">
+                    Catatan: Sistem menolak pembatalan (409 Conflict) apabila akad berstatus lunas
+                    memiliki pinjaman pengganti aktif dengan jenis yang sama.
+                  </p>
+                </div>
+              </div>
+
+              {cancelErrorMessage && (
+                <div
+                  data-testid="cancel-pembayaran-error"
+                  role="alert"
+                  className="bg-rose-50 border border-rose-300 rounded-xl p-3 text-rose-800 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="flex-1 font-medium">{cancelErrorMessage}</div>
+                </div>
+              )}
+
+              {cancelBatchSummary ? (
+                <div className="py-3 text-center space-y-4" data-testid="cancel-pembayaran-result">
+                  <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
+                    <CheckCircle2 className="w-7 h-7" />
+                  </div>
+                  <div>
+                    <h4 className="text-base font-bold text-slate-900">
+                      Cancel Pembayaran Berhasil Diproses
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-1">
+                      {cancelBatchSummary.cancelledCount} entri pembayaran dikembalikan ke status belum lunas
+                      {cancelBatchSummary.auditMode
+                        ? ' (Mode Audit tanpa mutasi kas).'
+                        : ` dengan penyesuaian kas sebesar Rp ${cancelBatchSummary.totalCancelledAmount.toLocaleString('id-ID')}.`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCancelModal(false);
+                      setCancelBatchSummary(null);
+                    }}
+                    data-testid="finish-cancel-pembayaran-btn"
+                    className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-xl transition-colors cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Target Mode & Audit Mode */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-slate-700">
+                        Target Pembatalan
+                      </label>
+                      <select
+                        value={cancelMode}
+                        onChange={(e) => setCancelMode(e.target.value as 'latest' | 'period')}
+                        data-testid="cancel-mode-select"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-medium"
+                      >
+                        <option value="latest">Entri Terakhir / LIFO per Akad</option>
+                        <option value="period">Target Bulan Tertentu ({year})</option>
+                      </select>
+                    </div>
+
+                    {cancelMode === 'period' && (
+                      <div className="space-y-1.5">
+                        <label className="block font-semibold text-slate-700">
+                          Pilih Bulan Periode ({year})
+                        </label>
+                        <select
+                          value={cancelTargetMonth}
+                          onChange={(e) => setCancelTargetMonth(Number(e.target.value))}
+                          data-testid="cancel-target-month-select"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-medium"
+                        >
+                          {FULL_MONTH_NAMES.map((mName, idx) => (
+                            <option key={mName} value={idx + 1}>
+                              {mName} {year}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Daftar Pilihan Akad Pinjaman */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-700">
+                        Akad Pinjaman Terpilih ({selectedLoanIdsForCancel.length} akad)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedLoanIdsForCancel(
+                              eligibleCancelRows
+                                .slice(0, 20)
+                                .map(
+                                  (r) =>
+                                    r.loanId ||
+                                    r.id ||
+                                    Object.values(r.months || {}).find((m) => m?.loanId)?.loanId ||
+                                    ''
+                                )
+                                .filter(Boolean)
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold cursor-pointer"
+                        >
+                          Pilih Maks 20 Lunas
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedLoanIdsForCancel([])}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium cursor-pointer"
+                        >
+                          Kosongkan
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedLoanIdsForCancel.length > 20 && (
+                      <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">
+                        Terpilih {selectedLoanIdsForCancel.length} akad. Disarankan maksimal ~20 akad per batch Cancel Pembayaran.
+                      </div>
+                    )}
+
+                    <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-slate-50/40">
+                      {eligibleCancelRows.length === 0 ? (
+                        <div className="p-4 text-center text-slate-500">
+                          Tidak ada akad pinjaman dengan angsuran lunas pada tampilan saat ini.
+                        </div>
+                      ) : (
+                        eligibleCancelRows.map((row) => {
+                          const lid =
+                            row.loanId ||
+                            row.id ||
+                            Object.values(row.months || {}).find((m) => m?.loanId)?.loanId ||
+                            '';
+                          if (!lid) return null;
+                          const checked = selectedLoanIdsForCancel.includes(lid);
+                          const typeCode = String(
+                            row.loanTypeCode || row.loan_types?.code || 'REGULER'
+                          )
+                            .trim()
+                            .toUpperCase();
+                          return (
+                            <label
+                              key={lid}
+                              className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-white cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSelectLoanForCancel(lid)}
+                                  className="h-4 w-4 rounded border-slate-300 text-rose-600 accent-rose-600"
+                                />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-800 truncate">
+                                    {row.anggota?.nama || row.nama}{' '}
+                                    <span className="font-mono text-slate-500 font-normal">
+                                      ({row.anggota?.nrp || row.nrp})
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                                    <span className="font-mono text-indigo-700">
+                                      {row.loanNumber || row.loan_number || lid}
+                                    </span>
+                                    <span>•</span>
+                                    <span className="font-mono">{typeCode}</span>
+                                    <span>•</span>
+                                    <span>
+                                      {getRowPaidInstallmentsCount(row)} /{' '}
+                                      {row.totalInstallmentsCount || row.tenor || 0} Bln
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="font-mono font-semibold text-emerald-700 whitespace-nowrap">
+                                Rp {Number(row.totalPaidAllTime || 0).toLocaleString('id-ID')}
+                              </span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Mode Audit & Alasan */}
+                  <div className="space-y-3">
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cancelAuditMode}
+                        onChange={(e) => setCancelAuditMode(e.target.checked)}
+                        data-testid="cancel-audit-mode-checkbox"
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 accent-amber-600"
+                      />
+                      <div className="text-xs">
+                        <div className="font-semibold text-slate-900">
+                          Mode Audit / Histori Saja (Tanpa Kurangi Kas Brankas)
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Aktifkan bila pembayaran awal dicatat tanpa mutasi arus kas atau hanya mengoreksi riwayat angsuran.
+                        </p>
+                      </div>
+                    </label>
+
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Catatan / Alasan Cancel Pembayaran (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                        placeholder="Contoh: Koreksi pemotongan gaji / salah input periode..."
+                        data-testid="cancel-pembayaran-reason-input"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCancelModal(false);
+                        setCancelErrorMessage(null);
+                      }}
+                      className="px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExecuteCancelPembayaran}
+                      disabled={isCancellingBatch || selectedLoanIdsForCancel.length === 0}
+                      data-testid="confirm-cancel-pembayaran-btn"
+                      className="px-5 py-2 text-sm font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {isCancellingBatch ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Memproses Cancel Pembayaran...</span>
+                        </>
+                      ) : (
+                        <>
+                          <RotateCcw className="w-4 h-4" />
+                          <span>Proses Cancel Pembayaran ({selectedLoanIdsForCancel.length})</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Dialog Konfirmasi & Progress Pelunasan Massal s/d Bulan Tertentu */}
       {showCheckAllConfirmModal && (
