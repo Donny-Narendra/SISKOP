@@ -1131,4 +1131,114 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
 
     expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
   });
+
+  it('computes Engine 1 loan dues from first_due_period, monthly_installment, and next_unpaid_period even when loan_schedules is empty', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+    resetTables({
+      system_settings: [
+        { setting_key: 'initial_savings_effective_date', setting_value: '2026-10-01' },
+        { setting_key: 'initial_loans_effective_date', setting_value: '2026-10-01' },
+      ],
+      loans: [
+        {
+          id: 'loan-e1-reg',
+          member_id: 'mem-1',
+          loan_number: 'LN-E1-REG',
+          loan_type_code: 'REGULER',
+          loan_type_name: 'Pinjaman Reguler',
+          principal_amount: 6000000,
+          agreed_tenor_months: 12,
+          first_due_period: '2026-10',
+          monthly_installment: 500000,
+          last_installment_amount: 500000,
+          paid_terms_count: 0,
+          paid_principal: 0,
+          remaining_principal: 6000000,
+          next_unpaid_period: '2026-10',
+          status: 'active',
+          payment_history_json: '[]',
+        },
+        {
+          id: 'loan-e1-khs',
+          member_id: 'mem-1',
+          loan_number: 'LN-E1-KHS',
+          loan_type_code: 'KHUSUS',
+          loan_type_name: 'Pinjaman Khusus',
+          principal_amount: 1500000,
+          agreed_tenor_months: 5,
+          first_due_period: '2026-10',
+          monthly_installment: 300000,
+          last_installment_amount: 300000,
+          paid_terms_count: 1,
+          paid_principal: 300000,
+          remaining_principal: 1200000,
+          next_unpaid_period: '2026-11',
+          status: 'active',
+          payment_history_json: JSON.stringify([
+            {
+              ref: 'KW-OLD-1',
+              date: '2026-10-25',
+              period: '2026-10',
+              kind: 'REGULAR',
+              from_term: 1,
+              to_term: 1,
+              amount: 300000,
+            },
+          ]),
+        },
+      ],
+      loan_schedules: [],
+      loan_repayments: [],
+    });
+
+    const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
+
+    // Must not perform N+1 GET /api/loans/:id calls when Engine 1 fields are present
+    const loanDetailCalls = vi
+      .mocked(apiFetch)
+      .mock.calls.filter(([url]) => String(url).startsWith('/api/loans/loan-e1-'));
+    expect(loanDetailCalls).toHaveLength(0);
+
+    const regLoanItem = summary.items.find((i) => i.loanId === 'loan-e1-reg');
+    expect(regLoanItem).toBeDefined();
+    expect(regLoanItem!.loanTypeCode).toBe('REGULER');
+    expect(regLoanItem!.arrearsAmount).toBe(500000);
+    expect(regLoanItem!.currentMonthAmount).toBe(500000);
+    expect(regLoanItem!.totalDue).toBe(1000000);
+    expect(regLoanItem!.unpaidMonths.map((m) => m.scheduleId)).toEqual([
+      'virt:loan-e1-reg:1',
+      'virt:loan-e1-reg:2',
+    ]);
+
+    const khsLoanItem = summary.items.find((i) => i.loanId === 'loan-e1-khs');
+    expect(khsLoanItem).toBeDefined();
+    expect(khsLoanItem!.loanTypeCode).toBe('KHUSUS');
+    expect(khsLoanItem!.arrearsAmount).toBe(0);
+    expect(khsLoanItem!.currentMonthAmount).toBe(300000);
+    expect(khsLoanItem!.totalDue).toBe(300000);
+    expect(khsLoanItem!.unpaidMonths.map((m) => m.scheduleId)).toEqual(['virt:loan-e1-khs:2']);
+
+    await processMemberPayment({
+      member: summary.member,
+      items: [{ item: khsLoanItem!, payAmount: 300000 }],
+      paymentMethod: 'potong_gaji',
+      cashierId: 'cashier-1',
+      cashierName: 'Siti Kasir',
+      selectedYear: 2026,
+      selectedMonth: 11,
+    });
+
+    expect(loanRepaymentCalls).toHaveLength(1);
+    expect(loanRepaymentCalls[0]).toMatchObject({
+      action: 'pay',
+      loan_id: 'loan-e1-khs',
+      schedule_id: 'virt:loan-e1-khs:2',
+      term_number: 2,
+      period: '2026-11',
+      amount_paid: 300000,
+      payment_method: 'potong_gaji',
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith('active_loans');
+  });
 });

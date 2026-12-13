@@ -18,8 +18,13 @@ import {
   bulkAutoReconcileAllLoans,
   bulkAutoReconcileLoans,
   bulkAutoReconcileLoansUpToImportedBalance,
+  batchPayLoansFifo,
+  batchCancelLoanPayments,
+  cancelLoanSchedulePayment,
 } from './loanMatrixService';
 import { apiFetch } from '../lib/apiClient';
+import { loanService } from './loanService';
+import * as masterSyncCache from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -2149,5 +2154,316 @@ describe('loanMatrixService - Sinkronisasi Realisasi Angsuran antara getLoanMatr
     expect(matrix.members[0].nomor_referensi).toBe('REF-83010313');
     expect(matrix.members[0].isLoanActive).toBe(true);
     expect(matrix.members[0].status).toBe('active');
+  });
+});
+
+describe('loanMatrixService - Engine 1 Fast Path, Virtual Schedule, Batch FIFO & Cancel Pembayaran', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-15T12:00:00.000Z'));
+    await masterSyncCache.clearAllMasterSyncCache();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('uses getSyncedActiveLoans + generateVirtualLoanSchedule fast path for 200-month and parallel loans without calling /api/loans/matrix', async () => {
+    const syncSpy = vi.spyOn(loanService, 'getSyncedActiveLoans').mockResolvedValueOnce([
+      {
+        id: 'loan-e1-200',
+        loan_number: 'LN-200M-01',
+        member_id: 'mem-1',
+        principal_amount: 20000000,
+        amount: 20000000,
+        tenor: 200,
+        agreed_tenor_months: 200,
+        first_due_period: '2026-01',
+        monthly_installment: 100000,
+        last_installment_amount: 100000,
+        monthly_target: 100000,
+        paid_terms_count: 2,
+        paid_principal: 200000,
+        remaining_principal: 19800000,
+        sisa_pinjaman: 19800000,
+        next_unpaid_period: '2026-03',
+        status: 'active',
+        disbursed_at: '2025-12-15',
+        created_at: '2025-12-15',
+        notes: 'Pinjaman Jangka Panjang 200 Bulan',
+        loan_type_id: 'lt-reg',
+        loan_type_code: 'REGULER',
+        loan_type_name: 'Pinjaman Reguler',
+        payment_history_json: JSON.stringify([
+          {
+            ref: 'B1-JAN',
+            date: '2026-01-25',
+            period: '2026-01',
+            kind: 'REGULAR',
+            from_term: 1,
+            to_term: 2,
+            amount: 200000,
+          },
+        ]),
+        anggota: {
+          id: 'mem-1',
+          nrp: '87010001',
+          nama: 'Serma Teguh',
+          satker: 'POLRES',
+          membership_status: 'ACTIVE',
+        },
+        loan_types: { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler' },
+      } as any,
+      {
+        id: 'loan-e1-khs',
+        loan_number: 'LN-KHS-02',
+        member_id: 'mem-1',
+        principal_amount: 6000000,
+        amount: 6000000,
+        tenor: 6,
+        agreed_tenor_months: 6,
+        first_due_period: '2026-05',
+        monthly_installment: 1000000,
+        last_installment_amount: 1000000,
+        monthly_target: 1000000,
+        paid_terms_count: 1,
+        paid_principal: 1000000,
+        remaining_principal: 5000000,
+        sisa_pinjaman: 5000000,
+        next_unpaid_period: '2026-06',
+        status: 'active',
+        disbursed_at: '2026-04-10',
+        created_at: '2026-04-10',
+        notes: 'Pinjaman Khusus Paralel',
+        loan_type_id: 'lt-khs',
+        loan_type_code: 'KHUSUS',
+        loan_type_name: 'Pinjaman Khusus',
+        payment_history_json: JSON.stringify([
+          {
+            ref: 'KHS-MAY',
+            date: '2026-05-25',
+            period: '2026-05',
+            kind: 'REGULAR',
+            from_term: 1,
+            to_term: 1,
+            amount: 1000000,
+          },
+        ]),
+        anggota: {
+          id: 'mem-1',
+          nrp: '87010001',
+          nama: 'Serma Teguh',
+          satker: 'POLRES',
+          membership_status: 'ACTIVE',
+        },
+        loan_types: { id: 'lt-khs', code: 'KHUSUS', name: 'Pinjaman Khusus' },
+      } as any,
+    ]);
+
+    const matrix = await getLoanMatrix(2026);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(matrix.members).toHaveLength(2);
+
+    const row200 = matrix.members.find((m) => m.loanId === 'loan-e1-200')!;
+    expect(row200.totalInstallmentsCount).toBe(200);
+    expect(row200.paidInstallmentsCount).toBe(2);
+    expect(row200.remainingPrincipalAllTime).toBe(19800000);
+    expect(row200.months[1].status).toBe('PAID');
+    expect(row200.months[2].status).toBe('PAID');
+    expect(row200.months[3].status).toBe('UNPAID');
+    expect(row200.months[7].status).toBe('PROJECTED');
+
+    const rowKhs = matrix.members.find((m) => m.loanId === 'loan-e1-khs')!;
+    expect(rowKhs.loanTypeName).toBe('Pinjaman Khusus');
+    expect(rowKhs.totalLoans).toBe(2);
+    expect(rowKhs.months[5].status).toBe('PAID');
+    expect(rowKhs.months[6].status).toBe('UNPAID');
+  });
+
+  it('falls back cleanly to GET /api/loans/matrix when getSyncedActiveLoans fails or returns empty', async () => {
+    vi.spyOn(loanService, 'getSyncedActiveLoans').mockRejectedValueOnce(
+      new Error('IDB unavailable')
+    );
+    vi.mocked(apiFetch).mockResolvedValueOnce(
+      buildMatrixPayload({
+        year: 2026,
+        loans: [
+          {
+            id: 'loan-srv-1',
+            loan_number: 'LN-SRV-01',
+            principal_amount: 1200000,
+            tenor: 12,
+            monthly_target: 100000,
+            status: 'active',
+            member: { id: 'm-srv', nrp: '111222', nama: 'Server Fallback' },
+          },
+        ],
+        schedules: [
+          {
+            id: 'virt:loan-srv-1:1',
+            loan_id: 'loan-srv-1',
+            period_number: 1,
+            due_date: '2026-06-30',
+            target_amount: 100000,
+            paid_amount: 100000,
+            status: 'paid',
+          },
+        ],
+      })
+    );
+
+    const summary = await getLoanMatrix(2026);
+    expect(apiFetch).toHaveBeenCalledWith('/api/loans/matrix?year=2026', { method: 'GET' });
+    expect(summary.members).toHaveLength(1);
+    expect(summary.members[0].loanId).toBe('loan-srv-1');
+  });
+
+  it('batchPayLoansFifo sends batch_fifo payload and invalidates active_loans cache', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      action: 'batch_fifo',
+      totalLoans: 2,
+      totalSuccess: 2,
+      totalFailed: 0,
+      totalInstallmentsPaid: 3,
+      totalAmountCollected: 1500000,
+      cutoffDate: '2026-06-30',
+      auditMode: false,
+      cashFlowRefs: ['CF-BATCH-1'],
+      errors: [],
+    });
+
+    const result = await batchPayLoansFifo({
+      loanIds: ['loan-1', 'loan-2'],
+      year: 2026,
+      month: 6,
+      paymentMethod: 'POTONG_GAJI',
+      batchRef: 'BATCH-202606',
+      recordCashFlow: true,
+    });
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/loans/repayments', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'batch_fifo',
+        loan_ids: ['loan-1', 'loan-2'],
+        year: 2026,
+        month: 6,
+        payment_method: 'POTONG_GAJI',
+        batch_ref: 'BATCH-202606',
+        record_cash_flow: true,
+      }),
+    });
+    expect(result.totalInstallmentsPaid).toBe(3);
+    expect(result.totalAmountCollected).toBe(1500000);
+    expect(invalidateSpy).toHaveBeenCalledWith('active_loans');
+  });
+
+  it('cancel_pembayaran (toggleLoanSchedulePaid, cancelLoanSchedulePayment, batchCancelLoanPayments, uncheckAllLoanSchedules) uses cancel_pembayaran terminology only and invalidates active_loans', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({ success: true }) // toggleLoanSchedulePaid(virt:loan-e1:2, false)
+      .mockResolvedValueOnce({
+        success: true,
+        action: 'cancel_pembayaran',
+        cancelledCount: 1,
+        reversedAmount: 500000,
+        totalCancelledAmount: 500000,
+        auditMode: false,
+      }) // cancelLoanSchedulePayment
+      .mockResolvedValueOnce({
+        success: true,
+        action: 'cancel_pembayaran',
+        cancelledCount: 2,
+        reversedAmount: 1000000,
+        totalCancelledAmount: 1000000,
+        auditMode: true,
+      }) // batchCancelLoanPayments
+      .mockResolvedValueOnce({
+        loan: {
+          id: 'loan-virt-uncheck',
+          principal_amount: 1000000,
+          agreed_tenor_months: 2,
+          first_due_period: '2026-01',
+          status: 'active',
+        },
+        schedules: [
+          {
+            id: 'virt:loan-virt-uncheck:1',
+            loan_id: 'loan-virt-uncheck',
+            period_number: 1,
+            paid_amount: 500000,
+            status: 'paid',
+          },
+        ],
+      }) // uncheckAllLoanSchedules detail
+      .mockResolvedValueOnce({ success: true }); // uncheckAllLoanSchedules cancel_pembayaran
+
+    await toggleLoanSchedulePaid('virt:loan-e1:2', false, {
+      recordCashFlow: true,
+      auditMode: false,
+    });
+
+    await cancelLoanSchedulePayment({
+      scheduleId: 'virt:loan-e1:3',
+      recordCashFlow: true,
+    });
+
+    await batchCancelLoanPayments({
+      items: [
+        { loanId: 'loan-e1', termNumber: 1 },
+        { loanId: 'loan-e2', termNumber: 2 },
+      ],
+      auditMode: true,
+      recordCashFlow: false,
+    });
+
+    await uncheckAllLoanSchedules('loan-virt-uncheck');
+
+    const postBodies = vi
+      .mocked(apiFetch)
+      .mock.calls.filter(([, init]) => init?.method === 'POST')
+      .map(([, init]) => JSON.parse(String(init?.body ?? '{}')));
+
+    expect(postBodies).toHaveLength(4);
+    expect(postBodies[0]).toMatchObject({
+      action: 'cancel_pembayaran',
+      schedule_id: 'virt:loan-e1:2',
+      loan_id: 'loan-e1',
+      term_number: 2,
+      record_cash_flow: true,
+      audit_mode: false,
+    });
+    expect(postBodies[1]).toMatchObject({
+      action: 'cancel_pembayaran',
+      schedule_id: 'virt:loan-e1:3',
+      loan_id: 'loan-e1',
+      term_number: 3,
+      record_cash_flow: true,
+    });
+    expect(postBodies[2]).toMatchObject({
+      action: 'cancel_pembayaran',
+      items: [
+        { loan_id: 'loan-e1', term_number: 1 },
+        { loan_id: 'loan-e2', term_number: 2 },
+      ],
+      audit_mode: true,
+      record_cash_flow: false,
+    });
+    expect(postBodies[3]).toMatchObject({
+      action: 'cancel_pembayaran',
+      schedule_id: 'virt:loan-virt-uncheck:1',
+      loan_id: 'loan-virt-uncheck',
+      term_number: 1,
+    });
+    for (const body of postBodies) {
+      expect(JSON.stringify(body)).not.toMatch(/gagal\s*debet/i);
+    }
+    expect(invalidateSpy).toHaveBeenCalledTimes(4);
+    expect(invalidateSpy).toHaveBeenCalledWith('active_loans');
   });
 });

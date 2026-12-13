@@ -11,9 +11,18 @@ import {
   calculateGoodsMarkupScheduleSplit,
   calculateRepaymentPortions,
   rebalanceGoodsMarkupSchedulePortions,
+  getSyncedActiveLoans,
+  getRealtimeMemberLoans,
+  cancelLoanPayment,
+  batchFifoLoanRepayments,
+  revertPendingLoan,
+  getPrunableLoanSummaryYears,
+  pruneArchivedLoanSummaries,
+  buildVirtualSchedulesForLoanRow,
 } from './loanService';
 import { apiFetch } from '../lib/apiClient';
 import { clearTierCache } from './savingsRateService';
+import * as masterSyncCache from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -1148,6 +1157,254 @@ describe('loanService', () => {
       );
 
       spyThp.mockRestore();
+    });
+  });
+
+  describe('Engine 1 Active Loans Sync, Realtime Lookup, Virtual Schedules & Cache Invalidation', () => {
+    beforeEach(async () => {
+      vi.clearAllMocks();
+      await masterSyncCache.clearAllMasterSyncCache();
+    });
+
+    it('getSyncedActiveLoans fetches /api/loans?scope=active via active_loans cache and hits cache on subsequent call', async () => {
+      const loadSpy = vi.spyOn(masterSyncCache, 'loadSyncedMasterData');
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        loans: [
+          {
+            id: 'loan-e1-sync',
+            loan_number: 'LN-E1-001',
+            member_id: 'mem-1',
+            principal_amount: 20000000,
+            agreed_tenor_months: 200,
+            first_due_period: '2026-02',
+            monthly_installment: 100000,
+            last_installment_amount: 100000,
+            paid_terms_count: 1,
+            paid_principal: 100000,
+            remaining_principal: 19900000,
+            next_unpaid_period: '2026-03',
+            status: 'active',
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'PAY-1',
+                date: '2026-02-25',
+                period: '2026-02',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 1,
+                amount: 100000,
+              },
+            ]),
+            loan_types: { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler' },
+          },
+        ],
+      });
+
+      const versions = { versions: { active_loans: 7 }, updatedAt: {} };
+      const first = await getSyncedActiveLoans({ prefetchedVersions: versions });
+      expect(loadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ tableName: 'active_loans' })
+      );
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/loans?scope=active', { method: 'GET' });
+      expect(first).toHaveLength(1);
+      expect(first[0].loan_type_code).toBe('REGULER');
+      expect(first[0].remaining_principal).toBe(19900000);
+      expect(first[0].payment_history).toHaveLength(1);
+
+      const second = await getSyncedActiveLoans({ prefetchedVersions: versions });
+      expect(second).toHaveLength(1);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      loadSpy.mockRestore();
+    });
+
+    it('getRealtimeMemberLoans always bypasses active_loans cache and calls GET /api/loans?member_id=...&realtime=1', async () => {
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          loans: [
+            {
+              id: 'loan-cached-1',
+              member_id: 'mem-rt-1',
+              principal_amount: 5000000,
+              agreed_tenor_months: 10,
+              first_due_period: '2026-01',
+              status: 'active',
+              remaining_principal: 5000000,
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          loans: [
+            {
+              id: 'loan-cached-1',
+              member_id: 'mem-rt-1',
+              principal_amount: 5000000,
+              agreed_tenor_months: 10,
+              first_due_period: '2026-01',
+              status: 'active',
+              remaining_principal: 4500000,
+              paid_terms_count: 1,
+              paid_principal: 500000,
+              payment_history_json: JSON.stringify([
+                {
+                  ref: 'RT-1',
+                  date: '2026-01-25',
+                  period: '2026-01',
+                  kind: 'REGULAR',
+                  from_term: 1,
+                  to_term: 1,
+                  amount: 500000,
+                },
+              ]),
+            },
+          ],
+        });
+
+      await getSyncedActiveLoans({
+        prefetchedVersions: { versions: { active_loans: 10 }, updatedAt: {} },
+      });
+
+      const rtLoans = await getRealtimeMemberLoans('mem-rt-1');
+      expect(apiFetch).toHaveBeenLastCalledWith(
+        '/api/loans?member_id=mem-rt-1&realtime=1',
+        { method: 'GET', cache: 'no-store' }
+      );
+      expect(rtLoans).toHaveLength(1);
+      expect(rtLoans[0].remaining_principal).toBe(4500000);
+      expect(rtLoans[0].paid_terms_count).toBe(1);
+    });
+
+    it('buildVirtualSchedulesForLoanRow generates 200 virtual schedules without physical loan_schedules', () => {
+      const schedules = buildVirtualSchedulesForLoanRow({
+        id: 'loan-200m',
+        member_id: 'mem-200',
+        principal_amount: 20000000,
+        agreed_tenor_months: 200,
+        first_due_period: '2026-01',
+        status: 'active',
+        payment_history_json: JSON.stringify([
+          {
+            ref: 'PAY-1',
+            date: '2026-01-25',
+            period: '2026-01',
+            kind: 'REGULAR',
+            from_term: 1,
+            to_term: 2,
+            amount: 200000,
+          },
+        ]),
+      });
+
+      expect(schedules).toHaveLength(200);
+      expect(schedules[0]).toMatchObject({
+        id: 'virt:loan-200m:1',
+        period_number: 1,
+        status: 'paid',
+        paid_amount: 100000,
+      });
+      expect(schedules[1]).toMatchObject({
+        id: 'virt:loan-200m:2',
+        period_number: 2,
+        status: 'paid',
+        paid_amount: 100000,
+      });
+      expect(schedules[199]).toMatchObject({
+        id: 'virt:loan-200m:200',
+        period_number: 200,
+        status: 'unpaid',
+        paid_amount: 0,
+      });
+    });
+
+    it('invalidates active_loans cache across loan mutations (createLoan, approveLoan, revertPendingLoan, pruneArchivedLoanSummaries, cancelLoanPayment, batchFifoLoanRepayments)', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({ success: true, loan: { id: 'l-new', status: 'pending' } }) // createLoan
+        .mockResolvedValueOnce({ success: true, loan: { id: 'l-new', status: 'active' } }) // approveLoan
+        .mockResolvedValueOnce({ success: true, revertedCount: 1, deletedCashFlow: 1 }) // revertPendingLoan
+        .mockResolvedValueOnce({
+          success: true,
+          action: 'batch_fifo',
+          totalLoans: 1,
+          totalSuccess: 1,
+          totalFailed: 0,
+          totalInstallmentsPaid: 1,
+          totalAmountCollected: 500000,
+          cutoffDate: '2026-11-30',
+          auditMode: false,
+          cashFlowRefs: ['BATCH-1'],
+          errors: [],
+        }) // batchFifoLoanRepayments
+        .mockResolvedValueOnce({
+          success: true,
+          action: 'cancel_pembayaran',
+          cancelledCount: 1,
+          reversedAmount: 500000,
+          totalCancelledAmount: 500000,
+          auditMode: false,
+        }) // cancelLoanPayment
+        .mockResolvedValueOnce({ years: [{ year: 2024, active_count: 0, paid_count: 3, prunable_count: 3, eligible: true }] }) // getPrunableLoanSummaryYears
+        .mockResolvedValueOnce({ success: true, year: 2024, prunedLoansCount: 3 }); // pruneArchivedLoanSummaries
+
+      await loanService.createLoan({
+        member_id: 'mem-1',
+        principal_amount: 3000000,
+        agreed_tenor_months: 6,
+      });
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+
+      await loanService.approveLoan('l-new', '2026-11-15');
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+
+      const revertRes = await revertPendingLoan({
+        loanId: 'l-new',
+        confirmationPhrase: 'KEMBALIKAN PENDING',
+      });
+      expect(revertRes.revertedCount).toBe(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/loans/revert-pending', {
+        method: 'POST',
+        body: JSON.stringify({
+          loan_id: 'l-new',
+          confirmation_phrase: 'KEMBALIKAN PENDING',
+        }),
+      });
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+
+      const batchRes = await batchFifoLoanRepayments({
+        loanIds: ['l-new'],
+        year: 2026,
+        month: 11,
+        paymentMethod: 'POTONG_GAJI',
+      });
+      expect(batchRes.totalInstallmentsPaid).toBe(1);
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+
+      const cancelRes = await cancelLoanPayment({
+        loanId: 'l-new',
+        termNumber: 1,
+        scheduleId: 'virt:l-new:1',
+      });
+      expect(cancelRes.action).toBe('cancel_pembayaran');
+      const cancelCallBody = JSON.parse(
+        String(vi.mocked(apiFetch).mock.calls[4]?.[1]?.body ?? '{}')
+      );
+      expect(cancelCallBody.action).toBe('cancel_pembayaran');
+      expect(JSON.stringify(cancelCallBody)).not.toMatch(/gagal\s*debet/i);
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+
+      const prunableYears = await getPrunableLoanSummaryYears();
+      expect(prunableYears).toHaveLength(1);
+      const pruneRes = await pruneArchivedLoanSummaries(2024);
+      expect(pruneRes.prunedLoansCount).toBe(3);
+      expect(apiFetch).toHaveBeenLastCalledWith('/api/loans/prune-summaries', {
+        method: 'POST',
+        body: JSON.stringify({ year: 2024 }),
+      });
+      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+      expect(invalidateSpy).toHaveBeenCalledTimes(6);
+
+      invalidateSpy.mockRestore();
     });
   });
 });
