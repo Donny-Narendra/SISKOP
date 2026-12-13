@@ -262,8 +262,19 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
          FROM member_deposits md
          JOIN deposit_types dt ON dt.id = md.deposit_type_id
          WHERE md.member_id = ?
-           AND (UPPER(dt.code) = 'BELANJA' OR LOWER(dt.name) LIKE '%belanja%')
-         ORDER BY CASE WHEN UPPER(dt.code) = 'BELANJA' THEN 0 ELSE 1 END
+           AND COALESCE(md.is_terminated, 0) = 0
+           AND UPPER(COALESCE(md.status, 'ACTIVE')) = 'ACTIVE'
+           AND (
+             UPPER(COALESCE(dt.usage_mode, '')) = 'KHUSUS_BELANJA_POS'
+             OR UPPER(dt.code) IN ('BELANJA', 'SB')
+             OR LOWER(dt.name) LIKE '%belanja%'
+           )
+         ORDER BY CASE
+           WHEN UPPER(COALESCE(dt.usage_mode, '')) = 'KHUSUS_BELANJA_POS' THEN 0
+           WHEN UPPER(dt.code) = 'BELANJA' THEN 1
+           WHEN UPPER(dt.code) = 'SB' THEN 2
+           ELSE 3
+         END
          LIMIT 1`
       )
         .bind(memberId)

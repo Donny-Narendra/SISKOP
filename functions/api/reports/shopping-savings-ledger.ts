@@ -1,10 +1,5 @@
 import { jsonResponse } from '../../lib/auth';
-import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
-import {
-  buildMarkFiscalMonthDirtyStmt,
-  pickEarliestDate,
-} from '../../lib/fiscalMonthlySummary';
+import { parseJsonBody } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface DepositTypeMiniRow {
@@ -78,19 +73,6 @@ interface SaleItemRow {
   qty: number;
   price: number;
   subtotal: number;
-}
-
-interface OrphanSaleRow {
-  id: string;
-  sale_number: string;
-  member_id: string;
-  paid_deposit: number;
-  cashier_id: string | null;
-  transaction_date: string | null;
-  period_year: number | null;
-  period_month: number | null;
-  created_at: string;
-  valid_cashier_id: string | null;
 }
 
 const BELANJA_TYPE_WHERE_SQL =
@@ -642,10 +624,11 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
 /**
  * POST /api/reports/shopping-savings-ledger
- * Mendukung action === 'sync_orphan_sales' untuk menyinkronkan penjualan POS (paid_deposit > 0)
- * yang belum tercatat di deposit_transactions dan memperbarui saldo rekening BELANJA.
+ * Setelah cutover Mesin 2 (`member_deposits`), `deposit_transactions` berstatus arsip read-only.
+ * `action === 'sync_orphan_sales'` dipertahankan sebagai no-op aman agar pembukaan Buku Besar
+ * Belanja tidak menyisipkan baris baru ke `deposit_transactions` atau menimpa saldo Engine 2.
  */
-export const onRequestPost: AppPagesFunction = async ({ request, env, data }) => {
+export const onRequestPost: AppPagesFunction = async ({ request, data }) => {
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
   }
@@ -657,180 +640,5 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     return jsonResponse({ error: 'Action tidak valid.' }, 400);
   }
 
-  const belanjaTypeRow = await env.DB.prepare(
-    `SELECT id, code, name
-     FROM deposit_types
-     WHERE ${BELANJA_TYPE_WHERE_SQL}
-     ORDER BY CASE
-       WHEN UPPER(code) = 'BELANJA' THEN 0
-       WHEN UPPER(code) = 'SB' THEN 1
-       ELSE 2
-     END, name ASC
-     LIMIT 1`
-  ).first<DepositTypeMiniRow>();
-
-  if (!belanjaTypeRow?.id) {
-    return jsonResponse(
-      {
-        success: true,
-        syncedCount: 0,
-        message: 'Jenis simpanan belanja belum tersedia.',
-      },
-      200
-    );
-  }
-
-  const depTypeId = belanjaTypeRow.id;
-
-  const [orphanRes, existingAccountsRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT
-         s.id,
-         s.sale_number,
-         s.member_id,
-         s.paid_deposit,
-         s.cashier_id,
-         s.transaction_date,
-         s.period_year,
-         s.period_month,
-         s.created_at,
-         u.id AS valid_cashier_id
-       FROM sales s
-       JOIN anggota a ON a.id = s.member_id
-       LEFT JOIN users u ON u.id = s.cashier_id
-       WHERE s.paid_deposit > 0
-         AND LOWER(COALESCE(s.sale_status, 'completed')) IN ('completed', 'success')
-         AND s.member_id IS NOT NULL
-         AND TRIM(s.member_id) != ''
-         AND NOT EXISTS (
-           SELECT 1
-           FROM deposit_transactions dt
-           WHERE dt.transaction_type = 'withdrawal'
-             AND (
-               UPPER(TRIM(COALESCE(dt.reference_no, ''))) = UPPER(TRIM(COALESCE(NULLIF(TRIM(s.sale_number), ''), 'INV-' || s.id)))
-               OR (dt.reference_id IS NOT NULL AND dt.reference_id = s.id)
-             )
-         )
-       ORDER BY s.created_at ASC`
-    ).all<OrphanSaleRow>(),
-    env.DB.prepare(
-      `SELECT id, member_id
-       FROM member_deposits
-       WHERE deposit_type_id = ?`
-    )
-      .bind(depTypeId)
-      .all<{ id: string; member_id: string }>(),
-  ]);
-
-  const orphanSales = orphanRes.results ?? [];
-  if (orphanSales.length === 0) {
-    return jsonResponse({ success: true, syncedCount: 0 }, 200);
-  }
-
-  const accountByMember = new Map<string, string>();
-  for (const acc of existingAccountsRes.results ?? []) {
-    accountByMember.set(acc.member_id, acc.id);
-  }
-
-  const nowIso = new Date().toISOString();
-  const statements: D1PreparedStatement[] = [];
-  const touchedAccountIds = new Set<string>();
-  let syncedCount = 0;
-  let minTxDate: string | null = null;
-
-  for (const sale of orphanSales) {
-    const amt = toIntRupiah(sale.paid_deposit, 0);
-    if (amt <= 0 || !sale.member_id) continue;
-
-    let memberDepositId = accountByMember.get(sale.member_id);
-    if (!memberDepositId) {
-      memberDepositId = crypto.randomUUID();
-      accountByMember.set(sale.member_id, memberDepositId);
-      statements.push(
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO member_deposits (
-             id, member_id, deposit_type_id, balance, is_terminated, created_at, updated_at
-           ) VALUES (?, ?, ?, 0, 0, ?, ?)`
-        ).bind(memberDepositId, sale.member_id, depTypeId, nowIso, nowIso)
-      );
-    }
-
-    const invNo =
-      sale.sale_number && sale.sale_number.trim()
-        ? sale.sale_number.trim()
-        : `INV-${sale.id}`;
-    const txDate =
-      sale.transaction_date && /^\d{4}-\d{2}-\d{2}/.test(sale.transaction_date.trim())
-        ? sale.transaction_date.trim().slice(0, 10)
-        : toJakartaYmd(sale.created_at || nowIso);
-    minTxDate = pickEarliestDate(minTxDate, txDate);
-
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO deposit_transactions (
-           id, member_deposit_id, amount, transaction_type,
-           for_month, for_year, period_month, period_year,
-           transaction_date, payment_method, reference_no, reference_id,
-           description, notes, created_by, created_at
-         ) VALUES (?, ?, ?, 'withdrawal', ?, ?, ?, ?, ?, 'potong_simpanan_belanja', ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        crypto.randomUUID(),
-        memberDepositId,
-        amt,
-        sale.period_month ?? null,
-        sale.period_year ?? null,
-        sale.period_month ?? null,
-        sale.period_year ?? null,
-        txDate,
-        invNo,
-        sale.id,
-        `Belanja Kasir POS (${invNo})`,
-        'Sinkronisasi transaksi penjualan POS',
-        sale.valid_cashier_id ?? null,
-        sale.created_at || nowIso
-      )
-    );
-
-    touchedAccountIds.add(memberDepositId);
-    syncedCount += 1;
-  }
-
-  for (const accountId of touchedAccountIds) {
-    statements.push(
-      env.DB.prepare(
-        `UPDATE member_deposits
-         SET balance = MAX(
-               0,
-               COALESCE(
-                 (
-                   SELECT SUM(
-                     CASE
-                       WHEN LOWER(transaction_type) IN ('withdrawal', 'termination') THEN -amount
-                       ELSE amount
-                     END
-                   )
-                   FROM deposit_transactions
-                   WHERE member_deposit_id = member_deposits.id
-                 ),
-                 0
-               )
-             ),
-             updated_at = ?
-         WHERE id = ?`
-      ).bind(nowIso, accountId)
-    );
-  }
-
-  if (statements.length > 0) {
-    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate, nowIso);
-    if (dirtyStmt) {
-      statements.push(dirtyStmt);
-    }
-    await executeChunkedBatch(env.DB, statements, 40);
-    if (syncedCount > 0) {
-      await safeRecalculateDashboardMetrics(env.DB);
-    }
-  }
-
-  return jsonResponse({ success: true, syncedCount }, 200);
+  return jsonResponse({ success: true, syncedCount: 0, archived: true }, 200);
 };

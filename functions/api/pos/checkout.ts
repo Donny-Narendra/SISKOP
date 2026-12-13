@@ -1,7 +1,8 @@
-import { writeAuditLog } from '../../lib/audit';
+import { applyPosBelanjaSpend, type DepositEngineState } from '../../../src/shared/engines/depositSummaryEngine';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { buildPosSaleMetricUpdate, computeCriticalStockDelta } from '../../lib/dashboardMetrics';
+import { hydrateDepositEngineState } from '../../lib/depositEngineD1';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
@@ -30,6 +31,30 @@ interface MemberRow {
   status: string | null;
   take_home_pay: number;
   membership_status: string;
+}
+
+interface BelanjaDepositAccountRow {
+  id: string;
+  member_id: string;
+  deposit_type_id: string;
+  deposit_type_code: string | null;
+  balance: number;
+  total_in_all_time: number;
+  total_out_all_time: number;
+  last_paid_period: string | null;
+  custom_monthly_rate: number | null;
+  status: string | null;
+  is_terminated: number | null;
+  monthly_summary_json: string | null;
+  yearly_summary_json: string | null;
+}
+
+interface BelanjaOriginalSnapshot {
+  id: string;
+  balance: number;
+  totalOutAllTime: number;
+  monthlySummaryJson: string;
+  yearlySummaryJson: string;
 }
 
 const THP_SAFETY_THRESHOLD = 1_500_000;
@@ -279,16 +304,26 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
   }
 
-  // 3. Pre-validate Simpanan Belanja balance if paidDeposit > 0
+  // 3. Pre-validate Simpanan Belanja balance if paidDeposit > 0 (Engine 2)
   let memberDepositAccountId: string | null = null;
+  let belanjaEngineState: DepositEngineState | null = null;
+  let originalBelanjaSnapshot: BelanjaOriginalSnapshot | null = null;
+
   if (paidDeposit > 0 && memberId) {
     const belanjaType = await env.DB.prepare(
-      `SELECT id
+      `SELECT id, code, usage_mode
        FROM deposit_types
-       WHERE UPPER(code) = 'BELANJA' OR LOWER(name) LIKE '%belanja%'
-       ORDER BY CASE WHEN UPPER(code) = 'BELANJA' THEN 0 ELSE 1 END
+       WHERE UPPER(COALESCE(usage_mode, '')) = 'KHUSUS_BELANJA_POS'
+          OR UPPER(code) IN ('BELANJA', 'SB')
+          OR LOWER(name) LIKE '%belanja%'
+       ORDER BY CASE
+         WHEN UPPER(COALESCE(usage_mode, '')) = 'KHUSUS_BELANJA_POS' THEN 0
+         WHEN UPPER(code) = 'BELANJA' THEN 1
+         WHEN UPPER(code) = 'SB' THEN 2
+         ELSE 3
+       END
        LIMIT 1`
-    ).first<{ id: string }>();
+    ).first<{ id: string; code: string | null; usage_mode: string | null }>();
 
     if (!belanjaType) {
       return jsonResponse(
@@ -298,15 +333,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const depAcc = await env.DB.prepare(
-      `SELECT id, balance
+      `SELECT id, member_id, deposit_type_id, deposit_type_code, balance,
+              total_in_all_time, total_out_all_time, last_paid_period,
+              custom_monthly_rate, status, is_terminated,
+              monthly_summary_json, yearly_summary_json
        FROM member_deposits
        WHERE member_id = ? AND deposit_type_id = ?
        LIMIT 1`
     )
       .bind(memberId, belanjaType.id)
-      .first<{ id: string; balance: number }>();
+      .first<BelanjaDepositAccountRow>();
 
-    const currentBalance = Number(depAcc?.balance ?? 0);
+    const currentBalance = toIntRupiah(depAcc?.balance, 0);
     if (!depAcc || currentBalance < paidDeposit) {
       return jsonResponse(
         {
@@ -315,7 +353,35 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         409
       );
     }
+
+    const hydrated = hydrateDepositEngineState({
+      ...depAcc,
+      dt_code: belanjaType.code || 'BELANJA',
+      dt_usage_mode: 'KHUSUS_BELANJA_POS',
+    });
+
+    if (hydrated.status !== 'ACTIVE') {
+      return jsonResponse(
+        { error: 'Rekening Simpanan Belanja anggota tidak aktif.' },
+        409
+      );
+    }
+
     memberDepositAccountId = depAcc.id;
+    belanjaEngineState = hydrated;
+    originalBelanjaSnapshot = {
+      id: depAcc.id,
+      balance: currentBalance,
+      totalOutAllTime: toIntRupiah(depAcc.total_out_all_time, 0),
+      monthlySummaryJson:
+        typeof depAcc.monthly_summary_json === 'string' && depAcc.monthly_summary_json.trim()
+          ? depAcc.monthly_summary_json
+          : JSON.stringify(hydrated.monthly_summary),
+      yearlySummaryJson:
+        typeof depAcc.yearly_summary_json === 'string' && depAcc.yearly_summary_json.trim()
+          ? depAcc.yearly_summary_json
+          : JSON.stringify(hydrated.yearly_summary),
+    };
   }
 
   // 4. Pre-validate Store Credit limit & gather active plan takeover data
@@ -483,7 +549,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       ? -paidDeposit
       : 0;
 
-  const buildBatchStatements = (currentSaleNumber: string): D1PreparedStatement[] => {
+  const periodKey = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
+
+  const buildBatchStatements = (
+    currentSaleNumber: string,
+    retryDepositJsonSync: DepositEngineState | null
+  ): D1PreparedStatement[] => {
     const stmts: D1PreparedStatement[] = [];
 
     // A. Optimistic atomic stock deduction (NOT NULL constraint enforces rollback on race)
@@ -498,19 +569,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       );
     }
 
-    // B. Optimistic atomic Simpanan Belanja balance deduction
-    if (paidDeposit > 0 && memberDepositAccountId) {
-      stmts.push(
-        env.DB.prepare(
-          `UPDATE member_deposits
-           SET balance = CASE WHEN balance >= ? THEN balance - ? ELSE NULL END,
-               updated_at = ?
-           WHERE id = ?`
-        ).bind(paidDeposit, paidDeposit, nowIso, memberDepositAccountId)
-      );
-    }
-
-    // C. Insert sales header
+    // B. Insert sales header
     stmts.push(
       env.DB.prepare(
         `INSERT INTO sales (
@@ -625,36 +684,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
 
-    // F. Deposit withdrawal transaction when paidDeposit > 0
-    if (paidDeposit > 0 && memberDepositAccountId) {
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO deposit_transactions (
-             id, member_deposit_id, amount, transaction_type,
-             for_month, for_year, period_month, period_year,
-             transaction_date, payment_method, reference_no, reference_id,
-             description, notes, created_by, created_at
-           ) VALUES (?, ?, ?, 'withdrawal', ?, ?, ?, ?, ?, 'potong_simpanan_belanja', ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          crypto.randomUUID(),
-          memberDepositAccountId,
-          paidDeposit,
-          periodMonth,
-          periodYear,
-          periodMonth,
-          periodYear,
-          txDate,
-          currentSaleNumber,
-          saleId,
-          `Belanja Kasir POS (${currentSaleNumber})`,
-          'Transaksi belanja toko kasir',
-          effectiveCashierId,
-          nowIso
-        )
-      );
-    }
-
-    // G. Store credit installment plan & monthly schedules when paidCredit > 0
+    // F. Store credit installment plan & monthly schedules when paidCredit > 0 (0 deposit_transactions rows)
     if (paidCredit > 0 && memberId) {
       if (hasActivePlanToSupersede) {
         stmts.push(
@@ -754,32 +784,125 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       stmts.push(dirtyStmt);
     }
 
+    if (retryDepositJsonSync && memberDepositAccountId) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE member_deposits
+           SET monthly_summary_json = ?,
+               yearly_summary_json = ?,
+               updated_at = ?
+           WHERE id = ?`
+        ).bind(
+          JSON.stringify(retryDepositJsonSync.monthly_summary),
+          JSON.stringify(retryDepositJsonSync.yearly_summary),
+          nowIso,
+          memberDepositAccountId
+        )
+      );
+    }
+
     return stmts;
   };
 
   let executed = false;
+  let depositDebited = false;
   let lastErrorMsg = '';
   const stockCheckCount = qtyByProduct.size;
-  const hasDepositUpdate = paidDeposit > 0 && Boolean(memberDepositAccountId);
+
+  const rollbackDepositDebit = async () => {
+    if (!depositDebited || !originalBelanjaSnapshot) return;
+    depositDebited = false;
+    await env.DB.prepare(
+      `UPDATE member_deposits
+       SET balance = ?,
+           total_out_all_time = ?,
+           monthly_summary_json = ?,
+           yearly_summary_json = ?,
+           updated_at = ?
+       WHERE id = ?`
+    )
+      .bind(
+        originalBelanjaSnapshot.balance,
+        originalBelanjaSnapshot.totalOutAllTime,
+        originalBelanjaSnapshot.monthlySummaryJson,
+        originalBelanjaSnapshot.yearlySummaryJson,
+        new Date().toISOString(),
+        originalBelanjaSnapshot.id
+      )
+      .run();
+  };
 
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const statements = buildBatchStatements(saleNumber);
+    let nextDepositState: DepositEngineState | null = null;
+    const wasAlreadyDebited = depositDebited;
+
+    if (paidDeposit > 0 && belanjaEngineState && memberDepositAccountId && originalBelanjaSnapshot) {
+      try {
+        nextDepositState = applyPosBelanjaSpend(
+          belanjaEngineState,
+          paidDeposit,
+          periodKey,
+          saleNumber
+        );
+      } catch (depErr) {
+        await rollbackDepositDebit();
+        const msg =
+          depErr instanceof Error
+            ? depErr.message
+            : 'Saldo Simpanan Belanja tidak mencukupi.';
+        return jsonResponse({ error: msg }, 409);
+      }
+
+      if (!depositDebited) {
+        const nextTotalOut = Math.max(
+          nextDepositState.total_out_all_time,
+          originalBelanjaSnapshot.totalOutAllTime + paidDeposit
+        );
+        const depRes = await env.DB.prepare(
+          `UPDATE member_deposits
+           SET balance = balance - ?,
+               total_out_all_time = ?,
+               monthly_summary_json = ?,
+               yearly_summary_json = ?,
+               updated_at = ?
+           WHERE id = ? AND balance >= ?`
+        )
+          .bind(
+            paidDeposit,
+            nextTotalOut,
+            JSON.stringify(nextDepositState.monthly_summary),
+            JSON.stringify(nextDepositState.yearly_summary),
+            nowIso,
+            memberDepositAccountId,
+            paidDeposit
+          )
+          .run();
+
+        if (Number(depRes.meta?.changes ?? 0) !== 1) {
+          return jsonResponse(
+            { error: 'Saldo Simpanan Belanja tidak mencukupi (konflik transaksi bersamaan).' },
+            409
+          );
+        }
+        depositDebited = true;
+      }
+    }
+
+    const statements = buildBatchStatements(
+      saleNumber,
+      wasAlreadyDebited ? nextDepositState : null
+    );
     try {
       const results = await env.DB.batch(statements);
 
       for (let i = 0; i < stockCheckCount; i++) {
         if (Number(results[i]?.meta?.changes ?? 0) === 0) {
+          await rollbackDepositDebit();
           return jsonResponse(
             { error: 'Salah satu produk tidak ditemukan saat checkout.' },
             404
           );
         }
-      }
-      if (hasDepositUpdate && Number(results[stockCheckCount]?.meta?.changes ?? 0) === 0) {
-        return jsonResponse(
-          { error: 'Rekening Simpanan Belanja anggota tidak ditemukan saat checkout.' },
-          404
-        );
       }
 
       executed = true;
@@ -789,14 +912,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       lastErrorMsg = msg;
 
       if (msg.includes('NOT NULL constraint failed: products.stock')) {
+        await rollbackDepositDebit();
         return jsonResponse(
           { error: 'Stok produk tidak mencukupi (konflik transaksi bersamaan).' },
-          409
-        );
-      }
-      if (msg.includes('NOT NULL constraint failed: member_deposits.balance')) {
-        return jsonResponse(
-          { error: 'Saldo Simpanan Belanja tidak mencukupi (konflik transaksi bersamaan).' },
           409
         );
       }
@@ -804,37 +922,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         saleNumber = incrementSaleNumber(saleNumber, 1);
         continue;
       }
+      await rollbackDepositDebit();
       throw err;
     }
   }
 
   if (!executed) {
+    await rollbackDepositDebit();
     return jsonResponse(
       { error: lastErrorMsg || 'Gagal memproses transaksi kasir.' },
       409
     );
   }
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'sales',
-    recordId: saleId,
-    action: 'POS_CHECKOUT',
-    newData: {
-      sale_number: saleNumber,
-      member_id: memberId,
-      shift_id: activeShiftId,
-      total_amount: totalAmount,
-      paid_cash: effectivePaidCash,
-      paid_deposit: paidDeposit,
-      paid_credit: paidCredit,
-      payment_scheme: paymentScheme,
-      transaction_date: txDate,
-    },
-    notes: `Checkout POS ${saleNumber}: Total Rp ${totalAmount.toLocaleString('id-ID')} (${paymentScheme})`,
-  });
 
   return jsonResponse(
     {
