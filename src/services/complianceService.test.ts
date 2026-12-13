@@ -2407,15 +2407,17 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
     { id: 'dt-lebaran', name: 'Simpanan Lebaran', code: 'LEBARAN', default_amount: 50000 },
   ];
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     clearTierCache();
+    await masterSyncCache.clearAllMasterSyncCache();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-15T12:00:00.000Z'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
   it('tetap memuat anggota SUSPENDED ke matriks dengan status sel frozen (BEKU) sejak suspended_at hingga bulan berjalan tanpa menurunkan compliance', async () => {
@@ -2784,6 +2786,84 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
     ]);
     expect(impRes.success).toBe(true);
     expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
+  });
+
+  it('getSavingsComplianceAvailableYears membaca Engine 2 monthly_summary_json dan tidak membuka tahun lampau bila BELANJA/LEBARAN bersaldo Rp 0 dan kewajiban paid: true', async () => {
+    const fixedRefDate = new Date(2026, 5, 15); // June 2026
+    const mockTypes = [
+      { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok', default_amount: 100000 },
+      { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 25000 },
+      { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
+      { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 50000 },
+    ];
+    const mockMembers = [
+      { id: 'm-e2-yrs', nama: 'Siti Engine 2', nrp: '202602', status: 'aktif', created_at: '2024-01-10T00:00:00Z' },
+    ];
+    const wajibMonths: Record<string, { in: number; out: number; end_bal: number; paid: boolean }> = {};
+    let running = 0;
+    for (const yr of [2024, 2025, 2026]) {
+      const maxMo = yr === 2026 ? 6 : 12;
+      for (let mo = 1; mo <= maxMo; mo++) {
+        running += 25000;
+        wajibMonths[`${yr}-${String(mo).padStart(2, '0')}`] = {
+          in: 25000,
+          out: 0,
+          end_bal: running,
+          paid: true,
+        };
+      }
+    }
+
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return {
+          types: mockTypes,
+          accounts: [
+            {
+              id: 'acc-p',
+              member_id: 'm-e2-yrs',
+              deposit_type_id: 'dt-pokok',
+              balance: 100000,
+              monthly_summary_json: JSON.stringify({
+                '2024-01': { in: 100000, out: 0, end_bal: 100000, paid: true },
+              }),
+            },
+            {
+              id: 'acc-w',
+              member_id: 'm-e2-yrs',
+              deposit_type_id: 'dt-wajib',
+              balance: running,
+              monthly_summary_json: JSON.stringify(wajibMonths),
+            },
+            {
+              id: 'acc-b',
+              member_id: 'm-e2-yrs',
+              deposit_type_id: 'dt-belanja',
+              balance: 0,
+              monthly_summary_json: JSON.stringify({
+                '2024-05': { in: 50000, out: 50000, end_bal: 0, paid: true },
+              }),
+            },
+            {
+              id: 'acc-l',
+              member_id: 'm-e2-yrs',
+              deposit_type_id: 'dt-lebaran',
+              balance: 0,
+              monthly_summary_json: JSON.stringify({
+                '2024-03': { in: 50000, out: 50000, end_bal: 0, paid: true },
+              }),
+            },
+          ],
+          transactions: [],
+        };
+      }
+      if (url.startsWith('/api/members')) return { members: mockMembers };
+      if (url.startsWith('/api/system-settings')) return {};
+      return {};
+    });
+
+    const years = await getSavingsComplianceAvailableYears(fixedRefDate);
+    expect(years).toEqual([2026]);
   });
 });
 

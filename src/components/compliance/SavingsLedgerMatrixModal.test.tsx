@@ -801,6 +801,8 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
       expect(html).toContain('Super Admin');
       expect(html).toContain('KW-2026/11/01');
       expect(html).toContain('Koreksi salah input periode');
+      expect(html).not.toContain('Jejak Audit (Audit Logs)');
+      expect(html).not.toContain('Audit Logs');
     });
 
     it('deduplicates duplicate cancellation logs so only one card with custom reason is rendered', () => {

@@ -229,6 +229,54 @@ describe('ManajemenProdukSimpanPinjam Page Component', () => {
     expect(html).toContain('data-testid="usage-mode-badge-LEBARAN"');
     expect(html).toContain('Pencairan Massal');
   });
+
+  it('renders custom deposit code usage_mode badges accurately and falls back unknown voluntary codes to Tidak Ditarik', () => {
+    const customDepositTypes: DepositType[] = [
+      {
+        id: 'dep-kupon',
+        code: 'KUPON',
+        name: 'Simpanan Kupon Toko',
+        frequency_type: 'monthly',
+        default_amount: 50000,
+        can_be_withdrawn: false,
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        is_active: true,
+      },
+      {
+        id: 'dep-thr',
+        code: 'THR_X',
+        name: 'Simpanan Hari Raya Khusus',
+        frequency_type: 'monthly',
+        default_amount: 150000,
+        can_be_withdrawn: true,
+        usage_mode: 'PENCAIRAN_MASSAL',
+        is_active: true,
+      },
+      {
+        id: 'dep-ss',
+        code: 'SUKARELA',
+        name: 'Simpanan Sukarela',
+        frequency_type: 'voluntary',
+        default_amount: 0,
+        can_be_withdrawn: false,
+        is_active: true,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <ManajemenProdukSimpanPinjam
+        initialDepositTypes={customDepositTypes}
+        initialLoading={false}
+      />
+    );
+
+    expect(html).toContain('data-testid="usage-mode-badge-KUPON"');
+    expect(html).toContain('Khusus Belanja POS');
+    expect(html).toContain('data-testid="usage-mode-badge-THR_X"');
+    expect(html).toContain('Pencairan Massal');
+    expect(html).toContain('data-testid="usage-mode-badge-SUKARELA"');
+    expect(html).toContain('Tidak Ditarik');
+  });
 });
 
 describe('loadMasterSimpanPinjamData sync orchestration', () => {
@@ -276,6 +324,17 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
                 frequency_type: 'monthly',
                 default_amount: 50000,
                 can_be_withdrawn: false,
+                usage_mode: 'TIDAK_DITARIK',
+                is_active: true,
+              },
+              {
+                id: 'dep-2',
+                code: 'BELANJA',
+                name: 'Simpanan Belanja',
+                frequency_type: 'monthly',
+                default_amount: 50000,
+                can_be_withdrawn: false,
+                usage_mode: 'KHUSUS_BELANJA_POS',
                 is_active: true,
               },
             ],
@@ -316,7 +375,10 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
 
     // 1. Cold load -> strictly 1 combined sync/versions call + 1 fetch per master table
     const first = await loadMasterSimpanPinjamData();
-    expect(first.depositTypes).toHaveLength(1);
+    expect(first.depositTypes).toHaveLength(2);
+    expect(first.depositTypes.find((t) => t.code === 'BELANJA')?.usage_mode).toBe(
+      'KHUSUS_BELANJA_POS'
+    );
     expect(first.loanTypes).toHaveLength(1);
     expect(first.depositSyncMeta).toMatchObject({ version: 7, source: 'network' });
     expect(first.loanSyncMeta).toMatchObject({ version: 9, source: 'network' });
@@ -332,7 +394,10 @@ describe('loadMasterSimpanPinjamData sync orchestration', () => {
     // 2. Subsequent load -> strictly 1 combined sync/versions call + 0 redundant master table requests
     requestedUrls.length = 0;
     const second = await loadMasterSimpanPinjamData();
-    expect(second.depositTypes).toHaveLength(1);
+    expect(second.depositTypes).toHaveLength(2);
+    expect(second.depositTypes.find((t) => t.code === 'BELANJA')?.usage_mode).toBe(
+      'KHUSUS_BELANJA_POS'
+    );
     expect(second.loanTypes).toHaveLength(1);
     expect(second.depositSyncMeta).toMatchObject({ version: 7, source: 'cache' });
     expect(second.loanSyncMeta).toMatchObject({ version: 9, source: 'cache' });

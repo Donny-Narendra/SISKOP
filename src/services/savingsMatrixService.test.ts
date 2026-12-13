@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   bulkCheckAllUpToCurrentMonth,
   reconcileSingleMemberDeposit,
@@ -570,8 +570,13 @@ describe('savingsMatrixService - reconcileSingleMemberDeposit', () => {
 });
 
 describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
   describe('saveMonthDepositWithEvidence', () => {
@@ -884,6 +889,7 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
     });
 
     it('does not duplicate Engine 2 bucket when read-only archive transaction already covers ref and amount', async () => {
+      const calledUrls: string[] = [];
       const activeTx = {
         id: 'tx-archive-dup',
         member_deposit_id: 'md-matrix-test',
@@ -896,6 +902,7 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
       };
 
       vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        calledUrls.push(url);
         if (url.startsWith('/api/deposits?view=accounts')) {
           return {
             accounts: [
@@ -918,9 +925,71 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
 
       const history = await getMonthAuditHistory('md-matrix-test', 2026, 8);
 
+      expect(calledUrls.some((u) => u.includes('/api/audit-logs'))).toBe(false);
       expect(history).toHaveLength(1);
       expect(history[0].id).toBe('tx-archive-dup');
       expect(history[0].referenceNo).toBe('KW-02');
+    });
+
+    it('reconstructs archive fallback when monthly_summary_json has no period bucket and uses warm member_deposits cache with 0 /api/audit-logs calls', async () => {
+      const calledUrls: string[] = [];
+      await masterSyncCache.loadSyncedMasterData({
+        tableName: 'member_deposits',
+        prefetchedVersions: { versions: { member_deposits: 4 }, updatedAt: {} },
+        fetcher: async () => [
+          {
+            id: 'md-cached-hist',
+            member_id: 'm-cache',
+            deposit_type_id: 'dt-wajib',
+            monthly_summary_json: JSON.stringify({
+              '2026-06': { in: 200000, out: 0, end_bal: 200000, paid: true, refs: ['KW-06'] },
+            }),
+          },
+        ],
+      });
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        calledUrls.push(url);
+        if (url.startsWith('/api/deposits?view=transactions')) {
+          return {
+            transactions: [
+              {
+                id: 'tx-archive-fallback',
+                member_deposit_id: 'md-cached-hist',
+                amount: 200000,
+                for_month: 5,
+                for_year: 2026,
+                reference_no: 'KW-05-ARC',
+                payment_method: 'tunai',
+                description: 'Arsip Setoran Mei 2026',
+                performer_name: 'Bendahara Arsip',
+                created_at: '2026-05-10T09:00:00Z',
+              },
+            ],
+          };
+        }
+        return {};
+      });
+
+      const history = await getMonthAuditHistory('md-cached-hist', 2026, 5);
+
+      expect(calledUrls.some((u) => u.includes('/api/audit-logs'))).toBe(false);
+      expect(calledUrls.some((u) => u.includes('/api/deposits?view=accounts'))).toBe(false);
+      expect(history).toEqual([
+        {
+          id: 'tx-archive-fallback',
+          action: 'CREATE',
+          amount: 200000,
+          forMonth: 5,
+          forYear: 2026,
+          referenceNo: 'KW-05-ARC',
+          paymentMethod: 'tunai',
+          notes: 'Arsip Setoran Mei 2026',
+          performerName: 'Bendahara Arsip',
+          performerId: undefined,
+          createdAt: '2026-05-10T09:00:00Z',
+        },
+      ]);
     });
   });
 
