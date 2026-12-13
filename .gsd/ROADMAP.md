@@ -2190,7 +2190,7 @@ updated: 2026-10-30T20:50:00+07:00
 Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROADMAP.md`.
 
 ### Phase 115 (3-Engine Fase 1): Fondasi, Skema Aditif D1 (`--local`), Pure Calculation Engines, & Backfill Rekonsiliasi Rp 0
-**Status:** 🔄 In Progress
+**Status:** ✅ Complete
 **Objective:** Membangun fondasi arsitektur 3 Mesin ("1 Baris + JSON") secara aditif (Expand -> Backfill) tanpa mengubah endpoint/UI produksi eksisting: migrasi `0017_three_engine_schema_expand.sql` (`--local`), whitelist `sync_versions` (`active_loans`, `member_deposits`, `flexible_credits`), 3 pure calculation engines (`src/shared/engines/`) + unit test Vitest, serta skrip backfill idempoten dengan gerbang rekonsiliasi selisih **Rp 0**.
 
 ### Phase 116 (3-Engine Fase 2): Cutover Mesin 2 — Simpanan (`member_deposits`)
