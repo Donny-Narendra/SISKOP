@@ -118,6 +118,21 @@ async function handleExecutePayout(
   const cycleNameInput = String(body.cycle_name ?? body.cycleName ?? '').trim();
   const satkerFilter = normalizeSatker(body.satker);
   const satkerSlug = satkerFilter ? toSatkerSlug(satkerFilter) : '';
+  const rawMemberIds = Array.isArray(body.member_ids)
+    ? body.member_ids
+    : Array.isArray(body.memberIds)
+      ? body.memberIds
+      : null;
+  const selectedMemberIdSet = rawMemberIds
+    ? new Set(rawMemberIds.map((id) => String(id ?? '').trim()).filter(Boolean))
+    : null;
+  if (rawMemberIds && selectedMemberIdSet && selectedMemberIdSet.size === 0) {
+    return jsonResponse(
+      { error: 'Pilih minimal 1 anggota dengan saldo > Rp 0 untuk dicairkan.' },
+      400
+    );
+  }
+  const isScopedBatch = Boolean(satkerFilter || selectedMemberIdSet);
   const payoutRefInput = String(body.payout_ref ?? body.payoutRef ?? '').trim();
   const requestedNotes =
     typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim() : null;
@@ -154,7 +169,7 @@ async function handleExecutePayout(
         400
       );
     }
-    if (existingCycle.status === 'COMPLETED' && !satkerFilter) {
+    if (existingCycle.status === 'COMPLETED' && !isScopedBatch) {
       return jsonResponse(
         { error: 'Siklus pencairan lebaran sudah berstatus COMPLETED.' },
         400
@@ -188,7 +203,7 @@ async function handleExecutePayout(
       .first<Record<string, unknown>>();
     if (rowByDate) {
       const candidate = formatCycleRow(rowByDate);
-      if (candidate.status === 'COMPLETED' && !satkerFilter) {
+      if (candidate.status === 'COMPLETED' && !isScopedBatch) {
         return jsonResponse(
           { error: `Tanggal pencairan ${payoutDate} sudah terdaftar pada siklus yang selesai.` },
           409
@@ -222,7 +237,7 @@ async function handleExecutePayout(
   });
 
   const isAppendingCompletedSatker = Boolean(
-    existingCycle && existingCycle.status === 'COMPLETED' && satkerFilter
+    existingCycle && existingCycle.status === 'COMPLETED' && isScopedBatch
   );
 
   let existingItems: Array<{ member_id: string; amount_disbursed: number }> = [];
@@ -236,9 +251,11 @@ async function handleExecutePayout(
   }
 
   const existingMemberIds = new Set(existingItems.map((it) => it.member_id));
-  const accountsToDisburse = eligibleAccounts.filter(
-    (acc) => !existingMemberIds.has(acc.member_id)
-  );
+  const accountsToDisburse = eligibleAccounts.filter((acc) => {
+    if (existingMemberIds.has(acc.member_id)) return false;
+    if (selectedMemberIdSet && !selectedMemberIdSet.has(acc.member_id)) return false;
+    return true;
+  });
 
   if (!cycleIdInput && accountsToDisburse.length === 0) {
     return jsonResponse(
@@ -335,6 +352,11 @@ async function handleExecutePayout(
       transactionDate: payoutDate,
       createdBy: validApproverId,
       nowIso,
+      mergeDescription:
+        payoutRef === cycleId
+          ? (_existingDesc, nextAmt) =>
+              formatBulkLebaranCashFlowDescription(cycleName, totalCycleMembers, nextAmt)
+          : undefined,
     });
     if (cfPrepared.stmt) {
       finalStatements.push(cfPrepared.stmt);

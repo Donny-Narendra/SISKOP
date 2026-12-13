@@ -1,7 +1,10 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import PenarikanSimpanan, { fetchSyncedActiveWithdrawalMembers } from './index';
+import PenarikanSimpanan, {
+  LockedSavingsCard,
+  fetchSyncedActiveWithdrawalMembers,
+} from './index';
 import { apiFetch } from '../../../lib/apiClient';
 
 const { mockGetSyncedActiveMembers } = vi.hoisted(() => ({
@@ -82,5 +85,42 @@ describe('PenarikanSimpanan Page with Navigation Tabs', () => {
     expect(mockGetSyncedActiveMembers).toHaveBeenNthCalledWith(2, { forceRefresh: true });
     expect(refreshedMembers).toHaveLength(1);
     expect(apiFetch).not.toHaveBeenCalled();
+  });
+
+  it('renders KHUSUS_BELANJA_POS (BELANJA) locked card with POS-only badge and clear explanation distinct from TIDAK_DITARIK', () => {
+    const belanjaHtml = renderToStaticMarkup(
+      <LockedSavingsCard
+        locked={{
+          deposit_type_id: 'dt-belanja',
+          deposit_name: 'Simpanan Belanja',
+          deposit_code: 'BELANJA',
+          usage_mode: 'KHUSUS_BELANJA_POS',
+          saldo: 350000,
+          lock_reason:
+            'Khusus Belanja di Kasir POS (tidak dapat ditarik tunai reguler, kecuali saat kliring pengunduran diri).',
+        }}
+      />
+    );
+    expect(belanjaHtml).toContain('Simpanan Belanja');
+    expect(belanjaHtml).toContain('Khusus Belanja POS');
+    expect(belanjaHtml).toContain('Khusus Belanja di Kasir POS');
+    expect(belanjaHtml).toContain('350.000');
+    expect(belanjaHtml).not.toContain('>Terkunci<');
+
+    const pokokHtml = renderToStaticMarkup(
+      <LockedSavingsCard
+        locked={{
+          deposit_type_id: 'dt-pokok',
+          deposit_name: 'Simpanan Pokok',
+          deposit_code: 'POKOK',
+          usage_mode: 'TIDAK_DITARIK',
+          saldo: 500000,
+        }}
+      />
+    );
+    expect(pokokHtml).toContain('Simpanan Pokok');
+    expect(pokokHtml).toContain('Terkunci');
+    expect(pokokHtml).toContain('Kliring &amp; Clearance Anggota');
+    expect(pokokHtml).not.toContain('Khusus Belanja POS');
   });
 });

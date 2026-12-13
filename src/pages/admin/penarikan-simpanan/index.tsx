@@ -3,6 +3,7 @@ import AdminLayout from '../../../components/layout/AdminLayout';
 import { useAuth } from '../../../contexts/AuthContext';
 import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X, RefreshCw } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
+import { inferDepositUsageMode } from '../../../shared/engines/depositSummaryEngine';
 import { bulkWithdrawalService } from '../../../services/bulkWithdrawalService';
 import { getSyncedActiveMembers, type Anggota } from '../../../services/koperasiService';
 import WithdrawalReceiptModal from '../../../components/withdrawal/WithdrawalReceiptModal';
@@ -15,6 +16,80 @@ import {
   formatMemberNoRef,
   formatMemberSatker,
 } from '../../../utils/memberSearchHelper';
+
+export function LockedSavingsCard({
+  locked,
+}: {
+  locked: Pick<
+    LockedDeposit,
+    'deposit_type_id' | 'deposit_name' | 'deposit_code' | 'usage_mode' | 'lock_reason'
+  > & {
+    saldo: number | null;
+  };
+}) {
+  const usageMode = inferDepositUsageMode(locked.deposit_code, locked.usage_mode);
+  const isPosOnly = usageMode === 'KHUSUS_BELANJA_POS';
+
+  return (
+    <div
+      className={`rounded-2xl p-5 flex flex-col justify-between border ${
+        isPosOnly
+          ? 'bg-amber-50/70 border-amber-200'
+          : 'bg-slate-50/80 border-slate-200'
+      }`}
+    >
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
+            <Lock className={`w-4 h-4 ${isPosOnly ? 'text-amber-600' : 'text-slate-400'}`} />
+            <span>{locked.deposit_name}</span>
+          </div>
+          {isPosOnly ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-semibold shrink-0">
+              <Lock className="w-3 h-3" />
+              <span>Khusus Belanja POS</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-200/80 text-slate-600 text-[11px] font-semibold shrink-0">
+              <Lock className="w-3 h-3" />
+              <span>Terkunci</span>
+            </span>
+          )}
+        </div>
+
+        {locked.saldo !== null && (
+          <div>
+            <div className="text-xs text-slate-500">Saldo Tersimpan</div>
+            <div className="text-xl font-black text-slate-700">
+              Rp {locked.saldo.toLocaleString('id-ID')}
+            </div>
+          </div>
+        )}
+
+        <div>
+          <div className="text-xs text-slate-500">Status Penarikan</div>
+          {isPosOnly ? (
+            <p className="text-xs font-medium text-amber-900 mt-1 leading-relaxed">
+              {locked.lock_reason ||
+                'Khusus Belanja di Kasir POS (tidak dapat ditarik tunai reguler, kecuali saat kliring pengunduran diri).'}
+            </p>
+          ) : (
+            <p className="text-xs font-medium text-slate-600 mt-1 leading-relaxed">
+              {locked.lock_reason ? (
+                locked.lock_reason
+              ) : (
+                <>
+                  Tidak dapat ditarik reguler (Bisa Ditarik: Tidak di Master Produk). Hanya dapat dicairkan saat pengunduran diri melalui menu{' '}
+                  <span className="font-semibold text-slate-800">Kliring &amp; Clearance Anggota</span>.
+                </>
+              )}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export async function fetchSyncedActiveWithdrawalMembers(options?: {
   forceRefresh?: boolean;
@@ -229,9 +304,13 @@ export default function PenarikanSimpanan() {
 
       setIsModalOpen(false);
       
-      // Refresh savings
-      const savings = await getWithdrawableSavings(selectedAnggota.id);
+      // Refresh savings (withdrawable & locked realtime balances)
+      const [savings, locked] = await Promise.all([
+        getWithdrawableSavings(selectedAnggota.id),
+        getLockedSavings(selectedAnggota.id),
+      ]);
       setWithdrawableSavings(savings);
+      setLockedSavings(locked);
       
     } catch (err: any) {
       setError(err.message || 'Terjadi kesalahan saat penarikan');
@@ -491,42 +570,20 @@ export default function PenarikanSimpanan() {
                         </div>
                       ))}
                       
-                      {/* Locked Savings Cards (can_be_withdrawn = false in Master Produk, e.g., Simpanan Pokok) */}
+                      {/* Locked Savings Cards (TIDAK_DITARIK & KHUSUS_BELANJA_POS) */}
                       {(lockedSavings.length > 0
                         ? lockedSavings
-                        : [{ deposit_type_id: 'pokok-default', deposit_name: 'Simpanan Pokok', deposit_code: 'POKOK', saldo: null as number | null }]
+                        : [
+                            {
+                              deposit_type_id: 'pokok-default',
+                              deposit_name: 'Simpanan Pokok',
+                              deposit_code: 'POKOK',
+                              usage_mode: 'TIDAK_DITARIK' as const,
+                              saldo: null as number | null,
+                            },
+                          ]
                       ).map((locked) => (
-                        <div key={locked.deposit_type_id} className="bg-slate-50/80 border border-slate-200 rounded-2xl p-5 flex flex-col justify-between">
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 text-slate-700 font-bold text-sm">
-                                <Lock className="w-4 h-4 text-slate-400" />
-                                <span>{locked.deposit_name}</span>
-                              </div>
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-200/80 text-slate-600 text-[11px] font-semibold">
-                                <Lock className="w-3 h-3" />
-                                <span>Terkunci</span>
-                              </span>
-                            </div>
-
-                            {locked.saldo !== null && (
-                              <div>
-                                <div className="text-xs text-slate-500">Saldo Tersimpan</div>
-                                <div className="text-xl font-black text-slate-700">
-                                  Rp {locked.saldo.toLocaleString('id-ID')}
-                                </div>
-                              </div>
-                            )}
-
-                            <div>
-                              <div className="text-xs text-slate-500">Status Penarikan</div>
-                              <p className="text-xs font-medium text-slate-600 mt-1 leading-relaxed">
-                                Tidak dapat ditarik reguler (Bisa Ditarik: Tidak di Master Produk). Hanya dapat dicairkan saat pengunduran diri melalui menu{' '}
-                                <span className="font-semibold text-slate-800">Kliring &amp; Clearance Anggota</span>.
-                              </p>
-                            </div>
-                          </div>
-                        </div>
+                        <LockedSavingsCard key={locked.deposit_type_id} locked={locked} />
                       ))}
                     </>
                   )}

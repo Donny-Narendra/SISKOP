@@ -41,8 +41,10 @@ export interface DepositHistorySegment {
 export interface LebaranSimulationMember {
   memberId: string;
   memberDepositId?: string;
+  nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir: string | null;
   bankAccount: string;
   bankName: string;
@@ -107,6 +109,7 @@ export interface ExecuteLebaranMassPayoutParams {
   cutOffDate?: string;
   payoutDate?: string;
   satker?: string;
+  memberIds?: string[];
   notes?: string;
   approverId?: string;
 }
@@ -448,12 +451,16 @@ export function buildCutOffBreakdownSummary(
  * melalui endpoint Cloudflare D1 (`/api/deposits/lebaran-cycles?action=simulation`).
  */
 export async function simulateLebaranDisbursement(
-  cutOffDate?: string
+  cutOffDate?: string,
+  satker?: string
 ): Promise<LebaranSimulationSummary> {
   const targetCutOffDate = cutOffDate ? normalizeCutOffDateOnly(cutOffDate) : null;
   const params = new URLSearchParams({ action: 'simulation' });
   if (targetCutOffDate) {
     params.set('cut_off_date', targetCutOffDate);
+  }
+  if (satker && satker.trim()) {
+    params.set('satker', satker.trim());
   }
 
   const res = await apiFetch<
@@ -571,6 +578,10 @@ export async function executeLebaranMassPayout(
   const rawDate = params.payoutDate || params.cutOffDate;
   const normalizedDate = rawDate ? normalizeCutOffDateOnly(rawDate) || rawDate : undefined;
 
+  const normalizedMemberIds = Array.isArray(params.memberIds)
+    ? Array.from(new Set(params.memberIds.map((id) => String(id || '').trim()).filter(Boolean)))
+    : undefined;
+
   const res = await apiFetch<{
     success?: boolean;
     cycleId?: string;
@@ -593,6 +604,9 @@ export async function executeLebaranMassPayout(
       cycle_name: params.cycleName?.trim() || undefined,
       payout_date: normalizedDate,
       satker: params.satker?.trim() || undefined,
+      ...(normalizedMemberIds && normalizedMemberIds.length > 0
+        ? { member_ids: normalizedMemberIds }
+        : {}),
       notes: params.notes?.trim() || undefined,
       approver_id: params.approverId?.trim() || undefined,
     }),

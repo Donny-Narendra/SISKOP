@@ -56,8 +56,10 @@ export interface DepositHistorySegment {
 export interface LebaranSimulationMember {
   memberId: string;
   memberDepositId?: string;
+  nomor_referensi?: string | null;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir: string | null;
   bankAccount: string;
   bankName: string;
@@ -98,6 +100,7 @@ export interface LebaranEngineAccountRow {
   is_terminated: number;
   monthly_summary_json: string | null;
   yearly_summary_json: string | null;
+  nomor_referensi: string | null;
   nrp: string;
   nama: string;
   satker: string | null;
@@ -593,6 +596,7 @@ export async function fetchEligibleLebaranEngineAccounts(
        md.is_terminated,
        md.monthly_summary_json,
        md.yearly_summary_json,
+       a.nomor_referensi,
        a.nrp,
        a.nama,
        a.satker,
@@ -796,8 +800,10 @@ export async function computeLebaranSimulation(
     return {
       memberId: dep.member_id,
       memberDepositId: dep.member_deposit_id,
+      nomor_referensi: dep.nomor_referensi ?? null,
       nrp: dep.nrp || '',
       nama: dep.nama || '',
+      satker: dep.satker ?? null,
       tanggal_lahir: dep.tanggal_lahir ?? null,
       bankAccount: dep.bank_account_number || '',
       bankName: dep.bank_name || 'Bank BRI',

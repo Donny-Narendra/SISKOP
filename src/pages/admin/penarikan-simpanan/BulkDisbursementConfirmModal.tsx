@@ -14,6 +14,7 @@ export interface BulkDisbursementConfirmModalProps {
   onCutOffDateChange?: (date: string) => void;
   totalRemaining?: number;
   isSimulating?: boolean;
+  satkerLabel?: string | null;
 }
 
 export default function BulkDisbursementConfirmModal({
@@ -28,7 +29,8 @@ export default function BulkDisbursementConfirmModal({
   defaultCutOffDate,
   onCutOffDateChange,
   totalRemaining = 0,
-  isSimulating = false
+  isSimulating = false,
+  satkerLabel = null
 }: BulkDisbursementConfirmModalProps) {
   const currentYear = new Date().getFullYear();
   const normalizedDefaultDate = defaultCutOffDate ? defaultCutOffDate.slice(0, 10) : '';
@@ -133,7 +135,10 @@ export default function BulkDisbursementConfirmModal({
                 </p>
               )}
               <p className="text-xs text-red-700">
-                Mutasi penarikan akan dicatat ke buku transaksi simpanan masing-masing anggota secara permanen.
+                Pencairan menyalurkan 100% saldo terkumpul hingga kembali ke Rp 0 (riwayat lunas /{' '}
+                <code className="font-mono font-semibold">paid: true</code> tetap terjaga), memperbarui{' '}
+                <code className="font-mono font-semibold">member_deposits</code>, serta mencatat 1 baris{' '}
+                <code className="font-mono font-semibold">cash_flow</code> konsolidasi.
               </p>
             </div>
           </div>
@@ -159,13 +164,21 @@ export default function BulkDisbursementConfirmModal({
               </div>
               <div>
                 <span className="text-xs font-semibold uppercase text-slate-500 tracking-wider">
-                  Total Dana Dicairkan
+                  Total Dana Dicairkan (100%)
                 </span>
                 <p className="text-xl font-bold text-emerald-600 mt-0.5">
                   Rp {totalAmount.toLocaleString('id-ID')}
                 </p>
               </div>
             </div>
+            {satkerLabel && (
+              <div className="pt-2 border-t border-slate-200/80 text-xs text-slate-700 flex items-center justify-between">
+                <span>Cakupan Satker:</span>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                  {satkerLabel}
+                </span>
+              </div>
+            )}
             {(totalRemaining > 0 || isSimulating) && (
               <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between text-xs">
                 {totalRemaining > 0 && (

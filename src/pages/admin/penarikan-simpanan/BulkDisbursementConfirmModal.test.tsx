@@ -65,4 +65,17 @@ describe('BulkDisbursementConfirmModal', () => {
     expect(html).toContain('Sedang Memproses Pencairan Massal...');
     expect(html).toContain('Mengeksekusi...');
   });
+
+  it('renders 100% Engine 2 summary copy (member_deposits, cash_flow, paid: true) and satkerLabel when provided', () => {
+    const html = renderToStaticMarkup(
+      <BulkDisbursementConfirmModal {...defaultProps} satkerLabel="POLRES METRO" />
+    );
+
+    expect(html).toContain('100% saldo terkumpul hingga kembali ke Rp 0');
+    expect(html).toContain('paid: true');
+    expect(html).toContain('member_deposits');
+    expect(html).toContain('cash_flow');
+    expect(html).toContain('Cakupan Satker:');
+    expect(html).toContain('POLRES METRO');
+  });
 });
