@@ -111,13 +111,16 @@ describe('functions/api/sync/versions onRequestGet', () => {
     expect(db.executedQueries).toHaveLength(0);
   });
 
-  it('returns all 5 whitelisted tables with Cache-Control: no-store by default', async () => {
+  it('returns all 8 whitelisted tables with Cache-Control: no-store by default', async () => {
     const db = makeMockDb([
       { table_name: 'anggota', version: 5, updated_at: '2026-12-12 01:00:00' },
       { table_name: 'deposit_types', version: 2, updated_at: '2026-12-12 01:05:00' },
       { table_name: 'loan_types', version: 4, updated_at: '2026-12-12 01:10:00' },
       { table_name: 'products', version: 3, updated_at: '2026-12-12 01:15:00' },
       { table_name: 'savings_rate_tiers', version: 8, updated_at: '2026-12-12 01:20:00' },
+      { table_name: 'active_loans', version: 1, updated_at: '2026-12-14 00:00:00' },
+      { table_name: 'member_deposits', version: 1, updated_at: '2026-12-14 00:00:00' },
+      { table_name: 'flexible_credits', version: 1, updated_at: '2026-12-14 00:00:00' },
     ]);
 
     const res = await onRequestGet(
@@ -138,6 +141,9 @@ describe('functions/api/sync/versions onRequestGet', () => {
         loan_types: 4,
         products: 3,
         savings_rate_tiers: 8,
+        active_loans: 1,
+        member_deposits: 1,
+        flexible_credits: 1,
       },
       updatedAt: {
         anggota: '2026-12-12 01:00:00',
@@ -145,6 +151,9 @@ describe('functions/api/sync/versions onRequestGet', () => {
         loan_types: '2026-12-12 01:10:00',
         products: '2026-12-12 01:15:00',
         savings_rate_tiers: '2026-12-12 01:20:00',
+        active_loans: '2026-12-14 00:00:00',
+        member_deposits: '2026-12-14 00:00:00',
+        flexible_credits: '2026-12-14 00:00:00',
       },
     });
     expect(db.executedQueries).toHaveLength(1);
@@ -154,6 +163,9 @@ describe('functions/api/sync/versions onRequestGet', () => {
       'loan_types',
       'products',
       'savings_rate_tiers',
+      'active_loans',
+      'member_deposits',
+      'flexible_credits',
     ]);
   });
 

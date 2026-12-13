@@ -1,6 +1,6 @@
 /**
  * Shared Cloudflare D1 helper for dirty-flag version tracking (`sync_versions`)
- * across master data tables (`anggota`, `deposit_types`, `loan_types`, `products`, `savings_rate_tiers`).
+ * across master data tables and the 3 transaction engine tables.
  */
 
 export type SyncMasterTable =
@@ -8,7 +8,10 @@ export type SyncMasterTable =
   | 'deposit_types'
   | 'loan_types'
   | 'products'
-  | 'savings_rate_tiers';
+  | 'savings_rate_tiers'
+  | 'active_loans'
+  | 'member_deposits'
+  | 'flexible_credits';
 
 export const ALLOWED_SYNC_TABLES: readonly SyncMasterTable[] = [
   'anggota',
@@ -16,6 +19,9 @@ export const ALLOWED_SYNC_TABLES: readonly SyncMasterTable[] = [
   'loan_types',
   'products',
   'savings_rate_tiers',
+  'active_loans',
+  'member_deposits',
+  'flexible_credits',
 ] as const;
 
 const ALLOWED_SYNC_TABLE_SET: ReadonlySet<string> = new Set(ALLOWED_SYNC_TABLES);

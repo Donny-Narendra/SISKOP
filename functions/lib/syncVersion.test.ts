@@ -52,13 +52,16 @@ describe('functions/lib/syncVersion', () => {
     vi.restoreAllMocks();
   });
 
-  it('exposes the 5 allowed master tables and validates them strictly', () => {
+  it('exposes the 8 allowed sync tables (5 master + 3 engines) and validates them strictly', () => {
     expect(ALLOWED_SYNC_TABLES).toEqual([
       'anggota',
       'deposit_types',
       'loan_types',
       'products',
       'savings_rate_tiers',
+      'active_loans',
+      'member_deposits',
+      'flexible_credits',
     ]);
 
     expect(isAllowedSyncTable('anggota')).toBe(true);
@@ -66,6 +69,9 @@ describe('functions/lib/syncVersion', () => {
     expect(isAllowedSyncTable('loan_types')).toBe(true);
     expect(isAllowedSyncTable('products')).toBe(true);
     expect(isAllowedSyncTable('savings_rate_tiers')).toBe(true);
+    expect(isAllowedSyncTable('active_loans')).toBe(true);
+    expect(isAllowedSyncTable('member_deposits')).toBe(true);
+    expect(isAllowedSyncTable('flexible_credits')).toBe(true);
 
     expect(isAllowedSyncTable('savings_rate_tier')).toBe(false);
     expect(isAllowedSyncTable('users')).toBe(false);
@@ -76,16 +82,26 @@ describe('functions/lib/syncVersion', () => {
   });
 
   it('parseSyncTablesParam defaults to all tables when null or blank', () => {
+    const allTables = [
+      'anggota',
+      'deposit_types',
+      'loan_types',
+      'products',
+      'savings_rate_tiers',
+      'active_loans',
+      'member_deposits',
+      'flexible_credits',
+    ];
     expect(parseSyncTablesParam(null)).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
+      tables: allTables,
       hadExplicitInput: false,
     });
     expect(parseSyncTablesParam('')).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
+      tables: allTables,
       hadExplicitInput: false,
     });
     expect(parseSyncTablesParam('   ')).toEqual({
-      tables: ['anggota', 'deposit_types', 'loan_types', 'products', 'savings_rate_tiers'],
+      tables: allTables,
       hadExplicitInput: false,
     });
   });

@@ -2183,5 +2183,36 @@ updated: 2026-10-30T20:50:00+07:00
 | 93 | 2026-11-12 | 2026-11-12 | 1 day |
 | 94 | 2026-11-12 | 2026-11-12 | 1 day |
 
+---
+
+## Arsitektur 3 Mesin "1 Baris + JSON" SISKOP (Master Roadmap 5 Fase)
+
+Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROADMAP.md`.
+
+### Phase 115 (3-Engine Fase 1): Fondasi, Skema Aditif D1 (`--local`), Pure Calculation Engines, & Backfill Rekonsiliasi Rp 0
+**Status:** 🔄 In Progress
+**Objective:** Membangun fondasi arsitektur 3 Mesin ("1 Baris + JSON") secara aditif (Expand -> Backfill) tanpa mengubah endpoint/UI produksi eksisting: migrasi `0017_three_engine_schema_expand.sql` (`--local`), whitelist `sync_versions` (`active_loans`, `member_deposits`, `flexible_credits`), 3 pure calculation engines (`src/shared/engines/`) + unit test Vitest, serta skrip backfill idempoten dengan gerbang rekonsiliasi selisih **Rp 0**.
+
+### Phase 116 (3-Engine Fase 2): Cutover Mesin 2 — Simpanan (`member_deposits`)
+**Status:** ⬜ Planned
+**Depends on:** Phase 115
+**Objective:** Cutover setoran batch + **cancel pembayaran**, pemakaian POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, dan cache lokal `member_deposits`.
+
+### Phase 117 (3-Engine Fase 3): Cutover Mesin 1 — Pinjaman Berjadwal (`loans`)
+**Status:** ⬜ Planned
+**Depends on:** Phase 116
+**Objective:** Hentikan penulisan `loan_schedules`, aktifkan jadwal virtual 1..200, angsuran FIFO batch + **cancel pembayaran**, Top-Up 1 baris rentang, pruning arsip `monthly_summary_json`, dan cache lokal `active_loans`.
+
+### Phase 118 (3-Engine Fase 4): Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`)
+**Status:** ⬜ Planned
+**Depends on:** Phase 117
+**Objective:** Penyatuan `BON_TOKO`, `DANA_TALANGAN` (Gagal Debet), `BAYAR_SENDIRI`, akumulasi + manual `due_date` + overdue Admin override, Angsuran ke-n, siklus `PAID`, dan cache lokal `flexible_credits`.
+
+### Phase 119 (3-Engine Fase 5): Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive
+**Status:** ⬜ Planned
+**Depends on:** Phase 118
+**Objective:** Perluasan CHECK `RESIGNED_DEBT` pada `anggota.membership_status` & `monthly_member_summaries`, penutupan atomik 3 mesin -> `SISA_KLIRING` + pembekuan hak SHU di `member_settlements`, integrasi Tabel 3B `/admin/tutup-bulan` & RAT, dan arsip tabel lama.
+
+
 
 
