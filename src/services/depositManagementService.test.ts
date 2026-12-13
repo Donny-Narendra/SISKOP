@@ -28,9 +28,15 @@ vi.mock('../lib/apiClient', () => ({
 }));
 
 describe('depositManagementService', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
     clearTierCache();
+    await clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    await clearAllMasterSyncCache();
+    vi.unstubAllGlobals();
   });
 
   describe('getDepositTypes', () => {
@@ -459,6 +465,118 @@ describe('depositManagementService', () => {
         method: 'GET',
       });
       expect(res).toEqual(payload);
+    });
+
+    it('getRealtimeMemberDeposits("m-1") memanggil endpoint &realtime=1 untuk member m-1', async () => {
+      const payload = { accounts: [{ id: 'md-m1', member_id: 'm-1', balance: 120000 }], transactions: [], types: [] };
+      vi.mocked(apiFetch).mockResolvedValue(payload);
+
+      const res = await getRealtimeMemberDeposits('m-1');
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all&member_id=m-1&realtime=1', {
+        method: 'GET',
+      });
+      expect(res).toEqual(payload);
+    });
+
+    it('usage_mode round-trip pada getDepositTypes & addDepositType mempertahankan usage_mode dan menginvalidasi cache deposit_types', async () => {
+      let serverVersion = 1;
+      const serverTypes = [
+        {
+          id: 'dt-sw',
+          code: 'WAJIB',
+          name: 'Simpanan Wajib',
+          frequency_type: 'monthly',
+          default_amount: 200000,
+          can_be_withdrawn: false,
+          usage_mode: 'TIDAK_DITARIK' as DepositUsageMode,
+          is_active: true,
+        },
+        {
+          id: 'dt-sb',
+          code: 'BELANJA',
+          name: 'Simpanan Belanja',
+          frequency_type: 'monthly',
+          default_amount: 50000,
+          can_be_withdrawn: false,
+          is_active: true,
+        },
+        {
+          id: 'dt-sl',
+          code: 'LEBARAN',
+          name: 'Simpanan Lebaran',
+          frequency_type: 'monthly',
+          default_amount: 100000,
+          can_be_withdrawn: true,
+          usage_mode: 'PENCAIRAN_MASSAL' as DepositUsageMode,
+          is_active: true,
+        },
+      ];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                versions: { deposit_types: serverVersion, savings_rate_tiers: 1 },
+                updatedAt: { deposit_types: '2026-12-13T00:00:00Z' },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          )
+        )
+      );
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: RequestInit) => {
+        if (url === '/api/deposits/types' && (!opts?.method || opts.method === 'GET')) {
+          return { types: [...serverTypes] };
+        }
+        if (url === '/api/deposits/types' && opts?.method === 'POST') {
+          const parsed = JSON.parse(String(opts.body));
+          const created = { id: 'dt-voucher', ...parsed };
+          serverTypes.push(created);
+          serverVersion += 1;
+          return { success: true, type: created };
+        }
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
+        }
+        return {};
+      });
+
+      const initialTypes = await getDepositTypes();
+      expect(initialTypes.find((t) => t.code === 'WAJIB')?.usage_mode).toBe('TIDAK_DITARIK');
+      expect(initialTypes.find((t) => t.code === 'BELANJA')?.usage_mode).toBe('KHUSUS_BELANJA_POS');
+      expect(initialTypes.find((t) => t.code === 'LEBARAN')?.usage_mode).toBe('PENCAIRAN_MASSAL');
+
+      const created = await addDepositType({
+        code: 'VOUCHER_POS',
+        name: 'Simpanan Voucher Toko',
+        frequency_type: 'monthly',
+        default_amount: 75000,
+        can_be_withdrawn: false,
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        is_active: true,
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: 'VOUCHER_POS',
+          name: 'Simpanan Voucher Toko',
+          frequency_type: 'monthly',
+          default_amount: 75000,
+          can_be_withdrawn: false,
+          usage_mode: 'KHUSUS_BELANJA_POS',
+          is_active: true,
+        }),
+      });
+      expect(created.usage_mode).toBe('KHUSUS_BELANJA_POS');
+
+      const refreshedTypes = await getDepositTypes();
+      expect(refreshedTypes.find((t) => t.code === 'VOUCHER_POS')?.usage_mode).toBe(
+        'KHUSUS_BELANJA_POS'
+      );
     });
 
     it('parseMonthlySummary, parseYearlySummary, dan getMemberDepositBills membaca Engine 2 JSON dengan benar', async () => {

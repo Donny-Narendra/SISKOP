@@ -588,6 +588,7 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
 
       const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedMasterData');
       const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
       vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
         belanjaBalance: 100000,
@@ -617,6 +618,7 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
 
       expect(res.success).toBe(true);
       expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
       expect(invalidateSpy).not.toHaveBeenCalled();
       expect(patchSpy).toHaveBeenCalledTimes(1);
       // Must NOT pass overrideVersion (3rd argument)
@@ -706,6 +708,71 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
 
       expect(res.success).toBe(true);
       expect(res.saleId).toBe('sale-safe-patch');
+    });
+
+    it('patches BELANJA cache for partial spend on a new month without calling /api/sync/versions or bumping version', async () => {
+      await masterSyncCache.loadSyncedMasterData<MemberDeposit[]>({
+        tableName: 'member_deposits',
+        prefetchedVersions: { versions: { member_deposits: 12 }, updatedAt: {} },
+        fetcher: async () => [
+          {
+            id: 'md-belanja-partial',
+            member_id: 'member-belanja-partial',
+            deposit_type_id: 'dt-belanja',
+            deposit_type_code: 'BELANJA',
+            usage_mode: 'KHUSUS_BELANJA_POS',
+            balance: 150000,
+            total_in_all_time: 150000,
+            total_out_all_time: 0,
+            status: 'ACTIVE',
+            monthly_summary_json: JSON.stringify({
+              '2026-11': { in: 150000, out: 0, end_bal: 150000, paid: true },
+            }),
+          },
+        ],
+      });
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+        belanjaBalance: 150000,
+        remainingCreditLimit: 500000,
+        thpSafetyThreshold: 1500000,
+      });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-partial-1',
+        sale_number: 'POS2612-0091',
+      });
+
+      const res = await processCheckout({
+        memberId: 'member-belanja-partial',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Minyak', qty: 1, price: 40000 }],
+        subtotal: 40000,
+        discount: 0,
+        totalAmount: 40000,
+        paidCash: 0,
+        paidDeposit: 40000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+        transactionDate: '2026-12-14',
+      });
+
+      expect(res.success).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const cachedAfter = await masterSyncCache.getCachedMasterWithinCooldown<MemberDeposit[]>(
+        'member_deposits'
+      );
+      expect(cachedAfter?.version).toBe(12);
+      const patched = cachedAfter?.data.find((d) => d.id === 'md-belanja-partial');
+      expect(patched?.balance).toBe(110000);
+      expect(patched?.total_out_all_time).toBe(40000);
+      expect(patched?.monthly_summary?.['2026-12']).toMatchObject({
+        out: 40000,
+        end_bal: 110000,
+        refs: ['POS2612-0091'],
+      });
     });
   });
 });

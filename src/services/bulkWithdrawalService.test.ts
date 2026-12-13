@@ -421,6 +421,50 @@ describe('bulkWithdrawalService', () => {
       ).rejects.toThrow('ID anggota wajib diisi.');
       expect(apiFetch).not.toHaveBeenCalled();
     });
+
+    it('cancelLebaranPayoutCycle supports optional memberId directly and skips cache invalidation on API error', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        cycleId: 'cycle-09',
+        cancelledCount: 1,
+        reversedAmount: 1800000,
+        cycleStatus: 'COMPLETED',
+      });
+
+      const directMemberCancel = await cancelLebaranPayoutCycle({
+        cycleId: 'cycle-09',
+        memberId: 'mem-19',
+        reason: '   ',
+      });
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/lebaran-payout', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'cancel_pencairan',
+          cycle_id: 'cycle-09',
+          member_id: 'mem-19',
+          reason: undefined,
+        }),
+      });
+      expect(directMemberCancel).toEqual({
+        success: true,
+        cycleId: 'cycle-09',
+        cancelledCount: 1,
+        reversedAmount: 1800000,
+        cycleStatus: 'COMPLETED',
+      });
+      expect(invalidateMasterCache).toHaveBeenCalledWith('member_deposits');
+
+      vi.clearAllMocks();
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new ApiError(400, 'Siklus belum selesai dicairkan.')
+      );
+
+      await expect(
+        cancelLebaranPayoutCycle({ cycleId: 'cycle-draft', reason: 'Batal' })
+      ).rejects.toThrow('Siklus belum selesai dicairkan.');
+      expect(invalidateMasterCache).not.toHaveBeenCalled();
+    });
   });
 
   describe('rejectDisbursementDraft', () => {

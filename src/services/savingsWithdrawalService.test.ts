@@ -325,4 +325,108 @@ describe('savingsWithdrawalService', () => {
     );
     expect(invalidateMasterCache).not.toHaveBeenCalled();
   });
+
+  it('excludes CLOSED/terminated PENCAIRAN_MASSAL accounts from getWithdrawableSavings and resolves fallback deposit_types in getLockedSavings', async () => {
+    (apiFetch as any).mockResolvedValueOnce({
+      accounts: [
+        {
+          id: 'md-leb-closed',
+          member_id: 'mem-2',
+          deposit_type_id: 'dt-leb',
+          balance: 500000,
+          status: 'CLOSED',
+          deposit_types: {
+            id: 'dt-leb',
+            code: 'LEBARAN',
+            name: 'Simpanan Lebaran',
+            can_be_withdrawn: true,
+            usage_mode: 'PENCAIRAN_MASSAL',
+          },
+        },
+        {
+          id: 'md-leb-terminated',
+          member_id: 'mem-2',
+          deposit_type_id: 'dt-leb2',
+          balance: 250000,
+          is_terminated: true,
+          deposit_types: {
+            id: 'dt-leb2',
+            code: 'LEBARAN_2',
+            name: 'Simpanan Lebaran II',
+            can_be_withdrawn: true,
+            usage_mode: 'PENCAIRAN_MASSAL',
+          },
+        },
+        {
+          id: 'md-ss-active',
+          member_id: 'mem-2',
+          deposit_type_id: 'dt-ss',
+          balance: 300000,
+          status: 'ACTIVE',
+          deposit_types: {
+            id: 'dt-ss',
+            code: 'SUKARELA',
+            name: 'Simpanan Sukarela',
+            can_be_withdrawn: true,
+            usage_mode: 'PENCAIRAN_MASSAL',
+          },
+        },
+      ],
+    });
+
+    const withdrawable = await getWithdrawableSavings('mem-2');
+    expect(withdrawable).toEqual([
+      {
+        member_deposit_id: 'md-ss-active',
+        deposit_type_id: 'dt-ss',
+        deposit_name: 'Simpanan Sukarela',
+        deposit_code: 'SUKARELA',
+        saldo: 300000,
+      },
+    ]);
+
+    (apiFetch as any).mockResolvedValueOnce({
+      accounts: [
+        {
+          id: 'md-bel-zero',
+          member_id: 'mem-2',
+          deposit_type_id: 'dt-bel',
+          balance: 0,
+          deposit_types: {
+            id: 'dt-bel',
+            code: 'BELANJA',
+            name: 'Simpanan Belanja',
+            can_be_withdrawn: true,
+            is_active: true,
+          },
+        },
+        {
+          id: 'md-inactive',
+          member_id: 'mem-2',
+          deposit_type_id: 'dt-old',
+          balance: 100000,
+          deposit_types: {
+            id: 'dt-old',
+            code: 'OLD',
+            name: 'Produk Lama',
+            can_be_withdrawn: false,
+            is_active: false,
+          },
+        },
+      ],
+    });
+
+    const locked = await getLockedSavings('mem-2');
+    expect(locked).toEqual([
+      {
+        deposit_type_id: 'dt-bel',
+        deposit_name: 'Simpanan Belanja',
+        deposit_code: 'BELANJA',
+        saldo: 0,
+        usage_mode: 'KHUSUS_BELANJA_POS',
+        lock_reason:
+          'Khusus Belanja di Kasir POS (tidak dapat ditarik tunai reguler, kecuali saat kliring pengunduran diri).',
+      },
+    ]);
+  });
 });
