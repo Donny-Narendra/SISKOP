@@ -176,6 +176,8 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
 
       // Headers and breadcrumbs
       expect(html).toContain('Matriks Tracking Pembayaran Simpanan Tahunan');
+      expect(html).toContain('data-testid="refresh-matrix-btn"');
+      expect(html).toContain('Segarkan Data');
       expect(html).toContain('SIMKOP');
       expect(html).toContain('Matriks Pembayaran');
 
@@ -1147,6 +1149,115 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
         totalFailed: 0,
         insertedCount: 2,
         totalAmount: 400000,
+      });
+    });
+
+    it('handleGlobalCheckAllUntilCurrentMonth skips periods marked paid in monthly_summary_json (even at Rp 0 balance) and sends batch_ref', async () => {
+      const postedPayloads: any[] = [];
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit): Promise<any> => {
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (url === '/api/deposits?view=all' && method === 'GET') {
+          return {
+            types: [
+              { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja', default_amount: 50000 },
+              { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran', default_amount: 50000 },
+            ],
+            accounts: [
+              {
+                id: 'md-b-zero',
+                member_id: 'm-1',
+                deposit_type_id: 'dt-b',
+                balance: 0,
+                monthly_summary_json: JSON.stringify({
+                  '2026-03': { in: 50000, out: 50000, end_bal: 0, paid: true },
+                }),
+              },
+              {
+                id: 'md-l-open',
+                member_id: 'm-1',
+                deposit_type_id: 'dt-l',
+                balance: 0,
+                monthly_summary_json: JSON.stringify({
+                  '2026-02': { in: 100000, out: 100000, end_bal: 0, paid: false, refs: ['SALDO-AWAL-2026-02'] },
+                }),
+              },
+            ],
+            transactions: [],
+          };
+        }
+        if (url === '/api/deposits/transactions' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          postedPayloads.push(body);
+          const items = Array.isArray(body?.items) ? body.items : [];
+          return {
+            success: true,
+            transactions: items.map((row: any, idx: number) => ({
+              id: `tx-e2-${idx + 1}`,
+              member_deposit_id: row.member_deposit_id,
+              amount: row.amount,
+              for_month: row.for_month,
+              for_year: row.for_year,
+              created_at: row.created_at,
+            })),
+          };
+        }
+        return {};
+      });
+
+      const plan = {
+        items: [
+          {
+            memberId: 'm-1',
+            memberNrp: '00010001',
+            memberName: 'Budi Santoso',
+            depositTypeCode: 'BELANJA' as const,
+            month: 3,
+            year: 2026,
+            amount: 50000,
+            targetAmount: 50000,
+          },
+          {
+            memberId: 'm-1',
+            memberNrp: '00010001',
+            memberName: 'Budi Santoso',
+            depositTypeCode: 'LEBARAN' as const,
+            month: 3,
+            year: 2026,
+            amount: 50000,
+            targetAmount: 50000,
+          },
+        ],
+        affectedMemberCount: 1,
+        totalItems: 2,
+        totalAmount: 100000,
+      };
+
+      let res: any;
+      try {
+        res = await handleGlobalCheckAllUntilCurrentMonth({
+          plan,
+          selectedYear: 2026,
+          targetMonths: [3],
+          rangeLabel: 'Mar-26',
+          setIsBulkChecking: vi.fn(),
+          setBulkCheckProgress: vi.fn(),
+          setBulkCheckSummary: vi.fn(),
+        });
+      } finally {
+        setupDefaultApiFetchMock();
+      }
+
+      expect(postedPayloads).toHaveLength(1);
+      expect(typeof postedPayloads[0].batch_ref).toBe('string');
+      expect(postedPayloads[0].batch_ref).toContain('BATCH-MATRIX-2026-');
+      expect(postedPayloads[0].items).toHaveLength(1);
+      expect(postedPayloads[0].items[0].deposit_type_code).toBe('LEBARAN');
+      expect(res).toEqual({
+        totalSuccess: 1,
+        totalFailed: 0,
+        insertedCount: 1,
+        totalAmount: 50000,
       });
     });
 

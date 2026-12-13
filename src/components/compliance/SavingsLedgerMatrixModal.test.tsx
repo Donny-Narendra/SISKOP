@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import SavingsLedgerMatrixModal, {
+  deriveModalStateFromMemberDeposits,
   formatRateBadge,
   getBadgeColorClass,
   getMonthName,
@@ -669,7 +670,7 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
       expect(html).toContain('Simpan Setoran');
     });
 
-    it('renders uncheck confirmation modal requiring reason (min 3 chars) and warning about reversal journal & audit logs', () => {
+    it('renders uncheck confirmation modal using Cancel Pembayaran terminology and zero audit_logs copy', () => {
       const html = renderToStaticMarkup(
         <SavingsLedgerMatrixModal
           memberId="m-123"
@@ -688,16 +689,64 @@ describe('SavingsLedgerMatrixModal Component & FIFO Matching Tests', () => {
       );
 
       expect(html).toContain('data-testid="uncheck-modal"');
-      expect(html).toContain('Konfirmasi Pembatalan Setoran');
+      expect(html).toContain('Konfirmasi Cancel Pembayaran Setoran');
       expect(html).toContain('Periode Nov-26');
-      expect(html).toContain('Jurnal Balik (Koreksi / Pembatalan)');
-      expect(html).toContain('Jejak Audit (Audit Logs)');
+      expect(html).toContain('cancel pembayaran setoran untuk periode ini');
+      expect(html).toContain('Arus Kas');
+      expect(html).not.toContain('Jejak Audit (Audit Logs)');
+      expect(html).not.toContain('Audit Logs');
+      expect(html).not.toContain('audit_logs');
+      expect(html.toLowerCase()).not.toContain('gagal debet');
       expect(html).toContain('minimal 3 karakter');
       expect(html).toContain('minLength="3"');
       expect(html).toContain('data-testid="uncheck-reason-input"');
       expect(html).toContain('data-testid="uncheck-confirm-btn"');
       expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="uncheck-confirm-btn"/);
-      expect(html).toContain('Konfirmasi Pembatalan');
+      expect(html).toContain('Konfirmasi Cancel Pembayaran');
+    });
+
+    it('derives checked months from Engine 2 monthly_summary_json and preserves paid: true when BELANJA/LEBARAN balance is Rp 0', () => {
+      const derived = deriveModalStateFromMemberDeposits({
+        effectiveCutoffDate: '2026-03-01',
+        memberDepositsData: [
+          {
+            id: 'md-belanja-0',
+            deposit_type_code: 'BELANJA',
+            balance: 0,
+            monthly_summary_json: JSON.stringify({
+              '2026-03': { in: 50000, out: 0, end_bal: 50000, paid: true },
+              '2026-04': { in: 50000, out: 100000, end_bal: 0, paid: true },
+            }),
+            deposit_types: { id: 'dt-b', code: 'BELANJA', name: 'Simpanan Belanja' },
+            deposit_transactions: [],
+          },
+          {
+            id: 'md-lebaran-0',
+            deposit_type_code: 'LEBARAN',
+            balance: 0,
+            monthly_summary_json: JSON.stringify({
+              '2026-02': { in: 300000, out: 0, end_bal: 300000, paid: false, refs: ['SALDO-AWAL-2026-02'] },
+              '2026-03': { in: 50000, out: 350000, end_bal: 0, paid: true },
+            }),
+            deposit_types: { id: 'dt-l', code: 'LEBARAN', name: 'Simpanan Lebaran' },
+            deposit_transactions: [],
+          },
+        ],
+      });
+
+      // BELANJA balance is Rp 0 after POS spend, but paid: true months remain checked & reconciled
+      expect(derived.dbBalances.BELANJA).toBe(0);
+      expect(derived.withdrawals.BELANJA).toBe(100000);
+      expect(Array.from(derived.checkedMonths.BELANJA)).toEqual(['2026-03', '2026-04']);
+      expect(derived.monthAmounts.BELANJA.get('2026-03')).toBe(50000);
+      expect(derived.monthAmounts.BELANJA.get('2026-04')).toBe(50000);
+
+      // LEBARAN balance is Rp 0 after 100% Pencairan Massal, opening balance + paid month preserved
+      expect(derived.dbBalances.LEBARAN).toBe(0);
+      expect(derived.openingBalances.LEBARAN).toBe(300000);
+      expect(derived.withdrawals.LEBARAN).toBe(350000);
+      expect(Array.from(derived.checkedMonths.LEBARAN)).toEqual(['2026-03']);
+      expect(derived.monthAmounts.LEBARAN.get('2026-03')).toBe(50000);
     });
 
     it('renders audit history modal displaying chronological list of actions and performers', () => {

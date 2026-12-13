@@ -12,9 +12,12 @@ import {
   User,
   ShieldCheck,
   Loader2,
-  Sparkles
+  Sparkles,
+  RefreshCw
 } from 'lucide-react';
 import { apiFetch } from '../../lib/apiClient';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
+import { parseMonthlySummary } from '../../services/depositManagementService';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   getRateTiers,
@@ -210,6 +213,254 @@ export {
   getInitialSavingsCutOffDate
 };
 
+export interface DerivedModalDepositState {
+  memberDepositMap: Record<string, string>;
+  dbBalances: Record<DepositTabType, number>;
+  openingBalances: Record<DepositTabType, number>;
+  withdrawals: Record<DepositTabType, number>;
+  checkedMonths: Record<DepositTabType, Set<string>>;
+  monthAmounts: Record<DepositTabType, Map<string, number>>;
+}
+
+export function deriveModalStateFromMemberDeposits(params: {
+  memberDepositsData: any[];
+  effectiveCutoffDate: string | null;
+  initialDbBalances?: Partial<Record<DepositTabType, number>>;
+  initialOpeningBalances?: Partial<Record<DepositTabType, number>>;
+  initialWithdrawals?: Partial<Record<DepositTabType, number>>;
+  initialCheckedMonths?: Partial<Record<DepositTabType, string[]>>;
+}): DerivedModalDepositState {
+  const {
+    memberDepositsData,
+    effectiveCutoffDate,
+    initialDbBalances,
+    initialOpeningBalances,
+    initialWithdrawals,
+    initialCheckedMonths,
+  } = params;
+
+  const map: Record<string, string> = {};
+  const newDbBalances: Record<DepositTabType, number> = {
+    WAJIB: initialDbBalances?.WAJIB ?? 0,
+    BELANJA: initialDbBalances?.BELANJA ?? 0,
+    LEBARAN: initialDbBalances?.LEBARAN ?? 0,
+  };
+  const newOpeningBalances: Record<DepositTabType, number> = {
+    WAJIB: initialOpeningBalances?.WAJIB ?? 0,
+    BELANJA: initialOpeningBalances?.BELANJA ?? 0,
+    LEBARAN: initialOpeningBalances?.LEBARAN ?? 0,
+  };
+  const newWithdrawals: Record<DepositTabType, number> = {
+    WAJIB: initialWithdrawals?.WAJIB ?? 0,
+    BELANJA: initialWithdrawals?.BELANJA ?? 0,
+    LEBARAN: initialWithdrawals?.LEBARAN ?? 0,
+  };
+  const newCheckedMonths: Record<DepositTabType, Set<string>> = {
+    WAJIB: new Set(initialCheckedMonths?.WAJIB || []),
+    BELANJA: new Set(initialCheckedMonths?.BELANJA || []),
+    LEBARAN: new Set(initialCheckedMonths?.LEBARAN || []),
+  };
+  const newMonthAmounts: Record<DepositTabType, Map<string, number>> = {
+    WAJIB: new Map(),
+    BELANJA: new Map(),
+    LEBARAN: new Map(),
+  };
+
+  if (!Array.isArray(memberDepositsData) || memberDepositsData.length === 0) {
+    return {
+      memberDepositMap: map,
+      dbBalances: newDbBalances,
+      openingBalances: newOpeningBalances,
+      withdrawals: newWithdrawals,
+      checkedMonths: newCheckedMonths,
+      monthAmounts: newMonthAmounts,
+    };
+  }
+
+  const isOpeningTx = (t: any) => isOpeningOrMigrationDepositDescription(t.description);
+
+  for (const md of memberDepositsData as any[]) {
+    const typeObj = Array.isArray(md.deposit_types) ? md.deposit_types[0] : md.deposit_types;
+    const typeName = String(typeObj?.name || '').toLowerCase();
+    const typeCode = String(typeObj?.code || md.deposit_type_code || '').toUpperCase();
+
+    let tab: DepositTabType | null = null;
+    if (typeCode === 'WAJIB' || typeCode === 'SW' || typeName.includes('wajib')) {
+      tab = 'WAJIB';
+    } else if (typeCode === 'BELANJA' || typeCode === 'SB' || typeName.includes('belanja')) {
+      tab = 'BELANJA';
+    } else if (
+      typeCode === 'LEBARAN' ||
+      typeCode === 'SL' ||
+      typeCode === 'SHR' ||
+      typeName.includes('lebaran') ||
+      typeName.includes('hari raya')
+    ) {
+      tab = 'LEBARAN';
+    }
+
+    if (!tab) continue;
+    map[tab] = md.id;
+
+    const txs: any[] = Array.isArray(md.deposit_transactions) ? md.deposit_transactions : [];
+    const monthlySummary = parseMonthlySummary(md.monthly_summary ?? md.monthly_summary_json);
+    const summaryEntries = Object.entries(monthlySummary);
+
+    if (summaryEntries.length > 0) {
+      let openingAmt = 0;
+      let totalWithdrawalsAmt = 0;
+      let summaryNet = 0;
+
+      for (const [rawPeriodKey, bucket] of summaryEntries) {
+        const match = String(rawPeriodKey || '')
+          .trim()
+          .match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+        if (!match) continue;
+
+        const bYear = Number(match[1]);
+        const bMonth = Number(match[2]);
+        const normalizedKey = `${bYear}-${String(bMonth).padStart(2, '0')}`;
+        const bucketIn = Math.max(0, Math.round(Number(bucket?.in ?? 0)));
+        const bucketOut = Math.max(0, Math.round(Number(bucket?.out ?? 0)));
+        const isPaid = Boolean(bucket?.paid);
+        const isOpeningBucket = Boolean(
+          bucket?.refs?.some((r) => String(r).toUpperCase().startsWith('SALDO-AWAL'))
+        );
+        const isPreCutoff = effectiveCutoffDate
+          ? isMonthBeforeCutOff(bYear, bMonth, effectiveCutoffDate)
+          : false;
+
+        summaryNet += bucketIn - bucketOut;
+
+        if (isOpeningBucket || isPreCutoff) {
+          openingAmt += bucketIn - bucketOut;
+        } else {
+          totalWithdrawalsAmt += bucketOut;
+        }
+
+        // Pertahankan status paid: true meski saldo BELANJA/LEBARAN menjadi Rp 0 pasca pemakaian POS / pencairan
+        if (!isPreCutoff && (!isOpeningBucket || isPaid)) {
+          if (isPaid || bucketIn > 0) {
+            newCheckedMonths[tab].add(normalizedKey);
+            if (bucketIn > 0) {
+              newMonthAmounts[tab].set(normalizedKey, bucketIn);
+            }
+          }
+        }
+      }
+
+      if (effectiveCutoffDate) {
+        let fallbackTxOpeningAmt = 0;
+        let fallbackPreCutoffNet = 0;
+        if (openingAmt === 0 && txs.length > 0) {
+          for (const t of txs) {
+            const amt = Number(t.amount || 0);
+            const hasExplicitMonth =
+              t.for_month !== null && t.for_month !== undefined && !isNaN(Number(t.for_month));
+            const isPreCutoffUnallocated = t.transaction_type === 'deposit' && !hasExplicitMonth;
+            if (isOpeningTx(t) || isPreCutoffUnallocated) {
+              fallbackTxOpeningAmt += t.transaction_type === 'withdrawal' ? -amt : amt;
+            } else if (
+              t.for_year &&
+              t.for_month &&
+              isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveCutoffDate)
+            ) {
+              fallbackPreCutoffNet += t.transaction_type === 'withdrawal' ? -amt : amt;
+            }
+          }
+        }
+        const effectiveOpeningAmt =
+          openingAmt > 0
+            ? openingAmt
+            : fallbackTxOpeningAmt > 0
+              ? fallbackTxOpeningAmt
+              : Math.max(0, fallbackPreCutoffNet);
+        newOpeningBalances[tab] = Math.max(effectiveOpeningAmt, initialOpeningBalances?.[tab] || 0);
+      }
+
+      newWithdrawals[tab] = totalWithdrawalsAmt;
+      newDbBalances[tab] =
+        md.balance !== undefined && md.balance !== null
+          ? Math.round(Number(md.balance))
+          : summaryNet;
+      continue;
+    }
+
+    // Fallback arsip deposit_transactions untuk akun pra-cutover / mock tanpa monthly_summary_json
+    let net = 0;
+    let openingAmt = 0;
+    let preCutoffMonthlyNet = 0;
+    let totalWithdrawalsAmt = 0;
+    for (const t of txs) {
+      const amt = Number(t.amount || 0);
+      if (t.transaction_type === 'withdrawal') net -= amt;
+      else net += amt;
+
+      if (effectiveCutoffDate) {
+        const hasExplicitMonth =
+          t.for_month !== null && t.for_month !== undefined && !isNaN(Number(t.for_month));
+        const isPreCutoffUnallocated = t.transaction_type === 'deposit' && !hasExplicitMonth;
+        if (isOpeningTx(t) || isPreCutoffUnallocated) {
+          openingAmt += t.transaction_type === 'withdrawal' ? -amt : amt;
+        } else if (t.transaction_type === 'withdrawal') {
+          if (
+            t.for_year &&
+            t.for_month &&
+            isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveCutoffDate)
+          ) {
+            preCutoffMonthlyNet -= amt;
+          } else {
+            totalWithdrawalsAmt += amt;
+          }
+        } else if (
+          t.for_year &&
+          t.for_month &&
+          isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveCutoffDate)
+        ) {
+          preCutoffMonthlyNet += amt;
+        }
+      } else if (t.transaction_type === 'withdrawal' && !isOpeningTx(t)) {
+        totalWithdrawalsAmt += amt;
+      }
+    }
+
+    if (effectiveCutoffDate) {
+      const effectiveOpeningAmt =
+        openingAmt > 0 ? openingAmt : Math.max(0, preCutoffMonthlyNet);
+      const resolvedOpening = Math.max(effectiveOpeningAmt, initialOpeningBalances?.[tab] || 0);
+      newOpeningBalances[tab] = resolvedOpening;
+    }
+
+    if (txs.length > 0) {
+      newWithdrawals[tab] = totalWithdrawalsAmt;
+      newDbBalances[tab] = net;
+    } else if (md.balance !== undefined && md.balance !== null) {
+      newDbBalances[tab] = Math.round(Number(md.balance));
+    }
+
+    for (const t of txs) {
+      if (isProtectedSavingsTransaction(t, effectiveCutoffDate)) {
+        continue;
+      }
+      const key = `${t.for_year}-${String(t.for_month).padStart(2, '0')}`;
+      newCheckedMonths[tab].add(key);
+      newMonthAmounts[tab].set(
+        key,
+        (newMonthAmounts[tab].get(key) || 0) + Number(t.amount || 0)
+      );
+    }
+  }
+
+  return {
+    memberDepositMap: map,
+    dbBalances: newDbBalances,
+    openingBalances: newOpeningBalances,
+    withdrawals: newWithdrawals,
+    checkedMonths: newCheckedMonths,
+    monthAmounts: newMonthAmounts,
+  };
+}
+
 export default function SavingsLedgerMatrixModal({
   memberId,
   memberNrp,
@@ -243,6 +494,7 @@ export default function SavingsLedgerMatrixModal({
   const [loading, setLoading] = useState(initialLoading ?? true);
   const feedback = useContext(FeedbackContext);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [rateTiers, setRateTiers] = useState<SavingsRateTier[]>(initialRateTiers || DEFAULT_RATE_TIERS);
   const [depositTypes, setDepositTypes] = useState<DepositTypeRateRef[]>(initialDepositTypes || []);
   const [memberLebaranRates, setMemberLebaranRates] = useState<MemberLebaranRate[]>(
@@ -528,14 +780,14 @@ export default function SavingsLedgerMatrixModal({
           console.warn('Gagal memuat deposit_types:', err);
         }
 
-        // 4. Ambil member_deposits beserta deposit_transactions dari D1 (/api/deposits?view=all&member_id=...)
+        // 4. Ambil member_deposits realtime dari D1 (/api/deposits?view=all&member_id=...&realtime=1)
         let memberDepositsData: any[] = [];
         try {
           const depResp = await apiFetch<{
             accounts?: any[];
             transactions?: any[];
             types?: DepositTypeRateRef[];
-          }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`, {
+          }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}&realtime=1`, {
             method: 'GET',
           });
           if (dTypes.length === 0 && Array.isArray(depResp?.types) && depResp.types.length > 0) {
@@ -564,33 +816,6 @@ export default function SavingsLedgerMatrixModal({
           setDepositTypes(dTypes);
         }
 
-        const map: Record<string, string> = {};
-        const newDbBalances: Record<DepositTabType, number> = {
-          WAJIB: initialDbBalances?.WAJIB ?? 0,
-          BELANJA: initialDbBalances?.BELANJA ?? 0,
-          LEBARAN: initialDbBalances?.LEBARAN ?? 0
-        };
-        const newOpeningBalances: Record<DepositTabType, number> = {
-          WAJIB: initialOpeningBalances?.WAJIB ?? 0,
-          BELANJA: initialOpeningBalances?.BELANJA ?? 0,
-          LEBARAN: initialOpeningBalances?.LEBARAN ?? 0
-        };
-        const newWithdrawals: Record<DepositTabType, number> = {
-          WAJIB: initialWithdrawals?.WAJIB ?? 0,
-          BELANJA: initialWithdrawals?.BELANJA ?? 0,
-          LEBARAN: initialWithdrawals?.LEBARAN ?? 0
-        };
-        const newCheckedMonths: Record<DepositTabType, Set<string>> = {
-          WAJIB: new Set(initialCheckedMonths?.WAJIB || []),
-          BELANJA: new Set(initialCheckedMonths?.BELANJA || []),
-          LEBARAN: new Set(initialCheckedMonths?.LEBARAN || [])
-        };
-        const newMonthAmounts: Record<DepositTabType, Map<string, number>> = {
-          WAJIB: new Map(),
-          BELANJA: new Map(),
-          LEBARAN: new Map()
-        };
-
         const allMemberTxs: any[] = [];
         if (memberDepositsData && memberDepositsData.length > 0) {
           for (const md of memberDepositsData as any[]) {
@@ -603,102 +828,23 @@ export default function SavingsLedgerMatrixModal({
         const effectiveCutoffDate =
           initialCutoffDate || (await getInitialSavingsCutOffDate(allMemberTxs)) || '2026-03-01';
 
-        if (memberDepositsData && memberDepositsData.length > 0) {
-          for (const md of memberDepositsData as any[]) {
-            const typeObj = Array.isArray(md.deposit_types) ? md.deposit_types[0] : md.deposit_types;
-            const typeName = (typeObj?.name || '').toLowerCase();
-            const typeCode = (typeObj?.code || '').toUpperCase();
-
-            let tab: DepositTabType | null = null;
-            if (typeCode === 'WAJIB' || typeCode === 'SW' || typeName.includes('wajib')) {
-              tab = 'WAJIB';
-            } else if (typeCode === 'BELANJA' || typeCode === 'SB' || typeName.includes('belanja')) {
-              tab = 'BELANJA';
-            } else if (typeCode === 'LEBARAN' || typeCode === 'SL' || typeName.includes('lebaran') || typeName.includes('hari raya')) {
-              tab = 'LEBARAN';
-            }
-
-            if (!tab) continue;
-            map[tab] = md.id;
-
-            const txs: any[] = Array.isArray(md.deposit_transactions) ? md.deposit_transactions : [];
-
-            const isOpeningTx = (t: any) => isOpeningOrMigrationDepositDescription(t.description);
-
-            let net = 0;
-            let openingAmt = 0;
-            let preCutoffMonthlyNet = 0;
-            let totalWithdrawalsAmt = 0;
-            for (const t of txs) {
-              const amt = Number(t.amount || 0);
-              if (t.transaction_type === 'withdrawal') net -= amt;
-              else net += amt;
-
-              if (effectiveCutoffDate) {
-                const hasExplicitMonth =
-                  t.for_month !== null && t.for_month !== undefined && !isNaN(Number(t.for_month));
-                const isPreCutoffUnallocated =
-                  t.transaction_type === 'deposit' && !hasExplicitMonth;
-                if (isOpeningTx(t) || isPreCutoffUnallocated) {
-                  openingAmt += t.transaction_type === 'withdrawal' ? -amt : amt;
-                } else if (t.transaction_type === 'withdrawal') {
-                  if (
-                    t.for_year &&
-                    t.for_month &&
-                    isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveCutoffDate)
-                  ) {
-                    preCutoffMonthlyNet -= amt;
-                  } else {
-                    totalWithdrawalsAmt += amt;
-                  }
-                } else if (
-                  t.for_year &&
-                  t.for_month &&
-                  isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveCutoffDate)
-                ) {
-                  preCutoffMonthlyNet += amt;
-                }
-              } else if (t.transaction_type === 'withdrawal' && !isOpeningTx(t)) {
-                totalWithdrawalsAmt += amt;
-              }
-            }
-
-            if (effectiveCutoffDate) {
-              const effectiveOpeningAmt =
-                openingAmt > 0 ? openingAmt : Math.max(0, preCutoffMonthlyNet);
-              const resolvedOpening = Math.max(effectiveOpeningAmt, initialOpeningBalances?.[tab] || 0);
-              newOpeningBalances[tab] = resolvedOpening;
-            }
-
-            if (txs.length > 0) {
-              newWithdrawals[tab] = totalWithdrawalsAmt;
-              newDbBalances[tab] = net;
-            }
-
-            // Ambil bulan-bulan yang tercentang dari deposit_transactions beserta nominal riilnya
-            // (Dalam mode Cut-Off, abaikan bulan sebelum cut-off, transaksi saldo awal, dan penarikan)
-            for (const t of txs) {
-              if (isProtectedSavingsTransaction(t, effectiveCutoffDate)) {
-                continue;
-              }
-              const key = `${t.for_year}-${String(t.for_month).padStart(2, '0')}`;
-              newCheckedMonths[tab].add(key);
-              newMonthAmounts[tab].set(
-                key,
-                (newMonthAmounts[tab].get(key) || 0) + Number(t.amount || 0)
-              );
-            }
-          }
-        }
+        const derived = deriveModalStateFromMemberDeposits({
+          memberDepositsData,
+          effectiveCutoffDate,
+          initialDbBalances,
+          initialOpeningBalances,
+          initialWithdrawals,
+          initialCheckedMonths,
+        });
 
         if (isMounted) {
-          setMemberDepositMap(map);
+          setMemberDepositMap(derived.memberDepositMap);
           setCutoffDate(effectiveCutoffDate);
-          setOpeningBalances(newOpeningBalances);
-          setWithdrawals(newWithdrawals);
-          setDbBalances(newDbBalances);
-          setCheckedMonths(newCheckedMonths);
-          setMonthAmounts(newMonthAmounts);
+          setOpeningBalances(derived.openingBalances);
+          setWithdrawals(derived.withdrawals);
+          setDbBalances(derived.dbBalances);
+          setCheckedMonths(derived.checkedMonths);
+          setMonthAmounts(derived.monthAmounts);
         }
       } catch (err) {
         console.error('Error initializing SavingsLedgerMatrixModal:', err);
@@ -712,7 +858,7 @@ export default function SavingsLedgerMatrixModal({
     return () => {
       isMounted = false;
     };
-  }, [memberId, joinDate]);
+  }, [memberId, joinDate, refreshTrigger]);
 
   // Perhitungan saldo saat ini untuk tab aktif
   const currentCheckedSet = checkedMonths[activeTab] || new Set();
@@ -810,6 +956,7 @@ export default function SavingsLedgerMatrixModal({
 
       setEvidenceModalOpen(false);
       setSelectedCellForEvidence(null);
+      await invalidateMasterCache('member_deposits');
       onSuccess?.();
     } catch (err: any) {
       const msg = err?.message || 'Gagal menyimpan bukti setoran dan mencatat ke Arus Kas.';
@@ -878,6 +1025,7 @@ export default function SavingsLedgerMatrixModal({
       setUncheckModalOpen(false);
       setSelectedCellForUncheck(null);
       setUncheckReason('');
+      await invalidateMasterCache('member_deposits');
       onSuccess?.();
     } catch (err: any) {
       const msg = err?.message || 'Gagal membatalkan centang setoran.';
@@ -959,13 +1107,28 @@ export default function SavingsLedgerMatrixModal({
               </p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-xl transition-colors"
-            title="Tutup Modal"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                setRefreshTrigger((prev) => prev + 1);
+              }}
+              disabled={loading}
+              data-testid="modal-refresh-btn"
+              className="p-2 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-xl transition-colors disabled:opacity-50"
+              title="Segarkan data simpanan anggota (realtime)"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              onClick={onClose}
+              className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-xl transition-colors"
+              title="Tutup Modal"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Member Profile Bar */}
@@ -1532,7 +1695,7 @@ export default function SavingsLedgerMatrixModal({
         </div>
       )}
 
-      {/* Modal Dialog 2: Konfirmasi Pembatalan Centang (Uncheck) */}
+      {/* Modal Dialog 2: Konfirmasi Cancel Pembayaran Setoran */}
       {uncheckModalOpen && selectedCellForUncheck && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
           <div data-testid="uncheck-modal" className="bg-white rounded-2xl shadow-2xl w-full max-w-md border border-slate-200 overflow-hidden">
@@ -1542,7 +1705,7 @@ export default function SavingsLedgerMatrixModal({
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-slate-800">Konfirmasi Pembatalan Setoran</h3>
+                  <h3 className="text-base font-bold text-slate-800">Konfirmasi Cancel Pembayaran Setoran</h3>
                   <p className="text-xs text-rose-700 font-medium">
                     Periode {selectedCellForUncheck.label} ({activeTab})
                   </p>
@@ -1563,12 +1726,12 @@ export default function SavingsLedgerMatrixModal({
 
             <div className="p-6 space-y-4">
               <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 leading-relaxed">
-                <strong>Perhatian:</strong> Tindakan ini akan membatalkan centang dan menghapus mutasi transaksi setoran untuk periode ini. Baris setoran asli tetap dipertahankan dan sistem akan mencatat <strong>Jurnal Balik (Koreksi / Pembatalan)</strong> di Laporan Keuangan Arus Kas serta menyimpannya dalam <strong>Jejak Audit (Audit Logs)</strong>.
+                <strong>Perhatian:</strong> Tindakan ini akan melakukan cancel pembayaran setoran untuk periode ini, menyusun ulang ringkasan simpanan anggota, dan mencatat penyesuaian pada <strong>Arus Kas</strong>.
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Alasan Pembatalan <span className="text-rose-500">* (Wajib diisi, minimal 3 karakter)</span>
+                  Alasan Cancel Pembayaran <span className="text-rose-500">* (Wajib diisi, minimal 3 karakter)</span>
                 </label>
                 <textarea
                   data-testid="uncheck-reason-input"
@@ -1576,13 +1739,13 @@ export default function SavingsLedgerMatrixModal({
                   minLength={3}
                   value={uncheckReason}
                   onChange={e => setUncheckReason(e.target.value)}
-                  placeholder="Jelaskan alasan pembatalan centang (misal: Salah input bulan, koreksi nominal, atau mutasi ganda)..."
+                  placeholder="Jelaskan alasan cancel pembayaran (misal: Salah input bulan, koreksi nominal, atau mutasi ganda)..."
                   required
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none transition-colors"
                 />
                 {uncheckReason.trim().length > 0 && uncheckReason.trim().length < 3 && (
                   <p className="mt-1 text-[11px] font-medium text-rose-600">
-                    Alasan pembatalan minimal 3 karakter.
+                    Alasan cancel pembayaran minimal 3 karakter.
                   </p>
                 )}
               </div>
@@ -1610,7 +1773,7 @@ export default function SavingsLedgerMatrixModal({
                 >
                   {unchecking && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <Trash2 className="w-3.5 h-3.5" />
-                  Konfirmasi Pembatalan
+                  Konfirmasi Cancel Pembayaran
                 </button>
               </div>
             </div>
@@ -1650,7 +1813,7 @@ export default function SavingsLedgerMatrixModal({
               {loadingHistory ? (
                 <div className="flex flex-col items-center justify-center py-10 space-y-2 text-slate-500">
                   <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
-                  <p className="text-xs">Memuat jejak audit periode...</p>
+                  <p className="text-xs">Memuat riwayat transaksi periode...</p>
                 </div>
               ) : displayedAuditHistory.length === 0 ? (
                 <div className="text-center py-12 text-slate-400 text-xs">
@@ -1779,6 +1942,7 @@ export default function SavingsLedgerMatrixModal({
           onSuccess={async () => {
             const refreshedRates = await getMemberLebaranRates(memberId, true).catch(() => [] as MemberLebaranRate[]);
             setMemberLebaranRates(refreshedRates);
+            await invalidateMasterCache('member_deposits');
             onSuccess?.();
           }}
         />

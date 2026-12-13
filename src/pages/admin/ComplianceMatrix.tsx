@@ -28,8 +28,11 @@ import {
   Upload,
   CheckSquare,
   BookOpen,
-  RotateCcw
+  RotateCcw,
+  RefreshCw
 } from 'lucide-react';
+import { invalidateMasterCache } from '../../utils/masterSyncCache';
+import { parseMonthlySummary } from '../../services/depositManagementService';
 import {
   getTraceBackDepositRows,
   type MemberDepositBatchItem
@@ -430,6 +433,7 @@ export const handleImportMatrixSuccess = async (
   importResult?: ImportSavingsMatrixLedgerResult
 ): Promise<void> => {
   clearTierCache();
+  await invalidateMasterCache('member_deposits');
   await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran);
   setShowImportModal(false);
   if (feedback?.showToast) {
@@ -743,12 +747,56 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       }
     }
 
-    // 3. Guard idempotensi sisi server — jangan pernah menyentuh Saldo Awal Cut-Off
+    // 3. Guard idempotensi sisi server — baca monthly_summary_json sebagai sumber primer,
+    //    fallback ke arsip deposit_transactions untuk akun pra-cutover, dan jangan pernah menyentuh Saldo Awal Cut-Off
     const targetMonthSet = new Set(targetMonths);
+    const accountsWithSummary = new Set<string>();
     const existingPeriodSums = new Map<string, number>();
+
+    for (const md of allAccounts) {
+      if (!md?.id || !md?.member_id || !involvedMemberDepositIds.has(String(md.id))) {
+        continue;
+      }
+      const summaryMap = parseMonthlySummary(md.monthly_summary ?? md.monthly_summary_json);
+      const summaryEntries = Object.entries(summaryMap);
+      if (summaryEntries.length === 0) continue;
+
+      const mdId = String(md.id);
+      accountsWithSummary.add(mdId);
+
+      for (const [rawKey, bucket] of summaryEntries) {
+        const match = String(rawKey || '').trim().match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+        if (!match) continue;
+        const fy = Number(match[1]);
+        const fm = Number(match[2]);
+        if (fy !== selectedYear || !targetMonthSet.has(fm)) continue;
+
+        const isOpeningBucket = Boolean(
+          bucket?.refs?.some((r) => String(r).toUpperCase().startsWith('SALDO-AWAL'))
+        );
+        if (isOpeningBucket) continue;
+
+        const bucketIn = Math.max(0, Math.round(Number(bucket?.in ?? 0)));
+        const periodKey = `${mdId}|${fy}|${fm}`;
+        if (bucketIn > 0) {
+          existingPeriodSums.set(
+            periodKey,
+            Math.max(existingPeriodSums.get(periodKey) || 0, bucketIn)
+          );
+        } else if (bucket?.paid) {
+          existingPeriodSums.set(
+            periodKey,
+            Math.max(existingPeriodSums.get(periodKey) || 0, Number.MAX_SAFE_INTEGER)
+          );
+        }
+      }
+    }
 
     for (const tx of allTransactions) {
       if (!tx?.member_deposit_id || !involvedMemberDepositIds.has(String(tx.member_deposit_id))) {
+        continue;
+      }
+      if (accountsWithSummary.has(String(tx.member_deposit_id))) {
         continue;
       }
       if (String(tx.transaction_type || '').trim().toLowerCase() !== 'deposit') {
@@ -866,6 +914,8 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
     const totalMembersToProcess = new Set(rowsToInsert.map((r) => r.memberId)).size;
     const processedMemberIds = new Set<string>();
     const succeededMemberIds = new Set<string>();
+    const batchRefPrefix = `BATCH-MATRIX-${selectedYear}-${Date.now().toString(36).toUpperCase()}`;
+    let batchSequence = 0;
     let insertedCount = 0;
     let insertedTotalAmount = 0;
 
@@ -877,6 +927,8 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
 
     const flushBatch = async (batch: ResolvedInsertItem[]) => {
       if (batch.length === 0) return;
+      batchSequence += 1;
+      const chunkBatchRef = batchSequence === 1 ? batchRefPrefix : `${batchRefPrefix}-${batchSequence}`;
 
       const itemsPayload = batch.map((r) => {
         const resolvedMdId =
@@ -922,6 +974,7 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       }>('/api/deposits/transactions', {
         method: 'POST',
         body: JSON.stringify({
+          batch_ref: chunkBatchRef,
           items: itemsPayload,
           record_cash_flow: true,
         }),
@@ -981,6 +1034,8 @@ export const handleGlobalCheckAllUntilCurrentMonth = async (params: {
       await flushBatch(currentBatch);
     }
 
+    await invalidateMasterCache('member_deposits');
+
     const summary: BulkCheckExecutionSummary = {
       totalSuccess: succeededMemberIds.size,
       totalFailed: failedMemberIds.size,
@@ -1034,6 +1089,7 @@ export const handleBulkCheckAllUpToNow = async (
     const res = await bulkCheckAllUpToCurrentMonth(targetType, (p) => {
       setBulkCheckProgress(p);
     });
+    await invalidateMasterCache('member_deposits');
     setBulkCheckSummary(res);
     if (onComplete) onComplete();
     return res;
@@ -1258,11 +1314,21 @@ function ComplianceMatrixContent({
 
   const handleReloadAfterBulkCheck = async () => {
     clearTierCache();
+    await invalidateMasterCache('member_deposits');
     await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers, setCutoffDate);
     setShowCheckAllConfirmModal(false);
     setBulkCheckSummary(null);
     if (feedback?.showToast) {
       feedback.showToast('Data matriks berhasil disinkronisasi', 'success');
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    clearTierCache();
+    await invalidateMasterCache('member_deposits');
+    await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers, setCutoffDate);
+    if (feedback?.showToast) {
+      feedback.showToast('Data matriks simpanan berhasil disegarkan', 'success');
     }
   };
 
@@ -1822,6 +1888,17 @@ function ComplianceMatrixContent({
           <h1 className="text-2xl font-bold text-slate-900">Matriks Tracking Pembayaran Simpanan Tahunan</h1>
           <p className="text-slate-500 mt-1">Monitoring kepatuhan dan histori pembayaran simpanan seluruh anggota per bulan pada tahun berjalan.</p>
         </div>
+        <button
+          type="button"
+          onClick={() => void handleManualRefresh()}
+          disabled={loading}
+          data-testid="refresh-matrix-btn"
+          title="Segarkan cache lokal member_deposits dan muat ulang matriks dari D1"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-4 h-4 text-emerald-600 ${loading ? 'animate-spin' : ''}`} />
+          <span>Segarkan Data</span>
+        </button>
       </div>
 
       {/* KPI Cards */}
@@ -2536,8 +2613,9 @@ function ComplianceMatrixContent({
           initialRateTiers={rateTiers}
           initialCutoffDate={effectiveCutoffDate}
           onClose={() => setSelectedMember(null)}
-          onSuccess={() => {
-            fetchComplianceMatrixData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers, setCutoffDate);
+          onSuccess={async () => {
+            await invalidateMasterCache('member_deposits');
+            await fetchComplianceMatrixData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers, setCutoffDate);
           }}
         />
       )}
@@ -2831,6 +2909,7 @@ function ComplianceMatrixContent({
                         setBulkCheckSummary,
                         onComplete: async () => {
                           clearTierCache();
+                          await invalidateMasterCache('member_deposits');
                           await fetchComplianceData(
                             year,
                             setLoading,
@@ -2887,6 +2966,7 @@ function ComplianceMatrixContent({
         }}
         onSuccess={async () => {
           clearTierCache();
+          await invalidateMasterCache('member_deposits');
           await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers);
         }}
       />
