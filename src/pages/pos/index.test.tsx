@@ -98,6 +98,7 @@ import POSPage, {
   applyCatalogStockDeduction,
   applyQuickAddProductToCatalog,
   executePosCatalogSync,
+  executePosCheckoutWithRefresh,
   fetchSyncedActivePosMembers,
   fetchSyncedPosCatalogData,
   loadPosInitialMasterSync,
@@ -564,5 +565,117 @@ describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live 
     expect(fakeDoc.removeEventListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
     expect(fakeWin.removeEventListener).toHaveBeenCalledWith('focus', expect.any(Function));
     expect(fakeWin.clearInterval).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes realtime BELANJA balance after checkout and surfaces 409 insufficient-balance errors cleanly without clearing cart', async () => {
+    const cartItems: CartItem[] = [
+      {
+        id: 'p-1',
+        product_id: 'p-1',
+        barcode: 'SKU-1',
+        name: 'Beras 5kg',
+        unit: 'sak',
+        price: 75000,
+        stock: 10,
+        qty: 1,
+      },
+    ];
+
+    const refreshedFinancials: Array<{ belanjaBalance: number; remainingCreditLimit: number; thpSafetyThreshold: number }> = [];
+    const onSuccess = vi.fn();
+    const onFailure = vi.fn();
+    const syncStock = vi.fn();
+
+    // 1. Success checkout refreshes realtime memberFinancials & syncs stock
+    await executePosCheckoutWithRefresh({
+      checkoutPayload: {
+        memberId: 'mem-001',
+        cashierId: 'cashier-1',
+        shiftId: 'shift-1',
+        cart: cartItems,
+        subtotal: 75000,
+        discount: 0,
+        totalAmount: 75000,
+        paidCash: 0,
+        paidDeposit: 75000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+      },
+      selectedMemberId: 'mem-001',
+      cart: cartItems,
+      syncStock,
+      onSuccess,
+      onFailure,
+      onFinancialsRefreshed: (data) => refreshedFinancials.push(data),
+      runCheckout: vi.fn().mockResolvedValue({
+        success: true,
+        saleId: 'sale-1',
+        saleNumber: 'POS2612-001',
+      }),
+      fetchFinancials: vi.fn().mockResolvedValue({
+        belanjaBalance: 125000,
+        remainingCreditLimit: 900000,
+        thpSafetyThreshold: 1500000,
+      }),
+    });
+
+    await Promise.resolve();
+    expect(syncStock).toHaveBeenCalledWith(cartItems);
+    expect(onSuccess).toHaveBeenCalledWith({
+      success: true,
+      saleId: 'sale-1',
+      saleNumber: 'POS2612-001',
+    });
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(refreshedFinancials).toEqual([
+      {
+        belanjaBalance: 125000,
+        remainingCreditLimit: 900000,
+        thpSafetyThreshold: 1500000,
+      },
+    ]);
+
+    // 2. HTTP 409 insufficient BELANJA balance displays clear error and refreshes realtime balance without clearing cart
+    onSuccess.mockClear();
+    syncStock.mockClear();
+    await executePosCheckoutWithRefresh({
+      checkoutPayload: {
+        memberId: 'mem-001',
+        cashierId: 'cashier-1',
+        shiftId: 'shift-1',
+        cart: cartItems,
+        subtotal: 75000,
+        discount: 0,
+        totalAmount: 75000,
+        paidCash: 0,
+        paidDeposit: 75000,
+        paidCredit: 0,
+        paymentScheme: 'split',
+      },
+      selectedMemberId: 'mem-001',
+      cart: cartItems,
+      syncStock,
+      onSuccess,
+      onFailure,
+      onFinancialsRefreshed: (data) => refreshedFinancials.push(data),
+      runCheckout: vi.fn().mockResolvedValue({
+        success: false,
+        error: 'Saldo Simpanan Belanja tidak mencukupi. Saldo tersedia: Rp 50.000, dibutuhkan: Rp 75.000.',
+      }),
+      fetchFinancials: vi.fn().mockResolvedValue({
+        belanjaBalance: 50000,
+        remainingCreditLimit: 900000,
+        thpSafetyThreshold: 1500000,
+      }),
+    });
+
+    await Promise.resolve();
+    expect(syncStock).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledWith(
+      'Saldo Simpanan Belanja tidak mencukupi. Saldo tersedia: Rp 50.000, dibutuhkan: Rp 75.000.'
+    );
+    expect(cartItems).toHaveLength(1);
+    expect(refreshedFinancials[1].belanjaBalance).toBe(50000);
   });
 });

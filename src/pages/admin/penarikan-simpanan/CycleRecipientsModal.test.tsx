@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi } from 'vitest';
-import CycleRecipientsModal from './CycleRecipientsModal';
+import CycleRecipientsModal, { MemberCancelInlinePrompt } from './CycleRecipientsModal';
 import { LebaranDisbursementCycle } from '../../../services/bulkWithdrawalService';
 
 vi.mock('../../../services/bulkWithdrawalService', () => ({
@@ -55,6 +55,33 @@ describe('CycleRecipientsModal Component', () => {
     );
 
     expect(html).toBe('');
+  });
+
+  it('renders MemberCancelInlinePrompt with recipient info, reason input, and Konfirmasi Cancel Pencairan button', () => {
+    const html = renderToStaticMarkup(
+      <MemberCancelInlinePrompt
+        recipient={{
+          id: 'item-1',
+          cycle_id: 'cycle-123',
+          member_id: 'mem-1',
+          nrp: '8501001',
+          member_name: 'Budi Santoso',
+          bank_account: '1234567890',
+          amount_disbursed: 2400000,
+          created_at: '2026-03-20T05:00:00Z',
+        }}
+        reason="Salah data rekening"
+        isSubmitting={false}
+        onReasonChange={vi.fn()}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('Konfirmasi Cancel Pencairan Anggota: Budi Santoso (8501001)');
+    expect(html).toContain('2.400.000');
+    expect(html).toContain('Konfirmasi Cancel Pencairan');
+    expect(html).toContain('Alasan cancel pencairan (opsional)...');
   });
 });
 

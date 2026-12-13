@@ -15,7 +15,8 @@ import EditItemPriceModal from '../../components/pos/EditItemPriceModal';
 import OperatorOpnameDrawer from '../../components/pos/OperatorOpnameDrawer';
 import QuickAddProductModal from '../../components/pos/QuickAddProductModal';
 import PrinterSettingsModal from '../../components/pos/PrinterSettingsModal';
-import { processCheckout } from '../../services/posCheckoutService';
+import { processCheckout, type CheckoutPayload } from '../../services/posCheckoutService';
+import type { CheckoutResult } from '../../types/pos';
 import { getMemberFinancials, MemberFinancials } from '../../services/posCreditService';
 import { holdTransaction, getParkedSales } from '../../services/posParkedService';
 import { getPosSettings } from '../../services/posSettingsService';
@@ -143,6 +144,41 @@ export function applyQuickAddProductToCatalog(
   return options?.activeInStockOnly
     ? next.filter((p) => p.is_active && p.stock > 0)
     : next;
+}
+
+export async function executePosCheckoutWithRefresh(params: {
+  checkoutPayload: CheckoutPayload;
+  selectedMemberId?: string | null;
+  cart: CartItem[];
+  onSuccess: (res: CheckoutResult) => void;
+  onFailure: (errorMessage: string) => void;
+  onFinancialsRefreshed: (financials: MemberFinancials) => void;
+  runCheckout?: (payload: CheckoutPayload) => Promise<CheckoutResult>;
+  fetchFinancials?: (memberId: string) => Promise<MemberFinancials>;
+  syncStock?: (cart: CartItem[]) => void;
+}): Promise<CheckoutResult> {
+  const runCheckout = params.runCheckout ?? processCheckout;
+  const fetchFinancials = params.fetchFinancials ?? getMemberFinancials;
+  const res = await runCheckout(params.checkoutPayload);
+
+  if (res.success) {
+    params.syncStock?.(params.cart);
+    if (params.selectedMemberId) {
+      fetchFinancials(params.selectedMemberId)
+        .then(params.onFinancialsRefreshed)
+        .catch(() => {});
+    }
+    params.onSuccess(res);
+  } else {
+    params.onFailure(res.error || 'Checkout gagal');
+    if (params.selectedMemberId) {
+      fetchFinancials(params.selectedMemberId)
+        .then(params.onFinancialsRefreshed)
+        .catch(() => {});
+    }
+  }
+
+  return res;
 }
 
 export async function fetchSyncedActivePosMembers(options?: {
@@ -729,87 +765,89 @@ export default function POSPage() {
     }
 
     const cashierId = activeShift.cashier_id || currentCashier?.id || null;
-    const res = await processCheckout({
-      memberId: selectedMember?.id || null,
-      memberNrp: selectedMember?.nrp || null,
-      memberName: selectedMember?.nama || null,
-      cashierId,
-      shiftId: activeShift.id,
+    await executePosCheckoutWithRefresh({
+      checkoutPayload: {
+        memberId: selectedMember?.id || null,
+        memberNrp: selectedMember?.nrp || null,
+        memberName: selectedMember?.nama || null,
+        cashierId,
+        shiftId: activeShift.id,
+        cart,
+        subtotal,
+        discount,
+        totalAmount: total,
+        paidCash: payload.paidCash,
+        paidDeposit: payload.paidDeposit,
+        paidCredit: payload.paidCredit,
+        paymentScheme: payload.scheme,
+        storeCreditTenor: payload.storeCreditTenor,
+        transactionDate: payload.transactionDate,
+      },
+      selectedMemberId: selectedMember?.id || null,
       cart,
-      subtotal,
-      discount,
-      totalAmount: total,
-      paidCash: payload.paidCash,
-      paidDeposit: payload.paidDeposit,
-      paidCredit: payload.paidCredit,
-      paymentScheme: payload.scheme,
-      storeCreditTenor: payload.storeCreditTenor,
-      transactionDate: payload.transactionDate,
+      syncStock: syncLocalCatalogStock,
+      onFinancialsRefreshed: setMemberFinancials,
+      onFailure: (errorMsg) => {
+        showToast(errorMsg, 'error');
+      },
+      onSuccess: (res) => {
+        setLastPayment(payload);
+        setLastSaleNumber(res.saleNumber || null);
+        setModals((m) => ({ ...m, splitPayment: false, receipt: true }));
+
+        if (printerConfig.autoPrint) {
+          const now = new Date();
+          const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+          const isExplicitBackdate =
+            Boolean(payload.transactionDate) && payload.transactionDate !== todayIso;
+          const totalPaid =
+            (payload.paidCash || 0) + (payload.paidDeposit || 0) + (payload.paidCredit || 0);
+          const receiptPayload: PosPrintableReceipt = {
+            saleNumber: res.saleNumber || generateCompactRegisterSync('POS'),
+            transactionDate: isExplicitBackdate ? payload.transactionDate : now,
+            cashierName: activeShift.cashier_name || currentCashier?.nama || 'Kasir POS',
+            memberName: selectedMember?.nama || null,
+            memberNrp: selectedMember?.nrp || null,
+            memberSatker: selectedMember?.satker || null,
+            items: cart.map((item) => ({
+              id: item.id,
+              name: item.name,
+              qty: item.qty,
+              unit: item.unit,
+              price: item.price,
+              subtotal: item.price * item.qty,
+            })),
+            subtotal,
+            discount,
+            discountPercentage: memberDiscountPercentage,
+            total,
+            paidCash: payload.paidCash,
+            paidDeposit: payload.paidDeposit,
+            paidCredit: payload.paidCredit,
+            changeAmount: Math.max(0, totalPaid - total),
+            profile: koperasiProfile || undefined,
+          };
+
+          void printPosReceipt(receiptPayload, printerConfig)
+            .then((printRes) => {
+              if (!printRes.ok) {
+                showToast(
+                  printRes.message ||
+                    'Cetak otomatis gagal. Periksa koneksi printer atau cetak dari struk.',
+                  'warning'
+                );
+              }
+            })
+            .catch((printErr) => {
+              console.warn('Auto-print struk gagal:', printErr);
+              showToast(
+                'Cetak otomatis gagal. Silakan cetak manual dari modal struk.',
+                'warning'
+              );
+            });
+        }
+      },
     });
-
-    if (res.success) {
-       setLastPayment(payload);
-       setLastSaleNumber(res.saleNumber || null);
-       setModals(m => ({ ...m, splitPayment: false, receipt: true }));
-       syncLocalCatalogStock(cart);
-       if (selectedMember?.id) {
-         getMemberFinancials(selectedMember.id).then(setMemberFinancials).catch(() => {});
-       }
-
-       if (printerConfig.autoPrint) {
-         const now = new Date();
-         const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-         const isExplicitBackdate =
-           Boolean(payload.transactionDate) && payload.transactionDate !== todayIso;
-         const totalPaid =
-           (payload.paidCash || 0) + (payload.paidDeposit || 0) + (payload.paidCredit || 0);
-         const receiptPayload: PosPrintableReceipt = {
-           saleNumber: res.saleNumber || generateCompactRegisterSync('POS'),
-           transactionDate: isExplicitBackdate ? payload.transactionDate : now,
-           cashierName: activeShift.cashier_name || currentCashier?.nama || 'Kasir POS',
-           memberName: selectedMember?.nama || null,
-           memberNrp: selectedMember?.nrp || null,
-           memberSatker: selectedMember?.satker || null,
-           items: cart.map((item) => ({
-             id: item.id,
-             name: item.name,
-             qty: item.qty,
-             unit: item.unit,
-             price: item.price,
-             subtotal: item.price * item.qty,
-           })),
-           subtotal,
-           discount,
-           discountPercentage: memberDiscountPercentage,
-           total,
-           paidCash: payload.paidCash,
-           paidDeposit: payload.paidDeposit,
-           paidCredit: payload.paidCredit,
-           changeAmount: Math.max(0, totalPaid - total),
-           profile: koperasiProfile || undefined,
-         };
-
-         void printPosReceipt(receiptPayload, printerConfig)
-           .then((printRes) => {
-             if (!printRes.ok) {
-               showToast(
-                 printRes.message ||
-                   'Cetak otomatis gagal. Periksa koneksi printer atau cetak dari struk.',
-                 'warning'
-               );
-             }
-           })
-           .catch((printErr) => {
-             console.warn('Auto-print struk gagal:', printErr);
-             showToast(
-               'Cetak otomatis gagal. Silakan cetak manual dari modal struk.',
-               'warning'
-             );
-           });
-       }
-    } else {
-       showToast(res.error || 'Checkout gagal', 'error');
-    }
   };
 
   const handleReloadParked = (items: CartItem[], memberId?: string | null) => {

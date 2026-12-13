@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import LebaranDatesTab from './LebaranDatesTab';
+import LebaranDatesTab, { CancelCycleConfirmModal } from './LebaranDatesTab';
 
 vi.mock('../../../services/bulkWithdrawalService', () => ({
   bulkWithdrawalService: {
@@ -34,6 +34,39 @@ describe('LebaranDatesTab Component', () => {
     expect(html).toContain('Riwayat Seluruh Tanggal Pencairan Lebaran');
     expect(html).toContain('Tanggal pencairan tercatat secara otomatis');
     expect(html).toContain('Refresh Riwayat');
+  });
+
+  it('renders CancelCycleConfirmModal with cycle details, member_deposits & cash_flow warning, and confirm button', () => {
+    const html = renderToStaticMarkup(
+      <CancelCycleConfirmModal
+        cycle={{
+          id: 'cycle-comp-1',
+          cycle_name: 'Pencairan THR 2026',
+          disbursement_date: '2026-03-20',
+          cut_off_date: '2026-03-20',
+          source_type: 'MASSAL',
+          total_members: 12,
+          total_amount: 24000000,
+          status: 'COMPLETED',
+          created_at: '2026-03-20T05:00:00Z',
+          updated_at: '2026-03-20T05:00:00Z',
+        }}
+        reason="Koreksi tanggal"
+        isSubmitting={false}
+        error={null}
+        onReasonChange={vi.fn()}
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('Konfirmasi Cancel Pencairan');
+    expect(html).toContain('Pencairan THR 2026');
+    expect(html).toContain('12 Anggota');
+    expect(html).toContain('24.000.000');
+    expect(html).toContain('member_deposits');
+    expect(html).toContain('cash_flow');
+    expect(html).toContain('Ya, Cancel Pencairan');
   });
 });
 
