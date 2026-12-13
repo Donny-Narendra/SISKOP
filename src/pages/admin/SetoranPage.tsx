@@ -121,6 +121,7 @@ export const SetoranPage: React.FC = () => {
   const [billingSummary, setBillingSummary] = useState<MemberBillingSummary | null>(null);
   const [loadingBills, setLoadingBills] = useState<boolean>(false);
   const [billingError, setBillingError] = useState<string | null>(null);
+  const [lastBillsSyncedAt, setLastBillsSyncedAt] = useState<string | null>(null);
 
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
   const [payAmounts, setPayAmounts] = useState<Record<string, number>>({});
@@ -229,12 +230,24 @@ export const SetoranPage: React.FC = () => {
   }, [members, searchQuery, selectedMember]);
 
   const loadMemberBills = useCallback(
-    async (member: Anggota, year: number, month: number) => {
+    async (
+      member: Anggota,
+      year: number,
+      month: number,
+      options?: { showFeedback?: boolean }
+    ) => {
       setLoadingBills(true);
       setBillingError(null);
       try {
         const summary = await calculateMemberCumulativeBills(member, year, month);
         setBillingSummary(summary);
+        setLastBillsSyncedAt(
+          new Date().toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        );
 
         const nextChecked: Record<string, boolean> = {};
         const nextAmounts: Record<string, number> = {};
@@ -244,6 +257,10 @@ export const SetoranPage: React.FC = () => {
         }
         setCheckedIds(nextChecked);
         setPayAmounts(nextAmounts);
+
+        if (options?.showFeedback) {
+          showToast('Tagihan anggota berhasil disegarkan secara realtime.', 'success');
+        }
       } catch (err: any) {
         const message = err?.message || 'Gagal menghitung tagihan anggota.';
         setBillingError(message);
@@ -260,6 +277,7 @@ export const SetoranPage: React.FC = () => {
       loadMemberBills(selectedMember, selectedYear, selectedMonth);
     } else {
       setBillingSummary(null);
+      setLastBillsSyncedAt(null);
       setCheckedIds({});
       setPayAmounts({});
     }
@@ -556,7 +574,9 @@ export const SetoranPage: React.FC = () => {
                 disabled={!selectedMember || loadingBills}
                 onClick={() =>
                   selectedMember &&
-                  loadMemberBills(selectedMember, selectedYear, selectedMonth)
+                  loadMemberBills(selectedMember, selectedYear, selectedMonth, {
+                    showFeedback: true,
+                  })
                 }
                 title="Muat ulang tagihan"
                 className="w-full inline-flex items-center justify-center py-2.5 px-3 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-50 transition-colors cursor-pointer"
@@ -674,9 +694,19 @@ export const SetoranPage: React.FC = () => {
               {/* Left Column: Bill Cards */}
               <div className="lg:col-span-8 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-600">
-                    Rincian Tagihan Simpanan &amp; Pinjaman
-                  </h2>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-sm font-bold uppercase tracking-wider text-slate-600">
+                      Rincian Tagihan Simpanan &amp; Pinjaman
+                    </h2>
+                    {lastBillsSyncedAt ? (
+                      <span
+                        data-testid="realtime-bills-badge"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      >
+                        Realtime D1 • {lastBillsSyncedAt}
+                      </span>
+                    ) : null}
+                  </div>
                   {billingSummary.items.length > 0 ? (
                     <div className="flex items-center gap-2 text-xs">
                       <button

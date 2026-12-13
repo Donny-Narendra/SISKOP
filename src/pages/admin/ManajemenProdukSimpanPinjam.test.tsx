@@ -1,7 +1,10 @@
 ﻿import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import ManajemenProdukSimpanPinjam, { loadMasterSimpanPinjamData } from './ManajemenProdukSimpanPinjam';
+import ManajemenProdukSimpanPinjam, {
+  getUsageModeMeta,
+  loadMasterSimpanPinjamData,
+} from './ManajemenProdukSimpanPinjam';
 import { DepositType } from '../../services/koperasiService';
 import { clearTierCache } from '../../services/savingsRateService';
 import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
@@ -170,6 +173,61 @@ describe('ManajemenProdukSimpanPinjam Page Component', () => {
     expect(html).toContain('Tersinkron Online v5');
     expect(html).toContain('bg-sky-50');
     expect(html).toContain('data-testid="manual-resync-button"');
+  });
+
+  it('renders Mode Penggunaan column and badges for TIDAK_DITARIK, KHUSUS_BELANJA_POS, and PENCAIRAN_MASSAL', () => {
+    expect(getUsageModeMeta('TIDAK_DITARIK').label).toBe('Tidak Ditarik');
+    expect(getUsageModeMeta('KHUSUS_BELANJA_POS').label).toBe('Khusus Belanja POS');
+    expect(getUsageModeMeta('PENCAIRAN_MASSAL').label).toBe('Pencairan Massal');
+    expect(getUsageModeMeta(undefined, 'BELANJA').label).toBe('Khusus Belanja POS');
+    expect(getUsageModeMeta(undefined, 'LEBARAN').label).toBe('Pencairan Massal');
+
+    const mockDepositTypes: DepositType[] = [
+      {
+        id: 'dep-sw',
+        code: 'SW',
+        name: 'Simpanan Wajib',
+        frequency_type: 'monthly',
+        default_amount: 50000,
+        can_be_withdrawn: false,
+        usage_mode: 'TIDAK_DITARIK',
+        is_active: true,
+      },
+      {
+        id: 'dep-sb',
+        code: 'BELANJA',
+        name: 'Simpanan Belanja',
+        frequency_type: 'monthly',
+        default_amount: 100000,
+        can_be_withdrawn: false,
+        is_active: true,
+      },
+      {
+        id: 'dep-sl',
+        code: 'LEBARAN',
+        name: 'Simpanan Lebaran',
+        frequency_type: 'monthly',
+        default_amount: 50000,
+        can_be_withdrawn: true,
+        usage_mode: 'PENCAIRAN_MASSAL',
+        is_active: true,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <ManajemenProdukSimpanPinjam
+        initialDepositTypes={mockDepositTypes}
+        initialLoading={false}
+      />
+    );
+
+    expect(html).toContain('Mode Penggunaan');
+    expect(html).toContain('data-testid="usage-mode-badge-SW"');
+    expect(html).toContain('Tidak Ditarik');
+    expect(html).toContain('data-testid="usage-mode-badge-BELANJA"');
+    expect(html).toContain('Khusus Belanja POS');
+    expect(html).toContain('data-testid="usage-mode-badge-LEBARAN"');
+    expect(html).toContain('Pencairan Massal');
   });
 });
 

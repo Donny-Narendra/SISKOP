@@ -43,6 +43,10 @@ import {
 } from '../../utils/loanTypesExcelHelper';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { useFeedback } from '../../context/FeedbackContext';
+import {
+  inferDepositUsageMode,
+  type DepositUsageMode,
+} from '../../shared/engines/depositSummaryEngine';
 
 export interface MasterSimpanPinjamLoadResult {
   depositTypes: DepositType[];
@@ -103,6 +107,40 @@ const getFrequencyLabel = (freq?: string): string => {
   return freq || '-';
 };
 
+export interface DepositUsageModeMeta {
+  mode: DepositUsageMode;
+  label: string;
+  badgeClass: string;
+}
+
+export function getUsageModeMeta(
+  usageMode?: DepositUsageMode | string | null,
+  code?: string | null
+): DepositUsageModeMeta {
+  const mode = inferDepositUsageMode(code, usageMode);
+  switch (mode) {
+    case 'KHUSUS_BELANJA_POS':
+      return {
+        mode,
+        label: 'Khusus Belanja POS',
+        badgeClass: 'bg-amber-50 text-amber-800 border border-amber-200',
+      };
+    case 'PENCAIRAN_MASSAL':
+      return {
+        mode,
+        label: 'Pencairan Massal',
+        badgeClass: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+      };
+    case 'TIDAK_DITARIK':
+    default:
+      return {
+        mode: 'TIDAK_DITARIK',
+        label: 'Tidak Ditarik',
+        badgeClass: 'bg-slate-100 text-slate-700 border border-slate-200',
+      };
+  }
+}
+
 export default function ManajemenProdukSimpanPinjam({
   initialDepositTypes,
   initialLoanTypes,
@@ -148,6 +186,7 @@ export default function ManajemenProdukSimpanPinjam({
   
   // Form States
   const [depositForm, setDepositForm] = useState<Partial<DepositType>>({});
+  const [usageModeTouched, setUsageModeTouched] = useState(false);
   const [loanForm, setLoanForm] = useState<Partial<LoanType>>({});
 
   useEffect(() => {
@@ -186,14 +225,21 @@ export default function ManajemenProdukSimpanPinjam({
 
   // Deposit Handlers
   const openDepositModal = (type?: DepositType) => {
+    setUsageModeTouched(false);
     if (type) {
-      setDepositForm(type);
+      const resolvedMode = inferDepositUsageMode(type.code, type.usage_mode);
+      setDepositForm({
+        ...type,
+        usage_mode: resolvedMode,
+      });
     } else {
+      const defaultMode = inferDepositUsageMode('');
       setDepositForm({
         frequency_type: 'monthly',
         default_amount: 0,
-        can_be_withdrawn: false,
-        is_active: true
+        usage_mode: defaultMode,
+        can_be_withdrawn: defaultMode === 'PENCAIRAN_MASSAL',
+        is_active: true,
       });
     }
     setDepositModalOpen(true);
@@ -202,12 +248,18 @@ export default function ManajemenProdukSimpanPinjam({
   const handleSaveDeposit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const trimmedCode = String(depositForm.code || '').trim();
+      const resolvedUsageMode = inferDepositUsageMode(trimmedCode, depositForm.usage_mode);
       const payload: Omit<DepositType, 'id'> = {
-        code: String(depositForm.code || '').trim(),
+        code: trimmedCode,
         name: String(depositForm.name || '').trim(),
         frequency_type: depositForm.frequency_type || 'monthly',
         default_amount: Number(depositForm.default_amount || 0),
-        can_be_withdrawn: Boolean(depositForm.can_be_withdrawn),
+        usage_mode: resolvedUsageMode,
+        can_be_withdrawn:
+          resolvedUsageMode === 'KHUSUS_BELANJA_POS'
+            ? false
+            : Boolean(depositForm.can_be_withdrawn),
         is_active: depositForm.is_active !== false,
       };
       if (depositForm.id) {
@@ -301,6 +353,7 @@ export default function ManajemenProdukSimpanPinjam({
         frequency_type: row.frequency_type,
         default_amount: row.default_amount,
         can_be_withdrawn: row.can_be_withdrawn,
+        usage_mode: row.usage_mode,
         is_active: row.is_active,
       }));
       const res = await bulkImportDepositTypes(payload);
@@ -653,6 +706,7 @@ export default function ManajemenProdukSimpanPinjam({
                   <th className="p-4 border-b border-outline-variant/20">Nama</th>
                   <th className="p-4 border-b border-outline-variant/20">Frekuensi</th>
                   <th className="p-4 border-b border-outline-variant/20">Default Jumlah</th>
+                  <th className="p-4 border-b border-outline-variant/20">Mode Penggunaan</th>
                   <th className="p-4 border-b border-outline-variant/20">Bisa Ditarik?</th>
                   <th className="p-4 border-b border-outline-variant/20">Status</th>
                   <th className="p-4 border-b border-outline-variant/20 text-right">Aksi</th>
@@ -665,6 +719,7 @@ export default function ManajemenProdukSimpanPinjam({
                     type.rate_source === 'tier' ||
                     (type.effective_amount !== undefined && type.effective_amount !== type.default_amount)
                   );
+                  const usageMeta = getUsageModeMeta(type.usage_mode, type.code);
 
                   return (
                     <tr key={type.id} className="hover:bg-surface-container-lowest transition-colors border-b border-outline-variant/10">
@@ -692,6 +747,14 @@ export default function ManajemenProdukSimpanPinjam({
                         )}
                       </td>
                       <td className="p-4 text-body-md">
+                        <span
+                          data-testid={`usage-mode-badge-${type.code}`}
+                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${usageMeta.badgeClass}`}
+                        >
+                          {usageMeta.label}
+                        </span>
+                      </td>
+                      <td className="p-4 text-body-md">
                         {type.can_be_withdrawn ? <span className="text-primary font-medium">Ya</span> : <span className="text-error font-medium">Tidak</span>}
                       </td>
                       <td className="p-4 text-body-md">
@@ -710,7 +773,7 @@ export default function ManajemenProdukSimpanPinjam({
                 })}
                 {depositTypes.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="p-8 text-center text-on-surface-variant text-body-md">Belum ada data jenis simpanan.</td>
+                    <td colSpan={8} className="p-8 text-center text-on-surface-variant text-body-md">Belum ada data jenis simpanan.</td>
                   </tr>
                 )}
               </tbody>
@@ -1272,7 +1335,27 @@ export default function ManajemenProdukSimpanPinjam({
             <form onSubmit={handleSaveDeposit} className="p-6 overflow-y-auto flex-1 space-y-4">
               <div className="space-y-1.5">
                 <label className="text-label-md font-label-md text-on-surface">Kode</label>
-                <input required type="text" value={depositForm.code || ''} onChange={e => setDepositForm({...depositForm, code: e.target.value})} className="w-full px-4 py-2.5 rounded-xl border border-outline-variant bg-surface-container-lowest text-body-lg focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent transition-all" placeholder="Misal: SP, SW" />
+                <input
+                  required
+                  type="text"
+                  value={depositForm.code || ''}
+                  onChange={e => {
+                    const nextCode = e.target.value;
+                    if (!depositForm.id && !usageModeTouched) {
+                      const inferredMode = inferDepositUsageMode(nextCode);
+                      setDepositForm({
+                        ...depositForm,
+                        code: nextCode,
+                        usage_mode: inferredMode,
+                        can_be_withdrawn: inferredMode === 'PENCAIRAN_MASSAL',
+                      });
+                    } else {
+                      setDepositForm({ ...depositForm, code: nextCode });
+                    }
+                  }}
+                  className="w-full px-4 py-2.5 rounded-xl border border-outline-variant bg-surface-container-lowest text-body-lg focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent transition-all"
+                  placeholder="Misal: SP, SW, BELANJA, LEBARAN"
+                />
               </div>
               <div className="space-y-1.5">
                 <label className="text-label-md font-label-md text-on-surface">Nama Simpanan</label>
@@ -1310,8 +1393,45 @@ export default function ManajemenProdukSimpanPinjam({
                   </p>
                 )}
               </div>
+              <div className="space-y-1.5">
+                <label htmlFor="deposit-usage-mode" className="text-label-md font-label-md text-on-surface">Mode Penggunaan</label>
+                <select
+                  id="deposit-usage-mode"
+                  value={inferDepositUsageMode(depositForm.code, depositForm.usage_mode)}
+                  onChange={e => {
+                    const nextMode = e.target.value as DepositUsageMode;
+                    setUsageModeTouched(true);
+                    setDepositForm({
+                      ...depositForm,
+                      usage_mode: nextMode,
+                      can_be_withdrawn: nextMode === 'PENCAIRAN_MASSAL',
+                    });
+                  }}
+                  className="w-full px-4 py-2.5 rounded-xl border border-outline-variant bg-surface-container-lowest text-body-lg focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent transition-all"
+                >
+                  <option value="TIDAK_DITARIK">Tidak Ditarik (Simpanan Pokok / Wajib)</option>
+                  <option value="KHUSUS_BELANJA_POS">Khusus Belanja POS</option>
+                  <option value="PENCAIRAN_MASSAL">Pencairan Massal (Simpanan Lebaran)</option>
+                </select>
+                {inferDepositUsageMode(depositForm.code, depositForm.usage_mode) === 'KHUSUS_BELANJA_POS' && (
+                  <p className="text-xs text-amber-700 font-medium">
+                    Saldo hanya dapat dibelanjakan di kasir POS dan tidak bisa ditarik tunai reguler.
+                  </p>
+                )}
+              </div>
               <div className="flex items-center gap-3 pt-2">
-                <input type="checkbox" id="can_be_withdrawn" checked={depositForm.can_be_withdrawn || false} onChange={e => setDepositForm({...depositForm, can_be_withdrawn: e.target.checked})} className="w-5 h-5 rounded border-outline-variant text-primary focus:ring-primary" />
+                <input
+                  type="checkbox"
+                  id="can_be_withdrawn"
+                  checked={
+                    inferDepositUsageMode(depositForm.code, depositForm.usage_mode) === 'KHUSUS_BELANJA_POS'
+                      ? false
+                      : Boolean(depositForm.can_be_withdrawn)
+                  }
+                  disabled={inferDepositUsageMode(depositForm.code, depositForm.usage_mode) === 'KHUSUS_BELANJA_POS'}
+                  onChange={e => setDepositForm({ ...depositForm, can_be_withdrawn: e.target.checked })}
+                  className="w-5 h-5 rounded border-outline-variant text-primary focus:ring-primary disabled:opacity-50"
+                />
                 <label htmlFor="can_be_withdrawn" className="text-body-md text-on-surface cursor-pointer">Bisa Ditarik sewaktu-waktu?</label>
               </div>
               <div className="flex items-center gap-3">
