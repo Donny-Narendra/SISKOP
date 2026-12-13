@@ -1,7 +1,7 @@
 ﻿## Current Position
-- **Phase**: 115 (3-Engine Fase 1) — Fondasi Arsitektur 3 Mesin "1 Baris + JSON", Skema Aditif D1 (`--local`), Pure Calculation Engines, & Backfill Rekonsiliasi Rp 0 (completed)
-- **Task**: All 3 waves complete and verified (158/158 test files, 2161 tests PASS, Rp 0 reconciliation PASS, Vite build PASS)
-- **Status**: Verified — Siap menuju Fase 2 (Cutover Mesin 2 — Simpanan `member_deposits`)
+- **Phase**: 116 (3-Engine Fase 2) — Cutover Mesin 2: Simpanan (`member_deposits` 1 Baris + Rangkuman JSON, Kunci POS `BELANJA`, Pencairan Massal `LEBARAN` 100%, & Cache Lokal)
+- **Task**: Planning complete (11 plans across 7 waves verified in `.gsd/phases/116/`)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 Phase 115 (3-Engine Fase 1) executed and verified:
@@ -11,6 +11,6 @@ Phase 115 (3-Engine Fase 1) executed and verified:
 - Verifikasi akhir: `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run` (158/158 files, 2161 tests), dan `npm run build` semuanya exit code 0.
 
 ## Next Steps
-1. Lanjutkan ke **Fase 2 (Phase 116 — Cutover Mesin 2: Simpanan `member_deposits`)**: migrasi setoran batch + **cancel pembayaran**, pemakaian POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, dan cache lokal `member_deposits`.
+1. `/execute 116` — jalankan seluruh 11 plan Fase 2 (Phase 116 — Cutover Mesin 2: Simpanan `member_deposits`) secara berurutan per wave (Wave 1–7).
 2. Catatan Audit Fase 5: Perluasan CHECK constraint `anggota.membership_status` & `monthly_member_summaries.member_status` untuk menerima `'RESIGNED_DEBT'` dilakukan dengan table-rebuild aman (`PRAGMA foreign_keys = OFF`) pada migrasi Fase 5.
 3. JANGAN terapkan migrasi `0014`–`0017` ke `--remote` sebelum ada persetujuan eksplisit user.
