@@ -1,7 +1,7 @@
 ## Current Position
-- **Phase**: 116 (3-Engine Fase 2) — Cutover Mesin 2: Simpanan (`member_deposits` 1 Baris + Rangkuman JSON, Kunci POS `BELANJA`, Pencairan Massal `LEBARAN` 100%, & Cache Lokal)
-- **Task**: Phase 116 complete (11/11 plans across Waves 1–7 executed & verified)
-- **Status**: ✅ Complete
+- **Phase**: 117 (3-Engine Fase 3) — Cutover Mesin 1: Pinjaman Berjadwal (`loans` 1 Baris + Jadwal Virtual 200 Bulan, Paralel Beda Jenis, Top-Up 1 Baris, Batch FIFO + Cancel Pembayaran, & Cache Lokal `active_loans`)
+- **Task**: Planning complete (12 plans across 7 waves in `.gsd/phases/117/`)
+- **Status**: Ready for execution
 
 ## Last Session Summary
 Phase 116 (3-Engine Fase 2) executed and verified across Waves 1–7:
