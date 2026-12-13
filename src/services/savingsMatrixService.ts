@@ -1,4 +1,11 @@
 import { ApiError, apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+  parseYearlySummary,
+} from './depositManagementService';
 import {
   getRateTiers,
   getApplicableRate,
@@ -903,6 +910,13 @@ export async function reconcileSingleMemberDeposit(
   }
 
   const txs: any[] = Array.isArray(md.deposit_transactions) ? md.deposit_transactions : [];
+  const mdMonthlySummary = parseMonthlySummary(md.monthly_summary ?? md.monthly_summary_json);
+  const mdYearlySummary = parseYearlySummary(md.yearly_summary ?? md.yearly_summary_json);
+  const hasEngine2Summary =
+    Object.keys(mdMonthlySummary).length > 0 ||
+    Object.keys(mdYearlySummary).length > 0 ||
+    Number(md.total_in_all_time || 0) > 0 ||
+    Number(md.total_out_all_time || 0) > 0;
 
   // Resolve Tanggal Pengesahan Saldo Awal (Cut-Off) jika ada
   let effectiveInitialCutOff: string | Date | null = options?.initialSavingsCutOffDate ?? null;
@@ -934,35 +948,49 @@ export async function reconcileSingleMemberDeposit(
   let targetBalance = options?.targetBalance ?? 0;
   if (effectiveInitialCutOff && (!options?.targetBalance || options?.isPostCutOffTarget === false)) {
     let postCutOffNet = 0;
-    for (const t of txs) {
-      const desc = (t.description || '').toLowerCase();
-      const isOpeningOrBulk =
-        desc.includes('saldo awal') ||
-        desc.includes('migra') ||
-        desc.includes('historical') ||
-        desc.includes('one-time') ||
-        desc.includes('belum teralokasi');
-      const hasExplicitMonth = t.for_month !== null && t.for_month !== undefined && !isNaN(Number(t.for_month));
+    if (txs.length === 0 && hasEngine2Summary) {
+      for (const [pKey, bucket] of Object.entries(mdMonthlySummary)) {
+        const pMatch = pKey.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+        if (!pMatch) continue;
+        const py = Number(pMatch[1]);
+        const pm = Number(pMatch[2]);
+        if (isMonthBeforeCutOff(py, pm, effectiveInitialCutOff)) continue;
+        if (bucket.refs?.some((r) => r.toUpperCase().startsWith('SALDO-AWAL'))) continue;
+        postCutOffNet += Math.max(0, Number(bucket.in || 0)) - Math.max(0, Number(bucket.out || 0));
+      }
+    } else {
+      for (const t of txs) {
+        const desc = (t.description || '').toLowerCase();
+        const isOpeningOrBulk =
+          desc.includes('saldo awal') ||
+          desc.includes('migra') ||
+          desc.includes('historical') ||
+          desc.includes('one-time') ||
+          desc.includes('belum teralokasi');
+        const hasExplicitMonth = t.for_month !== null && t.for_month !== undefined && !isNaN(Number(t.for_month));
 
-      if (t.transaction_type === 'deposit') {
-        if (isOpeningOrBulk || !hasExplicitMonth) continue;
-        if (t.for_year && t.for_month && isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveInitialCutOff)) {
-          continue;
+        if (t.transaction_type === 'deposit') {
+          if (isOpeningOrBulk || !hasExplicitMonth) continue;
+          if (t.for_year && t.for_month && isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveInitialCutOff)) {
+            continue;
+          }
+          postCutOffNet += Number(t.amount || 0);
+        } else if (t.transaction_type === 'withdrawal') {
+          if (t.for_year && t.for_month && isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveInitialCutOff)) {
+            continue;
+          }
+          if (!t.for_month && t.transaction_date && String(t.transaction_date).slice(0, 10) < String(effectiveInitialCutOff).slice(0, 10)) {
+            continue;
+          }
+          postCutOffNet -= Number(t.amount || 0);
         }
-        postCutOffNet += Number(t.amount || 0);
-      } else if (t.transaction_type === 'withdrawal') {
-        if (t.for_year && t.for_month && isMonthBeforeCutOff(Number(t.for_year), Number(t.for_month), effectiveInitialCutOff)) {
-          continue;
-        }
-        if (!t.for_month && t.transaction_date && String(t.transaction_date).slice(0, 10) < String(effectiveInitialCutOff).slice(0, 10)) {
-          continue;
-        }
-        postCutOffNet -= Number(t.amount || 0);
       }
     }
     targetBalance = Math.max(0, postCutOffNet);
   } else if (!targetBalance || targetBalance <= 0) {
-    if (targetType === 'LEBARAN') {
+    if (txs.length === 0 && hasEngine2Summary) {
+      targetBalance = Math.max(0, Number(md.balance ?? 0));
+    } else if (targetType === 'LEBARAN') {
       let runningBalance = 0;
       for (const t of txs) {
         const amt = Number(t.amount || 0);
@@ -1033,9 +1061,10 @@ export async function reconcileSingleMemberDeposit(
             method: 'DELETE',
             body: JSON.stringify({
               ids: unsettledRoutineTxIds,
-              notes: 'Pembersihan mutasi LEBARAN belum settled',
+              notes: 'Cancel pembayaran mutasi LEBARAN belum settled',
             }),
           });
+          await invalidateMasterCache('member_deposits');
         } catch (e) {
           console.warn('Gagal membersihkan mutasi LEBARAN unsettled:', e);
         }
@@ -1133,7 +1162,15 @@ export async function reconcileSingleMemberDeposit(
   }
 
   // 10. Simpan transaksi baru & hapus mutasi lama secara atomik via /api/deposits/import (matrix_overwrite)
-  const txsToInsert = fifoResult.allocatedTransactions.map(item => ({
+  const pendingAllocations = hasEngine2Summary
+    ? fifoResult.allocatedTransactions.filter((item) => {
+        const periodKey = `${item.for_year}-${String(item.for_month).padStart(2, '0')}`;
+        const existingBucket = mdMonthlySummary[periodKey];
+        return !(existingBucket?.paid === true && Number(existingBucket.in || 0) >= item.amount);
+      })
+    : fifoResult.allocatedTransactions;
+
+  const txsToInsert = pendingAllocations.map(item => ({
     member_id: memberId,
     ...(md.id ? { member_deposit_id: md.id } : {}),
     deposit_type_id: targetDepTypeId || md.deposit_type_id,
@@ -1160,6 +1197,7 @@ export async function reconcileSingleMemberDeposit(
         rows: txsToInsert,
       }),
     });
+    await invalidateMasterCache('member_deposits');
   }
 
   let resolvedDepositId = md.id;
@@ -1246,21 +1284,43 @@ export async function bulkCheckAllUpToCurrentMonth(
     }
   }
 
-  // 3. Ambil data rekening simpanan, transaksi, jenis simpanan & master tarif bertingkat
+  // 3. Ambil data rekening simpanan Engine 2 & jenis simpanan (fallback ke /api/deposits?view=all jika perlu)
   let depTypes: any[] = [];
   let allAccounts: any[] = [];
   let allTransactions: any[] = [];
   try {
-    const depositsResp = await apiFetch<{
-      types?: any[];
-      accounts?: any[];
-      transactions?: any[];
-    }>('/api/deposits?view=all', { method: 'GET' });
-    depTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
-    allAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
-    allTransactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+    const [syncedTypes, syncedAccounts] = await Promise.all([
+      getDepositTypes().catch(() => [] as any[]),
+      getSyncedMemberDeposits().catch(() => [] as any[]),
+    ]);
+    depTypes = Array.isArray(syncedTypes) ? syncedTypes : [];
+    allAccounts = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+
+    const hasE2 = allAccounts.some(
+      (a: any) =>
+        Object.keys(parseMonthlySummary(a?.monthly_summary ?? a?.monthly_summary_json)).length > 0 ||
+        Number(a?.total_in_all_time || 0) > 0
+    );
+
+    if (depTypes.length === 0 || allAccounts.length === 0 || !hasE2) {
+      const depositsResp = await apiFetch<{
+        types?: any[];
+        accounts?: any[];
+        transactions?: any[];
+      }>('/api/deposits?view=all', { method: 'GET' });
+      if (depTypes.length === 0 && Array.isArray(depositsResp?.types)) {
+        depTypes = depositsResp.types;
+      }
+      const respAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+      if (allAccounts.length === 0) {
+        allAccounts = respAccounts;
+      } else if (!hasE2 && respAccounts.length > 0) {
+        allAccounts = respAccounts;
+      }
+      allTransactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+    }
   } catch (err) {
-    console.warn('Gagal memuat /api/deposits?view=all:', err);
+    console.warn('Gagal memuat data simpanan di bulkCheckAllUpToCurrentMonth:', err);
   }
 
   const accountByMemberType = new Map<string, any>();
@@ -1358,13 +1418,27 @@ export async function bulkCheckAllUpToCurrentMonth(
           const existingAccount = accountByMemberType.get(`${member.id}::${dType.id}`);
           const memberDepositId = existingAccount?.id || '';
           const existingTxs = memberDepositId ? (txsByAccountId.get(memberDepositId) || []) : [];
+          const existingMonthlySummary = parseMonthlySummary(
+            existingAccount?.monthly_summary ?? existingAccount?.monthly_summary_json
+          );
+          const isPeriodPaidInEngine2 = (y: number, m: number): boolean => {
+            const pKey = `${y}-${String(m).padStart(2, '0')}`;
+            return Boolean(existingMonthlySummary[pKey]?.paid);
+          };
 
-          // Tentukan transaksi lama yang boleh dibersihkan (lindungi histori LEBARAN, withdrawal & Saldo Awal pra-cut-off)
+          // Tentukan transaksi lama yang boleh dibersihkan (lindungi histori LEBARAN, withdrawal, periode sudah paid di Engine 2 & Saldo Awal pra-cut-off)
           const deleteTxIds: string[] = [];
           if (initialSavingsCutOffDate) {
             for (const t of existingTxs) {
               if (!t?.id) continue;
               if (isProtectedSavingsTransaction(t, initialSavingsCutOffDate)) {
+                continue;
+              }
+              if (
+                t.for_year &&
+                t.for_month &&
+                isPeriodPaidInEngine2(Number(t.for_year), Number(t.for_month))
+              ) {
                 continue;
               }
               if (
@@ -1382,6 +1456,13 @@ export async function bulkCheckAllUpToCurrentMonth(
               if (!t?.id) continue;
               if (['withdrawal', 'pos_spend'].includes(String(t.transaction_type || '').toLowerCase())) continue;
               if (isOpeningOrMigrationDepositDescription(t.description)) continue;
+              if (
+                t.for_year &&
+                t.for_month &&
+                isPeriodPaidInEngine2(Number(t.for_year), Number(t.for_month))
+              ) {
+                continue;
+              }
               deleteTxIds.push(String(t.id));
             }
           }
@@ -1393,6 +1474,10 @@ export async function bulkCheckAllUpToCurrentMonth(
             const endM = (y === currentYear) ? currentMonth : 12;
 
             for (let mon = startM; mon <= endM; mon++) {
+              // Abaikan bulan yang sudah berstatus paid: true di Engine 2 monthly_summary_json
+              if (isPeriodPaidInEngine2(y, mon)) {
+                continue;
+              }
               // Abaikan bulan sebelum tanggal pengesahan Saldo Awal (cut-off)
               if (isMonthBeforeCutOff(y, mon, initialSavingsCutOffDate)) {
                 continue;
@@ -1463,6 +1548,10 @@ export async function bulkCheckAllUpToCurrentMonth(
     if ((m + 1) % BATCH_MEMBER_SIZE === 0) {
       await new Promise(resolve => setTimeout(resolve, 60));
     }
+  }
+
+  if (totalSuccess > 0) {
+    await invalidateMasterCache('member_deposits');
   }
 
   return { totalSuccess, totalFailed };
@@ -1755,13 +1844,15 @@ export async function saveMonthDepositWithEvidence(
     }
   );
 
+  await invalidateMasterCache('member_deposits');
+
   return { success: true, data: resp?.transaction ?? null };
 }
 
 /**
- * Membatalkan (uncheck) setoran bulanan individual pada matriks simpanan melalui DELETE /api/deposits/transactions
- * secara atomik: menghapus transaksi (non-protected), menyesuaikan member_deposits.balance,
- * membersihkan cash_flow terkait, dan mencatat audit log dengan alasan pembatalan.
+ * Membatalkan (cancel pembayaran / uncheck) setoran bulanan individual pada matriks simpanan
+ * melalui DELETE /api/deposits/transactions secara atomik: memperbarui member_deposits
+ * (monthly_summary_json, yearly_summary_json, balance) dan membersihkan cash_flow terkait.
  */
 export async function cancelMonthDepositWithReason(
   memberDepositId: string,
@@ -1795,16 +1886,19 @@ export async function cancelMonthDepositWithReason(
     }>('/api/deposits/transactions', {
       method: 'DELETE',
       body: JSON.stringify({
+        action: 'cancel_pembayaran',
         member_deposit_id: memberDepositId,
         for_year: year,
         for_month: month,
-        notes: trimmedReason,
+        notes: trimmedReason || 'Cancel pembayaran simpanan',
         member_nrp: options?.memberNrp,
         member_name: options?.memberName,
         deposit_type_name: options?.depositTypeName,
         admin_name: options?.adminName,
       }),
     });
+
+    await invalidateMasterCache('member_deposits');
 
     const cancelledCount = Number(res?.cancelledCount ?? res?.deletedCount ?? 0);
     const reversedAmount = Number(res?.reversedAmount ?? 0);
@@ -1842,29 +1936,10 @@ export const isSystemDefaultDescription = (text?: string | null): boolean => {
 };
 
 /**
- * Mengambil kronologi riwayat audit untuk sel bulan tertentu pada rekening simpanan.
- * Menggabungkan mutasi aktif dari deposit_transactions (status CREATE/aktif)
- * dengan log pembatalan atau perubahan dari tabel public.audit_logs (status DELETE/UPDATE),
- * diurutkan secara kronologis dari yang terbaru ke terlama.
+ * Mengambil kronologi riwayat periode untuk sel bulan tertentu pada rekening simpanan
+ * dari Mesin 2 (`member_deposits.monthly_summary_json`) digabungkan dengan arsip read-only
+ * `deposit_transactions` (tanpa query ke `audit_logs`), diurutkan descending dari terbaru.
  */
-function safeParseAuditData(raw: unknown): Record<string, any> {
-  if (!raw) return {};
-  if (typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, any>;
-  }
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, any>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  return {};
-}
-
 export async function getMonthAuditHistory(
   memberDepositId: string,
   year: number,
@@ -1874,54 +1949,47 @@ export async function getMonthAuditHistory(
     return [];
   }
 
-  // 1. Ambil transaksi aktif dari /api/deposits?view=transactions
+  const periodKey = `${year}-${String(month).padStart(2, '0')}`;
+
+  // 1. Ambil akun member_deposits Engine 2 dari cache lokal (fallback ke /api/deposits?view=accounts)
+  //    serta arsip read-only /api/deposits?view=transactions secara paralel (0 query ke audit_logs)
+  let targetAccount: any = null;
   let activeTxs: any[] = [];
-  try {
-    const txResp = await apiFetch<{ transactions?: any[] }>(
+
+  const [syncedAccountsRes, txResp] = await Promise.all([
+    getSyncedMemberDeposits().catch(() => [] as any[]),
+    apiFetch<{ transactions?: any[] }>(
       `/api/deposits?view=transactions&period_year=${encodeURIComponent(String(year))}&period_month=${encodeURIComponent(String(month))}`,
       { method: 'GET' }
-    );
-    activeTxs = (txResp?.transactions || []).filter((tx: any) => {
-      if (tx?.member_deposit_id !== memberDepositId) return false;
-      const ty = Number(tx?.for_year ?? tx?.period_year ?? 0);
-      const tm = Number(tx?.for_month ?? tx?.period_month ?? 0);
-      return ty === Number(year) && tm === Number(month);
-    });
-  } catch (err) {
-    console.warn('Gagal mengambil transaksi aktif untuk riwayat audit:', err);
+    ).catch((err) => {
+      console.warn('Gagal mengambil transaksi arsip untuk riwayat periode:', err);
+      return { transactions: [] };
+    }),
+  ]);
+
+  targetAccount = (syncedAccountsRes || []).find((acc: any) => acc?.id === memberDepositId) || null;
+  if (!targetAccount) {
+    try {
+      const accResp = await apiFetch<{ accounts?: any[] }>('/api/deposits?view=accounts', {
+        method: 'GET',
+      });
+      targetAccount = (accResp?.accounts || []).find((acc: any) => acc?.id === memberDepositId) || null;
+    } catch {
+      // Non-blocking fallback
+    }
   }
 
-  // 2. Ambil catatan audit_logs dari /api/audit-logs
-  let auditLogs: any[] = [];
-  try {
-    const auditResp = await apiFetch<{ logs?: any[] }>(
-      `/api/audit-logs?table_name=deposit_transactions&entity_id=${encodeURIComponent(memberDepositId)}&limit=1000`,
-      { method: 'GET' }
-    );
-    auditLogs = Array.isArray(auditResp?.logs) ? auditResp.logs : [];
-  } catch (err) {
-    console.warn('Gagal mengambil audit_logs untuk riwayat audit:', err);
-  }
-
-  // Filter audit logs yang relevan dengan for_year dan for_month ini
-  const matchingLogs = (auditLogs || []).filter((log: any) => {
-    const oldD = safeParseAuditData(log.old_data);
-    const newD = safeParseAuditData(log.new_data);
-    const logMonth = oldD.for_month ?? oldD.period_month ?? newD.for_month ?? newD.period_month;
-    const logYear = oldD.for_year ?? oldD.period_year ?? newD.for_year ?? newD.period_year;
-    return Number(logMonth) === Number(month) && Number(logYear) === Number(year);
+  activeTxs = (txResp?.transactions || []).filter((tx: any) => {
+    if (tx?.member_deposit_id !== memberDepositId) return false;
+    const ty = Number(tx?.for_year ?? tx?.period_year ?? 0);
+    const tm = Number(tx?.for_month ?? tx?.period_month ?? 0);
+    return ty === Number(year) && tm === Number(month);
   });
 
-  // 3. Kumpulkan user IDs untuk lookup nama pengelola jika belum ada nama eksplisit
+  // 2. Kumpulkan user IDs untuk lookup nama pengelola jika belum ada nama eksplisit
   const userIdsToLookup = new Set<string>();
   activeTxs.forEach((tx: any) => {
     if (tx.created_by && !tx.performer_name) userIdsToLookup.add(tx.created_by);
-  });
-  matchingLogs.forEach((log: any) => {
-    const perfId = log.performed_by || log.user_id;
-    if (perfId && !log.performer_name) {
-      userIdsToLookup.add(perfId);
-    }
   });
 
   const performerNames = new Map<string, string>();
@@ -1940,16 +2008,19 @@ export async function getMonthAuditHistory(
     }
   }
 
-  // 4. Petakan transaksi aktif ke MonthAuditHistoryItem
+  // 3. Petakan transaksi arsip ke MonthAuditHistoryItem
   const activeItems: MonthAuditHistoryItem[] = activeTxs.map((tx: any) => {
     const performer =
       tx.performer_name ||
       (tx.created_by ? performerNames.get(tx.created_by) : undefined) ||
       'Pengelola';
+    const isOut = ['withdrawal', 'pos_spend'].includes(
+      String(tx.transaction_type || '').toLowerCase()
+    );
 
     return {
       id: String(tx.id),
-      action: 'CREATE',
+      action: isOut ? 'UPDATE' : 'CREATE',
       amount: tx.amount ? Number(tx.amount) : undefined,
       forMonth: Number(tx.for_month ?? tx.period_month ?? month),
       forYear: Number(tx.for_year ?? tx.period_year ?? year),
@@ -1962,86 +2033,81 @@ export async function getMonthAuditHistory(
     };
   });
 
-  // 5. Petakan catatan audit log ke MonthAuditHistoryItem
-  const auditItems: MonthAuditHistoryItem[] = matchingLogs.map((log: any) => {
-    const oldD = safeParseAuditData(log.old_data);
-    const newD = safeParseAuditData(log.new_data);
-    const amt = oldD.amount ?? newD.amount;
-    const refNo = oldD.reference_no ?? newD.reference_no;
-    const payMethod = oldD.payment_method ?? newD.payment_method;
-    const perfId = log.performed_by || log.user_id;
-    const performer =
-      log.performer_name ||
-      (perfId ? performerNames.get(perfId) : undefined) ||
-      'Pengelola';
-
-    return {
-      id: String(log.id),
-      action: (log.action || 'DELETE') as 'CREATE' | 'UPDATE' | 'DELETE',
-      amount: amt !== undefined && amt !== null ? Number(amt) : undefined,
-      forMonth: Number(oldD.for_month ?? oldD.period_month ?? newD.for_month ?? newD.period_month ?? month),
-      forYear: Number(oldD.for_year ?? oldD.period_year ?? newD.for_year ?? newD.period_year ?? year),
-      referenceNo: refNo || undefined,
-      paymentMethod: payMethod || undefined,
-      notes: log.notes || oldD.notes || oldD.description || undefined,
-      performerName: performer,
-      performerId: perfId || undefined,
-      createdAt: log.created_at || new Date().toISOString()
-    };
-  });
-
-  // Deduplikasi cerdas untuk entri pembatalan (DELETE):
-  // Menyingkirkan pencatatan ganda antara database trigger (yang mencatat OLD.description)
-  // dan pencatatan aplikasi eksplisit (yang mencatat alasan pembatalan input admin).
-  const deduplicatedAuditItems = auditItems.filter((log, idx, arr) => {
-    if (log.action !== 'DELETE') return true;
-
-    // Cari apakah ada entri pembatalan lain untuk periode/transaksi yang sama dalam selisih waktu <= 10 detik
-    const closeSiblings = arr.filter((other, oIdx) => {
-      if (oIdx === idx || other.action !== 'DELETE') return false;
-      const timeDiff = Math.abs(
-        new Date(other.createdAt).getTime() - new Date(log.createdAt).getTime()
+  // 4. Rekonstruksi entri aktif periode dari Engine 2 monthly_summary_json (refs, in, out, paid)
+  const engine2Items: MonthAuditHistoryItem[] = [];
+  if (targetAccount) {
+    const monthlySummary = parseMonthlySummary(
+      targetAccount.monthly_summary ?? targetAccount.monthly_summary_json
+    );
+    const bucket = monthlySummary[periodKey];
+    if (bucket) {
+      const coveredRefs = new Set(
+        activeTxs.map((t: any) => String(t?.reference_no || '').trim()).filter(Boolean)
       );
-      return (
-        timeDiff <= 10000 &&
-        other.forMonth === log.forMonth &&
-        other.forYear === log.forYear
+      const txTotalIn = activeTxs
+        .filter((t: any) => !['withdrawal', 'pos_spend'].includes(String(t?.transaction_type || '').toLowerCase()))
+        .reduce((sum: number, t: any) => sum + Math.max(0, Number(t?.amount || 0)), 0);
+      const txTotalOut = activeTxs
+        .filter((t: any) => ['withdrawal', 'pos_spend'].includes(String(t?.transaction_type || '').toLowerCase()))
+        .reduce((sum: number, t: any) => sum + Math.max(0, Number(t?.amount || 0)), 0);
+
+      const defaultTimestamp = String(
+        targetAccount.updated_at || targetAccount.created_at || getEffectivePeriodDateIso(year, month)
       );
-    });
 
-    if (closeSiblings.length === 0) return true;
+      if (bucket.in > 0 || bucket.paid) {
+        const missingRefs = (bucket.refs || []).filter((ref) => !coveredRefs.has(ref));
+        const remainingIn = Math.max(0, bucket.in - txTotalIn);
 
-    const isCurrentDefault = isSystemDefaultDescription(log.notes);
-    const hasCustomSibling = closeSiblings.some(s => !isSystemDefaultDescription(s.notes));
+        if (missingRefs.length > 0) {
+          missingRefs.forEach((ref, idx) => {
+            engine2Items.push({
+              id: `engine2-${memberDepositId}-${periodKey}-in-${ref}`,
+              action: 'CREATE',
+              amount: idx === 0 ? (remainingIn > 0 ? remainingIn : bucket.in) : undefined,
+              forMonth: Number(month),
+              forYear: Number(year),
+              referenceNo: ref,
+              notes: bucket.paid
+                ? 'Setoran lunas tercatat (Mesin 2)'
+                : 'Setoran parsial tercatat (Mesin 2)',
+              performerName: 'Pengelola',
+              createdAt: defaultTimestamp,
+            });
+          });
+        } else if (remainingIn > 0 || (activeTxs.length === 0 && bucket.paid)) {
+          engine2Items.push({
+            id: `engine2-${memberDepositId}-${periodKey}-in`,
+            action: 'CREATE',
+            amount: remainingIn > 0 ? remainingIn : bucket.in,
+            forMonth: Number(month),
+            forYear: Number(year),
+            notes: bucket.paid
+              ? 'Setoran lunas tercatat (Mesin 2)'
+              : 'Setoran parsial tercatat (Mesin 2)',
+            performerName: 'Pengelola',
+            createdAt: defaultTimestamp,
+          });
+        }
+      }
 
-    // Jika entri saat ini hanyalah deskripsi default/otomatis sistem dan ada entri saudara dengan alasan admin kustom, buang entri default ini
-    if (isCurrentDefault && hasCustomSibling) {
-      return false;
+      if (bucket.out > 0 && bucket.out > txTotalOut) {
+        engine2Items.push({
+          id: `engine2-${memberDepositId}-${periodKey}-out`,
+          action: 'UPDATE',
+          amount: bucket.out - txTotalOut,
+          forMonth: Number(month),
+          forYear: Number(year),
+          notes: 'Pengurangan / pencairan saldo periode tercatat (Mesin 2)',
+          performerName: 'Pengelola',
+          createdAt: defaultTimestamp,
+        });
+      }
     }
+  }
 
-    // Jika entri saat ini memiliki alasan custom dan ada entri saudara yang default, pertahankan entri custom ini
-    if (!isCurrentDefault && closeSiblings.some(s => isSystemDefaultDescription(s.notes))) {
-      return true;
-    }
-
-    // Jika kedua entri memiliki tipe alasan yang sama, pertahankan entri pertama
-    const firstMatchingIdx = arr.findIndex((other) => {
-      if (other.action !== 'DELETE') return false;
-      const timeDiff = Math.abs(
-        new Date(other.createdAt).getTime() - new Date(log.createdAt).getTime()
-      );
-      return (
-        timeDiff <= 10000 &&
-        other.forMonth === log.forMonth &&
-        other.forYear === log.forYear
-      );
-    });
-
-    return idx === firstMatchingIdx;
-  });
-
-  // 6. Gabungkan dan urutkan descending berdasarkan waktu (terbaru lebih dulu)
-  const allItems = [...activeItems, ...deduplicatedAuditItems];
+  // 5. Gabungkan dan urutkan descending berdasarkan waktu (terbaru lebih dulu)
+  const allItems = [...activeItems, ...engine2Items];
   allItems.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
   return allItems;

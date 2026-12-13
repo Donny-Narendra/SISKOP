@@ -21,6 +21,7 @@ import {
   MonthAuditHistoryItem
 } from './savingsMatrixService';
 import { apiFetch, ApiError } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 import * as savingsRateService from './savingsRateService';
 import * as cashFlowAuditService from './cashFlowAuditService';
 import { SavingsRateTier } from './savingsRateService';
@@ -732,6 +733,7 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
       expect(deleteCalled).toBe(true);
 
       expect(deletePayload).toMatchObject({
+        action: 'cancel_pembayaran',
         member_deposit_id: 'md-test',
         for_year: 2026,
         for_month: 6,
@@ -747,7 +749,8 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
       expect(await getMonthAuditHistory('md-1', 2026, 0)).toEqual([]);
     });
 
-    it('aggregates active transactions and audit logs in descending chronological order', async () => {
+    it('reconstructs active period entries from Engine 2 monthly_summary_json + read-only archive without querying /api/audit-logs', async () => {
+      const calledUrls: string[] = [];
       const activeTx = {
         id: 'tx-active-1',
         member_deposit_id: 'md-history',
@@ -761,45 +764,31 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
         created_at: '2026-07-10T14:00:00Z'
       };
 
-      const auditLog1 = {
-        id: 'log-delete-1',
-        table_name: 'deposit_transactions',
-        action: 'DELETE',
-        entity_id: 'md-history',
-        old_data: {
-          id: 'tx-old-cancelled',
-          member_deposit_id: 'md-history',
-          amount: 200000,
-          for_month: 7,
-          for_year: 2026,
-          reference_no: 'KW-OLD-01',
-          payment_method: 'tunai'
-        },
-        performed_by: 'user-pengelola-2',
-        performer_name: 'Bambang Audit',
-        notes: 'Batal karena dobel input manual',
-        created_at: '2026-07-08T10:00:00Z'
-      };
-
-      // Unrelated audit log (different month)
-      const auditLogUnrelated = {
-        id: 'log-unrelated',
-        table_name: 'deposit_transactions',
-        action: 'DELETE',
-        entity_id: 'md-history',
-        old_data: {
-          for_month: 8,
-          for_year: 2026
-        },
-        created_at: '2026-08-01T10:00:00Z'
-      };
-
       vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        calledUrls.push(url);
+        if (url.startsWith('/api/deposits?view=accounts')) {
+          return {
+            accounts: [
+              {
+                id: 'md-history',
+                member_id: 'm-history',
+                deposit_type_id: 'dt-wajib',
+                updated_at: '2026-07-12T10:00:00Z',
+                monthly_summary_json: JSON.stringify({
+                  '2026-07': {
+                    in: 250000,
+                    out: 50000,
+                    end_bal: 200000,
+                    paid: true,
+                    refs: ['KW-2026/07/99', 'KS2607-0002'],
+                  },
+                }),
+              },
+            ],
+          };
+        }
         if (url.startsWith('/api/deposits?view=transactions')) {
           return { transactions: [activeTx] };
-        }
-        if (url.startsWith('/api/audit-logs')) {
-          return { logs: [auditLogUnrelated, auditLog1] };
         }
         if (url.startsWith('/api/manage-users')) {
           return { users: [{ id: 'user-pengelola-1', full_name: 'Siti Bendahara', nama: 'Siti Bendahara' }] };
@@ -809,10 +798,26 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
 
       const history = await getMonthAuditHistory('md-history', 2026, 7);
 
-      expect(history).toHaveLength(2);
+      expect(calledUrls.some((u) => u.includes('/api/audit-logs'))).toBe(false);
+      expect(history).toHaveLength(3);
 
-      // Latest first (2026-07-10 > 2026-07-08)
-      expect(history[0]).toEqual({
+      // Engine 2 entries (2026-07-12) sorted ahead of archive tx (2026-07-10)
+      expect(history[0]).toMatchObject({
+        id: 'engine2-md-history-2026-07-in-KS2607-0002',
+        action: 'CREATE',
+        amount: 50000,
+        referenceNo: 'KS2607-0002',
+        forMonth: 7,
+        forYear: 2026,
+      });
+      expect(history[1]).toMatchObject({
+        id: 'engine2-md-history-2026-07-out',
+        action: 'UPDATE',
+        amount: 50000,
+        forMonth: 7,
+        forYear: 2026,
+      });
+      expect(history[2]).toEqual({
         id: 'tx-active-1',
         action: 'CREATE',
         amount: 200000,
@@ -825,102 +830,88 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
         performerId: 'user-pengelola-1',
         createdAt: '2026-07-10T14:00:00Z'
       });
-
-      expect(history[1]).toEqual({
-        id: 'log-delete-1',
-        action: 'DELETE',
-        amount: 200000,
-        forMonth: 7,
-        forYear: 2026,
-        referenceNo: 'KW-OLD-01',
-        paymentMethod: 'tunai',
-        notes: 'Batal karena dobel input manual',
-        performerName: 'Bambang Audit',
-        performerId: 'user-pengelola-2',
-        createdAt: '2026-07-08T10:00:00Z'
-      });
     });
 
-    it('deduplicates duplicate cancellation logs between trigger default and user custom reason', async () => {
-      // Skenario:
-      // Log 1: Dihasilkan oleh trigger database dengan OLD.description "Rekonsiliasi Otomatis (Setoran Parsial)"
-      // Log 2: Dihasilkan oleh modal frontend dengan alasan kustom admin "tidak jadi bayar"
-      // Keduanya terjadi dalam selisih beberapa milidetik pada transaksi yang sama
-      const duplicateLogs = [
-        {
-          id: 'log-user-reason',
-          table_name: 'deposit_transactions',
-          action: 'DELETE',
-          entity_id: 'md-dup',
-          old_data: { for_year: 2026, for_month: 9, amount: 200000, reference_no: 'KW-01' },
-          performed_by: 'admin-1',
-          performer_name: 'Admin Utama',
-          notes: 'tidak jadi bayar',
-          created_at: '2026-09-15T10:00:02Z'
-        },
-        {
-          id: 'log-trigger-default',
-          table_name: 'deposit_transactions',
-          action: 'DELETE',
-          entity_id: 'md-dup',
-          old_data: { for_year: 2026, for_month: 9, amount: 200000, reference_no: 'KW-01', description: 'Rekonsiliasi Otomatis (Setoran Parsial)' },
-          performed_by: 'admin-1',
-          performer_name: 'Admin Utama',
-          notes: 'Rekonsiliasi Otomatis (Setoran Parsial)',
-          created_at: '2026-09-15T10:00:01Z'
-        }
-      ];
+    it('reconstructs Engine 2 active period entries when deposit_transactions archive is empty', async () => {
+      const calledUrls: string[] = [];
 
       vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        calledUrls.push(url);
+        if (url.startsWith('/api/deposits?view=accounts')) {
+          return {
+            accounts: [
+              {
+                id: 'md-e2-only',
+                member_id: 'm-1',
+                deposit_type_id: 'dt-belanja',
+                updated_at: '2026-09-15T10:00:00Z',
+                monthly_summary_json: JSON.stringify({
+                  '2026-09': {
+                    in: 100000,
+                    out: 100000,
+                    end_bal: 0,
+                    paid: true,
+                    refs: ['KS2609-0005'],
+                  },
+                }),
+              },
+            ],
+          };
+        }
         if (url.startsWith('/api/deposits?view=transactions')) {
           return { transactions: [] };
-        }
-        if (url.startsWith('/api/audit-logs')) {
-          return { logs: duplicateLogs };
         }
         return {};
       });
 
-      const history = await getMonthAuditHistory('md-dup', 2026, 9);
+      const history = await getMonthAuditHistory('md-e2-only', 2026, 9);
 
-      // Hanya boleh ada 1 log, yaitu yang memuat alasan kustom admin ("tidak jadi bayar")
-      expect(history).toHaveLength(1);
-      expect(history[0].id).toBe('log-user-reason');
-      expect(history[0].notes).toBe('tidak jadi bayar');
+      expect(calledUrls.some((u) => u.includes('/api/audit-logs'))).toBe(false);
+      expect(history).toHaveLength(2);
+      expect(history[0]).toMatchObject({
+        action: 'CREATE',
+        amount: 100000,
+        referenceNo: 'KS2609-0005',
+        forMonth: 9,
+        forYear: 2026,
+      });
+      expect(history[1]).toMatchObject({
+        action: 'UPDATE',
+        amount: 100000,
+        forMonth: 9,
+        forYear: 2026,
+      });
     });
 
-    it('prioritizes manual admin cancellation reason ("salah input lagi") over default description ("Setoran Matriks WAJIB Ags 2026")', async () => {
-      const duplicateLogs = [
-        {
-          id: 'log-trigger-default-matriks',
-          table_name: 'deposit_transactions',
-          action: 'DELETE',
-          entity_id: 'md-matrix-test',
-          old_data: { for_year: 2026, for_month: 8, amount: 200000, reference_no: 'KW-02', description: 'Setoran Matriks WAJIB Ags 2026' },
-          performed_by: 'admin-1',
-          performer_name: 'Admin Utama',
-          notes: 'Setoran Matriks WAJIB Ags 2026',
-          created_at: '2026-08-15T10:00:02Z'
-        },
-        {
-          id: 'log-user-custom-reason',
-          table_name: 'deposit_transactions',
-          action: 'DELETE',
-          entity_id: 'md-matrix-test',
-          old_data: { for_year: 2026, for_month: 8, amount: 200000, reference_no: 'KW-02' },
-          performed_by: 'admin-1',
-          performer_name: 'Admin Utama',
-          notes: 'salah input lagi',
-          created_at: '2026-08-15T10:00:01Z'
-        }
-      ];
+    it('does not duplicate Engine 2 bucket when read-only archive transaction already covers ref and amount', async () => {
+      const activeTx = {
+        id: 'tx-archive-dup',
+        member_deposit_id: 'md-matrix-test',
+        amount: 200000,
+        for_month: 8,
+        for_year: 2026,
+        reference_no: 'KW-02',
+        description: 'Setoran Matriks WAJIB Ags 2026',
+        created_at: '2026-08-15T10:00:02Z',
+      };
 
       vi.mocked(apiFetch).mockImplementation(async (url: string) => {
-        if (url.startsWith('/api/deposits?view=transactions')) {
-          return { transactions: [] };
+        if (url.startsWith('/api/deposits?view=accounts')) {
+          return {
+            accounts: [
+              {
+                id: 'md-matrix-test',
+                member_id: 'm-1',
+                deposit_type_id: 'dt-wajib',
+                monthly_summary_json: JSON.stringify({
+                  '2026-08': { in: 200000, out: 0, end_bal: 200000, paid: true, refs: ['KW-02'] },
+                }),
+              },
+            ],
+          };
         }
-        if (url.startsWith('/api/audit-logs')) {
-          return { logs: duplicateLogs };
+        if (url.startsWith('/api/deposits?view=transactions')) {
+          return { transactions: [activeTx] };
         }
         return {};
       });
@@ -928,8 +919,8 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
       const history = await getMonthAuditHistory('md-matrix-test', 2026, 8);
 
       expect(history).toHaveLength(1);
-      expect(history[0].id).toBe('log-user-custom-reason');
-      expect(history[0].notes).toBe('salah input lagi');
+      expect(history[0].id).toBe('tx-archive-dup');
+      expect(history[0].referenceNo).toBe('KW-02');
     });
   });
 
@@ -1502,6 +1493,139 @@ describe('savingsMatrixService - Evidence Documentation & Audit Trail', () => {
       );
 
       expect(res).toEqual({ success: true, cancelledCount: 0, reversedAmount: 0 });
+    });
+  });
+
+  describe('Engine 2 JSON Idempotency & Cache Invalidation', () => {
+    it('bulkCheckAllUpToCurrentMonth skips already-paid Engine 2 monthly_summary_json months idempotently and invalidates member_deposits cache on write', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const importCalls: any[] = [];
+      const now = new Date();
+      const curY = now.getFullYear();
+      const curM = now.getMonth() + 1;
+      const curKey = `${curY}-${String(curM).padStart(2, '0')}`;
+      const prevM = curM === 1 ? 12 : curM - 1;
+      const prevY = curM === 1 ? curY - 1 : curY;
+      const prevKey = `${prevY}-${String(prevM).padStart(2, '0')}`;
+      const joinDateIso = `${prevY}-${String(prevM).padStart(2, '0')}-01`;
+
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/members')) {
+          return {
+            members: [
+              { id: 'mem-e2', nrp: '201', nama: 'Anggota Engine 2', created_at: joinDateIso, status: 'aktif', membership_status: 'ACTIVE' },
+            ],
+          };
+        }
+        if (url === '/api/deposits/types') {
+          return {
+            types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 200000, can_be_withdrawn: false, is_active: true }],
+          };
+        }
+        if (url === '/api/deposits?view=accounts&scope=active') {
+          return {
+            accounts: [
+              {
+                id: 'md-e2',
+                member_id: 'mem-e2',
+                deposit_type_id: 'dt-wajib',
+                balance: 200000,
+                total_in_all_time: 200000,
+                monthly_summary_json: JSON.stringify({
+                  [prevKey]: { in: 200000, out: 0, end_bal: 200000, paid: true, refs: ['KS-PREV'] },
+                }),
+              },
+            ],
+          };
+        }
+        if (url.startsWith('/api/system-settings')) {
+          return { key: 'initial_savings_effective_date', value: joinDateIso };
+        }
+        if (url.startsWith('/api/deposits/rates')) {
+          return { tiers: [], memberRates: [] };
+        }
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          const body = JSON.parse(options.body);
+          importCalls.push(body);
+          return { success: true };
+        }
+        return {};
+      });
+
+      const res = await bulkCheckAllUpToCurrentMonth('WAJIB');
+      expect(res.totalSuccess).toBe(1);
+      expect(importCalls).toHaveLength(1);
+      // prevKey is already paid in monthly_summary_json, so ONLY curKey is inserted!
+      expect(importCalls[0].rows.map((r: any) => `${r.for_year}-${String(r.for_month).padStart(2, '0')}`)).toEqual([curKey]);
+      expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
+    });
+
+    it('reconcileSingleMemberDeposit skips already-paid Engine 2 months when deposit_transactions is empty', async () => {
+      const importCalls: any[] = [];
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url.startsWith('/api/system-settings')) {
+          return { key: 'initial_savings_effective_date', value: '2026-03-01' };
+        }
+        if (url === '/api/deposits/import' && options?.method === 'POST') {
+          importCalls.push(JSON.parse(options.body));
+          return { success: true };
+        }
+        return {};
+      });
+
+      const res = await reconcileSingleMemberDeposit('mem-e2', 'WAJIB', {
+        joinDate: '2026-03-01',
+        startYear: 2026,
+        endYear: 2026,
+        initialSavingsCutOffDate: '2026-03-01',
+        depTypes: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }],
+        rateTiers: [
+          { id: 't-1', deposit_type_code: 'WAJIB', start_year: 2025, start_month: 1, end_year: null, end_month: null, monthly_rate: 200000 },
+        ],
+        memberDeposits: [
+          {
+            id: 'md-e2-wajib',
+            member_id: 'mem-e2',
+            deposit_type_id: 'dt-wajib',
+            balance: 400000,
+            total_in_all_time: 400000,
+            monthly_summary_json: JSON.stringify({
+              '2026-03': { in: 200000, out: 0, end_bal: 200000, paid: true },
+              '2026-04': { in: 200000, out: 0, end_bal: 400000, paid: true },
+            }),
+            deposit_transactions: [],
+          },
+        ],
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.matchedKeys).toEqual(['2026-03', '2026-04']);
+      expect(res.insertedCount).toBe(0);
+      expect(importCalls).toHaveLength(0);
+    });
+
+    it('saveMonthDepositWithEvidence and cancelMonthDepositWithReason invalidate member_deposits cache', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      vi.mocked(apiFetch).mockImplementation(async (url: string, options?: any) => {
+        if (url === '/api/deposits/transactions' && options?.method === 'POST') {
+          return { success: true, transaction: { id: 'tx-1' } };
+        }
+        if (url === '/api/deposits/transactions' && options?.method === 'DELETE') {
+          return { success: true, cancelledCount: 1, reversedAmount: 200000 };
+        }
+        return {};
+      });
+
+      await saveMonthDepositWithEvidence({
+        memberDepositId: 'md-1',
+        year: 2026,
+        month: 10,
+        amount: 200000,
+      });
+      await cancelMonthDepositWithReason('md-1', 2026, 10, 'Cancel pembayaran salah input');
+
+      expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
+      expect(invalidateSpy).toHaveBeenCalledTimes(2);
     });
   });
 });

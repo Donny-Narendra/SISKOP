@@ -6,6 +6,13 @@ import { apiFetch } from '../lib/apiClient';
 import type { ParsedMonthlyDeposit } from '../utils/savingsMatrixImporter';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+  parseYearlySummary,
+} from './depositManagementService';
 import {
   SavingsRateTier,
   MemberLebaranRate,
@@ -25,6 +32,29 @@ export interface DepositTypeItem {
   name: string;
   code?: string;
   default_amount?: number;
+}
+
+function hasEngine2AccountSummary(acc: any): boolean {
+  if (!acc || typeof acc !== 'object') return false;
+  const monthly = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+  if (Object.keys(monthly).length > 0) return true;
+  const yearly = parseYearlySummary(acc.yearly_summary ?? acc.yearly_summary_json);
+  if (Object.keys(yearly).length > 0) return true;
+  return Number(acc.total_in_all_time || 0) > 0 || Number(acc.total_out_all_time || 0) > 0;
+}
+
+function parseEngine2PeriodKey(periodKey: string): { year: number; month: number; periodIndex: number } | null {
+  const match = String(periodKey || '').trim().match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  return { year, month, periodIndex: year * 12 + month };
+}
+
+function isEngine2OpeningBucket(
+  bucket: { in: number; out: number; end_bal: number; paid: boolean; refs?: string[] }
+): boolean {
+  return Boolean(bucket.refs?.some((r) => r.toUpperCase().startsWith('SALDO-AWAL')));
 }
 
 /**
@@ -172,16 +202,42 @@ export async function getSavingsComplianceAvailableYears(
   const candidateYears: number[] = [currentYear];
 
   try {
-    // 1. Fetch deposit types & deposit transactions from D1
+    // 1. Fetch deposit types & synced member_deposits from Engine 2 cache (fallback to /api/deposits?view=all if needed)
     let dTypes: any[] = [];
+    let memberAccounts: any[] = [];
     let txList: any[] = [];
     try {
-      const depositsResp = await apiFetch<{
-        types?: any[];
-        transactions?: any[];
-      }>('/api/deposits?view=all', { method: 'GET' });
-      dTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
-      txList = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+      const [syncedTypes, syncedAccounts] = await Promise.all([
+        getDepositTypes().catch(() => [] as any[]),
+        getSyncedMemberDeposits().catch(() => [] as any[]),
+      ]);
+      dTypes = Array.isArray(syncedTypes) ? syncedTypes : [];
+      memberAccounts = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+
+      if (
+        dTypes.length === 0 ||
+        memberAccounts.length === 0 ||
+        !memberAccounts.some(hasEngine2AccountSummary)
+      ) {
+        const depositsResp = await apiFetch<{
+          types?: any[];
+          accounts?: any[];
+          transactions?: any[];
+        }>('/api/deposits?view=all', { method: 'GET' });
+        if (dTypes.length === 0 && Array.isArray(depositsResp?.types)) {
+          dTypes = depositsResp.types;
+        }
+        const respAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+        if (memberAccounts.length === 0) {
+          memberAccounts = respAccounts;
+        } else if (
+          !memberAccounts.some(hasEngine2AccountSummary) &&
+          respAccounts.some(hasEngine2AccountSummary)
+        ) {
+          memberAccounts = respAccounts;
+        }
+        txList = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+      }
     } catch (depositsErr) {
       console.error('Error fetching deposit types/transactions for available years:', depositsErr);
       return [currentYear];
@@ -190,6 +246,13 @@ export async function getSavingsComplianceAvailableYears(
     if (!dTypes || dTypes.length === 0) {
       return [currentYear];
     }
+
+    const engine2PairSet = new Set<string>();
+    memberAccounts.forEach((acc: any) => {
+      if (acc?.member_id && acc?.deposit_type_id && hasEngine2AccountSummary(acc)) {
+        engine2PairSet.add(`${acc.member_id}::${acc.deposit_type_id}`);
+      }
+    });
 
     const pokokType = matchDepositType(dTypes, ['POKOK', 'SP'], ['pokok']);
     const wajibType = matchDepositType(dTypes, ['WAJIB', 'SW'], ['wajib']);
@@ -252,9 +315,33 @@ export async function getSavingsComplianceAvailableYears(
       const pokokDefaultAmount = Number(pokokType.default_amount) || 100000;
       const pokokDepositsByMember: Record<string, number> = {};
 
+      memberAccounts.forEach((acc: any) => {
+        if (
+          acc?.deposit_type_id === pokokType.id &&
+          acc?.member_id &&
+          engine2PairSet.has(`${acc.member_id}::${acc.deposit_type_id}`)
+        ) {
+          const ms = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+          const sumInOut = Object.values(ms).reduce(
+            (s, b) => s + Number(b.in || 0) - Number(b.out || 0),
+            0
+          );
+          const netPokok = Math.max(
+            0,
+            Number(acc.balance ?? (Object.keys(ms).length > 0 ? sumInOut : acc.total_in_all_time || 0))
+          );
+          pokokDepositsByMember[acc.member_id] =
+            (pokokDepositsByMember[acc.member_id] || 0) + netPokok;
+        }
+      });
+
       txList.forEach((tx: any) => {
         const parsed = parseTx(tx);
-        if (parsed.depositTypeId === pokokType.id && parsed.memberId) {
+        if (
+          parsed.depositTypeId === pokokType.id &&
+          parsed.memberId &&
+          !engine2PairSet.has(`${parsed.memberId}::${parsed.depositTypeId}`)
+        ) {
           if (!pokokDepositsByMember[parsed.memberId]) {
             pokokDepositsByMember[parsed.memberId] = 0;
           }
@@ -285,9 +372,38 @@ export async function getSavingsComplianceAvailableYears(
         { totalDeposit: number; totalWithdrawal: number; depositYears: number[] }
       > = {};
 
+      memberAccounts.forEach((acc: any) => {
+        if (
+          acc?.deposit_type_id === lebaranType.id &&
+          acc?.member_id &&
+          engine2PairSet.has(`${acc.member_id}::${acc.deposit_type_id}`)
+        ) {
+          const ms = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+          const bal = Number(acc.balance ?? 0);
+          if (bal > 0) {
+            const years: number[] = [];
+            for (const [pKey, b] of Object.entries(ms)) {
+              if (b.in > 0) {
+                const parsedP = parseEngine2PeriodKey(pKey);
+                if (parsedP && parsedP.year <= currentYear) years.push(parsedP.year);
+              }
+            }
+            lebaranTxsByMember[acc.member_id] = {
+              totalDeposit: bal,
+              totalWithdrawal: 0,
+              depositYears: years,
+            };
+          }
+        }
+      });
+
       txList.forEach((tx: any) => {
         const parsed = parseTx(tx);
-        if (parsed.depositTypeId === lebaranType.id && parsed.memberId) {
+        if (
+          parsed.depositTypeId === lebaranType.id &&
+          parsed.memberId &&
+          !engine2PairSet.has(`${parsed.memberId}::${parsed.depositTypeId}`)
+        ) {
           if (!lebaranTxsByMember[parsed.memberId]) {
             lebaranTxsByMember[parsed.memberId] = {
               totalDeposit: 0,
@@ -322,11 +438,30 @@ export async function getSavingsComplianceAvailableYears(
     if (wajibType) {
       const paidWajibSet = new Set<string>();
 
+      memberAccounts.forEach((acc: any) => {
+        if (
+          acc?.deposit_type_id === wajibType.id &&
+          acc?.member_id &&
+          engine2PairSet.has(`${acc.member_id}::${acc.deposit_type_id}`)
+        ) {
+          const ms = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+          for (const [pKey, b] of Object.entries(ms)) {
+            if (b.paid || b.in > 0) {
+              const parsedP = parseEngine2PeriodKey(pKey);
+              if (parsedP) {
+                paidWajibSet.add(`${acc.member_id}_${parsedP.year}_${parsedP.month - 1}`);
+              }
+            }
+          }
+        }
+      });
+
       txList.forEach((tx: any) => {
         const parsed = parseTx(tx);
         if (
           parsed.depositTypeId === wajibType.id &&
           parsed.memberId &&
+          !engine2PairSet.has(`${parsed.memberId}::${parsed.depositTypeId}`) &&
           parsed.type === 'deposit' &&
           parsed.amount > 0
         ) {
@@ -636,21 +771,44 @@ export async function getComplianceMatrixData(
     (typeof yearOrRolling === 'string' && yearOrRolling.toLowerCase() === 'rolling') ||
     refMonth !== undefined;
 
-  // 1 & 2. Ambil tipe simpanan, rekening simpanan, dan transaksi dari Cloudflare D1
+  // 1 & 2. Ambil tipe simpanan dan rekening simpanan Engine 2 dari cache lokal (fallback ke /api/deposits?view=all jika perlu)
   let typeList: any[] = [];
   let memberDepositsList: any[] = [];
   let transactions: any[] = [];
   try {
-    const depositsResp = await apiFetch<{
-      types?: any[];
-      accounts?: any[];
-      transactions?: any[];
-    }>('/api/deposits?view=all', { method: 'GET' });
-    typeList = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
-    memberDepositsList = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
-    transactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+    const [syncedTypes, syncedAccounts] = await Promise.all([
+      getDepositTypes().catch(() => [] as any[]),
+      getSyncedMemberDeposits().catch(() => [] as any[]),
+    ]);
+    typeList = Array.isArray(syncedTypes) ? syncedTypes : [];
+    memberDepositsList = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+
+    if (
+      typeList.length === 0 ||
+      memberDepositsList.length === 0 ||
+      !memberDepositsList.some(hasEngine2AccountSummary)
+    ) {
+      const depositsResp = await apiFetch<{
+        types?: any[];
+        accounts?: any[];
+        transactions?: any[];
+      }>('/api/deposits?view=all', { method: 'GET' });
+      if (typeList.length === 0 && Array.isArray(depositsResp?.types)) {
+        typeList = depositsResp.types;
+      }
+      const respAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
+      if (memberDepositsList.length === 0) {
+        memberDepositsList = respAccounts;
+      } else if (
+        !memberDepositsList.some(hasEngine2AccountSummary) &&
+        respAccounts.some(hasEngine2AccountSummary)
+      ) {
+        memberDepositsList = respAccounts;
+      }
+      transactions = Array.isArray(depositsResp?.transactions) ? depositsResp.transactions : [];
+    }
   } catch (err) {
-    console.warn('Gagal memuat data simpanan dari /api/deposits?view=all:', err);
+    console.warn('Gagal memuat data simpanan untuk matriks kepatuhan:', err);
   }
 
   const typeMap: Record<string, string> = {};
@@ -697,9 +855,13 @@ export async function getComplianceMatrixData(
   );
 
   const mdMap = new Map<string, { member_id: string; deposit_type_id: string }>();
+  const engine2PairSet = new Set<string>();
   (memberDepositsList || []).forEach((md: any) => {
     if (md.id) {
       mdMap.set(md.id, { member_id: md.member_id, deposit_type_id: md.deposit_type_id });
+    }
+    if (md?.member_id && md?.deposit_type_id && hasEngine2AccountSummary(md)) {
+      engine2PairSet.add(`${md.member_id}::${md.deposit_type_id}`);
     }
   });
 
@@ -712,14 +874,41 @@ export async function getComplianceMatrixData(
     return { memberId, depositTypeId };
   };
 
-  // 3. Tentukan jendela 12 bulan bergulir lintas tahun berdasarkan parameter atau transaksi setoran terakhir
+  // 3. Tentukan jendela 12 bulan bergulir lintas tahun berdasarkan Engine 2 monthly_summary atau transaksi setoran terakhir
   let latestDepositYear = currentYear;
   let latestDepositMonth = currentMonth1Based;
   let hasDepositTx = false;
   let maxDepositPeriod = -1;
 
+  (memberDepositsList || []).forEach((acc: any) => {
+    if (!acc?.member_id || !acc?.deposit_type_id) return;
+    if (!engine2PairSet.has(`${acc.member_id}::${acc.deposit_type_id}`)) return;
+    const ms = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+    for (const [pKey, bucket] of Object.entries(ms)) {
+      if (bucket.in <= 0 && !bucket.paid) continue;
+      const parsedP = parseEngine2PeriodKey(pKey);
+      if (parsedP && parsedP.periodIndex > maxDepositPeriod) {
+        maxDepositPeriod = parsedP.periodIndex;
+        latestDepositYear = parsedP.year;
+        latestDepositMonth = parsedP.month;
+        hasDepositTx = true;
+      }
+    }
+    if (typeof acc.last_paid_period === 'string') {
+      const parsedLast = parseEngine2PeriodKey(acc.last_paid_period);
+      if (parsedLast && parsedLast.periodIndex > maxDepositPeriod) {
+        maxDepositPeriod = parsedLast.periodIndex;
+        latestDepositYear = parsedLast.year;
+        latestDepositMonth = parsedLast.month;
+        hasDepositTx = true;
+      }
+    }
+  });
+
   if (transactions && Array.isArray(transactions) && transactions.length > 0) {
     transactions.forEach((tx: any) => {
+      const { memberId: mId, depositTypeId: tId } = parseTxInfo(tx);
+      if (mId && tId && engine2PairSet.has(`${mId}::${tId}`)) return;
       if (tx.transaction_type === 'deposit') {
         let ty = 0;
         let tm = -1;
@@ -838,24 +1027,46 @@ export async function getComplianceMatrixData(
     );
   }
 
-  // 5. Hitung pelunasan simpanan pokok dari transaksi yang sudah dimuat
+  // 5. Hitung pelunasan simpanan pokok dari Engine 2 member_deposits & fallback transaksi legacy
   const pokokTxs = transactions;
 
   const pokokPaidByMember = new Set<string>();
   const openingPokokByMember: Record<string, number> = {};
-  if (pokokTxs) {
+  {
     const pokokSums: Record<string, number> = {};
-    pokokTxs.forEach((tx: any) => {
-      const { memberId: mId, depositTypeId: tId } = parseTxInfo(tx);
-      if (mId && (!pokokId || pokokTypeIds.has(tId) || tId === pokokId)) {
-        const amt = Number(tx.amount) || 0;
-        if (tx.transaction_type === 'deposit') {
-          pokokSums[mId] = (pokokSums[mId] || 0) + amt;
-        } else if (tx.transaction_type === 'withdrawal') {
-          pokokSums[mId] = (pokokSums[mId] || 0) - amt;
-        }
+
+    (memberDepositsList || []).forEach((acc: any) => {
+      const mId = acc?.member_id;
+      const tId = acc?.deposit_type_id;
+      if (!mId || !tId || !engine2PairSet.has(`${mId}::${tId}`)) return;
+      if (!pokokId || pokokTypeIds.has(tId) || tId === pokokId) {
+        const ms = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+        const sumInOut = Object.values(ms).reduce(
+          (s, b) => s + Number(b.in || 0) - Number(b.out || 0),
+          0
+        );
+        const netPokok = Math.max(
+          0,
+          Number(acc.balance ?? (Object.keys(ms).length > 0 ? sumInOut : acc.total_in_all_time || 0))
+        );
+        pokokSums[mId] = (pokokSums[mId] || 0) + netPokok;
       }
     });
+
+    if (pokokTxs) {
+      pokokTxs.forEach((tx: any) => {
+        const { memberId: mId, depositTypeId: tId } = parseTxInfo(tx);
+        if (mId && tId && engine2PairSet.has(`${mId}::${tId}`)) return;
+        if (mId && (!pokokId || pokokTypeIds.has(tId) || tId === pokokId)) {
+          const amt = Number(tx.amount) || 0;
+          if (tx.transaction_type === 'deposit') {
+            pokokSums[mId] = (pokokSums[mId] || 0) + amt;
+          } else if (tx.transaction_type === 'withdrawal') {
+            pokokSums[mId] = (pokokSums[mId] || 0) - amt;
+          }
+        }
+      });
+    }
 
     const activePokokTier = (rateTiers || []).find((t: any) => {
       const c = (t.deposit_type_code || '').toUpperCase();
@@ -877,11 +1088,26 @@ export async function getComplianceMatrixData(
   // Ambil tanggal pengesahan saldo awal (cut-off) dari system_settings atau transaksi Saldo Awal Simpanan
   const cutoffInfo = await resolveCutoffDateInfo(transactions);
 
-  // 3b. Hitung posisi saldo kas riil netto dari member_deposits.balance (dari /api/deposits?view=all)
+  // 3b. Hitung posisi saldo kas riil netto dari member_deposits.balance
   const netSavingsByMember: Record<string, MemberNetSavings> = {};
+  const hasAccountTypeByMember: Record<string, { w: boolean; b: boolean; l: boolean }> = {};
+  const hasEngine2TypeByMember: Record<string, { w: boolean; b: boolean; l: boolean }> = {};
+  const additionalEngine2BalanceByMember: Record<string, number> = {};
+  const hasAdditionalEngine2ByMember: Record<string, boolean> = {};
+
   (memberDepositsList || []).forEach((acc: any) => {
     const mId = acc?.member_id;
-    if (!mId || acc.balance === undefined || acc.balance === null) return;
+    const tId = acc?.deposit_type_id;
+    if (!mId) return;
+
+    const isEngine2 = Boolean(tId && engine2PairSet.has(`${mId}::${tId}`));
+    if (tId && additionalTypeIds.has(tId) && (isEngine2 || (acc.balance !== undefined && acc.balance !== null))) {
+      additionalEngine2BalanceByMember[mId] =
+        (additionalEngine2BalanceByMember[mId] || 0) + Number(acc.balance || 0);
+      if (isEngine2) hasAdditionalEngine2ByMember[mId] = true;
+    }
+
+    if (acc.balance === undefined || acc.balance === null) return;
 
     const dtObj = acc.deposit_types || typeList.find((t: any) => t.id === acc.deposit_type_id);
     const code = String(dtObj?.code || acc.deposit_type_code || '').toUpperCase();
@@ -891,11 +1117,21 @@ export async function getComplianceMatrixData(
     if (!netSavingsByMember[mId]) {
       netSavingsByMember[mId] = { wajib: 0, belanja: 0, lebaran: 0, total: 0 };
     }
+    if (!hasAccountTypeByMember[mId]) {
+      hasAccountTypeByMember[mId] = { w: false, b: false, l: false };
+    }
+    if (!hasEngine2TypeByMember[mId]) {
+      hasEngine2TypeByMember[mId] = { w: false, b: false, l: false };
+    }
 
     if (code === 'WAJIB' || code === 'SW' || name.includes('wajib')) {
       netSavingsByMember[mId].wajib += netAmt;
+      hasAccountTypeByMember[mId].w = true;
+      if (isEngine2) hasEngine2TypeByMember[mId].w = true;
     } else if (code === 'BELANJA' || code === 'SB' || name.includes('belanja')) {
       netSavingsByMember[mId].belanja += netAmt;
+      hasAccountTypeByMember[mId].b = true;
+      if (isEngine2) hasEngine2TypeByMember[mId].b = true;
     } else if (
       code === 'LEBARAN' ||
       code === 'SL' ||
@@ -904,6 +1140,8 @@ export async function getComplianceMatrixData(
       name.includes('hari raya')
     ) {
       netSavingsByMember[mId].lebaran += netAmt;
+      hasAccountTypeByMember[mId].l = true;
+      if (isEngine2) hasEngine2TypeByMember[mId].l = true;
     }
   });
 
@@ -985,6 +1223,9 @@ export async function getComplianceMatrixData(
     matrix_w?: boolean;
     matrix_b?: boolean;
     matrix_l?: boolean;
+    paid_w?: boolean;
+    paid_b?: boolean;
+    paid_l?: boolean;
   }
   // Keyed by member_id, then by column index (0..11) matching periods[0..11]
   const paymentsByMember: Record<string, Record<number, MonthlyPaymentDetail>> = {};
@@ -1002,10 +1243,102 @@ export async function getComplianceMatrixData(
   const billedMonthsB = new Set<number>();
   const billedMonthsL = new Set<number>();
 
+  // 2A. Petakan Engine 2 monthly_summary_json terlebih dahulu
+  (memberDepositsList || []).forEach((acc: any) => {
+    const mId = acc?.member_id;
+    const tId = acc?.deposit_type_id;
+    if (!mId || !tId || !engine2PairSet.has(`${mId}::${tId}`)) return;
+
+    const dtObj = acc.deposit_types || typeList.find((t: any) => t.id === tId);
+    const code = String(dtObj?.code || acc.deposit_type_code || '').toUpperCase();
+    const name = String(dtObj?.name || acc.deposit_type_name || '').toLowerCase();
+
+    const isWajib = wajibTypeIds.has(tId) || tId === wajibId || code === 'WAJIB' || code === 'SW' || name.includes('wajib');
+    const isBelanja = belanjaTypeIds.has(tId) || tId === belanjaId || code === 'BELANJA' || code === 'SB' || name.includes('belanja');
+    const isLebaran =
+      lebaranTypeIds.has(tId) ||
+      tId === lebaranId ||
+      code === 'LEBARAN' ||
+      code === 'SL' ||
+      code === 'SHR' ||
+      name.includes('lebaran') ||
+      name.includes('hari raya');
+
+    if (!isWajib && !isBelanja && !isLebaran) return;
+    if (!openingBalances[mId]) {
+      openingBalances[mId] = { w: 0, b: 0, l: 0 };
+    }
+
+    const monthlySummary = parseMonthlySummary(acc.monthly_summary ?? acc.monthly_summary_json);
+    for (const [pKey, bucket] of Object.entries(monthlySummary)) {
+      const parsedP = parseEngine2PeriodKey(pKey);
+      if (!parsedP) continue;
+
+      const netBucket = Number(bucket.in || 0) - Number(bucket.out || 0);
+      const isOpeningRef = isEngine2OpeningBucket(bucket);
+      const isBeforeCutoffPeriod = cutoffInfo !== null && parsedP.periodIndex < cutoffInfo.periodIndex;
+      const isBeforeWindowPeriod = cutoffInfo === null && parsedP.periodIndex < windowStartIndex;
+
+      if (isOpeningRef || isBeforeCutoffPeriod || isBeforeWindowPeriod) {
+        if (isWajib) openingBalances[mId].w += netBucket;
+        if (isBelanja) openingBalances[mId].b += netBucket;
+        if (isLebaran) openingBalances[mId].l += netBucket;
+        continue;
+      }
+
+      const colIdx = periods.findIndex((p) => p.periodIndex === parsedP.periodIndex);
+      if (colIdx < 0 || colIdx >= 12) continue;
+
+      if (bucket.out > 0) {
+        if (!withdrawalsByMember[mId]) withdrawalsByMember[mId] = {};
+        if (!withdrawalsByMember[mId][colIdx]) withdrawalsByMember[mId][colIdx] = { w: 0, b: 0, l: 0 };
+        if (isWajib) withdrawalsByMember[mId][colIdx].w += bucket.out;
+        if (isBelanja) withdrawalsByMember[mId][colIdx].b += bucket.out;
+        if (isLebaran) withdrawalsByMember[mId][colIdx].l += bucket.out;
+      }
+
+      if (bucket.in > 0 || bucket.paid) {
+        if (!paymentsByMember[mId]) paymentsByMember[mId] = {};
+        if (!paymentsByMember[mId][colIdx]) paymentsByMember[mId][colIdx] = { w: 0, b: 0, l: 0 };
+        const latestRef =
+          bucket.refs && bucket.refs.length > 0 ? bucket.refs[bucket.refs.length - 1] : undefined;
+
+        if (isWajib) {
+          paymentsByMember[mId][colIdx].w += bucket.in;
+          if (latestRef) paymentsByMember[mId][colIdx].ref_w = latestRef;
+          if (bucket.paid) {
+            paymentsByMember[mId][colIdx].matrix_w = true;
+            paymentsByMember[mId][colIdx].paid_w = true;
+          }
+          billedMonthsW.add(colIdx);
+        }
+        if (isBelanja) {
+          paymentsByMember[mId][colIdx].b += bucket.in;
+          if (latestRef) paymentsByMember[mId][colIdx].ref_b = latestRef;
+          if (bucket.paid) {
+            paymentsByMember[mId][colIdx].matrix_b = true;
+            paymentsByMember[mId][colIdx].paid_b = true;
+          }
+          billedMonthsB.add(colIdx);
+        }
+        if (isLebaran) {
+          paymentsByMember[mId][colIdx].l += bucket.in;
+          if (latestRef) paymentsByMember[mId][colIdx].ref_l = latestRef;
+          if (bucket.paid) {
+            paymentsByMember[mId][colIdx].matrix_l = true;
+            paymentsByMember[mId][colIdx].paid_l = true;
+          }
+          billedMonthsL.add(colIdx);
+        }
+      }
+    }
+  });
+
   if (transactions) {
     transactions.forEach((tx: any) => {
       const { memberId: mId, depositTypeId: tId } = parseTxInfo(tx);
       if (!mId) return;
+      if (tId && engine2PairSet.has(`${mId}::${tId}`)) return;
       const amt = Number(tx.amount) || 0;
       const key = `${mId}_${tId}`;
 
@@ -1293,7 +1626,11 @@ export async function getComplianceMatrixData(
         let statusW: SavingsSubItem['status'];
         let amtW = p.w;
 
-        if ((p.w >= applicableTariffW && applicableTariffW > 0) || (p.w > 0 && Boolean(p.matrix_w))) {
+        if (
+          (p.w >= applicableTariffW && applicableTariffW > 0) ||
+          (p.w > 0 && Boolean(p.matrix_w)) ||
+          Boolean(p.paid_w)
+        ) {
           statusW = 'paid';
           amtW = p.w;
         } else if (p.w > 0) {
@@ -1331,7 +1668,11 @@ export async function getComplianceMatrixData(
         let statusB: SavingsSubItem['status'];
         let amtB = p.b;
 
-        if ((p.b >= applicableTariffB && applicableTariffB > 0) || (p.b > 0 && Boolean(p.matrix_b))) {
+        if (
+          (p.b >= applicableTariffB && applicableTariffB > 0) ||
+          (p.b > 0 && Boolean(p.matrix_b)) ||
+          Boolean(p.paid_b)
+        ) {
           statusB = 'paid';
           amtB = p.b;
         } else if (p.b > 0) {
@@ -1369,7 +1710,11 @@ export async function getComplianceMatrixData(
         let statusL: SavingsSubItem['status'];
         let amtL = p.l;
 
-        if ((p.l >= applicableTariffL && applicableTariffL > 0) || (p.l > 0 && Boolean(p.matrix_l))) {
+        if (
+          (p.l >= applicableTariffL && applicableTariffL > 0) ||
+          (p.l > 0 && Boolean(p.matrix_l)) ||
+          Boolean(p.paid_l)
+        ) {
           statusL = 'paid';
           amtL = p.l;
         } else if (p.l > 0) {
@@ -1452,9 +1797,29 @@ export async function getComplianceMatrixData(
     }
 
     const viewNet = netSavingsByMember[m.id];
-    const resolvedWajib = viewNet ? Math.max(viewNet.wajib, fallbackWajib) : fallbackWajib;
-    const resolvedBelanja = viewNet ? Math.max(viewNet.belanja, fallbackBelanja) : fallbackBelanja;
-    const resolvedLebaran = viewNet ? Math.max(viewNet.lebaran, fallbackLebaran) : fallbackLebaran;
+    const hasAccFlags = hasAccountTypeByMember[m.id];
+    const hasE2Flags = hasEngine2TypeByMember[m.id];
+    const resolvedWajib = hasE2Flags?.w
+      ? (viewNet?.wajib ?? 0)
+      : hasAccFlags?.w && viewNet
+        ? Math.max(viewNet.wajib, fallbackWajib)
+        : viewNet
+          ? Math.max(viewNet.wajib, fallbackWajib)
+          : fallbackWajib;
+    const resolvedBelanja = hasE2Flags?.b
+      ? (viewNet?.belanja ?? 0)
+      : hasAccFlags?.b && viewNet
+        ? Math.max(viewNet.belanja, fallbackBelanja)
+        : viewNet
+          ? Math.max(viewNet.belanja, fallbackBelanja)
+          : fallbackBelanja;
+    const resolvedLebaran = hasE2Flags?.l
+      ? (viewNet?.lebaran ?? 0)
+      : hasAccFlags?.l && viewNet
+        ? Math.max(viewNet.lebaran, fallbackLebaran)
+        : viewNet
+          ? Math.max(viewNet.lebaran, fallbackLebaran)
+          : fallbackLebaran;
     const netSavings: MemberNetSavings = {
       wajib: resolvedWajib,
       belanja: resolvedBelanja,
@@ -1462,11 +1827,17 @@ export async function getComplianceMatrixData(
       total: resolvedWajib + resolvedBelanja + resolvedLebaran,
     };
 
-    let additionalSavingsBalance = 0;
-    for (const t of memberTxs[m.id] || []) {
-      if (!additionalTypeIds.has(t.tId)) continue;
-      const amt = Math.abs(Number(t.amt || 0));
-      additionalSavingsBalance += t.type === 'withdrawal' ? -amt : amt;
+    let additionalSavingsBalance = additionalEngine2BalanceByMember[m.id] || 0;
+    if (!hasAdditionalEngine2ByMember[m.id]) {
+      let fallbackAdditional = 0;
+      for (const t of memberTxs[m.id] || []) {
+        if (!additionalTypeIds.has(t.tId)) continue;
+        const amt = Math.abs(Number(t.amt || 0));
+        fallbackAdditional += t.type === 'withdrawal' ? -amt : amt;
+      }
+      if (fallbackAdditional !== 0 && additionalSavingsBalance === 0) {
+        additionalSavingsBalance = fallbackAdditional;
+      }
     }
 
     return {
@@ -1879,6 +2250,10 @@ export async function importSavingsMatrixLedger(
       }
     }
 
+    if (totalSuccess > 0) {
+      await invalidateMasterCache('member_deposits');
+    }
+
     return {
       success: totalSuccess > 0,
       totalMembers: totalMemberCount,
@@ -1943,11 +2318,22 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
       (acc: any) => acc?.member_id === memberId && acc?.deposit_type_id === matchedType.id
     );
 
-    // 2. Hasilkan nomor register KSYYMM-XXXX melalui /api/registers/next
+    const existingRefs: string[] = [];
+    if (existingAccount) {
+      const ms = parseMonthlySummary(existingAccount.monthly_summary ?? existingAccount.monthly_summary_json);
+      for (const bucket of Object.values(ms)) {
+        if (Array.isArray(bucket.refs)) {
+          existingRefs.push(...bucket.refs);
+        }
+      }
+    }
+
+    // 2. Hasilkan nomor register KSYYMM-XXXX (read-only + extraCodes dari Engine 2 summary)
     const refNo = await generateNextCompactRegister({
       table: 'deposit_transactions',
       column: 'reference_no',
       prefix: 'KS',
+      extraCodes: existingRefs,
     });
 
     // 3. Catat setoran (auto-provisioning member_deposits ditangani atomik oleh backend)
@@ -1972,6 +2358,8 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
         }),
       }
     );
+
+    await invalidateMasterCache('member_deposits');
 
     return {
       success: true,

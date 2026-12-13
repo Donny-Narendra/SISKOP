@@ -8,6 +8,7 @@ import {
   MonthPeriod,
   matchDepositType,
   importSavingsMatrixLedger,
+  payMemberPrincipalSavings,
   fetchAllPaged,
   DepositTypeItem,
   SavingsSubItem,
@@ -16,6 +17,7 @@ import {
   parseCutoffDateInfo,
 } from './complianceService';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 import { clearTierCache } from './savingsRateService';
 
 vi.mock('../lib/apiClient', async () => {
@@ -2642,6 +2644,146 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
       lebaran: 600000,
       total: 3500000,
     });
+  });
+
+  it('membaca Engine 2 monthly_summary_json dari getSyncedMemberDeposits(), mempertahankan paid: true saat saldo BELANJA/LEBARAN Rp 0, menghitung priorSummary & netSavings, dan mem-bypass /api/deposits?view=all', async () => {
+    const calledUrls: string[] = [];
+    const mockMembers = [
+      {
+        id: 'm-e2',
+        nrp: '202601',
+        nama: 'Budi Engine Dua',
+        satker: 'IT',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+        created_at: '2025-11-01T00:00:00Z',
+      },
+    ];
+    const mockTypes = [
+      { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok', frequency_type: 'one_time', default_amount: 100000, can_be_withdrawn: false, is_active: true },
+      { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 200000, can_be_withdrawn: false, is_active: true },
+      { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja', frequency_type: 'monthly', default_amount: 50000, can_be_withdrawn: true, usage_mode: 'KHUSUS_BELANJA_POS', is_active: true },
+      { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Lebaran', frequency_type: 'monthly', default_amount: 100000, can_be_withdrawn: true, usage_mode: 'PENCAIRAN_MASSAL', is_active: true },
+    ];
+    const mockSyncedAccounts = [
+      {
+        id: 'acc-pokok',
+        member_id: 'm-e2',
+        deposit_type_id: 'dt-pokok',
+        deposit_type_code: 'POKOK',
+        balance: 100000,
+        total_in_all_time: 100000,
+        monthly_summary_json: JSON.stringify({
+          '2025-11': { in: 100000, out: 0, end_bal: 100000, paid: true, refs: ['KS2511-0001'] },
+        }),
+      },
+      {
+        id: 'acc-wajib',
+        member_id: 'm-e2',
+        deposit_type_id: 'dt-wajib',
+        deposit_type_code: 'WAJIB',
+        balance: 400000,
+        total_in_all_time: 400000,
+        monthly_summary_json: JSON.stringify({
+          '2025-12': { in: 200000, out: 0, end_bal: 200000, paid: true },
+          '2026-03': { in: 200000, out: 0, end_bal: 400000, paid: true, refs: ['KS2603-0001'] },
+        }),
+      },
+      {
+        id: 'acc-belanja',
+        member_id: 'm-e2',
+        deposit_type_id: 'dt-belanja',
+        deposit_type_code: 'BELANJA',
+        balance: 0,
+        total_in_all_time: 50000,
+        total_out_all_time: 50000,
+        monthly_summary_json: JSON.stringify({
+          '2026-03': { in: 50000, out: 50000, end_bal: 0, paid: true, refs: ['KS2603-0002', 'POS-001'] },
+        }),
+      },
+      {
+        id: 'acc-lebaran',
+        member_id: 'm-e2',
+        deposit_type_id: 'dt-lebaran',
+        deposit_type_code: 'LEBARAN',
+        balance: 0,
+        total_in_all_time: 100000,
+        total_out_all_time: 100000,
+        monthly_summary_json: JSON.stringify({
+          '2026-03': { in: 100000, out: 100000, end_bal: 0, paid: true, refs: ['LEB-2026'] },
+        }),
+      },
+    ];
+
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      calledUrls.push(url);
+      if (url === '/api/deposits/types') return { types: mockTypes };
+      if (url === '/api/deposits?view=accounts&scope=active') return { accounts: mockSyncedAccounts };
+      if (url.startsWith('/api/members')) return { members: mockMembers };
+      if (url.startsWith('/api/deposits/rates')) return { tiers: [], memberRates: [] };
+      if (url.startsWith('/api/system-settings')) return { value: null };
+      return {};
+    });
+
+    const result = await getComplianceMatrixData(2026);
+    expect(calledUrls.some((u) => u.startsWith('/api/deposits?view=all'))).toBe(false);
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0];
+    expect(row.pokokLunas).toBe(true);
+    expect(row.pokokBalance).toBe(100000);
+    // 2025-12 is pre-window for calendar year 2026 -> priorSummary.wajib = 200000
+    expect(row.priorSummary).toEqual({ wajib: 200000, belanja: 0, lebaran: 0, total: 200000 });
+    // March 2026 (index 2): BELANJA & LEBARAN remain paid: true even though end_bal & balance === 0
+    const marCell = row.months[2]!;
+    expect(marCell.wajib?.status).toBe('paid');
+    expect(marCell.wajib?.amount).toBe(200000);
+    expect(marCell.belanja?.status).toBe('paid');
+    expect(marCell.belanja?.amount).toBe(50000);
+    expect(marCell.bal_b).toBe(0);
+    expect(marCell.lebaran?.status).toBe('paid');
+    expect(marCell.lebaran?.amount).toBe(100000);
+    expect(marCell.bal_l).toBe(0);
+    expect(row.netSavings).toEqual({ wajib: 400000, belanja: 0, lebaran: 0, total: 400000 });
+  });
+
+  it('payMemberPrincipalSavings & importSavingsMatrixLedger meng-invalidate cache member_deposits setelah mutasi', async () => {
+    const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+    vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: any) => {
+      if (url.startsWith('/api/deposits?view=all')) {
+        return {
+          types: [
+            { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' },
+            { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' },
+          ],
+          accounts: [{ id: 'md-pokok', member_id: 'm-1', deposit_type_id: 'dt-pokok', monthly_summary_json: '{}' }],
+          transactions: [],
+        };
+      }
+      if (url.startsWith('/api/registers/next')) {
+        return { code: 'KS2612-0001' };
+      }
+      if (url === '/api/deposits/transactions' && opts?.method === 'POST') {
+        return { success: true, transaction: { id: 'tx-pokok-1', amount: 100000 } };
+      }
+      if (url.startsWith('/api/members')) {
+        return { members: [{ id: 'm-1', nrp: '1001', nama: 'Test Member' }] };
+      }
+      if (url === '/api/deposits/import' && opts?.method === 'POST') {
+        return { success: true, importedCount: 1 };
+      }
+      return {};
+    });
+
+    const payRes = await payMemberPrincipalSavings({ memberId: 'm-1', amount: 100000 });
+    expect(payRes.success).toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
+
+    invalidateSpy.mockClear();
+    const impRes = await importSavingsMatrixLedger('WAJIB', [
+      { nrp: '1001', year: 2026, month: 3, amount: 200000 },
+    ]);
+    expect(impRes.success).toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith('member_deposits');
   });
 });
 
