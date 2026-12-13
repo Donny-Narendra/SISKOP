@@ -1,18 +1,33 @@
-import { requireAdmin, writeAuditLog } from '../../../lib/audit';
+import {
+  addMonthsToPeriod,
+  applyTopUpOrClearanceSettlement,
+  createLoanEngineState,
+  isValidPeriodKey,
+  periodToEffectiveDueDateIso,
+  type LoanEngineState,
+} from '../../../../src/shared/engines/loanScheduleEngine';
+import { requireAdmin } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import {
   executeChunkedBatch,
-  getEffectivePeriodDateIso,
   getTodayJakartaIso,
   parseJsonBody,
   toIntRupiah,
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
+import {
+  buildBumpActiveLoansSyncStmt,
+  buildLoanRefPrefixSafeBatchRef,
+  buildUpdateLoanEngineStmt,
+  checkActiveSameTypeLoan,
+  hydrateLoanEngineState,
+  prepareUpsertLoanConsolidatedCashFlowStmt,
+  type LoanD1Row,
+} from '../../../lib/loanEngineD1';
 import type { AppPagesFunction } from '../../../lib/types';
 
-interface ApproveLoanRow {
-  id: string;
+interface ApproveLoanRow extends LoanD1Row {
   loan_number: string | null;
   member_id: string;
   loan_type_id: string | null;
@@ -32,6 +47,7 @@ interface ApproveLoanRow {
   status: string;
   transaction_date: string;
   notes: string | null;
+  updated_at: string | null;
   member_nrp: string;
   member_nama: string;
   lt_code: string | null;
@@ -39,31 +55,7 @@ interface ApproveLoanRow {
   lt_financing_scheme: string | null;
 }
 
-interface OldLoanRow {
-  id: string;
-  loan_number: string | null;
-  member_id: string;
-  loan_type_id: string | null;
-  principal_amount: number;
-  amount: number;
-  cost_price: number;
-  markup_amount: number;
-  sisa_pinjaman: number;
-  status: string;
-  notes: string | null;
-}
-
-interface OldScheduleRow {
-  id: string;
-  loan_id: string;
-  period_number: number;
-  due_date: string;
-  target_amount: number;
-  principal_portion: number;
-  margin_portion: number;
-  paid_amount: number;
-  status: string;
-}
+const CLOSED_LOAN_STATUS_SET = new Set(['paid', 'paid_off', 'completed', 'rejected']);
 
 function isValidYmd(val: unknown): val is string {
   if (typeof val !== 'string') return false;
@@ -79,56 +71,48 @@ function isValidYmd(val: unknown): val is string {
   );
 }
 
-function extractYearMonth(dueDate: unknown): { year: number; month: number } | null {
-  if (typeof dueDate !== 'string') return null;
-  const m = dueDate.trim().match(/^(\d{4})-(\d{1,2})/);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  if (!Number.isInteger(year) || year < 1900 || year > 2100) return null;
-  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
-  return { year, month };
-}
-
 function formatRupiahPlain(val: number): string {
   return Math.round(Number(val) || 0).toLocaleString('id-ID');
 }
 
-function calculateRepaymentPortions(params: {
-  amountPaid: number;
-  targetAmount: number;
-  scheduleMarginPortion: number;
-  loanMarkupAmount: number;
-  loanTotalAmount: number;
-}): { principalPortion: number; marginPortion: number } {
-  const paid = Math.max(0, Math.round(params.amountPaid));
-  if (paid <= 0) return { principalPortion: 0, marginPortion: 0 };
-
-  const target = Math.max(0, Math.round(params.targetAmount));
-  const schedMargin = Math.max(0, Math.round(params.scheduleMarginPortion));
-  const loanMarkup = Math.max(0, Math.round(params.loanMarkupAmount));
-  const loanTotal = Math.max(0, Math.round(params.loanTotalAmount));
-
-  if (schedMargin > 0 && target > 0) {
-    const isExactOrFull = paid >= target || Math.abs(target - paid) <= 5;
-    const marginPortion = isExactOrFull
-      ? Math.min(paid, schedMargin)
-      : Math.min(paid, Math.round((paid * schedMargin) / target));
-    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
+/**
+ * Hydrates an old loan row for Top-Up settlement, preserving already-paid legacy
+ * counters if `payment_history_json` has not been populated yet.
+ */
+function hydrateOldLoanStateForTopUp(oldLoan: LoanD1Row): LoanEngineState {
+  const baseState = hydrateLoanEngineState(oldLoan);
+  if (
+    baseState.payment_history.length === 0 &&
+    baseState.paid_terms_count > 0 &&
+    baseState.paid_principal > 0 &&
+    baseState.remaining_principal > 0
+  ) {
+    return {
+      ...baseState,
+      payment_history: [
+        {
+          ref: `LEGACY-PRE-TOPUP-${oldLoan.id.slice(0, 8)}`,
+          date: baseState.approval_date,
+          period: baseState.approval_date.slice(0, 7),
+          kind: 'REGULAR',
+          from_term: 1,
+          to_term: Math.min(baseState.tenor_months, baseState.paid_terms_count),
+          amount: baseState.paid_principal,
+          method: 'Migrasi',
+        },
+      ],
+    };
   }
-
-  if (loanMarkup > 0 && loanTotal > 0) {
-    const marginPortion = Math.min(paid, Math.round((paid * loanMarkup) / loanTotal));
-    return { principalPortion: Math.max(0, paid - marginPortion), marginPortion };
-  }
-
-  return { principalPortion: paid, marginPortion: 0 };
+  return baseState;
 }
 
 /**
  * POST /api/loans/:id/approve
- * Menyetujui pengajuan pinjaman pending, membentuk jadwal angsuran mulai bulan efektif + 1,
- * melunasi pinjaman lama sejenis (Kompensasi Top-Up) secara atomik, dan mencatat arus kas masuk & keluar.
+ * Menyetujui pengajuan pinjaman pending pada Mesin 1 (1 baris + JSON):
+ * - Tenor berapapun (termasuk 200+ bulan) hanya menulis 1 UPDATE `loans` + cash flow + sync_versions.
+ * - Pinjaman paralel berbeda `loan_type_code` diizinkan; jenis sama tanpa Top-Up valid ditolak 409.
+ * - Pada Top-Up Kompensasi, akad lama di-UPDATE ke `status = 'paid'` (`closed_reason = 'TOPUP_SETTLED'`)
+ *   SEBELUM akad baru di-UPDATE ke `status = 'active'` dalam `db.batch()` agar lolos `uq_loans_active_member_type`.
  */
 export const onRequestPost: AppPagesFunction = async (context) => {
   const denied = requireAdmin(context);
@@ -153,13 +137,32 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
   }
 
+  const rawBodyFirstDue =
+    typeof body?.first_due_period === 'string' ? body.first_due_period.trim() : '';
+  const rawBodyFirstInstDate =
+    typeof body?.first_installment_date === 'string'
+      ? body.first_installment_date.trim()
+      : '';
+  if (rawBodyFirstDue && !isValidPeriodKey(rawBodyFirstDue)) {
+    return jsonResponse(
+      { error: 'Format first_due_period tidak valid. Gunakan format YYYY-MM.' },
+      400
+    );
+  }
+  if (
+    rawBodyFirstInstDate &&
+    !isValidYmd(rawBodyFirstInstDate) &&
+    !isValidPeriodKey(rawBodyFirstInstDate)
+  ) {
+    return jsonResponse(
+      { error: 'Format first_installment_date tidak valid. Gunakan format YYYY-MM-DD atau YYYY-MM.' },
+      400
+    );
+  }
+
   const loan = await context.env.DB.prepare(
     `SELECT
-       l.id, l.loan_number, l.member_id, l.loan_type_id, l.refinanced_loan_id,
-       l.topup_settlement_amount, l.purpose, l.item_description,
-       l.amount, l.principal_amount, l.cost_price, l.markup_amount,
-       l.tenor, l.agreed_tenor_months, l.monthly_target, l.planned_installment_amount,
-       l.sisa_pinjaman, l.status, l.transaction_date, l.notes,
+       l.*,
        a.nrp AS member_nrp, a.nama AS member_nama,
        lt.code AS lt_code, lt.name AS lt_name, lt.financing_scheme AS lt_financing_scheme
      FROM loans l
@@ -184,15 +187,33 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
   }
 
-  const effectiveDate = isValidYmd(overrideDateRaw)
+  const hasOverrideDate = isValidYmd(overrideDateRaw);
+  const effectiveDate = hasOverrideDate
     ? overrideDateRaw.trim()
     : isValidYmd(loan.transaction_date)
       ? loan.transaction_date.trim()
       : getTodayJakartaIso();
 
+  const rawBodyTypeCode =
+    typeof body?.loan_type_code === 'string' ? body.loan_type_code.trim().toUpperCase() : '';
+  const loanTypeCode =
+    String(rawBodyTypeCode || loan.loan_type_code || loan.lt_code || 'REGULER')
+      .trim()
+      .toUpperCase() || 'REGULER';
+
+  const firstDuePeriod = rawBodyFirstDue
+    ? rawBodyFirstDue
+    : rawBodyFirstInstDate
+      ? rawBodyFirstInstDate.slice(0, 7)
+      : !hasOverrideDate &&
+          typeof loan.first_due_period === 'string' &&
+          isValidPeriodKey(loan.first_due_period.trim())
+        ? loan.first_due_period.trim()
+        : addMonthsToPeriod(effectiveDate.slice(0, 7), 1);
+
   const isGoodsMarkup =
     loan.lt_financing_scheme === 'GOODS_MARKUP' || Number(loan.markup_amount ?? 0) > 0;
-  const tenor = Math.max(1, Math.trunc(Number(loan.tenor || loan.agreed_tenor_months || 1)));
+  const tenorInt = Math.max(1, Math.trunc(Number(loan.agreed_tenor_months || loan.tenor || 1)));
   const rawPrincipal = toIntRupiah(loan.principal_amount || loan.amount, 0);
 
   let costPrice = rawPrincipal;
@@ -219,355 +240,178 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Nominal pinjaman harus lebih besar dari Rp 0.' }, 400);
   }
 
-  // Hitung jadwal angsuran baru mulai (bulan effectiveDate + 1) sebanyak tenor bulan
-  const [effYear, effMonth] = effectiveDate.split('-').map(Number);
-  const baseCash = Math.floor(totalAmount / tenor);
-  const remCash = totalAmount - baseCash * tenor;
-  const basePrincipal = Math.floor(costPrice / tenor);
-  const remPrincipal = costPrice - basePrincipal * tenor;
-  const baseMargin = Math.floor(markupAmount / tenor);
-  const remMargin = markupAmount - baseMargin * tenor;
+  const newEngineState = createLoanEngineState({
+    id: loan.id,
+    member_id: loan.member_id,
+    loan_type_code: loanTypeCode,
+    principal_amount: totalAmount,
+    tenor_months: tenorInt,
+    approval_date: effectiveDate,
+    first_due_period: firstDuePeriod,
+  });
 
-  const newSchedules: Array<{
-    id: string;
-    periodNumber: number;
-    dueDate: string;
-    targetAmount: number;
-    principalPortion: number;
-    marginPortion: number;
-  }> = [];
+  // Cek pinjaman ACTIVE sejenis (uq_loans_active_member_type per member_id + loan_type_code)
+  const activeSameType = await checkActiveSameTypeLoan(
+    context.env.DB,
+    loan.member_id,
+    loanTypeCode,
+    loan.id
+  );
 
-  for (let period = 1; period <= tenor; period++) {
-    const totalMonths = effYear * 12 + (effMonth - 1) + period;
-    const schedYear = Math.floor(totalMonths / 12);
-    const schedMonth = (totalMonths % 12) + 1;
-    const dueDate = getEffectivePeriodDateIso(schedYear, schedMonth);
+  const bodyRefinancedId =
+    typeof body?.refinanced_loan_id === 'string' && body.refinanced_loan_id.trim()
+      ? body.refinanced_loan_id.trim()
+      : null;
+  const requestedRefinancedId = loan.refinanced_loan_id || bodyRefinancedId;
+  const topupExplicitlyDisabled = body?.topup_mode === false || body?.confirm_topup === false;
 
-    if (isGoodsMarkup) {
-      const principalPortion = period < tenor ? basePrincipal : basePrincipal + remPrincipal;
-      const marginPortion = period < tenor ? baseMargin : baseMargin + remMargin;
-      newSchedules.push({
-        id: crypto.randomUUID(),
-        periodNumber: period,
-        dueDate,
-        targetAmount: principalPortion + marginPortion,
-        principalPortion,
-        marginPortion,
-      });
-    } else {
-      const targetAmount = period < tenor ? baseCash : baseCash + remCash;
-      newSchedules.push({
-        id: crypto.randomUUID(),
-        periodNumber: period,
-        dueDate,
-        targetAmount,
-        principalPortion: targetAmount,
-        marginPortion: 0,
-      });
+  let targetOldLoan: LoanD1Row | null = null;
+
+  if (activeSameType) {
+    if (topupExplicitlyDisabled || !requestedRefinancedId) {
+      return jsonResponse(
+        {
+          error: `Anggota sudah memiliki pinjaman aktif jenis ${loanTypeCode} (${activeSameType.loan_number || activeSameType.id}). Persetujuan pada jenis yang sama wajib melalui Top-Up Kompensasi atau gunakan jenis pinjaman berbeda.`,
+        },
+        409
+      );
     }
-  }
-
-  // Kumpulkan pinjaman lama yang harus dilunasi kompensasi top-up
-  const oldLoansMap = new Map<string, OldLoanRow>();
-
-  if (loan.refinanced_loan_id) {
-    const refOld = await context.env.DB.prepare(
-      `SELECT id, loan_number, member_id, loan_type_id, principal_amount, amount,
-              cost_price, markup_amount, sisa_pinjaman, status, notes
-       FROM loans
-       WHERE id = ?
-         AND id != ?
-         AND LOWER(status) NOT IN ('paid', 'paid_off', 'completed', 'rejected')
+    if (requestedRefinancedId !== activeSameType.id) {
+      return jsonResponse(
+        {
+          error: `Target Top-Up (refinanced_loan_id) harus merujuk ke pinjaman aktif sejenis yang sedang berjalan (${activeSameType.loan_number || activeSameType.id}).`,
+        },
+        409
+      );
+    }
+    targetOldLoan = activeSameType;
+  } else if (requestedRefinancedId) {
+    const refRow = await context.env.DB.prepare(
+      `SELECT l.*, lt.code AS lt_code, lt.name AS loan_type_name
+       FROM loans l
+       LEFT JOIN loan_types lt ON lt.id = l.loan_type_id
+       WHERE l.id = ?
+         AND l.id != ?
        LIMIT 1`
     )
-      .bind(loan.refinanced_loan_id, loan.id)
-      .first<OldLoanRow>();
-    if (refOld) {
-      oldLoansMap.set(refOld.id, refOld);
+      .bind(requestedRefinancedId, loan.id)
+      .first<LoanD1Row>();
+
+    if (!refRow) {
+      return jsonResponse({ error: 'Pinjaman lama (refinanced_loan_id) tidak ditemukan.' }, 404);
     }
-  }
-
-  if (loan.loan_type_id) {
-    const sameTypeRunningRes = await context.env.DB.prepare(
-      `SELECT id, loan_number, member_id, loan_type_id, principal_amount, amount,
-              cost_price, markup_amount, sisa_pinjaman, status, notes
-       FROM loans
-       WHERE member_id = ?
-         AND loan_type_id = ?
-         AND id != ?
-         AND LOWER(status) IN ('active', 'approved', 'berjalan', 'disbursed')
-       ORDER BY created_at ASC`
-    )
-      .bind(loan.member_id, loan.loan_type_id, loan.id)
-      .all<OldLoanRow>();
-
-    for (const row of sameTypeRunningRes.results ?? []) {
-      if (!oldLoansMap.has(row.id)) {
-        oldLoansMap.set(row.id, row);
-      }
-    }
-  }
-
-  const oldSchedulesByLoan = new Map<string, OldScheduleRow[]>();
-  if (oldLoansMap.size > 0) {
-    const oldSchedRes = await context.env.DB.prepare(
-      `SELECT ls.id, ls.loan_id, ls.period_number, ls.due_date, ls.target_amount,
-              ls.principal_portion, ls.margin_portion, ls.paid_amount, ls.status
-       FROM loan_schedules ls
-       WHERE ls.loan_id IN (
-         SELECT id FROM loans
-         WHERE member_id = ?
-           AND (loan_type_id = ? OR id = ?)
-           AND id != ?
-           AND LOWER(status) NOT IN ('paid', 'paid_off', 'completed', 'rejected')
-       )
-       ORDER BY ls.due_date ASC, ls.period_number ASC`
-    )
-      .bind(loan.member_id, loan.loan_type_id ?? '', loan.refinanced_loan_id ?? '', loan.id)
-      .all<OldScheduleRow>();
-
-    for (const s of oldSchedRes.results ?? []) {
-      if (!oldLoansMap.has(s.loan_id)) continue;
-      const arr = oldSchedulesByLoan.get(s.loan_id) ?? [];
-      arr.push(s);
-      oldSchedulesByLoan.set(s.loan_id, arr);
-    }
-  }
-
-  // Validasi ulang tanggal efektif & plafon jika ada pinjaman lama yang belum lunas
-  let totalCalculatedRemaining = 0;
-  let minAllowedDateIso: string | null = null;
-  for (const oldLoan of oldLoansMap.values()) {
-    const scheds = oldSchedulesByLoan.get(oldLoan.id) ?? [];
-    if (scheds.length > 0) {
-      for (const s of scheds) {
-        const deficit = Math.max(
-          0,
-          toIntRupiah(s.target_amount, 0) - toIntRupiah(s.paid_amount, 0)
-        );
-        const isPaid = String(s.status || '').trim().toLowerCase() === 'paid';
-        if (!isPaid || deficit > 0) {
-          totalCalculatedRemaining += deficit;
-          const ym = extractYearMonth(s.due_date);
-          if (ym) {
-            const floorIso = `${ym.year}-${String(ym.month).padStart(2, '0')}-01`;
-            if (!minAllowedDateIso || floorIso < minAllowedDateIso) {
-              minAllowedDateIso = floorIso;
-            }
-          }
-        }
-      }
-    } else {
-      totalCalculatedRemaining += Math.max(
-        0,
-        toIntRupiah(oldLoan.sisa_pinjaman ?? oldLoan.principal_amount ?? oldLoan.amount, 0)
-      );
-    }
-  }
-
-  if (totalCalculatedRemaining > 0) {
-    if (minAllowedDateIso && effectiveDate < minAllowedDateIso) {
+    if (refRow.member_id !== loan.member_id) {
       return jsonResponse(
-        {
-          error: `Tanggal pencairan (${effectiveDate}) tidak boleh lebih awal dari batas periode tunggakan pertama pinjaman sejenis (${minAllowedDateIso}).`,
-        },
+        { error: 'refinanced_loan_id bukan milik anggota yang mengajukan pinjaman.' },
         400
       );
     }
-    if (totalAmount < totalCalculatedRemaining) {
-      return jsonResponse(
-        {
-          error: `Plafon pinjaman (Rp ${formatRupiahPlain(totalAmount)}) tidak cukup menutup sisa kewajiban pinjaman lama (Rp ${formatRupiahPlain(totalCalculatedRemaining)}).`,
-        },
-        400
-      );
+    if (!CLOSED_LOAN_STATUS_SET.has(String(refRow.status || '').trim().toLowerCase())) {
+      targetOldLoan = refRow;
     }
   }
-
-  const existingSchedCountRow = await context.env.DB.prepare(
-    'SELECT COUNT(*) AS cnt FROM loan_schedules WHERE loan_id = ?'
-  )
-    .bind(loan.id)
-    .first<{ cnt: number }>();
-  const hasExistingSchedules = Number(existingSchedCountRow?.cnt ?? 0) > 0;
 
   const nowIso = new Date().toISOString();
   const newLoanNumber = String(loan.loan_number || loan.id);
-  const memberSegment = [loan.member_nrp, loan.member_nama].filter(Boolean).join(' - ') || 'Anggota';
-  const effectiveYm = extractYearMonth(effectiveDate);
-  const statements: D1PreparedStatement[] = [];
+  const memberSegment =
+    [loan.member_nrp, loan.member_nama].filter(Boolean).join(' - ') || 'Anggota';
+  const [effYear, effMonth] = effectiveDate.split('-').map(Number);
 
-  // 1. Proses pelunasan kompensasi untuk seluruh pinjaman lama terkait
+  const statements: D1PreparedStatement[] = [];
   let totalRefinanceSettled = 0;
   const settledOldLoanIds: string[] = [];
   const settledOldLoanNumbers: string[] = [];
+  let oldLoanCashFlowStmt: D1PreparedStatement | null = null;
 
-  const oldLoansWithUnpaid = Array.from(oldLoansMap.values()).filter((oldLoan) => {
-    const scheds = oldSchedulesByLoan.get(oldLoan.id) ?? [];
-    if (scheds.length > 0) {
-      return scheds.some(
-        (s) =>
-          String(s.status || '').trim().toLowerCase() !== 'paid' ||
-          toIntRupiah(s.paid_amount, 0) < toIntRupiah(s.target_amount, 0)
-      );
-    }
-    return toIntRupiah(oldLoan.sisa_pinjaman ?? oldLoan.principal_amount ?? oldLoan.amount, 0) > 0;
-  });
-
-  const multipleOldLoans = oldLoansWithUnpaid.length > 1;
-
-  for (const oldLoan of oldLoansWithUnpaid) {
-    const oldLoanCode = String(oldLoan.loan_number || oldLoan.id);
-    const scheds = oldSchedulesByLoan.get(oldLoan.id) ?? [];
-    const unpaidScheds = scheds
-      .filter(
-        (s) =>
-          String(s.status || '').trim().toLowerCase() !== 'paid' ||
-          toIntRupiah(s.paid_amount, 0) < toIntRupiah(s.target_amount, 0)
-      )
-      .sort((a, b) => Number(a.period_number) - Number(b.period_number));
-
-    let settledForOldLoan = 0;
-
-    for (const term of unpaidScheds) {
-      const targetAmt = toIntRupiah(term.target_amount, 0);
-      const paidAmt = toIntRupiah(term.paid_amount, 0);
-      const remainingTerm = Math.max(0, targetAmt - paidAmt);
-
-      statements.push(
-        context.env.DB.prepare(
-          `UPDATE loan_schedules
-           SET paid_amount = ?, status = 'paid', updated_at = ?
-           WHERE id = ?`
-        ).bind(targetAmt, nowIso, term.id)
-      );
-
-      if (remainingTerm > 0) {
-        const portions = calculateRepaymentPortions({
-          amountPaid: remainingTerm,
-          targetAmount: targetAmt,
-          scheduleMarginPortion: toIntRupiah(term.margin_portion, 0),
-          loanMarkupAmount: toIntRupiah(oldLoan.markup_amount, 0),
-          loanTotalAmount: toIntRupiah(oldLoan.principal_amount || oldLoan.amount, 0),
-        });
-        const termYm = extractYearMonth(term.due_date) ?? effectiveYm;
-        const receiptNumber = multipleOldLoans
-          ? `TOPUP-${newLoanNumber}-${oldLoanCode}-${term.period_number}`
-          : `TOPUP-${newLoanNumber}-${term.period_number}`;
-        const repayNotes = `Pelunasan Pinjaman (${oldLoanCode}) Potong Hutang Terbaru ${newLoanNumber} (Bln ke-${term.period_number}) — ${memberSegment}`;
-
-        statements.push(
-          context.env.DB.prepare(
-            `INSERT INTO loan_repayments (
-               id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
-               period_year, period_month, transaction_date, payment_date,
-               payment_method, receipt_number, notes, created_by, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Kompensasi Top-Up', ?, ?, ?, ?)`
-          ).bind(
-            crypto.randomUUID(),
-            oldLoan.id,
-            term.id,
-            remainingTerm,
-            portions.principalPortion,
-            portions.marginPortion,
-            termYm?.year ?? null,
-            termYm?.month ?? null,
-            effectiveDate,
-            `${effectiveDate}T08:00:00.000Z`,
-            receiptNumber,
-            repayNotes,
-            context.data.user!.id,
-            nowIso
-          )
-        );
-        settledForOldLoan += remainingTerm;
+  if (targetOldLoan) {
+    const oldState = hydrateOldLoanStateForTopUp(targetOldLoan);
+    if (oldState.status === 'ACTIVE' && oldState.remaining_principal > 0) {
+      if (oldState.next_unpaid_period && isValidPeriodKey(oldState.next_unpaid_period)) {
+        const minAllowedDateIso = periodToEffectiveDueDateIso(oldState.next_unpaid_period);
+        if (effectiveDate < minAllowedDateIso) {
+          return jsonResponse(
+            {
+              error: `Tanggal pencairan (${effectiveDate}) tidak boleh lebih awal dari batas periode tunggakan pertama pinjaman sejenis (${minAllowedDateIso}).`,
+            },
+            400
+          );
+        }
       }
-    }
 
-    if (scheds.length === 0) {
-      const fallbackRemaining = Math.max(
-        0,
-        toIntRupiah(oldLoan.sisa_pinjaman ?? oldLoan.principal_amount ?? oldLoan.amount, 0)
-      );
-      if (fallbackRemaining > 0) {
-        const portions = calculateRepaymentPortions({
-          amountPaid: fallbackRemaining,
-          targetAmount: fallbackRemaining,
-          scheduleMarginPortion: 0,
-          loanMarkupAmount: toIntRupiah(oldLoan.markup_amount, 0),
-          loanTotalAmount: toIntRupiah(oldLoan.principal_amount || oldLoan.amount, 0),
-        });
-        const receiptNumber = multipleOldLoans
-          ? `TOPUP-${newLoanNumber}-${oldLoanCode}-RES`
-          : `TOPUP-${newLoanNumber}-RES`;
-        const repayNotes = `Pelunasan Pinjaman (${oldLoanCode}) Potong Hutang Terbaru ${newLoanNumber} — ${memberSegment}`;
-
-        statements.push(
-          context.env.DB.prepare(
-            `INSERT INTO loan_repayments (
-               id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
-               period_year, period_month, transaction_date, payment_date,
-               payment_method, receipt_number, notes, created_by, created_at
-             ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'Kompensasi Top-Up', ?, ?, ?, ?)`
-          ).bind(
-            crypto.randomUUID(),
-            oldLoan.id,
-            fallbackRemaining,
-            portions.principalPortion,
-            portions.marginPortion,
-            effectiveYm?.year ?? null,
-            effectiveYm?.month ?? null,
-            effectiveDate,
-            `${effectiveDate}T08:00:00.000Z`,
-            receiptNumber,
-            repayNotes,
-            context.data.user!.id,
-            nowIso
-          )
+      if (totalAmount < oldState.remaining_principal) {
+        return jsonResponse(
+          {
+            error: `Plafon pinjaman (Rp ${formatRupiahPlain(totalAmount)}) tidak cukup menutup sisa kewajiban pinjaman lama (Rp ${formatRupiahPlain(oldState.remaining_principal)}).`,
+          },
+          400
         );
-        settledForOldLoan += fallbackRemaining;
       }
-    }
 
-    if (settledForOldLoan > 0) {
-      const oldCompNote = `[LUNAS KOMPENSASI] Dilunasi penuh sebesar Rp ${formatRupiahPlain(settledForOldLoan)} dari pencairan pinjaman baru ${newLoanNumber}`;
-      const existingOldNotes = String(oldLoan.notes || '').trim();
+      const oldLoanCode = String(targetOldLoan.loan_number || targetOldLoan.id);
+      const topupRef = buildLoanRefPrefixSafeBatchRef(
+        effYear,
+        effMonth,
+        `${newLoanNumber}-${oldLoanCode}`,
+        'TOPUP'
+      );
+
+      const settlement = applyTopUpOrClearanceSettlement(oldState, {
+        ref: topupRef,
+        settlementDate: effectiveDate,
+        accountingPeriod: effectiveDate.slice(0, 7),
+        kind: 'KOMPENSASI_TOPUP',
+        closedReason: 'TOPUP_SETTLED',
+        method: 'Kompensasi Top-Up',
+        notes: `Kompensasi Pelunasan Top-Up Pinjaman Baru ${newLoanNumber} — ${memberSegment}`,
+      });
+
+      const settledAmount = toIntRupiah(settlement.settledEntry.amount, 0);
+      totalRefinanceSettled = settledAmount;
+      settledOldLoanIds.push(targetOldLoan.id);
+      settledOldLoanNumbers.push(oldLoanCode);
+
+      const oldCompNote = `[LUNAS KOMPENSASI] Dilunasi penuh sebesar Rp ${formatRupiahPlain(settledAmount)} dari pencairan pinjaman baru ${newLoanNumber}`;
+      const existingOldNotes = String(targetOldLoan.notes || '').trim();
       const updatedOldNotes = existingOldNotes.includes('[LUNAS KOMPENSASI]')
         ? existingOldNotes
         : existingOldNotes
           ? `${existingOldNotes} | ${oldCompNote}`
           : oldCompNote;
 
+      // 1) WAJIB DIURUTKAN PERTAMA: UPDATE akad lama ke status = 'paid' sebelum aktivasi akad baru
       statements.push(
-        context.env.DB.prepare(
-          `UPDATE loans
-           SET status = 'paid', sisa_pinjaman = 0, notes = ?, updated_at = ?
-           WHERE id = ?`
-        ).bind(updatedOldNotes, nowIso, oldLoan.id),
-        context.env.DB.prepare(
-          `INSERT INTO cash_flow (
-             id, direction, amount, category, reference_id, description,
-             transaction_date, created_by, created_at
-           ) VALUES (?, 'in', ?, 'loan_repayment', ?, ?, ?, ?, ?)`
-        ).bind(
-          crypto.randomUUID(),
-          settledForOldLoan,
-          oldLoan.id,
-          `Pelunasan Kompensasi Top-Up Pinjaman (${oldLoanCode}) dari Pencairan ${newLoanNumber} — ${memberSegment}`,
-          effectiveDate,
-          context.data.user!.id,
-          nowIso
+        buildUpdateLoanEngineStmt(
+          context.env.DB,
+          targetOldLoan.id,
+          targetOldLoan.updated_at ?? null,
+          settlement.nextState,
+          {
+            newUpdatedAt: nowIso,
+            settledDate: effectiveDate,
+            extraSetsSql: ['notes = ?'],
+            extraBindings: [updatedOldNotes],
+          }
         )
       );
 
-      totalRefinanceSettled += settledForOldLoan;
-      settledOldLoanIds.push(oldLoan.id);
-      settledOldLoanNumbers.push(oldLoanCode);
+      if (settledAmount > 0) {
+        const cfInPrepared = await prepareUpsertLoanConsolidatedCashFlowStmt(context.env.DB, {
+          referenceId: targetOldLoan.id,
+          direction: 'in',
+          amount: settledAmount,
+          category: 'loan_repayment',
+          description: `Pelunasan Kompensasi Top-Up Pinjaman (${oldLoanCode}) dari Pencairan ${newLoanNumber} — ${memberSegment}`,
+          transactionDate: effectiveDate,
+          createdBy: context.data.user!.id,
+          nowIso,
+        });
+        oldLoanCashFlowStmt = cfInPrepared.stmt;
+      }
     }
   }
 
-  // 2. Update pinjaman baru menjadi 'active'
-  const effectiveRefinancedId = loan.refinanced_loan_id || settledOldLoanIds[0] || null;
+  const effectiveRefinancedId =
+    requestedRefinancedId || settledOldLoanIds[0] || null;
   const effectiveSettlementAmt =
     totalRefinanceSettled > 0
       ? totalRefinanceSettled
@@ -585,62 +429,47 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         : newCompNote;
   }
 
+  // 2) UPDATE akad baru menjadi status = 'active' (setelah statement akad lama -> 'paid')
   statements.push(
-    context.env.DB.prepare(
-      `UPDATE loans
-       SET status = 'active',
-           start_date = ?,
-           transaction_date = ?,
-           disbursed_at = ?,
-           approved_by = ?,
-           approved_at = ?,
-           sisa_pinjaman = ?,
-           refinanced_loan_id = ?,
-           topup_settlement_amount = ?,
-           notes = ?,
-           updated_at = ?
-       WHERE id = ?`
-    ).bind(
-      effectiveDate,
-      effectiveDate,
-      nowIso,
-      context.data.user!.id,
-      nowIso,
-      totalAmount,
-      effectiveRefinancedId,
-      effectiveSettlementAmt,
-      updatedNewNotes,
-      nowIso,
-      loan.id
+    buildUpdateLoanEngineStmt(
+      context.env.DB,
+      loan.id,
+      loan.updated_at ?? null,
+      newEngineState,
+      {
+        newUpdatedAt: nowIso,
+        clearSettlementOnReopen: true,
+        extraSetsSql: [
+          'start_date = ?',
+          'transaction_date = ?',
+          'disbursed_at = ?',
+          'approved_by = ?',
+          'approved_at = ?',
+          'refinanced_loan_id = ?',
+          'topup_settlement_amount = ?',
+          'notes = ?',
+        ],
+        extraBindings: [
+          effectiveDate,
+          effectiveDate,
+          effectiveDate,
+          context.data.user!.id,
+          effectiveDate,
+          effectiveRefinancedId,
+          effectiveSettlementAmt,
+          updatedNewNotes,
+        ],
+      }
     )
   );
 
-  // 3. Insert jadwal angsuran pinjaman baru
-  if (!hasExistingSchedules) {
-    for (const sched of newSchedules) {
-      statements.push(
-        context.env.DB.prepare(
-          `INSERT INTO loan_schedules (
-             id, loan_id, period_number, due_date, target_amount,
-             principal_portion, margin_portion, paid_amount, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'unpaid', ?, ?)`
-        ).bind(
-          sched.id,
-          loan.id,
-          sched.periodNumber,
-          sched.dueDate,
-          sched.targetAmount,
-          sched.principalPortion,
-          sched.marginPortion,
-          nowIso,
-          nowIso
-        )
-      );
-    }
+  // 3) Arus kas kompensasi Top-Up (in) + pencairan pinjaman baru (out)
+  if (oldLoanCashFlowStmt) {
+    statements.push(oldLoanCashFlowStmt);
   }
 
-  // 4. Insert cash_flow kas keluar pencairan penuh pinjaman baru
-  if (fullDisbursementAmount > 0) {
+  const disbursementAmtInt = toIntRupiah(fullDisbursementAmount, 0);
+  if (disbursementAmtInt > 0) {
     const topupCutSegment =
       effectiveSettlementAmt > 0
         ? settledOldLoanNumbers.length > 0
@@ -651,68 +480,58 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const itemDesc = String(loan.item_description || loan.notes || 'Barang').trim();
     const cfOutDescription = isGoodsMarkup
       ? `Pembiayaan Barang (${itemDesc}) [${newLoanNumber}] — ${memberSegment} | Modal Supplier: Rp ${formatRupiahPlain(costPrice)} (Harga Jual Akad: Rp ${formatRupiahPlain(totalAmount)})${topupCutSegment ? ` • ${topupCutSegment}` : ''}`
-      : `Pencairan Pinjaman [${newLoanNumber}] — ${memberSegment} (Tenor ${tenor} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
+      : `Pencairan Pinjaman [${newLoanNumber}] — ${memberSegment} (Tenor ${tenorInt} Bln${topupCutSegment ? `, ${topupCutSegment}` : ''})`;
 
-    statements.push(
-      context.env.DB.prepare(
-        `INSERT INTO cash_flow (
-           id, direction, amount, category, reference_id, description,
-           transaction_date, created_by, created_at
-         ) VALUES (?, 'out', ?, 'loan_disbursement', ?, ?, ?, ?, ?)`
-      ).bind(
-        crypto.randomUUID(),
-        fullDisbursementAmount,
-        loan.id,
-        cfOutDescription,
-        effectiveDate,
-        context.data.user!.id,
-        nowIso
-      )
-    );
+    const cfOutPrepared = await prepareUpsertLoanConsolidatedCashFlowStmt(context.env.DB, {
+      referenceId: loan.id,
+      direction: 'out',
+      amount: disbursementAmtInt,
+      category: 'loan_disbursement',
+      description: cfOutDescription,
+      transactionDate: effectiveDate,
+      createdBy: context.data.user!.id,
+      nowIso,
+    });
+    if (cfOutPrepared.stmt) {
+      statements.push(cfOutPrepared.stmt);
+    }
   }
 
-  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
-    context.env.DB,
-    effectiveDate,
-    nowIso
-  );
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(context.env.DB, effectiveDate, nowIso);
   if (dirtyStmt) {
     statements.push(dirtyStmt);
   }
 
-  await executeChunkedBatch(context.env.DB, statements, 40);
+  // 4) 1x bump sync_versions('active_loans')
+  statements.push(buildBumpActiveLoansSyncStmt(context.env.DB));
+
+  try {
+    await executeChunkedBatch(context.env.DB, statements, 40);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (msg.includes('uq_loans_active_member_type') || msg.includes('unique constraint')) {
+      return jsonResponse(
+        {
+          error: `Konflik pinjaman aktif sejenis (${loanTypeCode}): anggota masih memiliki pinjaman aktif pada jenis yang sama.`,
+        },
+        409
+      );
+    }
+    throw err;
+  }
+
   await safeRecalculateDashboardMetrics(context.env.DB);
 
   const updatedLoan = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(loan.id)
     .first<Record<string, unknown>>();
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loans',
-    recordId: loan.id,
-    action: 'APPROVE',
-    oldData: { status: loan.status, sisa_pinjaman: loan.sisa_pinjaman },
-    newData: {
-      id: loan.id,
-      status: 'active',
-      start_date: effectiveDate,
-      transaction_date: effectiveDate,
-      sisa_pinjaman: totalAmount,
-      schedules_count: hasExistingSchedules ? 0 : newSchedules.length,
-      refinanced_settlement_amount: totalRefinanceSettled,
-      settled_old_loan_ids: settledOldLoanIds,
-    },
-    notes: `Persetujuan pinjaman ${newLoanNumber} (${memberSegment}) efektif ${effectiveDate}`,
-  });
-
   return jsonResponse(
     {
       success: true,
       loan: updatedLoan,
-      schedulesCount: hasExistingSchedules ? 0 : newSchedules.length,
+      schedulesCount: 0,
+      virtualSchedulesCount: tenorInt,
       refinancedSettlement: {
         totalAmount: totalRefinanceSettled,
         settledLoanIds: settledOldLoanIds,
