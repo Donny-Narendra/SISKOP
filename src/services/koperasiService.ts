@@ -14,6 +14,15 @@ import { generateNextCompactRegister } from '../utils/receiptGenerator';
 export * from './memberService';
 export * from './purchaseInvoiceService';
 export * from './depositManagementService';
+export {
+  getSyncedMemberDeposits,
+  getRealtimeMemberDeposits,
+  parseMonthlySummary,
+  parseYearlySummary,
+  type DepositUsageMode,
+  type DepositMonthlySummaryBucket,
+  type DepositYearlySummaryBucket,
+} from './depositManagementService';
 export * from './setoranService';
 export * from './savingsBillingService';
 export {

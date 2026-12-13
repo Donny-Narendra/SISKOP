@@ -18,6 +18,20 @@ import {
   resolveMemberSavingsRate
 } from './savingsRateService';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
+import {
+  inferDepositUsageMode,
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
+  type DepositMonthlySummaryBucket,
+  type DepositUsageMode,
+  type DepositYearlySummaryBucket,
+} from '../shared/engines/depositSummaryEngine';
+
+export type {
+  DepositMonthlySummaryBucket,
+  DepositUsageMode,
+  DepositYearlySummaryBucket,
+};
 
 export interface Simpanan {
   id: string;
@@ -34,6 +48,7 @@ export interface DepositType {
   frequency_type: 'one_time' | 'once' | 'monthly' | 'yearly' | 'voluntary' | string;
   default_amount: number;
   can_be_withdrawn: boolean;
+  usage_mode?: DepositUsageMode;
   is_active: boolean;
   effective_amount?: number;
   rate_source?: 'tier' | 'master';
@@ -43,8 +58,57 @@ export interface MemberDeposit {
   id: string;
   member_id: string;
   deposit_type_id: string;
+  deposit_type_code?: string | null;
+  usage_mode?: DepositUsageMode;
+  balance?: number;
+  total_in_all_time?: number;
+  total_out_all_time?: number;
+  last_paid_period?: string | null;
+  custom_monthly_rate?: number | null;
+  status?: 'ACTIVE' | 'CLOSED' | string;
+  monthly_summary_json?: string | Record<string, DepositMonthlySummaryBucket>;
+  yearly_summary_json?: string | Record<string, DepositYearlySummaryBucket>;
+  monthly_summary?: Record<string, DepositMonthlySummaryBucket>;
+  yearly_summary?: Record<string, DepositYearlySummaryBucket>;
+  deposit_types?: Partial<DepositType>;
+  anggota?: {
+    id: string;
+    nrp?: string;
+    nama?: string;
+    satker?: string;
+    membership_status?: string;
+  };
   is_terminated?: boolean;
   created_at?: string;
+}
+
+export function parseMonthlySummary(
+  raw: unknown
+): Record<string, DepositMonthlySummaryBucket> {
+  return parseDepositSummaryJson(raw);
+}
+
+export function parseYearlySummary(
+  raw: unknown
+): Record<string, DepositYearlySummaryBucket> {
+  return parseDepositYearlySummaryJson(raw);
+}
+
+function formatDepositPeriodKey(year: number, month: number): string {
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+function getAccountMonthlySummary(
+  account?: Partial<MemberDeposit> | null
+): Record<string, DepositMonthlySummaryBucket> {
+  if (!account) return {};
+  const preParsed = account.monthly_summary
+    ? parseMonthlySummary(account.monthly_summary)
+    : {};
+  if (Object.keys(preParsed).length > 0) {
+    return preParsed;
+  }
+  return parseMonthlySummary(account.monthly_summary_json);
 }
 
 export interface DepositTransaction {
@@ -123,6 +187,7 @@ export async function getDepositTypes(options?: {
 
       return {
         ...dt,
+        usage_mode: inferDepositUsageMode(dt.code, dt.usage_mode),
         effective_amount: resolvedRate > 0 ? resolvedRate : dt.default_amount,
         rate_source: isTierActive ? 'tier' : 'master',
       };
@@ -131,6 +196,7 @@ export async function getDepositTypes(options?: {
     console.warn('Gagal menyinkronkan tarif bertingkat ke deposit_types:', err);
     return depositTypes.map((dt) => ({
       ...dt,
+      usage_mode: inferDepositUsageMode(dt.code, dt.usage_mode),
       effective_amount: dt.default_amount,
       rate_source: 'master',
     }));
@@ -173,6 +239,7 @@ export interface BulkImportDepositTypeItem {
   frequency_type: string;
   default_amount: number;
   can_be_withdrawn: boolean;
+  usage_mode?: DepositUsageMode;
   is_active: boolean;
 }
 
@@ -206,6 +273,56 @@ export async function bulkImportDepositTypes(
   };
 }
 
+export async function getSyncedMemberDeposits(options?: {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
+}): Promise<MemberDeposit[]> {
+  const syncRes = await loadSyncedMasterData<MemberDeposit[]>({
+    tableName: 'member_deposits',
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+    fetcher: async () => {
+      const res = await apiFetch<{ accounts?: MemberDeposit[] }>(
+        '/api/deposits?view=accounts&scope=active',
+        { method: 'GET' }
+      );
+      return (res?.accounts || []) as MemberDeposit[];
+    },
+  });
+
+  options?.onSyncMeta?.({
+    version: syncRes.version,
+    source: syncRes.source,
+    syncedAt: syncRes.syncedAt,
+  });
+
+  return syncRes.data;
+}
+
+export interface RealtimeMemberDepositsResponse {
+  accounts: MemberDeposit[];
+  transactions: DepositTransaction[];
+  types: DepositType[];
+}
+
+export async function getRealtimeMemberDeposits(
+  memberId: string
+): Promise<RealtimeMemberDepositsResponse> {
+  const res = await apiFetch<{
+    accounts?: MemberDeposit[];
+    transactions?: DepositTransaction[];
+    types?: DepositType[];
+  }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}&realtime=1`, {
+    method: 'GET',
+  });
+  return {
+    accounts: (res?.accounts || []) as MemberDeposit[],
+    transactions: (res?.transactions || []) as DepositTransaction[],
+    types: (res?.types || []) as DepositType[],
+  };
+}
+
 export async function getMemberDeposits(memberId: string): Promise<MemberDeposit[]> {
   const res = await apiFetch<{ accounts?: MemberDeposit[] }>(
     `/api/deposits?view=accounts&member_id=${encodeURIComponent(memberId)}`,
@@ -231,16 +348,17 @@ export async function getMemberDepositBills(memberId: string, month: number, yea
   ]);
   const mDeposits = depositData.accounts || [];
   const txs = depositData.transactions || [];
-  
+  const periodKey = formatDepositPeriodKey(year, month);
+
   const bills = [];
   for (const dt of dTypes) {
     if (!dt.is_active) continue;
     if (String(dt.frequency_type || '').toLowerCase() === 'voluntary') continue;
 
-    const md = mDeposits.find(m => m.deposit_type_id === dt.id) || {
+    const md: MemberDeposit = mDeposits.find((m) => m.deposit_type_id === dt.id) || {
       id: `mock-md-${dt.id}`,
       deposit_type_id: dt.id,
-      member_id: memberId
+      member_id: memberId,
     };
 
     const resolvedRate = resolveMemberSavingsRate(
@@ -251,27 +369,47 @@ export async function getMemberDepositBills(memberId: string, month: number, yea
       { globalTiers: tiers, depositTypes: dTypes, memberLebaranRates }
     );
     const targetAmount = resolvedRate > 0 ? resolvedRate : dt.default_amount;
+    const monthlySummary = getAccountMonthlySummary(md);
+    const hasMonthlySummary = Object.keys(monthlySummary).length > 0;
 
     if (dt.frequency_type === 'one_time' || dt.frequency_type === 'once') {
-      const totalPaid = txs.filter(tx => tx.member_deposit_id === md.id).reduce((sum, tx) => sum + tx.amount, 0);
+      const summaryTotalIn = Object.values(monthlySummary).reduce(
+        (sum, bucket) => sum + Math.max(0, Number(bucket.in || 0)),
+        0
+      );
+      const hasEngine2Totals =
+        hasMonthlySummary ||
+        (typeof md.total_in_all_time === 'number' && Number(md.total_in_all_time) > 0);
+      const totalPaid = hasEngine2Totals
+        ? Math.max(Number(md.total_in_all_time ?? 0), summaryTotalIn)
+        : txs
+            .filter((tx) => tx.member_deposit_id === md.id)
+            .reduce((sum, tx) => sum + tx.amount, 0);
       const remaining = targetAmount - totalPaid;
       if (remaining > 0) {
         bills.push({
           member_deposit_id: md.id,
           deposit_name: dt.name,
-          remaining_balance: remaining
+          remaining_balance: remaining,
         });
       }
     } else if (dt.frequency_type === 'monthly') {
-      const totalPaid = txs
-        .filter(tx => tx.member_deposit_id === md.id && tx.for_month === month && tx.for_year === year)
-        .reduce((sum, tx) => sum + tx.amount, 0);
+      const totalPaid = hasMonthlySummary
+        ? Math.max(0, Number(monthlySummary[periodKey]?.in || 0))
+        : txs
+            .filter(
+              (tx) =>
+                tx.member_deposit_id === md.id &&
+                tx.for_month === month &&
+                tx.for_year === year
+            )
+            .reduce((sum, tx) => sum + tx.amount, 0);
       const remaining = targetAmount - totalPaid;
       if (remaining > 0) {
         bills.push({
           member_deposit_id: md.id,
           deposit_name: dt.name,
-          remaining_balance: remaining
+          remaining_balance: remaining,
         });
       }
     }
@@ -280,10 +418,10 @@ export async function getMemberDepositBills(memberId: string, month: number, yea
 }
 
 export async function addDepositTransaction(
-  member_deposit_id: string, 
-  amount: number, 
-  for_month: number, 
-  for_year: number, 
+  member_deposit_id: string,
+  amount: number,
+  for_month: number,
+  for_year: number,
   transaction_type: string = 'deposit',
   description: string = 'Pembayaran cicilan simpanan'
 ) {
@@ -304,6 +442,7 @@ export async function addDepositTransaction(
       }),
     }
   );
+  await invalidateMasterCache('member_deposits');
   return res.transaction;
 }
 
@@ -406,14 +545,17 @@ export async function getMonthlyDepositCommitments(month?: number, year?: number
     }
   }
 
+  const targetPeriodKey = formatDepositPeriodKey(targetYear, targetMonth);
   const commitments: MonthlyDepositCommitment[] = [];
 
   for (const member of activeMembers) {
     const memberId = String(member.id);
     for (const dt of routineTypes) {
       const dtId = String(dt.id);
-      const account = mdByMemberType.get(`${memberId}::${dtId}`);
-      if (account?.is_terminated) continue;
+      const account = mdByMemberType.get(`${memberId}::${dtId}`) as MemberDeposit | undefined;
+      if (account?.is_terminated || String(account?.status || '').toUpperCase() === 'CLOSED') {
+        continue;
+      }
 
       const lookupCode =
         normalizeDepositTypeCode(dt.code || dt.name || '') ||
@@ -424,11 +566,25 @@ export async function getMonthlyDepositCommitments(month?: number, year?: number
       const dynamicRate = resolvedRate > 0 ? resolvedRate : Number(dt.default_amount || 0);
       if (dynamicRate <= 0) continue;
 
-      const totalPaid = paidByMemberType.get(`${memberId}::${dtId}`) || 0;
-      const isMatrixSettled =
-        totalPaid > 0 && matrixSettledKeys.has(`${memberId}_${dtId}_${targetYear}_${targetMonth}`);
-      const remaining = isMatrixSettled ? 0 : Math.max(0, dynamicRate - totalPaid);
-      const status = remaining <= 0 ? 'lunas' : 'belum_lunas';
+      const monthlySummary = getAccountMonthlySummary(account);
+      const hasMonthlySummary = Object.keys(monthlySummary).length > 0;
+
+      let totalPaid = 0;
+      let remaining = dynamicRate;
+      let status: 'lunas' | 'belum_lunas' = 'belum_lunas';
+
+      if (hasMonthlySummary) {
+        const bucket = monthlySummary[targetPeriodKey];
+        totalPaid = bucket ? Math.max(0, Number(bucket.in || 0)) : 0;
+        remaining = Math.max(0, dynamicRate - totalPaid);
+        status = Boolean(bucket?.paid) && remaining <= 0 ? 'lunas' : 'belum_lunas';
+      } else {
+        totalPaid = paidByMemberType.get(`${memberId}::${dtId}`) || 0;
+        const isMatrixSettled =
+          totalPaid > 0 && matrixSettledKeys.has(`${memberId}_${dtId}_${targetYear}_${targetMonth}`);
+        remaining = isMatrixSettled ? 0 : Math.max(0, dynamicRate - totalPaid);
+        status = remaining <= 0 ? 'lunas' : 'belum_lunas';
+      }
 
       commitments.push({
         id: account
