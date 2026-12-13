@@ -407,6 +407,29 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         });
         oldLoanCashFlowStmt = cfInPrepared.stmt;
       }
+    } else if (!CLOSED_LOAN_STATUS_SET.has(String(targetOldLoan.status || '').trim().toLowerCase())) {
+      const closedOldState: LoanEngineState = {
+        ...oldState,
+        status: 'PAID',
+        remaining_principal: 0,
+        next_unpaid_period: null,
+        closed_at: oldState.closed_at ?? effectiveDate,
+        closed_reason: oldState.closed_reason ?? 'TOPUP_SETTLED',
+      };
+      statements.push(
+        buildUpdateLoanEngineStmt(
+          context.env.DB,
+          targetOldLoan.id,
+          targetOldLoan.updated_at ?? null,
+          closedOldState,
+          {
+            newUpdatedAt: nowIso,
+            settledDate: effectiveDate,
+          }
+        )
+      );
+      settledOldLoanIds.push(targetOldLoan.id);
+      settledOldLoanNumbers.push(String(targetOldLoan.loan_number || targetOldLoan.id));
     }
   }
 
