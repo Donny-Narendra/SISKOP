@@ -1,6 +1,11 @@
 import type ExcelJSType from 'exceljs';
 import type { DepositType } from '../services/depositManagementService';
 import {
+  inferDepositUsageMode,
+  isValidDepositUsageMode,
+  type DepositUsageMode,
+} from '../shared/engines/depositSummaryEngine';
+import {
   exportMarkedImportAnalysisExcel,
   type MarkedExcelColumnDef,
   type MarkedImportRow,
@@ -16,6 +21,9 @@ export const DEPOSIT_TYPE_EXCEL_COLUMNS = [
 ] as const;
 
 export type DepositTypeExcelColumn = (typeof DEPOSIT_TYPE_EXCEL_COLUMNS)[number];
+export type DepositTypeExcelParseColumn = DepositTypeExcelColumn | 'mode_penggunaan';
+
+type DepositTypeWithUsageMode = DepositType & { usage_mode?: DepositUsageMode | string | null };
 
 export const DEPOSIT_TYPE_SHEET_NAME = 'Jenis Simpanan';
 export const DEPOSIT_TYPE_GUIDE_SHEET_NAME = 'Panduan';
@@ -39,6 +47,7 @@ export interface ParsedDepositTypeRow {
   frequency_type: string;
   default_amount: number;
   can_be_withdrawn: boolean;
+  usage_mode: DepositUsageMode;
   is_active: boolean;
   status: DepositTypeImportRowStatus;
   errorMessage?: string;
@@ -116,7 +125,7 @@ const FREQUENCY_ALIASES: Record<string, DepositFrequencyType> = {
   sukarela: 'voluntary',
 };
 
-const HEADER_ALIASES: Record<string, DepositTypeExcelColumn> = {
+const HEADER_ALIASES: Record<string, DepositTypeExcelParseColumn> = {
   kode: 'kode',
   code: 'kode',
   nama: 'nama',
@@ -132,6 +141,8 @@ const HEADER_ALIASES: Record<string, DepositTypeExcelColumn> = {
   bisa_ditarik: 'bisa_ditarik',
   can_be_withdrawn: 'bisa_ditarik',
   dapat_ditarik: 'bisa_ditarik',
+  mode_penggunaan: 'mode_penggunaan',
+  usage_mode: 'mode_penggunaan',
   status: 'status',
   is_active: 'status',
   aktif: 'status',
@@ -306,6 +317,13 @@ function buildGuideSheet(wb: ExcelJSType.Workbook): void {
       format: 'AKTIF | NONAKTIF (juga menerima TRUE/FALSE, 1/0)',
       keterangan: 'Menentukan apakah produk simpanan aktif digunakan.',
     },
+    {
+      kolom: 'mode_penggunaan',
+      wajib: 'Tidak (otomatis)',
+      format: 'TIDAK_DITARIK | KHUSUS_BELANJA_POS | PENCAIRAN_MASSAL',
+      keterangan:
+        'Opsional. Jika dikosongkan, sistem menentukan otomatis dari kode (BELANJA->KHUSUS_BELANJA_POS, LEBARAN->PENCAIRAN_MASSAL, lainnya->TIDAK_DITARIK).',
+    },
   ];
 
   guideRows.forEach((item) => {
@@ -448,7 +466,7 @@ export async function parseDepositTypesExcel(
   }
 
   const headerRow = worksheet.getRow(1);
-  const colIndexMap = new Map<DepositTypeExcelColumn, number>();
+  const colIndexMap = new Map<DepositTypeExcelParseColumn, number>();
 
   headerRow.eachCell((cell, colNumber) => {
     const rawHeader = normalizeHeaderKey(extractCellScalar(cell.value));
@@ -464,8 +482,8 @@ export async function parseDepositTypesExcel(
     );
   }
 
-  const existingByCode = new Map<string, DepositType>();
-  for (const dt of existingDepositTypes || []) {
+  const existingByCode = new Map<string, DepositTypeWithUsageMode>();
+  for (const dt of (existingDepositTypes || []) as DepositTypeWithUsageMode[]) {
     const key = String(dt.code || '').trim().toUpperCase();
     if (key) existingByCode.set(key, dt);
   }
@@ -484,20 +502,36 @@ export async function parseDepositTypesExcel(
     const rawWithdrawable = colIndexMap.has('bisa_ditarik')
       ? extractCellScalar(row.getCell(colIndexMap.get('bisa_ditarik')!).value)
       : 'TIDAK';
+    const rawUsageMode = colIndexMap.has('mode_penggunaan')
+      ? extractCellScalar(row.getCell(colIndexMap.get('mode_penggunaan')!).value)
+      : null;
     const rawStatus = colIndexMap.has('status')
       ? extractCellScalar(row.getCell(colIndexMap.get('status')!).value)
       : 'AKTIF';
 
-    const allEmpty = [rawKode, rawNama, rawFreq, rawDefault, rawWithdrawable, rawStatus].every(
-      (v) => v === null || String(v).trim() === ''
-    );
+    const allEmpty = [
+      rawKode,
+      rawNama,
+      rawFreq,
+      rawDefault,
+      rawWithdrawable,
+      rawUsageMode,
+      rawStatus,
+    ].every((v) => v === null || String(v).trim() === '');
     if (allEmpty) continue;
 
     const code = String(rawKode ?? '').trim().toUpperCase();
     const name = String(rawNama ?? '').trim();
+    const existing = existingByCode.get(code);
     const parsedFreq = parseFrequencyValue(rawFreq);
     const parsedAmount = parseAmountValue(rawDefault);
     const parsedWithdrawable = parseCanBeWithdrawn(rawWithdrawable);
+    const rawUsageModeStr =
+      rawUsageMode === null || rawUsageMode === undefined ? '' : String(rawUsageMode).trim();
+    const parsedUsageMode = inferDepositUsageMode(
+      code,
+      rawUsageModeStr || (typeof existing?.usage_mode === 'string' ? existing.usage_mode : null)
+    );
     const parsedActive = parseIsActive(rawStatus);
 
     const errors: string[] = [];
@@ -514,6 +548,11 @@ export async function parseDepositTypesExcel(
     if (parsedWithdrawable === null) {
       errors.push("Bisa ditarik harus 'YA' atau 'TIDAK'");
     }
+    if (rawUsageModeStr !== '' && !isValidDepositUsageMode(rawUsageModeStr)) {
+      errors.push(
+        `Mode penggunaan '${rawUsageModeStr}' tidak valid (gunakan: TIDAK_DITARIK, KHUSUS_BELANJA_POS, atau PENCAIRAN_MASSAL)`
+      );
+    }
     if (parsedActive === null) {
       errors.push("Status harus 'AKTIF' atau 'NONAKTIF'");
     }
@@ -526,6 +565,7 @@ export async function parseDepositTypesExcel(
         frequency_type: parsedFreq || String(rawFreq ?? '').trim(),
         default_amount: parsedAmount ?? 0,
         can_be_withdrawn: parsedWithdrawable ?? false,
+        usage_mode: parsedUsageMode,
         is_active: parsedActive ?? true,
         status: 'INVALID',
         errorMessage: errors.join('; '),
@@ -533,13 +573,16 @@ export async function parseDepositTypesExcel(
       continue;
     }
 
-    const existing = existingByCode.get(code);
     let rowStatus: DepositTypeImportRowStatus = 'NEW';
     if (existing) {
       const existingName = String(existing.name || '').trim();
       const existingFreq = String(existing.frequency_type || 'monthly').trim().toLowerCase();
       const existingAmount = Math.max(0, Math.round(Number(existing.default_amount ?? 0)));
       const existingWithdrawable = Boolean(existing.can_be_withdrawn);
+      const existingUsageMode = inferDepositUsageMode(
+        existing.code,
+        typeof existing.usage_mode === 'string' ? existing.usage_mode : null
+      );
       const existingActive = existing.is_active !== false;
 
       const isIdentical =
@@ -547,6 +590,7 @@ export async function parseDepositTypesExcel(
         existingFreq === parsedFreq &&
         existingAmount === parsedAmount &&
         existingWithdrawable === parsedWithdrawable &&
+        existingUsageMode === parsedUsageMode &&
         existingActive === parsedActive;
 
       rowStatus = isIdentical ? 'UNCHANGED' : 'UPDATE';
@@ -559,6 +603,7 @@ export async function parseDepositTypesExcel(
       frequency_type: parsedFreq!,
       default_amount: parsedAmount!,
       can_be_withdrawn: parsedWithdrawable!,
+      usage_mode: parsedUsageMode,
       is_active: parsedActive!,
       status: rowStatus,
     });
@@ -614,6 +659,7 @@ export async function exportMarkedDepositTypesAnalysisExcel(
     { key: 'frekuensi', header: 'frekuensi', width: 16 },
     { key: 'default_jumlah', header: 'default_jumlah', width: 18, numFmt: '#,##0' },
     { key: 'bisa_ditarik', header: 'bisa_ditarik', width: 16 },
+    { key: 'mode_penggunaan', header: 'mode_penggunaan', width: 22 },
     { key: 'status', header: 'status', width: 14 },
   ];
 
@@ -625,6 +671,7 @@ export async function exportMarkedDepositTypesAnalysisExcel(
       frekuensi: r.frequency_type,
       default_jumlah: r.default_amount,
       bisa_ditarik: r.can_be_withdrawn ? 'YA' : 'TIDAK',
+      mode_penggunaan: r.usage_mode,
       status: r.is_active ? 'AKTIF' : 'NONAKTIF',
     },
     status: r.status === 'INVALID' ? 'SKIPPED' : 'VALID',

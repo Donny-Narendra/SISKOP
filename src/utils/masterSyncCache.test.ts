@@ -1162,4 +1162,44 @@ describe('masterSyncCache', () => {
       expect(removeItem).toHaveBeenCalledWith('siskop_pos_catalog_cache_v1');
     });
   });
+
+  describe("member_deposits table sync & in-place patching", () => {
+    it("loads and caches 'member_deposits' and patches balance in place without extra network fetch", async () => {
+      const { idbFactory } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+      vi.stubGlobal(
+        'fetch',
+        mockFetchJson({ versions: { member_deposits: 3 }, updatedAt: {} })
+      );
+
+      const initialAccounts = [
+        { id: 'md-1', member_id: 'm-1', deposit_type_code: 'BELANJA', balance: 150000 },
+      ];
+      const fetcher = vi.fn().mockResolvedValue(initialAccounts);
+
+      const loaded = await loadSyncedMasterData({
+        tableName: 'member_deposits',
+        fetcher,
+      });
+      expect(loaded).toMatchObject({ data: initialAccounts, version: 3, source: 'network' });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      const patched = await patchCachedMasterData<typeof initialAccounts>(
+        'member_deposits',
+        (accounts) =>
+          accounts.map((acc) => (acc.id === 'md-1' ? { ...acc, balance: 100000 } : acc))
+      );
+      expect(patched).not.toBeNull();
+      expect(patched?.data[0].balance).toBe(100000);
+      expect(patched?.version).toBe(3);
+
+      const cached = await loadSyncedMasterData({
+        tableName: 'member_deposits',
+        fetcher,
+      });
+      expect(cached.source).toBe('cache');
+      expect(cached.data[0].balance).toBe(100000);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+  });
 });

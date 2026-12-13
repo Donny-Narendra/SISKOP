@@ -141,4 +141,39 @@ describe('depositTypesExcelHelper', () => {
     expect(parsed.rows[2].status).toBe('INVALID');
     expect(parsed.rows[2].errorMessage).toContain('Frekuensi');
   });
+
+  it('infers usage_mode on 6-column templates and supports optional mode_penggunaan / usage_mode column', async () => {
+    const templateWb = await exportDepositTypesTemplate({ autoSave: false });
+    const templateBuf = (await templateWb.xlsx.writeBuffer()) as ArrayBuffer;
+    const templateParsed = await parseDepositTypesExcel(templateBuf, []);
+    expect(templateParsed.rows.map((r) => r.usage_mode)).toEqual([
+      'TIDAK_DITARIK',
+      'TIDAK_DITARIK',
+      'KHUSUS_BELANJA_POS',
+      'PENCAIRAN_MASSAL',
+    ]);
+
+    const ExcelJS = (await import('exceljs')).default;
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet(DEPOSIT_TYPE_SHEET_NAME);
+    ws.addRow([...DEPOSIT_TYPE_EXCEL_COLUMNS, 'mode_penggunaan']);
+    ws.addRow(['KANTIN', 'Simpanan Kantin', 'voluntary', 0, 'YA', 'AKTIF', 'KHUSUS_BELANJA_POS']);
+    ws.addRow(['WAJIB', 'Simpanan Wajib', 'monthly', 50000, 'TIDAK', 'AKTIF', 'TIDAK_DITARIK']);
+    ws.addRow(['BELANJA', 'Simpanan Belanja', 'voluntary', 0, 'YA', 'AKTIF', 'PENCAIRAN_MASSAL']);
+    ws.addRow(['ERRMODE', 'Simpanan Salah Mode', 'monthly', 10000, 'TIDAK', 'AKTIF', 'BEBAS']);
+
+    const buffer = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const parsed = await parseDepositTypesExcel(buffer, SAMPLE_EXISTING);
+
+    expect(parsed.rows[0].status).toBe('NEW');
+    expect(parsed.rows[0].usage_mode).toBe('KHUSUS_BELANJA_POS');
+    expect(parsed.validToImportRows.map((r) => r.code)).toEqual(['KANTIN', 'BELANJA']);
+
+    expect(parsed.rows[1].status).toBe('UNCHANGED');
+    expect(parsed.rows[2].status).toBe('UPDATE');
+    expect(parsed.rows[2].usage_mode).toBe('PENCAIRAN_MASSAL');
+
+    expect(parsed.rows[3].status).toBe('INVALID');
+    expect(parsed.rows[3].errorMessage).toContain('Mode penggunaan');
+  });
 });

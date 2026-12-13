@@ -12,7 +12,8 @@ export type SyncMasterTable =
   | 'deposit_types'
   | 'loan_types'
   | 'products'
-  | 'savings_rate_tiers';
+  | 'savings_rate_tiers'
+  | 'member_deposits';
 
 export interface SyncVersionsResponse {
   versions: Record<string, number>;
