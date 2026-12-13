@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
 import { bumpSyncVersion } from '../../lib/syncVersion';
@@ -177,17 +177,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const formatted = created ? formatLoanType(created) : null;
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loan_types',
-    recordId: id,
-    action: 'INSERT',
-    newData: formatted,
-    notes: `Penambahan produk pinjaman ${name} (${code})`,
-  });
-
   return jsonResponse({ success: true, product: formatted, loan_type: formatted }, 201);
 };
 
@@ -309,18 +298,6 @@ async function handleUpdateLoanType(
     .first<LoanTypeDbRow>();
   const formatted = updated ? formatLoanType(updated) : null;
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loan_types',
-    recordId: id,
-    action: 'UPDATE',
-    oldData: formatLoanType(existing),
-    newData: formatted,
-    notes: `Pembaruan produk pinjaman ${nextName} (${nextCode})`,
-  });
-
   return jsonResponse({ success: true, product: formatted, loan_type: formatted }, 200);
 }
 
@@ -377,7 +354,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       `SELECT COUNT(*) AS cnt
        FROM loans
        WHERE loan_type_id = ?
-          OR (? != '' AND UPPER(COALESCE(loan_type_id, '')) = ?)`
+          OR (? != '' AND UPPER(COALESCE(NULLIF(loan_type_code, ''), loan_type_id, '')) = ?)`
     )
       .bind(id, codeUpper, codeUpper)
       .first<{ cnt: number }>();

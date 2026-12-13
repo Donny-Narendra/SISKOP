@@ -1,11 +1,11 @@
-import { requireAdmin, writeAuditLog } from '../../../lib/audit';
+import { requireAdmin } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import { parseJsonBody } from '../../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../../lib/types';
 
 /**
  * POST /api/loans/:id/reject
- * Menolak pengajuan pinjaman berstatus 'pending' (khusus admin).
+ * Menolak pengajuan pinjaman berstatus 'pending' (khusus admin, 0 writes audit_logs).
  */
 export const onRequestPost: AppPagesFunction = async (context) => {
   const denied = requireAdmin(context);
@@ -34,7 +34,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const body = await parseJsonBody(context.request);
-  const reason = String(body?.reason ?? body?.notes ?? '').trim();
+  const reason = String(body?.reason ?? body?.rejection_reason ?? body?.notes ?? '').trim();
   const existingNotes = String(existing.notes || '').trim();
   const nextNotes = reason
     ? existingNotes
@@ -55,18 +55,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const updated = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(id)
     .first<Record<string, unknown>>();
-
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'loans',
-    recordId: id,
-    action: 'REJECT',
-    oldData: existing,
-    newData: updated,
-    notes: reason || `Penolakan pengajuan pinjaman ${String(existing.loan_number || id)}`,
-  });
 
   return jsonResponse({ success: true, loan: updated }, 200);
 };
