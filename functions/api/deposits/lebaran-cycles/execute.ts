@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../../lib/audit';
+import { requireAdmin } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import {
   executeChunkedBatch,
@@ -8,14 +8,20 @@ import {
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
 import {
+  buildBumpMemberDepositsSyncStmt,
+  buildUpdateMemberDepositEngineStmt,
+} from '../../../lib/depositEngineD1';
+import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
+  applySafeLebaranMassPayout,
   buildEffectiveDisbursementTimestamp,
-  computeLebaranSimulation,
+  fetchEligibleLebaranEngineAccounts,
   formatBulkLebaranCashFlowDescription,
+  hydrateLebaranEngineState,
   normalizeCutOffDateOnly,
   resolveValidUserId,
   type LebaranDisbursementCycleRow,
@@ -103,82 +109,50 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     (await resolveValidUserId(context.env.DB, candidateApproverId)) ?? actor.id;
 
   const effectiveTimestamp = buildEffectiveDisbursementTimestamp(effectiveDateOnly);
-  const yearStr = effectiveDateOnly.slice(0, 4);
+  const periodKey = effectiveDateOnly.slice(0, 7);
   const nowIso = new Date().toISOString();
 
-  const simulation = await computeLebaranSimulation(context.env.DB, effectiveDateOnly);
+  const eligibleAccounts = await fetchEligibleLebaranEngineAccounts(context.env.DB, {
+    requirePositiveBalance: true,
+    requireActiveMember: true,
+  });
 
   const memberStatements: D1PreparedStatement[] = [];
   let actualDisbursedCount = 0;
   let actualDisbursedTotal = 0;
 
-  for (const m of simulation.members) {
-    const eligibleAmt = toIntRupiah(m.eligibleAmount, 0);
-    if (!m.memberDepositId || eligibleAmt <= 0) continue;
+  for (const acc of eligibleAccounts) {
+    const balanceVal = toIntRupiah(acc.balance, 0);
+    if (!acc.member_deposit_id || balanceVal <= 0) continue;
 
-    const refNo = `KW-THR-${yearStr}-${(m.nrp || 'ANGGOTA').trim() || 'ANGGOTA'}`;
-    const desc = `Pencairan Massal Simpanan Lebaran - ${cycle.cycle_name}`;
-    const txId = crypto.randomUUID();
-    const itemId = crypto.randomUUID();
+    const state = hydrateLebaranEngineState(acc);
+    const { nextState, payoutAmount } = applySafeLebaranMassPayout(
+      state,
+      periodKey,
+      effectiveDateOnly,
+      cycleId
+    );
 
     memberStatements.push(
-      context.env.DB.prepare(
-        `INSERT INTO deposit_transactions (
-           id, member_deposit_id, amount, transaction_type,
-           transaction_date, payment_method, reference_no,
-           description, notes, created_by, created_at
-         ) VALUES (?, ?, ?, 'withdrawal', ?, 'transfer', ?, ?, ?, ?, ?)`
-      ).bind(
-        txId,
-        m.memberDepositId,
-        eligibleAmt,
-        effectiveDateOnly,
-        refNo,
-        desc,
-        'Pencairan Massal Simpanan Lebaran',
-        validApproverId,
-        effectiveTimestamp
-      ),
-      context.env.DB.prepare(
-        `UPDATE member_deposits
-         SET balance = MAX(
-               0,
-               COALESCE(
-                 (
-                   SELECT SUM(
-                     CASE
-                       WHEN transaction_type = 'deposit' THEN amount
-                       WHEN transaction_type = 'withdrawal' THEN -amount
-                       ELSE 0
-                     END
-                   )
-                   FROM deposit_transactions
-                   WHERE member_deposit_id = member_deposits.id
-                 ),
-                 0
-               )
-             ),
-             updated_at = ?
-         WHERE id = ?`
-      ).bind(nowIso, m.memberDepositId),
+      buildUpdateMemberDepositEngineStmt(context.env.DB, nextState, nowIso),
       context.env.DB.prepare(
         `INSERT INTO lebaran_disbursement_items (
            id, cycle_id, member_id, nrp, member_name, bank_account, amount_disbursed, created_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        itemId,
+        crypto.randomUUID(),
         cycleId,
-        m.memberId,
-        m.nrp || null,
-        m.nama || null,
-        m.bankAccount || null,
-        eligibleAmt,
+        acc.member_id,
+        acc.nrp || null,
+        acc.nama || null,
+        acc.bank_account_number || null,
+        payoutAmount,
         effectiveTimestamp
       )
     );
 
     actualDisbursedCount += 1;
-    actualDisbursedTotal += eligibleAmt;
+    actualDisbursedTotal += payoutAmount;
   }
 
   // Bersihkan item/cash_flow lama milik cycleId sebelum menyisipkan batch baru
@@ -255,34 +229,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (dirtyStmt) {
     finalStatements.push(dirtyStmt);
   }
+  if (actualDisbursedCount > 0) {
+    finalStatements.push(buildBumpMemberDepositsSyncStmt(context.env.DB));
+  }
 
   await executeChunkedBatch(context.env.DB, finalStatements, 40);
 
   if (actualDisbursedCount > 0) {
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
-
-  await writeAuditLog(context.env.DB, {
-    userId: actor.id,
-    userEmail: actor.email,
-    performerName: actor.full_name,
-    tableName: 'lebaran_disbursement_cycles',
-    recordId: cycleId,
-    entityName: 'lebaran_disbursement_cycles',
-    entityId: cycleId,
-    action: 'EXECUTE',
-    newData: {
-      cycle_id: cycleId,
-      cycle_name: cycle.cycle_name,
-      disbursement_date: effectiveDateOnly,
-      cut_off_date: effectiveTimestamp,
-      total_members: actualDisbursedCount,
-      total_amount: actualDisbursedTotal,
-      approved_by: validApproverId,
-      status: 'COMPLETED',
-    },
-    notes: `Eksekusi massal pencairan simpanan lebaran: ${cycle.cycle_name} (${actualDisbursedCount} anggota, total Rp ${actualDisbursedTotal})`,
-  });
 
   return jsonResponse(
     {

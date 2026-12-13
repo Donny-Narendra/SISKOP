@@ -1,4 +1,8 @@
-import { requireAdmin, writeAuditLog } from '../../../lib/audit';
+import {
+  rebuildDepositSummaries,
+  type DepositEngineState,
+} from '../../../../src/shared/engines/depositSummaryEngine';
+import { requireAdmin } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import {
   executeChunkedBatch,
@@ -6,48 +10,42 @@ import {
   toIntRupiah,
 } from '../../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import {
+  buildBumpMemberDepositsSyncStmt,
+  buildUpdateMemberDepositEngineStmt,
+} from '../../../lib/depositEngineD1';
 import { buildMarkAllFiscalMonthsDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../../lib/types';
 import {
+  applySafeCancelLebaranPayout,
   buildEffectiveDisbursementTimestamp,
-  isLebaranDepositType,
+  fetchEligibleLebaranEngineAccounts,
+  formatCycleRow,
+  hydrateLebaranEngineState,
   normalizeCutOffDateOnly,
-  resolveValidUserId,
+  resolveCycleEffectiveDate,
   type LebaranDisbursementCycleRow,
+  type LebaranDisbursementItemRow,
+  type LebaranEngineAccountRow,
 } from '../lebaran-cycles';
 
-interface ReplayMemberDepositRow {
-  member_deposit_id: string;
-  member_id: string;
-  deposit_type_code: string;
-  deposit_type_name: string;
-  nrp: string;
-  nama: string;
-  bank_account_number: string | null;
-  joined_at: string | null;
-  member_created_at: string | null;
-}
-
-interface ReplayTxRow {
-  id: string;
-  member_deposit_id: string;
-  amount: number;
-  transaction_type: string;
-  transaction_date: string | null;
-  created_at: string | null;
-}
-
-interface InMemoryTxEntry {
-  amount: number;
-  transaction_type: string;
-  dateStr: string;
+function resolveReplayPayoutRef(
+  cycleId: string,
+  bucketRefs: string[] | undefined
+): string {
+  const refs = Array.isArray(bucketRefs) ? bucketRefs : [];
+  if (refs.includes(cycleId)) return cycleId;
+  for (let i = refs.length - 1; i >= 0; i -= 1) {
+    if (refs[i].startsWith('LBR-')) return refs[i];
+  }
+  return cycleId;
 }
 
 /**
  * POST /api/deposits/lebaran-cycles/replay
- * Porting logika replay_lebaran_disbursement_cycles ke Cloudflare D1:
- * membersihkan penarikan lebaran hasil pencairan/replay sebelumnya,
- * memutar ulang seluruh siklus secara kronologis (ASC), dan menyinkronkan saldo akhir member_deposits.
+ * Memutar ulang timeline pencairan simpanan lebaran secara kronologis (ASC) berbasis
+ * Engine 2 (`member_deposits.monthly_summary_json` & `lebaran_disbursement_cycles`)
+ * tanpa menyentuh `deposit_transactions` maupun `audit_logs`.
  */
 export const onRequestPost: AppPagesFunction = async (context) => {
   if (!context.data.user) {
@@ -56,125 +54,109 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const denied = requireAdmin(context);
   if (denied) return denied;
 
-  const actor = context.data.user;
-  const validActorId = (await resolveValidUserId(context.env.DB, actor.id)) ?? actor.id;
   const nowIso = new Date().toISOString();
 
-  // 1. Bersihkan seluruh transaksi penarikan simpanan lebaran hasil pencairan/replay sebelumnya & item penerima
-  await context.env.DB.batch([
-    context.env.DB.prepare(
-      `DELETE FROM deposit_transactions
-       WHERE transaction_type = 'withdrawal'
-         AND (
-           LOWER(COALESCE(description, '')) LIKE '%pencairan%simpanan lebaran%'
-           OR LOWER(COALESCE(description, '')) LIKE '%pencairan massal simpanan lebaran%'
-           OR LOWER(COALESCE(notes, '')) LIKE '%pencairan%simpanan lebaran%'
-           OR UPPER(COALESCE(reference_no, '')) LIKE 'KW-THR-%'
-         )`
-    ),
-    context.env.DB.prepare('DELETE FROM lebaran_disbursement_items'),
-  ]);
-
-  // 2. Muat seluruh siklus, rekening simpanan lebaran, dan mutasi tersisa
-  const [cyclesRes, activeMdsRes, remainingTxsRes] = await Promise.all([
+  // 1. Muat seluruh siklus, rekening simpanan lebaran (Engine 2), dan item pencairan sebelumnya
+  const [cyclesRes, activeMds, existingItemsRes] = await Promise.all([
     context.env.DB.prepare(
       `SELECT *
        FROM lebaran_disbursement_cycles
+       WHERE UPPER(COALESCE(status, 'DRAFT')) != 'REJECTED'
        ORDER BY COALESCE(NULLIF(disbursement_date, ''), cut_off_date, created_at) ASC`
-    ).all<LebaranDisbursementCycleRow>(),
+    ).all<Record<string, unknown>>(),
+    fetchEligibleLebaranEngineAccounts(context.env.DB, {
+      requirePositiveBalance: false,
+      requireActiveMember: false,
+    }),
     context.env.DB.prepare(
-      `SELECT
-         md.id AS member_deposit_id,
-         md.member_id,
-         dt.code AS deposit_type_code,
-         dt.name AS deposit_type_name,
-         a.nrp,
-         a.nama,
-         a.bank_account_number,
-         a.joined_at,
-         a.created_at AS member_created_at
-       FROM member_deposits md
-       JOIN deposit_types dt ON dt.id = md.deposit_type_id
-       JOIN anggota a ON a.id = md.member_id
-       WHERE (
-         UPPER(dt.code) LIKE '%LEBARAN%'
-         OR UPPER(dt.code) IN ('SL', 'THR')
-         OR LOWER(dt.name) LIKE '%lebaran%'
-         OR LOWER(dt.name) LIKE '%hari raya%'
-       )
-       ORDER BY a.nama ASC`
-    ).all<ReplayMemberDepositRow>(),
-    context.env.DB.prepare(
-      `SELECT
-         tx.id,
-         tx.member_deposit_id,
-         tx.amount,
-         tx.transaction_type,
-         tx.transaction_date,
-         tx.created_at
-       FROM deposit_transactions tx
-       JOIN member_deposits md ON md.id = tx.member_deposit_id
-       JOIN deposit_types dt ON dt.id = md.deposit_type_id
-       WHERE (
-         UPPER(dt.code) LIKE '%LEBARAN%'
-         OR UPPER(dt.code) IN ('SL', 'THR')
-         OR LOWER(dt.name) LIKE '%lebaran%'
-         OR LOWER(dt.name) LIKE '%hari raya%'
-       )`
-    ).all<ReplayTxRow>(),
+      `SELECT id, cycle_id, member_id, nrp, member_name, bank_account, amount_disbursed, created_at
+       FROM lebaran_disbursement_items`
+    ).all<LebaranDisbursementItemRow>(),
   ]);
 
-  const activeMds = (activeMdsRes.results ?? []).filter((md) =>
-    isLebaranDepositType(md.deposit_type_code, md.deposit_type_name)
-  );
-
-  const txsByMd = new Map<string, InMemoryTxEntry[]>();
-  for (const tx of remainingTxsRes.results ?? []) {
-    const list = txsByMd.get(tx.member_deposit_id) || [];
-    const dateStr =
-      normalizeCutOffDateOnly(tx.transaction_date) ||
-      normalizeCutOffDateOnly(tx.created_at) ||
-      '';
-    list.push({
-      amount: toIntRupiah(tx.amount, 0),
-      transaction_type: tx.transaction_type,
-      dateStr,
+  const sortedCycles: LebaranDisbursementCycleRow[] = (cyclesRes.results ?? [])
+    .map(formatCycleRow)
+    .filter((c) => c.status !== 'REJECTED')
+    .sort((a, b) => {
+      const dateA = resolveCycleEffectiveDate(a) || '';
+      const dateB = resolveCycleEffectiveDate(b) || '';
+      return dateA.localeCompare(dateB);
     });
-    txsByMd.set(tx.member_deposit_id, list);
+
+  const cycleById = new Map<string, LebaranDisbursementCycleRow>();
+  for (const cycle of sortedCycles) {
+    cycleById.set(cycle.id, cycle);
   }
 
-  const sortedCycles = [...(cyclesRes.results ?? [])].sort((a, b) => {
-    const dateA =
-      normalizeCutOffDateOnly(a.disbursement_date) ||
-      normalizeCutOffDateOnly(a.cut_off_date) ||
-      normalizeCutOffDateOnly(a.created_at) ||
-      '';
-    const dateB =
-      normalizeCutOffDateOnly(b.disbursement_date) ||
-      normalizeCutOffDateOnly(b.cut_off_date) ||
-      normalizeCutOffDateOnly(b.created_at) ||
-      '';
-    return dateA.localeCompare(dateB);
-  });
+  // 2. Bersihkan item penerima lama untuk direkonstruksi secara berantai
+  await context.env.DB.prepare('DELETE FROM lebaran_disbursement_items').run();
+
+  const stateByAccountId = new Map<string, DepositEngineState>();
+  const accountByMemberId = new Map<string, LebaranEngineAccountRow>();
+  const skipAccountIds = new Set<string>();
+
+  for (const md of activeMds) {
+    const state = hydrateLebaranEngineState(md);
+    if (Object.keys(state.monthly_summary).length === 0 && toIntRupiah(md.balance, 0) > 0) {
+      // Jaga rekening lama yang JSON-nya belum ter-backfill agar tidak tertimpa Rp 0
+      skipAccountIds.add(md.member_deposit_id);
+    }
+    stateByAccountId.set(md.member_deposit_id, state);
+    if (!accountByMemberId.has(md.member_id)) {
+      accountByMemberId.set(md.member_id, md);
+    }
+  }
+
+  // 3. Pulihkan sementara pencairan siklus lama pada state in-memory
+  for (const item of existingItemsRes.results ?? []) {
+    const cycle = cycleById.get(item.cycle_id);
+    const md = accountByMemberId.get(item.member_id);
+    if (!cycle || !md || skipAccountIds.has(md.member_deposit_id)) continue;
+
+    const amountDisbursed = toIntRupiah(item.amount_disbursed, 0);
+    if (amountDisbursed <= 0) continue;
+
+    const currentState = stateByAccountId.get(md.member_deposit_id);
+    if (!currentState) continue;
+
+    const cycleDateStr =
+      resolveCycleEffectiveDate(cycle) ||
+      normalizeCutOffDateOnly(item.created_at) ||
+      getTodayJakartaIso();
+    const cyclePeriodKey = cycleDateStr.slice(0, 7);
+    const bucket = currentState.monthly_summary[cyclePeriodKey];
+    if (!bucket || bucket.out < amountDisbursed) continue;
+
+    const payoutRef = resolveReplayPayoutRef(cycle.id, bucket.refs);
+    try {
+      const restored = applySafeCancelLebaranPayout(
+        currentState,
+        cyclePeriodKey,
+        amountDisbursed,
+        payoutRef
+      );
+      stateByAccountId.set(md.member_deposit_id, restored);
+    } catch {
+      // Abaikan item historis yang tidak terikat ke bucket Engine 2
+    }
+  }
 
   const statements: D1PreparedStatement[] = [];
   let totalRecipientsAll = 0;
   let totalAmountAll = 0;
 
-  // 3. Replay berantai dari tanggal tertua ASC
+  // 4. Replay berantai dari tanggal tertua ASC berbasis monthly_summary_json
   for (const cycle of sortedCycles) {
-    const cycleDateStr =
-      normalizeCutOffDateOnly(cycle.disbursement_date) ||
-      normalizeCutOffDateOnly(cycle.cut_off_date) ||
-      normalizeCutOffDateOnly(cycle.created_at) ||
-      getTodayJakartaIso();
-    const yearStr = cycleDateStr.slice(0, 4);
+    const cycleDateStr = resolveCycleEffectiveDate(cycle) || getTodayJakartaIso();
+    const cyclePeriodKey = cycleDateStr.slice(0, 7);
     const cycleTimestamp = buildEffectiveDisbursementTimestamp(cycleDateStr);
 
     let cycleMembersCount = 0;
     let cycleTotalAmount = 0;
 
     for (const md of activeMds) {
+      if (skipAccountIds.has(md.member_deposit_id)) continue;
+
       const joinDateStr =
         normalizeCutOffDateOnly(md.joined_at) ||
         normalizeCutOffDateOnly(md.member_created_at) ||
@@ -183,66 +165,60 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         continue;
       }
 
-      const mdTxs = txsByMd.get(md.member_deposit_id) || [];
-      let saldo = 0;
-      for (const tx of mdTxs) {
-        if (tx.dateStr && tx.dateStr <= cycleDateStr) {
-          if (tx.transaction_type === 'deposit') {
-            saldo += tx.amount;
-          } else if (tx.transaction_type === 'withdrawal') {
-            saldo -= tx.amount;
-          }
+      const state = stateByAccountId.get(md.member_deposit_id);
+      if (!state) continue;
+
+      let availableAtPeriod = 0;
+      for (const [ym, bucket] of Object.entries(state.monthly_summary)) {
+        if (ym <= cyclePeriodKey) {
+          availableAtPeriod += toIntRupiah(bucket.in, 0) - toIntRupiah(bucket.out, 0);
         }
       }
 
-      if (saldo > 0) {
-        const refNo = `KW-THR-${yearStr}-${(md.nrp || 'ANGGOTA').trim() || 'ANGGOTA'}`;
-        const desc = `Pencairan Massal Simpanan Lebaran - ${cycle.cycle_name}`;
+      if (availableAtPeriod <= 0) continue;
 
-        mdTxs.push({
-          amount: saldo,
-          transaction_type: 'withdrawal',
-          dateStr: cycleDateStr,
-        });
-        txsByMd.set(md.member_deposit_id, mdTxs);
+      const existingBucket = state.monthly_summary[cyclePeriodKey] ?? {
+        in: 0,
+        out: 0,
+        end_bal: 0,
+        paid: false,
+        refs: [],
+      };
+      const nextRefs = existingBucket.refs ? [...existingBucket.refs, cycle.id] : [cycle.id];
+      const nextState = rebuildDepositSummaries({
+        ...state,
+        monthly_summary: {
+          ...state.monthly_summary,
+          [cyclePeriodKey]: {
+            in: existingBucket.in,
+            out: existingBucket.out + availableAtPeriod,
+            end_bal: 0,
+            paid: existingBucket.paid,
+            refs: nextRefs,
+          },
+        },
+      });
+      stateByAccountId.set(md.member_deposit_id, nextState);
 
-        statements.push(
-          context.env.DB.prepare(
-            `INSERT INTO deposit_transactions (
-               id, member_deposit_id, amount, transaction_type,
-               transaction_date, payment_method, reference_no,
-               description, notes, created_by, created_at
-             ) VALUES (?, ?, ?, 'withdrawal', ?, 'transfer', ?, ?, ?, ?, ?)`
-          ).bind(
-            crypto.randomUUID(),
-            md.member_deposit_id,
-            saldo,
-            cycleDateStr,
-            refNo,
-            desc,
-            'Pencairan Simpanan Lebaran (Replay Timeline)',
-            validActorId,
-            cycleTimestamp
-          ),
-          context.env.DB.prepare(
-            `INSERT INTO lebaran_disbursement_items (
-               id, cycle_id, member_id, nrp, member_name, bank_account, amount_disbursed, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            crypto.randomUUID(),
-            cycle.id,
-            md.member_id,
-            md.nrp || null,
-            md.nama || null,
-            md.bank_account_number || null,
-            saldo,
-            cycleTimestamp
-          )
-        );
+      statements.push(
+        context.env.DB.prepare(
+          `INSERT INTO lebaran_disbursement_items (
+             id, cycle_id, member_id, nrp, member_name, bank_account, amount_disbursed, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          cycle.id,
+          md.member_id,
+          md.nrp || null,
+          md.nama || null,
+          md.bank_account_number || null,
+          availableAtPeriod,
+          cycleTimestamp
+        )
+      );
 
-        cycleMembersCount += 1;
-        cycleTotalAmount += saldo;
-      }
+      cycleMembersCount += 1;
+      cycleTotalAmount += availableAtPeriod;
     }
 
     statements.push(
@@ -260,52 +236,22 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     totalAmountAll += cycleTotalAmount;
   }
 
-  // 4. Sinkronkan ulang saldo akhir seluruh rekening Simpanan Lebaran di member_deposits
+  // 5. Sinkronkan ulang saldo & JSON seluruh rekening Simpanan Lebaran (dirty-checked)
   for (const md of activeMds) {
-    const mdTxs = txsByMd.get(md.member_deposit_id) || [];
-    let finalBalance = 0;
-    for (const tx of mdTxs) {
-      if (tx.transaction_type === 'deposit') {
-        finalBalance += tx.amount;
-      } else if (tx.transaction_type === 'withdrawal') {
-        finalBalance -= tx.amount;
-      }
-    }
-    const safeBalance = Math.max(0, finalBalance);
-
-    statements.push(
-      context.env.DB.prepare(
-        'UPDATE member_deposits SET balance = ?, updated_at = ? WHERE id = ?'
-      ).bind(safeBalance, nowIso, md.member_deposit_id)
-    );
+    if (skipAccountIds.has(md.member_deposit_id)) continue;
+    const state = stateByAccountId.get(md.member_deposit_id);
+    if (!state) continue;
+    const finalState = rebuildDepositSummaries(state);
+    statements.push(buildUpdateMemberDepositEngineStmt(context.env.DB, finalState, nowIso));
   }
 
-  const dirtyStmt = buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso);
-  if (statements.length > 0) {
-    statements.push(dirtyStmt);
-    await executeChunkedBatch(context.env.DB, statements, 40);
-  } else {
-    await dirtyStmt.run();
-  }
+  statements.push(
+    buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso),
+    buildBumpMemberDepositsSyncStmt(context.env.DB)
+  );
 
+  await executeChunkedBatch(context.env.DB, statements, 40);
   await safeRecalculateDashboardMetrics(context.env.DB);
-
-  await writeAuditLog(context.env.DB, {
-    userId: actor.id,
-    userEmail: actor.email,
-    performerName: actor.full_name,
-    tableName: 'lebaran_disbursement_cycles',
-    recordId: 'replay-all',
-    entityName: 'lebaran_disbursement_cycles',
-    entityId: 'replay-all',
-    action: 'REPLAY',
-    newData: {
-      totalCycles: sortedCycles.length,
-      totalRecipients: totalRecipientsAll,
-      totalAmount: totalAmountAll,
-    },
-    notes: `Replay timeline pencairan lebaran (${sortedCycles.length} siklus, ${totalRecipientsAll} penerima, Rp ${totalAmountAll})`,
-  });
 
   return jsonResponse(
     {

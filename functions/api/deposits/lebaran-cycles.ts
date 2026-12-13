@@ -1,11 +1,19 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import {
+  applyLebaranMassPayout,
+  cancelLebaranPayout,
+  parseDepositSummaryJson,
+  type DepositEngineState,
+} from '../../../src/shared/engines/depositSummaryEngine';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
   getTodayJakartaIso,
+  normalizeSatker,
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
+import { hydrateDepositEngineState } from '../../lib/depositEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 export type DisbursementCycleStatus = 'DRAFT' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
@@ -74,29 +82,38 @@ export interface LebaranSimulationSummary {
   members: LebaranSimulationMember[];
 }
 
-interface ActiveLebaranDepositRow {
+export interface LebaranEngineAccountRow {
   member_deposit_id: string;
   member_id: string;
   deposit_type_id: string;
   deposit_type_code: string;
   deposit_type_name: string;
+  dt_usage_mode: string | null;
+  balance: number;
+  total_in_all_time: number;
+  total_out_all_time: number;
+  last_paid_period: string | null;
+  custom_monthly_rate: number | null;
+  status: string | null;
+  is_terminated: number;
+  monthly_summary_json: string | null;
+  yearly_summary_json: string | null;
   nrp: string;
   nama: string;
+  satker: string | null;
   tanggal_lahir: string | null;
   bank_account_number: string | null;
   bank_name: string | null;
+  joined_at: string | null;
+  member_created_at: string | null;
 }
 
 interface DepositTxSimulationRow {
-  member_deposit_id: string;
   amount: number;
-  transaction_type: string;
   for_year: number | null;
   for_month: number | null;
-  transaction_date: string | null;
-  created_at: string | null;
-  description: string | null;
-  notes: string | null;
+  description?: string | null;
+  notes?: string | null;
 }
 
 interface ActiveLoanAggRow {
@@ -402,23 +419,7 @@ export function buildCutOffBreakdownSummary(
   return parts.join(' + ');
 }
 
-function sortDepositsChronologically(txs: DepositTxSimulationRow[]): DepositTxSimulationRow[] {
-  return [...txs].sort((a, b) => {
-    const yearA = Number(a.for_year || 0);
-    const yearB = Number(b.for_year || 0);
-    if (yearA !== yearB) return yearA - yearB;
-
-    const monthA = Number(a.for_month || 0);
-    const monthB = Number(b.for_month || 0);
-    if (monthA !== monthB) return monthA - monthB;
-
-    const dateA = String(a.transaction_date || a.created_at || '');
-    const dateB = String(b.transaction_date || b.created_at || '');
-    return dateA.localeCompare(dateB);
-  });
-}
-
-function formatCycleRow(row: Record<string, unknown>): LebaranDisbursementCycleRow {
+export function formatCycleRow(row: Record<string, unknown>): LebaranDisbursementCycleRow {
   return {
     id: String(row.id),
     cycle_name: String(row.cycle_name ?? ''),
@@ -450,9 +451,234 @@ export async function resolveValidUserId(
   return userRow ? userRow.id : null;
 }
 
+export function isEffectiveLebaranAccount(row: {
+  deposit_type_code?: string | null;
+  deposit_type_name?: string | null;
+  dt_usage_mode?: string | null;
+}): boolean {
+  const mode = String(row.dt_usage_mode ?? '')
+    .trim()
+    .toUpperCase();
+  if (mode === 'PENCAIRAN_MASSAL') return true;
+  if (mode === 'KHUSUS_BELANJA_POS') return false;
+  return isLebaranDepositType(row.deposit_type_code, row.deposit_type_name);
+}
+
+export function hydrateLebaranEngineState(row: LebaranEngineAccountRow): DepositEngineState {
+  return hydrateDepositEngineState({
+    id: row.member_deposit_id,
+    member_id: row.member_id,
+    deposit_type_id: row.deposit_type_id,
+    deposit_type_code: row.deposit_type_code,
+    dt_code: row.deposit_type_code,
+    dt_usage_mode: 'PENCAIRAN_MASSAL',
+    balance: row.balance,
+    total_in_all_time: row.total_in_all_time,
+    total_out_all_time: row.total_out_all_time,
+    last_paid_period: row.last_paid_period,
+    custom_monthly_rate: row.custom_monthly_rate,
+    status: row.status,
+    is_terminated: row.is_terminated,
+    monthly_summary_json: row.monthly_summary_json,
+    yearly_summary_json: row.yearly_summary_json,
+  });
+}
+
+export function applySafeLebaranMassPayout(
+  state: DepositEngineState,
+  periodKey: string,
+  payoutDate: string,
+  ref: string
+): {
+  nextState: DepositEngineState;
+  payoutAmount: number;
+  payoutDate: string;
+  ref: string;
+} {
+  const hadEmptySummary = Object.keys(state.monthly_summary).length === 0 && state.balance > 0;
+  const result = applyLebaranMassPayout(state, periodKey, payoutDate, ref);
+  if (!hadEmptySummary) {
+    return result;
+  }
+
+  const nextMonthly = { ...result.nextState.monthly_summary };
+  if (nextMonthly[periodKey]) {
+    nextMonthly[periodKey] = {
+      ...nextMonthly[periodKey],
+      end_bal: 0,
+    };
+  }
+  return {
+    ...result,
+    nextState: {
+      ...result.nextState,
+      balance: 0,
+      total_in_all_time: Math.max(state.total_in_all_time, state.balance),
+      total_out_all_time: state.total_out_all_time + result.payoutAmount,
+      monthly_summary: nextMonthly,
+    },
+  };
+}
+
+export function applySafeCancelLebaranPayout(
+  state: DepositEngineState,
+  periodKey: string,
+  payoutAmount: number,
+  ref: string
+): DepositEngineState {
+  const restored = cancelLebaranPayout(state, periodKey, payoutAmount, ref);
+  if (restored.total_in_all_time === 0 && state.total_in_all_time >= payoutAmount) {
+    return {
+      ...restored,
+      balance: state.balance + payoutAmount,
+      total_in_all_time: state.total_in_all_time,
+      total_out_all_time: Math.max(0, state.total_out_all_time - payoutAmount),
+    };
+  }
+  return restored;
+}
+
+export async function fetchEligibleLebaranEngineAccounts(
+  db: D1Database,
+  options?: {
+    satker?: string | null;
+    requirePositiveBalance?: boolean;
+    requireActiveMember?: boolean;
+  }
+): Promise<LebaranEngineAccountRow[]> {
+  const normalizedSatker = normalizeSatker(options?.satker);
+  const requirePositive = options?.requirePositiveBalance !== false;
+  const requireActiveMember = options?.requireActiveMember !== false;
+
+  const whereClauses: string[] = [
+    `(
+      UPPER(COALESCE(dt.usage_mode, '')) = 'PENCAIRAN_MASSAL'
+      OR UPPER(dt.code) LIKE '%LEBARAN%'
+      OR UPPER(dt.code) IN ('SL', 'SHR', 'THR')
+      OR LOWER(dt.name) LIKE '%lebaran%'
+      OR LOWER(dt.name) LIKE '%hari raya%'
+    )`,
+    'COALESCE(md.is_terminated, 0) = 0',
+    "UPPER(COALESCE(md.status, 'ACTIVE')) = 'ACTIVE'",
+  ];
+  const bindings: unknown[] = [];
+
+  if (requirePositive) {
+    whereClauses.push('md.balance > 0');
+  }
+  if (requireActiveMember) {
+    whereClauses.push(
+      "LOWER(COALESCE(a.status, '')) = 'aktif'",
+      "(a.membership_status IS NULL OR TRIM(a.membership_status) = '' OR UPPER(TRIM(a.membership_status)) = 'ACTIVE')"
+    );
+  }
+  if (normalizedSatker) {
+    whereClauses.push("UPPER(TRIM(COALESCE(a.satker, ''))) = ?");
+    bindings.push(normalizedSatker);
+  }
+
+  const sql = `SELECT
+       md.id AS member_deposit_id,
+       md.member_id,
+       md.deposit_type_id,
+       COALESCE(NULLIF(TRIM(md.deposit_type_code), ''), dt.code) AS deposit_type_code,
+       dt.name AS deposit_type_name,
+       dt.usage_mode AS dt_usage_mode,
+       md.balance,
+       md.total_in_all_time,
+       md.total_out_all_time,
+       md.last_paid_period,
+       md.custom_monthly_rate,
+       md.status,
+       md.is_terminated,
+       md.monthly_summary_json,
+       md.yearly_summary_json,
+       a.nrp,
+       a.nama,
+       a.satker,
+       a.tanggal_lahir,
+       a.bank_account_number,
+       a.bank_name,
+       a.joined_at,
+       a.created_at AS member_created_at
+     FROM member_deposits md
+     JOIN deposit_types dt ON dt.id = md.deposit_type_id
+     JOIN anggota a ON a.id = md.member_id
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY a.nama ASC`;
+
+  const res =
+    bindings.length > 0
+      ? await db.prepare(sql).bind(...bindings).all<LebaranEngineAccountRow>()
+      : await db.prepare(sql).all<LebaranEngineAccountRow>();
+
+  return (res.results ?? []).filter((row) => {
+    if (!isEffectiveLebaranAccount(row)) return false;
+    if (normalizedSatker && normalizeSatker(row.satker) !== normalizedSatker) return false;
+    return true;
+  });
+}
+
+function buildBreakdownFromMonthlySummary(
+  monthlySummaryRaw: unknown,
+  totalBalance: number
+): {
+  breakdownSummary: string;
+  depositHistorySummary: string;
+  depositHistorySegments: DepositHistorySegment[];
+} {
+  const summaryMap = parseDepositSummaryJson(monthlySummaryRaw);
+  const sortedKeys = Object.keys(summaryMap).sort();
+
+  let lastResetIdx = -1;
+  for (let i = 0; i < sortedKeys.length; i += 1) {
+    const b = summaryMap[sortedKeys[i]];
+    if (b && (b.end_bal <= 0 || b.out > 0)) {
+      lastResetIdx = i;
+    }
+  }
+
+  const candidateKeys = sortedKeys.slice(lastResetIdx + 1);
+  const positiveBuckets: DepositTxSimulationRow[] = [];
+  let sumIn = 0;
+
+  for (const key of candidateKeys) {
+    const b = summaryMap[key];
+    if (!b || b.in <= 0) continue;
+    const m = key.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+    positiveBuckets.push({
+      amount: b.in,
+      for_year: m ? Number(m[1]) : null,
+      for_month: m ? Number(m[2]) : null,
+      description: null,
+      notes: null,
+    });
+    sumIn += b.in;
+  }
+
+  if (positiveBuckets.length > 0 && sumIn === totalBalance) {
+    const amounts = positiveBuckets.map((b) => b.amount);
+    const breakdown = buildDepositBreakdownSummary(amounts, totalBalance);
+    const breakdownSummary = buildCutOffBreakdownSummary(positiveBuckets, totalBalance);
+    return {
+      breakdownSummary,
+      depositHistorySummary: breakdown.summaryText,
+      depositHistorySegments: breakdown.segments,
+    };
+  }
+
+  const fallback = buildDepositBreakdownSummary([], totalBalance);
+  return {
+    breakdownSummary: fallback.summaryText,
+    depositHistorySummary: fallback.summaryText,
+    depositHistorySegments: fallback.segments,
+  };
+}
+
 export async function computeLebaranSimulation(
   db: D1Database,
-  cutOffDate?: string
+  cutOffDate?: string,
+  satker?: string
 ): Promise<LebaranSimulationSummary> {
   const targetCutOffDate = cutOffDate ? normalizeCutOffDateOnly(cutOffDate) : null;
 
@@ -466,181 +692,27 @@ export async function computeLebaranSimulation(
     members: [],
   };
 
-  const [completedCyclesRes, activeDepositsRes, txRes] = await Promise.all([
-    db
-      .prepare("SELECT * FROM lebaran_disbursement_cycles WHERE status = 'COMPLETED'")
-      .all<Record<string, unknown>>(),
-    db
-      .prepare(
-        `SELECT
-           md.id AS member_deposit_id,
-           md.member_id,
-           md.deposit_type_id,
-           dt.code AS deposit_type_code,
-           dt.name AS deposit_type_name,
-           a.nrp,
-           a.nama,
-           a.tanggal_lahir,
-           a.bank_account_number,
-           a.bank_name
-         FROM member_deposits md
-         JOIN deposit_types dt ON dt.id = md.deposit_type_id
-         JOIN anggota a ON a.id = md.member_id
-         WHERE (
-           UPPER(dt.code) LIKE '%LEBARAN%'
-           OR UPPER(dt.code) IN ('SL', 'THR')
-           OR LOWER(dt.name) LIKE '%lebaran%'
-           OR LOWER(dt.name) LIKE '%hari raya%'
-         )
-         AND LOWER(COALESCE(a.status, '')) = 'aktif'
-         AND (
-           a.membership_status IS NULL
-           OR TRIM(a.membership_status) = ''
-           OR UPPER(TRIM(a.membership_status)) = 'ACTIVE'
-         )`
-      )
-      .all<ActiveLebaranDepositRow>(),
-    db
-      .prepare(
-        `SELECT
-           tx.member_deposit_id,
-           tx.amount,
-           tx.transaction_type,
-           tx.for_year,
-           tx.for_month,
-           tx.transaction_date,
-           tx.created_at,
-           tx.description,
-           tx.notes
-         FROM deposit_transactions tx
-         JOIN member_deposits md ON md.id = tx.member_deposit_id
-         JOIN deposit_types dt ON dt.id = md.deposit_type_id
-         JOIN anggota a ON a.id = md.member_id
-         WHERE (
-           UPPER(dt.code) LIKE '%LEBARAN%'
-           OR UPPER(dt.code) IN ('SL', 'THR')
-           OR LOWER(dt.name) LIKE '%lebaran%'
-           OR LOWER(dt.name) LIKE '%hari raya%'
-         )
-         AND LOWER(COALESCE(a.status, '')) = 'aktif'
-         AND (
-           a.membership_status IS NULL
-           OR TRIM(a.membership_status) = ''
-           OR UPPER(TRIM(a.membership_status)) = 'ACTIVE'
-         )`
-      )
-      .all<DepositTxSimulationRow>(),
-  ]);
+  const activeDeposits = await fetchEligibleLebaranEngineAccounts(db, {
+    satker,
+    requirePositiveBalance: true,
+    requireActiveMember: true,
+  });
 
-  const activeDeposits = (activeDepositsRes.results ?? []).filter((row) =>
-    isLebaranDepositType(row.deposit_type_code, row.deposit_type_name)
-  );
   if (activeDeposits.length === 0) {
     return emptySummary;
   }
 
-  const completedCycles = (completedCyclesRes.results ?? [])
-    .map(formatCycleRow)
-    .sort((a, b) =>
-      (resolveCycleEffectiveDate(b) || '').localeCompare(resolveCycleEffectiveDate(a) || '')
-    );
-  const lastCutOffDate = resolveCycleEffectiveDate(completedCycles[0] ?? null);
-  const cutOffDateOnly = lastCutOffDate ? String(lastCutOffDate).slice(0, 10) : null;
-
-  const mdBalanceMap = new Map<string, number>();
-  const mdEligibleRawMap = new Map<string, number>();
-  const mdActiveDepositsMap = new Map<string, DepositTxSimulationRow[]>();
-  const mdEligibleDepositsMap = new Map<string, DepositTxSimulationRow[]>();
-  const mdEligibleAfterLastCutOffMap = new Map<string, DepositTxSimulationRow[]>();
-
-  for (const tx of txRes.results ?? []) {
-    const current = mdBalanceMap.get(tx.member_deposit_id) || 0;
-    const amt = toIntRupiah(tx.amount, 0);
-    const isEligible = !targetCutOffDate || isTransactionEligibleForCutOff(tx, targetCutOffDate);
-
-    if (tx.transaction_type === 'deposit') {
-      mdBalanceMap.set(tx.member_deposit_id, current + amt);
-
-      if (isEligible) {
-        mdEligibleRawMap.set(
-          tx.member_deposit_id,
-          (mdEligibleRawMap.get(tx.member_deposit_id) || 0) + amt
-        );
-      }
-
-      if (amt > 0) {
-        const txDateRaw = tx.transaction_date || tx.created_at || null;
-        const isAfterCutOff =
-          !cutOffDateOnly ||
-          !txDateRaw ||
-          String(txDateRaw).slice(0, 10) > cutOffDateOnly;
-
-        if (isAfterCutOff && (!targetCutOffDate || isEligible)) {
-          const list = mdActiveDepositsMap.get(tx.member_deposit_id) || [];
-          list.push(tx);
-          mdActiveDepositsMap.set(tx.member_deposit_id, list);
-        }
-
-        if (isEligible) {
-          const eligList = mdEligibleDepositsMap.get(tx.member_deposit_id) || [];
-          eligList.push(tx);
-          mdEligibleDepositsMap.set(tx.member_deposit_id, eligList);
-
-          if (isAfterCutOff) {
-            const afterList = mdEligibleAfterLastCutOffMap.get(tx.member_deposit_id) || [];
-            afterList.push(tx);
-            mdEligibleAfterLastCutOffMap.set(tx.member_deposit_id, afterList);
-          }
-        }
-      }
-    } else if (tx.transaction_type === 'withdrawal') {
-      mdBalanceMap.set(tx.member_deposit_id, current - amt);
-
-      if (isEligible) {
-        mdEligibleRawMap.set(
-          tx.member_deposit_id,
-          (mdEligibleRawMap.get(tx.member_deposit_id) || 0) - amt
-        );
-      }
-    }
-  }
-
-  const mdDepositAmountsMap = new Map<string, number[]>();
-  for (const [mdId, depositTxs] of mdActiveDepositsMap.entries()) {
-    const sorted = sortDepositsChronologically(depositTxs);
-    mdDepositAmountsMap.set(
-      mdId,
-      sorted.map((t) => toIntRupiah(t.amount, 0))
-    );
-  }
-
-  const memberBalances: Array<{
-    deposit: ActiveLebaranDepositRow;
-    currentTotalBalance: number;
-    eligibleAmount: number;
-    remainingAfterDisbursement: number;
-  }> = [];
-
-  for (const dep of activeDeposits) {
-    const rawCurrentBalance = mdBalanceMap.get(dep.member_deposit_id) || 0;
-    const rawEligible = targetCutOffDate
-      ? mdEligibleRawMap.get(dep.member_deposit_id) || 0
-      : rawCurrentBalance;
-    const eligibleAmount = targetCutOffDate
-      ? Math.max(0, Math.min(rawCurrentBalance, rawEligible))
-      : Math.max(0, rawCurrentBalance);
-
-    if (eligibleAmount > 0) {
-      const currentTotalBalance = Math.max(0, rawCurrentBalance);
-      const remainingAfterDisbursement = Math.max(0, currentTotalBalance - eligibleAmount);
-      memberBalances.push({
+  const memberBalances = activeDeposits
+    .map((dep) => {
+      const eligibleAmount = Math.max(0, toIntRupiah(dep.balance, 0));
+      return {
         deposit: dep,
-        currentTotalBalance,
+        currentTotalBalance: eligibleAmount,
         eligibleAmount,
-        remainingAfterDisbursement,
-      });
-    }
-  }
+        remainingAfterDisbursement: 0,
+      };
+    })
+    .filter((mb) => mb.eligibleAmount > 0);
 
   if (memberBalances.length === 0) {
     return emptySummary;
@@ -719,35 +791,7 @@ export async function computeLebaranSimulation(
   const members: LebaranSimulationMember[] = memberBalances.map((mb) => {
     const dep = mb.deposit;
     const loanInfo = loanMap.get(dep.member_id) || { hasActiveLoan: false, remaining: 0 };
-    const allEligibleTxs = sortDepositsChronologically(
-      mdEligibleDepositsMap.get(dep.member_deposit_id) || []
-    );
-    const afterLastEligibleTxs = sortDepositsChronologically(
-      mdEligibleAfterLastCutOffMap.get(dep.member_deposit_id) || []
-    );
-    const afterLastSum = afterLastEligibleTxs.reduce(
-      (sum, tx) => sum + toIntRupiah(tx.amount, 0),
-      0
-    );
-
-    const selectedForBreakdown =
-      targetCutOffDate &&
-      cutOffDateOnly &&
-      cutOffDateOnly < targetCutOffDate &&
-      afterLastEligibleTxs.length > 0 &&
-      Math.round(afterLastSum) === Math.round(mb.eligibleAmount)
-        ? afterLastEligibleTxs
-        : allEligibleTxs;
-
-    const depositAmounts = targetCutOffDate
-      ? selectedForBreakdown.map((tx) => toIntRupiah(tx.amount, 0))
-      : mdDepositAmountsMap.get(dep.member_deposit_id) || [];
-
-    const breakdown = buildDepositBreakdownSummary(depositAmounts, mb.eligibleAmount);
-    const breakdownSummary = buildCutOffBreakdownSummary(
-      selectedForBreakdown,
-      mb.eligibleAmount
-    );
+    const breakdown = buildBreakdownFromMonthlySummary(dep.monthly_summary_json, mb.eligibleAmount);
 
     return {
       memberId: dep.member_id,
@@ -760,12 +804,12 @@ export async function computeLebaranSimulation(
       saldoLebaran: mb.eligibleAmount,
       currentTotalBalance: mb.currentTotalBalance,
       eligibleAmount: mb.eligibleAmount,
-      remainingAfterDisbursement: mb.remainingAfterDisbursement,
-      breakdownSummary,
+      remainingAfterDisbursement: 0,
+      breakdownSummary: breakdown.breakdownSummary,
       hasActiveLoan: loanInfo.hasActiveLoan,
       activeLoanRemaining: loanInfo.remaining,
-      depositHistorySummary: breakdown.summaryText,
-      depositHistorySegments: breakdown.segments,
+      depositHistorySummary: breakdown.depositHistorySummary,
+      depositHistorySegments: breakdown.depositHistorySegments,
     };
   });
 
@@ -774,10 +818,6 @@ export async function computeLebaranSimulation(
   const totalMembers = members.length;
   const totalAmount = members.reduce((sum, m) => sum + m.eligibleAmount, 0);
   const totalCurrentBalance = members.reduce((sum, m) => sum + m.currentTotalBalance, 0);
-  const totalRemainingAfterDisbursement = members.reduce(
-    (sum, m) => sum + m.remainingAfterDisbursement,
-    0
-  );
   const averageAmount = totalMembers > 0 ? Math.round(totalAmount / totalMembers) : 0;
 
   return {
@@ -786,7 +826,7 @@ export async function computeLebaranSimulation(
     averageAmount,
     cutOffDate: targetCutOffDate,
     totalCurrentBalance,
-    totalRemainingAfterDisbursement,
+    totalRemainingAfterDisbursement: 0,
     members,
   };
 }
@@ -851,7 +891,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   if (action === 'simulation') {
     const cutOffDate = (url.searchParams.get('cut_off_date') || '').trim() || undefined;
-    const simulation = await computeLebaranSimulation(env.DB, cutOffDate);
+    const satker = (url.searchParams.get('satker') || '').trim() || undefined;
+    const simulation = await computeLebaranSimulation(env.DB, cutOffDate, satker);
     return jsonResponse({ simulation, ...simulation }, 200);
   }
 
@@ -962,19 +1003,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const cycle = createdRow ? formatCycleRow(createdRow) : null;
 
-    await writeAuditLog(context.env.DB, {
-      userId: actor.id,
-      userEmail: actor.email,
-      performerName: actor.full_name,
-      tableName: 'lebaran_disbursement_cycles',
-      recordId: id,
-      entityName: 'lebaran_disbursement_cycles',
-      entityId: id,
-      action: 'CREATE_DRAFT',
-      newData: cycle,
-      notes: `Pembuatan draf siklus pencairan lebaran ${cycleName} (${dateOnly})`,
-    });
-
     return jsonResponse({ success: true, cycle }, 201);
   }
 
@@ -1054,18 +1082,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       if (statements.length > 0) {
         await executeChunkedBatch(context.env.DB, statements, 40);
-        await writeAuditLog(context.env.DB, {
-          userId: actor.id,
-          userEmail: actor.email,
-          performerName: actor.full_name,
-          tableName: 'lebaran_disbursement_cycles',
-          recordId: insertedCycles[0]?.id ?? 'bulk-historical',
-          entityName: 'lebaran_disbursement_cycles',
-          entityId: insertedCycles[0]?.id ?? 'bulk-historical',
-          action: 'ADD_HISTORICAL_BULK',
-          newData: { added: insertedCycles.length, dates: insertedCycles.map((c) => c.disbursement_date) },
-          notes: `Penambahan ${insertedCycles.length} tanggal pencairan lebaran historis`,
-        });
       }
 
       if (insertedCycles.length === 0 && duplicateCount > 0 && duplicateCount === uniqueDates.length) {
@@ -1134,19 +1150,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       .bind(id)
       .first<Record<string, unknown>>();
     const cycle = createdRow ? formatCycleRow(createdRow) : null;
-
-    await writeAuditLog(context.env.DB, {
-      userId: actor.id,
-      userEmail: actor.email,
-      performerName: actor.full_name,
-      tableName: 'lebaran_disbursement_cycles',
-      recordId: id,
-      entityName: 'lebaran_disbursement_cycles',
-      entityId: id,
-      action: 'ADD_HISTORICAL',
-      newData: cycle,
-      notes: `Penambahan tanggal pencairan historis ${cleanDate}`,
-    });
 
     return jsonResponse({ success: true, cycle }, 201);
   }
@@ -1239,19 +1242,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     await context.env.DB.batch(statements);
 
-    await writeAuditLog(context.env.DB, {
-      userId: actor.id,
-      userEmail: actor.email,
-      performerName: actor.full_name,
-      tableName: 'lebaran_disbursement_items',
-      recordId: itemId,
-      entityName: 'lebaran_disbursement_cycles',
-      entityId: cycleId,
-      action: 'RECORD_MANUAL',
-      newData: { cycleId, itemId, memberId, memberName, amount, transactionDate: dateStr },
-      notes: `Sinkronisasi pencairan manual simpanan lebaran ${memberName || memberId} (${dateStr})`,
-    });
-
     return jsonResponse({ success: true, cycleId, itemId }, 200);
   }
 
@@ -1326,20 +1316,6 @@ async function handleRejectCycle(
     .first<Record<string, unknown>>();
   const cycle = updatedRow ? formatCycleRow(updatedRow) : null;
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user.id,
-    userEmail: context.data.user.email,
-    performerName: context.data.user.full_name,
-    tableName: 'lebaran_disbursement_cycles',
-    recordId: id,
-    entityName: 'lebaran_disbursement_cycles',
-    entityId: id,
-    action: 'REJECT',
-    oldData: existingCycle,
-    newData: cycle,
-    notes: rawNotes || `Pembatalan draf siklus pencairan ${existingCycle.cycle_name}`,
-  });
-
   return jsonResponse({ success: true, cycle }, 200);
 }
 
@@ -1377,25 +1353,10 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Siklus pencairan lebaran tidak ditemukan.' }, 404);
   }
 
-  const existingCycle = formatCycleRow(existing);
-
   await context.env.DB.batch([
     context.env.DB.prepare('DELETE FROM lebaran_disbursement_items WHERE cycle_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM lebaran_disbursement_cycles WHERE id = ?').bind(id),
   ]);
-
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user.id,
-    userEmail: context.data.user.email,
-    performerName: context.data.user.full_name,
-    tableName: 'lebaran_disbursement_cycles',
-    recordId: id,
-    entityName: 'lebaran_disbursement_cycles',
-    entityId: id,
-    action: 'DELETE',
-    oldData: existingCycle,
-    notes: `Penghapusan siklus pencairan lebaran ${existingCycle.cycle_name} (${existingCycle.disbursement_date})`,
-  });
 
   return jsonResponse({ success: true, deletedId: id }, 200);
 };
