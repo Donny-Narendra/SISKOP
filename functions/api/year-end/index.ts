@@ -1,4 +1,9 @@
+import {
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
+} from '../../../src/shared/engines/depositSummaryEngine';
 import { applyFlexibleCreditInstallment } from '../../../src/shared/engines/flexibleCreditEngine';
+import { isValidPeriodKey } from '../../../src/shared/engines/loanScheduleEngine';
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
@@ -12,8 +17,13 @@ import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import {
   analyzeFlexibleCreditsForPeriod,
   buildMarkFiscalMonthDirtyStmt,
+  collectLoanMarginRealizationsForRange,
+  computeSingleLoanRemainingAsOf,
+  indexEngine1Loans,
   markFiscalMonthDirtySafe,
   pickEarliestDate,
+  type FiscalLoanQueryRow,
+  type FiscalRepaymentQueryRow,
   type FlexibleCreditSummaryQueryRow,
 } from '../../lib/fiscalMonthlySummary';
 import {
@@ -26,6 +36,9 @@ import type { AppPagesFunction, AuthUser } from '../../lib/types';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
+export type ExMemberUnclaimedShuMode = 'CASH_PAYOUT' | 'ACCRUED_PAYABLE';
+export type ExMemberShuPayoutMode = 'CASH_PAYOUT' | 'ACCRUED_PAYABLE' | 'OFFSET_TO_DEBT';
+export type ShuMemberStatus = 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
 export type PriorYearAdjustmentTarget = 'CASH_VAULT' | 'MEMBER_SAVINGS' | 'RESERVE_EQUITY';
 export type PriorYearAdjustmentDirection = 'INCREASE' | 'DECREASE';
 
@@ -56,6 +69,10 @@ export interface MemberShuPreviewRowD1 {
   nomor_referensi: string | null;
   satker: string | null;
   tanggal_lahir: string | null;
+  memberStatus?: ShuMemberStatus;
+  isExMember?: boolean;
+  settlementId?: string | null;
+  settlementDate?: string | null;
   totalSavingsContribution: number;
   totalTransactionContribution: number;
   jasaModalAmount: number;
@@ -64,8 +81,12 @@ export interface MemberShuPreviewRowD1 {
   payoutStatus?: string;
   remainingStoreCredit?: number;
   bonDeduction?: number;
+  activeSisaKliring?: number;
+  sisaKliringDeduction?: number;
+  remainingSisaKliringAfterShu?: number;
   netShuPayable?: number;
   remainingBonAfterShu?: number;
+  exMemberPayoutMode?: ExMemberShuPayoutMode;
 }
 
 export interface FiscalYearClosingRecordD1 {
@@ -111,6 +132,7 @@ export interface FiscalYearClosingRecordD1 {
   member_capital_pct: number;
   target_deposit_type_code: string | null;
   shu_distribution_basis: ShuDistributionBasis;
+  shu_accrued_payable: number;
 }
 
 export interface YearEndClosingPreviewD1 {
@@ -154,6 +176,12 @@ export interface YearEndClosingPreviewD1 {
   realizedCashShu: number;
   shuDistributionBasis: ShuDistributionBasis;
   distributableShuBase: number;
+  shuAccruedPayable: number;
+  totalSisaKliringOffset: number;
+  exMemberCount: number;
+  exMemberShuTotal: number;
+  prunedLoansCandidateCount: number;
+  prunedLoansCount?: number;
   memberSnapshotSource: {
     source: 'monthly_member_summaries' | 'live_recalculation';
     fiscalYear?: number;
@@ -257,8 +285,126 @@ function extractNrpFromClearanceDescription(description?: string | null): string
     /(?:—|–|-)\s*(?:\(lama\s*\d+\)\s*)?([A-Za-z0-9./-]*\d{3,}[A-Za-z0-9./-]*)\s*-\s+/i
   );
   if (structuredMatch?.[1]) return structuredMatch[1].trim();
-  const fallbackMatch = header.match(/\b(\d{6,})\b/);
+  const strippedRef = header.replace(/\bKLR-\d{6,8}-[A-Z0-9]+\b/gi, '');
+  const fallbackMatch = strippedRef.match(/\b(\d{6,})\b/);
   return fallbackMatch?.[1] ? fallbackMatch[1].trim() : null;
+}
+
+function parseJsonObjectRecord(raw: unknown): Record<string, unknown> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== 'string') return {};
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseFrozenShuBasisSavingsTotal(rawJson: unknown): number {
+  const obj = parseJsonObjectRecord(rawJson);
+  if (obj.total !== undefined && obj.total !== null) {
+    return Math.max(0, toIntRupiah(obj.total, 0));
+  }
+  return Math.max(
+    0,
+    toIntRupiah(obj.pokok, 0) +
+      toIntRupiah(obj.wajib, 0) +
+      toIntRupiah(obj.belanja, 0) +
+      toIntRupiah(obj.lebaran, 0) +
+      toIntRupiah(obj.other, 0)
+  );
+}
+
+function parseFrozenShuBasisUsahaTotal(rawJson: unknown): number {
+  const obj = parseJsonObjectRecord(rawJson);
+  return Math.max(
+    0,
+    toIntRupiah(obj.ytd_shopping, 0) + toIntRupiah(obj.ytd_loan_margin, 0)
+  );
+}
+
+function normalizeExMemberUnclaimedShuMode(raw?: unknown): ExMemberUnclaimedShuMode {
+  return String(raw ?? '').trim().toUpperCase() === 'ACCRUED_PAYABLE'
+    ? 'ACCRUED_PAYABLE'
+    : 'CASH_PAYOUT';
+}
+
+function normalizeShuMemberStatus(raw?: unknown): ShuMemberStatus {
+  const upper = String(raw ?? '').trim().toUpperCase();
+  if (upper === 'RESIGNED_DEBT') return 'RESIGNED_DEBT';
+  if (upper === 'RESIGNED') return 'RESIGNED';
+  return 'ACTIVE';
+}
+
+function extractLoanApprovalYear(loan: {
+  disbursed_at?: string | null;
+  approved_at?: string | null;
+  transaction_date?: string | null;
+  created_at?: string | null;
+}): number | null {
+  const raw = String(
+    loan.disbursed_at || loan.approved_at || loan.transaction_date || loan.created_at || ''
+  )
+    .trim()
+    .slice(0, 4);
+  if (!/^\d{4}$/.test(raw)) return null;
+  const yr = Number(raw);
+  return Number.isInteger(yr) ? yr : null;
+}
+
+function countLoanPruningCandidates(
+  loans: Array<{
+    status?: string | null;
+    disbursed_at?: string | null;
+    approved_at?: string | null;
+    transaction_date?: string | null;
+    created_at?: string | null;
+    monthly_summary_json?: string | null;
+  }>,
+  maxYear: number
+): { candidateCount: number; candidateYears: number[] } {
+  const activeYearsSet = new Set<number>();
+  for (const loan of loans) {
+    const st = String(loan.status || '').trim().toLowerCase();
+    if (!['active', 'approved', 'berjalan', 'disbursed'].includes(st)) continue;
+    const yr = extractLoanApprovalYear(loan);
+    if (yr !== null) activeYearsSet.add(yr);
+    const altRaw = String(
+      loan.approved_at || loan.disbursed_at || loan.transaction_date || loan.created_at || ''
+    )
+      .trim()
+      .slice(0, 4);
+    if (/^\d{4}$/.test(altRaw)) {
+      const altYr = Number(altRaw);
+      if (Number.isInteger(altYr)) activeYearsSet.add(altYr);
+    }
+  }
+
+  let candidateCount = 0;
+  const candidateYearsSet = new Set<number>();
+  for (const loan of loans) {
+    const st = String(loan.status || '').trim().toLowerCase();
+    if (!['paid', 'paid_off', 'completed'].includes(st)) continue;
+    const yr = extractLoanApprovalYear(loan);
+    if (yr === null || yr > maxYear || activeYearsSet.has(yr)) continue;
+    const rawMonthly = String(loan.monthly_summary_json ?? '{}').trim();
+    if (!rawMonthly || rawMonthly === '{}') continue;
+    candidateCount += 1;
+    candidateYearsSet.add(yr);
+  }
+
+  return {
+    candidateCount,
+    candidateYears: Array.from(candidateYearsSet).sort((a, b) => a - b),
+  };
 }
 
 function deduplicateClearanceRows<
@@ -593,6 +739,7 @@ function mapClosingRecord(row: Record<string, unknown>): FiscalYearClosingRecord
       String(row.shu_distribution_basis || '').toUpperCase() === 'REALIZED_CASH'
         ? 'REALIZED_CASH'
         : 'ACCRUAL',
+    shu_accrued_payable: toIntRupiah(row.shu_accrued_payable, 0),
   };
 }
 
@@ -765,8 +912,13 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
 export async function computeYearEndPreviewD1(
   db: D1Database,
   fiscalYear: number,
-  overrides?: Partial<RatShuSettingsD1>
+  overrides?: Partial<RatShuSettingsD1> & {
+    exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
+  }
 ): Promise<YearEndClosingPreviewD1> {
+  const exMemberUnclaimedMode = normalizeExMemberUnclaimedShuMode(
+    overrides?.exMemberUnclaimedShuMode
+  );
   const existingClosingRow = await db
     .prepare("SELECT * FROM fiscal_year_closings WHERE fiscal_year = ? AND status = 'CLOSED' LIMIT 1")
     .bind(fiscalYear)
@@ -774,31 +926,119 @@ export async function computeYearEndPreviewD1(
 
   if (existingClosingRow) {
     const closing = mapClosingRecord(existingClosingRow);
-    const distRes = await db
-      .prepare(
-        `SELECT smd.*, a.nrp, a.nama, a.satker, a.nomor_referensi, a.tanggal_lahir
-         FROM shu_member_distributions smd
-         LEFT JOIN anggota a ON a.id = smd.member_id
-         WHERE smd.closing_id = ?`
-      )
-      .bind(closing.id)
-      .all<Record<string, unknown>>();
+    const [distRes, settlementsRes, loansMetaRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT smd.*, a.nrp, a.nama, a.satker, a.nomor_referensi, a.tanggal_lahir,
+                  a.membership_status
+           FROM shu_member_distributions smd
+           LEFT JOIN anggota a ON a.id = smd.member_id
+           WHERE smd.closing_id = ?`
+        )
+        .bind(closing.id)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT id, member_id, settlement_date, settlement_type, residual_credit_id,
+                  shu_eligible_year, shu_status, shu_closing_id,
+                  shu_distributed_amount, shu_compensated_amount, shu_payout_mode
+           FROM member_settlements
+           WHERE shu_closing_id = ? OR shu_eligible_year = ?`
+        )
+        .bind(closing.id, fiscalYear)
+        .all<{
+          id: string;
+          member_id: string;
+          settlement_date: string;
+          settlement_type: string | null;
+          residual_credit_id: string | null;
+          shu_eligible_year: number | null;
+          shu_status: string | null;
+          shu_closing_id: string | null;
+          shu_distributed_amount: number | null;
+          shu_compensated_amount: number | null;
+          shu_payout_mode: string | null;
+        }>(),
+      db
+        .prepare(
+          `SELECT status, disbursed_at, approved_at, transaction_date, created_at, monthly_summary_json
+           FROM loans`
+        )
+        .all<{
+          status: string | null;
+          disbursed_at: string | null;
+          approved_at: string | null;
+          transaction_date: string | null;
+          created_at: string | null;
+          monthly_summary_json: string | null;
+        }>(),
+    ]);
+
+    const settlementByMemberId = new Map<
+      string,
+      NonNullable<typeof settlementsRes.results>[number]
+    >();
+    for (const s of settlementsRes.results ?? []) {
+      const existing = settlementByMemberId.get(s.member_id);
+      if (!existing || s.shu_closing_id === closing.id) {
+        settlementByMemberId.set(s.member_id, s);
+      }
+    }
 
     const memberRows: MemberShuPreviewRowD1[] = (distRes.results ?? [])
-      .map((d) => ({
-        memberId: String(d.member_id),
-        nrp: String(d.nrp || ''),
-        nama: String(d.nama || 'Anggota'),
-        nomor_referensi: d.nomor_referensi ? String(d.nomor_referensi) : null,
-        satker: d.satker ? String(d.satker) : null,
-        tanggal_lahir: d.tanggal_lahir ? String(d.tanggal_lahir) : null,
-        totalSavingsContribution: toIntRupiah(d.total_savings_contribution, 0),
-        totalTransactionContribution: toIntRupiah(d.total_transaction_contribution, 0),
-        jasaModalAmount: toIntRupiah(d.jasa_modal_amount, 0),
-        jasaUsahaAmount: toIntRupiah(d.jasa_usaha_amount, 0),
-        totalShuReceived: toIntRupiah(d.total_shu_received, 0),
-        payoutStatus: String(d.payout_status || 'PAID'),
-      }))
+      .map((d) => {
+        const mId = String(d.member_id);
+        const settlement = settlementByMemberId.get(mId);
+        const totalShuReceived = toIntRupiah(d.total_shu_received, 0);
+        const payoutStatus = String(d.payout_status || 'PAID');
+        const sisaKliringDeduction = settlement
+          ? Math.max(0, toIntRupiah(settlement.shu_compensated_amount, 0))
+          : 0;
+        const netShuPayable = Math.max(0, totalShuReceived - sisaKliringDeduction);
+        const rawMembershipStatus = String(d.membership_status || '').trim().toUpperCase();
+        const isExMember = Boolean(
+          settlement ||
+            rawMembershipStatus === 'RESIGNED' ||
+            rawMembershipStatus === 'RESIGNED_DEBT'
+        );
+        const memberStatus: ShuMemberStatus =
+          rawMembershipStatus === 'RESIGNED_DEBT'
+            ? 'RESIGNED_DEBT'
+            : isExMember
+              ? 'RESIGNED'
+              : 'ACTIVE';
+        const exMemberPayoutMode: ExMemberShuPayoutMode | undefined = isExMember
+          ? payoutStatus.toUpperCase() === 'ACCRUED_PAYABLE'
+            ? 'ACCRUED_PAYABLE'
+            : settlement?.shu_payout_mode === 'OFFSET_TO_DEBT' ||
+                settlement?.shu_status === 'COMPENSATED_TO_DEBT' ||
+                (sisaKliringDeduction > 0 && netShuPayable === 0)
+              ? 'OFFSET_TO_DEBT'
+              : 'CASH_PAYOUT'
+          : undefined;
+
+        return {
+          memberId: mId,
+          nrp: String(d.nrp || ''),
+          nama: String(d.nama || 'Anggota'),
+          nomor_referensi: d.nomor_referensi ? String(d.nomor_referensi) : null,
+          satker: d.satker ? String(d.satker) : null,
+          tanggal_lahir: d.tanggal_lahir ? String(d.tanggal_lahir) : null,
+          memberStatus,
+          isExMember,
+          settlementId: settlement?.id ?? null,
+          settlementDate: settlement?.settlement_date ?? null,
+          totalSavingsContribution: toIntRupiah(d.total_savings_contribution, 0),
+          totalTransactionContribution: toIntRupiah(d.total_transaction_contribution, 0),
+          jasaModalAmount: toIntRupiah(d.jasa_modal_amount, 0),
+          jasaUsahaAmount: toIntRupiah(d.jasa_usaha_amount, 0),
+          totalShuReceived,
+          payoutStatus,
+          sisaKliringDeduction,
+          netShuPayable,
+          ...(exMemberPayoutMode ? { exMemberPayoutMode } : {}),
+        };
+      })
       .sort((a, b) =>
         b.totalShuReceived !== a.totalShuReceived
           ? b.totalShuReceived - a.totalShuReceived
@@ -813,6 +1053,26 @@ export async function computeYearEndPreviewD1(
     const totalDistributedToMembers = memberRows.reduce((s, r) => s + r.totalShuReceived, 0);
     const jasaModalPool = memberRows.reduce((s, r) => s + r.jasaModalAmount, 0);
     const jasaUsahaPool = memberRows.reduce((s, r) => s + r.jasaUsahaAmount, 0);
+    const totalSisaKliringOffset = memberRows.reduce(
+      (s, r) => s + toIntRupiah(r.sisaKliringDeduction, 0),
+      0
+    );
+    const exMembers = memberRows.filter((r) => r.isExMember);
+    const exMemberCount = exMembers.length;
+    const exMemberShuTotal = exMembers.reduce((s, r) => s + r.totalShuReceived, 0);
+    const unpaidAccruedFromDist = memberRows
+      .filter((r) => String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE')
+      .reduce((s, r) => s + toIntRupiah(r.netShuPayable ?? r.totalShuReceived, 0), 0);
+    const shuAccruedPayable =
+      unpaidAccruedFromDist > 0
+        ? unpaidAccruedFromDist
+        : memberRows.some((r) => r.payoutStatus)
+          ? 0
+          : closing.shu_accrued_payable;
+    const { candidateCount: prunedLoansCandidateCount } = countLoanPruningCandidates(
+      loansMetaRes.results ?? [],
+      fiscalYear
+    );
 
     const liquidity = await computeAnnualShuLiquidityD1(db, fiscalYear);
     const closedAlloc = calculateShuAllocation(
@@ -876,6 +1136,11 @@ export async function computeYearEndPreviewD1(
       realizedCashShu: Math.max(0, closing.net_shu_amount - liquidity.deferredStoreCreditMargin),
       shuDistributionBasis: closing.shu_distribution_basis,
       distributableShuBase: closing.net_shu_amount,
+      shuAccruedPayable,
+      totalSisaKliringOffset,
+      exMemberCount,
+      exMemberShuTotal,
+      prunedLoansCandidateCount,
       memberSnapshotSource: { source: 'live_recalculation' },
     };
   }
@@ -910,6 +1175,7 @@ export async function computeYearEndPreviewD1(
     refClosingRow,
     liquidity,
     flexibleCreditsRes,
+    pendingSettlementsRes,
   ] = await Promise.all([
     db
       .prepare(
@@ -970,24 +1236,19 @@ export async function computeYearEndPreviewD1(
       }>(),
     db
       .prepare(
-        `SELECT id, member_id, amount, principal_amount, sisa_pinjaman, status,
-                transaction_date, disbursed_at, start_date, created_at, cost_price, markup_amount
+        `SELECT id, loan_number, member_id, refinanced_loan_id, topup_settlement_amount,
+                amount, principal_amount, cost_price, markup_amount, sisa_pinjaman, status,
+                transaction_date, disbursed_at, start_date, approved_at, created_at, notes,
+                item_description, remaining_principal, paid_principal, closed_at, closed_reason,
+                payment_history_json, monthly_summary_json, yearly_summary_json
          FROM loans`
       )
-      .all<{
-        id: string;
-        member_id: string;
-        amount: number;
-        principal_amount: number;
-        sisa_pinjaman: number;
-        status: string;
-        transaction_date: string | null;
-        disbursed_at: string | null;
-        start_date: string | null;
-        created_at: string;
-        cost_price: number;
-        markup_amount: number;
-      }>(),
+      .all<
+        FiscalLoanQueryRow & {
+          sisa_pinjaman: number;
+          start_date: string | null;
+        }
+      >(),
     db
       .prepare(
         `SELECT id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
@@ -1012,12 +1273,17 @@ export async function computeYearEndPreviewD1(
         created_at: string;
       }>(),
     db
-      .prepare('SELECT id, target_amount, principal_portion, margin_portion FROM loan_schedules')
+      .prepare(
+        `SELECT id, target_amount, principal_portion, margin_portion, paid_amount, status
+         FROM loan_schedules`
+      )
       .all<{
         id: string;
         target_amount: number;
         principal_portion: number;
         margin_portion: number;
+        paid_amount?: number | null;
+        status?: string | null;
       }>(),
     db
       .prepare(
@@ -1054,12 +1320,23 @@ export async function computeYearEndPreviewD1(
         status: string;
         membership_status: string;
       }>(),
-    db.prepare('SELECT id, member_id, deposit_type_id, balance FROM member_deposits').all<{
-      id: string;
-      member_id: string;
-      deposit_type_id: string;
-      balance: number;
-    }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, deposit_type_id, deposit_type_code, status, balance,
+                monthly_summary_json, yearly_summary_json, created_at
+         FROM member_deposits`
+      )
+      .all<{
+        id: string;
+        member_id: string;
+        deposit_type_id: string;
+        deposit_type_code?: string | null;
+        status?: string | null;
+        balance: number;
+        monthly_summary_json?: string | null;
+        yearly_summary_json?: string | null;
+        created_at?: string | null;
+      }>(),
     db
       .prepare(
         `SELECT id, member_deposit_id, transaction_type, amount, for_year, transaction_date, created_at
@@ -1100,6 +1377,39 @@ export async function computeYearEndPreviewD1(
          FROM flexible_credits`
       )
       .all<FlexibleCreditSummaryQueryRow>(),
+    db
+      .prepare(
+        `SELECT ms.id, ms.member_id, ms.settlement_date, ms.settlement_type,
+                ms.residual_credit_id, ms.shu_eligible_year, ms.shu_status,
+                ms.shu_basis_savings_json, ms.shu_basis_usaha_json,
+                a.nrp AS a_nrp, a.nama AS a_nama, a.nomor_referensi AS a_nomor_referensi,
+                a.satker AS a_satker, a.tanggal_lahir AS a_tanggal_lahir,
+                a.status AS a_status, a.membership_status AS a_membership_status
+         FROM member_settlements ms
+         LEFT JOIN anggota a ON a.id = ms.member_id
+         WHERE ms.shu_eligible_year = ?
+           AND UPPER(COALESCE(ms.shu_status, '')) = 'PENDING_RAT'
+         ORDER BY ms.settlement_date ASC, ms.created_at ASC`
+      )
+      .bind(fiscalYear)
+      .all<{
+        id: string;
+        member_id: string;
+        settlement_date: string;
+        settlement_type: string | null;
+        residual_credit_id: string | null;
+        shu_eligible_year: number;
+        shu_status: string;
+        shu_basis_savings_json: string | null;
+        shu_basis_usaha_json: string | null;
+        a_nrp: string | null;
+        a_nama: string | null;
+        a_nomor_referensi: string | null;
+        a_satker: string | null;
+        a_tanggal_lahir: string | null;
+        a_status: string | null;
+        a_membership_status: string | null;
+      }>(),
   ]);
 
   const flexYearEndAnalysis = analyzeFlexibleCreditsForPeriod(
@@ -1143,9 +1453,11 @@ export async function computeYearEndPreviewD1(
     }
   }
 
-  // 2. Pinjaman & Margin Pembiayaan Barang
-  const loanMap = new Map<string, (NonNullable<typeof loansRes.results>)[number]>();
-  for (const l of loansRes.results ?? []) loanMap.set(l.id, l);
+  // 2. Pinjaman & Margin Pembiayaan Barang (Mesin 1 JSON + fallback pra-cutover loan_repayments)
+  const allLoansRaw = loansRes.results ?? [];
+  const anggotaMap = new Map((anggotaRes.results ?? []).map((m) => [m.id, m]));
+  const loanMap = new Map<string, (typeof allLoansRaw)[number]>();
+  for (const l of allLoansRaw) loanMap.set(l.id, l);
 
   const scheduleLookup = new Map<string, (NonNullable<typeof schedulesRes.results>)[number]>();
   for (const s of schedulesRes.results ?? []) scheduleLookup.set(s.id, s);
@@ -1161,88 +1473,89 @@ export async function computeYearEndPreviewD1(
     cleanedRepayments.push(...filterRedundantLegacyRepayments(bucket));
   }
 
-  const repaidUpToEndByLoan = new Map<string, number>();
-  const repaidAfterEndByLoan = new Map<string, number>();
-  const repaymentsInYear: NonNullable<typeof repaymentsRes.results> = [];
-
+  const enrichedCleanedRepayments: FiscalRepaymentQueryRow[] = [];
+  const enrichedRepaysByLoan = new Map<string, FiscalRepaymentQueryRow[]>();
   for (const r of cleanedRepayments) {
-    const method = String(r.payment_method || '').toUpperCase();
-    if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) continue;
-    const amt = Math.max(0, toIntRupiah(r.amount_paid, 0));
-    if (amt <= 0) continue;
-
-    const pDate = resolveRowEffectiveYmd(r, 'payment_date');
-    if (pDate && pDate > yearEndDate) {
-      repaidAfterEndByLoan.set(r.loan_id, (repaidAfterEndByLoan.get(r.loan_id) || 0) + amt);
-    } else {
-      repaidUpToEndByLoan.set(r.loan_id, (repaidUpToEndByLoan.get(r.loan_id) || 0) + amt);
-      if (!pDate || (pDate >= yearStartDate && pDate <= yearEndDate)) {
-        repaymentsInYear.push(r);
-      }
-    }
+    const loan = loanMap.get(r.loan_id);
+    const sched = r.schedule_id ? scheduleLookup.get(r.schedule_id) : undefined;
+    const mMeta = loan?.member_id ? anggotaMap.get(loan.member_id) : undefined;
+    const enriched: FiscalRepaymentQueryRow = {
+      id: r.id,
+      loan_id: r.loan_id,
+      schedule_id: r.schedule_id,
+      amount_paid: r.amount_paid,
+      principal_portion: r.principal_portion,
+      margin_portion: r.margin_portion,
+      period_year: r.period_year,
+      period_month: r.period_month,
+      transaction_date: r.transaction_date,
+      payment_date: r.payment_date,
+      payment_method: r.payment_method,
+      receipt_number: r.receipt_number,
+      notes: r.notes,
+      created_at: r.created_at,
+      sched_target_amount: sched?.target_amount ?? null,
+      sched_margin_portion: sched?.margin_portion ?? null,
+      sched_paid_amount: sched?.paid_amount ?? null,
+      sched_status: sched?.status ?? null,
+      loan_number: loan?.loan_number ?? null,
+      member_id: loan?.member_id ?? null,
+      loan_amount: loan?.amount ?? null,
+      loan_principal_amount: loan?.principal_amount ?? null,
+      loan_cost_price: loan?.cost_price ?? null,
+      loan_markup_amount: loan?.markup_amount ?? null,
+      loan_item_description: loan?.item_description ?? null,
+      loan_status: loan?.status ?? null,
+      member_nrp: mMeta?.nrp ?? null,
+      member_nama: mMeta?.nama ?? null,
+    };
+    enrichedCleanedRepayments.push(enriched);
+    const list = enrichedRepaysByLoan.get(r.loan_id) ?? [];
+    list.push(enriched);
+    enrichedRepaysByLoan.set(r.loan_id, list);
   }
+
+  const { byId: engine1ById, engine1LoanIds } = indexEngine1Loans(allLoansRaw);
 
   let closingLoanReceivable =
     flexBayarSendiriYearEnd.totalRemainingAsOf + flexSisaKliringYearEnd.totalRemainingAsOf;
-  for (const loan of loansRes.results ?? []) {
-    const st = String(loan.status || '').toLowerCase();
-    if (!['active', 'approved', 'berjalan', 'disbursed'].includes(st)) continue;
-    const eff =
-      extractIsoYmd(loan.transaction_date) ||
-      extractIsoYmd(loan.disbursed_at) ||
-      extractIsoYmd(loan.start_date) ||
-      extractIsoYmd(loan.created_at);
-    if (eff && eff > yearEndDate) continue;
-
-    const principal = Math.max(
-      0,
-      toIntRupiah(loan.principal_amount, 0) > 0
-        ? toIntRupiah(loan.principal_amount, 0)
-        : toIntRupiah(loan.amount, 0)
+  for (const loan of allLoansRaw) {
+    const info = engine1ById.get(loan.id);
+    if (!info) continue;
+    closingLoanReceivable += computeSingleLoanRemainingAsOf(
+      info,
+      enrichedRepaysByLoan.get(loan.id) ?? [],
+      yearEndDate
     );
-    const currentRem = Math.max(0, toIntRupiah(loan.sisa_pinjaman, 0));
-    const paidAfter = repaidAfterEndByLoan.get(loan.id) || 0;
-    closingLoanReceivable += Math.min(principal || currentRem + paidAfter, currentRem + paidAfter);
   }
 
-  let goodsFinancingMargin = 0;
+  const marginSummary = collectLoanMarginRealizationsForRange({
+    loans: allLoansRaw,
+    engine1ById,
+    engine1LoanIds,
+    cleanedAllRepayments: enrichedCleanedRepayments,
+    startDate: yearStartDate,
+    endDate: yearEndDate,
+  });
+
+  const goodsFinancingMargin = marginSummary.totalLoanMargin;
   const memberMarginMap = new Map<string, number>();
   const memberLoanRepaymentMap = new Map<string, number>();
-  let totalLoanRepaymentsInYear = 0;
-
-  for (const r of repaymentsInYear) {
-    const loan = loanMap.get(r.loan_id);
-    const sched = r.schedule_id ? scheduleLookup.get(r.schedule_id) : undefined;
-    const paidAmt = Math.max(0, toIntRupiah(r.amount_paid, 0));
-    const explicitMargin = Math.max(0, toIntRupiah(r.margin_portion, 0));
-
-    if (paidAmt > 0 && loan?.member_id) {
-      memberLoanRepaymentMap.set(loan.member_id, (memberLoanRepaymentMap.get(loan.member_id) || 0) + paidAmt);
-      totalLoanRepaymentsInYear += paidAmt;
+  for (const item of marginSummary.items) {
+    const loan = loanMap.get(item.loanId);
+    const memberId = loan?.member_id;
+    if (!memberId) continue;
+    if (item.paidAmount > 0) {
+      memberLoanRepaymentMap.set(
+        memberId,
+        (memberLoanRepaymentMap.get(memberId) || 0) + item.paidAmount
+      );
     }
-
-    let marginPortion = 0;
-    if (explicitMargin > 0) {
-      marginPortion = explicitMargin;
-    } else {
-      marginPortion = calculateRepaymentPortions({
-        amountPaid: paidAmt,
-        targetAmount: toIntRupiah(sched?.target_amount, paidAmt),
-        scheduleMarginPortion: sched?.margin_portion,
-        loanCostPrice: loan?.cost_price,
-        loanMarkupAmount: loan?.markup_amount,
-        loanTotalAmount:
-          toIntRupiah(loan?.principal_amount, 0) > 0
-            ? toIntRupiah(loan?.principal_amount, 0)
-            : toIntRupiah(loan?.amount, 0),
-      }).marginPortion;
-    }
-
-    if (marginPortion > 0) {
-      goodsFinancingMargin += marginPortion;
-      if (loan?.member_id) {
-        memberMarginMap.set(loan.member_id, (memberMarginMap.get(loan.member_id) || 0) + marginPortion);
-      }
+    if (item.marginPortion > 0) {
+      memberMarginMap.set(
+        memberId,
+        (memberMarginMap.get(memberId) || 0) + item.marginPortion
+      );
     }
   }
 
@@ -1279,14 +1592,13 @@ export async function computeYearEndPreviewD1(
   }
   const closingStoreReceivable = flexBonYearEnd.totalRemainingAsOf + legacyStoreReceivable;
 
-  // 4. Simpanan Anggota Aktif s/d 31 Des {fiscalYear}
+  // 4. Simpanan Anggota Aktif s/d 31 Des {fiscalYear} (Mesin 2 JSON + fallback pra-cutover deposit_transactions)
   const activeMembers = (anggotaRes.results ?? []).filter(
     (m) =>
       String(m.status || 'aktif').toLowerCase() === 'aktif' &&
       String(m.membership_status || 'ACTIVE').toUpperCase() === 'ACTIVE'
   );
   const activeMemberIds = new Set(activeMembers.map((m) => m.id));
-  const anggotaMap = new Map((anggotaRes.results ?? []).map((m) => [m.id, m]));
 
   const mdHasAnyTx = new Set<string>();
   const mdNetById = new Map<string, number>();
@@ -1302,11 +1614,43 @@ export async function computeYearEndPreviewD1(
     mdNetById.set(tx.member_deposit_id, (mdNetById.get(tx.member_deposit_id) || 0) + signed);
   }
 
+  const endPeriodKey = `${fiscalYear}-12`;
   const memberSavingsMap = new Map<string, number>();
   for (const md of memberDepositsRes.results ?? []) {
     if (!activeMemberIds.has(md.member_id)) continue;
-    const rawBal = mdHasAnyTx.has(md.id) ? mdNetById.get(md.id) || 0 : Math.max(0, toIntRupiah(md.balance, 0));
-    memberSavingsMap.set(md.member_id, (memberSavingsMap.get(md.member_id) || 0) + Math.max(0, rawBal));
+    const monthlySummary = parseDepositSummaryJson(md.monthly_summary_json);
+    const allPeriodKeys = Object.keys(monthlySummary)
+      .filter((k) => isValidPeriodKey(k))
+      .sort();
+
+    let rawBal = 0;
+    if (allPeriodKeys.length > 0) {
+      const eligibleKeys = allPeriodKeys.filter((k) => k <= endPeriodKey);
+      if (eligibleKeys.length > 0) {
+        const latestKey = eligibleKeys[eligibleKeys.length - 1]!;
+        rawBal = Math.max(0, toIntRupiah(monthlySummary[latestKey]!.end_bal, 0));
+      }
+    } else if (mdHasAnyTx.has(md.id)) {
+      rawBal = Math.max(0, mdNetById.get(md.id) || 0);
+    } else {
+      const yearlySummary = parseDepositYearlySummaryJson(md.yearly_summary_json);
+      const yearKeys = Object.keys(yearlySummary)
+        .filter((y) => /^\d{4}$/.test(y) && Number(y) <= fiscalYear)
+        .sort();
+      if (yearKeys.length > 0) {
+        const latestYear = yearlySummary[yearKeys[yearKeys.length - 1]!]!;
+        rawBal = Math.max(0, toIntRupiah(latestYear.end_bal, 0));
+      } else {
+        const mdDate = extractIsoYmd(md.created_at);
+        if (!mdDate || mdDate <= yearEndDate) {
+          rawBal = Math.max(0, toIntRupiah(md.balance, 0));
+        }
+      }
+    }
+
+    if (rawBal > 0) {
+      memberSavingsMap.set(md.member_id, (memberSavingsMap.get(md.member_id) || 0) + rawBal);
+    }
   }
   let closingMemberSavings = 0;
   for (const v of memberSavingsMap.values()) closingMemberSavings += v;
@@ -1349,20 +1693,54 @@ export async function computeYearEndPreviewD1(
   const basis: ShuDistributionBasis = settings.shu_distribution_basis;
   const distributableShuBase = basis === 'REALIZED_CASH' ? realizedCashShu : netShuAmount;
 
-  // 6. Kontribusi per anggota (prioritas snapshot monthly_member_summaries)
+  // 6. Kontribusi per anggota (ACTIVE dari snapshot/live + Eks-Anggota PENDING_RAT dari basis terbekukan)
+  const activeSisaKliringByMemberId = new Map<string, number>();
+  for (const fc of flexibleCreditsRes.results ?? []) {
+    if (
+      String(fc.credit_type || '').trim().toUpperCase() === 'SISA_KLIRING' &&
+      String(fc.status || '').trim().toUpperCase() === 'ACTIVE' &&
+      fc.member_id
+    ) {
+      const rem = Math.max(0, toIntRupiah(fc.remaining_balance, 0));
+      if (rem > 0) {
+        activeSisaKliringByMemberId.set(
+          fc.member_id,
+          (activeSisaKliringByMemberId.get(fc.member_id) || 0) + rem
+        );
+      }
+    }
+  }
+
+  const pendingSettlementByMemberId = new Map<
+    string,
+    NonNullable<typeof pendingSettlementsRes.results>[number]
+  >();
+  for (const ms of pendingSettlementsRes.results ?? []) {
+    if (!ms.member_id) continue;
+    pendingSettlementByMemberId.set(ms.member_id, ms);
+  }
+
   let memberSnapshotSource: YearEndClosingPreviewD1['memberSnapshotSource'] = {
     source: 'live_recalculation',
   };
-  let memberInputs: Array<{
+
+  interface MemberShuContributionInput {
     memberId: string;
     nrp: string;
     nama: string;
     nomor_referensi: string | null;
     satker: string | null;
     tanggal_lahir: string | null;
+    memberStatus: ShuMemberStatus;
+    isExMember: boolean;
+    settlementId: string | null;
+    settlementDate: string | null;
+    activeSisaKliring: number;
     totalSavingsContribution: number;
     totalTransactionContribution: number;
-  }> = [];
+  }
+
+  let memberInputs: MemberShuContributionInput[] = [];
 
   if (refClosingRow) {
     const mmsRes = await db
@@ -1375,11 +1753,14 @@ export async function computeYearEndPreviewD1(
       .bind(fiscalYear, refClosingRow.period_month)
       .all<Record<string, unknown>>();
 
-    const activeSnapshots = (mmsRes.results ?? []).filter(
-      (r) =>
+    const activeSnapshots = (mmsRes.results ?? []).filter((r) => {
+      const mId = String(r.member_id || '');
+      if (!mId || pendingSettlementByMemberId.has(mId)) return false;
+      return (
         String(r.member_status || '').toUpperCase() === 'ACTIVE' &&
-        (activeMemberIds.size === 0 || activeMemberIds.has(String(r.member_id)))
-    );
+        (activeMemberIds.size === 0 || activeMemberIds.has(mId))
+      );
+    });
 
     if (activeSnapshots.length > 0) {
       memberInputs = activeSnapshots.map((r) => {
@@ -1392,6 +1773,11 @@ export async function computeYearEndPreviewD1(
           nomor_referensi: (r.nomor_referensi ?? meta?.nomor_referensi ?? null) as string | null,
           satker: (r.satker ?? meta?.satker ?? null) as string | null,
           tanggal_lahir: (r.tanggal_lahir ?? meta?.tanggal_lahir ?? null) as string | null,
+          memberStatus: 'ACTIVE',
+          isExMember: false,
+          settlementId: null,
+          settlementDate: null,
+          activeSisaKliring: 0,
           totalSavingsContribution: Math.max(0, toIntRupiah(r.closing_savings_total, 0)),
           totalTransactionContribution: Math.max(
             0,
@@ -1409,21 +1795,55 @@ export async function computeYearEndPreviewD1(
   }
 
   if (memberInputs.length === 0) {
-    memberInputs = activeMembers.map((m) => {
-      const borrowerContribution =
-        totalLoanRepaymentsInYear > 0
-          ? memberLoanRepaymentMap.get(m.id) || 0
-          : (memberPosSalesMap.get(m.id) || 0) + (memberMarginMap.get(m.id) || 0);
-      return {
+    memberInputs = activeMembers
+      .filter((m) => !pendingSettlementByMemberId.has(m.id))
+      .map((m) => ({
         memberId: m.id,
         nrp: m.nrp,
         nama: m.nama,
         nomor_referensi: m.nomor_referensi ?? null,
         satker: m.satker ?? null,
         tanggal_lahir: m.tanggal_lahir ?? null,
+        memberStatus: 'ACTIVE',
+        isExMember: false,
+        settlementId: null,
+        settlementDate: null,
+        activeSisaKliring: 0,
         totalSavingsContribution: memberSavingsMap.get(m.id) || 0,
-        totalTransactionContribution: borrowerContribution,
-      };
+        totalTransactionContribution:
+          (memberPosSalesMap.get(m.id) || 0) + (memberMarginMap.get(m.id) || 0),
+      }));
+  }
+
+  // Merge eks-anggota yang memiliki member_settlements.shu_status = 'PENDING_RAT' pada fiscalYear
+  const seenInputIds = new Set(memberInputs.map((m) => m.memberId));
+  for (const ms of pendingSettlementByMemberId.values()) {
+    if (seenInputIds.has(ms.member_id)) continue;
+    seenInputIds.add(ms.member_id);
+    const meta = anggotaMap.get(ms.member_id);
+    const activeSisaKliring = activeSisaKliringByMemberId.get(ms.member_id) || 0;
+    const rawMemStatus = normalizeShuMemberStatus(
+      ms.a_membership_status ?? meta?.membership_status
+    );
+    const memberStatus: ShuMemberStatus =
+      activeSisaKliring > 0 || rawMemStatus === 'RESIGNED_DEBT'
+        ? 'RESIGNED_DEBT'
+        : 'RESIGNED';
+
+    memberInputs.push({
+      memberId: ms.member_id,
+      nrp: String(ms.a_nrp || meta?.nrp || ''),
+      nama: String(ms.a_nama || meta?.nama || 'Eks-Anggota'),
+      nomor_referensi: ms.a_nomor_referensi ?? meta?.nomor_referensi ?? null,
+      satker: ms.a_satker ?? meta?.satker ?? null,
+      tanggal_lahir: ms.a_tanggal_lahir ?? meta?.tanggal_lahir ?? null,
+      memberStatus,
+      isExMember: true,
+      settlementId: ms.id,
+      settlementDate: ms.settlement_date ?? null,
+      activeSisaKliring,
+      totalSavingsContribution: parseFrozenShuBasisSavingsTotal(ms.shu_basis_savings_json),
+      totalTransactionContribution: parseFrozenShuBasisUsahaTotal(ms.shu_basis_usaha_json),
     });
   }
 
@@ -1446,11 +1866,64 @@ export async function computeYearEndPreviewD1(
               (m.totalTransactionContribution / totalAllMembersTransactions) * allocation.jasaUsahaPool
             )
           : 0;
+      const totalShuReceived = jasaModalAmount + jasaUsahaAmount;
+
+      if (!m.isExMember) {
+        return {
+          memberId: m.memberId,
+          nrp: m.nrp,
+          nama: m.nama,
+          nomor_referensi: m.nomor_referensi,
+          satker: m.satker,
+          tanggal_lahir: m.tanggal_lahir,
+          memberStatus: m.memberStatus,
+          isExMember: false,
+          settlementId: null,
+          settlementDate: null,
+          activeSisaKliring: 0,
+          sisaKliringDeduction: 0,
+          remainingSisaKliringAfterShu: 0,
+          totalSavingsContribution: m.totalSavingsContribution,
+          totalTransactionContribution: m.totalTransactionContribution,
+          jasaModalAmount,
+          jasaUsahaAmount,
+          totalShuReceived,
+          netShuPayable: totalShuReceived,
+        };
+      }
+
+      const sisaKliringDeduction =
+        m.activeSisaKliring > 0 ? Math.min(totalShuReceived, m.activeSisaKliring) : 0;
+      const remainingSisaKliringAfterShu = Math.max(0, m.activeSisaKliring - sisaKliringDeduction);
+      const netShuPayable = Math.max(0, totalShuReceived - sisaKliringDeduction);
+      const exMemberPayoutMode: ExMemberShuPayoutMode =
+        sisaKliringDeduction > 0 && netShuPayable === 0
+          ? 'OFFSET_TO_DEBT'
+          : exMemberUnclaimedMode === 'ACCRUED_PAYABLE'
+            ? 'ACCRUED_PAYABLE'
+            : 'CASH_PAYOUT';
+
       return {
-        ...m,
+        memberId: m.memberId,
+        nrp: m.nrp,
+        nama: m.nama,
+        nomor_referensi: m.nomor_referensi,
+        satker: m.satker,
+        tanggal_lahir: m.tanggal_lahir,
+        memberStatus: m.memberStatus,
+        isExMember: true,
+        settlementId: m.settlementId,
+        settlementDate: m.settlementDate,
+        activeSisaKliring: m.activeSisaKliring,
+        sisaKliringDeduction,
+        remainingSisaKliringAfterShu,
+        totalSavingsContribution: m.totalSavingsContribution,
+        totalTransactionContribution: m.totalTransactionContribution,
         jasaModalAmount,
         jasaUsahaAmount,
-        totalShuReceived: jasaModalAmount + jasaUsahaAmount,
+        totalShuReceived,
+        netShuPayable,
+        exMemberPayoutMode,
       };
     })
     .sort((a, b) =>
@@ -1460,14 +1933,37 @@ export async function computeYearEndPreviewD1(
     );
 
   const totalDistributedToMembers = memberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+  const exMemberRows = memberRows.filter((r) => r.isExMember);
+  const activeMemberRows = memberRows.filter((r) => !r.isExMember);
+  const exMemberCount = exMemberRows.length;
+  const exMemberShuTotal = exMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+  const totalSisaKliringOffset = exMemberRows.reduce(
+    (s, r) => s + toIntRupiah(r.sisaKliringDeduction, 0),
+    0
+  );
+  const exMemberCashOut =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE'
+      ? 0
+      : exMemberRows.reduce((s, r) => s + toIntRupiah(r.netShuPayable, 0), 0);
+  const shuAccruedPayable =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE'
+      ? exMemberRows.reduce((s, r) => s + toIntRupiah(r.netShuPayable, 0), 0)
+      : 0;
+  const activeMembersTotalShu = activeMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+
   const postShuCashBalance =
     settings.payout_method === 'CASH_PAYOUT'
-      ? closingCashBalance - allocation.memberShuTotal
-      : closingCashBalance;
+      ? closingCashBalance -
+        (exMemberCount === 0 ? allocation.memberShuTotal : activeMembersTotalShu + exMemberCashOut)
+      : closingCashBalance - exMemberCashOut;
   const postShuMemberSavings =
     settings.payout_method === 'CREDIT_SAVINGS'
-      ? closingMemberSavings + totalDistributedToMembers
+      ? closingMemberSavings + activeMembersTotalShu
       : closingMemberSavings;
+  const { candidateCount: prunedLoansCandidateCount } = countLoanPruningCandidates(
+    allLoansRaw,
+    fiscalYear
+  );
 
   return {
     fiscalYear,
@@ -1510,6 +2006,11 @@ export async function computeYearEndPreviewD1(
     realizedCashShu,
     shuDistributionBasis: basis,
     distributableShuBase: allocation.distributableShu,
+    shuAccruedPayable,
+    totalSisaKliringOffset,
+    exMemberCount,
+    exMemberShuTotal,
+    prunedLoansCandidateCount,
     memberSnapshotSource,
   };
 }
