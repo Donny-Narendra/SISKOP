@@ -1,9 +1,25 @@
 import { applyPosBelanjaSpend, type DepositEngineState } from '../../../src/shared/engines/depositSummaryEngine';
+import {
+  addFlexibleCreditAmount,
+  createFlexibleCreditCycle,
+  isFlexibleCreditOverdue,
+  type FlexibleCreditEngineState,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { buildPosSaleMetricUpdate, computeCriticalStockDelta } from '../../lib/dashboardMetrics';
 import { hydrateDepositEngineState } from '../../lib/depositEngineD1';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import {
+  buildInsertFlexibleCreditStmt,
+  buildUpdateFlexibleCreditEngineStmt,
+  findActiveFlexibleCredit,
+  FlexibleCreditHttpError,
+  hydrateFlexibleCreditFromRow,
+  serializeFlexibleCreditResponse,
+  verifyOverdueAdminOverride,
+  type FlexibleCreditD1Row,
+} from '../../lib/flexibleCreditEngineD1';
 import { computeMemberMonthlyLoanDueFromRows, type LoanD1Row } from '../../lib/loanEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
@@ -29,6 +45,8 @@ interface MemberRow {
   id: string;
   nrp: string;
   nama: string;
+  satker?: string | null;
+  tanggal_lahir?: string | null;
   status: string | null;
   take_home_pay: number;
   membership_status: string;
@@ -253,6 +271,22 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const txDate = isValidYmd(rawTxDate) ? rawTxDate.trim() : getTodayJakartaIso();
   const [periodYear, periodMonth] = txDate.split('-').map(Number);
 
+  let creditDueDate: string | null = null;
+  if (paidCredit > 0) {
+    const rawCreditDueDate = body.credit_due_date ?? body.creditDueDate ?? body.due_date;
+    if (!isValidYmd(rawCreditDueDate)) {
+      return jsonResponse(
+        {
+          error:
+            'Batas waktu pelunasan (credit_due_date) wajib diisi untuk pembayaran Bon Toko.',
+          code: 'DUE_DATE_REQUIRED',
+        },
+        400
+      );
+    }
+    creditDueDate = rawCreditDueDate.trim();
+  }
+
   // 1. Pre-validate all products & stock availability
   const distinctProductIds = Array.from(qtyByProduct.keys());
   const productMap = new Map<string, ProductRow>();
@@ -293,7 +327,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   let member: MemberRow | null = null;
   if (memberId) {
     member = await env.DB.prepare(
-      `SELECT id, nrp, nama, status, take_home_pay, membership_status
+      `SELECT id, nrp, nama, satker, tanggal_lahir, status, take_home_pay, membership_status
        FROM anggota
        WHERE id = ?
        LIMIT 1`
@@ -385,13 +419,13 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     };
   }
 
-  // 4. Pre-validate Store Credit limit & gather active plan takeover data
-  let previousUnpaidBalance = 0;
-  let existingTenor = 1;
-  let hasActivePlanToSupersede = false;
+  // 4. Pre-validate Bon Toko THP limit & Overdue Admin override via Mesin 3 (BON_TOKO)
+  let activeBonRow: FlexibleCreditD1Row | null = null;
+  let prevBonState: FlexibleCreditEngineState | null = null;
+  let overdueOverride: { approvedBy: string; reason: string } | undefined;
 
   if (paidCredit > 0 && memberId && member) {
-    const [activeLoansRes, rutinRow, activePlanRow, salesCreditRow, paymentsRow] = await Promise.all([
+    const [activeLoansRes, rutinRow, foundActiveBonRow] = await Promise.all([
       env.DB.prepare(
         `SELECT l.id, l.member_id, l.loan_number, l.loan_type_id, l.loan_type_code,
                 l.principal_amount, l.amount, l.tenor, l.agreed_tenor_months, l.status,
@@ -417,50 +451,13 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       )
         .bind(memberId)
         .first<{ total_rutin: number }>(),
-      env.DB.prepare(
-        `SELECT id, tenor_months
-         FROM store_credit_installment_plans
-         WHERE member_id = ? AND status = 'active'
-         ORDER BY created_at DESC
-         LIMIT 1`
-      )
-        .bind(memberId)
-        .first<{ id: string; tenor_months: number }>(),
-      env.DB.prepare(
-        `SELECT COALESCE(SUM(paid_credit), 0) AS total_credit
-         FROM sales
-         WHERE member_id = ?
-           AND paid_credit > 0
-           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')`
-      )
-        .bind(memberId)
-        .first<{ total_credit: number }>(),
-      env.DB.prepare(
-        `SELECT COALESCE(SUM(scp.amount), 0) AS total_paid
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id
-         WHERE scp.member_id = ? OR s.member_id = ?`
-      )
-        .bind(memberId, memberId)
-        .first<{ total_paid: number }>(),
+      findActiveFlexibleCredit(env.DB, memberId, 'BON_TOKO'),
     ]);
 
-    if (activePlanRow) {
-      hasActivePlanToSupersede = true;
-      existingTenor = Math.max(1, Number(activePlanRow.tenor_months ?? 1));
-      const schedUnpaidRow = await env.DB.prepare(
-        `SELECT COALESCE(SUM(MAX(0, target_amount - paid_amount)), 0) AS unpaid_balance
-         FROM store_credit_schedules
-         WHERE plan_id = ?`
-      )
-        .bind(activePlanRow.id)
-        .first<{ unpaid_balance: number }>();
-      previousUnpaidBalance = Math.max(0, Number(schedUnpaidRow?.unpaid_balance ?? 0));
-    } else {
-      const totalCredit = Number(salesCreditRow?.total_credit ?? 0);
-      const totalPaid = Number(paymentsRow?.total_paid ?? 0);
-      previousUnpaidBalance = Math.max(0, totalCredit - totalPaid);
-    }
+    activeBonRow = foundActiveBonRow;
+    const previousUnpaidBalance = activeBonRow
+      ? Math.max(0, toIntRupiah(activeBonRow.remaining_balance, 0))
+      : 0;
 
     const thp = Math.max(0, toIntRupiah(member.take_home_pay, 0));
     const cicilanBulanIni = Math.max(
@@ -489,6 +486,36 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         },
         400
       );
+    }
+
+    if (activeBonRow) {
+      prevBonState = hydrateFlexibleCreditFromRow(activeBonRow);
+      if (isFlexibleCreditOverdue(prevBonState, txDate)) {
+        try {
+          const verified = await verifyOverdueAdminOverride(env.DB, data.user, body, {
+            creditType: 'BON_TOKO',
+            remainingBalance: prevBonState.remaining_balance,
+            dueDate: prevBonState.due_date,
+          });
+          overdueOverride = {
+            approvedBy: verified.approvedBy,
+            reason: verified.reason,
+          };
+        } catch (err) {
+          if (err instanceof FlexibleCreditHttpError) {
+            return jsonResponse(
+              {
+                error: err.message,
+                code: err.code,
+                ...(err.details ?? {}),
+                ...(err.details ? { details: err.details } : {}),
+              },
+              err.status
+            );
+          }
+          throw err;
+        }
+      }
     }
   }
 
@@ -566,10 +593,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
   const periodKey = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
 
+  const newBonCycleId = crypto.randomUUID();
+
   const buildBatchStatements = (
     currentSaleNumber: string,
     retryDepositJsonSync: DepositEngineState | null
-  ): D1PreparedStatement[] => {
+  ): {
+    statements: D1PreparedStatement[];
+    flexibleCreditStmtIndex: number | null;
+    nextBonState: FlexibleCreditEngineState | null;
+  } => {
     const stmts: D1PreparedStatement[] = [];
 
     // A. Optimistic atomic stock deduction (NOT NULL constraint enforces rollback on race)
@@ -699,88 +732,43 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
 
-    // F. Store credit installment plan & monthly schedules when paidCredit > 0 (0 deposit_transactions rows)
-    if (paidCredit > 0 && memberId) {
-      if (hasActivePlanToSupersede) {
+    // F. Mesin 3 BON_TOKO cycle create/accumulate when paidCredit > 0 (0 cash_flow, 0 sync versions bump)
+    let flexibleCreditStmtIndex: number | null = null;
+    let nextBonState: FlexibleCreditEngineState | null = null;
+
+    if (paidCredit > 0 && memberId && creditDueDate) {
+      const creditNotes = notes ?? `Bon Toko POS (${currentSaleNumber})`;
+      if (activeBonRow && prevBonState) {
+        nextBonState = addFlexibleCreditAmount(prevBonState, {
+          transactionDate: txDate,
+          amount: paidCredit,
+          dueDate: creditDueDate,
+          ref: currentSaleNumber,
+          notes: creditNotes,
+          overdueOverride,
+        });
+        flexibleCreditStmtIndex = stmts.length;
         stmts.push(
-          env.DB.prepare(
-            `UPDATE store_credit_installment_plans
-             SET status = 'superseded', updated_at = ?
-             WHERE member_id = ? AND status = 'active'`
-          ).bind(nowIso, memberId)
-        );
-      }
-
-      const tenorMonths = Math.max(
-        1,
-        toIntRupiah(
-          body.store_credit_tenor ?? body.storeCreditTenor,
-          existingTenor || 1
-        )
-      );
-      const totalConsolidatedDebt = previousUnpaidBalance + paidCredit;
-      const monthlyInstallment = Math.round(totalConsolidatedDebt / tenorMonths);
-      const planId = crypto.randomUUID();
-
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO store_credit_installment_plans (
-             id, member_id, latest_sale_id, previous_unpaid_balance,
-             new_credit_amount, total_consolidated_debt, tenor_months,
-             monthly_installment, status, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        ).bind(
-          planId,
-          memberId,
-          saleId,
-          previousUnpaidBalance,
-          paidCredit,
-          totalConsolidatedDebt,
-          tenorMonths,
-          monthlyInstallment,
-          effectiveCashierId,
-          nowIso,
-          nowIso
-        )
-      );
-
-      const [, , baseDay] = txDate.split('-').map(Number);
-      const baseMonth0 = periodMonth - 1;
-      for (let period = 1; period <= tenorMonths; period++) {
-        const isLast = period === tenorMonths;
-        const targetAmount = isLast
-          ? totalConsolidatedDebt - monthlyInstallment * (tenorMonths - 1)
-          : monthlyInstallment;
-
-        const targetMonthOffset = baseMonth0 + period;
-        const dueYear = periodYear + Math.floor(targetMonthOffset / 12);
-        const dueMonth0 = ((targetMonthOffset % 12) + 12) % 12;
-        const dueMonth = dueMonth0 + 1;
-        const maxDayInMonth = new Date(Date.UTC(dueYear, dueMonth, 0)).getUTCDate();
-        const clampedDay = Math.min(baseDay || 1, maxDayInMonth);
-        const dueDate = `${dueYear}-${String(dueMonth).padStart(2, '0')}-${String(
-          clampedDay
-        ).padStart(2, '0')}`;
-
-        stmts.push(
-          env.DB.prepare(
-            `INSERT INTO store_credit_schedules (
-               id, plan_id, member_id, period_number,
-               due_year, due_month, due_date,
-               target_amount, paid_amount, status, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'unpaid', ?)`
-          ).bind(
-            crypto.randomUUID(),
-            planId,
-            memberId,
-            period,
-            dueYear,
-            dueMonth,
-            dueDate,
-            targetAmount,
+          buildUpdateFlexibleCreditEngineStmt(
+            env.DB,
+            activeBonRow.updated_at ?? null,
+            nextBonState,
             nowIso
           )
         );
+      } else {
+        nextBonState = createFlexibleCreditCycle({
+          id: newBonCycleId,
+          member_id: memberId,
+          credit_type: 'BON_TOKO',
+          opened_date: txDate,
+          due_date: creditDueDate,
+          initial_amount: paidCredit,
+          ref: currentSaleNumber,
+          notes: creditNotes,
+        });
+        flexibleCreditStmtIndex = stmts.length;
+        stmts.push(buildInsertFlexibleCreditStmt(env.DB, nextBonState, nowIso));
       }
     }
 
@@ -816,12 +804,17 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       );
     }
 
-    return stmts;
+    return {
+      statements: stmts,
+      flexibleCreditStmtIndex,
+      nextBonState,
+    };
   };
 
   let executed = false;
   let depositDebited = false;
   let lastErrorMsg = '';
+  let finalBonState: FlexibleCreditEngineState | null = null;
   const stockCheckCount = qtyByProduct.size;
 
   const rollbackDepositDebit = async () => {
@@ -903,7 +896,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
     }
 
-    const statements = buildBatchStatements(
+    const { statements, flexibleCreditStmtIndex, nextBonState } = buildBatchStatements(
       saleNumber,
       wasAlreadyDebited ? nextDepositState : null
     );
@@ -920,6 +913,23 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         }
       }
 
+      if (
+        activeBonRow &&
+        flexibleCreditStmtIndex !== null &&
+        Number(results[flexibleCreditStmtIndex]?.meta?.changes ?? 0) === 0
+      ) {
+        await rollbackDepositDebit();
+        return jsonResponse(
+          {
+            error:
+              'Konflik transaksi bersamaan pada data Bon Toko anggota. Silakan muat ulang dan coba lagi.',
+            code: 'FLEXIBLE_CREDIT_CONFLICT',
+          },
+          409
+        );
+      }
+
+      finalBonState = nextBonState;
       executed = true;
       break;
     } catch (err: unknown) {
@@ -930,6 +940,22 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         await rollbackDepositDebit();
         return jsonResponse(
           { error: 'Stok produk tidak mencukupi (konflik transaksi bersamaan).' },
+          409
+        );
+      }
+      const lowerMsg = msg.toLowerCase();
+      if (
+        lowerMsg.includes('uq_flexible_credits_active') ||
+        (lowerMsg.includes('unique constraint failed') &&
+          lowerMsg.includes('flexible_credits'))
+      ) {
+        await rollbackDepositDebit();
+        return jsonResponse(
+          {
+            error:
+              'Konflik siklus aktif Bon Toko: terjadi transaksi bersamaan untuk anggota ini. Silakan muat ulang dan coba lagi.',
+            code: 'ACTIVE_FLEXIBLE_CREDIT_CYCLE_CONFLICT',
+          },
           409
         );
       }
@@ -950,6 +976,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     );
   }
 
+  const serializedFlexibleCredit = finalBonState
+    ? serializeFlexibleCreditResponse(finalBonState, {
+        member_nrp: member?.nrp ?? activeBonRow?.member_nrp ?? null,
+        member_nama: member?.nama ?? activeBonRow?.member_nama ?? null,
+        member_satker: member?.satker ?? activeBonRow?.member_satker ?? null,
+        member_tanggal_lahir:
+          member?.tanggal_lahir ?? activeBonRow?.member_tanggal_lahir ?? null,
+        updated_at: nowIso,
+        asOfDate: getTodayJakartaIso(),
+      })
+    : null;
+
   return jsonResponse(
     {
       success: true,
@@ -969,6 +1007,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       change,
       payment_scheme: paymentScheme,
       shift_id: activeShiftId,
+      ...(serializedFlexibleCredit
+        ? {
+            flexible_credit: serializedFlexibleCredit,
+            credit_due_date: creditDueDate,
+          }
+        : {}),
     },
     201
   );
