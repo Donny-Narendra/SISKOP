@@ -1,3 +1,4 @@
+import { parseFlexibleCreditAdditionsJson } from '../../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../../lib/auth';
 import type { AppPagesFunction } from '../../../lib/types';
 
@@ -54,7 +55,10 @@ export const onRequestGet: AppPagesFunction = async ({ params, env, data }) => {
     return jsonResponse({ error: 'Data transaksi penjualan tidak ditemukan.' }, 404);
   }
 
-  const [itemsRes, memberRow, cashierRow] = await Promise.all([
+  const paidCredit = Math.max(0, Number(sale.paid_credit ?? 0));
+  const saleNumber = sale.sale_number || sale.id;
+
+  const [itemsRes, memberRow, cashierRow, bonCreditsRes] = await Promise.all([
     env.DB.prepare(
       `SELECT
          si.id,
@@ -93,7 +97,42 @@ export const onRequestGet: AppPagesFunction = async ({ params, env, data }) => {
           .bind(sale.cashier_id)
           .first<{ id: string; full_name: string }>()
       : Promise.resolve(null),
+    paidCredit > 0 && sale.member_id
+      ? env.DB.prepare(
+          `SELECT id, due_date, additions_json
+           FROM flexible_credits
+           WHERE member_id = ? AND credit_type = 'BON_TOKO'
+           ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END,
+                    last_addition_date DESC,
+                    id ASC`
+        )
+          .bind(sale.member_id)
+          .all<{ id: string; due_date: string | null; additions_json: string | null }>()
+      : Promise.resolve({
+          results: [] as Array<{
+            id: string;
+            due_date: string | null;
+            additions_json: string | null;
+          }>,
+        }),
   ]);
+
+  let creditDueDate: string | null = null;
+  if (paidCredit > 0 && sale.member_id) {
+    const cleanSaleNumber = String(saleNumber || '').trim();
+    const cleanSaleId = String(sale.id || '').trim();
+    for (const row of bonCreditsRes.results ?? []) {
+      const additions = parseFlexibleCreditAdditionsJson(row.additions_json);
+      const matchedEntry = additions.find((entry) => {
+        const ref = typeof entry.ref === 'string' ? entry.ref.trim() : '';
+        return ref !== '' && (ref === cleanSaleNumber || ref === cleanSaleId);
+      });
+      if (matchedEntry) {
+        creditDueDate = matchedEntry.due_date || row.due_date || null;
+        break;
+      }
+    }
+  }
 
   const items = (itemsRes.results ?? []).map((it, idx) => {
     const qty = Math.max(0, Number(it.qty ?? 0));
@@ -114,7 +153,6 @@ export const onRequestGet: AppPagesFunction = async ({ params, env, data }) => {
   const totalAmount = Math.max(0, Number(sale.total_amount ?? 0));
   const discount = Math.max(0, Number(sale.discount ?? 0));
   const paidDeposit = Math.max(0, Number(sale.paid_deposit ?? 0));
-  const paidCredit = Math.max(0, Number(sale.paid_credit ?? 0));
   let paidCash = Math.max(0, Number(sale.paid_cash ?? 0));
   if (paidCash === 0 && sale.payment_scheme === 'cash' && paidDeposit === 0 && paidCredit === 0) {
     paidCash = totalAmount;
@@ -127,7 +165,6 @@ export const onRequestGet: AppPagesFunction = async ({ params, env, data }) => {
 
   const cashReceived = paidCash;
   const changeAmount = Math.max(0, cashReceived + paidDeposit + paidCredit - totalAmount);
-  const saleNumber = sale.sale_number || sale.id;
 
   const receipt = {
     id: sale.id,
@@ -156,6 +193,7 @@ export const onRequestGet: AppPagesFunction = async ({ params, env, data }) => {
     change_amount: changeAmount,
     payment_scheme: sale.payment_scheme || 'cash',
     sale_status: sale.sale_status || 'completed',
+    ...(paidCredit > 0 ? { credit_due_date: creditDueDate } : {}),
     items,
   };
 
