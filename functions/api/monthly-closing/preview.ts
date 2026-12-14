@@ -1,12 +1,27 @@
+import {
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
+  type DepositMonthlySummaryBucket,
+  type DepositYearlySummaryBucket,
+} from '../../../src/shared/engines/depositSummaryEngine';
+import { isValidPeriodKey } from '../../../src/shared/engines/loanScheduleEngine';
 import { jsonResponse } from '../../lib/auth';
 import { getEffectivePeriodDateIso, toIntRupiah } from '../../lib/d1Helpers';
 import {
   analyzeFlexibleCreditsForPeriod,
+  computeShuAccruedPayableAsOf,
+  computeSingleLoanRemainingAsOf,
+  indexEngine1Loans,
+  resolveEngine1EntryEffectiveYmd,
+  type FiscalLoanQueryRow,
+  type FiscalRepaymentQueryRow,
+  type FiscalYearClosingShuQueryRow,
   type FlexibleCreditSummaryQueryRow,
+  type TitipanShuCashFlowQueryRow,
 } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
-export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
+export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
 
 export interface MemberActiveLoanTypeBreakdown {
   typeId?: string | null;
@@ -43,6 +58,7 @@ export interface MonthlyMemberSummaryRowD1 {
   newLoan: number;
   paidLoan: number;
   closingLoan: number;
+  closingSisaKliring: number;
   activeLoanTypes: MemberActiveLoanTypeBreakdown[];
   openingStoreCredit: number;
   newStoreCredit: number;
@@ -74,10 +90,12 @@ export interface MonthlyClosingSnapshotD1 {
   savingsLebaran: number;
   activeLoanCount: number;
   totalLoanReceivable: number;
+  totalSisaKliringReceivable: number;
   totalStoreCreditReceivable: number;
   totalFailedDebitReceivable: number;
   inventoryValuation: number;
   unpaidSupplierDebt: number;
+  shuAccruedPayable: number;
   totalAssets: number;
   totalLiabilities: number;
   initialCapitalAndReserves: number;
@@ -132,7 +150,12 @@ function isResignedMemberRecord(member: {
 }): boolean {
   const mst = String(member.membership_status || '').trim().toUpperCase();
   const st = String(member.status || '').trim().toLowerCase();
-  return mst === 'RESIGNED' || st === 'keluar' || (!mst && st === 'nonaktif');
+  return (
+    mst === 'RESIGNED' ||
+    mst === 'RESIGNED_DEBT' ||
+    st === 'keluar' ||
+    (!mst && st === 'nonaktif')
+  );
 }
 
 function normalizeDepositTypeCode(codeOrName?: string | null): string {
@@ -678,6 +701,7 @@ export async function calculateMonthlySnapshotD1(
     clearanceCfAllRes,
     salesRes,
     anggotaRes,
+    memberSettlementsRes,
     clearanceLogsRes,
     depositTypesRes,
     memberDepositsRes,
@@ -693,6 +717,8 @@ export async function calculateMonthlySnapshotD1(
     unpaidSupplierRow,
     opnameRes,
     flexibleCreditsRes,
+    closedYearClosingsRes,
+    titipanShuPayoutsRes,
   ] = await Promise.all([
     db.prepare(cfSql).bind(...cfBindings).all<{
       id: string;
@@ -734,7 +760,7 @@ export async function calculateMonthlySnapshotD1(
     }>(),
     db
       .prepare(
-        `SELECT id, nrp, nama, satker, nomor_referensi, status, membership_status, updated_at
+        `SELECT id, nrp, nama, satker, nomor_referensi, status, membership_status, tgl_keluar_anggota, updated_at
          FROM anggota`
       )
       .all<{
@@ -745,7 +771,19 @@ export async function calculateMonthlySnapshotD1(
         nomor_referensi: string | null;
         status: string;
         membership_status: string;
+        tgl_keluar_anggota?: string | null;
         updated_at: string | null;
+      }>(),
+    db
+      .prepare(
+        `SELECT member_id, settlement_date, settlement_type, residual_credit_id
+         FROM member_settlements`
+      )
+      .all<{
+        member_id: string;
+        settlement_date: string | null;
+        settlement_type: string | null;
+        residual_credit_id: string | null;
       }>(),
     db.prepare('SELECT anggota_id, created_at FROM member_clearance_logs').all<{
       anggota_id: string;
@@ -756,12 +794,24 @@ export async function calculateMonthlySnapshotD1(
       code: string;
       name: string;
     }>(),
-    db.prepare('SELECT id, member_id, deposit_type_id, balance FROM member_deposits').all<{
-      id: string;
-      member_id: string;
-      deposit_type_id: string;
-      balance: number;
-    }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, deposit_type_id, deposit_type_code, balance,
+                monthly_summary_json, yearly_summary_json, status, is_terminated, created_at
+         FROM member_deposits`
+      )
+      .all<{
+        id: string;
+        member_id: string;
+        deposit_type_id: string;
+        deposit_type_code?: string | null;
+        balance: number;
+        monthly_summary_json?: string | null;
+        yearly_summary_json?: string | null;
+        status?: string | null;
+        is_terminated?: number | null;
+        created_at?: string | null;
+      }>(),
     db
       .prepare(
         `SELECT id, member_deposit_id, transaction_type, amount, for_year, for_month,
@@ -783,9 +833,11 @@ export async function calculateMonthlySnapshotD1(
       }>(),
     db
       .prepare(
-        `SELECT id, loan_number, member_id, loan_type_id, amount, principal_amount,
-                sisa_pinjaman, status, disbursed_at, start_date, transaction_date,
-                created_at, cost_price, markup_amount, notes
+        `SELECT id, loan_number, member_id, loan_type_id, loan_type_code, amount, principal_amount,
+                sisa_pinjaman, status, disbursed_at, start_date, approved_at, transaction_date,
+                created_at, cost_price, markup_amount, notes,
+                remaining_principal, paid_principal, closed_at, closed_reason,
+                payment_history_json, monthly_summary_json, yearly_summary_json
          FROM loans`
       )
       .all<{
@@ -793,17 +845,26 @@ export async function calculateMonthlySnapshotD1(
         loan_number: string | null;
         member_id: string;
         loan_type_id: string | null;
+        loan_type_code?: string | null;
         amount: number;
         principal_amount: number;
-        sisa_pinjaman: number;
+        sisa_pinjaman: number | null;
         status: string;
         disbursed_at: string | null;
         start_date: string | null;
+        approved_at?: string | null;
         transaction_date: string | null;
         created_at: string;
         cost_price: number;
         markup_amount: number;
         notes: string | null;
+        remaining_principal?: number | null;
+        paid_principal?: number | null;
+        closed_at?: string | null;
+        closed_reason?: string | null;
+        payment_history_json?: string | null;
+        monthly_summary_json?: string | null;
+        yearly_summary_json?: string | null;
       }>(),
     db.prepare('SELECT id, code, name FROM loan_types').all<{
       id: string;
@@ -934,6 +995,25 @@ export async function calculateMonthlySnapshotD1(
          FROM flexible_credits`
       )
       .all<FlexibleCreditSummaryQueryRow>(),
+    db
+      .prepare(
+        `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
+         FROM fiscal_year_closings
+         WHERE UPPER(COALESCE(status, 'CLOSED')) = 'CLOSED'`
+      )
+      .all<FiscalYearClosingShuQueryRow>(),
+    db
+      .prepare(
+        `SELECT id, direction, amount, category,
+                COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) AS eff_date,
+                created_at
+         FROM cash_flow
+         WHERE LOWER(COALESCE(direction, '')) = 'out'
+           AND UPPER(REPLACE(REPLACE(TRIM(COALESCE(category, '')), ' ', '_'), '-', '_')) = 'PEMBAYARAN_TITIPAN_SHU'
+           AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
+      )
+      .bind(monthEndDate)
+      .all<TitipanShuCashFlowQueryRow>(),
   ]);
 
   // ── 1. Arus Kas ──
@@ -1035,7 +1115,9 @@ export async function calculateMonthlySnapshotD1(
 
   const closingCashBalance = openingCashBalance + monthlyCashIn - monthlyCashOut;
 
-  // ── 2a. Indeks Simpanan ──
+  // ── 2a. Indeks Simpanan (Mesin 2 monthly_summary_json + fallback pra-cutover deposit_transactions) ──
+  const targetPeriod = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+
   const depositTypeCodeById = new Map<string, string>();
   for (const dt of depositTypesRes.results ?? []) {
     depositTypeCodeById.set(dt.id, normalizeDepositTypeCode(dt.code || dt.name));
@@ -1043,18 +1125,57 @@ export async function calculateMonthlySnapshotD1(
 
   const mdById = new Map<string, (NonNullable<typeof memberDepositsRes.results>)[number]>();
   const mdsByMemberId = new Map<string, NonNullable<typeof memberDepositsRes.results>>();
+  const engine2DepositById = new Map<
+    string,
+    {
+      monthlySummary: Record<string, DepositMonthlySummaryBucket>;
+      yearlySummary: Record<string, DepositYearlySummaryBucket>;
+      allPeriodKeys: string[];
+      earliestPeriod: string;
+    }
+  >();
+  const engine2DepositIds = new Set<string>();
+  const memberHasDepositMutationInMonth = new Set<string>();
+
   for (const md of memberDepositsRes.results ?? []) {
     mdById.set(md.id, md);
     const list = mdsByMemberId.get(md.member_id) ?? [];
     list.push(md);
     mdsByMemberId.set(md.member_id, list);
+
+    const monthlySummary = parseDepositSummaryJson(md.monthly_summary_json);
+    const yearlySummary = parseDepositYearlySummaryJson(md.yearly_summary_json);
+    const allPeriodKeys = Object.keys(monthlySummary)
+      .filter((k) => isValidPeriodKey(k))
+      .sort();
+
+    if (allPeriodKeys.length > 0) {
+      const earliestPeriod = allPeriodKeys[0]!;
+      engine2DepositIds.add(md.id);
+      engine2DepositById.set(md.id, {
+        monthlySummary,
+        yearlySummary,
+        allPeriodKeys,
+        earliestPeriod,
+      });
+
+      if (targetPeriod >= earliestPeriod) {
+        const bucket = monthlySummary[targetPeriod];
+        if (
+          bucket &&
+          md.member_id &&
+          (toIntRupiah(bucket.in, 0) > 0 || toIntRupiah(bucket.out, 0) > 0)
+        ) {
+          memberHasDepositMutationInMonth.add(md.member_id);
+        }
+      }
+    }
   }
 
   const mdHasAnyTx = new Set<string>();
   const beforeNetByMdId = new Map<string, number>();
   const inMonthInByMdId = new Map<string, number>();
   const inMonthOutByMdId = new Map<string, number>();
-  const memberHasDepositMutationInMonth = new Set<string>();
   const clearanceTxDateByMember = new Map<string, string>();
 
   for (const tx of depositTxRes.results ?? []) {
@@ -1070,6 +1191,11 @@ export async function calculateMonthlySnapshotD1(
       if (cDate) {
         clearanceTxDateByMember.set(mId, resolveLatestDate(clearanceTxDateByMember.get(mId), cDate));
       }
+    }
+
+    const e2 = engine2DepositById.get(mdId);
+    if (e2 && targetPeriod >= e2.earliestPeriod) {
+      continue;
     }
 
     const bucket = classifyDepositTxPeriod(
@@ -1092,7 +1218,7 @@ export async function calculateMonthlySnapshotD1(
     }
   }
 
-  // ── 2b. Pinjaman & Deduplikasi Angsuran ──
+  // ── 2b. Pinjaman (Mesin 1 JSON + Deduplikasi Angsuran Pra-Cutover) ──
   const loanTypeMap = new Map<string, { code: string | null; name: string }>();
   for (const lt of loanTypesRes.results ?? []) {
     loanTypeMap.set(lt.id, {
@@ -1101,9 +1227,14 @@ export async function calculateMonthlySnapshotD1(
     });
   }
 
+  const allLoansRaw = loansRes.results ?? [];
+  const { byId: engine1ById, engine1LoanIds } = indexEngine1Loans(
+    allLoansRaw as unknown as FiscalLoanQueryRow[]
+  );
+
   const loanMap = new Map<string, (NonNullable<typeof loansRes.results>)[number]>();
   const loansByMemberId = new Map<string, NonNullable<typeof loansRes.results>>();
-  for (const l of loansRes.results ?? []) {
+  for (const l of allLoansRaw) {
     loanMap.set(l.id, l);
     const list = loansByMemberId.get(l.member_id) ?? [];
     list.push(l);
@@ -1135,23 +1266,43 @@ export async function calculateMonthlySnapshotD1(
     if (isClearanceLoanRepayment(r) && pDate) {
       clearanceRepayDateByMember.set(mId, resolveLatestDate(clearanceRepayDateByMember.get(mId), pDate));
     }
+    if (engine1LoanIds.has(r.loan_id)) continue;
     if (toIntRupiah(r.amount_paid, 0) > 0 && (!pDate || (pDate >= monthStartDate && pDate <= monthEndDate))) {
       memberHasLoanActivityInMonth.add(mId);
     }
   }
 
-  for (const l of loansRes.results ?? []) {
+  for (const l of allLoansRaw) {
     const st = String(l.status || '').toLowerCase();
     if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(st)) continue;
     const eff = resolveLoanEffectiveDate(l);
     if (eff && eff >= monthStartDate && eff <= monthEndDate && l.member_id) {
       memberHasLoanActivityInMonth.add(l.member_id);
     }
+    const info = engine1ById.get(l.id);
+    if (info && info.hasEngine1Json && l.member_id) {
+      if (info.paymentHistory.length > 0) {
+        for (const entry of info.paymentHistory) {
+          if (toIntRupiah(entry.amount, 0) <= 0) continue;
+          const pDate = resolveEngine1EntryEffectiveYmd(entry);
+          if (!pDate || (pDate >= monthStartDate && pDate <= monthEndDate)) {
+            memberHasLoanActivityInMonth.add(l.member_id);
+            break;
+          }
+        }
+      } else if (Object.keys(info.monthlySummary).length > 0) {
+        const bucket = info.monthlySummary[targetPeriod];
+        if (bucket && toIntRupiah(bucket.paid, 0) > 0) {
+          memberHasLoanActivityInMonth.add(l.member_id);
+        }
+      }
+    }
   }
 
   // ── 2c. Bon Toko & Belanja Anggota (utamakan Mesin 3 flexible_credits BON_TOKO) ──
+  const flexCreditsRows = flexibleCreditsRes.results ?? [];
   const flexPeriodAnalysis = analyzeFlexibleCreditsForPeriod(
-    flexibleCreditsRes.results ?? [],
+    flexCreditsRows,
     monthEndDate,
     monthStartDate
   );
@@ -1159,6 +1310,30 @@ export async function calculateMonthlySnapshotD1(
   const flexTalangan = flexPeriodAnalysis.byType.DANA_TALANGAN;
   const flexBayarSendiri = flexPeriodAnalysis.byType.BAYAR_SENDIRI;
   const flexSisaKliring = flexPeriodAnalysis.byType.SISA_KLIRING;
+
+  const sisaKliringOpenedDateByMember = new Map<string, string>();
+  const sisaKliringClosedInMonthByMember = new Set<string>();
+  for (const fc of flexCreditsRows) {
+    if (String(fc.credit_type || '').trim().toUpperCase() !== 'SISA_KLIRING') continue;
+    const mId = String(fc.member_id || '').trim();
+    if (!mId) continue;
+    const openedYmd = extractDatePart(fc.opened_date);
+    if (openedYmd) {
+      sisaKliringOpenedDateByMember.set(
+        mId,
+        resolveLatestDate(sisaKliringOpenedDateByMember.get(mId), openedYmd)
+      );
+    }
+    const closedYmd = extractDatePart(fc.closed_at);
+    if (
+      closedYmd &&
+      closedYmd >= monthStartDate &&
+      closedYmd <= monthEndDate &&
+      toIntRupiah(fc.remaining_balance, 0) <= 0
+    ) {
+      sisaKliringClosedInMonthByMember.add(mId);
+    }
+  }
 
   const memberPriorCreditSales = new Map<string, number>();
   const memberNewStoreCreditMap = new Map<string, number>();
@@ -1254,7 +1429,24 @@ export async function calculateMonthlySnapshotD1(
     }
   }
 
-  // ── 2d. Tanggal Kliring Anggota RESIGNED ──
+  // ── 2d. Tanggal Kliring Anggota RESIGNED / RESIGNED_DEBT ──
+  const settlementByMemberId = new Map<
+    string,
+    { settlementDate: string; settlementType: string; residualCreditId: string | null }
+  >();
+  for (const row of memberSettlementsRes.results ?? []) {
+    if (!row.member_id) continue;
+    const sDate = extractDatePart(row.settlement_date);
+    const existing = settlementByMemberId.get(row.member_id);
+    if (!existing || (sDate && (!existing.settlementDate || sDate > existing.settlementDate))) {
+      settlementByMemberId.set(row.member_id, {
+        settlementDate: sDate,
+        settlementType: String(row.settlement_type || '').trim().toUpperCase(),
+        residualCreditId: row.residual_credit_id ?? null,
+      });
+    }
+  }
+
   const clearanceLogDateByMember = new Map<string, string>();
   for (const log of clearanceLogsRes.results ?? []) {
     const d = extractDatePart(log.created_at);
@@ -1271,7 +1463,14 @@ export async function calculateMonthlySnapshotD1(
   const clearanceDateByMemberId = new Map<string, string>();
 
   for (const m of anggotaRows) {
-    if (!isResignedMemberRecord(m)) continue;
+    const settlementInfo = settlementByMemberId.get(m.id);
+    if (!isResignedMemberRecord(m) && !settlementInfo) continue;
+
+    if (settlementInfo?.settlementDate) {
+      clearanceDateByMemberId.set(m.id, settlementInfo.settlementDate);
+      continue;
+    }
+
     const fromLog = clearanceLogDateByMember.get(m.id) || '';
     if (fromLog) {
       clearanceDateByMemberId.set(m.id, fromLog);
@@ -1300,6 +1499,18 @@ export async function calculateMonthlySnapshotD1(
     const fromRepay = clearanceRepayDateByMember.get(m.id) || '';
     if (fromRepay) {
       clearanceDateByMemberId.set(m.id, fromRepay);
+      continue;
+    }
+
+    const fromTglKeluar = extractDatePart(m.tgl_keluar_anggota);
+    if (fromTglKeluar) {
+      clearanceDateByMemberId.set(m.id, fromTglKeluar);
+      continue;
+    }
+
+    const fromSisaOpened = sisaKliringOpenedDateByMember.get(m.id) || '';
+    if (fromSisaOpened) {
+      clearanceDateByMemberId.set(m.id, fromSisaOpened);
       continue;
     }
 
@@ -1376,7 +1587,7 @@ export async function calculateMonthlySnapshotD1(
     }
   }
 
-  // ── 3. Margin Pembiayaan Barang ──
+  // ── 3. Margin Pembiayaan Barang (Mesin 1 JSON + fallback pra-cutover loan_repayments) ──
   const scheduleLookup = new Map<string, (NonNullable<typeof schedulesRes.results>)[number]>();
   for (const s of schedulesRes.results ?? []) {
     scheduleLookup.set(s.id, s);
@@ -1387,7 +1598,96 @@ export async function calculateMonthlySnapshotD1(
   const memberMonthlyLoanMarginMap = new Map<string, number>();
   const memberYtdLoanMarginScanMap = new Map<string, number>();
 
+  const recordLoanMargin = (memberId: string, marginPortion: number, effDate: string | null) => {
+    if (marginPortion <= 0) return;
+    const isInMonth = !effDate || (effDate >= monthStartDate && effDate <= monthEndDate);
+    ytdFinancingMarginScan += marginPortion;
+    if (memberId) {
+      memberYtdLoanMarginScanMap.set(
+        memberId,
+        (memberYtdLoanMarginScanMap.get(memberId) || 0) + marginPortion
+      );
+    }
+    if (isInMonth) {
+      monthlyFinancingMargin += marginPortion;
+      if (memberId) {
+        memberMonthlyLoanMarginMap.set(
+          memberId,
+          (memberMonthlyLoanMarginMap.get(memberId) || 0) + marginPortion
+        );
+      }
+    }
+  };
+
+  for (const loan of allLoansRaw) {
+    const info = engine1ById.get(loan.id);
+    if (!info || !info.hasEngine1Json) continue;
+    const st = String(loan.status || '').trim().toLowerCase();
+    if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(st)) continue;
+
+    const totalAkad = Math.max(
+      0,
+      toIntRupiah(loan.principal_amount, 0) > 0
+        ? toIntRupiah(loan.principal_amount, 0)
+        : toIntRupiah(loan.amount, 0)
+    );
+    const totalMargin = Math.max(0, toIntRupiah(loan.markup_amount, 0));
+
+    if (info.paymentHistory.length > 0) {
+      for (const entry of info.paymentHistory) {
+        if (entry.kind === 'KOMPENSASI_TOPUP') continue;
+        const methodUpper = String(entry.method || '').trim().toUpperCase();
+        const refUpper = String(entry.ref || '').trim().toUpperCase();
+        if (
+          methodUpper === 'SALDO_AWAL' ||
+          methodUpper === 'SALDO_AWAL_MIGRASI' ||
+          methodUpper === 'MIGRASI_AWAL' ||
+          refUpper.startsWith('KW-MIGRASI/') ||
+          isTopupCompensationPaymentMethod(entry.method)
+        ) {
+          continue;
+        }
+        const paidAmt = Math.max(0, toIntRupiah(entry.amount, 0));
+        if (paidAmt <= 0) continue;
+
+        const pDate = resolveEngine1EntryEffectiveYmd(entry);
+        const inTargetRange = needFullYtdScan
+          ? !pDate || (pDate >= yearStartDate && pDate <= monthEndDate)
+          : !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
+        if (!inTargetRange) continue;
+
+        const marginPortion =
+          totalAkad > 0 && totalMargin > 0
+            ? Math.min(paidAmt, Math.round((paidAmt / totalAkad) * totalMargin))
+            : 0;
+        recordLoanMargin(loan.member_id || '', marginPortion, pDate);
+      }
+      continue;
+    }
+
+    if (totalMargin > 0 && totalAkad > 0 && Object.keys(info.monthlySummary).length > 0) {
+      const scanStart = needFullYtdScan ? yearStartDate : monthStartDate;
+      const startPeriod = scanStart.slice(0, 7);
+      const endPeriod = monthEndDate.slice(0, 7);
+      for (const [periodKey, bucket] of Object.entries(info.monthlySummary)) {
+        if (!isValidPeriodKey(periodKey) || periodKey < startPeriod || periodKey > endPeriod) {
+          continue;
+        }
+        const paidAmt = Math.max(0, toIntRupiah(bucket.paid, 0));
+        if (paidAmt <= 0) continue;
+        const pDate = getEffectivePeriodDateIso(
+          Number(periodKey.slice(0, 4)),
+          Number(periodKey.slice(5, 7))
+        );
+        if (pDate < scanStart || pDate > monthEndDate) continue;
+        const marginPortion = Math.min(paidAmt, Math.round((paidAmt / totalAkad) * totalMargin));
+        recordLoanMargin(loan.member_id || '', marginPortion, pDate);
+      }
+    }
+  }
+
   for (const r of cleanedRepayments) {
+    if (r.loan_id && engine1LoanIds.has(r.loan_id)) continue;
     const method = String(r.payment_method || '').toUpperCase();
     if (method === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(method)) continue;
     const paidAmt = Math.max(0, toIntRupiah(r.amount_paid, 0));
@@ -1421,23 +1721,10 @@ export async function calculateMonthlySnapshotD1(
       marginPortion = portions.marginPortion;
     }
 
-    if (marginPortion > 0) {
-      const isInMonth = !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
-      const mId = loan?.member_id || '';
-      ytdFinancingMarginScan += marginPortion;
-      if (mId) {
-        memberYtdLoanMarginScanMap.set(mId, (memberYtdLoanMarginScanMap.get(mId) || 0) + marginPortion);
-      }
-      if (isInMonth) {
-        monthlyFinancingMargin += marginPortion;
-        if (mId) {
-          memberMonthlyLoanMarginMap.set(mId, (memberMonthlyLoanMarginMap.get(mId) || 0) + marginPortion);
-        }
-      }
-    }
+    recordLoanMargin(loan?.member_id || '', marginPortion, pDate);
   }
 
-  // ── 4. Susun Member Summaries (ACTIVE vs RESIGNED) ──
+  // ── 4. Susun Member Summaries (3 Status: ACTIVE, RESIGNED_DEBT, RESIGNED) ──
   interface MemberEntrySpec {
     memberId: string;
     memberNrp: string;
@@ -1446,6 +1733,7 @@ export async function calculateMonthlySnapshotD1(
     nomorReferensi: string | null;
     memberStatus: MonthlyMemberSummaryStatus;
     needsResignationClearance: boolean;
+    sisaKliringAtMonthEnd: number;
   }
 
   const memberSpecs: MemberEntrySpec[] = [];
@@ -1456,14 +1744,21 @@ export async function calculateMonthlySnapshotD1(
     const satker = m.satker ? String(m.satker).trim() : null;
     const nomorReferensi = m.nomor_referensi ? String(m.nomor_referensi).trim() : null;
     const prevMember = prevMemberById.get(m.id);
+    const prevLoanOrKliring = prevMember
+      ? Math.max(
+          toIntRupiah(prevMember.closing_loan, 0),
+          toIntRupiah(prevMember.closing_sisa_kliring, 0)
+        )
+      : 0;
     const prevTotalBalance = prevMember
       ? toIntRupiah(prevMember.closing_savings_total, 0) +
-        toIntRupiah(prevMember.closing_loan, 0) +
+        prevLoanOrKliring +
         toIntRupiah(prevMember.closing_store_credit, 0) +
         toIntRupiah(prevMember.closing_failed_debit, 0)
       : 0;
 
-    if (!isResignedMemberRecord(m)) {
+    const settlementInfo = settlementByMemberId.get(m.id);
+    if (!isResignedMemberRecord(m) && !settlementInfo) {
       memberSpecs.push({
         memberId: m.id,
         memberNrp: stripResignedNrpPrefix(m.nrp),
@@ -1472,6 +1767,7 @@ export async function calculateMonthlySnapshotD1(
         nomorReferensi,
         memberStatus: 'ACTIVE',
         needsResignationClearance: false,
+        sisaKliringAtMonthEnd: 0,
       });
       continue;
     }
@@ -1486,18 +1782,43 @@ export async function calculateMonthlySnapshotD1(
         nomorReferensi,
         memberStatus: 'ACTIVE',
         needsResignationClearance: false,
+        sisaKliringAtMonthEnd: 0,
       });
       continue;
     }
 
+    const sisaBucket = flexSisaKliring.byMember.get(m.id);
+    const sisaKliringAtMonthEnd = Math.max(0, sisaBucket?.remainingAsOf ?? 0);
     const clearedInMonth = cDate !== '' && cDate >= monthStartDate && cDate <= monthEndDate;
+    const paidOffSisaKliringInMonth = Boolean(
+      (sisaBucket &&
+        sisaBucket.remainingAsOf === 0 &&
+        (sisaBucket.inMonthPaid > 0 || sisaBucket.beforeRemaining > 0)) ||
+        sisaKliringClosedInMonthByMember.has(m.id)
+    );
     const hasMonthActivity =
       memberHasDepositMutationInMonth.has(m.id) ||
       memberHasLoanActivityInMonth.has(m.id) ||
       memberHasStoreActivityInMonth.has(m.id) ||
       memberHasFailedDebitActivityInMonth.has(m.id);
 
-    if (clearedInMonth || prevTotalBalance > 0 || hasMonthActivity) {
+    if (sisaKliringAtMonthEnd > 0) {
+      memberSpecs.push({
+        memberId: m.id,
+        memberNrp: stripResignedNrpPrefix(m.nrp),
+        memberName: String(m.nama || '').trim(),
+        satker,
+        nomorReferensi,
+        memberStatus: 'RESIGNED_DEBT',
+        needsResignationClearance: true,
+        sisaKliringAtMonthEnd,
+      });
+    } else if (
+      clearedInMonth ||
+      paidOffSisaKliringInMonth ||
+      prevTotalBalance > 0 ||
+      hasMonthActivity
+    ) {
       memberSpecs.push({
         memberId: m.id,
         memberNrp: stripResignedNrpPrefix(m.nrp),
@@ -1506,6 +1827,7 @@ export async function calculateMonthlySnapshotD1(
         nomorReferensi,
         memberStatus: 'RESIGNED',
         needsResignationClearance: true,
+        sisaKliringAtMonthEnd: 0,
       });
     }
   }
@@ -1514,9 +1836,13 @@ export async function calculateMonthlySnapshotD1(
     for (const pm of prevMemberSummaries) {
       const mId = String(pm.member_id || '');
       if (!mId || seenMemberIds.has(mId)) continue;
+      const prevLoanOrKliring = Math.max(
+        toIntRupiah(pm.closing_loan, 0),
+        toIntRupiah(pm.closing_sisa_kliring, 0)
+      );
       const prevTotal =
         toIntRupiah(pm.closing_savings_total, 0) +
-        toIntRupiah(pm.closing_loan, 0) +
+        prevLoanOrKliring +
         toIntRupiah(pm.closing_store_credit, 0) +
         toIntRupiah(pm.closing_failed_debit, 0);
       if (String(pm.member_status || '').toUpperCase() === 'ACTIVE' && prevTotal > 0) {
@@ -1528,6 +1854,7 @@ export async function calculateMonthlySnapshotD1(
           nomorReferensi: pm.nomor_referensi ? String(pm.nomor_referensi).trim() : null,
           memberStatus: 'ACTIVE',
           needsResignationClearance: false,
+          sisaKliringAtMonthEnd: 0,
         });
       }
     }
@@ -1559,16 +1886,54 @@ export async function calculateMonthlySnapshotD1(
     }
 
     for (const md of memberMds) {
-      const code = depositTypeCodeById.get(md.deposit_type_id) || '';
+      const code =
+        normalizeDepositTypeCode(md.deposit_type_code) ||
+        depositTypeCodeById.get(md.deposit_type_id) ||
+        '';
       if (code !== 'POKOK' && code !== 'WAJIB' && code !== 'BELANJA' && code !== 'LEBARAN') continue;
       const b = buckets[code];
+      const e2 = engine2DepositById.get(md.id);
+
+      if (e2 && targetPeriod >= e2.earliestPeriod) {
+        const monthBucket = e2.monthlySummary[targetPeriod];
+        b.inAmt += monthBucket ? Math.max(0, toIntRupiah(monthBucket.in, 0)) : 0;
+        b.outAmt += monthBucket ? Math.max(0, toIntRupiah(monthBucket.out, 0)) : 0;
+
+        if (!hasValidMemberRollForward) {
+          const priorKeys = e2.allPeriodKeys.filter((k) => k < targetPeriod);
+          if (priorKeys.length > 0) {
+            b.opening += Math.max(
+              0,
+              toIntRupiah(e2.monthlySummary[priorKeys[priorKeys.length - 1]!]!.end_bal, 0)
+            );
+          } else if (mdHasAnyTx.has(md.id)) {
+            b.opening += Math.max(0, beforeNetByMdId.get(md.id) || 0);
+          }
+        }
+        continue;
+      }
+
       if (!hasValidMemberRollForward) {
         if (mdHasAnyTx.has(md.id)) {
           b.opening += beforeNetByMdId.get(md.id) || 0;
           b.inAmt += inMonthInByMdId.get(md.id) || 0;
           b.outAmt += inMonthOutByMdId.get(md.id) || 0;
         } else {
-          b.opening += Math.max(0, toIntRupiah(md.balance, 0));
+          const yearlySummary = parseDepositYearlySummaryJson(md.yearly_summary_json);
+          const yearKeys = Object.keys(yearlySummary)
+            .filter((y) => /^\d{4}$/.test(y) && Number(y) <= year)
+            .sort();
+          if (yearKeys.length > 0) {
+            b.opening += Math.max(
+              0,
+              toIntRupiah(yearlySummary[yearKeys[yearKeys.length - 1]!]!.end_bal, 0)
+            );
+          } else if (!e2) {
+            const mdDate = extractDatePart(md.created_at);
+            if (!mdDate || mdDate <= monthEndDate) {
+              b.opening += Math.max(0, toIntRupiah(md.balance, 0));
+            }
+          }
         }
       } else {
         b.inAmt += inMonthInByMdId.get(md.id) || 0;
@@ -1613,12 +1978,13 @@ export async function calculateMonthlySnapshotD1(
     const activeLoanTypeMap = new Map<string, MemberActiveLoanTypeBreakdown>();
 
     for (const loan of memberLoans) {
-      const effectiveDate = resolveLoanEffectiveDate(loan);
+      const effectiveDate =
+        resolveLoanEffectiveDate(loan) || extractDatePart(loan.approved_at);
       if (effectiveDate && effectiveDate > monthEndDate) continue;
 
       memberEligibleLoanCount += 1;
       const st = String(loan.status || '').toLowerCase();
-      const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid'].includes(st);
+      const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid', 'settled'].includes(st);
       const principal = Math.max(
         0,
         toIntRupiah(loan.principal_amount, 0) > 0
@@ -1627,31 +1993,65 @@ export async function calculateMonthlySnapshotD1(
       );
       const loanRepays = cleanedRepaymentsByLoanId.get(loan.id) ?? [];
       const isOpeningLoan = isOpeningBalanceLoanRecord(loan);
+      const engine1Info = engine1ById.get(loan.id);
 
       let paidBeforeStart = 0;
       let paidInMonth = 0;
       let paidAfterEnd = 0;
-      for (const r of loanRepays) {
-        const amt = Math.max(0, toIntRupiah(r.amount_paid, 0));
-        if (amt <= 0) continue;
-        const pDate = resolveLoanRepaymentEffectiveDate(r);
-        if (pDate) {
-          if (pDate < monthStartDate) paidBeforeStart += amt;
-          else if (pDate <= monthEndDate) paidInMonth += amt;
-          else paidAfterEnd += amt;
-        } else {
-          const bucket = classifyPeriodRow(r, year, month, monthStartDate, monthEndDate, true);
-          if (bucket === 'before') paidBeforeStart += amt;
-          else if (bucket === 'in_month') paidInMonth += amt;
-          else paidAfterEnd += amt;
-        }
-      }
+      let remainingAtMonthEnd = 0;
 
-      const currentRem = isClosedStatus ? 0 : Math.max(0, toIntRupiah(loan.sisa_pinjaman, 0));
-      const remainingAtMonthEnd = Math.min(
-        principal || currentRem + paidAfterEnd,
-        currentRem + paidAfterEnd
-      );
+      if (engine1Info && engine1Info.hasEngine1Json) {
+        if (engine1Info.paymentHistory.length > 0) {
+          for (const entry of engine1Info.paymentHistory) {
+            const amt = Math.max(0, toIntRupiah(entry.amount, 0));
+            if (amt <= 0) continue;
+            const pDate = resolveEngine1EntryEffectiveYmd(entry);
+            if (pDate) {
+              if (pDate < monthStartDate) paidBeforeStart += amt;
+              else if (pDate <= monthEndDate) paidInMonth += amt;
+              else paidAfterEnd += amt;
+            } else {
+              paidInMonth += amt;
+            }
+          }
+        } else if (Object.keys(engine1Info.monthlySummary).length > 0) {
+          for (const [periodKey, bucket] of Object.entries(engine1Info.monthlySummary)) {
+            if (!isValidPeriodKey(periodKey)) continue;
+            const amt = Math.max(0, toIntRupiah(bucket.paid, 0));
+            if (amt <= 0) continue;
+            if (periodKey < targetPeriod) paidBeforeStart += amt;
+            else if (periodKey === targetPeriod) paidInMonth += amt;
+            else paidAfterEnd += amt;
+          }
+        }
+        remainingAtMonthEnd = computeSingleLoanRemainingAsOf(
+          engine1Info,
+          loanRepays as unknown as FiscalRepaymentQueryRow[],
+          monthEndDate
+        );
+      } else {
+        for (const r of loanRepays) {
+          const amt = Math.max(0, toIntRupiah(r.amount_paid, 0));
+          if (amt <= 0) continue;
+          const pDate = resolveLoanRepaymentEffectiveDate(r);
+          if (pDate) {
+            if (pDate < monthStartDate) paidBeforeStart += amt;
+            else if (pDate <= monthEndDate) paidInMonth += amt;
+            else paidAfterEnd += amt;
+          } else {
+            const bucket = classifyPeriodRow(r, year, month, monthStartDate, monthEndDate, true);
+            if (bucket === 'before') paidBeforeStart += amt;
+            else if (bucket === 'in_month') paidInMonth += amt;
+            else paidAfterEnd += amt;
+          }
+        }
+
+        const currentRem = isClosedStatus ? 0 : Math.max(0, toIntRupiah(loan.sisa_pinjaman, 0));
+        remainingAtMonthEnd = Math.min(
+          principal || currentRem + paidAfterEnd,
+          currentRem + paidAfterEnd
+        );
+      }
 
       const isDisbursedInMonth =
         !isOpeningLoan &&
@@ -1688,7 +2088,7 @@ export async function calculateMonthlySnapshotD1(
           (toIntRupiah(loan.cost_price, 0) > 0 || toIntRupiah(loan.markup_amount, 0) > 0
             ? 'Pembiayaan Barang'
             : 'Reguler');
-        const resolvedTypeCode = mappedLt?.code ?? null;
+        const resolvedTypeCode = mappedLt?.code ?? loan.loan_type_code ?? null;
         const existingType = activeLoanTypeMap.get(resolvedTypeName);
         if (existingType) existingType.remaining += remainingAtMonthEnd;
         else {
@@ -1747,21 +2147,43 @@ export async function calculateMonthlySnapshotD1(
     let closingLoan = hasValidMemberRollForward
       ? Math.max(0, Math.round(openingLoan + newLoan - paidLoan))
       : Math.max(0, Math.round(bootstrapClosingLoan));
+    let closingSisaKliring = 0;
+    let activeLoanTypes: MemberActiveLoanTypeBreakdown[] = [];
 
-    if (spec.needsResignationClearance) {
+    if (spec.memberStatus === 'RESIGNED_DEBT') {
+      const sisaKliring = spec.sisaKliringAtMonthEnd;
+      const nonKliringResidual = Math.max(0, Math.round(openingLoan + newLoan - paidLoan - sisaKliring));
+      if (nonKliringResidual > 0) {
+        paidLoan += nonKliringResidual;
+      }
+      closingSisaKliring = sisaKliring;
+      closingLoan = sisaKliring;
+      activeLoanCount += 1;
+      activeLoanTypes = [
+        {
+          typeId: null,
+          typeCode: 'SISA_KLIRING',
+          typeName: 'Sisa Kliring Anggota Keluar',
+          remaining: sisaKliring,
+        },
+      ];
+    } else if (spec.needsResignationClearance) {
       const residual = Math.max(0, Math.round(openingLoan + newLoan - paidLoan));
       if (residual > 0) paidLoan += residual;
       closingLoan = 0;
-    } else if (memberActiveLoans > 0) {
-      activeLoanCount += memberActiveLoans;
-    } else if (closingLoan > 0 && memberEligibleLoanCount === 0) {
-      activeLoanCount += 1;
+      closingSisaKliring = 0;
+      activeLoanTypes = [];
+    } else {
+      if (memberActiveLoans > 0) {
+        activeLoanCount += memberActiveLoans;
+      } else if (closingLoan > 0 && memberEligibleLoanCount === 0) {
+        activeLoanCount += 1;
+      }
+      activeLoanTypes =
+        closingLoan <= 0
+          ? []
+          : Array.from(activeLoanTypeMap.values()).sort((a, b) => b.remaining - a.remaining);
     }
-
-    const activeLoanTypes: MemberActiveLoanTypeBreakdown[] =
-      spec.needsResignationClearance || closingLoan <= 0
-        ? []
-        : Array.from(activeLoanTypeMap.values()).sort((a, b) => b.remaining - a.remaining);
 
     // Store credit (utamakan Mesin 3 BON_TOKO bila anggota sudah memakai flexible_credits)
     const flexBonMember = flexBon.byMember.get(mId);
@@ -1863,6 +2285,7 @@ export async function calculateMonthlySnapshotD1(
       newLoan,
       paidLoan,
       closingLoan,
+      closingSisaKliring,
       activeLoanTypes,
       openingStoreCredit,
       newStoreCredit,
@@ -1894,6 +2317,7 @@ export async function calculateMonthlySnapshotD1(
   const savingsLebaran = memberSummaries.reduce((acc, m) => acc + m.closingLebaran, 0);
   const totalSavingsBalance = memberSummaries.reduce((acc, m) => acc + m.closingSavingsTotal, 0);
   const totalLoanReceivable = memberSummaries.reduce((acc, m) => acc + m.closingLoan, 0);
+  const totalSisaKliringReceivable = memberSummaries.reduce((acc, m) => acc + m.closingSisaKliring, 0);
   const memberStoreCreditTotal = memberSummaries.reduce((acc, m) => acc + m.closingStoreCredit, 0);
   const totalFailedDebitReceivable = memberSummaries.reduce((acc, m) => acc + m.closingFailedDebit, 0);
 
@@ -2040,6 +2464,12 @@ export async function calculateMonthlySnapshotD1(
   const monthlyNetShu = monthlyGrossProfit + monthlyFinancingMargin + monthlyOpnameImpact - monthlyOpex;
   const ytdNetShu = ytdGrossProfit + ytdFinancingMargin + ytdOpnameImpact - ytdOpex;
 
+  const shuAccruedPayable = computeShuAccruedPayableAsOf({
+    closedYearClosings: closedYearClosingsRes.results ?? [],
+    titipanShuCashFlows: titipanShuPayoutsRes.results ?? [],
+    endDate: monthEndDate,
+  });
+
   // Neraca 2 sisi (Aktiva = Passiva)
   const totalAssets =
     closingCashBalance +
@@ -2047,7 +2477,7 @@ export async function calculateMonthlySnapshotD1(
     totalStoreCreditReceivable +
     totalFailedDebitReceivable +
     inventoryValuation;
-  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt;
+  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt + shuAccruedPayable;
   const initialCapitalAndReserves = totalAssets - totalLiabilities - ytdNetShu;
   const totalEquity = initialCapitalAndReserves + ytdNetShu;
   const totalPassiva = totalLiabilities + totalEquity;
@@ -2067,10 +2497,12 @@ export async function calculateMonthlySnapshotD1(
     savingsLebaran,
     activeLoanCount,
     totalLoanReceivable,
+    totalSisaKliringReceivable,
     totalStoreCreditReceivable,
     totalFailedDebitReceivable,
     inventoryValuation,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     totalAssets,
     totalLiabilities,
     initialCapitalAndReserves,
