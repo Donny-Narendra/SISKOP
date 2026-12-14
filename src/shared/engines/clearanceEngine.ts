@@ -224,7 +224,9 @@ function getWaterfallPriorityRank(item: ClearanceObligationItem): number {
   const loanTypeCode = String(item.loan_type_code ?? '')
     .trim()
     .toUpperCase();
-  return loanTypeCode === '' || loanTypeCode === 'REGULER' ? 5 : 4;
+  return loanTypeCode === '' || loanTypeCode === 'REGULER' || loanTypeCode === 'GAJISIPA'
+    ? 5
+    : 4;
 }
 
 function compareAscii(a: string, b: string): number {

@@ -334,4 +334,37 @@ describe('Phase 119 — Clearance Engine & Deposit Closeout', () => {
       }),
     ]);
   });
+
+  it('treats GAJISIPA (Pinjaman Reguler master code) as rank 5 after Non-Reguler PEMBIAYAAN_BARANG', () => {
+    const result = allocateDeficitWaterfall(500_000, [
+      {
+        id: 'loan-gajisipa',
+        source: 'SCHEDULED_LOAN',
+        loan_type_code: 'GAJISIPA',
+        approval_date: '2026-01-01',
+        remaining_amount: 600_000,
+      },
+      {
+        id: 'loan-barang',
+        source: 'SCHEDULED_LOAN',
+        loan_type_code: 'PEMBIAYAAN_BARANG',
+        approval_date: '2026-02-01',
+        remaining_amount: 400_000,
+      },
+    ]);
+
+    expect(result.allocations.map((a) => a.id)).toEqual(['loan-barang', 'loan-gajisipa']);
+    expect(result.allocations[0]).toMatchObject({
+      id: 'loan-barang',
+      priority_rank: 4,
+      allocated_offset: 400_000,
+      residual_uncovered: 0,
+    });
+    expect(result.allocations[1]).toMatchObject({
+      id: 'loan-gajisipa',
+      priority_rank: 5,
+      allocated_offset: 100_000,
+      residual_uncovered: 500_000,
+    });
+  });
 });
