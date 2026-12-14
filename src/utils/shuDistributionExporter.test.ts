@@ -246,4 +246,110 @@ describe('shuDistributionExporter', () => {
     });
     expect(doc.getNumberOfPages()).toBeGreaterThanOrEqual(1);
   });
+
+  it('includes Status Keanggotaan, Potong Sisa Kliring, and Status Penyerahan in Excel and PDF when ex-member rows exist', async () => {
+    const mixedRows: MemberShuPreviewRow[] = [
+      {
+        ...sampleRows[0],
+        memberStatus: 'ACTIVE',
+        isExMember: false,
+        netShuPayable: 735_000,
+      },
+      {
+        ...sampleRows[1],
+        memberId: 'm-ex-1',
+        nama: 'Siti Keluar Okt',
+        memberStatus: 'RESIGNED',
+        isExMember: true,
+        settlementId: 'set-1',
+        settlementDate: '2026-10-15',
+        payoutStatus: 'ACCRUED_PAYABLE',
+        exMemberPayoutMode: 'ACCRUED_PAYABLE',
+        netShuPayable: 1_260_000,
+      },
+      {
+        ...sampleRows[2],
+        memberId: 'm-ex-2',
+        nama: 'Andi Sisa Kliring',
+        memberStatus: 'RESIGNED_DEBT',
+        isExMember: true,
+        settlementId: 'set-2',
+        settlementDate: '2026-09-10',
+        activeSisaKliring: 400_000,
+        sisaKliringDeduction: 280_000,
+        remainingSisaKliringAfterShu: 120_000,
+        netShuPayable: 0,
+        exMemberPayoutMode: 'OFFSET_TO_DEBT',
+      },
+    ];
+
+    const wb = await exportMemberShuExcel({
+      rows: mixedRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      autoSave: false,
+    });
+
+    const ws1 = wb.getWorksheet(SHU_SHEET_RECIPIENTS)!;
+    const headers = Array.from({ length: 15 }, (_, idx) =>
+      String(ws1.getRow(6).getCell(idx + 1).value)
+    );
+    expect(headers).toContain('Status Keanggotaan');
+    expect(headers).toContain('Potong Sisa Kliring (Rp)');
+    expect(headers).toContain('SHU Bersih Diterima (Rp)');
+    expect(headers).toContain('Status Penyerahan');
+
+    expect(ws1.getRow(7).getCell(6).value).toBe('Aktif');
+    expect(ws1.getRow(7).getCell(14).value).toBe('Lunas');
+
+    expect(ws1.getRow(8).getCell(6).value).toBe('Keluar Okt — Hak SHU Disisihkan');
+    expect(ws1.getRow(8).getCell(14).value).toBe('Titipan SHU Belum Diambil');
+
+    expect(ws1.getRow(9).getCell(6).value).toBe('Keluar — Sisa Kliring');
+    expect(ws1.getRow(9).getCell(12).value).toBe(280_000);
+    expect(ws1.getRow(9).getCell(13).value).toBe(0);
+    expect(ws1.getRow(9).getCell(14).value).toBe('Kompensasi Utang');
+
+    const totalRow1 = ws1.getRow(10);
+    expect(totalRow1.getCell(12).value).toEqual({
+      formula: 'SUM(L7:L9)',
+      result: 280_000,
+    });
+    expect(totalRow1.getCell(13).value).toEqual({
+      formula: 'SUM(M7:M9)',
+      result: 1_995_000,
+    });
+
+    const ws2 = wb.getWorksheet(SHU_SHEET_SATKER_RECAP)!;
+    expect(String(ws2.getRow(6).getCell(9).value)).toBe('Total Potong Sisa Kliring (Rp)');
+    expect(String(ws2.getRow(6).getCell(11).value)).toBe('Total Titipan SHU Belum Diambil (Rp)');
+    expect(ws2.getRow(9).getCell(11).value).toEqual({
+      formula: 'SUM(K7:K8)',
+      result: 1_260_000,
+    });
+
+    const pdfNoBon = exportMemberShuPdf({
+      rows: mixedRows,
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      autoSave: false,
+    });
+    expect(pdfNoBon.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+
+    const pdfWithBon = exportMemberShuPdf({
+      rows: mixedRows.map((r, i) =>
+        i === 0 ? { ...r, bonDeduction: 10_000, netShuPayable: 725_000 } : r
+      ),
+      fiscalYear: 2026,
+      satkerFilter: SATKER_ALL,
+      basisLabel: 'Terealisasi Kas (Realized Cash)',
+      includeBonOffset: true,
+      autoSave: false,
+    });
+    expect(pdfWithBon.getNumberOfPages()).toBeGreaterThanOrEqual(1);
+  });
 });

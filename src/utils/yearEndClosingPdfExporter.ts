@@ -36,6 +36,32 @@ const formatDateId = (raw?: string | null): string => {
   });
 };
 
+const SHORT_MONTH_NAMES_ID = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+  'Jul', 'Agt', 'Sep', 'Okt', 'Nov', 'Des',
+] as const;
+
+const formatExMemberExitStatus = (settlementDate?: string | null): string => {
+  if (!settlementDate) return 'Keluar — Hak SHU Disisihkan';
+  const match = String(settlementDate).trim().match(/^\d{4}-(\d{2})-\d{2}/);
+  let monthIdx = -1;
+  if (match) {
+    monthIdx = Number(match[1]) - 1;
+  } else {
+    const parsed = new Date(settlementDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      monthIdx = parsed.getMonth();
+    }
+  }
+  const shortMonth =
+    monthIdx >= 0 && monthIdx < SHORT_MONTH_NAMES_ID.length
+      ? SHORT_MONTH_NAMES_ID[monthIdx]
+      : '';
+  return shortMonth
+    ? `Keluar ${shortMonth} — Hak SHU Disisihkan`
+    : 'Keluar — Hak SHU Disisihkan';
+};
+
 /**
  * Mencetak dokumen PDF resmi Berita Acara Tutup Buku Akhir Tahun & Pengesahan SHU (RAT),
  * lengkap dengan Lampiran I (12 Arsip Rekap Akhir Bulan) dan Lampiran II (Rincian SHU per Anggota).
@@ -76,6 +102,50 @@ export function exportYearEndRatBeritaAcaraPdf({
     preview.closingRecord?.notes ??
     ''
   ).trim();
+
+  const exMemberRows = preview.memberRows.filter((r) =>
+    Boolean(
+      r.isExMember ||
+        r.settlementId ||
+        r.memberStatus === 'RESIGNED' ||
+        r.memberStatus === 'RESIGNED_DEBT'
+    )
+  );
+  const exMemberCount = preview.exMemberCount ?? exMemberRows.length;
+  const exMemberShuTotal =
+    preview.exMemberShuTotal ??
+    exMemberRows.reduce((sum, r) => sum + (Number(r.totalShuReceived) || 0), 0);
+  const totalSisaKliringOffset =
+    preview.totalSisaKliringOffset ??
+    exMemberRows.reduce(
+      (sum, r) => sum + Math.max(0, Number(r.sisaKliringDeduction) || 0),
+      0
+    );
+  const shuAccruedPayable = Math.max(
+    0,
+    Math.round(
+      Number(
+        preview.shuAccruedPayable ??
+          preview.closingRecord?.shu_accrued_payable ??
+          exMemberRows
+            .filter(
+              (r) =>
+                String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE' ||
+                r.exMemberPayoutMode === 'ACCRUED_PAYABLE'
+            )
+            .reduce(
+              (sum, r) =>
+                sum + Math.max(0, Number(r.netShuPayable ?? r.totalShuReceived) || 0),
+              0
+            )
+      )
+    )
+  );
+  const prunedLoansCount = preview.isClosed
+    ? preview.prunedLoansCount ?? preview.prunedLoansCandidateCount ?? 0
+    : preview.prunedLoansCandidateCount ?? 0;
+  const hasExMemberOrSisaKliring =
+    exMemberCount > 0 || totalSisaKliringOffset > 0 || shuAccruedPayable > 0;
 
   // ============================================================================
   // HALAMAN 1 — LEMBAR UTAMA: BERITA ACARA TUTUP BUKU & PENGESAHAN SHU (RAT)
@@ -182,6 +252,28 @@ export function exportYearEndRatBeritaAcaraPdf({
         formatRp(preview.educationFundAmount ?? 0),
       ],
       ['Metode Penyaluran SHU Anggota', '-', payoutLabel],
+      [
+        'Alokasi SHU Eks-Anggota Tahun Berjalan',
+        `${exMemberCount} org`,
+        formatRp(exMemberShuTotal),
+      ],
+      [
+        'Total Potong Sisa Kliring (RESIGNED_DEBT)',
+        '-',
+        totalSisaKliringOffset > 0
+          ? `- ${formatRp(totalSisaKliringOffset)}`
+          : formatRp(0),
+      ],
+      [
+        'Titipan SHU Belum Diambil (Passiva)',
+        '-',
+        formatRp(shuAccruedPayable),
+      ],
+      [
+        'Arsip Pinjaman Lunas Diringkas (Engine 1)',
+        '-',
+        `${prunedLoansCount} akad`,
+      ],
     ],
     theme: 'grid',
     headStyles: { fillColor: [15, 30, 54], textColor: 255, fontSize: 8, cellPadding: 1.5 },
@@ -236,6 +328,15 @@ export function exportYearEndRatBeritaAcaraPdf({
         formatRp(preview.closingStoreReceivable),
         formatRp(preview.closingStoreReceivable),
       ],
+      ...(shuAccruedPayable > 0
+        ? [
+            [
+              'Titipan SHU Belum Diambil (Passiva)',
+              formatRp(0),
+              formatRp(shuAccruedPayable),
+            ],
+          ]
+        : []),
     ],
     theme: 'grid',
     headStyles: { fillColor: [15, 30, 54], textColor: 255, fontSize: 8, cellPadding: 1.5 },
@@ -414,11 +515,22 @@ export function exportYearEndRatBeritaAcaraPdf({
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.text(
-    `Tahun Buku ${preview.fiscalYear} | Total Anggota Penerima: ${preview.memberRows.length} Anggota | Metode Penyaluran: ${payoutLabel}`,
+    `Tahun Buku ${preview.fiscalYear} | Total Penerima: ${preview.memberRows.length} Anggota${
+      exMemberCount > 0 ? ` (${exMemberCount} Eks-Anggota)` : ''
+    } | Penyaluran: ${payoutLabel}`,
     margin,
     y2
   );
   y2 += 4;
+  if (hasExMemberOrSisaKliring) {
+    doc.setFontSize(7.8);
+    doc.text(
+      `SHU Eks-Anggota: ${formatRp(exMemberShuTotal)} | Total Potong Sisa Kliring: ${formatRp(totalSisaKliringOffset)} | Titipan SHU Belum Diambil (Passiva): ${formatRp(shuAccruedPayable)} | Pinjaman Lunas Diringkas: ${prunedLoansCount} akad`,
+      margin,
+      y2
+    );
+    y2 += 4;
+  }
 
   const totalSavings = preview.memberRows.reduce(
     (sum, r) => sum + (Number(r.totalSavingsContribution) || 0),
@@ -438,24 +550,75 @@ export function exportYearEndRatBeritaAcaraPdf({
   );
   const totalShu =
     preview.memberRows.length > 0 ? preview.totalDistributedToMembers : 0;
+  const totalNetShu = preview.memberRows.reduce(
+    (sum, r) =>
+      sum + Math.max(0, Number(r.netShuPayable ?? r.totalShuReceived) || 0),
+    0
+  );
 
   const appendix2Body =
     preview.memberRows.length > 0
-      ? preview.memberRows.map((row, idx) => [
-          String(idx + 1),
-          row.nrp || '-',
-          row.nama,
-          formatRp(row.totalSavingsContribution),
-          formatRp(row.totalTransactionContribution),
-          formatRp(row.jasaModalAmount),
-          formatRp(row.jasaUsahaAmount),
-          formatRp(row.totalShuReceived),
-        ])
+      ? preview.memberRows.map((row, idx) => {
+          const isEx = Boolean(
+            row.isExMember ||
+              row.settlementId ||
+              row.memberStatus === 'RESIGNED' ||
+              row.memberStatus === 'RESIGNED_DEBT'
+          );
+          const skDed = Math.max(0, Number(row.sisaKliringDeduction) || 0);
+          const netShu = Math.max(
+            0,
+            Number(row.netShuPayable ?? row.totalShuReceived) || 0
+          );
+          if (!hasExMemberOrSisaKliring) {
+            return [
+              String(idx + 1),
+              row.nrp || '-',
+              row.nama,
+              formatRp(row.totalSavingsContribution),
+              formatRp(row.totalTransactionContribution),
+              formatRp(row.jasaModalAmount),
+              formatRp(row.jasaUsahaAmount),
+              formatRp(row.totalShuReceived),
+            ];
+          }
+          const statusTags: string[] = [];
+          if (isEx) {
+            statusTags.push(
+              row.memberStatus === 'RESIGNED_DEBT' || skDed > 0
+                ? 'Keluar — Sisa Kliring'
+                : formatExMemberExitStatus(row.settlementDate)
+            );
+          }
+          if (
+            String(row.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE' ||
+            row.exMemberPayoutMode === 'ACCRUED_PAYABLE'
+          ) {
+            statusTags.push('Titipan SHU Belum Diambil');
+          } else if (row.exMemberPayoutMode === 'OFFSET_TO_DEBT') {
+            statusTags.push('Kompensasi Utang');
+          }
+          const displayName =
+            statusTags.length > 0
+              ? `${row.nama}\n[${statusTags.join(' • ')}]`
+              : row.nama;
+          return [
+            String(idx + 1),
+            row.nrp || '-',
+            displayName,
+            formatRp(row.totalSavingsContribution),
+            formatRp(row.totalTransactionContribution),
+            formatRp(row.jasaModalAmount),
+            formatRp(row.jasaUsahaAmount),
+            skDed > 0 ? `- ${formatRp(skDed)}` : '-',
+            formatRp(netShu),
+          ];
+        })
       : [
           [
             {
               content: 'Tidak ada data rincian pembagian SHU anggota.',
-              colSpan: 8,
+              colSpan: hasExMemberOrSisaKliring ? 9 : 8,
               styles: { halign: 'center' as const, fontStyle: 'italic' as const },
             },
           ],
@@ -465,56 +628,94 @@ export function exportYearEndRatBeritaAcaraPdf({
     startY: y2,
     margin: { left: margin, right: margin, bottom: 16 },
     head: [
-      [
-        'NO',
-        'NRP',
-        'NAMA ANGGOTA',
-        'SIMPANAN',
-        'TRANSAKSI',
-        'JASA MODAL',
-        'JASA USAHA',
-        'TOTAL SHU',
-      ],
+      hasExMemberOrSisaKliring
+        ? [
+            'NO',
+            'NRP',
+            'NAMA & STATUS',
+            'SIMPANAN',
+            'TRANSAKSI',
+            'JASA MODAL',
+            'JASA USAHA',
+            'POT. KLIRING',
+            'SHU BERSIH',
+          ]
+        : [
+            'NO',
+            'NRP',
+            'NAMA ANGGOTA',
+            'SIMPANAN',
+            'TRANSAKSI',
+            'JASA MODAL',
+            'JASA USAHA',
+            'TOTAL SHU',
+          ],
     ],
     body: appendix2Body as any,
     foot: [
-      [
-        '',
-        '',
-        'TOTAL',
-        formatRp(totalSavings),
-        formatRp(totalTransactions),
-        formatRp(totalJasaModal),
-        formatRp(totalJasaUsaha),
-        formatRp(totalShu),
-      ],
+      hasExMemberOrSisaKliring
+        ? [
+            '',
+            '',
+            'TOTAL',
+            formatRp(totalSavings),
+            formatRp(totalTransactions),
+            formatRp(totalJasaModal),
+            formatRp(totalJasaUsaha),
+            totalSisaKliringOffset > 0
+              ? `- ${formatRp(totalSisaKliringOffset)}`
+              : formatRp(0),
+            formatRp(totalNetShu),
+          ]
+        : [
+            '',
+            '',
+            'TOTAL',
+            formatRp(totalSavings),
+            formatRp(totalTransactions),
+            formatRp(totalJasaModal),
+            formatRp(totalJasaUsaha),
+            formatRp(totalShu),
+          ],
     ],
     showFoot: 'lastPage',
     theme: 'grid',
     headStyles: {
       fillColor: [15, 30, 54],
       textColor: 255,
-      fontSize: 7.5,
-      cellPadding: 1.6,
+      fontSize: hasExMemberOrSisaKliring ? 6.8 : 7.5,
+      cellPadding: 1.5,
     },
-    bodyStyles: { fontSize: 7.5, cellPadding: 1.6 },
+    bodyStyles: { fontSize: hasExMemberOrSisaKliring ? 6.8 : 7.5, cellPadding: 1.5 },
     footStyles: {
       fillColor: [241, 245, 249],
       textColor: [15, 23, 42],
       fontStyle: 'bold',
-      fontSize: 7.5,
-      cellPadding: 1.6,
+      fontSize: hasExMemberOrSisaKliring ? 6.8 : 7.5,
+      cellPadding: 1.5,
     },
-    columnStyles: {
-      0: { halign: 'center', cellWidth: 8 },
-      1: { cellWidth: 18 },
-      2: { cellWidth: 36 },
-      3: { halign: 'right', cellWidth: 24 },
-      4: { halign: 'right', cellWidth: 24 },
-      5: { halign: 'right', cellWidth: 24 },
-      6: { halign: 'right', cellWidth: 24 },
-      7: { halign: 'right', cellWidth: 24, fontStyle: 'bold' },
-    },
+    columnStyles: hasExMemberOrSisaKliring
+      ? {
+          0: { halign: 'center', cellWidth: 7 },
+          1: { cellWidth: 17 },
+          2: { cellWidth: 38 },
+          3: { halign: 'right', cellWidth: 21 },
+          4: { halign: 'right', cellWidth: 21 },
+          5: { halign: 'right', cellWidth: 20 },
+          6: { halign: 'right', cellWidth: 20 },
+          7: { halign: 'right', cellWidth: 18 },
+          8: { halign: 'right', cellWidth: 20, fontStyle: 'bold' },
+        }
+      : {
+          0: { halign: 'center', cellWidth: 8 },
+          1: { cellWidth: 18 },
+          2: { cellWidth: 36 },
+          3: { halign: 'right', cellWidth: 24 },
+          4: { halign: 'right', cellWidth: 24 },
+          5: { halign: 'right', cellWidth: 24 },
+          6: { halign: 'right', cellWidth: 24 },
+          7: { halign: 'right', cellWidth: 24, fontStyle: 'bold' },
+        },
   });
 
   // ============================================================================

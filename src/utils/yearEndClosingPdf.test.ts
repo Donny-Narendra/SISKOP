@@ -180,4 +180,65 @@ describe('yearEndClosingPdfExporter', () => {
     expect(doc).toBeDefined();
     expect(doc.getNumberOfPages()).toBeGreaterThanOrEqual(3);
   });
+
+  it('includes ex-member SHU allocation, Potong Sisa Kliring, Titipan SHU Belum Diambil, and pruned loans count in Berita Acara RAT PDF', () => {
+    const settings = createDefaultRatSettings(2026);
+    const preview = buildPreview({
+      exMemberCount: 1,
+      exMemberShuTotal: 2_480_000,
+      totalSisaKliringOffset: 480_000,
+      shuAccruedPayable: 2_000_000,
+      prunedLoansCandidateCount: 5,
+      prunedLoansCount: 5,
+      memberRows: [
+        {
+          memberId: 'm-1',
+          nrp: '000101',
+          nama: 'Budi Santoso',
+          memberStatus: 'ACTIVE',
+          isExMember: false,
+          totalSavingsContribution: 25_000_000,
+          totalTransactionContribution: 12_000_000,
+          jasaModalAmount: 1_000_000,
+          jasaUsahaAmount: 2_520_000,
+          totalShuReceived: 3_520_000,
+          netShuPayable: 3_520_000,
+        },
+        {
+          memberId: 'm-2',
+          nrp: '000102',
+          nama: 'Ani Keluar',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-2',
+          settlementDate: '2026-10-15',
+          totalSavingsContribution: 20_000_000,
+          totalTransactionContribution: 8_000_000,
+          jasaModalAmount: 800_000,
+          jasaUsahaAmount: 1_680_000,
+          totalShuReceived: 2_480_000,
+          sisaKliringDeduction: 480_000,
+          netShuPayable: 2_000_000,
+          payoutStatus: 'ACCRUED_PAYABLE',
+          exMemberPayoutMode: 'ACCRUED_PAYABLE',
+        },
+      ],
+    });
+
+    const doc = exportYearEndRatBeritaAcaraPdf({
+      preview,
+      settings,
+      monthlyArchives: [buildMonthlyArchive(12)],
+      autoSave: false,
+    });
+
+    expect(doc).toBeDefined();
+    expect(doc.getNumberOfPages()).toBeGreaterThanOrEqual(3);
+    const rawPage1 = doc.internal.pages[1];
+    const page1Content = Array.isArray(rawPage1) ? rawPage1.join('\n') : String(rawPage1 ?? '');
+    expect(page1Content).toContain('Alokasi SHU Eks-Anggota Tahun Berjalan');
+    expect(page1Content).toContain('Total Potong Sisa Kliring');
+    expect(page1Content).toContain('Titipan SHU Belum Diambil');
+    expect(page1Content).toContain('5 akad');
+  });
 });
