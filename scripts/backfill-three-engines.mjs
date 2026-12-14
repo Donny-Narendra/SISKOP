@@ -426,9 +426,140 @@ WHERE id = ${sqlQuote(dep.id)}
 // ============================================================================
 // 6. BACKFILL MESIN 3 — PIUTANG BERGULIR (`flexible_credits`)
 // ============================================================================
+function buildFlexibleCreditPeriodSummaries(rawAdditions, rawInstallments) {
+  const sortedAdditions = [...rawAdditions].sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (typeof a.seq === 'number' && typeof b.seq === 'number' && a.seq !== b.seq) {
+      return a.seq - b.seq;
+    }
+    return 0;
+  });
+  const sortedInstallments = [...rawInstallments].sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return (a.installment_number || 0) - (b.installment_number || 0);
+  });
+
+  const events = [];
+  sortedAdditions.forEach((a, i) => {
+    events.push({ kind: 'ADD', date: a.date, period: a.period, amount: a.amount, order: i });
+  });
+  sortedInstallments.forEach((p, i) => {
+    events.push({ kind: 'PAY', date: p.date, period: p.period, amount: p.amount, order: i, idx: i });
+  });
+
+  events.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.kind !== b.kind) return a.kind === 'ADD' ? -1 : 1;
+    return a.order - b.order;
+  });
+
+  const additionMetricsByIdx = new Map();
+  const balanceAfterByIdx = new Map();
+  const periodTotals = new Map();
+  let running = 0;
+
+  for (const ev of events) {
+    const bucket = periodTotals.get(ev.period) ?? { added: 0, paid: 0 };
+    if (ev.kind === 'ADD') {
+      const prevRem = running;
+      running += ev.amount;
+      additionMetricsByIdx.set(ev.order, {
+        seq: ev.order + 1,
+        prev_rem: prevRem,
+        new_rem: running,
+      });
+      bucket.added += ev.amount;
+    } else {
+      running = Math.max(0, running - ev.amount);
+      bucket.paid += ev.amount;
+      balanceAfterByIdx.set(ev.idx, running);
+    }
+    periodTotals.set(ev.period, bucket);
+  }
+
+  const normalizedAdditions = sortedAdditions.map((item, i) => {
+    const metrics = additionMetricsByIdx.get(i);
+    return {
+      ...item,
+      seq: metrics ? metrics.seq : i + 1,
+      prev_rem: metrics ? metrics.prev_rem : item.prev_rem ?? 0,
+      new_rem: metrics ? metrics.new_rem : item.new_rem ?? item.amount,
+    };
+  });
+
+  const normalizedInstallments = sortedInstallments.map((item, i) => ({
+    ...item,
+    installment_number: i + 1,
+    balance_after: balanceAfterByIdx.has(i) ? balanceAfterByIdx.get(i) : Math.max(0, running),
+  }));
+
+  const sortedPeriods = Array.from(periodTotals.keys()).sort();
+  const monthlySummary = {};
+  const yearlySummary = {};
+  let runningEndBal = 0;
+
+  for (const period of sortedPeriods) {
+    const t = periodTotals.get(period);
+    runningEndBal = Math.max(0, runningEndBal + t.added - t.paid);
+    monthlySummary[period] = {
+      added: t.added,
+      paid: t.paid,
+      end_bal: runningEndBal,
+    };
+
+    const yearKey = period.slice(0, 4);
+    const yb = yearlySummary[yearKey] ?? {
+      added: 0,
+      paid: 0,
+      end_bal: runningEndBal,
+    };
+    yb.added += t.added;
+    yb.paid += t.paid;
+    yb.end_bal = runningEndBal;
+    yearlySummary[yearKey] = yb;
+  }
+
+  return {
+    additions: normalizedAdditions,
+    installments: normalizedInstallments,
+    monthlySummary,
+    yearlySummary,
+  };
+}
+
+function safeParseJsonArray(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function backfillFlexibleCredits() {
   const statements = [];
   let scanned = 0;
+  let skippedPostCutover = 0;
+
+  // Catat seluruh baris eksisting & siklus ACTIVE agar backfill tidak menimpa baris pasca-cutover
+  // maupun melanggar indeks unik `uq_flexible_credits_active`.
+  const existingFcRows = queryRows(`
+    SELECT id, member_id, credit_type, status, created_at, updated_at
+    FROM flexible_credits;
+  `);
+  const existingById = new Map();
+  const activeByMemberType = new Map();
+  for (const row of existingFcRows) {
+    existingById.set(row.id, row);
+    if (String(row.status || '').toUpperCase() === 'ACTIVE') {
+      activeByMemberType.set(
+        `${row.member_id}::${String(row.credit_type || '').toUpperCase()}`,
+        row
+      );
+    }
+  }
 
   // 6A. BON_TOKO dari store_credit_installment_plans + store_credit_schedules
   const scPlans = queryRows(`
@@ -449,6 +580,7 @@ function backfillFlexibleCredits() {
 
   for (const plan of scPlans) {
     scanned += 1;
+    const fcId = `fc-bon-${plan.id}`;
     const scheds = schedByPlan.get(plan.id) || [];
     const totalPrincipal = Math.max(0, Math.trunc(Number(plan.total_consolidated_debt || 0)));
     const totalPaid = scheds.reduce((sum, s) => sum + Math.trunc(Number(s.paid_amount || 0)), 0);
@@ -460,7 +592,22 @@ function backfillFlexibleCredits() {
         : openedDate;
     const status = remaining === 0 || plan.status === 'paid_off' ? 'PAID' : 'ACTIVE';
 
-    const additions = [
+    const existingRow = existingById.get(fcId);
+    const wasMutatedPostCutover = Boolean(
+      existingRow &&
+        existingRow.updated_at &&
+        existingRow.created_at &&
+        existingRow.updated_at !== existingRow.created_at
+    );
+    const activeCollision =
+      status === 'ACTIVE' ? activeByMemberType.get(`${plan.member_id}::BON_TOKO`) : null;
+
+    if (wasMutatedPostCutover || (activeCollision && activeCollision.id !== fcId)) {
+      skippedPostCutover += 1;
+      continue;
+    }
+
+    const rawAdditions = [
       {
         date: openedDate,
         period: openedDate.slice(0, 7),
@@ -469,41 +616,39 @@ function backfillFlexibleCredits() {
         ref: plan.latest_sale_id || plan.id,
       },
     ];
-    const installments = [];
-    let running = totalPrincipal;
+    const rawInstallments = [];
     let instNo = 0;
     for (const s of scheds) {
       const paid = Math.trunc(Number(s.paid_amount || 0));
       if (paid <= 0) continue;
       instNo += 1;
-      running = Math.max(0, running - paid);
       const d = String(s.transaction_date || s.paid_at || s.due_date || openedDate).slice(0, 10);
-      installments.push({
+      rawInstallments.push({
         installment_number: instNo,
         date: d,
         period: d.slice(0, 7),
         amount: paid,
-        balance_after: running,
+        balance_after: 0,
         ref: s.receipt_number || s.id,
       });
     }
 
-    const monthlySummary = {
-      [openedDate.slice(0, 7)]: {
-        added: totalPrincipal,
-        paid: totalPaid,
-        end_bal: remaining,
-      },
-    };
-    const yearlySummary = {
-      [openedDate.slice(0, 4)]: {
-        added: totalPrincipal,
-        paid: totalPaid,
-        end_bal: remaining,
-      },
-    };
+    const { additions, installments, monthlySummary, yearlySummary } =
+      buildFlexibleCreditPeriodSummaries(rawAdditions, rawInstallments);
 
-    const fcId = `fc-bon-${plan.id}`;
+    if (status === 'ACTIVE') {
+      activeByMemberType.set(`${plan.member_id}::BON_TOKO`, {
+        id: fcId,
+        member_id: plan.member_id,
+        credit_type: 'BON_TOKO',
+        status: 'ACTIVE',
+      });
+    }
+
+    const closedAt =
+      status === 'PAID'
+        ? installments[installments.length - 1]?.date || dueDate
+        : null;
     const addJson = JSON.stringify(additions);
     const instJson = JSON.stringify(installments);
     const monJson = JSON.stringify(monthlySummary);
@@ -518,7 +663,7 @@ INSERT INTO flexible_credits (
 ) VALUES (
   ${sqlQuote(fcId)}, ${sqlQuote(plan.member_id)}, 'BON_TOKO', ${sqlQuote(openedDate)}, ${sqlQuote(openedDate)}, ${sqlQuote(dueDate)},
   ${totalPrincipal}, ${totalPaid}, ${remaining},
-  ${additions.length}, ${installments.length}, ${sqlQuote(status)}, ${status === 'PAID' ? sqlQuote(dueDate) : 'NULL'},
+  ${additions.length}, ${installments.length}, ${sqlQuote(status)}, ${sqlQuote(closedAt)},
   ${sqlQuote(addJson)}, ${sqlQuote(instJson)}, ${sqlQuote(monJson)}, ${sqlQuote(yrJson)}
 )
 ON CONFLICT(id) DO UPDATE SET
@@ -535,8 +680,13 @@ ON CONFLICT(id) DO UPDATE SET
   yearly_summary_json = excluded.yearly_summary_json
 WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
    OR flexible_credits.total_paid IS NOT excluded.total_paid
+   OR flexible_credits.addition_count IS NOT excluded.addition_count
+   OR flexible_credits.installment_count IS NOT excluded.installment_count
    OR flexible_credits.status IS NOT excluded.status
-   OR flexible_credits.monthly_summary_json IS NOT excluded.monthly_summary_json;`);
+   OR flexible_credits.additions_json IS NOT excluded.additions_json
+   OR flexible_credits.installments_json IS NOT excluded.installments_json
+   OR flexible_credits.monthly_summary_json IS NOT excluded.monthly_summary_json
+   OR flexible_credits.yearly_summary_json IS NOT excluded.yearly_summary_json;`);
   }
 
   // 6B. DANA_TALANGAN (Gagal Debet) dari failed_debits + failed_debit_transactions
@@ -555,6 +705,7 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
 
   for (const fd of failedDebits) {
     scanned += 1;
+    const fcId = `fc-fd-${fd.id}`;
     const txs = txByFd.get(fd.id) || [];
     const openedDate = String(fd.transaction_date || fd.created_at || '2026-01-01').slice(0, 10);
     const totalPrincipal = Math.max(0, Math.trunc(Number(fd.total_principal || 0)));
@@ -562,15 +713,31 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
     const remaining = Math.max(0, Math.trunc(Number(fd.remaining_balance || 0)));
     const status = remaining === 0 || String(fd.status).toLowerCase() === 'paid_off' ? 'PAID' : 'ACTIVE';
 
-    const additions = [];
-    const installments = [];
+    const existingRow = existingById.get(fcId);
+    const wasMutatedPostCutover = Boolean(
+      existingRow &&
+        existingRow.updated_at &&
+        existingRow.created_at &&
+        existingRow.updated_at !== existingRow.created_at
+    );
+    const activeCollision =
+      status === 'ACTIVE' ? activeByMemberType.get(`${fd.member_id}::DANA_TALANGAN`) : null;
+
+    if (wasMutatedPostCutover || (activeCollision && activeCollision.id !== fcId)) {
+      skippedPostCutover += 1;
+      continue;
+    }
+
+    const rawAdditions = [];
+    const rawInstallments = [];
     let instNo = 0;
     for (const tx of txs) {
       const d = String(tx.transaction_date || tx.tx_date || openedDate).slice(0, 10);
       const amt = Math.trunc(Number(tx.amount || 0));
       if (tx.tx_type === 'payment') {
+        if (amt <= 0) continue;
         instNo += 1;
-        installments.push({
+        rawInstallments.push({
           installment_number: instNo,
           date: d,
           period: d.slice(0, 7),
@@ -580,7 +747,9 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
           ref: tx.receipt_number || tx.id,
         });
       } else {
-        additions.push({
+        if (tx.tx_type === 'note_adjustment' && amt <= 0) continue;
+        if (amt <= 0) continue;
+        rawAdditions.push({
           date: d,
           period: d.slice(0, 7),
           amount: amt,
@@ -591,8 +760,8 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
       }
     }
 
-    if (additions.length === 0 && totalPrincipal > 0) {
-      additions.push({
+    if (rawAdditions.length === 0 && totalPrincipal > 0) {
+      rawAdditions.push({
         date: openedDate,
         period: openedDate.slice(0, 7),
         amount: totalPrincipal,
@@ -600,16 +769,34 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
         ref: fd.id,
       });
     }
+    if (rawInstallments.length === 0 && totalPaid > 0) {
+      rawInstallments.push({
+        installment_number: 1,
+        date: openedDate,
+        period: openedDate.slice(0, 7),
+        amount: totalPaid,
+        balance_after: remaining,
+        ref: fd.id,
+      });
+    }
+
+    const { additions, installments, monthlySummary, yearlySummary } =
+      buildFlexibleCreditPeriodSummaries(rawAdditions, rawInstallments);
+
+    if (status === 'ACTIVE') {
+      activeByMemberType.set(`${fd.member_id}::DANA_TALANGAN`, {
+        id: fcId,
+        member_id: fd.member_id,
+        credit_type: 'DANA_TALANGAN',
+        status: 'ACTIVE',
+      });
+    }
 
     const lastAddDate = additions[additions.length - 1]?.date || openedDate;
-    const monthlySummary = {
-      [openedDate.slice(0, 7)]: { added: totalPrincipal, paid: totalPaid, end_bal: remaining },
-    };
-    const yearlySummary = {
-      [openedDate.slice(0, 4)]: { added: totalPrincipal, paid: totalPaid, end_bal: remaining },
-    };
-
-    const fcId = `fc-fd-${fd.id}`;
+    const closedAt =
+      status === 'PAID'
+        ? installments[installments.length - 1]?.date || lastAddDate
+        : null;
     const addJson = JSON.stringify(additions);
     const instJson = JSON.stringify(installments);
     const monJson = JSON.stringify(monthlySummary);
@@ -624,7 +811,7 @@ INSERT INTO flexible_credits (
 ) VALUES (
   ${sqlQuote(fcId)}, ${sqlQuote(fd.member_id)}, 'DANA_TALANGAN', ${sqlQuote(openedDate)}, ${sqlQuote(lastAddDate)}, ${sqlQuote(lastAddDate)},
   ${totalPrincipal}, ${totalPaid}, ${remaining},
-  ${additions.length}, ${installments.length}, ${sqlQuote(status)}, ${status === 'PAID' ? sqlQuote(lastAddDate) : 'NULL'},
+  ${additions.length}, ${installments.length}, ${sqlQuote(status)}, ${sqlQuote(closedAt)},
   ${sqlQuote(addJson)}, ${sqlQuote(instJson)}, ${sqlQuote(monJson)}, ${sqlQuote(yrJson)}
 )
 ON CONFLICT(id) DO UPDATE SET
@@ -641,12 +828,17 @@ ON CONFLICT(id) DO UPDATE SET
   yearly_summary_json = excluded.yearly_summary_json
 WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
    OR flexible_credits.total_paid IS NOT excluded.total_paid
+   OR flexible_credits.addition_count IS NOT excluded.addition_count
+   OR flexible_credits.installment_count IS NOT excluded.installment_count
    OR flexible_credits.status IS NOT excluded.status
-   OR flexible_credits.monthly_summary_json IS NOT excluded.monthly_summary_json;`);
+   OR flexible_credits.additions_json IS NOT excluded.additions_json
+   OR flexible_credits.installments_json IS NOT excluded.installments_json
+   OR flexible_credits.monthly_summary_json IS NOT excluded.monthly_summary_json
+   OR flexible_credits.yearly_summary_json IS NOT excluded.yearly_summary_json;`);
   }
 
   const updatedRows = executeStatementsChunked(statements);
-  return { scanned, updatedRows };
+  return { scanned, updatedRows, skippedPostCutover };
 }
 
 // ============================================================================
@@ -715,42 +907,177 @@ function runReconciliationGate() {
     }
   }
 
-  // 3A. Mesin 3: BON_TOKO vs store_credit_installment_plans / store_credit_schedules
-  const [bonNew] = queryRows(`
-    SELECT COALESCE(SUM(remaining_balance), 0) AS total
-    FROM flexible_credits WHERE credit_type = 'BON_TOKO';
+  // 3A. Mesin 3: Gerbang Konsistensi Internal seluruh 4 tipe di `flexible_credits`
+  const allFcRows = queryRows(`
+    SELECT id, member_id, credit_type, total_principal_accumulated, total_paid, remaining_balance,
+           addition_count, installment_count, status, additions_json, installments_json,
+           created_at, updated_at
+    FROM flexible_credits
+    ORDER BY credit_type ASC, id ASC;
   `);
-  const [bonLegacy] = queryRows(`
-    SELECT COALESCE(SUM(
-      CASE WHEN p.status = 'paid_off' THEN 0
-           ELSE MAX(0, p.total_consolidated_debt - COALESCE((SELECT SUM(s.paid_amount) FROM store_credit_schedules s WHERE s.plan_id = p.id), 0))
-      END
-    ), 0) AS total
-    FROM store_credit_installment_plans p
-    WHERE p.status IN ('active', 'paid_off');
-  `);
-  checks.push({
-    engine: 'Mesin 3 (flexible_credits:BON_TOKO)',
-    legacyTotal: Number(bonLegacy?.total ?? 0),
-    newTotal: Number(bonNew?.total ?? 0),
-    diff: Number(bonNew?.total ?? 0) - Number(bonLegacy?.total ?? 0),
-  });
 
-  // 3B. Mesin 3: DANA_TALANGAN vs failed_debits
-  const [fdNew] = queryRows(`
-    SELECT COALESCE(SUM(remaining_balance), 0) AS total
-    FROM flexible_credits WHERE credit_type = 'DANA_TALANGAN';
-  `);
-  const [fdLegacy] = queryRows(`
-    SELECT COALESCE(SUM(remaining_balance), 0) AS total
-    FROM failed_debits;
-  `);
-  checks.push({
-    engine: 'Mesin 3 (flexible_credits:DANA_TALANGAN)',
-    legacyTotal: Number(fdLegacy?.total ?? 0),
-    newTotal: Number(fdNew?.total ?? 0),
-    diff: Number(fdNew?.total ?? 0) - Number(fdLegacy?.total ?? 0),
-  });
+  const fcTypes = ['BON_TOKO', 'DANA_TALANGAN', 'BAYAR_SENDIRI', 'SISA_KLIRING'];
+  for (const creditType of fcTypes) {
+    const rows = allFcRows.filter(
+      (r) => String(r.credit_type || '').toUpperCase() === creditType
+    );
+    let expectedBalanceTotal = 0;
+    let storedBalanceTotal = 0;
+    let mismatchPenalty = 0;
+
+    for (const row of rows) {
+      const additions = safeParseJsonArray(row.additions_json);
+      const installments = safeParseJsonArray(row.installments_json);
+      const sumAdditions = additions.reduce(
+        (sum, item) => sum + Math.trunc(Number(item?.amount ?? item?.amt ?? 0)),
+        0
+      );
+      const sumInstallments = installments.reduce(
+        (sum, item) => sum + Math.trunc(Number(item?.amount ?? item?.amt ?? 0)),
+        0
+      );
+      const rowPrincipal = Math.trunc(Number(row.total_principal_accumulated ?? 0));
+      const rowPaid = Math.trunc(Number(row.total_paid ?? 0));
+      const rowRemaining = Math.trunc(Number(row.remaining_balance ?? 0));
+      const expectedRowRemaining = Math.max(0, rowPrincipal - rowPaid);
+      const rowAddCount = Math.trunc(Number(row.addition_count ?? 0));
+      const rowInstCount = Math.trunc(Number(row.installment_count ?? 0));
+
+      expectedBalanceTotal += Math.max(0, sumAdditions - sumInstallments);
+      storedBalanceTotal += rowRemaining;
+
+      const rowMismatches = [];
+      if (sumAdditions !== rowPrincipal) {
+        rowMismatches.push(`SUM(additions)=${sumAdditions} != total_principal_accumulated=${rowPrincipal}`);
+        mismatchPenalty += Math.abs(sumAdditions - rowPrincipal) || 1;
+      }
+      if (sumInstallments !== rowPaid) {
+        rowMismatches.push(`SUM(installments)=${sumInstallments} != total_paid=${rowPaid}`);
+        mismatchPenalty += Math.abs(sumInstallments - rowPaid) || 1;
+      }
+      if (expectedRowRemaining !== rowRemaining) {
+        rowMismatches.push(`principal-paid=${expectedRowRemaining} != remaining_balance=${rowRemaining}`);
+        mismatchPenalty += Math.abs(expectedRowRemaining - rowRemaining) || 1;
+      }
+      if (additions.length !== rowAddCount) {
+        rowMismatches.push(`additions.length=${additions.length} != addition_count=${rowAddCount}`);
+        mismatchPenalty += Math.abs(additions.length - rowAddCount) || 1;
+      }
+      if (installments.length !== rowInstCount) {
+        rowMismatches.push(`installments.length=${installments.length} != installment_count=${rowInstCount}`);
+        mismatchPenalty += Math.abs(installments.length - rowInstCount) || 1;
+      }
+
+      if (rowMismatches.length > 0) {
+        console.error(
+          `   ⚠️ Inkonsistensi internal Mesin 3 [${creditType}] id=${row.id}: ${rowMismatches.join('; ')}`
+        );
+      }
+    }
+
+    const rawDiff = storedBalanceTotal - expectedBalanceTotal;
+    checks.push({
+      engine: `Mesin 3 (flexible_credits:INTERNAL:${creditType})`,
+      legacyTotal: expectedBalanceTotal,
+      newTotal: storedBalanceTotal,
+      diff: rawDiff !== 0 ? rawDiff : mismatchPenalty,
+    });
+  }
+
+  // 3B. Mesin 3 Parity Legacy (HANYA untuk baris backfill pra-cutover yang belum termutasi pasca-cutover)
+  const bonRows = allFcRows.filter(
+    (r) => String(r.credit_type || '').toUpperCase() === 'BON_TOKO'
+  );
+  const bonHasPostCutoverRows = bonRows.some(
+    (r) =>
+      !String(r.id).startsWith('fc-bon-') ||
+      Boolean(r.updated_at && r.created_at && r.updated_at !== r.created_at)
+  );
+
+  if (!bonHasPostCutoverRows) {
+    const [bonNew] = queryRows(`
+      SELECT COALESCE(SUM(remaining_balance), 0) AS total
+      FROM flexible_credits WHERE credit_type = 'BON_TOKO';
+    `);
+    const [bonLegacy] = queryRows(`
+      SELECT COALESCE(SUM(
+        CASE WHEN p.status = 'paid_off' THEN 0
+             ELSE MAX(0, p.total_consolidated_debt - COALESCE((SELECT SUM(s.paid_amount) FROM store_credit_schedules s WHERE s.plan_id = p.id), 0))
+        END
+      ), 0) AS total
+      FROM store_credit_installment_plans p
+      WHERE p.status IN ('active', 'paid_off');
+    `);
+    checks.push({
+      engine: 'Mesin 3 (flexible_credits:BON_TOKO)',
+      legacyTotal: Number(bonLegacy?.total ?? 0),
+      newTotal: Number(bonNew?.total ?? 0),
+      diff: Number(bonNew?.total ?? 0) - Number(bonLegacy?.total ?? 0),
+    });
+  } else {
+    const [bonScoped] = queryRows(`
+      SELECT
+        COALESCE(SUM(fc.remaining_balance), 0) AS new_total,
+        COALESCE(SUM(
+          CASE WHEN p.status = 'paid_off' THEN 0
+               ELSE MAX(0, p.total_consolidated_debt - COALESCE((SELECT SUM(s.paid_amount) FROM store_credit_schedules s WHERE s.plan_id = p.id), 0))
+          END
+        ), 0) AS legacy_total
+      FROM flexible_credits fc
+      INNER JOIN store_credit_installment_plans p ON fc.id = 'fc-bon-' || p.id
+      WHERE fc.credit_type = 'BON_TOKO'
+        AND p.status IN ('active', 'paid_off')
+        AND COALESCE(fc.updated_at, '') = COALESCE(fc.created_at, '');
+    `);
+    checks.push({
+      engine: 'Mesin 3 (flexible_credits:BON_TOKO:PRE_CUTOVER)',
+      legacyTotal: Number(bonScoped?.legacy_total ?? 0),
+      newTotal: Number(bonScoped?.new_total ?? 0),
+      diff: Number(bonScoped?.new_total ?? 0) - Number(bonScoped?.legacy_total ?? 0),
+    });
+  }
+
+  const fdRows = allFcRows.filter(
+    (r) => String(r.credit_type || '').toUpperCase() === 'DANA_TALANGAN'
+  );
+  const fdHasPostCutoverRows = fdRows.some(
+    (r) =>
+      !String(r.id).startsWith('fc-fd-') ||
+      Boolean(r.updated_at && r.created_at && r.updated_at !== r.created_at)
+  );
+
+  if (!fdHasPostCutoverRows) {
+    const [fdNew] = queryRows(`
+      SELECT COALESCE(SUM(remaining_balance), 0) AS total
+      FROM flexible_credits WHERE credit_type = 'DANA_TALANGAN';
+    `);
+    const [fdLegacy] = queryRows(`
+      SELECT COALESCE(SUM(remaining_balance), 0) AS total
+      FROM failed_debits;
+    `);
+    checks.push({
+      engine: 'Mesin 3 (flexible_credits:DANA_TALANGAN)',
+      legacyTotal: Number(fdLegacy?.total ?? 0),
+      newTotal: Number(fdNew?.total ?? 0),
+      diff: Number(fdNew?.total ?? 0) - Number(fdLegacy?.total ?? 0),
+    });
+  } else {
+    const [fdScoped] = queryRows(`
+      SELECT
+        COALESCE(SUM(fc.remaining_balance), 0) AS new_total,
+        COALESCE(SUM(fd.remaining_balance), 0) AS legacy_total
+      FROM flexible_credits fc
+      INNER JOIN failed_debits fd ON fc.id = 'fc-fd-' || fd.id
+      WHERE fc.credit_type = 'DANA_TALANGAN'
+        AND COALESCE(fc.updated_at, '') = COALESCE(fc.created_at, '');
+    `);
+    checks.push({
+      engine: 'Mesin 3 (flexible_credits:DANA_TALANGAN:PRE_CUTOVER)',
+      legacyTotal: Number(fdScoped?.legacy_total ?? 0),
+      newTotal: Number(fdScoped?.new_total ?? 0),
+      diff: Number(fdScoped?.new_total ?? 0) - Number(fdScoped?.legacy_total ?? 0),
+    });
+  }
 
   return checks;
 }
@@ -768,7 +1095,7 @@ function main() {
   console.log(`   • Mesin 2 (member_deposits): scanned=${depStats.scanned}, updated=${depStats.updatedRows}`);
 
   const fcStats = backfillFlexibleCredits();
-  console.log(`   • Mesin 3 (flexible_credits): scanned=${fcStats.scanned}, updated=${fcStats.updatedRows}`);
+  console.log(`   • Mesin 3 (flexible_credits): scanned=${fcStats.scanned}, updated=${fcStats.updatedRows}, skippedPostCutover=${fcStats.skippedPostCutover}`);
 
   console.log('\n🔍 Menjalankan Gerbang Rekonsiliasi Otomatis (Selisih Wajib Rp 0)...');
   const checks = runReconciliationGate();
@@ -777,7 +1104,7 @@ function main() {
   for (const c of checks) {
     const icon = c.diff === 0 ? '✅' : '❌';
     console.log(
-      `   ${icon} ${c.engine.padEnd(42)} | Legacy: Rp ${c.legacyTotal.toLocaleString('id-ID')} | New: Rp ${c.newTotal.toLocaleString('id-ID')} | Diff: Rp ${c.diff.toLocaleString('id-ID')}`
+      `   ${icon} ${c.engine.padEnd(50)} | Legacy: Rp ${c.legacyTotal.toLocaleString('id-ID')} | New: Rp ${c.newTotal.toLocaleString('id-ID')} | Diff: Rp ${c.diff.toLocaleString('id-ID')}`
     );
     if (c.diff !== 0) {
       hasDiscrepancy = true;
