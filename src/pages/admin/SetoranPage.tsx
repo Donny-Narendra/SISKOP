@@ -46,8 +46,103 @@ interface FifoPreviewEntry {
   isArrears: boolean;
 }
 
+function getTodayJakartaYmd(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal bila Intl timezone tidak tersedia
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function getFlexibleCreditBadgeMeta(creditType?: string): {
+  label: string;
+  className: string;
+} {
+  switch (String(creditType || '').toUpperCase()) {
+    case 'DANA_TALANGAN':
+      return {
+        label: 'Gagal Debet (Dana Talangan)',
+        className: 'bg-red-50 text-red-700 border border-red-200',
+      };
+    case 'BAYAR_SENDIRI':
+      return {
+        label: 'Piutang Bergulir',
+        className: 'bg-teal-50 text-teal-800 border border-teal-200',
+      };
+    case 'SISA_KLIRING':
+      return {
+        label: 'Sisa Kliring',
+        className: 'bg-purple-50 text-purple-800 border border-purple-200',
+      };
+    case 'BON_TOKO':
+    default:
+      return {
+        label: 'BON_TOKO',
+        className: 'bg-amber-50 text-amber-800 border border-amber-200',
+      };
+  }
+}
+
+function getFlexibleCreditDueMeta(
+  dueDate?: string,
+  isOverdueFlag?: boolean
+): {
+  tone: 'overdue' | 'due_soon' | 'normal';
+  label: string;
+  diffDays: number | null;
+} {
+  const cleanDue = typeof dueDate === 'string' ? dueDate.trim().slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+    return {
+      tone: isOverdueFlag ? 'overdue' : 'normal',
+      label: cleanDue || '-',
+      diffDays: null,
+    };
+  }
+
+  const today = getTodayJakartaYmd();
+  const [ty, tm, td] = today.split('-').map(Number);
+  const [dy, dm, dd] = cleanDue.split('-').map(Number);
+  const diffDays = Math.round(
+    (Date.UTC(dy, dm - 1, dd) - Date.UTC(ty, tm - 1, td)) / 86_400_000
+  );
+
+  if (isOverdueFlag || diffDays < 0) {
+    const overdueDays = diffDays < 0 ? Math.abs(diffDays) : 0;
+    return {
+      tone: 'overdue',
+      label: overdueDays > 0 ? `${cleanDue} (Lewat ${overdueDays} hr)` : `${cleanDue} (Overdue)`,
+      diffDays,
+    };
+  }
+
+  if (diffDays <= 7) {
+    return {
+      tone: 'due_soon',
+      label: diffDays === 0 ? `${cleanDue} (Hari Ini)` : `${cleanDue} (${diffDays} hr lagi)`,
+      diffDays,
+    };
+  }
+
+  return {
+    tone: 'normal',
+    label: cleanDue,
+    diffDays,
+  };
+}
+
 function computeFifoPreview(item: MemberBillingItem, payAmount: number): FifoPreviewEntry[] {
-  if (payAmount <= 0) return [];
+  if (item.category === 'flexible_credit' || payAmount <= 0) return [];
   const sorted = [...item.unpaidMonths].sort((a, b) => a.periodIndex - b.periodIndex);
   let remaining = payAmount;
   const result: FifoPreviewEntry[] = [];
@@ -744,14 +839,23 @@ export const SetoranPage: React.FC = () => {
                     {billingSummary.items.map((item) => {
                       const isChecked = Boolean(checkedIds[item.id]);
                       const currentPay = Number(payAmounts[item.id] ?? 0);
+                      const isFlexibleCredit = item.category === 'flexible_credit';
+                      const fcBadge = isFlexibleCredit
+                        ? getFlexibleCreditBadgeMeta(item.creditType ?? item.code)
+                        : null;
+                      const fcDueMeta = isFlexibleCredit
+                        ? getFlexibleCreditDueMeta(item.dueDate, item.isOverdue)
+                        : null;
+                      const nextInstallmentNo = (item.installmentCount || 0) + 1;
                       const fifoPreview =
-                        isChecked && currentPay > 0 && currentPay < item.totalDue
+                        !isFlexibleCredit && isChecked && currentPay > 0 && currentPay < item.totalDue
                           ? computeFifoPreview(item, currentPay)
                           : [];
 
                       return (
                         <div
                           key={item.id}
+                          data-testid={`billing-card-${item.id}`}
                           className={`bg-white rounded-2xl border transition-all p-4 sm:p-5 ${
                             isChecked
                               ? 'border-emerald-500 ring-2 ring-emerald-500/10 shadow-xs'
@@ -777,14 +881,18 @@ export const SetoranPage: React.FC = () => {
                                   </span>
                                   <span
                                     className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide ${
-                                      item.category === 'loan'
+                                      fcBadge
+                                        ? fcBadge.className
+                                        : item.category === 'loan'
                                         ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                                         : item.category === 'pokok'
                                         ? 'bg-violet-50 text-violet-700 border border-violet-200'
                                         : 'bg-slate-100 text-slate-700 border border-slate-200'
                                     }`}
                                   >
-                                    {item.category === 'loan'
+                                    {fcBadge
+                                      ? fcBadge.label
+                                      : item.category === 'loan'
                                       ? 'Pinjaman'
                                       : item.category === 'pokok'
                                       ? 'Simpanan Pokok'
@@ -792,19 +900,39 @@ export const SetoranPage: React.FC = () => {
                                   </span>
                                 </div>
                                 <div className="text-xs text-slate-500 mt-0.5">
-                                  {item.arrearsAmount > 0 ? (
-                                    <span className="text-amber-700 font-semibold">
-                                      Tunggakan: {formatCurrency(item.arrearsAmount)}
+                                  {isFlexibleCredit && fcDueMeta ? (
+                                    <span
+                                      className={`font-semibold ${
+                                        fcDueMeta.tone === 'overdue'
+                                          ? 'text-red-700'
+                                          : fcDueMeta.tone === 'due_soon'
+                                          ? 'text-yellow-700'
+                                          : 'text-teal-700'
+                                      }`}
+                                    >
+                                      {fcDueMeta.tone === 'overdue'
+                                        ? 'Melewati Batas Waktu Pelunasan'
+                                        : fcDueMeta.tone === 'due_soon'
+                                        ? 'Mendekati Batas Waktu Pelunasan'
+                                        : 'Piutang Bergulir (Nominal Bebas)'}
                                     </span>
-                                  ) : null}
-                                  {item.arrearsAmount > 0 && item.currentMonthAmount > 0
-                                    ? ' • '
-                                    : null}
-                                  {item.currentMonthAmount > 0 ? (
-                                    <span className="text-sky-700 font-semibold">
-                                      Bulan Ini: {formatCurrency(item.currentMonthAmount)}
-                                    </span>
-                                  ) : null}
+                                  ) : (
+                                    <>
+                                      {item.arrearsAmount > 0 ? (
+                                        <span className="text-amber-700 font-semibold">
+                                          Tunggakan: {formatCurrency(item.arrearsAmount)}
+                                        </span>
+                                      ) : null}
+                                      {item.arrearsAmount > 0 && item.currentMonthAmount > 0
+                                        ? ' • '
+                                        : null}
+                                      {item.currentMonthAmount > 0 ? (
+                                        <span className="text-sky-700 font-semibold">
+                                          Bulan Ini: {formatCurrency(item.currentMonthAmount)}
+                                        </span>
+                                      ) : null}
+                                    </>
+                                  )}
                                 </div>
                               </div>
                             </button>
@@ -819,32 +947,62 @@ export const SetoranPage: React.FC = () => {
                             </div>
                           </div>
 
-                          {/* Monthly Breakdown Badges */}
+                          {/* Monthly Breakdown or Mesin 3 Due/Installment Badges */}
                           <div className="mt-3.5 pl-0 sm:pl-8 flex flex-wrap gap-2">
-                            {item.unpaidMonths.map((m) => (
-                              <span
-                                key={`${item.id}-${m.periodIndex}-${m.scheduleId || m.label}`}
-                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border ${
-                                  m.statusLabel === 'Kewajiban Pokok'
-                                    ? 'bg-violet-50 text-violet-800 border-violet-200'
-                                    : m.isArrears
-                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                    : 'bg-sky-50 text-sky-800 border-sky-200'
-                                }`}
-                              >
-                                <span>
-                                  {m.label} ({m.statusLabel}):
+                            {isFlexibleCredit && fcDueMeta ? (
+                              <>
+                                <span
+                                  data-testid={`fc-due-badge-${item.id}`}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                                    fcDueMeta.tone === 'overdue'
+                                      ? 'bg-red-50 text-red-800 border-red-300'
+                                      : fcDueMeta.tone === 'due_soon'
+                                      ? 'bg-yellow-50 text-yellow-800 border-yellow-300'
+                                      : 'bg-sky-50 text-sky-800 border-sky-200'
+                                  }`}
+                                >
+                                  <Calendar className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Batas Waktu:</span>
+                                  <span className="font-mono font-bold">{fcDueMeta.label}</span>
                                 </span>
-                                <span className="font-mono font-bold">
-                                  {formatCurrency(m.remaining)}
+                                <span
+                                  data-testid={`fc-installment-badge-${item.id}`}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border bg-indigo-50 text-indigo-800 border-indigo-200"
+                                >
+                                  Angsuran ke-{nextInstallmentNo}
                                 </span>
-                                {m.paidAmount > 0 ? (
-                                  <span className="text-[10px] opacity-80">
-                                    (Cicil)
+                                {(item.additionCount ?? 0) > 1 ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border bg-slate-50 text-slate-700 border-slate-200">
+                                    {item.additionCount}x Akumulasi
                                   </span>
                                 ) : null}
-                              </span>
-                            ))}
+                              </>
+                            ) : (
+                              item.unpaidMonths.map((m) => (
+                                <span
+                                  key={`${item.id}-${m.periodIndex}-${m.scheduleId || m.label}`}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                                    m.statusLabel === 'Kewajiban Pokok'
+                                      ? 'bg-violet-50 text-violet-800 border-violet-200'
+                                      : m.isArrears
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-sky-50 text-sky-800 border-sky-200'
+                                  }`}
+                                >
+                                  <span>
+                                    {m.label} ({m.statusLabel}):
+                                  </span>
+                                  <span className="font-mono font-bold">
+                                    {formatCurrency(m.remaining)}
+                                  </span>
+                                  {m.paidAmount > 0 ? (
+                                    <span className="text-[10px] opacity-80">
+                                      (Cicil)
+                                    </span>
+                                  ) : null}
+                                </span>
+                              ))
+                            )}
                           </div>
 
                           {/* Editable Pay Amount Input (Shown when Checked) */}
@@ -855,11 +1013,13 @@ export const SetoranPage: React.FC = () => {
                                   htmlFor={`pay-input-${item.id}`}
                                   className="text-xs font-bold text-slate-700"
                                 >
-                                  Nominal Dibayar (Rp)
+                                  {isFlexibleCredit
+                                    ? `Nominal Angsuran ke-${nextInstallmentNo} (Rp)`
+                                    : 'Nominal Dibayar (Rp)'}
                                 </label>
 
                                 <div className="flex flex-wrap items-center gap-2">
-                                  {item.unpaidMonths.length > 1 ? (
+                                  {!isFlexibleCredit && item.unpaidMonths.length > 1 ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -874,7 +1034,21 @@ export const SetoranPage: React.FC = () => {
                                     </button>
                                   ) : null}
 
-                                  {currentPay !== item.totalDue ? (
+                                  {isFlexibleCredit ? (
+                                    <button
+                                      type="button"
+                                      disabled={currentPay === item.totalDue}
+                                      onClick={() =>
+                                        setPayAmounts((prev) => ({
+                                          ...prev,
+                                          [item.id]: item.totalDue,
+                                        }))
+                                      }
+                                      className="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-default text-[11px] font-semibold text-emerald-700 cursor-pointer"
+                                    >
+                                      Lunasi Penuh
+                                    </button>
+                                  ) : currentPay !== item.totalDue ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -897,6 +1071,8 @@ export const SetoranPage: React.FC = () => {
                                       id={`pay-input-${item.id}`}
                                       type="text"
                                       inputMode="numeric"
+                                      min={1}
+                                      max={item.totalDue}
                                       value={currentPay ? currentPay.toLocaleString('id-ID') : '0'}
                                       onChange={(e) => handleAmountChange(item, e.target.value)}
                                       className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-300 text-right font-mono text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
@@ -905,8 +1081,23 @@ export const SetoranPage: React.FC = () => {
                                 </div>
                               </div>
 
-                              {/* Partial FIFO Preview */}
-                              {fifoPreview.length > 0 ? (
+                              {/* Mesin 3 Free-Amount Preview or Partial FIFO Preview */}
+                              {isFlexibleCredit ? (
+                                currentPay < 1 ? (
+                                  <div className="bg-red-50/70 border border-red-200 rounded-xl px-3 py-2 text-xs text-red-800">
+                                    Masukkan nominal antara <span className="font-mono font-bold">Rp 1</span> s/d{' '}
+                                    <span className="font-mono font-bold">{formatCurrency(item.totalDue)}</span>.
+                                  </div>
+                                ) : currentPay < item.totalDue ? (
+                                  <div className="bg-teal-50/70 border border-teal-200/80 rounded-xl px-3 py-2 text-xs text-teal-900">
+                                    <span className="font-bold">Angsuran ke-{nextInstallmentNo} (Nominal Bebas): </span>
+                                    Bayar {formatCurrency(currentPay)} • Sisa utang setelah bayar{' '}
+                                    <span className="font-mono font-bold">
+                                      {formatCurrency(item.totalDue - currentPay)}
+                                    </span>
+                                  </div>
+                                ) : null
+                              ) : fifoPreview.length > 0 ? (
                                 <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl px-3 py-2 text-xs text-amber-900">
                                   <span className="font-bold">Alokasi FIFO Otomatis: </span>
                                   {fifoPreview
