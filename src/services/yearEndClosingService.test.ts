@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   calculateShuAllocation,
+  claimAccruedExMemberShu,
   computeAnnualShuLiquidityFromRows,
   computeYearEndPreview,
   createDefaultRatSettings,
@@ -687,5 +688,143 @@ describe('yearEndClosingService — SHU Liquidity Breakdown (Store Credit Deferr
     expect(cashRecalc.memberDepositorPool).toBe(Math.round(7_784 * 0.25));
     expect(cashRecalc.memberRows[0].jasaUsahaAmount).toBe(Math.round(7_784 * 0.3));
     expect(cashRecalc.memberRows[0].jasaModalAmount).toBe(Math.round(7_784 * 0.25));
+  });
+
+  it('preserves ex-member metadata, auto-offsets SISA_KLIRING, and handles ACCRUED_PAYABLE vs CASH_PAYOUT cleanly', () => {
+    const basePreview: YearEndClosingPreview = {
+      fiscalYear: 2026,
+      closingDate: '2026-12-31',
+      openingNextYearDate: '2027-01-01',
+      isClosed: false,
+      closingRecord: null,
+      closingCashBalance: 50_000_000,
+      postShuCashBalance: 50_000_000,
+      closingLoanReceivable: 0,
+      closingStoreReceivable: 0,
+      closingMemberSavings: 40_000_000,
+      postShuMemberSavings: 40_000_000,
+      grossSales: 0,
+      cogs: 0,
+      grossProfit: 0,
+      goodsFinancingMargin: 0,
+      opex: 0,
+      netShuAmount: 10_000_000,
+      reserveFundAmount: 0,
+      memberBorrowerPool: 0,
+      memberDepositorPool: 0,
+      managementFundAmount: 0,
+      employeeFundAmount: 0,
+      socialFundAmount: 0,
+      educationFundAmount: 0,
+      otherFundAmount: 0,
+      memberShuTotal: 0,
+      jasaUsahaPool: 0,
+      jasaModalPool: 0,
+      totalDistributedToMembers: 0,
+      totalAllMembersSavings: 0,
+      totalAllMembersTransactions: 0,
+      memberRows: [
+        {
+          memberId: 'm-active',
+          nrp: '001',
+          nama: 'Budi Aktif',
+          memberStatus: 'ACTIVE',
+          isExMember: false,
+          totalSavingsContribution: 30_000_000,
+          totalTransactionContribution: 6_000_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+        {
+          memberId: 'm-ex-debt',
+          nrp: '002',
+          nama: 'Candra Keluar',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-1',
+          settlementDate: '2026-10-15',
+          activeSisaKliring: 400_000,
+          totalSavingsContribution: 10_000_000,
+          totalTransactionContribution: 4_000_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+      ],
+    };
+
+    const creditWithAccrued = recalculatePreviewWithSettings(
+      basePreview,
+      {
+        ...createDefaultRatSettings(2026),
+        payout_method: 'CREDIT_SAVINGS',
+      },
+      { exMemberUnclaimedShuMode: 'ACCRUED_PAYABLE' }
+    );
+
+    const activeRow = creditWithAccrued.memberRows.find((r) => r.memberId === 'm-active')!;
+    const exRow = creditWithAccrued.memberRows.find((r) => r.memberId === 'm-ex-debt')!;
+
+    // Pool: Jasa Modal = 2.500.000, Jasa Usaha = 3.000.000
+    // Ex-member: (10/40)*2.5M + (4/10)*3.0M = 625.000 + 1.200.000 = 1.825.000
+    expect(exRow.totalShuReceived).toBe(1_825_000);
+    expect(exRow.sisaKliringDeduction).toBe(400_000);
+    expect(exRow.remainingSisaKliringAfterShu).toBe(0);
+    expect(exRow.netShuPayable).toBe(1_425_000);
+    expect(exRow.exMemberPayoutMode).toBe('ACCRUED_PAYABLE');
+    expect(creditWithAccrued.totalSisaKliringOffset).toBe(400_000);
+    expect(creditWithAccrued.shuAccruedPayable).toBe(1_425_000);
+    // Ex-member net SHU must NOT be credited into member savings
+    expect(creditWithAccrued.postShuMemberSavings).toBe(40_000_000 + activeRow.totalShuReceived);
+    expect(creditWithAccrued.postShuCashBalance).toBe(50_000_000);
+
+    const creditWithCashEx = recalculatePreviewWithSettings(
+      basePreview,
+      {
+        ...createDefaultRatSettings(2026),
+        payout_method: 'CREDIT_SAVINGS',
+      },
+      { exMemberUnclaimedShuMode: 'CASH_PAYOUT' }
+    );
+    expect(creditWithCashEx.shuAccruedPayable).toBe(0);
+    expect(creditWithCashEx.postShuCashBalance).toBe(50_000_000 - 1_425_000);
+  });
+
+  it('claims accrued ex-member SHU via /api/year-end action=claim_accrued_shu', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      claim: {
+        fiscal_year: 2026,
+        closing_id: 'closing-2026',
+        member_id: 'm-ex-1',
+        member_nrp: '002',
+        member_nama: 'Candra Keluar',
+        settlement_id: 'set-1',
+        amount_paid: 1_425_000,
+        claim_date: '2027-02-01',
+        cash_flow_id: 'cf-1',
+        payout_status: 'PAID',
+        shu_status: 'DISTRIBUTED',
+      },
+    });
+
+    const claim = await claimAccruedExMemberShu({
+      fiscalYear: 2026,
+      memberId: 'm-ex-1',
+      claimDate: '2027-02-01',
+    });
+
+    expect(apiFetch).toHaveBeenCalledWith('/api/year-end', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'claim_accrued_shu',
+        fiscal_year: 2026,
+        member_id: 'm-ex-1',
+        claim_date: '2027-02-01',
+      }),
+    });
+    expect(claim.payout_status).toBe('PAID');
+    expect(claim.amount_paid).toBe(1_425_000);
   });
 });

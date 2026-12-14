@@ -1,7 +1,11 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
+export type ExMemberUnclaimedShuMode = 'CASH_PAYOUT' | 'ACCRUED_PAYABLE';
+export type ExMemberShuPayoutMode = 'CASH_PAYOUT' | 'ACCRUED_PAYABLE' | 'OFFSET_TO_DEBT';
+export type ShuMemberStatus = 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
 
 export interface AnnualShuLiquidityBreakdown {
   fiscalYear: number;
@@ -65,14 +69,22 @@ export interface MemberContributionInput {
 }
 
 export interface MemberShuPreviewRow extends MemberContributionInput {
+  memberStatus?: ShuMemberStatus;
+  isExMember?: boolean;
+  settlementId?: string | null;
+  settlementDate?: string | null;
   jasaModalAmount: number;
   jasaUsahaAmount: number;
   totalShuReceived: number;
   payoutStatus?: string;
   remainingStoreCredit?: number;
   bonDeduction?: number;
+  activeSisaKliring?: number;
+  sisaKliringDeduction?: number;
+  remainingSisaKliringAfterShu?: number;
   netShuPayable?: number;
   remainingBonAfterShu?: number;
+  exMemberPayoutMode?: ExMemberShuPayoutMode;
 }
 
 export interface FiscalYearClosingRecord {
@@ -118,6 +130,7 @@ export interface FiscalYearClosingRecord {
   member_capital_pct?: number;
   target_deposit_type_code?: string | null;
   shu_distribution_basis?: ShuDistributionBasis;
+  shu_accrued_payable?: number;
 }
 
 export interface YearEndClosingPreview {
@@ -160,6 +173,12 @@ export interface YearEndClosingPreview {
   realizedCashShu?: number;
   shuDistributionBasis?: ShuDistributionBasis;
   distributableShuBase?: number;
+  shuAccruedPayable?: number;
+  totalSisaKliringOffset?: number;
+  exMemberCount?: number;
+  exMemberShuTotal?: number;
+  prunedLoansCandidateCount?: number;
+  prunedLoansCount?: number;
   memberSnapshotSource?: {
     source: 'monthly_member_summaries' | 'live_recalculation';
     fiscalYear?: number;
@@ -171,6 +190,7 @@ export interface YearEndClosingPreview {
 export interface ExecuteYearEndClosingOptions {
   offsetUnpaidStoreCredit?: boolean;
   activeStoreCreditByMember?: Record<string, number>;
+  exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
 }
 
 export interface ExecuteYearEndClosingResult {
@@ -182,7 +202,32 @@ export interface ExecuteYearEndClosingResult {
   totalBonOffset?: number;
   netCashShuOut?: number;
   settledBonMembersCount?: number;
+  totalSisaKliringOffset?: number;
+  settledSisaKliringCount?: number;
+  upgradedToResignedCount?: number;
+  shuAccruedPayable?: number;
+  prunedLoansCount?: number;
   preview: YearEndClosingPreview;
+}
+
+export interface ClaimAccruedExMemberShuPayload {
+  fiscalYear: number;
+  memberId: string;
+  claimDate?: string;
+}
+
+export interface ClaimAccruedExMemberShuResult {
+  fiscal_year: number;
+  closing_id: string;
+  member_id: string;
+  member_nrp: string;
+  member_nama: string;
+  settlement_id: string | null;
+  amount_paid: number;
+  claim_date: string;
+  cash_flow_id: string;
+  payout_status: 'PAID';
+  shu_status: 'DISTRIBUTED';
 }
 
 const DEFAULT_DEPOSIT_CODE = 'BELANJA';
@@ -462,15 +507,21 @@ export function distributeMemberShuRows(
 
 /**
  * Menghitung ulang pratinjau pembagian SHU & saldo bawaan tahun baru secara real-time di memori
- * saat pengurus mengubah persentase RAT atau metode penyaluran di layar.
+ * saat pengurus mengubah persentase RAT, metode penyaluran, atau mode Titipan SHU eks-anggota di layar.
  */
 export function recalculatePreviewWithSettings(
   preview: YearEndClosingPreview,
-  settings: RatShuSettings
+  settings: RatShuSettings,
+  options?: { exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode }
 ): YearEndClosingPreview {
   if (preview.isClosed) {
     return preview;
   }
+
+  const exMemberUnclaimedMode: ExMemberUnclaimedShuMode =
+    options?.exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+      ? 'ACCRUED_PAYABLE'
+      : 'CASH_PAYOUT';
 
   const deferredMargin = Math.max(0, Math.round(Number(preview.deferredStoreCreditMargin ?? 0)));
   const realizedCashShu = Math.max(
@@ -481,6 +532,11 @@ export function recalculatePreviewWithSettings(
     settings.shu_distribution_basis === 'REALIZED_CASH' ? 'REALIZED_CASH' : 'ACCRUAL';
   const distributableShuBase =
     basis === 'REALIZED_CASH' ? realizedCashShu : preview.netShuAmount;
+
+  const origByMemberId = new Map<string, MemberShuPreviewRow>();
+  for (const r of preview.memberRows) {
+    origByMemberId.set(r.memberId, r);
+  }
 
   const allocation = calculateShuAllocation(distributableShuBase, settings);
   const distributed = distributeMemberShuRows(
@@ -498,13 +554,91 @@ export function recalculatePreviewWithSettings(
     allocation.jasaUsahaPool
   );
 
+  const memberRows: MemberShuPreviewRow[] = distributed.memberRows.map((row) => {
+    const orig = origByMemberId.get(row.memberId);
+    const isExMember = Boolean(
+      orig?.isExMember ||
+        orig?.settlementId ||
+        orig?.memberStatus === 'RESIGNED' ||
+        orig?.memberStatus === 'RESIGNED_DEBT'
+    );
+
+    if (!isExMember) {
+      if (orig && (orig.memberStatus !== undefined || orig.isExMember !== undefined)) {
+        return {
+          ...row,
+          memberStatus: orig.memberStatus ?? 'ACTIVE',
+          isExMember: false,
+          settlementId: null,
+          settlementDate: null,
+          activeSisaKliring: 0,
+          sisaKliringDeduction: 0,
+          remainingSisaKliringAfterShu: 0,
+          netShuPayable: row.totalShuReceived,
+        };
+      }
+      return row;
+    }
+
+    const activeSisaKliring = Math.max(0, Math.round(Number(orig?.activeSisaKliring ?? 0)));
+    const sisaKliringDeduction =
+      activeSisaKliring > 0 ? Math.min(row.totalShuReceived, activeSisaKliring) : 0;
+    const remainingSisaKliringAfterShu = Math.max(0, activeSisaKliring - sisaKliringDeduction);
+    const netShuPayable = Math.max(0, row.totalShuReceived - sisaKliringDeduction);
+    const memberStatus: ShuMemberStatus =
+      orig?.memberStatus ?? (activeSisaKliring > 0 ? 'RESIGNED_DEBT' : 'RESIGNED');
+    const exMemberPayoutMode: ExMemberShuPayoutMode =
+      sisaKliringDeduction > 0 && netShuPayable === 0
+        ? 'OFFSET_TO_DEBT'
+        : exMemberUnclaimedMode === 'ACCRUED_PAYABLE'
+          ? 'ACCRUED_PAYABLE'
+          : 'CASH_PAYOUT';
+
+    return {
+      ...row,
+      memberStatus,
+      isExMember: true,
+      settlementId: orig?.settlementId ?? null,
+      settlementDate: orig?.settlementDate ?? null,
+      activeSisaKliring,
+      sisaKliringDeduction,
+      remainingSisaKliringAfterShu,
+      netShuPayable,
+      exMemberPayoutMode,
+    };
+  });
+
+  const exMemberRows = memberRows.filter((r) => r.isExMember);
+  const activeMemberRows = memberRows.filter((r) => !r.isExMember);
+  const exMemberCount = exMemberRows.length;
+  const exMemberShuTotal = exMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+  const totalSisaKliringOffset = exMemberRows.reduce(
+    (s, r) => s + Math.max(0, Math.round(Number(r.sisaKliringDeduction ?? 0))),
+    0
+  );
+  const exMemberNetTotal = exMemberRows.reduce(
+    (s, r) => s + Math.max(0, Math.round(Number(r.netShuPayable ?? r.totalShuReceived))),
+    0
+  );
+  const exMemberCashOut =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE' ? 0 : exMemberNetTotal;
+  const shuAccruedPayable =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE' ? exMemberNetTotal : 0;
+  const activeMembersTotalShu = activeMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+
   const postShuCashBalance =
     settings.payout_method === 'CASH_PAYOUT'
-      ? preview.closingCashBalance - allocation.memberShuTotal
-      : preview.closingCashBalance;
+      ? preview.closingCashBalance -
+        (exMemberCount === 0
+          ? allocation.memberShuTotal
+          : activeMembersTotalShu + exMemberCashOut)
+      : preview.closingCashBalance - exMemberCashOut;
   const postShuMemberSavings =
     settings.payout_method === 'CREDIT_SAVINGS'
-      ? preview.closingMemberSavings + distributed.totalDistributedToMembers
+      ? preview.closingMemberSavings +
+        (exMemberCount === 0
+          ? distributed.totalDistributedToMembers
+          : activeMembersTotalShu)
       : preview.closingMemberSavings;
 
   return {
@@ -525,10 +659,19 @@ export function recalculatePreviewWithSettings(
     totalDistributedToMembers: distributed.totalDistributedToMembers,
     totalAllMembersSavings: distributed.totalAllMembersSavings,
     totalAllMembersTransactions: distributed.totalAllMembersTransactions,
-    memberRows: distributed.memberRows,
+    memberRows,
     realizedCashShu,
     shuDistributionBasis: basis,
     distributableShuBase: allocation.distributableShu,
+    ...(exMemberCount > 0 || preview.shuAccruedPayable !== undefined
+      ? { shuAccruedPayable }
+      : {}),
+    ...(exMemberCount > 0 || preview.totalSisaKliringOffset !== undefined
+      ? { totalSisaKliringOffset }
+      : {}),
+    ...(exMemberCount > 0 || preview.exMemberCount !== undefined
+      ? { exMemberCount, exMemberShuTotal }
+      : {}),
   };
 }
 
@@ -755,6 +898,10 @@ function mapClosingRecord(row: any): FiscalYearClosingRecord {
     shu_distribution_basis: row.shu_distribution_basis
       ? normalizeShuDistributionBasis(row.shu_distribution_basis)
       : undefined,
+    shu_accrued_payable:
+      row.shu_accrued_payable !== undefined && row.shu_accrued_payable !== null
+        ? Number(row.shu_accrued_payable)
+        : undefined,
   };
 }
 
@@ -883,10 +1030,66 @@ export async function executeYearEndClosing(
     }),
   });
 
+  const invalidations: Promise<void>[] = [];
+  if (
+    (res.result.upgradedToResignedCount ?? 0) > 0 ||
+    (res.result.settledSisaKliringCount ?? 0) > 0
+  ) {
+    invalidations.push(invalidateMasterCache('anggota'));
+    invalidations.push(invalidateMasterCache('flexible_credits'));
+  }
+  if ((res.result.settledBonMembersCount ?? 0) > 0) {
+    invalidations.push(invalidateMasterCache('flexible_credits'));
+  }
+  if ((res.result.creditedSavingsCount ?? 0) > 0) {
+    invalidations.push(invalidateMasterCache('member_deposits'));
+  }
+  if (invalidations.length > 0) {
+    await Promise.allSettled(invalidations);
+  }
+
   return {
     ...res.result,
     closingRecord: mapClosingRecord(res.result.closingRecord),
   };
+}
+
+/**
+ * Mencatat penyerahan tunai atas Titipan SHU Belum Diambil (ACCRUED_PAYABLE)
+ * milik eks-anggota pada tahun buku yang sudah CLOSED melalui /api/year-end.
+ */
+export async function claimAccruedExMemberShu(
+  payload: ClaimAccruedExMemberShuPayload
+): Promise<ClaimAccruedExMemberShuResult> {
+  const fiscalYear = Math.trunc(Number(payload.fiscalYear));
+  if (!Number.isInteger(fiscalYear) || fiscalYear < 2000 || fiscalYear > 2100) {
+    throw new Error('Tahun buku tidak valid (wajib 2000–2100).');
+  }
+  const memberId = String(payload.memberId || '').trim();
+  if (!memberId) {
+    throw new Error('ID anggota wajib diisi untuk klaim Titipan SHU.');
+  }
+
+  const body: Record<string, unknown> = {
+    action: 'claim_accrued_shu',
+    fiscal_year: fiscalYear,
+    member_id: memberId,
+  };
+  if (payload.claimDate && payload.claimDate.trim()) {
+    body.claim_date = payload.claimDate.trim();
+  }
+
+  const res = await apiFetch<{ success: boolean; claim: ClaimAccruedExMemberShuResult }>(
+    '/api/year-end',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+
+  await invalidateMasterCache('anggota').catch(() => {});
+
+  return res.claim;
 }
 
 export type PriorYearAdjustmentTarget = 'CASH_VAULT' | 'MEMBER_SAVINGS' | 'RESERVE_EQUITY';
