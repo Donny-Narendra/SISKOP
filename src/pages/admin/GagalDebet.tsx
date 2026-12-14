@@ -19,7 +19,10 @@ import {
   Receipt,
   FileSpreadsheet,
   RotateCcw,
+  Calendar,
+  ShieldCheck,
 } from 'lucide-react';
+import { ApiError } from '../../lib/apiClient';
 import { getAnggota } from '../../services/koperasiService';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -30,12 +33,16 @@ import FailedDebitDetailModal from '../../components/finance/FailedDebitDetailMo
 import FailedDebitExportImportModal from '../../components/finance/FailedDebitExportImportModal';
 import {
   getAllFailedDebits,
+  getRealtimeMemberFailedDebit,
+  mapFlexibleCreditToFailedDebitRecord,
   computeFailedDebitSummary,
   recordOrTopupFailedDebit,
   recordFailedDebitPayment,
   resetAllFailedDebitsData,
+  parseFlexibleCreditOverdueError,
   type FailedDebitRecord,
 } from '../../services/failedDebitService';
+import { getSyncedActiveFlexibleCredits } from '../../services/flexibleCreditService';
 import { getEffectivePeriodDateIso } from '../../utils/depositCashFlowFormat';
 import { MONTH_NAMES_ID } from '../../services/monthlyClosingService';
 
@@ -47,6 +54,68 @@ const QUICK_DESCRIPTION_TAGS = [
 
 const formatRp = (amount: number = 0): string =>
   'Rp ' + Math.round(Number(amount) || 0).toLocaleString('id-ID');
+
+function getTodayJakartaYmd(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function isStrictYmd(value: string): boolean {
+  if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function getDueDateStatus(
+  dueDate: string | null | undefined,
+  remainingBalance: number,
+  status: 'active' | 'paid_off'
+): { tone: 'paid' | 'overdue' | 'due_soon' | 'normal'; badgeText: string } {
+  if (status === 'paid_off' || remainingBalance <= 0) {
+    return { tone: 'paid', badgeText: 'Lunas' };
+  }
+  const cleanDue = typeof dueDate === 'string' ? dueDate.trim().slice(0, 10) : '';
+  if (!isStrictYmd(cleanDue)) {
+    return { tone: 'normal', badgeText: 'Berjalan' };
+  }
+  const today = getTodayJakartaYmd();
+  const [ty, tm, td] = today.split('-').map(Number);
+  const [dy, dm, dd] = cleanDue.split('-').map(Number);
+  const diffDays = Math.round(
+    (Date.UTC(dy, dm - 1, dd) - Date.UTC(ty, tm - 1, td)) / 86_400_000
+  );
+  if (diffDays < 0) {
+    return { tone: 'overdue', badgeText: `Overdue ${Math.abs(diffDays)} hr` };
+  }
+  if (diffDays <= 7) {
+    return {
+      tone: 'due_soon',
+      badgeText: diffDays === 0 ? 'Jatuh Tempo Hari Ini' : `Sisa ${diffDays} hr`,
+    };
+  }
+  return { tone: 'normal', badgeText: `${diffDays} hr lagi` };
+}
 
 function formatDateId(raw?: string | null): string {
   const trimmed = String(raw || '').trim();
@@ -84,6 +153,7 @@ export default function GagalDebet() {
   const [searchParams] = useSearchParams();
   const auth = useOptionalAuth();
   const currentUserId = auth?.user?.id;
+  const isCallerAdmin = auth?.user?.role === 'admin';
 
   // Core data states
   const [allRecords, setAllRecords] = useState<FailedDebitRecord[]>([]);
@@ -91,7 +161,7 @@ export default function GagalDebet() {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
 
-  // Filters (initialized from URL query if present for audit drill-down)
+  // Filters
   const [statusFilter, setStatusFilter] = useState<FailedDebitStatusTab>(
     () => parseStatusParam(searchParams.get('status')) ?? 'active'
   );
@@ -109,30 +179,36 @@ export default function GagalDebet() {
     }
   }, [searchParams]);
 
-  // Modal 1: Catat / Tambah Gagal Debet
+  // Modal 1: Catat / Tambah Gagal Debet (Dana Talangan)
   const [isFormModalOpen, setIsFormModalOpen] = useState<boolean>(false);
   const [isMemberLocked, setIsMemberLocked] = useState<boolean>(false);
   const [selectedMember, setSelectedMember] = useState<MemberAutocompleteItem | null>(null);
   const [memberSearchText, setMemberSearchText] = useState<string>('');
+  const [realtimeActiveMemberCycle, setRealtimeActiveMemberCycle] =
+    useState<FailedDebitRecord | null>(null);
+  const [isLoadingMemberCycle, setIsLoadingMemberCycle] = useState<boolean>(false);
   const [periodMonth, setPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [periodYear, setPeriodYear] = useState<number>(() => new Date().getFullYear());
-  const [txDate, setTxDate] = useState<string>(() => {
-    const now = new Date();
-    return getEffectivePeriodDateIso(now.getFullYear(), now.getMonth() + 1);
-  });
+  const [txDate, setTxDate] = useState<string>(() => getTodayJakartaYmd());
+  const [dueDateInput, setDueDateInput] = useState<string>(''); // Manual wajib, TANPA silent default!
   const [amountInput, setAmountInput] = useState<string>('');
   const [descriptionInput, setDescriptionInput] = useState<string>('');
+  const [overdueReason, setOverdueReason] = useState<string>('');
+  const [adminOverrideEmail, setAdminOverrideEmail] = useState<string>('');
+  const [adminOverridePassword, setAdminOverridePassword] = useState<string>('');
+  const [overdueServerError, setOverdueServerError] = useState<string | null>(null);
   const [isSubmittingForm, setIsSubmittingForm] = useState<boolean>(false);
 
   // Modal 2: Terima Pembayaran
   const [paymentTarget, setPaymentTarget] = useState<FailedDebitRecord | null>(null);
   const [paymentAmountInput, setPaymentAmountInput] = useState<string>('');
-  const [paymentPeriodMonth, setPaymentPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
-  const [paymentPeriodYear, setPaymentPeriodYear] = useState<number>(() => new Date().getFullYear());
-  const [paymentDate, setPaymentDate] = useState<string>(() => {
-    const now = new Date();
-    return getEffectivePeriodDateIso(now.getFullYear(), now.getMonth() + 1);
-  });
+  const [paymentPeriodMonth, setPaymentPeriodMonth] = useState<number>(
+    () => new Date().getMonth() + 1
+  );
+  const [paymentPeriodYear, setPaymentPeriodYear] = useState<number>(
+    () => new Date().getFullYear()
+  );
+  const [paymentDate, setPaymentDate] = useState<string>(() => getTodayJakartaYmd());
   const [paymentMethod, setPaymentMethod] = useState<string>('tunai');
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [isSubmittingPayment, setIsSubmittingPayment] = useState<boolean>(false);
@@ -149,15 +225,23 @@ export default function GagalDebet() {
   const [isResettingData, setIsResettingData] = useState<boolean>(false);
 
   const loadData = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceRefresh = false) => {
       if (silent) {
         setRefreshing(true);
       } else {
         setLoading(true);
       }
       try {
+        const recordsPromise =
+          statusFilter === 'active'
+            ? getSyncedActiveFlexibleCredits({
+                creditType: 'DANA_TALANGAN',
+                forceRefresh,
+              }).then((credits) => credits.map(mapFlexibleCreditToFailedDebitRecord))
+            : getAllFailedDebits(statusFilter);
+
         const [recordsRes, membersList] = await Promise.all([
-          getAllFailedDebits('all'),
+          recordsPromise,
           getAnggota().catch((err) => {
             console.warn('Gagal memuat daftar anggota:', err);
             return [];
@@ -176,21 +260,24 @@ export default function GagalDebet() {
         );
         setMembers(mappedMembers);
       } catch (err: any) {
-        console.error('Error loading Gagal Debet data:', err);
-        showToast(err?.message || 'Gagal memuat data Gagal Debet.', 'error');
+        console.error('Error loading Gagal Debet (Dana Talangan) data:', err);
+        showToast(
+          err?.message || 'Gagal memuat data Gagal Debet (Dana Talangan).',
+          'error'
+        );
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [showToast]
+    [statusFilter, showToast]
   );
 
   useEffect(() => {
-    loadData(false);
+    loadData(false, false);
   }, [loadData]);
 
-  // Derived KPI summary across all records
+  // Derived KPI summary across loaded records
   const summary = useMemo(() => computeFailedDebitSummary(allRecords), [allRecords]);
 
   // Counts per filter tab
@@ -204,7 +291,7 @@ export default function GagalDebet() {
     };
   }, [allRecords]);
 
-  // Map memberId -> active FailedDebitRecord for instant detection in Create/Top-Up Modal
+  // Map memberId -> active FailedDebitRecord for instant detection
   const activeRecordByMemberId = useMemo(() => {
     const map = new Map<string, FailedDebitRecord>();
     for (const rec of allRecords) {
@@ -226,27 +313,81 @@ export default function GagalDebet() {
       const nrp = (rec.anggota?.nrp || '').toLowerCase();
       const nama = (rec.anggota?.nama || '').toLowerCase();
       const notes = (rec.notes || '').toLowerCase();
+      const due = (rec.due_date || '').toLowerCase();
       const latestDesc = (rec.latest_transaction?.description || '').toLowerCase();
       return (
         nrp.includes(q) ||
         nama.includes(q) ||
         notes.includes(q) ||
+        due.includes(q) ||
         latestDesc.includes(q)
       );
     });
   }, [allRecords, statusFilter, searchQuery]);
 
-  // Currently selected member's active failed debit record (if any)
+  // Currently selected member's active failed debit record (prefer realtime fetch)
   const existingActiveForSelectedMember = useMemo(() => {
     if (!selectedMember?.id) return null;
+    if (
+      realtimeActiveMemberCycle &&
+      realtimeActiveMemberCycle.member_id === selectedMember.id
+    ) {
+      return realtimeActiveMemberCycle;
+    }
     return activeRecordByMemberId.get(selectedMember.id) ?? null;
-  }, [selectedMember, activeRecordByMemberId]);
+  }, [selectedMember, realtimeActiveMemberCycle, activeRecordByMemberId]);
 
   const numericFormAmount = useMemo(() => parseNumericInput(amountInput), [amountInput]);
   const numericPaymentAmount = useMemo(
     () => parseNumericInput(paymentAmountInput),
     [paymentAmountInput]
   );
+
+  // Sync realtime member DANA_TALANGAN cycle when selecting member inside modal
+  useEffect(() => {
+    if (!isFormModalOpen || !selectedMember?.id) {
+      setRealtimeActiveMemberCycle(null);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingMemberCycle(true);
+    getRealtimeMemberFailedDebit(selectedMember.id)
+      .then((rec) => {
+        if (!cancelled) {
+          setRealtimeActiveMemberCycle(rec);
+        }
+      })
+      .catch(() => {
+        // Fallback ke activeRecordByMemberId dari cache lokal
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingMemberCycle(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isFormModalOpen, selectedMember?.id]);
+
+  const effectiveTxDate = useMemo(
+    () => txDate || getEffectivePeriodDateIso(periodYear, periodMonth),
+    [txDate, periodYear, periodMonth]
+  );
+
+  const isExistingCycleOverdue = useMemo(() => {
+    if (!existingActiveForSelectedMember) return false;
+    if (existingActiveForSelectedMember.remaining_balance <= 0) return false;
+    const due = String(existingActiveForSelectedMember.due_date || '').trim().slice(0, 10);
+    if (!isStrictYmd(due)) return false;
+    return effectiveTxDate > due;
+  }, [existingActiveForSelectedMember, effectiveTxDate]);
+
+  const needsOverdueOverride = useMemo(() => {
+    if (overdueServerError) return true;
+    return isExistingCycleOverdue && numericFormAmount > 0;
+  }, [overdueServerError, isExistingCycleOverdue, numericFormAmount]);
 
   // Handlers to open modals
   const openCreateModal = (preselectedRecord?: FailedDebitRecord) => {
@@ -259,20 +400,26 @@ export default function GagalDebet() {
       };
       setSelectedMember(m);
       setMemberSearchText(m.nama);
+      setRealtimeActiveMemberCycle(preselectedRecord);
       setIsMemberLocked(true);
     } else {
       setSelectedMember(null);
       setMemberSearchText('');
+      setRealtimeActiveMemberCycle(null);
       setIsMemberLocked(false);
     }
-    const now = new Date();
-    const curYear = now.getFullYear();
-    const curMonth = now.getMonth() + 1;
-    setPeriodYear(curYear);
-    setPeriodMonth(curMonth);
-    setTxDate(getEffectivePeriodDateIso(curYear, curMonth));
+    const today = getTodayJakartaYmd();
+    const [y, m] = today.split('-').map(Number);
+    setPeriodYear(y);
+    setPeriodMonth(m);
+    setTxDate(today);
+    setDueDateInput(''); // Wajib manual, tanpa silent default!
     setAmountInput('');
     setDescriptionInput('');
+    setOverdueReason('');
+    setAdminOverrideEmail('');
+    setAdminOverridePassword('');
+    setOverdueServerError(null);
     setIsFormModalOpen(true);
   };
 
@@ -298,7 +445,10 @@ export default function GagalDebet() {
     }
     const cleanDesc = descriptionInput.trim();
     if (!cleanDesc) {
-      showToast('Keterangan / catatan gagal debet wajib diisi.', 'warning');
+      showToast(
+        'Keterangan / catatan Gagal Debet (Dana Talangan) wajib diisi.',
+        'warning'
+      );
       return;
     }
     if (!existingActiveForSelectedMember && numericFormAmount <= 0) {
@@ -306,31 +456,77 @@ export default function GagalDebet() {
       return;
     }
 
+    const cleanDue = dueDateInput.trim().slice(0, 10);
+    if ((numericFormAmount > 0 || !existingActiveForSelectedMember) && !isStrictYmd(cleanDue)) {
+      showToast(
+        'Batas waktu pelunasan (due_date) wajib diisi secara manual dengan format YYYY-MM-DD.',
+        'warning'
+      );
+      return;
+    }
+
+    if (needsOverdueOverride) {
+      if (!overdueReason.trim()) {
+        showToast(
+          'Alasan persetujuan overdue wajib diisi karena siklus aktif sudah melewati batas waktu.',
+          'warning'
+        );
+        return;
+      }
+      if (!isCallerAdmin) {
+        if (!adminOverrideEmail.trim() || !adminOverridePassword) {
+          showToast(
+            'Email Admin dan Password Admin wajib diisi untuk otorisasi overdue.',
+            'warning'
+          );
+          return;
+        }
+      }
+    }
+
+    setOverdueServerError(null);
     setIsSubmittingForm(true);
     try {
       const res = await recordOrTopupFailedDebit({
         memberId: selectedMember.id,
         amount: numericFormAmount,
+        dueDate: cleanDue || undefined,
         periodYear,
         periodMonth,
-        txDate,
+        txDate: effectiveTxDate,
+        transactionDate: effectiveTxDate,
         description: cleanDesc,
         userId: currentUserId,
+        ...(needsOverdueOverride
+          ? isCallerAdmin
+            ? { overdueOverride: { approved: true, reason: overdueReason.trim() } }
+            : {
+                adminOverrideAuth: {
+                  email: adminOverrideEmail.trim(),
+                  password: adminOverridePassword,
+                  reason: overdueReason.trim(),
+                },
+              }
+          : {}),
       });
 
       if (res.mode === 'created') {
         showToast(
-          `Berhasil mencatat Gagal Debet baru sebesar ${formatRp(numericFormAmount)} untuk ${selectedMember.nama}.`,
+          `Berhasil mencatat Gagal Debet (Dana Talangan) baru sebesar ${formatRp(
+            numericFormAmount
+          )} untuk ${selectedMember.nama}.`,
           'success'
         );
       } else if (res.mode === 'topup') {
         showToast(
-          `Top-Up Talangan ${formatRp(numericFormAmount)} ditambahkan ke rekening aktif ${selectedMember.nama}. Saldo kini ${formatRp(res.record.remaining_balance)}.`,
+          `Top-Up Dana Talangan ${formatRp(numericFormAmount)} ditambahkan ke siklus aktif ${
+            selectedMember.nama
+          }. Sisa utang kini ${formatRp(res.record.remaining_balance)}.`,
           'success'
         );
       } else {
         showToast(
-          `Catatan tambahan berhasil disimpan ke rekening Gagal Debet aktif ${selectedMember.nama}.`,
+          `Catatan tambahan berhasil disimpan ke siklus aktif ${selectedMember.nama}.`,
           'success'
         );
       }
@@ -340,23 +536,36 @@ export default function GagalDebet() {
       }
 
       setIsFormModalOpen(false);
-      await loadData(true);
+      await loadData(true, true);
     } catch (err: any) {
-      showToast(err?.message || 'Gagal menyimpan pencatatan Gagal Debet.', 'error');
+      const overdueErr = parseFlexibleCreditOverdueError(err);
+      if (overdueErr) {
+        setOverdueServerError(overdueErr.message);
+        showToast(overdueErr.message, 'warning', 6000);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 403) {
+        setOverdueServerError(err.message);
+        showToast(err.message, 'error', 6000);
+        return;
+      }
+      showToast(
+        err?.message || 'Gagal menyimpan pencatatan Gagal Debet (Dana Talangan).',
+        'error'
+      );
     } finally {
       setIsSubmittingForm(false);
     }
   };
 
   const openPaymentModal = (record: FailedDebitRecord) => {
-    const now = new Date();
-    const curYear = now.getFullYear();
-    const curMonth = now.getMonth() + 1;
+    const today = getTodayJakartaYmd();
+    const [y, m] = today.split('-').map(Number);
     setPaymentTarget(record);
     setPaymentAmountInput('');
-    setPaymentPeriodYear(curYear);
-    setPaymentPeriodMonth(curMonth);
-    setPaymentDate(getEffectivePeriodDateIso(curYear, curMonth));
+    setPaymentPeriodYear(y);
+    setPaymentPeriodMonth(m);
+    setPaymentDate(today);
     setPaymentMethod('tunai');
     setPaymentNotes('');
   };
@@ -376,7 +585,9 @@ export default function GagalDebet() {
     }
     if (numericPaymentAmount > paymentTarget.remaining_balance) {
       showToast(
-        `Nominal pembayaran tidak boleh melebihi sisa hutang (${formatRp(paymentTarget.remaining_balance)}).`,
+        `Nominal pembayaran tidak boleh melebihi sisa utang (${formatRp(
+          paymentTarget.remaining_balance
+        )}).`,
         'warning'
       );
       return;
@@ -387,22 +598,31 @@ export default function GagalDebet() {
       const res = await recordFailedDebitPayment({
         failedDebitId: paymentTarget.id,
         amount: numericPaymentAmount,
+        settleFull: numericPaymentAmount === paymentTarget.remaining_balance,
         periodYear: paymentPeriodYear,
         periodMonth: paymentPeriodMonth,
         paymentDate,
+        transactionDate: paymentDate,
         paymentMethod,
         notes: paymentNotes.trim() || undefined,
         userId: currentUserId,
       });
 
+      const angsuranNo =
+        res.installmentNumber ?? (paymentTarget.installment_count ?? 0) + 1;
+
       if (res.isPaidOff) {
         showToast(
-          `Pelunasan Gagal Debet ${paymentTarget.anggota?.nama || ''} (${res.receiptNumber}) berhasil. Status rekening kini LUNAS!`,
+          `Angsuran ke-${angsuranNo} Gagal Debet (Dana Talangan) ${
+            paymentTarget.anggota?.nama || ''
+          } (${res.receiptNumber}) berhasil. Status siklus kini LUNAS!`,
           'success'
         );
       } else {
         showToast(
-          `Pembayaran ${formatRp(numericPaymentAmount)} (${res.receiptNumber}) tercatat. Sisa hutang: ${formatRp(res.record.remaining_balance)}.`,
+          `Angsuran ke-${angsuranNo} sebesar ${formatRp(numericPaymentAmount)} (${
+            res.receiptNumber
+          }) tercatat. Sisa utang: ${formatRp(res.record.remaining_balance)}.`,
           'success'
         );
       }
@@ -412,9 +632,12 @@ export default function GagalDebet() {
       }
 
       setPaymentTarget(null);
-      await loadData(true);
+      await loadData(true, true);
     } catch (err: any) {
-      showToast(err?.message || 'Gagal memproses pembayaran Gagal Debet.', 'error');
+      showToast(
+        err?.message || 'Gagal memproses pembayaran Gagal Debet (Dana Talangan).',
+        'error'
+      );
     } finally {
       setIsSubmittingPayment(false);
     }
@@ -446,14 +669,17 @@ export default function GagalDebet() {
     try {
       await resetAllFailedDebitsData();
       showToast(
-        'Seluruh data Gagal Debet dan jurnal kas terkait berhasil dikosongkan.',
+        'Seluruh data Gagal Debet (Dana Talangan) dan jurnal kas terkait berhasil dikosongkan.',
         'success'
       );
       setIsResetModalOpen(false);
       setResetConfirmText('');
-      await loadData(true);
+      await loadData(true, true);
     } catch (err: any) {
-      showToast(err?.message || 'Gagal mereset data Gagal Debet.', 'error');
+      showToast(
+        err?.message || 'Gagal mereset data Gagal Debet (Dana Talangan).',
+        'error'
+      );
     } finally {
       setIsResettingData(false);
     }
@@ -474,7 +700,7 @@ export default function GagalDebet() {
                   Gagal Debet (Dana Talangan)
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-500">
-                  Pencatatan dana talangan tanpa tenor, tanpa validasi sisa THP, dan tanpa approval — mendukung top-up berjalan serta cicilan nominal bebas hingga lunas.
+                  Pencatatan Gagal Debet (Dana Talangan) tanpa tenor dengan batas waktu pelunasan manual (<code>due_date</code>), akumulasi siklus aktif, persetujuan overdue Admin, dan Angsuran ke-n nominal bebas hingga lunas.
                 </p>
               </div>
             </div>
@@ -483,7 +709,7 @@ export default function GagalDebet() {
           <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
             <button
               type="button"
-              onClick={() => loadData(true)}
+              onClick={() => loadData(true, true)}
               disabled={refreshing || loading}
               className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
             >
@@ -512,7 +738,7 @@ export default function GagalDebet() {
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-700 shadow-sm transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              Catat / Tambah Gagal Debet
+              Catat / Tambah Gagal Debet (Dana Talangan)
             </button>
           </div>
         </div>
@@ -528,7 +754,7 @@ export default function GagalDebet() {
                 {formatRp(summary.totalActiveBalance)}
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                Akumulasi sisa hutang talangan yang belum lunas
+                Akumulasi sisa utang Gagal Debet (Dana Talangan) yang belum lunas
               </p>
             </div>
             <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
@@ -539,14 +765,14 @@ export default function GagalDebet() {
           <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex items-start justify-between gap-3">
             <div>
               <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide">
-                Jumlah Anggota Gagal Debet Aktif
+                Jumlah Anggota Gagal Debet (Dana Talangan) Aktif
               </p>
               <p className="text-2xl font-extrabold text-amber-700 mt-1.5">
                 {summary.activeMemberCount}{' '}
                 <span className="text-sm font-semibold text-slate-500">Anggota</span>
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                Rekening aktif dengan tanggungan talangan berjalan
+                Siklus aktif dengan tanggungan talangan berjalan
               </p>
             </div>
             <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 shrink-0">
@@ -557,13 +783,13 @@ export default function GagalDebet() {
           <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex items-start justify-between gap-3">
             <div>
               <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide">
-                Total Talangan Sudah Lunas
+                Total Angsuran Masuk ({statusFilter === 'active' ? 'Siklus Aktif' : 'Tampil'})
               </p>
               <p className="text-2xl font-extrabold text-emerald-700 mt-1.5">
                 {formatRp(summary.totalPaidAmount)}
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                Akumulasi pembayaran masuk ({summary.paidOffCount} rekening sudah lunas penuh)
+                Akumulasi pembayaran masuk ({summary.paidOffCount} siklus lunas pada tampilan)
               </p>
             </div>
             <div className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-600 shrink-0">
@@ -579,12 +805,14 @@ export default function GagalDebet() {
             <div className="flex items-center gap-1.5 flex-wrap">
               {(
                 [
-                  { id: 'active', label: 'Belum Lunas (Aktif)', count: statusCounts.active },
-                  { id: 'paid_off', label: 'Sudah Lunas', count: statusCounts.paid_off },
-                  { id: 'all', label: 'Semua', count: statusCounts.all },
+                  { id: 'active', label: 'Belum Lunas (Aktif)' },
+                  { id: 'paid_off', label: 'Sudah Lunas' },
+                  { id: 'all', label: 'Semua Siklus' },
                 ] as const
               ).map((tab) => {
                 const isActiveTab = statusFilter === tab.id;
+                const count =
+                  statusFilter === tab.id ? statusCounts[tab.id] : null;
                 return (
                   <button
                     key={tab.id}
@@ -597,15 +825,17 @@ export default function GagalDebet() {
                     }`}
                   >
                     <span>{tab.label}</span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
-                        isActiveTab
-                          ? 'bg-white/20 text-white'
-                          : 'bg-white text-slate-700 border border-slate-200'
-                      }`}
-                    >
-                      {tab.count}
-                    </span>
+                    {count !== null && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          isActiveTab
+                            ? 'bg-white/20 text-white'
+                            : 'bg-white text-slate-700 border border-slate-200'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -618,7 +848,7 @@ export default function GagalDebet() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari NRP, nama anggota, atau catatan..."
+                placeholder="Cari NRP, nama anggota, batas waktu, catatan..."
                 className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
               />
               {searchQuery && (
@@ -638,7 +868,7 @@ export default function GagalDebet() {
           {loading ? (
             <div className="py-16 flex flex-col items-center justify-center text-slate-500 gap-2">
               <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-              <span className="text-sm">Memuat daftar Gagal Debet...</span>
+              <span className="text-sm">Memuat daftar Gagal Debet (Dana Talangan)...</span>
             </div>
           ) : filteredRecords.length === 0 ? (
             <div className="py-16 px-4 text-center">
@@ -647,15 +877,15 @@ export default function GagalDebet() {
               </div>
               <p className="text-sm font-semibold text-slate-800">
                 {searchQuery.trim()
-                  ? 'Tidak ada data Gagal Debet yang cocok dengan pencarian.'
+                  ? 'Tidak ada data Gagal Debet (Dana Talangan) yang cocok dengan pencarian.'
                   : statusFilter === 'active'
-                  ? 'Belum ada rekening Gagal Debet aktif saat ini.'
-                  : statusFilter === 'paid_off'
-                  ? 'Belum ada rekening Gagal Debet yang sudah lunas.'
-                  : 'Belum ada data pencatatan Gagal Debet.'}
+                    ? 'Belum ada siklus Gagal Debet (Dana Talangan) aktif saat ini.'
+                    : statusFilter === 'paid_off'
+                      ? 'Belum ada siklus Gagal Debet (Dana Talangan) yang sudah lunas.'
+                      : 'Belum ada data pencatatan Gagal Debet (Dana Talangan).'}
               </p>
               <p className="text-xs text-slate-500 mt-1">
-                Klik tombol &ldquo;+ Catat / Tambah Gagal Debet&rdquo; untuk mencatat dana talangan anggota.
+                Klik tombol &ldquo;+ Catat / Tambah Gagal Debet (Dana Talangan)&rdquo; untuk mencatat dana talangan anggota.
               </p>
             </div>
           ) : (
@@ -664,9 +894,21 @@ export default function GagalDebet() {
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
                     <th className="px-4 py-3.5">NRP &amp; Nama Anggota</th>
-                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Total Talangan</th>
-                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Sudah Dibayar</th>
-                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Sisa Hutang Talangan</th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">
+                      Akumulasi Utang
+                    </th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">
+                      Total Terbayar
+                    </th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">
+                      Sisa Utang
+                    </th>
+                    <th className="px-4 py-3.5 text-center whitespace-nowrap">
+                      Progres Angsuran
+                    </th>
+                    <th className="px-4 py-3.5 text-center whitespace-nowrap">
+                      Batas Waktu
+                    </th>
                     <th className="px-4 py-3.5">Catatan Terakhir</th>
                     <th className="px-4 py-3.5 text-center whitespace-nowrap">Status</th>
                     <th className="px-4 py-3.5 text-right whitespace-nowrap">Aksi</th>
@@ -676,14 +918,23 @@ export default function GagalDebet() {
                   {filteredRecords.map((rec) => {
                     const isActive = rec.status === 'active';
                     const lastTx = rec.latest_transaction;
-                    const displayNote =
-                      lastTx?.description || rec.notes || '-';
+                    const displayNote = lastTx?.description || rec.notes || '-';
                     const lastDate =
                       lastTx?.transaction_date ||
                       lastTx?.tx_date ||
+                      rec.last_addition_date ||
                       rec.transaction_date ||
                       rec.updated_at ||
                       rec.created_at;
+                    const installmentCount =
+                      rec.installment_count ?? rec.installments?.length ?? 0;
+                    const additionCount =
+                      rec.addition_count ?? rec.additions?.length ?? 1;
+                    const dueStatus = getDueDateStatus(
+                      rec.due_date,
+                      rec.remaining_balance,
+                      rec.status
+                    );
 
                     return (
                       <tr key={rec.id} className="hover:bg-slate-50/70 transition-colors">
@@ -695,16 +946,14 @@ export default function GagalDebet() {
                             <span className="font-mono text-[11px] bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
                               {rec.anggota?.nrp || '-'}
                             </span>
-                            {typeof rec.transaction_count === 'number' && rec.transaction_count > 0 && (
-                              <span className="text-[11px] text-slate-500">
-                                {rec.transaction_count} mutasi
-                              </span>
-                            )}
+                            <span className="text-[11px] text-slate-500">
+                              {additionCount}x Talangan
+                            </span>
                           </div>
                         </td>
 
                         <td className="px-4 py-3.5 text-right font-mono text-xs font-semibold text-slate-800 whitespace-nowrap align-top">
-                          {formatRp(rec.total_principal)}
+                          {formatRp(rec.total_principal_accumulated ?? rec.total_principal)}
                         </td>
 
                         <td className="px-4 py-3.5 text-right font-mono text-xs font-semibold text-emerald-700 whitespace-nowrap align-top">
@@ -717,6 +966,33 @@ export default function GagalDebet() {
                           </span>
                         </td>
 
+                        <td className="px-4 py-3.5 text-center whitespace-nowrap align-top">
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-800 border border-slate-200">
+                            Angsuran ke-{installmentCount}
+                          </span>
+                        </td>
+
+                        <td className="px-4 py-3.5 text-center whitespace-nowrap align-top">
+                          <div
+                            className={`inline-flex flex-col items-center px-2.5 py-1 rounded-lg border text-xs ${
+                              dueStatus.tone === 'overdue'
+                                ? 'bg-rose-50 border-rose-300 text-rose-800'
+                                : dueStatus.tone === 'due_soon'
+                                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                  : dueStatus.tone === 'paid'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            <span className="font-mono font-bold">
+                              {rec.due_date || '-'}
+                            </span>
+                            <span className="text-[10px] font-semibold">
+                              {dueStatus.badgeText}
+                            </span>
+                          </div>
+                        </td>
+
                         <td className="px-4 py-3.5 max-w-xs align-top">
                           <div className="text-xs text-slate-700 line-clamp-2">
                             {displayNote}
@@ -727,15 +1003,20 @@ export default function GagalDebet() {
                         </td>
 
                         <td className="px-4 py-3.5 text-center whitespace-nowrap align-top">
-                          {isActive ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                              <Clock className="w-3 h-3" />
-                              Aktif / Belum Lunas
-                            </span>
-                          ) : (
+                          {!isActive ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                               <CheckCircle2 className="w-3 h-3" />
                               Lunas
+                            </span>
+                          ) : dueStatus.tone === 'overdue' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-300">
+                              <AlertTriangle className="w-3 h-3" />
+                              Overdue
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                              <Clock className="w-3 h-3" />
+                              Aktif / Belum Lunas
                             </span>
                           )}
                         </td>
@@ -746,11 +1027,11 @@ export default function GagalDebet() {
                               <button
                                 type="button"
                                 onClick={() => openCreateModal(rec)}
-                                title="Tambah nominal talangan atau catatan ke rekening aktif ini"
+                                title="Tambah nominal talangan atau catatan ke siklus aktif ini"
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
                               >
                                 <PlusCircle className="w-3.5 h-3.5" />
-                                + Tambah Talangan / Catatan
+                                + Tambah Talangan
                               </button>
                             )}
                             {isActive && rec.remaining_balance > 0 && (
@@ -767,11 +1048,11 @@ export default function GagalDebet() {
                             <button
                               type="button"
                               onClick={() => setDetailTarget(rec)}
-                              title="Lihat buku bantu riwayat mutasi"
+                              title="Lihat detail siklus, riwayat penambahan, & Angsuran ke-n"
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
                             >
                               <BookOpen className="w-3.5 h-3.5" />
-                              Riwayat Mutasi
+                              Detail &amp; Mutasi
                             </button>
                           </div>
                         </td>
@@ -785,7 +1066,7 @@ export default function GagalDebet() {
         </div>
       </div>
 
-      {/* Modal 1: Catat / Tambah Gagal Debet */}
+      {/* Modal 1: Catat / Tambah Gagal Debet (Dana Talangan) */}
       {isFormModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
@@ -799,8 +1080,8 @@ export default function GagalDebet() {
                 <AlertTriangle className="w-5 h-5 text-amber-400" />
                 <h2 id="modal-create-gagal-debet-title" className="text-base font-bold">
                   {existingActiveForSelectedMember
-                    ? 'Tambah Talangan / Catatan Gagal Debet'
-                    : 'Catat Gagal Debet Baru'}
+                    ? 'Tambah Gagal Debet (Dana Talangan)'
+                    : 'Catat Gagal Debet (Dana Talangan) Baru'}
                 </h2>
               </div>
               <button
@@ -827,6 +1108,7 @@ export default function GagalDebet() {
                       onClick={() => {
                         setIsMemberLocked(false);
                         setSelectedMember(null);
+                        setRealtimeActiveMemberCycle(null);
                         setMemberSearchText('');
                       }}
                       className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
@@ -840,47 +1122,96 @@ export default function GagalDebet() {
                   value={memberSearchText}
                   onChange={(val) => {
                     setMemberSearchText(val);
-                    if (!val.trim()) setSelectedMember(null);
+                    if (!val.trim()) {
+                      setSelectedMember(null);
+                      setRealtimeActiveMemberCycle(null);
+                    }
                   }}
-                  onSelectMember={(m) => setSelectedMember(m)}
+                  onSelectMember={(m) => {
+                    setSelectedMember(m);
+                    setOverdueServerError(null);
+                  }}
                   disabled={isMemberLocked}
                   placeholder="Ketik NRP atau Nama Anggota..."
                 />
                 {selectedMember && (
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Terpilih: <span className="font-semibold text-slate-700">{selectedMember.nama}</span> (NRP: <span className="font-mono">{selectedMember.nrp}</span>)
+                    Terpilih:{' '}
+                    <span className="font-semibold text-slate-700">
+                      {selectedMember.nama}
+                    </span>{' '}
+                    (NRP: <span className="font-mono">{selectedMember.nrp}</span>)
+                    {isLoadingMemberCycle && ' — memeriksa siklus aktif...'}
                   </p>
                 )}
               </div>
 
-              {/* Active Account Top-Up Banner */}
+              {/* Preview Akumulasi (Sisa Lama + Tambahan Baru = Total Baru) */}
               {existingActiveForSelectedMember && (
-                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2.5 text-xs leading-relaxed">
-                  <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="font-semibold">
-                      Anggota ini sudah memiliki saldo Gagal Debet aktif sebesar{' '}
+                <div
+                  className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                    isExistingCycleOverdue
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : 'bg-amber-50 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <Info className="w-4 h-4 shrink-0" />
+                      Preview Akumulasi Siklus Gagal Debet (Dana Talangan) Aktif
+                    </span>
+                    {isExistingCycleOverdue && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white uppercase">
+                        OVERDUE
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1 bg-white/70 rounded-lg p-2.5 border border-black/5">
+                    <div className="flex justify-between">
+                      <span>Batas Waktu Lama:</span>
+                      <span className="font-mono font-bold">
+                        {existingActiveForSelectedMember.due_date || '-'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Sisa Lama:</span>
                       <span className="font-mono font-bold">
                         {formatRp(existingActiveForSelectedMember.remaining_balance)}
                       </span>
-                      .
-                    </p>
-                    <p className="text-amber-800 mt-0.5">
-                      Nominal dan catatan baru akan ditambahkan ke rekening Gagal Debet yang sudah ada. Anda juga dapat mengisi nominal Rp 0 bila hanya ingin menambah catatan baru.
-                    </p>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Tambahan Baru:</span>
+                      <span className="font-mono font-bold text-rose-700">
+                        + {formatRp(numericFormAmount)}
+                      </span>
+                    </div>
+                    <div className="pt-1 border-t border-black/10 flex justify-between font-extrabold text-sm">
+                      <span>Total Baru:</span>
+                      <span className="font-mono">
+                        {formatRp(
+                          existingActiveForSelectedMember.remaining_balance +
+                            numericFormAmount
+                        )}
+                      </span>
+                    </div>
                   </div>
+                  <p className="text-[11px] opacity-90">
+                    Nominal baru akan diakumulasikan ke siklus aktif anggota ini. Isi nominal Rp 0 bila hanya ingin memperbarui catatan.
+                  </p>
                 </div>
               )}
 
+              {/* Periode Pembukuan */}
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <label className="text-xs font-semibold text-slate-700">
-                    Periode Pembukuan Gagal Debet <span className="text-rose-500">*</span>
+                    Periode Pembukuan Gagal Debet (Dana Talangan){' '}
+                    <span className="text-rose-500">*</span>
                   </label>
                   <span className="text-[11px] text-slate-500">
-                    Tanggal Efektif Pembukuan:{' '}
+                    Tanggal Efektif:{' '}
                     <span className="font-mono font-semibold text-slate-800">
-                      {formatDateId(getEffectivePeriodDateIso(periodYear, periodMonth))}
+                      {formatDateId(effectiveTxDate)}
                     </span>
                   </span>
                 </div>
@@ -891,6 +1222,7 @@ export default function GagalDebet() {
                       const nextMonth = Number(e.target.value);
                       setPeriodMonth(nextMonth);
                       setTxDate(getEffectivePeriodDateIso(periodYear, nextMonth));
+                      setOverdueServerError(null);
                     }}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   >
@@ -906,21 +1238,23 @@ export default function GagalDebet() {
                       const nextYear = Number(e.target.value);
                       setPeriodYear(nextYear);
                       setTxDate(getEffectivePeriodDateIso(nextYear, periodMonth));
+                      setOverdueServerError(null);
                     }}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   >
-                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
-                      (yr) => (
-                        <option key={yr} value={yr}>
-                          {yr}
-                        </option>
-                      )
-                    )}
+                    {Array.from(
+                      { length: 7 },
+                      (_, idx) => new Date().getFullYear() - 3 + idx
+                    ).map((yr) => (
+                      <option key={yr} value={yr}>
+                        {yr}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Tanggal Efektif Transaksi <span className="text-rose-500">*</span>
@@ -931,6 +1265,7 @@ export default function GagalDebet() {
                     onChange={(e) => {
                       const nextDate = e.target.value;
                       setTxDate(nextDate);
+                      setOverdueServerError(null);
                       const m = nextDate.match(/^(\d{4})-(\d{2})-\d{2}$/);
                       if (m) {
                         setPeriodYear(Number(m[1]));
@@ -938,15 +1273,49 @@ export default function GagalDebet() {
                       }
                     }}
                     required
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="gagal-debet-due-date"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Batas Waktu Pelunasan (due_date){' '}
+                    {(numericFormAmount > 0 || !existingActiveForSelectedMember) && (
+                      <span className="text-rose-500">*</span>
+                    )}
+                  </label>
+                  <input
+                    id="gagal-debet-due-date"
+                    type="date"
+                    value={dueDateInput}
+                    onChange={(e) => {
+                      setDueDateInput(e.target.value);
+                      setOverdueServerError(null);
+                    }}
+                    required={numericFormAmount > 0 || !existingActiveForSelectedMember}
+                    className={`w-full px-3 py-2 bg-white border rounded-xl text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 ${
+                      dueDateInput && !isStrictYmd(dueDateInput)
+                        ? 'border-rose-400 focus:ring-rose-500/20'
+                        : 'border-slate-300 focus:ring-emerald-500/20 focus:border-emerald-500'
+                    }`}
+                  />
+                  {!dueDateInput && (
+                    <p className="text-[10px] text-amber-700 mt-1">
+                      Wajib dipilih manual (tanpa tanggal bawaan).
+                    </p>
+                  )}
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Nominal Talangan (Rp){' '}
                     {existingActiveForSelectedMember ? (
-                      <span className="text-[11px] font-normal text-slate-500">(boleh 0 untuk catatan)</span>
+                      <span className="text-[10px] font-normal text-slate-500">
+                        (0 = catatan)
+                      </span>
                     ) : (
                       <span className="text-rose-500">*</span>
                     )}
@@ -957,21 +1326,142 @@ export default function GagalDebet() {
                     value={amountInput}
                     onChange={(e) => {
                       const num = parseNumericInput(e.target.value);
-                      setAmountInput(e.target.value === '' ? '' : num.toLocaleString('id-ID'));
+                      setAmountInput(
+                        e.target.value === '' ? '' : num.toLocaleString('id-ID')
+                      );
                     }}
                     placeholder={existingActiveForSelectedMember ? '0' : 'Contoh: 500.000'}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   />
-                  {existingActiveForSelectedMember && numericFormAmount > 0 && (
-                    <p className="text-[11px] text-amber-700 font-medium mt-1">
-                      Proyeksi sisa saldo baru:{' '}
-                      <span className="font-mono font-bold">
-                        {formatRp(existingActiveForSelectedMember.remaining_balance + numericFormAmount)}
-                      </span>
-                    </p>
-                  )}
                 </div>
               </div>
+
+              {/* Panel React Persetujuan Overdue Admin (tanpa native prompt) */}
+              {needsOverdueOverride && (
+                <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-400 space-y-3 text-rose-950">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-xs font-extrabold uppercase tracking-wide text-rose-800">
+                        Persetujuan Overdue Admin Diperlukan
+                      </p>
+                      <p className="text-xs text-rose-900 leading-relaxed">
+                        Siklus Gagal Debet (Dana Talangan) aktif anggota telah melewati batas waktu{' '}
+                        <strong className="font-mono">
+                          {existingActiveForSelectedMember?.due_date || '-'}
+                        </strong>
+                        . Penambahan talangan baru wajib disertai alasan dan otorisasi Admin.
+                      </p>
+                    </div>
+                  </div>
+
+                  {overdueServerError && (
+                    <div className="p-2.5 rounded-lg bg-rose-100 border border-rose-300 text-xs font-semibold text-rose-900">
+                      {overdueServerError}
+                    </div>
+                  )}
+
+                  {isCallerAdmin ? (
+                    <div className="space-y-2 pt-2 border-t border-rose-200">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                        <ShieldCheck className="w-4 h-4 text-rose-600" />
+                        <span>Persetujuan Admin Aktif (tanpa ganti sesi)</span>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="gd-overdue-reason"
+                          className="block text-xs font-semibold text-rose-950 mb-1"
+                        >
+                          Alasan Persetujuan Overdue <span className="text-rose-600">*</span>
+                        </label>
+                        <input
+                          id="gd-overdue-reason"
+                          type="text"
+                          required
+                          value={overdueReason}
+                          onChange={(e) => {
+                            setOverdueReason(e.target.value);
+                            setOverdueServerError(null);
+                          }}
+                          placeholder="Contoh: Disetujui Admin karena gagal debet gaji bulan berjalan"
+                          className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 pt-2 border-t border-rose-200">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                        <ShieldCheck className="w-4 h-4 text-rose-600" />
+                        <span>Otorisasi Admin di Tempat (sesi operator tetap aktif)</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label
+                            htmlFor="gd-admin-override-email"
+                            className="block text-xs font-semibold text-rose-950 mb-1"
+                          >
+                            Email Admin <span className="text-rose-600">*</span>
+                          </label>
+                          <input
+                            id="gd-admin-override-email"
+                            type="email"
+                            required
+                            autoComplete="off"
+                            value={adminOverrideEmail}
+                            onChange={(e) => {
+                              setAdminOverrideEmail(e.target.value);
+                              setOverdueServerError(null);
+                            }}
+                            placeholder="admin@koperasi.id"
+                            className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="gd-admin-override-password"
+                            className="block text-xs font-semibold text-rose-950 mb-1"
+                          >
+                            Password Admin <span className="text-rose-600">*</span>
+                          </label>
+                          <input
+                            id="gd-admin-override-password"
+                            type="password"
+                            required
+                            autoComplete="new-password"
+                            value={adminOverridePassword}
+                            onChange={(e) => {
+                              setAdminOverridePassword(e.target.value);
+                              setOverdueServerError(null);
+                            }}
+                            placeholder="Password Admin"
+                            className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="gd-overdue-reason"
+                          className="block text-xs font-semibold text-rose-950 mb-1"
+                        >
+                          Alasan Persetujuan Overdue <span className="text-rose-600">*</span>
+                        </label>
+                        <input
+                          id="gd-overdue-reason"
+                          type="text"
+                          required
+                          value={overdueReason}
+                          onChange={(e) => {
+                            setOverdueReason(e.target.value);
+                            setOverdueServerError(null);
+                          }}
+                          placeholder="Contoh: Disetujui Admin untuk penambahan talangan baru"
+                          className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Quick Tags */}
               <div>
@@ -1015,9 +1505,9 @@ export default function GagalDebet() {
                     Otomatis Tercatat di Laporan Keuangan (/admin/laporan-keuangan)
                   </p>
                   <p className="text-xs text-blue-800 mt-0.5 leading-relaxed">
-                    Setiap pencatatan pengeluaran dana talangan Gagal Debet otomatis dicatat sebagai{' '}
-                    <strong>Kas Keluar</strong>, dan setiap pembayaran pelunasannya otomatis dicatat sebagai{' '}
-                    <strong>Kas Masuk</strong> di halaman Laporan Keuangan.
+                    Setiap pengeluaran Gagal Debet (Dana Talangan) otomatis dicatat sebagai{' '}
+                    <strong>Kas Keluar</strong> (hanya sebesar tambahan baru), dan setiap pembayaran Angsuran ke-n dicatat sebagai{' '}
+                    <strong>Kas Masuk</strong>.
                   </p>
                 </div>
               </div>
@@ -1037,7 +1527,9 @@ export default function GagalDebet() {
                   className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
                 >
                   {isSubmittingForm && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {existingActiveForSelectedMember ? 'Simpan Tambahan' : 'Simpan Gagal Debet'}
+                  {existingActiveForSelectedMember
+                    ? 'Simpan Tambahan'
+                    : 'Simpan Gagal Debet (Dana Talangan)'}
                 </button>
               </div>
             </form>
@@ -1045,7 +1537,7 @@ export default function GagalDebet() {
         </div>
       )}
 
-      {/* Modal 2: Terima Pembayaran */}
+      {/* Modal 2: Terima Pembayaran Angsuran ke-n */}
       {paymentTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
@@ -1057,9 +1549,14 @@ export default function GagalDebet() {
             <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <Banknote className="w-5 h-5 text-emerald-400" />
-                <h2 id="modal-payment-gagal-debet-title" className="text-base font-bold">
-                  Terima Pembayaran Gagal Debet
-                </h2>
+                <div>
+                  <h2 id="modal-payment-gagal-debet-title" className="text-base font-bold">
+                    Terima Pembayaran Gagal Debet (Dana Talangan)
+                  </h2>
+                  <p className="text-[11px] text-slate-300">
+                    Angsuran ke-{(paymentTarget.installment_count ?? 0) + 1} (Nominal Bebas)
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
@@ -1082,9 +1579,15 @@ export default function GagalDebet() {
                   <div className="text-xs font-mono text-slate-500">
                     NRP: {paymentTarget.anggota?.nrp || '-'}
                   </div>
+                  {paymentTarget.due_date && (
+                    <div className="inline-flex items-center gap-1 text-[11px] text-slate-600 mt-1">
+                      <Calendar className="w-3 h-3" />
+                      Batas Waktu: <span className="font-mono font-semibold">{paymentTarget.due_date}</span>
+                    </div>
+                  )}
                 </div>
                 <div className="text-right shrink-0">
-                  <div className="text-[11px] text-slate-500">Sisa Hutang Talangan</div>
+                  <div className="text-[11px] text-slate-500">Sisa Utang</div>
                   <div className="text-base font-extrabold font-mono text-rose-700">
                     {formatRp(paymentTarget.remaining_balance)}
                   </div>
@@ -1095,7 +1598,7 @@ export default function GagalDebet() {
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <label className="text-xs font-semibold text-slate-700">
-                    Nominal Pembayaran (Rp) <span className="text-rose-500">*</span>
+                    Nominal Pembayaran Bebas (Rp) <span className="text-rose-500">*</span>
                   </label>
                   <button
                     type="button"
@@ -1104,9 +1607,9 @@ export default function GagalDebet() {
                         paymentTarget.remaining_balance.toLocaleString('id-ID')
                       )
                     }
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer"
                   >
-                    Bayar Lunas ({formatRp(paymentTarget.remaining_balance)})
+                    Lunasi Penuh ({formatRp(paymentTarget.remaining_balance)})
                   </button>
                 </div>
                 <input
@@ -1148,9 +1651,11 @@ export default function GagalDebet() {
                     Periode Terbayar Pembukuan <span className="text-rose-500">*</span>
                   </label>
                   <span className="text-[11px] text-slate-500">
-                    Tanggal Efektif Pembukuan:{' '}
+                    Tanggal Efektif:{' '}
                     <span className="font-mono font-semibold text-slate-800">
-                      {formatDateId(getEffectivePeriodDateIso(paymentPeriodYear, paymentPeriodMonth))}
+                      {formatDateId(
+                        getEffectivePeriodDateIso(paymentPeriodYear, paymentPeriodMonth)
+                      )}
                     </span>
                   </span>
                 </div>
@@ -1179,13 +1684,14 @@ export default function GagalDebet() {
                     }}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   >
-                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
-                      (yr) => (
-                        <option key={yr} value={yr}>
-                          {yr}
-                        </option>
-                      )
-                    )}
+                    {Array.from(
+                      { length: 7 },
+                      (_, idx) => new Date().getFullYear() - 3 + idx
+                    ).map((yr) => (
+                      <option key={yr} value={yr}>
+                        {yr}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -1208,7 +1714,7 @@ export default function GagalDebet() {
                       }
                     }}
                     required
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   />
                 </div>
 
@@ -1222,7 +1728,7 @@ export default function GagalDebet() {
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                   >
                     <option value="tunai">Tunai</option>
-                    <option value="transfer">Transfer Bank</option>
+                    <option value="transfer_bank">Transfer Bank</option>
                     <option value="potong_gaji">Potong Gaji</option>
                   </select>
                 </div>
@@ -1236,7 +1742,7 @@ export default function GagalDebet() {
                   type="text"
                   value={paymentNotes}
                   onChange={(e) => setPaymentNotes(e.target.value)}
-                  placeholder="Contoh: Cicilan tahap 1 / Pelunasan tunai"
+                  placeholder="Contoh: Angsuran tahap 1 / Pelunasan tunai"
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
                 />
               </div>
@@ -1271,11 +1777,12 @@ export default function GagalDebet() {
         </div>
       )}
 
-      {/* Modal 3: Buku Bantu Riwayat Mutasi */}
+      {/* Modal 3: Detail Siklus & Mutasi Gagal Debet (Dana Talangan) */}
       <FailedDebitDetailModal
         isOpen={Boolean(detailTarget)}
         failedDebit={detailTarget}
         onClose={() => setDetailTarget(null)}
+        onSuccess={() => loadData(true, true)}
         onOpenTopUp={(rec) => openCreateModal(rec)}
         onOpenPayment={(rec) => openPaymentModal(rec)}
       />
@@ -1284,13 +1791,13 @@ export default function GagalDebet() {
       <FailedDebitExportImportModal
         isOpen={isExportImportModalOpen}
         onClose={() => setIsExportImportModalOpen(false)}
-        onSuccess={() => loadData(true)}
+        onSuccess={() => loadData(true, true)}
         currentStatusFilter={statusFilter}
         members={members}
         currentUserId={currentUserId}
       />
 
-      {/* Modal 5: Konfirmasi Reset Data Gagal Debet */}
+      {/* Modal 5: Konfirmasi Reset Data Gagal Debet (Dana Talangan) */}
       {isResetModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
@@ -1303,7 +1810,7 @@ export default function GagalDebet() {
               <div className="flex items-center gap-2.5">
                 <AlertTriangle className="w-5 h-5 text-rose-100" />
                 <h2 id="modal-reset-gagal-debet-title" className="text-base font-bold">
-                  Reset Data Gagal Debet
+                  Reset Data Gagal Debet (Dana Talangan)
                 </h2>
               </div>
               <button
@@ -1320,16 +1827,18 @@ export default function GagalDebet() {
             <form onSubmit={handleConfirmResetData} className="p-6 space-y-4">
               <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
                 <p className="font-bold">
-                  Tindakan ini akan mengosongkan seluruh data Gagal Debet secara permanen!
+                  Tindakan ini akan mengosongkan seluruh data Gagal Debet (Dana Talangan) secara permanen!
                 </p>
                 <p>
-                  Seluruh data rekening Gagal Debet, riwayat mutasi pembayaran/top-up, serta catatan jurnal kas Gagal Debet (<code>TALANGAN_GAGAL_DEBET</code> &amp; <code>PELUNASAN_GAGAL_DEBET</code>) di Laporan Keuangan akan dihapus.
+                  Seluruh siklus Gagal Debet (Dana Talangan), riwayat mutasi penambahan/angsuran, serta catatan jurnal kas (<code>TALANGAN_GAGAL_DEBET</code> &amp; <code>PELUNASAN_GAGAL_DEBET</code>) di Laporan Keuangan akan dihapus.
                 </p>
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Ketik <span className="font-mono font-bold text-rose-700">RESET GAGAL DEBET</span> untuk konfirmasi:
+                  Ketik{' '}
+                  <span className="font-mono font-bold text-rose-700">RESET GAGAL DEBET</span>{' '}
+                  untuk konfirmasi:
                 </label>
                 <input
                   type="text"
@@ -1354,8 +1863,7 @@ export default function GagalDebet() {
                 <button
                   type="submit"
                   disabled={
-                    isResettingData ||
-                    resetConfirmText.trim() !== 'RESET GAGAL DEBET'
+                    isResettingData || resetConfirmText.trim() !== 'RESET GAGAL DEBET'
                   }
                   className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >

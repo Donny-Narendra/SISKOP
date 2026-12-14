@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   X,
   Loader2,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock,
   PlusCircle,
@@ -11,13 +12,25 @@ import {
   Receipt,
   Printer,
   Download,
+  RotateCcw,
+  ShieldAlert,
+  Calendar,
 } from 'lucide-react';
+import { ApiError } from '../../lib/apiClient';
+import { useFeedback } from '../../context/FeedbackContext';
 import {
-  getFailedDebitHistory,
+  cancelFailedDebitInstallment,
+  mapFlexibleCreditToFailedDebitRecord,
+  recordFailedDebitPayment,
   type FailedDebitRecord,
   type FailedDebitTransaction,
-  type FailedDebitTxType,
 } from '../../services/failedDebitService';
+import {
+  getFlexibleCreditDetail,
+  type FlexibleCreditAdditionEntry,
+  type FlexibleCreditInstallmentEntry,
+  type FlexibleCreditRecord,
+} from '../../services/flexibleCreditService';
 import {
   getKoperasiProfile,
   type KoperasiProfile,
@@ -28,6 +41,7 @@ export interface FailedDebitDetailModalProps {
   isOpen: boolean;
   failedDebit: FailedDebitRecord | null;
   onClose: () => void;
+  onSuccess?: () => void;
   onOpenTopUp?: (record: FailedDebitRecord) => void;
   onOpenPayment?: (record: FailedDebitRecord) => void;
   koperasiProfile?: Partial<KoperasiProfile> | null;
@@ -35,6 +49,54 @@ export interface FailedDebitDetailModalProps {
 
 const formatRp = (amount: number = 0): string =>
   'Rp ' + Math.round(Number(amount) || 0).toLocaleString('id-ID');
+
+function getTodayJakartaYmd(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function getDueDateHighlight(
+  dueDate: string | null | undefined,
+  remainingBalance: number,
+  isPaidOff: boolean
+): { tone: 'paid' | 'overdue' | 'due_soon' | 'normal'; label: string } {
+  if (isPaidOff || remainingBalance <= 0) {
+    return { tone: 'paid', label: 'Lunas' };
+  }
+  const cleanDue = typeof dueDate === 'string' ? dueDate.trim().slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+    return { tone: 'normal', label: 'Berjalan' };
+  }
+  const today = getTodayJakartaYmd();
+  const [ty, tm, td] = today.split('-').map(Number);
+  const [dy, dm, dd] = cleanDue.split('-').map(Number);
+  const diffDays = Math.round(
+    (Date.UTC(dy, dm - 1, dd) - Date.UTC(ty, tm - 1, td)) / 86_400_000
+  );
+  if (diffDays < 0) {
+    return { tone: 'overdue', label: `Overdue (${Math.abs(diffDays)} hari)` };
+  }
+  if (diffDays <= 7) {
+    return {
+      tone: 'due_soon',
+      label: diffDays === 0 ? 'Jatuh Tempo Hari Ini' : `Jatuh Tempo ${diffDays} Hari`,
+    };
+  }
+  return { tone: 'normal', label: `${diffDays} hari lagi` };
+}
 
 function formatDateId(raw?: string | null): string {
   const trimmed = String(raw || '').trim();
@@ -54,98 +116,44 @@ function formatDateId(raw?: string | null): string {
 
 function formatPaymentMethodLabel(method?: string | null): string {
   const m = String(method || '').trim().toLowerCase();
-  if (!m) return '';
-  if (m === 'tunai') return 'Tunai';
+  if (!m) return '-';
+  if (m === 'tunai' || m === 'cash') return 'Tunai';
   if (m === 'transfer' || m === 'transfer_bank') return 'Transfer Bank';
-  if (m === 'potong_gaji') return 'Potong Gaji';
-  return method || '';
+  if (m === 'potong_gaji' || m === 'payroll_deduction') return 'Potong Gaji';
+  if (m === 'kompensasi_potong_shu' || m === 'kompensasi_shu') return 'Kompensasi SHU';
+  return method || '-';
 }
 
-const TX_TYPE_SORT_PRIORITY: Record<FailedDebitTxType, number> = {
-  disbursement: 0,
-  topup: 1,
-  note_adjustment: 2,
-  payment: 3,
-};
-
-interface TransactionWithRunningBalance {
-  tx: FailedDebitTransaction;
-  runningBalance: number;
-}
-
-function buildChronologicalLedger(
-  txs: FailedDebitTransaction[]
-): TransactionWithRunningBalance[] {
-  const sorted = [...txs].sort((a, b) => {
-    const aDate = String(a.transaction_date || a.tx_date || '');
-    const bDate = String(b.transaction_date || b.tx_date || '');
-    const dateCmp = aDate.localeCompare(bDate);
-    if (dateCmp !== 0) return dateCmp;
-    const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    if (createdCmp !== 0) return createdCmp;
-    const prioA = TX_TYPE_SORT_PRIORITY[a.tx_type] ?? 99;
-    const prioB = TX_TYPE_SORT_PRIORITY[b.tx_type] ?? 99;
-    return prioA - prioB;
-  });
-
-  let runningBalance = 0;
-  return sorted.map((tx) => {
-    const amount = Math.round(Number(tx.amount) || 0);
-    if (tx.tx_type === 'payment') {
-      runningBalance = Math.max(0, runningBalance - amount);
-    } else if (tx.tx_type === 'disbursement' || tx.tx_type === 'topup') {
-      runningBalance += amount;
-    }
-    return { tx, runningBalance };
-  });
-}
-
-function getTxTypeBadge(txType: FailedDebitTxType): {
-  label: string;
-  className: string;
-} {
-  switch (txType) {
-    case 'disbursement':
-      return {
-        label: 'Talangan Awal',
-        className: 'bg-rose-50 text-rose-700 border-rose-200',
-      };
-    case 'topup':
-      return {
-        label: 'Top-Up Talangan',
-        className: 'bg-amber-50 text-amber-800 border-amber-200',
-      };
-    case 'note_adjustment':
-      return {
-        label: 'Catatan Tambahan',
-        className: 'bg-sky-50 text-sky-700 border-sky-200',
-      };
-    case 'payment':
-      return {
-        label: 'Pembayaran',
-        className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-      };
-    default:
-      return {
-        label: String(txType),
-        className: 'bg-slate-50 text-slate-700 border-slate-200',
-      };
-  }
+function parseNumericInput(raw: string): number {
+  const digits = String(raw || '').replace(/[^\d]/g, '');
+  if (!digits) return 0;
+  return Math.max(0, Number(digits) || 0);
 }
 
 export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
   isOpen,
   failedDebit,
   onClose,
+  onSuccess,
   onOpenTopUp,
   onOpenPayment,
   koperasiProfile,
 }) => {
-  const [transactions, setTransactions] = useState<FailedDebitTransaction[]>([]);
+  const { showToast, showConfirm } = useFeedback();
+
+  const [detailCredit, setDetailCredit] = useState<FlexibleCreditRecord | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [resolvedProfile, setResolvedProfile] =
     useState<Partial<KoperasiProfile> | null>(koperasiProfile ?? null);
+
+  // Quick free-amount payment state
+  const [payAmountInput, setPayAmountInput] = useState<string>('');
+  const [payDate, setPayDate] = useState<string>(getTodayJakartaYmd);
+  const [payMethod, setPayMethod] = useState<string>('tunai');
+  const [payNotes, setPayNotes] = useState<string>('');
+  const [isPaying, setIsPaying] = useState<boolean>(false);
+  const [cancellingInstallmentNo, setCancellingInstallmentNo] = useState<number | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -161,69 +169,103 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
           setResolvedProfile(profile);
         }
       })
-      .catch(() => {
-        // Fallback default profil koperasi ditangani oleh generator PDF
-      });
+      .catch(() => {});
 
     return () => {
       cancelled = true;
     };
   }, [isOpen, koperasiProfile]);
 
+  const loadDetail = useCallback(async (creditId: string) => {
+    if (!creditId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const credit = await getFlexibleCreditDetail(creditId);
+      setDetailCredit(credit);
+      setPayAmountInput(
+        credit.remaining_balance > 0
+          ? credit.remaining_balance.toLocaleString('id-ID')
+          : ''
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Gagal memuat detail siklus Gagal Debet (Dana Talangan).');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOpen || !failedDebit?.id) {
-      setTransactions([]);
+      setDetailCredit(null);
       setError(null);
+      setPayAmountInput('');
       return;
     }
 
-    let cancelled = false;
-    setLoading(true);
+    setDetailCredit(null);
     setError(null);
+    setPayDate(getTodayJakartaYmd());
+    setPayMethod('tunai');
+    setPayNotes('');
+    setPayAmountInput(
+      failedDebit.remaining_balance > 0
+        ? failedDebit.remaining_balance.toLocaleString('id-ID')
+        : ''
+    );
+    loadDetail(failedDebit.id);
+  }, [isOpen, failedDebit?.id, loadDetail]);
 
-    getFailedDebitHistory(failedDebit.id)
-      .then((rows) => {
-        if (!cancelled) {
-          setTransactions(rows);
-        }
-      })
-      .catch((err: any) => {
-        if (!cancelled) {
-          setError(err?.message || 'Gagal memuat riwayat mutasi gagal debet.');
-          if (failedDebit.transactions && failedDebit.transactions.length > 0) {
-            setTransactions(failedDebit.transactions);
-          }
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
+  const activeRecord: FailedDebitRecord | null = useMemo(() => {
+    if (!failedDebit) return null;
+    if (!detailCredit) return failedDebit;
+    return mapFlexibleCreditToFailedDebitRecord(detailCredit);
+  }, [failedDebit, detailCredit]);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, failedDebit]);
+  if (!isOpen || !activeRecord) return null;
 
-  const ledgerRows = useMemo(
-    () => buildChronologicalLedger(transactions),
-    [transactions]
+  const isActive = activeRecord.status === 'active';
+  const memberName = activeRecord.anggota?.nama || 'Anggota';
+  const memberNrp = activeRecord.anggota?.nrp || '-';
+  const memberPangkat =
+    (activeRecord.anggota as { pangkat?: string | null } | null | undefined)?.pangkat ?? null;
+
+  const additions: FlexibleCreditAdditionEntry[] =
+    detailCredit?.additions ?? activeRecord.additions ?? [];
+  const installments: FlexibleCreditInstallmentEntry[] = (
+    detailCredit?.installments ??
+    activeRecord.installments ??
+    []
+  )
+    .slice()
+    .sort((a, b) => a.installment_number - b.installment_number);
+
+  const totalPrincipal =
+    detailCredit?.total_principal_accumulated ??
+    activeRecord.total_principal_accumulated ??
+    activeRecord.total_principal;
+  const totalPaid = detailCredit?.total_paid ?? activeRecord.total_paid;
+  const remainingBalance =
+    detailCredit?.remaining_balance ?? activeRecord.remaining_balance;
+  const dueDate = detailCredit?.due_date ?? activeRecord.due_date ?? '';
+  const installmentCount =
+    detailCredit?.installment_count ??
+    activeRecord.installment_count ??
+    installments.length;
+
+  const dueHighlight = getDueDateHighlight(
+    dueDate,
+    remainingBalance,
+    activeRecord.status === 'paid_off'
   );
 
-  if (!isOpen || !failedDebit) return null;
-
-  const isActive = failedDebit.status === 'active';
-  const memberName = failedDebit.anggota?.nama || 'Anggota';
-  const memberNrp = failedDebit.anggota?.nrp || '-';
-  const memberPangkat = (failedDebit.anggota as { pangkat?: string | null } | null | undefined)?.pangkat ?? null;
-
-  const paymentRows = ledgerRows.filter((row) => row.tx.tx_type === 'payment');
-  const latestPaymentRow =
-    paymentRows.length > 0 ? paymentRows[paymentRows.length - 1] : null;
-  const latestPaymentTx = latestPaymentRow
-    ? { ...latestPaymentRow.tx, balance_after: latestPaymentRow.runningBalance }
-    : null;
+  const paymentTransactions = (activeRecord.transactions ?? []).filter(
+    (t) => t.tx_type === 'payment'
+  );
+  const latestPaymentTx =
+    paymentTransactions.length > 0
+      ? paymentTransactions[paymentTransactions.length - 1]
+      : null;
 
   const handleReceiptAction = (
     tx: FailedDebitTransaction,
@@ -241,6 +283,142 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
     });
   };
 
+  const buildPaymentTxForInst = (
+    inst: FlexibleCreditInstallmentEntry
+  ): FailedDebitTransaction => {
+    const matched = paymentTransactions.find(
+      (t) =>
+        t.installment_number === inst.installment_number ||
+        (inst.ref && t.receipt_number === inst.ref)
+    );
+    if (matched) return matched;
+    return {
+      id: `fc-inst-${activeRecord.id}-${inst.installment_number}`,
+      failed_debit_id: activeRecord.id,
+      member_id: activeRecord.member_id,
+      tx_type: 'payment',
+      amount: inst.amount,
+      balance_after: inst.balance_after,
+      payment_method: inst.method ?? null,
+      receipt_number: inst.ref ?? null,
+      installment_number: inst.installment_number,
+      tx_date: inst.date,
+      transaction_date: inst.date,
+      description:
+        inst.notes ||
+        `Angsuran ke-${inst.installment_number} Gagal Debet (Dana Talangan)`,
+      created_at: activeRecord.updated_at || inst.date,
+    };
+  };
+
+  const handleSubmitQuickPayment = async (
+    overrideAmount?: number,
+    settleFull = false
+  ) => {
+    if (remainingBalance <= 0 || isPaying || cancellingInstallmentNo !== null) return;
+
+    const amountToPay = Math.round(
+      overrideAmount !== undefined ? overrideAmount : parseNumericInput(payAmountInput)
+    );
+    if (!Number.isFinite(amountToPay) || amountToPay <= 0) {
+      showToast('Nominal pembayaran harus lebih besar dari Rp 0.', 'warning');
+      return;
+    }
+    if (amountToPay > remainingBalance) {
+      showToast(
+        `Nominal pembayaran melebihi sisa utang (${formatRp(remainingBalance)}).`,
+        'warning'
+      );
+      return;
+    }
+
+    setError(null);
+    setIsPaying(true);
+    try {
+      const res = await recordFailedDebitPayment({
+        failedDebitId: activeRecord.id,
+        amount: amountToPay,
+        paymentDate: payDate || getTodayJakartaYmd(),
+        paymentMethod: payMethod,
+        notes: payNotes.trim() || undefined,
+        settleFull: settleFull || amountToPay === remainingBalance,
+      });
+
+      if (res.flexible_credit) {
+        setDetailCredit(res.flexible_credit);
+        setPayAmountInput(
+          res.flexible_credit.remaining_balance > 0
+            ? res.flexible_credit.remaining_balance.toLocaleString('id-ID')
+            : ''
+        );
+      } else {
+        await loadDetail(activeRecord.id);
+      }
+      setPayNotes('');
+      const angsuranNo = res.installmentNumber ?? installmentCount + 1;
+      showToast(
+        `Angsuran ke-${angsuranNo} Gagal Debet (Dana Talangan) sebesar ${formatRp(
+          amountToPay
+        )} berhasil dicatat (${res.receiptNumber}).`,
+        'success'
+      );
+      onSuccess?.();
+    } catch (err: any) {
+      const errMsg = err?.message || 'Gagal mencatat pembayaran Gagal Debet (Dana Talangan).';
+      setError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setIsPaying(false);
+    }
+  };
+
+  const handleCancelInstallment = async (inst: FlexibleCreditInstallmentEntry) => {
+    if (cancellingInstallmentNo !== null || isPaying) return;
+
+    const confirmed = await showConfirm({
+      title: `Batalkan Angsuran ke-${inst.installment_number}?`,
+      message: `Angsuran ke-${inst.installment_number} sebesar ${formatRp(
+        inst.amount
+      )} (${inst.ref || 'tanpa referensi'}) akan dibatalkan. Sisa utang Dana Talangan dan arus kas terkait akan disesuaikan kembali.`,
+      confirmText: 'Ya, Batalkan Angsuran',
+      cancelText: 'Batal',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
+
+    setError(null);
+    setCancellingInstallmentNo(inst.installment_number);
+    try {
+      const res = await cancelFailedDebitInstallment(activeRecord.id, {
+        installmentNumber: inst.installment_number,
+        ref: inst.ref,
+      });
+
+      setDetailCredit(res.credit);
+      setPayAmountInput(
+        res.credit.remaining_balance > 0
+          ? res.credit.remaining_balance.toLocaleString('id-ID')
+          : ''
+      );
+      showToast(
+        `Angsuran ke-${inst.installment_number} Gagal Debet (Dana Talangan) berhasil dibatalkan.`,
+        'success'
+      );
+      onSuccess?.();
+    } catch (err: any) {
+      const isConflict409 =
+        err instanceof ApiError && err.status === 409;
+      const errMsg = isConflict409
+        ? err.message ||
+          'Pembatalan ditolak (409): Siklus yang sudah LUNAS tidak dapat dibuka kembali karena anggota sudah memiliki siklus Gagal Debet (Dana Talangan) AKTIF yang baru.'
+        : err?.message || 'Gagal membatalkan angsuran Gagal Debet (Dana Talangan).';
+      setError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setCancellingInstallmentNo(null);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
@@ -248,7 +426,7 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
       aria-modal="true"
       aria-labelledby="failed-debit-detail-title"
     >
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex items-start justify-between gap-4 shrink-0">
           <div className="flex items-start gap-3 min-w-0">
@@ -257,8 +435,11 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <h2 id="failed-debit-detail-title" className="text-base font-bold text-white truncate">
-                  Buku Bantu Riwayat Mutasi Gagal Debet
+                <h2
+                  id="failed-debit-detail-title"
+                  className="text-base font-bold text-white truncate"
+                >
+                  Detail Siklus &amp; Mutasi Gagal Debet (Dana Talangan)
                 </h2>
                 {isActive ? (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/30">
@@ -292,21 +473,21 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
         </div>
 
         {/* Summary Cards */}
-        <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3 shrink-0">
+        <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
           <div className="bg-white p-3.5 rounded-xl border border-slate-200">
             <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
-              Total Talangan
+              Akumulasi Utang
             </div>
-            <div className="text-lg font-bold text-slate-900 mt-0.5">
-              {formatRp(failedDebit.total_principal)}
+            <div className="text-base font-bold text-slate-900 mt-0.5 font-mono">
+              {formatRp(totalPrincipal)}
             </div>
           </div>
           <div className="bg-white p-3.5 rounded-xl border border-emerald-200">
             <div className="text-[11px] font-medium text-emerald-700 uppercase tracking-wide">
-              Sudah Dibayar
+              Total Terbayar
             </div>
-            <div className="text-lg font-bold text-emerald-700 mt-0.5">
-              {formatRp(failedDebit.total_paid)}
+            <div className="text-base font-bold text-emerald-700 mt-0.5 font-mono">
+              {formatRp(totalPaid)}
             </div>
           </div>
           <div
@@ -321,137 +502,346 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                 isActive ? 'text-rose-700' : 'text-emerald-700'
               }`}
             >
-              Sisa Hutang Talangan
+              Sisa Utang
             </div>
             <div
-              className={`text-lg font-bold mt-0.5 ${
+              className={`text-base font-bold mt-0.5 font-mono ${
                 isActive ? 'text-rose-700' : 'text-emerald-700'
               }`}
             >
-              {formatRp(failedDebit.remaining_balance)}
+              {formatRp(remainingBalance)}
+            </div>
+          </div>
+          <div
+            className={`p-3.5 rounded-xl border ${
+              dueHighlight.tone === 'overdue'
+                ? 'bg-rose-50 border-rose-300'
+                : dueHighlight.tone === 'due_soon'
+                  ? 'bg-amber-50 border-amber-300'
+                  : 'bg-white border-slate-200'
+            }`}
+          >
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide flex items-center justify-between">
+              <span>Batas Waktu</span>
+              <span className="font-bold text-slate-700">
+                Angsuran ke-{installmentCount}
+              </span>
+            </div>
+            <div className="text-sm font-bold font-mono text-slate-900 mt-0.5 flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-slate-500" />
+              <span>{dueDate || '-'}</span>
+            </div>
+            <div
+              className={`text-[11px] font-semibold mt-0.5 ${
+                dueHighlight.tone === 'overdue'
+                  ? 'text-rose-700'
+                  : dueHighlight.tone === 'due_soon'
+                    ? 'text-amber-800'
+                    : 'text-emerald-700'
+              }`}
+            >
+              {dueHighlight.label}
             </div>
           </div>
         </div>
 
-        {/* Body Table */}
-        <div className="flex-1 overflow-y-auto p-6">
-          {loading ? (
-            <div className="flex flex-col items-center justify-center py-12 text-slate-500 gap-2">
-              <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-              <span className="text-sm">Memuat riwayat mutasi gagal debet...</span>
+        {/* Body Content */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {error && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2.5 text-xs"
+            >
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1 font-medium">{error}</div>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-500 hover:text-rose-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-          ) : error && transactions.length === 0 ? (
-            <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 flex items-center gap-2.5 text-sm">
-              <AlertCircle className="w-5 h-5 shrink-0" />
-              <span>{error}</span>
+          )}
+
+          {/* Quick Payment Form (Free-amount & Lunasi Penuh) */}
+          {remainingBalance > 0 && (
+            <div className="p-4 rounded-xl bg-emerald-50/50 border border-emerald-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-emerald-900">
+                  <Banknote className="w-4 h-4 text-emerald-600" />
+                  <span>
+                    Pembayaran Cepat — Angsuran ke-{installmentCount + 1}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSubmitQuickPayment(remainingBalance, true)}
+                  disabled={isPaying || cancellingInstallmentNo !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {isPaying ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>Lunasi Penuh ({formatRp(remainingBalance)})</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Nominal Bebas (Rp)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={payAmountInput}
+                    onChange={(e) => {
+                      const num = parseNumericInput(e.target.value);
+                      setPayAmountInput(
+                        e.target.value === '' ? '' : num.toLocaleString('id-ID')
+                      );
+                    }}
+                    placeholder="Nominal..."
+                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Tanggal Bayar
+                  </label>
+                  <input
+                    type="date"
+                    value={payDate}
+                    onChange={(e) => setPayDate(e.target.value || getTodayJakartaYmd())}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Metode Pembayaran
+                  </label>
+                  <select
+                    value={payMethod}
+                    onChange={(e) => setPayMethod(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  >
+                    <option value="tunai">Tunai</option>
+                    <option value="transfer_bank">Transfer Bank</option>
+                    <option value="potong_gaji">Potong Gaji</option>
+                  </select>
+                </div>
+                <div className="flex items-end gap-1.5">
+                  <input
+                    type="text"
+                    value={payNotes}
+                    onChange={(e) => setPayNotes(e.target.value)}
+                    placeholder="Catatan (opsional)"
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSubmitQuickPayment()}
+                    disabled={isPaying || cancellingInstallmentNo !== null}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    Bayar
+                  </button>
+                </div>
+              </div>
             </div>
-          ) : transactions.length === 0 ? (
-            <div className="text-center py-10 text-slate-500 text-sm">
-              Belum ada catatan mutasi transaksi pada rekening gagal debet ini.
+          )}
+
+          {loading && !detailCredit && (
+            <div className="flex items-center gap-2 text-xs text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+              <span>Memuat rincian penambahan &amp; angsuran siklus...</span>
             </div>
-          ) : (
+          )}
+
+          {/* Section 1: Riwayat Penambahan (Additions) */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-2">
+              <PlusCircle className="w-4 h-4 text-rose-600" />
+              Riwayat Penambahan Dana Talangan ({additions.length} Kali)
+            </h3>
             <div className="border border-slate-200 rounded-xl overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
+                <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
-                      <th className="px-4 py-3 whitespace-nowrap">Tanggal</th>
-                      <th className="px-4 py-3 whitespace-nowrap">Jenis Mutasi</th>
-                      <th className="px-4 py-3">Keterangan &amp; No. Kwitansi / Metode</th>
-                      <th className="px-4 py-3 text-right whitespace-nowrap">Mutasi (+ / -)</th>
-                      <th className="px-4 py-3 text-right whitespace-nowrap">Saldo Berjalan</th>
-                      <th className="px-4 py-3 text-center whitespace-nowrap">Bukti / Kwitansi</th>
+                      <th className="px-3 py-2.5 text-center w-10">#</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">Tanggal</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">Referensi</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">Batas Waktu</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Nominal (+)</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Saldo Setelah</th>
+                      <th className="px-3 py-2.5">Keterangan &amp; Override</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm">
-                    {ledgerRows.map(({ tx, runningBalance }) => {
-                      const badge = getTxTypeBadge(tx.tx_type);
-                      const isPayment = tx.tx_type === 'payment';
-                      const isNoteOnly = tx.tx_type === 'note_adjustment' || tx.amount === 0;
-                      const methodLabel = formatPaymentMethodLabel(tx.payment_method);
-                      const txWithRunningBalance: FailedDebitTransaction = {
-                        ...tx,
-                        balance_after: runningBalance,
-                      };
-
-                      return (
-                        <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="px-4 py-3 text-xs font-medium text-slate-700 whitespace-nowrap align-top">
-                            {formatDateId(tx.transaction_date || tx.tx_date || tx.created_at)}
-                          </td>
-                          <td className="px-4 py-3 whitespace-nowrap align-top">
-                            <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 align-top">
-                            <div className="text-xs text-slate-800 font-medium leading-relaxed">
-                              {tx.description || '-'}
+                  <tbody className="divide-y divide-slate-100">
+                    {additions.map((add, idx) => (
+                      <tr key={`${add.date}-${add.ref || idx}`} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2.5 text-center font-semibold text-slate-500">
+                          {add.seq ?? idx + 1}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap text-slate-700 font-medium">
+                          {formatDateId(add.date)}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                          {add.ref || '-'}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-amber-800 whitespace-nowrap">
+                          {add.due_date || '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-rose-700 whitespace-nowrap">
+                          +{formatRp(add.amount)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {add.new_rem !== undefined ? formatRp(add.new_rem) : '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-700 space-y-1">
+                          <div>{add.notes || 'Gagal Debet (Dana Talangan)'}</div>
+                          {add.overdue_override && (
+                            <div className="inline-flex flex-col gap-0.5 px-2 py-1 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-900">
+                              <span className="inline-flex items-center gap-1 font-bold text-rose-700">
+                                <ShieldAlert className="w-3 h-3" />
+                                Overdue Override Disetujui
+                              </span>
+                              <span>
+                                Oleh: <strong>{add.approved_by || 'Admin'}</strong>
+                              </span>
+                              {add.reason && <span>Alasan: {add.reason}</span>}
+                              {(add.prev_due || add.new_due) && (
+                                <span className="font-mono text-[10px]">
+                                  {add.prev_due || '-'} → {add.new_due || add.due_date}
+                                </span>
+                              )}
                             </div>
-                            {(tx.receipt_number || methodLabel) && (
-                              <div className="flex items-center gap-2 mt-1 flex-wrap">
-                                {tx.receipt_number && (
-                                  <span className="inline-flex items-center gap-1 text-[11px] font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
-                                    <Receipt className="w-3 h-3 text-slate-500" />
-                                    {tx.receipt_number}
-                                  </span>
-                                )}
-                                {methodLabel && (
-                                  <span className="text-[11px] text-slate-500">
-                                    Metode: <span className="font-semibold text-slate-700">{methodLabel}</span>
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono text-xs font-bold whitespace-nowrap align-top">
-                            {isNoteOnly ? (
-                              <span className="text-slate-400">Rp 0</span>
-                            ) : isPayment ? (
-                              <span className="text-emerald-700">- {formatRp(tx.amount)}</span>
-                            ) : (
-                              <span className="text-rose-700">+ {formatRp(tx.amount)}</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono text-xs font-bold text-slate-900 whitespace-nowrap align-top">
-                            {formatRp(runningBalance)}
-                          </td>
-                          <td className="px-4 py-3 text-center whitespace-nowrap align-top">
-                            {isPayment ? (
-                              <div className="inline-flex items-center justify-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => handleReceiptAction(txWithRunningBalance, 'print')}
-                                  title="Cetak Bukti / Kwitansi Pembayaran"
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold transition-colors cursor-pointer"
-                                >
-                                  <Printer className="w-3.5 h-3.5" />
-                                  <span>Kwitansi</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleReceiptAction(txWithRunningBalance, 'download')}
-                                  title="Unduh PDF Kwitansi"
-                                  aria-label="Unduh PDF Kwitansi"
-                                  className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 transition-colors cursor-pointer"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="text-xs text-slate-300">-</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {additions.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-6 text-center text-slate-400">
+                          Belum ada riwayat penambahan pada siklus ini.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
             </div>
-          )}
+          </div>
+
+          {/* Section 2: Daftar Angsuran ke-1..ke-n */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-emerald-600" />
+              Daftar Angsuran ke-1 s/d ke-{installments.length} ({installments.length} Pembayaran)
+            </h3>
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
+                      <th className="px-3 py-2.5 whitespace-nowrap">Angsuran</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">Tanggal</th>
+                      <th className="px-3 py-2.5 whitespace-nowrap">Metode</th>
+                      <th className="px-3 py-2.5">Referensi &amp; Catatan</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Nominal (-)</th>
+                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Sisa Setelah</th>
+                      <th className="px-3 py-2.5 text-center whitespace-nowrap">Bukti &amp; Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {installments.map((inst) => {
+                      const txObj = buildPaymentTxForInst(inst);
+                      const isCancelling = cancellingInstallmentNo === inst.installment_number;
+                      return (
+                        <tr
+                          key={`${inst.installment_number}-${inst.ref || inst.date}`}
+                          className="hover:bg-slate-50/70 transition-colors"
+                        >
+                          <td className="px-3 py-2.5 font-bold text-slate-900 whitespace-nowrap">
+                            Angsuran ke-{inst.installment_number}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">
+                            {formatDateId(inst.date)}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">
+                            {formatPaymentMethodLabel(inst.method)}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="font-mono text-slate-800">{inst.ref || '-'}</div>
+                            {inst.notes && (
+                              <div className="text-[11px] text-slate-500">{inst.notes}</div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                            -{formatRp(inst.amount)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {formatRp(inst.balance_after)}
+                          </td>
+                          <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleReceiptAction(txObj, 'print')}
+                                title="Cetak Bukti / Kwitansi Pembayaran"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold transition-colors cursor-pointer"
+                              >
+                                <Printer className="w-3 h-3" />
+                                <span>Kwitansi</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleReceiptAction(txObj, 'download')}
+                                title="Unduh PDF Kwitansi"
+                                aria-label="Unduh PDF Kwitansi"
+                                className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 transition-colors cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCancelInstallment(inst)}
+                                disabled={cancellingInstallmentNo !== null || isPaying}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                              >
+                                {isCancelling ? (
+                                  <>
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                    <span>Membatalkan...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Batalkan Angsuran</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {installments.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-6 text-center text-slate-400">
+                          Belum ada pembayaran angsuran tercatat pada siklus ini.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Footer */}
@@ -462,7 +852,7 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                 type="button"
                 onClick={() => {
                   onClose();
-                  onOpenTopUp(failedDebit);
+                  onOpenTopUp(activeRecord);
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
               >
@@ -470,12 +860,12 @@ export const FailedDebitDetailModal: React.FC<FailedDebitDetailModalProps> = ({
                 + Tambah Talangan / Catatan
               </button>
             )}
-            {isActive && failedDebit.remaining_balance > 0 && onOpenPayment && (
+            {isActive && remainingBalance > 0 && onOpenPayment && (
               <button
                 type="button"
                 onClick={() => {
                   onClose();
-                  onOpenPayment(failedDebit);
+                  onOpenPayment(activeRecord);
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer"
               >
