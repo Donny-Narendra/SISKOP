@@ -1,15 +1,17 @@
 ## Current Position
-- **Phase**: 118 (3-Engine Fase 4) — Cutover Mesin 3: Piutang Bergulir (`flexible_credits`: BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, guard SISA_KLIRING, manual due_date, overdue Admin override, Angsuran ke-n, cache lokal)
-- **Task**: 16/16 plans complete (Waves 1–7: `118-1` … `118-16`)
-- **Status**: ✅ Complete & Verified (`6/6` must-haves PASS — `.gsd/phases/118/VERIFICATION.md`)
+- **Phase**: 119 (3-Engine Fase 5 — Fase Final) — Kliring Atomik 3 Mesin (`ACTIVE` -> `RESIGNED_DEBT` -> `RESIGNED`), `SISA_KLIRING`, Pembekuan SHU Berjalan, Tutup Bulan, Laporan Keuangan, & RAT
+- **Task**: Planning complete (`14` atomic plans across `6` waves: `119-1` … `119-14`, `RESEARCH.md` & plan-checker PASS)
+- **Status**: 📋 Ready for execution (`/execute 119`)
 
 ## Last Session Summary
-Phase 118 (3-Engine Fase 4 — Cutover Mesin 3: Piutang Bergulir) selesai 100% across 16 plans in 7 waves:
-- **Engine 3 & D1 Core (`118-1`..`118-3`)**: Ekstensi pure engine `flexibleCreditEngine.ts`, helper `functions/lib/flexibleCreditEngineD1.ts` (dirty-check `WHERE`, kas konsolidasi, `verifyOverdueAdminOverride`), cache `masterSyncCache` (`'flexible_credits'`), service `flexibleCreditService.ts`, serta endpoint `/api/flexible-credits/*` (`GET`, `POST`, `installments`, `cancel_installment` + guard `409` & `SISA_KLIRING` `400`).
-- **Backend Cutover (`118-4`..`118-6`)**: Cutover `pos/checkout.ts` (`BON_TOKO`, wajib `credit_due_date`, 0 `cash_flow` bon, 0 bump `sync_versions`), adapter `/api/store-credit/*` & `/api/failed-debits/*` (0 `audit_logs`, 0 tulis tabel legacy), `audit-orphan/scan.ts`, `reports/financial.ts`, `fiscalMonthlySummary.ts`, `monthly-closing/preview.ts`, `dashboard.ts`, `year-end/index.ts`, dan penolakan `BAYAR_SENDIRI` `400` di `POST /api/loans` (`BSSIPA` tetap Mesin 1 dengan label `"Bayar Sendiri (Berjadwal/Markup)"`).
-- **Frontend & Backfill (`118-7`..`118-16`)**: Cutover seluruh service & UI (POS `SplitPaymentModal`/`POSPage`, `BukuBesarBonToko`, `BayarBonModal`, `StoreCreditScheduleModal`, `GagalDebet`, `FailedDebitDetailModal`, `SetoranPage`, `PengajuanPinjaman`, `CashFlowReferenceModal`), adaptasi `scripts/backfill-three-engines.mjs`, 162/162 berkas Vitest (2.279 tests), serta 6/6 skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) di `.gsd/phases/118/E2E-REPORT.md` dengan selisih rekonsiliasi **Rp 0**.
+Phase 119 planned in full (`14` atomic plans across `6` waves in `.gsd/phases/119/`), building on Phase 118 (`16/16` plans verified PASS):
+- **Wave 1 (`119-1`..`119-2`)**: Migration `0018` (`--local` table-rebuild `anggota` & `monthly_member_summaries` for `RESIGNED_DEBT` + `closing_sisa_kliring` + `shu_accrued_payable`) & pure Clearance Engine (`applyDepositClearanceCloseout`, frozen SHU basis, deterministic deficit waterfall) + atomic D1 closeout helper.
+- **Wave 2 (`119-3`..`119-5`)**: 3-Engine `/api/settlements/*` cutover (4 modes + `?view=residual_debts`), atomic `SISA_KLIRING` auto-transition `RESIGNED_DEBT <-> RESIGNED` + `audit-orphan/scan.ts` & `dashboardMetrics.ts`, and `ACTIVE`-only member guards on transaction endpoints.
+- **Wave 3 (`119-6`, `119-9`)**: 100% 3-Engine reporting & `Titipan SHU Belum Diambil` in `fiscalMonthlySummary.ts` & `reports/financial.ts`; Clearance Frontend (`/admin/clearance` + `/admin/kliring` alias, 3 tabs, Penagihan Eks-Anggota modal, PDF Surat Tagihan/Lunas).
+- **Wave 4 (`119-7`, `119-8`, `119-13`)**: Monthly Closing 3-status rules (`ACTIVE`, `RESIGNED_DEBT` in Tabel 3B, `RESIGNED` final + drop `M+1`), RAT ex-member SHU (`PENDING_RAT`, `KOMPENSASI_SHU`, `ACCRUED_PAYABLE`, Engine 2 `CREDIT_SAVINGS`, loan pruning), and active-member dropdown filtering across counters + `SetoranPage` (`SISA_KLIRING`-only).
+- **Wave 5 (`119-10`..`119-12`)**: Monthly Closing UI/exporters, Financial Reports UI/exporters, and Year-End RAT `TutupBuku` UI/exporters.
+- **Wave 6 (`119-14`)**: Backfill Rp 0 reconciliation, 7 live local E2E scenarios (`E2E-REPORT.md`), static/build/test gates, & 5-Phase 3-Engine roadmap closure.
 
 ## Next Steps
-1. `/plan 119` — Rencanakan & eksekusi **Phase 119 (3-Engine Fase 5)** (Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive).
-2. Catatan Audit Fase 5: Perluasan CHECK constraint `anggota.membership_status` & `monthly_member_summaries.member_status` untuk menerima `'RESIGNED_DEBT'` dilakukan dengan table-rebuild aman (`PRAGMA foreign_keys = OFF`) pada migrasi Fase 5.
-3. JANGAN terapkan migrasi `0014`–`0017` ke `--remote` sebelum ada persetujuan eksplisit user.
+1. `/execute 119` — Eksekusi **Phase 119 (3-Engine Fase 5)** (`119-1` s/d `119-14`).
+2. JANGAN terapkan migrasi `0014`–`0018` ke `--remote` sebelum ada persetujuan eksplisit user.
