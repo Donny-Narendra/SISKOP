@@ -2204,9 +2204,14 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 - 160/160 berkas Vitest (2.218 tests) + 4/4 skenario E2E D1 lokal (`wrangler pages dev dist --local` + `siskop-db --local`) tercatat di `.gsd/phases/116/E2E-REPORT.md` & rekonsiliasi Rp 0
 
 ### Phase 117 (3-Engine Fase 3): Cutover Mesin 1 — Pinjaman Berjadwal (`loans`)
-**Status:** ⬜ Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 116
 **Objective:** Hentikan penulisan `loan_schedules`, aktifkan jadwal virtual 1..200, angsuran FIFO batch + **cancel pembayaran**, Top-Up 1 baris rentang, pruning arsip `monthly_summary_json`, dan cache lokal `active_loans`.
+**Deliverables (Waves 1–7, Plans 117-1 s/d 117-12):**
+- Engine 1 + helper D1 (`src/shared/engines/loanScheduleEngine.ts`, `functions/lib/loanEngineD1.ts`) dengan dirty-check `WHERE`, kas konsolidasi `cash_flow`, 0 baris writes ke `audit_logs`, `loan_schedules`, dan `loan_repayments`
+- Cutover endpoint pinjaman (`/api/loans`, `/api/loans/[id]`, `/api/loans/[id]/approve`, `/api/loans/[id]/reject`, `/api/loans/active-same-type`, `/api/loans/matrix`, `/api/loans/repayments`, `/api/loans/import`, `/api/loans/revert-pending`, `/api/loans/prune-summaries`, `/api/loans/products`) serta konsumen sekunder (`pos/checkout`, `store-credit`, `dashboardMetrics`, `reports/paid-off-loans`, `audit-orphan/scan`)
+- Cutover service & UI frontend: cache lokal `masterSyncCache` (`active_loans`), sinkronisasi real-time, `Cancel Pembayaran`, dan penghapusan dialog native `alert()`
+- 161/161 berkas Vitest (2.250 tests) + 5/5 skenario E2E D1 lokal (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/117/E2E-REPORT.md` & rekonsiliasi Rp 0
 
 ### Phase 118 (3-Engine Fase 4): Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`)
 **Status:** ⬜ Planned
