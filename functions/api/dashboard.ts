@@ -93,6 +93,7 @@ async function handleBackupAction(context: Parameters<AppPagesFunction>[0]): Pro
     failedDebitTxRes,
     monthlyClosingsRes,
     fiscalYearClosingsRes,
+    flexibleCreditsRes,
   ] = await Promise.all([
     db.prepare('SELECT * FROM anggota').all(),
     db
@@ -120,6 +121,7 @@ async function handleBackupAction(context: Parameters<AppPagesFunction>[0]): Pro
     db.prepare('SELECT * FROM failed_debit_transactions').all(),
     db.prepare('SELECT * FROM monthly_closings').all(),
     db.prepare('SELECT * FROM fiscal_year_closings').all(),
+    db.prepare('SELECT * FROM flexible_credits').all(),
   ]);
 
   const backupData = {
@@ -142,6 +144,7 @@ async function handleBackupAction(context: Parameters<AppPagesFunction>[0]): Pro
     failed_debit_transactions: failedDebitTxRes.results ?? [],
     monthly_closings: monthlyClosingsRes.results ?? [],
     fiscal_year_closings: fiscalYearClosingsRes.results ?? [],
+    flexible_credits: flexibleCreditsRes.results ?? [],
   };
 
   return jsonResponse(
@@ -200,8 +203,10 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     memberDepositsRes,
     depositTxAggRes,
     activeLoansAggRes,
+    flexibleCreditsAggRes,
     storeCreditSalesRow,
     storeCreditPaidRow,
+    failedDebitsActiveRow,
     cashVaultRow,
     yearlyCashFlowRes,
     yearlySalesRes,
@@ -317,6 +322,20 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       }>(),
     db
       .prepare(
+        `SELECT
+           credit_type,
+           COUNT(*) AS total_rows,
+           COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN remaining_balance ELSE 0 END), 0) AS active_remaining
+         FROM flexible_credits
+         GROUP BY credit_type`
+      )
+      .all<{
+        credit_type: string;
+        total_rows: number;
+        active_remaining: number;
+      }>(),
+    db
+      .prepare(
         `SELECT COALESCE(SUM(paid_credit), 0) AS total_credit
          FROM sales
          WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
@@ -326,6 +345,13 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     db
       .prepare('SELECT COALESCE(SUM(amount), 0) AS total_paid FROM store_credit_payments')
       .first<{ total_paid: number }>(),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(remaining_balance), 0) AS total_remaining
+         FROM failed_debits
+         WHERE LOWER(COALESCE(status, 'active')) IN ('active', 'unpaid')`
+      )
+      .first<{ total_remaining: number }>(),
     db
       .prepare(
         `SELECT COALESCE(
@@ -506,7 +532,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     lebaran: safeLebaran,
   };
 
-  // Total active loan receivable for active members
+  // Total active loan receivable for active members (Mesin 1 + Mesin 3 BAYAR_SENDIRI / SISA_KLIRING)
   let totalActiveLoanReceivable = 0;
   for (const loan of activeLoansAggRes.results ?? []) {
     const principalOrAmount =
@@ -524,12 +550,50 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     }
   }
 
-  // Store credit receivable
-  const totalStoreCreditReceivable = Math.max(
+  // Mesin 3 Piutang Bergulir (`flexible_credits` sebagai Sumber Kebenaran Tunggal)
+  const flexByType = new Map<string, { totalRows: number; activeRemaining: number }>();
+  for (const row of flexibleCreditsAggRes.results ?? []) {
+    const key = String(row.credit_type || '').trim().toUpperCase();
+    if (!key) continue;
+    flexByType.set(key, {
+      totalRows: toIntRupiah(row.total_rows, 0),
+      activeRemaining: Math.max(0, toIntRupiah(row.active_remaining, 0)),
+    });
+  }
+
+  const flexBon = flexByType.get('BON_TOKO');
+  const flexTalangan = flexByType.get('DANA_TALANGAN');
+  const flexBayarSendiri = flexByType.get('BAYAR_SENDIRI');
+  const flexSisaKliring = flexByType.get('SISA_KLIRING');
+
+  const legacyStoreCreditReceivable = Math.max(
     0,
     toIntRupiah(storeCreditSalesRow?.total_credit, 0) -
       toIntRupiah(storeCreditPaidRow?.total_paid, 0)
   );
+  const totalStoreCreditReceivable =
+    flexBon && flexBon.totalRows > 0 ? flexBon.activeRemaining : legacyStoreCreditReceivable;
+
+  const totalFailedDebitReceivable =
+    flexTalangan && flexTalangan.totalRows > 0
+      ? flexTalangan.activeRemaining
+      : Math.max(0, toIntRupiah(failedDebitsActiveRow?.total_remaining, 0));
+
+  const bayarSendiriReceivable = flexBayarSendiri?.activeRemaining ?? 0;
+  const sisaKliringReceivable = flexSisaKliring?.activeRemaining ?? 0;
+  totalActiveLoanReceivable += bayarSendiriReceivable + sisaKliringReceivable;
+
+  const flexibleCreditSummary = {
+    bonToko: totalStoreCreditReceivable,
+    danaTalangan: totalFailedDebitReceivable,
+    bayarSendiri: bayarSendiriReceivable,
+    sisaKliring: sisaKliringReceivable,
+    totalActive:
+      totalStoreCreditReceivable +
+      totalFailedDebitReceivable +
+      bayarSendiriReceivable +
+      sisaKliringReceivable,
+  };
 
   // Cash vault balance
   const cashVaultBalance = toIntRupiah(cashVaultRow?.balance, 0);
@@ -664,6 +728,8 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       savingsBreakdown,
       totalActiveLoanReceivable,
       totalStoreCreditReceivable,
+      totalFailedDebitReceivable,
+      flexibleCreditSummary,
       cashVaultBalance,
       monthlyMutationChart,
       recentPendingLoans,

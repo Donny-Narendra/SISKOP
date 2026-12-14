@@ -1,4 +1,5 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { applyFlexibleCreditInstallment } from '../../../src/shared/engines/flexibleCreditEngine';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -9,10 +10,18 @@ import {
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import {
+  analyzeFlexibleCreditsForPeriod,
   buildMarkFiscalMonthDirtyStmt,
   markFiscalMonthDirtySafe,
   pickEarliestDate,
+  type FlexibleCreditSummaryQueryRow,
 } from '../../lib/fiscalMonthlySummary';
+import {
+  buildBumpFlexibleCreditsSyncStmt,
+  buildUpdateFlexibleCreditEngineStmt,
+  hydrateFlexibleCreditFromRow,
+  type FlexibleCreditD1Row,
+} from '../../lib/flexibleCreditEngineD1';
 import type { AppPagesFunction, AuthUser } from '../../lib/types';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
@@ -591,7 +600,7 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
   const yearStartDate = `${fiscalYear}-01-01`;
   const yearEndDate = `${fiscalYear}-12-31`;
 
-  const [salesRes, saleItemsRes, scPayRes] = await Promise.all([
+  const [salesRes, saleItemsRes, scPayRes, flexBonRes] = await Promise.all([
     db
       .prepare(
         `SELECT id, member_id, total_amount, paid_credit, sale_status,
@@ -641,7 +650,21 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
         payment_date: string | null;
         created_at: string;
       }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits
+         WHERE credit_type = 'BON_TOKO'`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
   ]);
+
+  const flexBon = analyzeFlexibleCreditsForPeriod(
+    flexBonRes.results ?? [],
+    yearEndDate,
+    yearStartDate
+  ).byType.BON_TOKO;
 
   const creditSales = (salesRes.results ?? []).filter((s) => {
     const effDate = resolveRowEffectiveYmd(s);
@@ -651,10 +674,10 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
   if (creditSales.length === 0) {
     return {
       fiscalYear,
-      unpaidStoreCreditBalance: 0,
+      unpaidStoreCreditBalance: flexBon.totalRemainingAsOf,
       deferredStoreCreditMargin: 0,
-      activeStoreCreditCount: 0,
-      activeDebtorCount: 0,
+      activeStoreCreditCount: flexBon.activeCycleCount,
+      activeDebtorCount: flexBon.debtorMemberIds.size,
     };
   }
 
@@ -672,7 +695,16 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
   const paidBySaleId = new Map<string, number>();
   const unlinkedPaidByMember = new Map<string, number>();
 
+  for (const [mId, bucket] of flexBon.byMember.entries()) {
+    const paidForYearSales = Math.max(0, bucket.paidAsOf - bucket.beforeAdded);
+    if (paidForYearSales > 0) {
+      unlinkedPaidByMember.set(mId, paidForYearSales);
+    }
+  }
+
   for (const p of scPayRes.results ?? []) {
+    if (p.member_id && flexBon.memberIds.has(p.member_id)) continue;
+    if (p.sale_id && flexBon.refs.has(p.sale_id)) continue;
     const pDate = resolveRowEffectiveYmd(p, 'payment_date');
     if (pDate && pDate > yearEndDate) continue;
     const amt = Math.max(0, toIntRupiah(p.amount, 0));
@@ -877,6 +909,7 @@ export async function computeYearEndPreviewD1(
     opnameRes,
     refClosingRow,
     liquidity,
+    flexibleCreditsRes,
   ] = await Promise.all([
     db
       .prepare(
@@ -1060,7 +1093,22 @@ export async function computeYearEndPreviewD1(
       .bind(fiscalYear)
       .first<{ period_month: number; cutoff_date: string }>(),
     computeAnnualShuLiquidityD1(db, fiscalYear),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
   ]);
+
+  const flexYearEndAnalysis = analyzeFlexibleCreditsForPeriod(
+    flexibleCreditsRes.results ?? [],
+    yearEndDate
+  );
+  const flexBonYearEnd = flexYearEndAnalysis.byType.BON_TOKO;
+  const flexBayarSendiriYearEnd = flexYearEndAnalysis.byType.BAYAR_SENDIRI;
+  const flexSisaKliringYearEnd = flexYearEndAnalysis.byType.SISA_KLIRING;
 
   // 1. Kas brankas s/d 31 Des {fiscalYear}
   const dedupedCf = deduplicateClearanceRows(cfRes.results ?? []);
@@ -1134,7 +1182,8 @@ export async function computeYearEndPreviewD1(
     }
   }
 
-  let closingLoanReceivable = 0;
+  let closingLoanReceivable =
+    flexBayarSendiriYearEnd.totalRemainingAsOf + flexSisaKliringYearEnd.totalRemainingAsOf;
   for (const loan of loansRes.results ?? []) {
     const st = String(loan.status || '').toLowerCase();
     if (!['active', 'approved', 'berjalan', 'disbursed'].includes(st)) continue;
@@ -1197,9 +1246,11 @@ export async function computeYearEndPreviewD1(
     }
   }
 
-  // 3. Bon toko s/d 31 Des {fiscalYear}
+  // 3. Bon toko s/d 31 Des {fiscalYear} (utamakan Mesin 3 flexible_credits BON_TOKO + fallback arsip pra-cutover)
   const creditByMember = new Map<string, number>();
   for (const s of completedSalesUpToEnd) {
+    if (s.member_id && flexBonYearEnd.memberIds.has(s.member_id)) continue;
+    if (flexBonYearEnd.refs.has(s.id)) continue;
     const credit = Math.max(0, toIntRupiah(s.paid_credit, 0));
     if (credit <= 0) continue;
     const key = s.member_id || `sale:${s.id}`;
@@ -1208,6 +1259,9 @@ export async function computeYearEndPreviewD1(
   const paidScByMember = new Map<string, number>();
   let unlinkedScPaid = 0;
   for (const p of scPayRes.results ?? []) {
+    const mKey = p.member_id || p.sale_member_id || '';
+    if (mKey && flexBonYearEnd.memberIds.has(mKey)) continue;
+    if (p.sale_id && flexBonYearEnd.refs.has(p.sale_id)) continue;
     const pDate = resolveRowEffectiveYmd(p, 'payment_date');
     if (pDate && pDate > yearEndDate) continue;
     const amt = Math.max(0, toIntRupiah(p.amount, 0));
@@ -1216,11 +1270,14 @@ export async function computeYearEndPreviewD1(
     if (key) paidScByMember.set(key, (paidScByMember.get(key) || 0) + amt);
     else unlinkedScPaid += amt;
   }
-  let closingStoreReceivable = 0;
+  let legacyStoreReceivable = 0;
   for (const [key, credit] of creditByMember.entries()) {
-    closingStoreReceivable += Math.max(0, credit - (paidScByMember.get(key) || 0));
+    legacyStoreReceivable += Math.max(0, credit - (paidScByMember.get(key) || 0));
   }
-  closingStoreReceivable = Math.max(0, closingStoreReceivable - unlinkedScPaid);
+  if (creditByMember.size > 0) {
+    legacyStoreReceivable = Math.max(0, legacyStoreReceivable - unlinkedScPaid);
+  }
+  const closingStoreReceivable = flexBonYearEnd.totalRemainingAsOf + legacyStoreReceivable;
 
   // 4. Simpanan Anggota Aktif s/d 31 Des {fiscalYear}
   const activeMembers = (anggotaRes.results ?? []).filter(
@@ -1555,7 +1612,15 @@ async function getActiveStoreCreditByMemberD1(
   db: D1Database,
   asOfDate: string
 ): Promise<Record<string, number>> {
-  const [salesRes, payRes] = await Promise.all([
+  const [flexBonRes, salesRes, payRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits
+         WHERE credit_type = 'BON_TOKO'`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
     db
       .prepare(
         `SELECT id, member_id, paid_credit
@@ -1577,18 +1642,31 @@ async function getActiveStoreCreditByMemberD1(
       .all<{ sale_id: string | null; member_id: string | null; amount: number; sale_member_id: string | null }>(),
   ]);
 
+  const flexBon = analyzeFlexibleCreditsForPeriod(
+    flexBonRes.results ?? [],
+    asOfDate
+  ).byType.BON_TOKO;
+
+  const out: Record<string, number> = {};
+  for (const [mId, bucket] of flexBon.byMember.entries()) {
+    if (bucket.remainingAsOf > 0) {
+      out[mId] = bucket.remainingAsOf;
+    }
+  }
+
   const byMember = new Map<string, number>();
   for (const s of salesRes.results ?? []) {
     if (!s.member_id) continue;
+    if (flexBon.memberIds.has(s.member_id) || flexBon.refs.has(s.id)) continue;
     byMember.set(s.member_id, (byMember.get(s.member_id) || 0) + Math.max(0, toIntRupiah(s.paid_credit, 0)));
   }
   for (const p of payRes.results ?? []) {
     const mId = p.member_id || p.sale_member_id;
     if (!mId) continue;
+    if (flexBon.memberIds.has(mId) || (p.sale_id && flexBon.refs.has(p.sale_id))) continue;
     byMember.set(mId, (byMember.get(mId) || 0) - Math.max(0, toIntRupiah(p.amount, 0)));
   }
 
-  const out: Record<string, number> = {};
   for (const [mId, rem] of byMember.entries()) {
     if (rem > 0) out[mId] = rem;
   }
@@ -1791,162 +1869,61 @@ export async function executeYearEndClosingD1(
   );
   await executeChunkedBatch(db, distStmts, 40);
 
-  // Pelunasan kompensasi Bon Toko bila aktif & totalBonOffset > 0
+  // Pelunasan kompensasi Bon Toko ke Mesin 3 (`flexible_credits` BON_TOKO) bila aktif & totalBonOffset > 0
   let settledBonMembersCount = 0;
   if (isOffsetEnabled && totalBonOffset > 0) {
     const bonRows = effectiveMemberRows.filter((r) => toIntRupiah(r.bonDeduction, 0) > 0);
+    const activeBonRes = await db
+      .prepare(
+        `SELECT *
+         FROM flexible_credits
+         WHERE credit_type = 'BON_TOKO'
+           AND status = 'ACTIVE'
+           AND remaining_balance > 0`
+      )
+      .all<FlexibleCreditD1Row>();
+
+    const activeBonByMemberId = new Map<string, FlexibleCreditD1Row>();
+    for (const fcRow of activeBonRes.results ?? []) {
+      if (fcRow.member_id && !activeBonByMemberId.has(fcRow.member_id)) {
+        activeBonByMemberId.set(fcRow.member_id, fcRow);
+      }
+    }
+
     const bonStmts: D1PreparedStatement[] = [];
-    const touchedPlanIds = new Set<string>();
     let seq = 1;
 
     for (const r of bonRows) {
       const deduction = toIntRupiah(r.bonDeduction, 0);
       if (deduction <= 0) continue;
-      settledBonMembersCount += 1;
+
+      const fcRow = activeBonByMemberId.get(r.memberId);
+      if (!fcRow) continue;
+
+      const engineState = hydrateFlexibleCreditFromRow(fcRow);
+      const payAmt = Math.min(deduction, engineState.remaining_balance);
+      if (payAmt <= 0) continue;
 
       const receiptNo = `SHU-BON-${fiscalYear}-${String(seq).padStart(4, '0')}`;
       seq += 1;
 
-      // Alokasikan ke open credit sales anggota FIFO (atau fallback 1 record tanpa sale_id)
-      const [memberSalesRes, memberPaysRes, openSchedsRes] = await Promise.all([
-        db
-          .prepare(
-            `SELECT id, paid_credit
-             FROM sales
-             WHERE member_id = ? AND paid_credit > 0
-               AND LOWER(COALESCE(sale_status, 'completed')) = 'completed'
-             ORDER BY transaction_date ASC, created_at ASC`
-          )
-          .bind(r.memberId)
-          .all<{ id: string; paid_credit: number }>(),
-        db
-          .prepare(
-            `SELECT sale_id, COALESCE(SUM(amount), 0) AS paid_sum
-             FROM store_credit_payments
-             WHERE member_id = ? AND sale_id IS NOT NULL
-             GROUP BY sale_id`
-          )
-          .bind(r.memberId)
-          .all<{ sale_id: string; paid_sum: number }>(),
-        db
-          .prepare(
-            `SELECT id, plan_id, target_amount, paid_amount
-             FROM store_credit_schedules
-             WHERE member_id = ? AND status != 'paid'
-             ORDER BY due_year ASC, due_month ASC, period_number ASC`
-          )
-          .bind(r.memberId)
-          .all<{ id: string; plan_id: string; target_amount: number; paid_amount: number }>(),
-      ]);
+      const { nextState } = applyFlexibleCreditInstallment(engineState, {
+        transactionDate: preview.closingDate,
+        amount: payAmt,
+        method: 'kompensasi_shu_rat',
+        ref: receiptNo,
+        notes: `Kompensasi Potong SHU RAT Tahun Buku ${fiscalYear}`,
+      });
 
-      const paidBySale = new Map(
-        (memberPaysRes.results ?? []).map((p) => [p.sale_id, toIntRupiah(p.paid_sum, 0)])
+      bonStmts.push(
+        buildUpdateFlexibleCreditEngineStmt(db, fcRow.updated_at, nextState, nowIso)
       );
-      let remainingDeduction = deduction;
-
-      for (const sale of memberSalesRes.results ?? []) {
-        if (remainingDeduction <= 0) break;
-        const remSale = Math.max(0, toIntRupiah(sale.paid_credit, 0) - (paidBySale.get(sale.id) || 0));
-        if (remSale <= 0) continue;
-        const payAmt = Math.min(remainingDeduction, remSale);
-        remainingDeduction -= payAmt;
-        bonStmts.push(
-          db
-            .prepare(
-              `INSERT INTO store_credit_payments (
-                 id, sale_id, member_id, amount, payment_date, transaction_date,
-                 period_year, period_month, payment_method, receipt_number, notes, created_by
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, 12, 'kompensasi_shu_rat', ?, ?, ?)`
-            )
-            .bind(
-              crypto.randomUUID(),
-              sale.id,
-              r.memberId,
-              payAmt,
-              preview.closingDate,
-              preview.closingDate,
-              fiscalYear,
-              receiptNo,
-              `Kompensasi Potong SHU RAT Tahun Buku ${fiscalYear}`,
-              user.id
-            )
-        );
-      }
-
-      if (remainingDeduction > 0) {
-        bonStmts.push(
-          db
-            .prepare(
-              `INSERT INTO store_credit_payments (
-                 id, sale_id, member_id, amount, payment_date, transaction_date,
-                 period_year, period_month, payment_method, receipt_number, notes, created_by
-               ) VALUES (?, NULL, ?, ?, ?, ?, ?, 12, 'kompensasi_shu_rat', ?, ?, ?)`
-            )
-            .bind(
-              crypto.randomUUID(),
-              r.memberId,
-              remainingDeduction,
-              preview.closingDate,
-              preview.closingDate,
-              fiscalYear,
-              receiptNo,
-              `Kompensasi Potong SHU RAT Tahun Buku ${fiscalYear}`,
-              user.id
-            )
-        );
-      }
-
-      let schedRemBudget = deduction;
-      for (const sc of openSchedsRes.results ?? []) {
-        if (schedRemBudget <= 0) break;
-        const target = toIntRupiah(sc.target_amount, 0);
-        const alreadyPaid = toIntRupiah(sc.paid_amount, 0);
-        const need = Math.max(0, target - alreadyPaid);
-        if (need <= 0) continue;
-        const applyAmt = Math.min(schedRemBudget, need);
-        schedRemBudget -= applyAmt;
-        const newPaid = alreadyPaid + applyAmt;
-        const newStatus = newPaid >= target ? 'paid' : 'partial';
-        if (sc.plan_id) touchedPlanIds.add(sc.plan_id);
-        bonStmts.push(
-          db
-            .prepare(
-              `UPDATE store_credit_schedules
-               SET paid_amount = ?, status = ?, paid_at = ?, receipt_number = ?,
-                   transaction_date = ?, period_year = ?, period_month = 12
-               WHERE id = ?`
-            )
-            .bind(
-              newPaid,
-              newStatus,
-              `${preview.closingDate}T23:59:00.000Z`,
-              receiptNo,
-              preview.closingDate,
-              fiscalYear,
-              sc.id
-            )
-        );
-      }
+      settledBonMembersCount += 1;
     }
 
-    await executeChunkedBatch(db, bonStmts, 40);
-
-    if (touchedPlanIds.size > 0) {
-      const planUpdateStmts: D1PreparedStatement[] = Array.from(touchedPlanIds).map((planId) =>
-        db
-          .prepare(
-            `UPDATE store_credit_installment_plans
-             SET status = 'paid_off', updated_at = ?
-             WHERE id = ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM store_credit_schedules sc
-                 WHERE sc.plan_id = store_credit_installment_plans.id
-                   AND sc.status != 'paid'
-               )`
-          )
-          .bind(nowIso, planId)
-      );
-      await executeChunkedBatch(db, planUpdateStmts, 40);
+    if (bonStmts.length > 0) {
+      bonStmts.push(buildBumpFlexibleCreditsSyncStmt(db));
+      await executeChunkedBatch(db, bonStmts, 40);
     }
   }
 
@@ -2070,35 +2047,7 @@ export async function executeYearEndClosingD1(
     nowIso
   );
 
-  let openingMarkerLogged = false;
-  try {
-    const auditRes = await writeAuditLog(db, {
-      userId: user.id,
-      userEmail: user.email,
-      performerName: user.full_name,
-      tableName: 'fiscal_year_closings',
-      recordId: closingId,
-      entityName: 'fiscal_year_closings',
-      entityId: closingId,
-      action: 'OPENING_BALANCE_NEW_YEAR',
-      newData: {
-        opening_date: preview.openingNextYearDate,
-        from_fiscal_year: fiscalYear,
-        to_fiscal_year: fiscalYear + 1,
-        opening_cash_balance: effectivePostShuCashBalance,
-        opening_loan_receivable: preview.closingLoanReceivable,
-        opening_store_receivable: effectivePostStoreReceivable,
-        opening_member_savings: effectivePostShuMemberSavings,
-        opening_shu_amount: 0,
-        payout_method: savedSettings.payout_method,
-        ...(isOffsetEnabled ? { shu_store_credit_offset: totalBonOffset } : {}),
-      },
-      notes: `Pembukaan Saldo Awal Tahun Buku ${fiscalYear + 1} per 1 Januari ${fiscalYear + 1} hasil Tutup Buku ${fiscalYear}`,
-    });
-    openingMarkerLogged = auditRes.written;
-  } catch {
-    openingMarkerLogged = false;
-  }
+  const openingMarkerLogged = false;
 
   const savedRow = await db
     .prepare('SELECT * FROM fiscal_year_closings WHERE id = ? LIMIT 1')
@@ -2480,32 +2429,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       if (adjustmentTarget === 'MEMBER_SAVINGS') {
         await safeRecalculateDashboardMetrics(env.DB);
       }
-
-      await writeAuditLog(env.DB, {
-        userId: data.user.id,
-        userEmail: data.user.email,
-        performerName: data.user.full_name,
-        tableName: 'prior_year_adjustments',
-        recordId: adjId,
-        entityName: 'prior_year_adjustments',
-        entityId: adjId,
-        action: 'PRIOR_YEAR_ADJUSTMENT',
-        newData: {
-          closed_fiscal_year: closedFiscalYear,
-          effective_year: effectiveYear,
-          effective_date: effectiveDate,
-          adjustment_target: adjustmentTarget,
-          direction,
-          amount: cleanAmount,
-          member_id: adjustmentTarget === 'MEMBER_SAVINGS' ? memberId : null,
-          deposit_type_code: resolvedDepositCode,
-          reference_no: cleanRef,
-          reason: cleanReason,
-          cash_flow_id: cashFlowId,
-          deposit_transaction_id: depositTransactionId,
-        },
-        notes: `Jurnal Penyesuaian Awal Tahun ${effectiveYear} (Pasca-RAT ${closedFiscalYear}) [${cleanRef}]: ${cleanReason}`,
-      }).catch(() => undefined);
 
       const inserted = await env.DB.prepare(
         `SELECT pya.*, a.nrp AS member_nrp, a.nama AS member_nama
