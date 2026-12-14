@@ -30,6 +30,8 @@ interface MemberLookupRow {
   nama: string;
   satker: string | null;
   tanggal_lahir: string | null;
+  status: string | null;
+  membership_status: string | null;
 }
 
 function isValidYmd(value: unknown): value is string {
@@ -313,13 +315,31 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   const memberRow = await env.DB.prepare(
-    'SELECT id, nrp, nama, satker, tanggal_lahir FROM anggota WHERE id = ? LIMIT 1'
+    'SELECT id, nrp, nama, satker, tanggal_lahir, status, membership_status FROM anggota WHERE id = ? LIMIT 1'
   )
     .bind(memberId)
     .first<MemberLookupRow>();
 
   if (!memberRow) {
     return jsonResponse({ error: 'Data anggota tidak ditemukan.' }, 404);
+  }
+
+  const memberMembershipStatus = String(memberRow.membership_status || 'ACTIVE')
+    .trim()
+    .toUpperCase();
+  const memberLegacyStatus = String(memberRow.status || 'aktif')
+    .trim()
+    .toLowerCase();
+  if (memberMembershipStatus !== 'ACTIVE' || memberLegacyStatus !== 'aktif') {
+    const effectiveStatus =
+      memberMembershipStatus !== 'ACTIVE' ? memberMembershipStatus : memberLegacyStatus;
+    return jsonResponse(
+      {
+        error: `Anggota berstatus ${effectiveStatus} tidak diizinkan menambah piutang baru.`,
+        code: 'MEMBER_NOT_ACTIVE',
+      },
+      403
+    );
   }
 
   const explicitRef =

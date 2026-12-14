@@ -337,6 +337,26 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (!member) {
       return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
     }
+
+    if (paidDeposit > 0 || paidCredit > 0) {
+      const memberMembershipStatus = String(member.membership_status || 'ACTIVE')
+        .trim()
+        .toUpperCase();
+      const memberLegacyStatus = String(member.status || 'aktif')
+        .trim()
+        .toLowerCase();
+      if (memberMembershipStatus !== 'ACTIVE' || memberLegacyStatus !== 'aktif') {
+        const effectiveStatus =
+          memberMembershipStatus !== 'ACTIVE' ? memberMembershipStatus : memberLegacyStatus;
+        return jsonResponse(
+          {
+            error: `Anggota berstatus ${effectiveStatus} tidak diizinkan menggunakan Simpanan Belanja atau Bon Toko di POS. Gunakan pembayaran tunai.`,
+            code: 'MEMBER_NOT_ACTIVE',
+          },
+          403
+        );
+      }
+    }
   }
 
   // 3. Pre-validate Simpanan Belanja balance if paidDeposit > 0 (Engine 2)
