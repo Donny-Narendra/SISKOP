@@ -1,6 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
 
-export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
+export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
 
 export interface MemberActiveLoanTypeBreakdown {
   typeId?: string | null;
@@ -37,6 +37,7 @@ export interface MonthlyMemberSummaryRow {
   newLoan: number;
   paidLoan: number;
   closingLoan: number;
+  closingSisaKliring?: number;
   activeLoanTypes?: MemberActiveLoanTypeBreakdown[];
   openingStoreCredit: number;
   newStoreCredit: number;
@@ -85,6 +86,7 @@ export interface MonthlyMemberSummaryRecord {
   new_loan: number;
   paid_loan: number;
   closing_loan: number;
+  closing_sisa_kliring?: number;
   active_loan_types?: MemberActiveLoanTypeBreakdown[];
   opening_store_credit: number;
   new_store_credit: number;
@@ -112,6 +114,7 @@ export interface MonthlyBalanceSheetSummary {
   totalAssets: number;
   totalSavingsBalance: number;
   unpaidSupplierDebt: number;
+  shuAccruedPayable: number;
   totalLiabilities: number;
   initialCapitalAndReserves: number;
   ytdNetShu: number;
@@ -135,10 +138,12 @@ export interface MonthlyClosingSnapshot {
   savingsLebaran: number;
   activeLoanCount: number;
   totalLoanReceivable: number;
+  totalSisaKliringReceivable?: number;
   totalStoreCreditReceivable: number;
   totalFailedDebitReceivable?: number;
   inventoryValuation: number;
   unpaidSupplierDebt?: number;
+  shuAccruedPayable?: number;
   totalAssets?: number;
   totalLiabilities?: number;
   initialCapitalAndReserves?: number;
@@ -186,6 +191,7 @@ export interface MonthlyClosingRecord {
   total_failed_debit_receivable?: number;
   inventory_valuation: number;
   unpaid_supplier_debt?: number;
+  shu_accrued_payable?: number;
   total_assets?: number;
   total_liabilities?: number;
   initial_capital_and_reserves?: number;
@@ -226,6 +232,7 @@ export function computeMonthlyBalanceSheet(
     | 'inventoryValuation'
     | 'totalSavingsBalance'
     | 'unpaidSupplierDebt'
+    | 'shuAccruedPayable'
     | 'ytdNetShu'
   >
 ): MonthlyBalanceSheetSummary {
@@ -246,7 +253,8 @@ export function computeMonthlyBalanceSheet(
 
   const totalSavingsBalance = Math.max(0, Math.round(Number(input.totalSavingsBalance) || 0));
   const unpaidSupplierDebt = Math.max(0, Math.round(Number(input.unpaidSupplierDebt) || 0));
-  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt;
+  const shuAccruedPayable = Math.max(0, Math.round(Number(input.shuAccruedPayable) || 0));
+  const totalLiabilities = totalSavingsBalance + unpaidSupplierDebt + shuAccruedPayable;
 
   const ytdNetShu = Math.round(Number(input.ytdNetShu) || 0);
   const initialCapitalAndReserves = totalAssets - totalLiabilities - ytdNetShu;
@@ -262,6 +270,7 @@ export function computeMonthlyBalanceSheet(
     totalAssets,
     totalSavingsBalance,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     totalLiabilities,
     initialCapitalAndReserves,
     ytdNetShu,
@@ -311,6 +320,7 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
   const totalFailedDebitReceivable = Number(row.total_failed_debit_receivable ?? 0);
   const inventoryValuation = Number(row.inventory_valuation ?? 0);
   const unpaidSupplierDebt = Number(row.unpaid_supplier_debt ?? 0);
+  const shuAccruedPayable = Number(row.shu_accrued_payable ?? 0);
   const ytdNetShu = Number(row.ytd_net_shu ?? 0);
 
   const fallbackBalance = computeMonthlyBalanceSheet({
@@ -321,6 +331,7 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     inventoryValuation,
     totalSavingsBalance,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     ytdNetShu,
   });
 
@@ -355,6 +366,7 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
     total_failed_debit_receivable: totalFailedDebitReceivable,
     inventory_valuation: inventoryValuation,
     unpaid_supplier_debt: fallbackBalance.unpaidSupplierDebt,
+    shu_accrued_payable: fallbackBalance.shuAccruedPayable,
     total_assets: hasStoredBalance ? Number(row.total_assets) : fallbackBalance.totalAssets,
     total_liabilities:
       hasStoredBalance && row.total_liabilities !== undefined && row.total_liabilities !== null
@@ -393,8 +405,57 @@ function mapMonthlyClosingRow(row: any): MonthlyClosingRecord {
   };
 }
 
-function normalizeMemberSummaryStatus(raw: unknown): MonthlyMemberSummaryStatus {
-  return String(raw || '').toUpperCase() === 'RESIGNED' ? 'RESIGNED' : 'ACTIVE';
+export function normalizeMemberSummaryStatus(raw: unknown): MonthlyMemberSummaryStatus {
+  const upper = String(raw || '').trim().toUpperCase();
+  if (upper === 'RESIGNED_DEBT') return 'RESIGNED_DEBT';
+  if (upper === 'RESIGNED') return 'RESIGNED';
+  return 'ACTIVE';
+}
+
+export function formatMonthlyMemberStatusLabel(
+  rawStatus: MonthlyMemberSummaryStatus | string,
+  variant: 'ui' | 'pdf' = 'ui'
+): string {
+  const normalized = normalizeMemberSummaryStatus(rawStatus);
+  if (normalized === 'RESIGNED_DEBT') return 'Keluar — Sisa Kliring';
+  if (normalized === 'RESIGNED') return variant === 'pdf' ? 'Keluar' : 'Keluar (Kliring)';
+  return 'Aktif';
+}
+
+export function resolveEffectiveClosingLoan(
+  row: Pick<MonthlyMemberSummaryRow, 'closingLoan' | 'closingSisaKliring'>
+): number {
+  const closingLoan = Math.max(0, Math.round(Number(row.closingLoan) || 0));
+  if (closingLoan > 0) return closingLoan;
+  return Math.max(0, Math.round(Number(row.closingSisaKliring) || 0));
+}
+
+export function resolveDisplayLoanTypes(
+  row: Pick<MonthlyMemberSummaryRow, 'closingLoan' | 'closingSisaKliring' | 'activeLoanTypes'>
+): MemberActiveLoanTypeBreakdown[] {
+  const effectiveLoan = resolveEffectiveClosingLoan(row);
+  if (effectiveLoan <= 0) return [];
+  const sisaKliring = Math.max(0, Math.round(Number(row.closingSisaKliring) || 0));
+  const rawTypes = Array.isArray(row.activeLoanTypes) ? row.activeLoanTypes : [];
+  const normalized = rawTypes.map((lt) =>
+    lt.typeCode === 'SISA_KLIRING'
+      ? { ...lt, typeName: 'Sisa Kliring' }
+      : lt
+  );
+  const hasKliring = normalized.some(
+    (lt) =>
+      lt.typeCode === 'SISA_KLIRING' ||
+      String(lt.typeName || '').toLowerCase().includes('sisa kliring')
+  );
+  if (sisaKliring > 0 && !hasKliring) {
+    normalized.push({
+      typeId: null,
+      typeCode: 'SISA_KLIRING',
+      typeName: 'Sisa Kliring',
+      remaining: sisaKliring,
+    });
+  }
+  return normalized;
 }
 
 /**
@@ -407,9 +468,11 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
   const closingLebaran = Number(row.closing_lebaran ?? 0);
   const fallbackTotal = closingPokok + closingWajib + closingBelanja + closingLebaran;
   const closingLoan = Number(row.closing_loan ?? 0);
+  const closingSisaKliring = Math.max(0, Number(row.closing_sisa_kliring ?? 0));
   const closingStoreCredit = Number(row.closing_store_credit ?? 0);
   const closingFailedDebit = Number(row.closing_failed_debit ?? 0);
-  const fallbackReceivablesTotal = closingLoan + closingStoreCredit + closingFailedDebit;
+  const effectiveLoan = closingLoan > 0 ? closingLoan : closingSisaKliring;
+  const fallbackReceivablesTotal = effectiveLoan + closingStoreCredit + closingFailedDebit;
 
   return {
     id: String(row.id || ''),
@@ -446,6 +509,7 @@ export function mapMonthlyMemberSummaryRow(row: any): MonthlyMemberSummaryRecord
     new_loan: Number(row.new_loan ?? 0),
     paid_loan: Number(row.paid_loan ?? 0),
     closing_loan: closingLoan,
+    closing_sisa_kliring: closingSisaKliring,
     ...(Array.isArray(row.active_loan_types) ? { active_loan_types: row.active_loan_types } : {}),
     opening_store_credit: Number(row.opening_store_credit ?? 0),
     new_store_credit: Number(row.new_store_credit ?? 0),
@@ -475,8 +539,23 @@ export function toMonthlyMemberSummaryRow(
   rec: MonthlyMemberSummaryRecord
 ): MonthlyMemberSummaryRow {
   const closingLoan = Number(rec.closing_loan ?? 0);
+  const closingSisaKliring = Math.max(0, Number(rec.closing_sisa_kliring ?? 0));
   const closingStoreCredit = Number(rec.closing_store_credit ?? 0);
   const closingFailedDebit = Number(rec.closing_failed_debit ?? 0);
+  const effectiveLoan = closingLoan > 0 ? closingLoan : closingSisaKliring;
+  const derivedActiveLoanTypes =
+    rec.active_loan_types !== undefined
+      ? rec.active_loan_types
+      : closingSisaKliring > 0
+        ? [
+            {
+              typeId: null,
+              typeCode: 'SISA_KLIRING',
+              typeName: 'Sisa Kliring Anggota Keluar',
+              remaining: closingSisaKliring,
+            },
+          ]
+        : undefined;
   return {
     memberId: rec.member_id,
     memberNrp: rec.member_nrp,
@@ -505,7 +584,8 @@ export function toMonthlyMemberSummaryRow(
     newLoan: Number(rec.new_loan ?? 0),
     paidLoan: Number(rec.paid_loan ?? 0),
     closingLoan,
-    ...(rec.active_loan_types !== undefined ? { activeLoanTypes: rec.active_loan_types } : {}),
+    closingSisaKliring,
+    ...(derivedActiveLoanTypes !== undefined ? { activeLoanTypes: derivedActiveLoanTypes } : {}),
     openingStoreCredit: Number(rec.opening_store_credit ?? 0),
     newStoreCredit: Number(rec.new_store_credit ?? 0),
     paidStoreCredit: Number(rec.paid_store_credit ?? 0),
@@ -515,7 +595,7 @@ export function toMonthlyMemberSummaryRow(
     paidFailedDebit: Number(rec.paid_failed_debit ?? 0),
     closingFailedDebit,
     closingTotalReceivables: Number(
-      rec.closing_total_receivables ?? closingLoan + closingStoreCredit + closingFailedDebit
+      rec.closing_total_receivables ?? effectiveLoan + closingStoreCredit + closingFailedDebit
     ),
     monthlyShopping: Number(rec.monthly_shopping ?? 0),
     ytdShopping: Number(rec.ytd_shopping ?? 0),
@@ -543,7 +623,14 @@ export function buildSnapshotFromClosingRecord(
   const totalFailedDebitReceivable = Number(rec.total_failed_debit_receivable ?? 0);
   const inventoryValuation = Number(rec.inventory_valuation ?? 0);
   const unpaidSupplierDebt = Number(rec.unpaid_supplier_debt ?? 0);
+  const shuAccruedPayable = Number(rec.shu_accrued_payable ?? 0);
   const ytdNetShu = Number(rec.ytd_net_shu ?? 0);
+  const totalSisaKliringReceivable = Array.isArray(memberSummaries)
+    ? memberSummaries.reduce(
+        (acc, m) => acc + Math.max(0, Math.round(Number(m.closingSisaKliring) || 0)),
+        0
+      )
+    : 0;
 
   const balance = computeMonthlyBalanceSheet({
     closingCashBalance,
@@ -553,6 +640,7 @@ export function buildSnapshotFromClosingRecord(
     inventoryValuation,
     totalSavingsBalance,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     ytdNetShu,
   });
 
@@ -571,10 +659,12 @@ export function buildSnapshotFromClosingRecord(
     savingsLebaran: Number(rec.savings_lebaran ?? 0),
     activeLoanCount: Number(rec.active_loan_count ?? 0),
     totalLoanReceivable,
+    totalSisaKliringReceivable,
     totalStoreCreditReceivable,
     totalFailedDebitReceivable,
     inventoryValuation,
     unpaidSupplierDebt: balance.unpaidSupplierDebt,
+    shuAccruedPayable: balance.shuAccruedPayable,
     totalAssets: balance.totalAssets,
     totalLiabilities: balance.totalLiabilities,
     initialCapitalAndReserves: balance.initialCapitalAndReserves,

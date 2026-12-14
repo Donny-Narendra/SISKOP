@@ -3,11 +3,14 @@ import {
   buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
   computeMonthlyBalanceSheet,
+  formatMonthlyMemberStatusLabel,
   getMonthNameId,
   getMonthlyClosingsByYear,
   getMonthlyMemberSummaries,
   isOpeningCashFlowCategory,
   mapMonthlyMemberSummaryRow,
+  normalizeMemberSummaryStatus,
+  resolveDisplayLoanTypes,
   saveMonthlyClosing,
   toMonthlyMemberSummaryRow,
   type MonthlyClosingRecord,
@@ -196,6 +199,102 @@ describe('monthlyClosingService — Pure Balance Sheet & Mapping Helpers', () =>
     expect(isOpeningCashFlowCategory('saldo_awal_kas')).toBe(true);
     expect(isOpeningCashFlowCategory('SETORAN_ANGGOTA')).toBe(false);
     expect(isOpeningCashFlowCategory(null)).toBe(false);
+  });
+
+  it('preserves RESIGNED_DEBT status, closingSisaKliring, and shuAccruedPayable across mappers and balance sheet', () => {
+    expect(normalizeMemberSummaryStatus('RESIGNED_DEBT')).toBe('RESIGNED_DEBT');
+    expect(normalizeMemberSummaryStatus('resigned')).toBe('RESIGNED');
+    expect(normalizeMemberSummaryStatus('ACTIVE')).toBe('ACTIVE');
+
+    expect(formatMonthlyMemberStatusLabel('RESIGNED_DEBT')).toBe('Keluar — Sisa Kliring');
+    expect(formatMonthlyMemberStatusLabel('RESIGNED', 'ui')).toBe('Keluar (Kliring)');
+    expect(formatMonthlyMemberStatusLabel('RESIGNED', 'pdf')).toBe('Keluar');
+
+    const debtRowRec = mapMonthlyMemberSummaryRow({
+      id: 'mms-debt-1',
+      fiscal_year: 2026,
+      period_month: 11,
+      member_id: 'm-debt-1',
+      member_nrp: '00099901',
+      member_name: 'Eks Anggota Hutang',
+      member_status: 'RESIGNED_DEBT',
+      closing_loan: 750_000,
+      closing_sisa_kliring: 750_000,
+    });
+    expect(debtRowRec.member_status).toBe('RESIGNED_DEBT');
+    expect(debtRowRec.closing_sisa_kliring).toBe(750_000);
+    expect(debtRowRec.closing_total_receivables).toBe(750_000);
+
+    const domainDebtRow = toMonthlyMemberSummaryRow(debtRowRec);
+    expect(domainDebtRow.memberStatus).toBe('RESIGNED_DEBT');
+    expect(domainDebtRow.closingSisaKliring).toBe(750_000);
+    expect(resolveDisplayLoanTypes(domainDebtRow)).toEqual([
+      {
+        typeId: null,
+        typeCode: 'SISA_KLIRING',
+        typeName: 'Sisa Kliring',
+        remaining: 750_000,
+      },
+    ]);
+
+    const balanceWithShuPayable = computeMonthlyBalanceSheet({
+      closingCashBalance: 10_000_000,
+      totalLoanReceivable: 750_000,
+      totalStoreCreditReceivable: 0,
+      totalFailedDebitReceivable: 0,
+      inventoryValuation: 2_000_000,
+      totalSavingsBalance: 5_000_000,
+      unpaidSupplierDebt: 250_000,
+      shuAccruedPayable: 400_000,
+      ytdNetShu: 1_100_000,
+    });
+    expect(balanceWithShuPayable.shuAccruedPayable).toBe(400_000);
+    expect(balanceWithShuPayable.totalLiabilities).toBe(5_650_000);
+    expect(balanceWithShuPayable.totalAssets).toBe(12_750_000);
+    expect(balanceWithShuPayable.totalPassiva).toBe(12_750_000);
+    expect(balanceWithShuPayable.isBalanced).toBe(true);
+
+    const archivedSnap = buildSnapshotFromClosingRecord(
+      {
+        id: 'mc-2026-11',
+        fiscal_year: 2026,
+        period_month: 11,
+        cutoff_date: '2026-11-30',
+        opening_cash_balance: 8_000_000,
+        monthly_cash_in: 3_000_000,
+        monthly_cash_out: 1_000_000,
+        closing_cash_balance: 10_000_000,
+        total_savings_balance: 5_000_000,
+        savings_pokok: 1_000_000,
+        savings_wajib: 2_500_000,
+        savings_belanja: 1_000_000,
+        savings_lebaran: 500_000,
+        active_loan_count: 1,
+        total_loan_receivable: 750_000,
+        total_store_credit_receivable: 0,
+        inventory_valuation: 2_000_000,
+        unpaid_supplier_debt: 250_000,
+        shu_accrued_payable: 400_000,
+        monthly_revenue: 0,
+        monthly_cogs: 0,
+        monthly_financing_margin: 0,
+        monthly_opex: 0,
+        monthly_net_shu: 0,
+        ytd_net_shu: 1_100_000,
+        minutes_number: null,
+        meeting_date: null,
+        attendees: null,
+        evaluation_notes: null,
+        approved_by: null,
+        approved_at: '2026-11-30T00:00:00Z',
+        updated_at: '2026-11-30T00:00:00Z',
+      },
+      [domainDebtRow]
+    );
+    expect(archivedSnap.shuAccruedPayable).toBe(400_000);
+    expect(archivedSnap.totalSisaKliringReceivable).toBe(750_000);
+    expect(archivedSnap.totalLiabilities).toBe(5_650_000);
+    expect(archivedSnap.totalPassiva).toBe(archivedSnap.totalAssets);
   });
 });
 
