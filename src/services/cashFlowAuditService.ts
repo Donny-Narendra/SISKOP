@@ -47,6 +47,13 @@ import {
   extractTopupCompensationLoanNumbers,
   extractTopupDisbursementDetails,
 } from '../utils/journalAccountMapper';
+import {
+  normalizeFlexibleCreditStatus,
+  normalizeFlexibleCreditType,
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+  type FlexibleCreditType,
+} from '../shared/engines/flexibleCreditEngine';
 
 export interface CashFlowAuditInput {
   id: string;
@@ -552,6 +559,7 @@ type AuditDatasetTable =
   | 'loan_repayments'
   | 'failed_debits'
   | 'failed_debit_transactions'
+  | 'flexible_credits'
   | 'sales'
   | 'sale_items'
   | 'products'
@@ -580,6 +588,7 @@ interface AuditDatasetPayload {
   loan_installments?: any[];
   failed_debits?: any[];
   failed_debit_transactions?: any[];
+  flexible_credits?: any[];
   sales?: any[];
   sale_items?: any[];
   products?: any[];
@@ -1417,6 +1426,88 @@ const FULL_MONTH_NAMES_ID = [
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES = [
+  'PENCAIRAN_BAYAR_SENDIRI',
+  'ANGSURAN_BAYAR_SENDIRI',
+  'TALANGAN_GAGAL_DEBET',
+  'PELUNASAN_GAGAL_DEBET',
+  'Pelunasan Bon Toko',
+  'PELUNASAN_SISA_KLIRING',
+  'FLEXIBLE_CREDIT_DISBURSEMENT',
+  'FLEXIBLE_CREDIT_REPAYMENT',
+] as const;
+
+const FLEXIBLE_CREDIT_DISBURSEMENT_CATEGORY_KEYS = new Set([
+  'PENCAIRAN_BAYAR_SENDIRI',
+  'TALANGAN_GAGAL_DEBET',
+  'FLEXIBLE_CREDIT_DISBURSEMENT',
+]);
+
+const FLEXIBLE_CREDIT_REPAYMENT_CATEGORY_KEYS = new Set([
+  'ANGSURAN_BAYAR_SENDIRI',
+  'PELUNASAN_GAGAL_DEBET',
+  'PELUNASAN_BON_TOKO',
+  'PELUNASAN_SISA_KLIRING',
+  'FLEXIBLE_CREDIT_REPAYMENT',
+]);
+
+export function normalizeCashFlowCategoryKey(category?: string | null): string {
+  return String(category || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+export function isFlexibleCreditCategory(category?: string | null): boolean {
+  const key = normalizeCashFlowCategoryKey(category);
+  return (
+    FLEXIBLE_CREDIT_DISBURSEMENT_CATEGORY_KEYS.has(key) ||
+    FLEXIBLE_CREDIT_REPAYMENT_CATEGORY_KEYS.has(key)
+  );
+}
+
+export function isFlexibleCreditDisbursementCategory(
+  category?: string | null
+): boolean {
+  return FLEXIBLE_CREDIT_DISBURSEMENT_CATEGORY_KEYS.has(
+    normalizeCashFlowCategoryKey(category)
+  );
+}
+
+export function isFlexibleCreditRepaymentCategory(
+  category?: string | null
+): boolean {
+  return FLEXIBLE_CREDIT_REPAYMENT_CATEGORY_KEYS.has(
+    normalizeCashFlowCategoryKey(category)
+  );
+}
+
+function resolveFlexibleCreditTypeHintFromCategory(
+  category?: string | null
+): FlexibleCreditType | null {
+  const key = normalizeCashFlowCategoryKey(category);
+  if (key === 'TALANGAN_GAGAL_DEBET' || key === 'PELUNASAN_GAGAL_DEBET') {
+    return 'DANA_TALANGAN';
+  }
+  if (key === 'PELUNASAN_BON_TOKO') {
+    return 'BON_TOKO';
+  }
+  if (key === 'PENCAIRAN_BAYAR_SENDIRI' || key === 'ANGSURAN_BAYAR_SENDIRI') {
+    return 'BAYAR_SENDIRI';
+  }
+  if (key === 'PELUNASAN_SISA_KLIRING') {
+    return 'SISA_KLIRING';
+  }
+  return null;
+}
+
+const FLEXIBLE_CREDIT_CATEGORY_DISPLAY_NAMES: Record<FlexibleCreditType, string> = {
+  BON_TOKO: 'Bon Toko POS',
+  DANA_TALANGAN: 'Gagal Debet (Dana Talangan)',
+  BAYAR_SENDIRI: 'Pinjaman Bayar Sendiri (Piutang Bergulir)',
+  SISA_KLIRING: 'Sisa Kliring Anggota',
+};
+
 export function isMemberDepositBatchCategory(category?: string | null): boolean {
   const normalized = String(category || '')
     .trim()
@@ -1484,6 +1575,7 @@ export function isLoanDisbursementCategory(category?: string | null): boolean {
 export function isLoanRelatedCategory(category?: string | null): boolean {
   if (!category) return false;
   if (
+    isFlexibleCreditCategory(category) ||
     isMemberClearanceCategory(category) ||
     isCancellationReversalCategory(category) ||
     isSavingsDepositCategory(category) ||
@@ -2147,16 +2239,408 @@ async function resolveCashFlowReferenceBreakdown(
     return fetchAuditDataset(tables, 'raw_audit_dataset');
   };
 
+  const fetchFlexibleCreditByIdSafe = async (creditId: string): Promise<any | null> => {
+    const cleanId = String(creditId || '').trim();
+    if (!cleanId) return null;
+    try {
+      const res = await apiFetch<{ credit?: any; flexible_credit?: any }>(
+        `/api/flexible-credits/${encodeURIComponent(cleanId)}`,
+        { method: 'GET' }
+      );
+      return res?.credit ?? res?.flexible_credit ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const matchFlexibleCreditInList = (
+    flexibleCredits: any[],
+    members: any[],
+    expectedType: FlexibleCreditType | null
+  ): any | null => {
+    if (!Array.isArray(flexibleCredits) || flexibleCredits.length === 0) return null;
+    const pool = expectedType
+      ? flexibleCredits.filter(
+          (fc: any) =>
+            normalizeFlexibleCreditType(
+              typeof fc?.credit_type === 'string' ? fc.credit_type : null
+            ) === expectedType
+        )
+      : flexibleCredits;
+    const searchPool = pool.length > 0 ? pool : flexibleCredits;
+    const refId = String(cashFlowRow.reference_id || '').trim();
+
+    if (refId) {
+      const byId = searchPool.find((fc: any) => String(fc?.id || '') === refId);
+      if (byId) return byId;
+
+      const byEntryRef = searchPool.find((fc: any) => {
+        const adds = Array.isArray(fc?.additions)
+          ? parseFlexibleCreditAdditionsJson(fc.additions)
+          : parseFlexibleCreditAdditionsJson(fc?.additions_json);
+        if (adds.some((a) => String(a.ref || '').trim() === refId)) {
+          return true;
+        }
+        const insts = Array.isArray(fc?.installments)
+          ? parseFlexibleCreditInstallmentsJson(fc.installments)
+          : parseFlexibleCreditInstallmentsJson(fc?.installments_json);
+        return insts.some((inst) => String(inst.ref || '').trim() === refId);
+      });
+      if (byEntryRef) return byEntryRef;
+    }
+
+    const descText = String(cashFlowRow.description || '');
+    const nrpMatch = descText.match(/(\d{5,})/);
+    if (nrpMatch?.[1]) {
+      const nrp = nrpMatch[1];
+      const memberRow = members.find(
+        (m: any) => String(m?.nrp || '').trim() === nrp
+      );
+      const memberFcs = searchPool.filter(
+        (fc: any) =>
+          (memberRow?.id && String(fc?.member_id || '') === String(memberRow.id)) ||
+          String(fc?.member_nrp || '').trim() === nrp
+      );
+      if (memberFcs.length > 0) {
+        const sorted = [...memberFcs].sort((a, b) => {
+          const ua = String(a?.updated_at || a?.created_at || a?.opened_date || '');
+          const ub = String(b?.updated_at || b?.created_at || b?.opened_date || '');
+          return ub.localeCompare(ua);
+        });
+        return sorted[0];
+      }
+    }
+
+    return null;
+  };
+
+  const resolveMemberForFlexibleCredit = (fc: any, members: any[]) => {
+    const matchedMember = fc?.member_id
+      ? members.find((m: any) => String(m?.id || '') === String(fc.member_id))
+      : null;
+    if (matchedMember?.id) {
+      return {
+        id: String(matchedMember.id),
+        nrp: String(matchedMember.nrp || fc?.member_nrp || '-'),
+        nama: String(matchedMember.nama || fc?.member_nama || '-'),
+        pangkat: matchedMember.pangkat ?? null,
+        tanggal_lahir: matchedMember.tanggal_lahir ?? fc?.member_tanggal_lahir ?? null,
+      };
+    }
+    if (fc?.member_nrp || fc?.member_nama) {
+      return {
+        id: String(fc?.member_id || ''),
+        nrp: String(fc.member_nrp || '-'),
+        nama: String(fc.member_nama || '-'),
+        pangkat: null,
+        tanggal_lahir: fc.member_tanggal_lahir ?? null,
+      };
+    }
+    return null;
+  };
+
+  const buildFailedDebitDetailFromFlexibleCredit = (
+    fc: any,
+    members: any[]
+  ): CashFlowReferenceBreakdown => {
+    const resolvedMember = resolveMemberForFlexibleCredit(fc, members);
+    const additions = Array.isArray(fc?.additions)
+      ? parseFlexibleCreditAdditionsJson(fc.additions)
+      : parseFlexibleCreditAdditionsJson(fc?.additions_json);
+    const installments = Array.isArray(fc?.installments)
+      ? parseFlexibleCreditInstallmentsJson(fc.installments)
+      : parseFlexibleCreditInstallmentsJson(fc?.installments_json);
+
+    type TimelineEvent = {
+      order: number;
+      date: string;
+      sortRank: number;
+      tx: FailedDebitDetailTransaction;
+    };
+    const rawEvents: TimelineEvent[] = [];
+    additions.forEach((add, idx) => {
+      rawEvents.push({
+        order: idx,
+        date: add.date,
+        sortRank: 0,
+        tx: {
+          id: `${fc.id}-add-${idx + 1}`,
+          failed_debit_id: String(fc.id),
+          member_id: String(fc.member_id || ''),
+          tx_type: idx === 0 ? 'disbursement' : 'topup',
+          amount: Math.round(Number(add.amount) || 0),
+          balance_after: 0,
+          payment_method: null,
+          receipt_number: add.ref ?? null,
+          tx_date: add.date,
+          transaction_date: add.date,
+          description:
+            add.notes ||
+            (add.ref ? `Talangan Gagal Debet [${add.ref}]` : 'Talangan Gagal Debet'),
+          created_at: add.date,
+        },
+      });
+    });
+    installments.forEach((inst, idx) => {
+      rawEvents.push({
+        order: idx,
+        date: inst.date,
+        sortRank: 1,
+        tx: {
+          id: `${fc.id}-inst-${inst.installment_number}`,
+          failed_debit_id: String(fc.id),
+          member_id: String(fc.member_id || ''),
+          tx_type: 'payment',
+          amount: Math.round(Number(inst.amount) || 0),
+          balance_after: Math.round(Number(inst.balance_after) || 0),
+          payment_method: inst.method ?? null,
+          receipt_number: inst.ref ?? null,
+          tx_date: inst.date,
+          transaction_date: inst.date,
+          description: inst.notes || `Angsuran ke-${inst.installment_number}`,
+          created_at: inst.date,
+        },
+      });
+    });
+
+    rawEvents.sort((a, b) => {
+      if (a.date !== b.date) return a.date.localeCompare(b.date);
+      if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+      return a.order - b.order;
+    });
+
+    let runningBalance = 0;
+    const transactions: FailedDebitDetailTransaction[] = rawEvents.map((ev) => {
+      if (ev.tx.tx_type === 'payment') {
+        runningBalance = Math.max(0, runningBalance - ev.tx.amount);
+        return {
+          ...ev.tx,
+          balance_after: ev.tx.balance_after || runningBalance,
+        };
+      }
+      runningBalance += ev.tx.amount;
+      return {
+        ...ev.tx,
+        balance_after: runningBalance,
+      };
+    });
+
+    const fcStatus = normalizeFlexibleCreditStatus(
+      typeof fc?.status === 'string' ? fc.status : null
+    );
+    return {
+      kind: 'FAILED_DEBIT_DETAIL',
+      journal,
+      failedDebitDetail: {
+        direction: journal.direction,
+        transactionAmount: journal.amount,
+        failedDebit: {
+          id: String(fc.id),
+          member_id: String(fc.member_id || ''),
+          total_principal: Math.round(Number(fc.total_principal_accumulated) || 0),
+          total_paid: Math.round(Number(fc.total_paid) || 0),
+          remaining_balance: Math.round(Number(fc.remaining_balance) || 0),
+          status: fcStatus === 'PAID' ? 'paid_off' : 'active',
+          notes: fc.due_date ? `Batas waktu: ${fc.due_date}` : null,
+          created_at: fc.created_at ?? fc.opened_date ?? null,
+          updated_at: fc.updated_at ?? fc.last_addition_date ?? null,
+        },
+        member: resolvedMember,
+        transactions,
+      },
+    };
+  };
+
+  const buildStoreCreditPaymentFromFlexibleCredit = (
+    fc: any,
+    members: any[]
+  ): CashFlowReferenceBreakdown => {
+    const resolvedMember = resolveMemberForFlexibleCredit(fc, members);
+    const installments = Array.isArray(fc?.installments)
+      ? parseFlexibleCreditInstallmentsJson(fc.installments)
+      : parseFlexibleCreditInstallmentsJson(fc?.installments_json);
+    const refId = String(cashFlowRow.reference_id || '').trim();
+    const matchedInst =
+      (refId
+        ? installments.find((inst) => String(inst.ref || '').trim() === refId)
+        : undefined) ??
+      installments.find((inst) => inst.amount === journal.amount) ??
+      installments[installments.length - 1];
+
+    const paidAmount = Math.round(Number(matchedInst?.amount ?? journal.amount));
+    const afterBalance = Math.max(
+      0,
+      Math.round(Number(matchedInst?.balance_after ?? fc.remaining_balance ?? 0))
+    );
+    const beforeBalance = afterBalance + paidAmount;
+    const inferredMethod = inferStoreCreditPaymentMethod(
+      matchedInst?.method || null,
+      `${matchedInst?.notes || ''} ${cashFlowRow.description || ''}`
+    );
+
+    return {
+      kind: 'store_credit_payment',
+      journal,
+      storeCreditPayment: {
+        paymentId: String(fc.id || cashFlowRow.reference_id || ''),
+        receiptNumber: String(
+          matchedInst?.ref ||
+            refId ||
+            `BON-${String(fc.id || '').slice(0, 8).toUpperCase()}`
+        ),
+        amount: paidAmount,
+        paymentDate: String(
+          matchedInst?.date || fc.updated_at || journal.createdAt
+        ),
+        paymentMethod: inferredMethod,
+        notes: matchedInst?.notes ?? (fc.due_date ? `Batas waktu: ${fc.due_date}` : null),
+        saleNumber: matchedInst?.ref ?? null,
+        beforeBalance,
+        afterBalance,
+        relatedSales: [],
+        member: resolvedMember
+          ? {
+              nrp: resolvedMember.nrp,
+              nama: resolvedMember.nama,
+              tanggal_lahir: resolvedMember.tanggal_lahir ?? null,
+            }
+          : null,
+      },
+    };
+  };
+
+  const buildFlexibleCreditLoanModalBreakdown = (
+    fc: any,
+    members: any[]
+  ): CashFlowReferenceBreakdown => {
+    const creditType = normalizeFlexibleCreditType(
+      typeof fc?.credit_type === 'string' ? fc.credit_type : null,
+      'BAYAR_SENDIRI'
+    );
+    if (creditType === 'DANA_TALANGAN') {
+      return buildFailedDebitDetailFromFlexibleCredit(fc, members);
+    }
+    if (creditType === 'BON_TOKO') {
+      return buildStoreCreditPaymentFromFlexibleCredit(fc, members);
+    }
+
+    const resolvedMember = resolveMemberForFlexibleCredit(fc, members);
+    const memberSummary = resolvedMember
+      ? {
+          nrp: resolvedMember.nrp,
+          nama: resolvedMember.nama,
+          tanggal_lahir: resolvedMember.tanggal_lahir ?? null,
+        }
+      : null;
+    const additions = Array.isArray(fc?.additions)
+      ? parseFlexibleCreditAdditionsJson(fc.additions)
+      : parseFlexibleCreditAdditionsJson(fc?.additions_json);
+    const installments = Array.isArray(fc?.installments)
+      ? parseFlexibleCreditInstallmentsJson(fc.installments)
+      : parseFlexibleCreditInstallmentsJson(fc?.installments_json);
+    const fcStatus = normalizeFlexibleCreditStatus(
+      typeof fc?.status === 'string' ? fc.status : null
+    );
+    const refId = String(cashFlowRow.reference_id || '').trim();
+    const creditTypeLabel =
+      FLEXIBLE_CREDIT_CATEGORY_DISPLAY_NAMES[creditType] ?? 'Piutang Bergulir Anggota';
+
+    const isDisbursement =
+      isFlexibleCreditDisbursementCategory(cashFlowRow.category) ||
+      journal.direction === 'out';
+
+    if (isDisbursement) {
+      const matchedAdd =
+        (refId
+          ? additions.find((a) => String(a.ref || '').trim() === refId)
+          : undefined) ??
+        additions.find((a) => a.amount === journal.amount) ??
+        additions[additions.length - 1];
+
+      return {
+        kind: 'loan_disbursement',
+        journal,
+        loanDisbursement: {
+          loanId: String(fc.id || refId || ''),
+          loanNumber: String(matchedAdd?.ref || fc.id || journal.refCode),
+          loanTypeName: creditTypeLabel,
+          amount: journal.amount,
+          principalAmount: Math.round(
+            Number(fc.total_principal_accumulated ?? journal.amount)
+          ),
+          tenor: Math.max(1, Number(fc.addition_count || additions.length || 1)),
+          status: fcStatus === 'PAID' ? 'paid' : 'active',
+          disbursedAt: String(
+            matchedAdd?.date || fc.opened_date || journal.createdAt
+          ),
+          description: String(matchedAdd?.notes || journal.description || '-'),
+          member: memberSummary,
+        },
+      };
+    }
+
+    const matchedInst =
+      (refId
+        ? installments.find((inst) => String(inst.ref || '').trim() === refId)
+        : undefined) ??
+      installments.find((inst) => inst.amount === journal.amount) ??
+      installments[installments.length - 1];
+
+    return {
+      kind: 'loan_installment',
+      journal,
+      loanInstallment: {
+        loanId: String(fc.id || ''),
+        scheduleId: null,
+        repaymentId: matchedInst?.ref ? String(matchedInst.ref) : String(fc.id || ''),
+        loanNumber: String(matchedInst?.ref || fc.id || journal.refCode),
+        loanTypeName: creditTypeLabel,
+        itemDescription: `Sisa Piutang: Rp ${Math.round(Number(fc.remaining_balance || 0)).toLocaleString('id-ID')}`,
+        isGoodsFinancing: false,
+        periodNumber:
+          matchedInst?.installment_number ??
+          (Number(fc.installment_count || 0) > 0 ? Number(fc.installment_count) : null),
+        tenor: null,
+        dueDate: fc.due_date ?? null,
+        amount: journal.amount,
+        principalPortion: journal.amount,
+        marginPortion: 0,
+        paymentMethod: matchedInst?.method ?? null,
+        receiptNumber: matchedInst?.ref ?? null,
+        createdAt: String(matchedInst?.date || journal.createdAt),
+        description: String(matchedInst?.notes || journal.description || '-'),
+        status: fcStatus === 'PAID' ? 'paid' : 'active',
+        member: memberSummary,
+        isTopupCompensation: false,
+        newLoanNumber: null,
+      },
+    };
+  };
+
   // ── Cabang 0: Gagal Debet (Dana Talangan & Pelunasan) ───────────────────────
   if (isFailedDebitCategory(cashFlowRow.category, cashFlowRow.description)) {
     const dataset = await getDataset([
+      'flexible_credits',
       'failed_debits',
       'failed_debit_transactions',
       'anggota',
     ]);
+    const allFlexibleCredits = dataset.flexible_credits || [];
     const allFailedDebits = dataset.failed_debits || [];
     const allMembers = dataset.anggota || [];
     const allFdTxs = dataset.failed_debit_transactions || [];
+
+    const matchedFlexibleCredit = matchFlexibleCreditInList(
+      allFlexibleCredits,
+      allMembers,
+      'DANA_TALANGAN'
+    );
+    if (matchedFlexibleCredit) {
+      return buildFailedDebitDetailFromFlexibleCredit(
+        matchedFlexibleCredit,
+        allMembers
+      );
+    }
 
     let failedDebitRecord: any | null = null;
     let resolvedMember: {
@@ -2278,6 +2762,44 @@ async function resolveCashFlowReferenceBreakdown(
           transactions,
         },
       };
+    }
+
+    if (!failedDebitRecord && !prefetchedDataset && cashFlowRow.reference_id) {
+      const directFc = await fetchFlexibleCreditByIdSafe(cashFlowRow.reference_id);
+      if (directFc?.id) {
+        return buildFailedDebitDetailFromFlexibleCredit(directFc, allMembers);
+      }
+    }
+
+    return { kind: 'journal_only', journal };
+  }
+
+  // ── Cabang 0B: Piutang Bergulir Mesin 3 (BAYAR_SENDIRI, SISA_KLIRING, dll.) ─
+  if (
+    isFlexibleCreditCategory(cashFlowRow.category) &&
+    !isStoreCreditRepaymentCategory(cashFlowRow.category)
+  ) {
+    const expectedType = resolveFlexibleCreditTypeHintFromCategory(
+      cashFlowRow.category
+    );
+    if (cashFlowRow.reference_id && !prefetchedDataset) {
+      const directFc = await fetchFlexibleCreditByIdSafe(cashFlowRow.reference_id);
+      if (directFc?.id) {
+        return buildFlexibleCreditLoanModalBreakdown(directFc, []);
+      }
+    }
+
+    const dataset = await getDataset(['flexible_credits', 'anggota']);
+    const matchedFc = matchFlexibleCreditInList(
+      dataset.flexible_credits || [],
+      dataset.anggota || [],
+      expectedType
+    );
+    if (matchedFc?.id) {
+      return buildFlexibleCreditLoanModalBreakdown(
+        matchedFc,
+        dataset.anggota || []
+      );
     }
 
     return { kind: 'journal_only', journal };
@@ -2549,14 +3071,36 @@ async function resolveCashFlowReferenceBreakdown(
     (catUpper === 'PELUNASAN_BON_TOKO' || catUpper === 'PELUNASAN BON TOKO') &&
     cashFlowRow.reference_id
   ) {
-    const dataset = await getDataset(['store_credit_payments', 'sales', 'anggota']);
+    const dataset = await getDataset([
+      'flexible_credits',
+      'store_credit_payments',
+      'sales',
+      'anggota',
+    ]);
+    const allFlexibleCredits = dataset.flexible_credits || [];
     const allPayments = dataset.store_credit_payments || [];
     const allSales = dataset.sales || [];
     const allMembers = dataset.anggota || [];
 
+    const matchedBonFc = matchFlexibleCreditInList(
+      allFlexibleCredits,
+      allMembers,
+      'BON_TOKO'
+    );
+    if (matchedBonFc) {
+      return buildStoreCreditPaymentFromFlexibleCredit(matchedBonFc, allMembers);
+    }
+
     const payment = allPayments.find(
       (p: any) => String(p?.id || '') === String(cashFlowRow.reference_id)
     );
+
+    if (!payment && !prefetchedDataset) {
+      const directFc = await fetchFlexibleCreditByIdSafe(cashFlowRow.reference_id);
+      if (directFc?.id) {
+        return buildStoreCreditPaymentFromFlexibleCredit(directFc, allMembers);
+      }
+    }
 
     if (payment) {
       let saleNumber: string | null = null;

@@ -35,6 +35,11 @@ import {
   buildSavingsRateResolver,
   normalizeDepositTypeCode,
 } from './savingsRateService';
+import {
+  getSyncedActiveFlexibleCredits,
+  type FlexibleCreditRecord,
+  type FlexibleCreditType,
+} from './flexibleCreditService';
 
 export type ReconciliationResult = {
   nomor_referensi?: string;
@@ -844,8 +849,7 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     memberLebaranRates,
     periodDepositTxs,
     syncedActiveLoansResult,
-    storeCreditRes,
-    activeFailedDebits,
+    flexibleCreditsSync,
   ] = await Promise.all([
     getDepositTypes().catch(() => [] as any[]),
     getSyncedMemberDeposits().catch(() => [] as any[]),
@@ -880,14 +884,26 @@ export async function exportPayrollBillingBySatkerExcel(params: {
       }
       return [];
     })(),
-    apiFetch<{ plans?: any[]; schedules?: any[] }>(
-      '/api/store-credit?plan_status=active',
-      { method: 'GET' }
-    ).catch(() => ({ plans: [], schedules: [] })),
-    apiFetch<{ records?: any[] }>('/api/failed-debits?status=active', { method: 'GET' })
-      .then((r) => (Array.isArray(r?.records) ? r.records : []))
-      .catch(() => []),
+    getSyncedActiveFlexibleCredits()
+      .then((credits) => ({ ok: true as const, credits }))
+      .catch(() => ({ ok: false as const, credits: [] as FlexibleCreditRecord[] })),
   ]);
+
+  let storeCreditRes: { plans?: any[]; schedules?: any[] } = { plans: [], schedules: [] };
+  let activeFailedDebits: any[] = [];
+  if (flexibleCreditsSync.credits.length === 0) {
+    const [fallbackScRes, fallbackFdRes] = await Promise.all([
+      apiFetch<{ plans?: any[]; schedules?: any[] }>(
+        '/api/store-credit?plan_status=active',
+        { method: 'GET' }
+      ).catch(() => ({ plans: [], schedules: [] })),
+      apiFetch<{ records?: any[] }>('/api/failed-debits?status=active', { method: 'GET' })
+        .then((r) => (Array.isArray(r?.records) ? r.records : []))
+        .catch(() => []),
+    ]);
+    storeCreditRes = fallbackScRes;
+    activeFailedDebits = fallbackFdRes;
+  }
 
   const hasEngine1SyncedLoans =
     Array.isArray(syncedActiveLoansResult) &&
@@ -1059,32 +1075,62 @@ export async function exportPayrollBillingBySatkerExcel(params: {
     }
   }
 
-  // 3. Store credit (Bon Toko) due for (year, month)
+  // 3 & 4. Store credit (BON_TOKO) & Failed debit (DANA_TALANGAN) from Mesin 3 flexible_credits
+  // Mesin 3 tidak memiliki jadwal tenor bulanan -> tagihan menggunakan remaining_balance siklus ACTIVE
   const bonDueByMember = new Map<string, number>();
-  const bonScheduleMembers = new Set<string>();
-  for (const sc of unpaidStoreCreditSchedules) {
-    if (!sc.member_id) continue;
-    bonScheduleMembers.add(sc.member_id);
-    const rem = Math.max(0, Number(sc.target_amount || 0) - Number(sc.paid_amount || 0));
-    if (rem > 0) {
-      bonDueByMember.set(sc.member_id, (bonDueByMember.get(sc.member_id) || 0) + rem);
-    }
-  }
-  for (const plan of activeStoreCreditPlans) {
-    if (!plan.member_id || bonScheduleMembers.has(plan.member_id)) continue;
-    const inst = Number(plan.monthly_installment || 0);
-    if (inst > 0) {
-      bonDueByMember.set(plan.member_id, (bonDueByMember.get(plan.member_id) || 0) + inst);
-    }
-  }
-
-  // 4. Failed debit arrears (Tunggakan Gagal Debet)
   const failedDebitByMember = new Map<string, number>();
-  for (const fd of activeFailedDebits) {
-    if (!fd.member_id) continue;
-    const rem = Number(fd.remaining_balance || 0);
-    if (rem > 0) {
-      failedDebitByMember.set(fd.member_id, (failedDebitByMember.get(fd.member_id) || 0) + rem);
+
+  if (flexibleCreditsSync.credits.length > 0) {
+    for (const fc of flexibleCreditsSync.credits) {
+      if (!fc || fc.status !== 'ACTIVE' || !fc.member_id) continue;
+      const rem = Math.max(0, Math.round(Number(fc.remaining_balance || 0)));
+      if (rem <= 0) continue;
+      if (fc.credit_type === 'BON_TOKO') {
+        bonDueByMember.set(fc.member_id, (bonDueByMember.get(fc.member_id) || 0) + rem);
+      } else if (fc.credit_type === 'DANA_TALANGAN') {
+        failedDebitByMember.set(
+          fc.member_id,
+          (failedDebitByMember.get(fc.member_id) || 0) + rem
+        );
+      }
+    }
+  } else {
+    const bonScheduleMembers = new Set<string>();
+    for (const sc of unpaidStoreCreditSchedules) {
+      if (!sc.member_id) continue;
+      bonScheduleMembers.add(sc.member_id);
+      const rem = Math.max(0, Number(sc.target_amount || 0) - Number(sc.paid_amount || 0));
+      if (rem > 0) {
+        bonDueByMember.set(sc.member_id, (bonDueByMember.get(sc.member_id) || 0) + rem);
+      }
+    }
+    for (const plan of activeStoreCreditPlans) {
+      if (!plan.member_id || bonScheduleMembers.has(plan.member_id)) continue;
+      const amt = Math.max(
+        0,
+        Math.round(
+          Number(
+            plan.remaining_balance ??
+              plan.remaining_amount ??
+              plan.monthly_installment ??
+              0
+          )
+        )
+      );
+      if (amt > 0) {
+        bonDueByMember.set(plan.member_id, (bonDueByMember.get(plan.member_id) || 0) + amt);
+      }
+    }
+
+    for (const fd of activeFailedDebits) {
+      if (!fd.member_id) continue;
+      const rem = Math.max(0, Math.round(Number(fd.remaining_balance || 0)));
+      if (rem > 0) {
+        failedDebitByMember.set(
+          fd.member_id,
+          (failedDebitByMember.get(fd.member_id) || 0) + rem
+        );
+      }
     }
   }
 
@@ -1481,6 +1527,257 @@ export async function cancelLoanPayrollDeductions(
   });
   await invalidateMasterCache('active_loans');
   return res;
+}
+
+export interface FlexibleCreditPayrollDeductionRow {
+  creditId?: string;
+  memberId?: string;
+  nrp?: string;
+  creditType?: FlexibleCreditType;
+  amount?: number;
+  settleFull?: boolean;
+  paymentDate?: string;
+  ref?: string;
+  notes?: string;
+}
+
+export interface ImportFlexibleCreditPayrollDeductionsParams {
+  rows: FlexibleCreditPayrollDeductionRow[];
+  year: number;
+  month: number;
+  batchRef?: string;
+  paymentMethod?: string;
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+  onProgress?: (progress: SalaryImportProgress) => void;
+}
+
+export interface ImportFlexibleCreditPayrollDeductionsResult {
+  success: boolean;
+  processedCount: number;
+  closedCount: number;
+  totalAmount: number;
+  cashFlowRefs: string[];
+  batchRef: string;
+}
+
+/**
+ * Mengirimkan batch pemotongan gaji piutang bergulir Mesin 3 (`BON_TOKO`, `DANA_TALANGAN`,
+ * `BAYAR_SENDIRI`, `SISA_KLIRING`) ke `POST /api/flexible-credits/installments` dan
+ * menginvalidasi cache `'flexible_credits'` setelah selesai.
+ */
+export async function importFlexibleCreditPayrollDeductions(
+  params: ImportFlexibleCreditPayrollDeductionsParams
+): Promise<ImportFlexibleCreditPayrollDeductionsResult> {
+  const {
+    rows,
+    year,
+    month,
+    batchRef,
+    paymentMethod = 'potong_gaji',
+    recordCashFlow = true,
+    auditMode = false,
+    onProgress,
+  } = params;
+
+  const effectivePeriodDate = getEffectivePeriodDateIso(year, month);
+  const resolvedBatchRef =
+    (batchRef || '').trim() || `PAYROLL-FC-${year}-${String(month).padStart(2, '0')}`;
+
+  const needsMemberLookup = rows.some((r) => !r.creditId && !r.memberId && Boolean(r.nrp));
+  const memberIdByNrp = new Map<string, string>();
+  if (needsMemberLookup) {
+    const membersRes = await apiFetch<{ members?: Array<{ id: string; nrp: string }> }>(
+      '/api/members',
+      { method: 'GET' }
+    );
+    for (const m of membersRes?.members || []) {
+      const cleanNrp = normalizeNrpValue(m.nrp);
+      if (cleanNrp && m.id) {
+        memberIdByNrp.set(cleanNrp, m.id);
+        memberIdByNrp.set(stripLeadingZeros(cleanNrp), m.id);
+      }
+    }
+  }
+
+  const deduped = new Map<string, Record<string, unknown>>();
+  for (const r of rows) {
+    const cleanCreditId = String(r.creditId || '').trim();
+    const cleanNrp = normalizeNrpValue(r.nrp);
+    const resolvedMemberId =
+      String(r.memberId || '').trim() ||
+      (cleanNrp ? memberIdByNrp.get(cleanNrp) ?? memberIdByNrp.get(stripLeadingZeros(cleanNrp)) ?? '' : '');
+    const cleanCreditType = String(r.creditType || '').trim().toUpperCase();
+
+    if (!cleanCreditId && (!resolvedMemberId || !cleanCreditType)) continue;
+    const roundedAmt = r.amount !== undefined ? Math.round(Number(r.amount)) : undefined;
+    if (!r.settleFull && (roundedAmt === undefined || !Number.isFinite(roundedAmt) || roundedAmt <= 0)) {
+      continue;
+    }
+
+    const dedupeKey = cleanCreditId
+      ? `fc:${cleanCreditId}`
+      : `member:${resolvedMemberId}::${cleanCreditType}`;
+
+    deduped.set(dedupeKey, {
+      ...(cleanCreditId ? { credit_id: cleanCreditId } : {}),
+      ...(resolvedMemberId ? { member_id: resolvedMemberId } : {}),
+      ...(cleanCreditType ? { credit_type: cleanCreditType } : {}),
+      ...(roundedAmt !== undefined && roundedAmt > 0 ? { amount: roundedAmt } : {}),
+      ...(r.settleFull ? { settle_full: true } : {}),
+      ...(r.paymentDate ? { transaction_date: r.paymentDate } : {}),
+      ...(r.ref ? { ref: r.ref } : {}),
+      ...(r.notes ? { notes: r.notes } : {}),
+    });
+  }
+
+  const items = Array.from(deduped.values());
+  const total = items.length;
+  onProgress?.({
+    processed: 0,
+    total,
+    currentLabel: 'Memproses potongan gaji Bon Toko & Dana Talangan...',
+    updatedCount: 0,
+    skippedCount: Math.max(0, rows.length - total),
+  });
+
+  if (total === 0) {
+    return {
+      success: true,
+      processedCount: 0,
+      closedCount: 0,
+      totalAmount: 0,
+      cashFlowRefs: [],
+      batchRef: resolvedBatchRef,
+    };
+  }
+
+  const CHUNK_SIZE = 250;
+  let processed = 0;
+  let closedCount = 0;
+  let totalAmount = 0;
+  const cashFlowRefs = new Set<string>();
+
+  for (let i = 0; i < total; i += CHUNK_SIZE) {
+    const chunk = items.slice(i, i + CHUNK_SIZE);
+    const res = await apiFetch<{
+      success?: boolean;
+      processedCount?: number;
+      closedCount?: number;
+      totalAmount?: number;
+      cashFlowRefs?: string[];
+    }>('/api/flexible-credits/installments', {
+      method: 'POST',
+      body: JSON.stringify({
+        batch_ref: resolvedBatchRef,
+        period_year: year,
+        period_month: month,
+        transaction_date: effectivePeriodDate,
+        method: paymentMethod,
+        record_cash_flow: auditMode ? false : recordCashFlow,
+        ...(auditMode ? { audit_mode: true } : {}),
+        items: chunk,
+      }),
+    });
+
+    processed = Math.min(processed + chunk.length, total);
+    closedCount += Number(res?.closedCount ?? 0);
+    totalAmount += Number(res?.totalAmount ?? 0);
+    for (const ref of res?.cashFlowRefs || []) {
+      if (ref) cashFlowRefs.add(ref);
+    }
+
+    onProgress?.({
+      processed,
+      total,
+      currentLabel: `Memproses potongan piutang bergulir (${processed}/${total})...`,
+      updatedCount: processed,
+      skippedCount: Math.max(0, rows.length - total),
+    });
+  }
+
+  await invalidateMasterCache('flexible_credits');
+
+  return {
+    success: true,
+    processedCount: total,
+    closedCount,
+    totalAmount,
+    cashFlowRefs: Array.from(cashFlowRefs),
+    batchRef: resolvedBatchRef,
+  };
+}
+
+export interface ProcessSalaryDeductionBatchParams {
+  year: number;
+  month: number;
+  loanRows?: LoanPayrollDeductionRow[];
+  flexibleCreditRows?: FlexibleCreditPayrollDeductionRow[];
+  batchRef?: string;
+  paymentMethod?: string;
+  recordCashFlow?: boolean;
+  auditMode?: boolean;
+  onProgress?: (progress: SalaryImportProgress) => void;
+}
+
+export interface ProcessSalaryDeductionBatchResult {
+  success: boolean;
+  loanResult: ImportLoanPayrollDeductionsResult | null;
+  flexibleCreditResult: ImportFlexibleCreditPayrollDeductionsResult | null;
+}
+
+/**
+ * Menjalankan eksekusi batch potong gaji gabungan (pinjaman Mesin 1 + piutang bergulir Mesin 3)
+ * sekaligus menginvalidasi cache lokal `'active_loans'` dan `'flexible_credits'`.
+ */
+export async function processSalaryDeductionBatch(
+  params: ProcessSalaryDeductionBatchParams
+): Promise<ProcessSalaryDeductionBatchResult> {
+  const {
+    year,
+    month,
+    loanRows = [],
+    flexibleCreditRows = [],
+    batchRef,
+    paymentMethod = 'potong_gaji',
+    recordCashFlow = true,
+    auditMode = false,
+    onProgress,
+  } = params;
+
+  const loanResult =
+    loanRows.length > 0
+      ? await importLoanPayrollDeductions({
+          rows: loanRows,
+          year,
+          month,
+          batchRef,
+          paymentMethod,
+          recordCashFlow,
+          auditMode,
+          onProgress,
+        })
+      : null;
+
+  const flexibleCreditResult =
+    flexibleCreditRows.length > 0
+      ? await importFlexibleCreditPayrollDeductions({
+          rows: flexibleCreditRows,
+          year,
+          month,
+          batchRef,
+          paymentMethod,
+          recordCashFlow,
+          auditMode,
+          onProgress,
+        })
+      : null;
+
+  return {
+    success: true,
+    loanResult,
+    flexibleCreditResult,
+  };
 }
 
 export interface ImportInitialLoansEngine1Params {
