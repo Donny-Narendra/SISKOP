@@ -12,6 +12,7 @@ interface MockTables {
   loans: any[];
   loan_schedules: any[];
   loan_repayments: any[];
+  flexible_credits: any[];
   cash_flow: any[];
   system_settings: any[];
   koperasi_profile: any[];
@@ -21,6 +22,8 @@ const insertedLog: { table: string; payload: any }[] = [];
 const updatedLog: { table: string; payload: any; filters: Record<string, any> }[] = [];
 const depositBatchCalls: any[] = [];
 const loanRepaymentCalls: any[] = [];
+const flexibleCreditInstallmentCalls: any[] = [];
+const flexibleCreditCancelCalls: any[] = [];
 let directCashFlowPostCount = 0;
 
 let tables: MockTables;
@@ -30,6 +33,8 @@ function resetTables(overrides: Partial<MockTables> = {}) {
   updatedLog.length = 0;
   depositBatchCalls.length = 0;
   loanRepaymentCalls.length = 0;
+  flexibleCreditInstallmentCalls.length = 0;
+  flexibleCreditCancelCalls.length = 0;
   directCashFlowPostCount = 0;
   tables = {
     anggota: [
@@ -169,6 +174,7 @@ function resetTables(overrides: Partial<MockTables> = {}) {
       },
     ],
     loan_repayments: [],
+    flexible_credits: [],
     cash_flow: [],
     system_settings: [
       { setting_key: 'initial_savings_effective_date', setting_value: '2026-10-01' },
@@ -397,6 +403,118 @@ function installApiFetchRouter() {
       return { success: true, repaymentId: repId };
     }
 
+    if (pathname === '/api/flexible-credits' && method === 'GET') {
+      const memberId = parsedUrl.searchParams.get('member_id') || '';
+      const creditType = (parsedUrl.searchParams.get('credit_type') || '').toUpperCase();
+      const statusParam = (parsedUrl.searchParams.get('status') || '').toUpperCase();
+      const scope = (parsedUrl.searchParams.get('scope') || '').toLowerCase();
+
+      let credits = [...tables.flexible_credits];
+      if (memberId) {
+        credits = credits.filter((c) => c.member_id === memberId);
+      }
+      if (creditType) {
+        credits = credits.filter((c) => String(c.credit_type || '').toUpperCase() === creditType);
+      }
+      if (scope === 'active' || statusParam === 'ACTIVE') {
+        credits = credits.filter((c) => String(c.status || '').toUpperCase() === 'ACTIVE');
+      } else if (statusParam === 'PAID') {
+        credits = credits.filter((c) => String(c.status || '').toUpperCase() === 'PAID');
+      }
+      return { credits };
+    }
+
+    if (
+      pathname === '/api/flexible-credits/installments' &&
+      method === 'POST' &&
+      body?.action === 'cancel_installment'
+    ) {
+      flexibleCreditCancelCalls.push(body);
+      const row = tables.flexible_credits.find((c) => c.id === body.credit_id);
+      if (!row) {
+        throw new Error(`Siklus piutang bergulir tidak ditemukan: ${body.credit_id}`);
+      }
+      const targetNo = Number(body.installment_number || 0);
+      const existingInsts: any[] = Array.isArray(row.installments) ? row.installments : [];
+      const cancelled = existingInsts.find((i) => i.installment_number === targetNo) ?? null;
+      if (cancelled) {
+        row.installments = existingInsts.filter((i) => i.installment_number !== targetNo);
+        row.installment_count = row.installments.length;
+        row.total_paid = Math.max(0, Number(row.total_paid || 0) - Number(cancelled.amount || 0));
+        row.remaining_balance = Number(row.remaining_balance || 0) + Number(cancelled.amount || 0);
+        row.status = 'ACTIVE';
+        row.closed_at = null;
+      }
+      return {
+        success: true,
+        credit: { ...row },
+        cancelledInstallment: cancelled,
+        cashFlowAction: 'decremented',
+      };
+    }
+
+    if (
+      pathname.startsWith('/api/flexible-credits/') &&
+      pathname.endsWith('/installments') &&
+      method === 'POST'
+    ) {
+      const creditId = decodeURIComponent(
+        pathname.slice('/api/flexible-credits/'.length, -'/installments'.length)
+      );
+      flexibleCreditInstallmentCalls.push({ creditId, body });
+      const row = tables.flexible_credits.find((c) => c.id === creditId);
+      if (!row) {
+        throw new Error(`Siklus piutang bergulir tidak ditemukan: ${creditId}`);
+      }
+      const amt = Math.round(Number(body?.amount || 0));
+      const nextInstallmentNo = Number(row.installment_count || 0) + 1;
+      const nextRem = Math.max(0, Number(row.remaining_balance || 0) - amt);
+      const txDate = String(body?.transaction_date || '2026-11-30');
+      const instEntry = {
+        installment_number: nextInstallmentNo,
+        date: txDate,
+        period: txDate.slice(0, 7),
+        amount: amt,
+        balance_after: nextRem,
+        method: body?.method || 'tunai',
+        ref: body?.ref || `ANG-${nextInstallmentNo}`,
+        notes: body?.notes,
+      };
+      row.installments = [...(Array.isArray(row.installments) ? row.installments : []), instEntry];
+      row.installment_count = nextInstallmentNo;
+      row.total_paid = Number(row.total_paid || 0) + amt;
+      row.remaining_balance = nextRem;
+      row.status = nextRem === 0 ? 'PAID' : 'ACTIVE';
+      row.closed_at = nextRem === 0 ? txDate : null;
+
+      if (body?.record_cash_flow !== false) {
+        const cfRow = {
+          id: `cf-${tables.cash_flow.length + 1}`,
+          direction: 'in',
+          amount: amt,
+          category:
+            row.credit_type === 'BON_TOKO'
+              ? 'Pelunasan Bon Toko'
+              : row.credit_type === 'DANA_TALANGAN'
+                ? 'PELUNASAN_GAGAL_DEBET'
+                : 'flexible_credit_repayment',
+          reference_id: instEntry.ref,
+          description: `Angsuran ke-${nextInstallmentNo} ${row.credit_type}`,
+          transaction_date: txDate,
+        };
+        tables.cash_flow.push(cfRow);
+        insertedLog.push({ table: 'cash_flow', payload: cfRow });
+      }
+
+      return {
+        success: true,
+        installmentNumber: nextInstallmentNo,
+        isCycleClosed: row.status === 'PAID',
+        cashFlowRecorded: body?.record_cash_flow !== false,
+        credit: { ...row },
+      };
+    }
+
     if (pathname === '/api/cash-flow' && method === 'POST') {
       directCashFlowPostCount += 1;
       return { success: true };
@@ -441,14 +559,16 @@ vi.mock('./settingsService', async () => {
 
 import {
   calculateMemberCumulativeBills,
+  cancelSetoranFlexibleCreditInstallment,
   getSetoranPaymentMethodLabel,
   processMemberPayment,
 } from './setoranService';
 
 describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     resetTables();
     vi.clearAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
     installApiFetchRouter();
   });
 
@@ -1240,5 +1360,267 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       payment_method: 'potong_gaji',
     });
     expect(invalidateSpy).toHaveBeenCalledWith('active_loans');
+  });
+
+  describe('Mesin 3 flexible_credits (BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, SISA_KLIRING)', () => {
+    it('loads realtime flexible_credits via ?member_id=...&realtime=1 and maps BON_TOKO, Gagal Debet (Dana Talangan), BAYAR_SENDIRI, & SISA_KLIRING cleanly', async () => {
+      resetTables({
+        loans: [],
+        loan_schedules: [],
+        flexible_credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'mem-1',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-11-01',
+            last_addition_date: '2026-11-10',
+            due_date: '2099-12-31',
+            total_principal_accumulated: 200000,
+            total_paid: 50000,
+            remaining_balance: 150000,
+            addition_count: 2,
+            installment_count: 1,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-dana-1',
+            member_id: 'mem-1',
+            credit_type: 'DANA_TALANGAN',
+            opened_date: '2026-01-05',
+            last_addition_date: '2026-01-05',
+            due_date: '2026-01-10',
+            total_principal_accumulated: 400000,
+            total_paid: 0,
+            remaining_balance: 400000,
+            addition_count: 1,
+            installment_count: 0,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bs-1',
+            member_id: 'mem-1',
+            credit_type: 'BAYAR_SENDIRI',
+            opened_date: '2026-10-15',
+            last_addition_date: '2026-11-01',
+            due_date: '2099-12-31',
+            total_principal_accumulated: 2000000,
+            total_paid: 1000000,
+            remaining_balance: 1000000,
+            addition_count: 1,
+            installment_count: 2,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-kliring-1',
+            member_id: 'mem-1',
+            credit_type: 'SISA_KLIRING',
+            opened_date: '2026-01-02',
+            last_addition_date: '2026-01-02',
+            due_date: '2026-01-05',
+            total_principal_accumulated: 75000,
+            total_paid: 0,
+            remaining_balance: 75000,
+            addition_count: 1,
+            installment_count: 0,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bon-paid',
+            member_id: 'mem-1',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-09-01',
+            last_addition_date: '2026-09-01',
+            due_date: '2026-09-30',
+            total_principal_accumulated: 90000,
+            total_paid: 90000,
+            remaining_balance: 0,
+            addition_count: 1,
+            installment_count: 1,
+            status: 'PAID',
+          },
+        ],
+      });
+
+      const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
+
+      const fcCalls = vi
+        .mocked(apiFetch)
+        .mock.calls.filter(([url]) => String(url).includes('/api/flexible-credits'));
+      expect(fcCalls).toHaveLength(1);
+      expect(fcCalls[0]?.[0]).toBe('/api/flexible-credits?member_id=mem-1&realtime=1');
+
+      const fcItems = summary.items.filter((i) => i.category === 'flexible_credit');
+      expect(fcItems).toHaveLength(4);
+
+      const bonItem = fcItems.find((i) => i.code === 'BON_TOKO');
+      expect(bonItem).toMatchObject({
+        id: 'fc:fc-bon-1',
+        flexibleCreditId: 'fc-bon-1',
+        creditType: 'BON_TOKO',
+        name: 'Bon Toko POS',
+        totalDue: 150000,
+        isOverdue: false,
+        arrearsAmount: 0,
+        currentMonthAmount: 150000,
+        installmentCount: 1,
+        additionCount: 2,
+        canPayPartial: true,
+      });
+
+      const danaItem = fcItems.find((i) => i.code === 'DANA_TALANGAN');
+      expect(danaItem).toMatchObject({
+        id: 'fc:fc-dana-1',
+        flexibleCreditId: 'fc-dana-1',
+        creditType: 'DANA_TALANGAN',
+        name: 'Gagal Debet (Dana Talangan)',
+        totalDue: 400000,
+        isOverdue: true,
+        arrearsAmount: 400000,
+        currentMonthAmount: 0,
+        installmentCount: 0,
+        canPayPartial: true,
+      });
+
+      const bsItem = fcItems.find((i) => i.code === 'BAYAR_SENDIRI');
+      expect(bsItem).toMatchObject({
+        id: 'fc:fc-bs-1',
+        flexibleCreditId: 'fc-bs-1',
+        creditType: 'BAYAR_SENDIRI',
+        name: 'Pinjaman Bayar Sendiri (Piutang Bergulir)',
+        totalDue: 1000000,
+        isOverdue: false,
+        installmentCount: 2,
+        canPayPartial: true,
+      });
+
+      const kliringItem = fcItems.find((i) => i.code === 'SISA_KLIRING');
+      expect(kliringItem).toMatchObject({
+        id: 'fc:fc-kliring-1',
+        flexibleCreditId: 'fc-kliring-1',
+        creditType: 'SISA_KLIRING',
+        name: 'Sisa Kliring Anggota',
+        totalDue: 75000,
+        isOverdue: true,
+        arrearsAmount: 75000,
+        canPayPartial: true,
+      });
+    });
+
+    it('processMemberPayment posts free-amount installments to /api/flexible-credits/:id/installments, emits Angsuran ke-n receipt lines, and invalidates flexible_credits cache', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      resetTables({
+        loans: [],
+        loan_schedules: [],
+        flexible_credits: [
+          {
+            id: 'fc-dana-1',
+            member_id: 'mem-1',
+            credit_type: 'DANA_TALANGAN',
+            opened_date: '2026-01-05',
+            last_addition_date: '2026-01-05',
+            due_date: '2026-01-10',
+            total_principal_accumulated: 400000,
+            total_paid: 0,
+            remaining_balance: 400000,
+            addition_count: 1,
+            installment_count: 0,
+            status: 'ACTIVE',
+            installments: [],
+          },
+          {
+            id: 'fc-bs-1',
+            member_id: 'mem-1',
+            credit_type: 'BAYAR_SENDIRI',
+            opened_date: '2026-10-15',
+            last_addition_date: '2026-11-01',
+            due_date: '2099-12-31',
+            total_principal_accumulated: 2000000,
+            total_paid: 1000000,
+            remaining_balance: 1000000,
+            addition_count: 1,
+            installment_count: 2,
+            status: 'ACTIVE',
+            installments: [
+              { installment_number: 1, date: '2026-10-20', period: '2026-10', amount: 500000, balance_after: 1500000 },
+              { installment_number: 2, date: '2026-11-05', period: '2026-11', amount: 500000, balance_after: 1000000 },
+            ],
+          },
+        ],
+      });
+
+      const summary = await calculateMemberCumulativeBills('mem-1', 2026, 11);
+      const danaItem = summary.items.find((i) => i.code === 'DANA_TALANGAN')!;
+      const bsItem = summary.items.find((i) => i.code === 'BAYAR_SENDIRI')!;
+
+      const receipt = await processMemberPayment({
+        member: summary.member,
+        items: [
+          { item: danaItem, payAmount: 150000 },
+          { item: bsItem, payAmount: 1000000 },
+        ],
+        paymentMethod: 'transfer_bank',
+        cashierId: 'cashier-1',
+        cashierName: 'Siti Kasir',
+        selectedYear: 2026,
+        selectedMonth: 11,
+      });
+
+      expect(receipt.totalPaid).toBe(1150000);
+      expect(flexibleCreditInstallmentCalls).toHaveLength(2);
+      expect(flexibleCreditInstallmentCalls[0]).toMatchObject({
+        creditId: 'fc-dana-1',
+        body: {
+          credit_id: 'fc-dana-1',
+          amount: 150000,
+          transaction_date: '2026-11-30',
+          method: 'transfer_bank',
+          ref: `${receipt.receiptNo}-FC1`,
+        },
+      });
+      expect(flexibleCreditInstallmentCalls[1]).toMatchObject({
+        creditId: 'fc-bs-1',
+        body: {
+          credit_id: 'fc-bs-1',
+          amount: 1000000,
+          transaction_date: '2026-11-30',
+          method: 'transfer_bank',
+          ref: `${receipt.receiptNo}-FC2`,
+        },
+      });
+
+      expect(receipt.lines).toHaveLength(2);
+      expect(receipt.lines[0]).toMatchObject({
+        category: 'flexible_credit',
+        itemName: 'Gagal Debet (Dana Talangan)',
+        code: 'DANA_TALANGAN',
+        periodLabel: 'Angsuran ke-1',
+        isArrears: true,
+        allocationTag: 'Tunggakan',
+        amount: 150000,
+        remainingAfter: 250000,
+      });
+      expect(receipt.lines[1]).toMatchObject({
+        category: 'flexible_credit',
+        itemName: 'Pinjaman Bayar Sendiri (Piutang Bergulir)',
+        code: 'BAYAR_SENDIRI',
+        periodLabel: 'Angsuran ke-3',
+        isArrears: false,
+        allocationTag: 'Bulan Ini',
+        amount: 1000000,
+        remainingAfter: 0,
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+
+      // Also verify cancellation delegates to /api/flexible-credits/installments & invalidates flexible_credits
+      const cancelRes = await cancelSetoranFlexibleCreditInstallment('fc-bs-1', {
+        installmentNumber: 3,
+      });
+      expect(flexibleCreditCancelCalls).toHaveLength(1);
+      expect(cancelRes.credit.status).toBe('ACTIVE');
+      expect(cancelRes.credit.remaining_balance).toBe(1000000);
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+    });
   });
 });

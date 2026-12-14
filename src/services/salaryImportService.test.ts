@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import ExcelJS from 'exceljs';
 import {
   fetchMembersSalaryAndAccounts,
@@ -9,20 +9,30 @@ import {
   buildSalaryReconciliationWorkbook,
   downloadSalaryReconciliationTemplate,
   exportPayrollBillingBySatkerExcel,
+  importFlexibleCreditPayrollDeductions,
+  processSalaryDeductionBatch,
   cleanNumber,
   resolveMemberSalary,
   MemberSalaryAccountItem,
   SalaryImportProgress,
 } from './salaryImportService';
 import { apiFetch } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
 }));
 
 describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(apiFetch).mockReset();
+    await masterSyncCache.clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
   describe('fetchMembersSalaryAndAccounts & fetchMemberSalaryData', () => {
@@ -700,6 +710,320 @@ describe('salaryImportService - Paged Fetching & Reconciliation Confirmation', (
           (globalThis as any).document = originalDocument;
         }
       }
+    });
+  });
+
+  describe('Mesin 3 flexible_credits Payroll Billing & Deduction Batch', () => {
+    it('exportPayrollBillingBySatkerExcel sources BON_TOKO & DANA_TALANGAN balances from flexible_credits without hitting legacy endpoints', async () => {
+      const originalWindow = (globalThis as any).window;
+      const originalDocument = (globalThis as any).document;
+      const OriginalBlob = globalThis.Blob;
+      let capturedBuffer: ArrayBuffer | Uint8Array | null = null;
+      const mockAnchor = {
+        href: '',
+        download: '',
+        click: vi.fn(),
+        parentNode: { removeChild: vi.fn() },
+      };
+
+      (globalThis as any).window = {
+        URL: {
+          createObjectURL: vi.fn(() => 'blob:mock-mesin3'),
+          revokeObjectURL: vi.fn(),
+        },
+      };
+      (globalThis as any).document = {
+        createElement: vi.fn(() => mockAnchor),
+        body: { appendChild: vi.fn() },
+      };
+      (globalThis as any).Blob = class CapturingBlob extends OriginalBlob {
+        constructor(parts: BlobPart[], options?: BlobPropertyBag) {
+          super(parts, options);
+          if (parts[0] instanceof ArrayBuffer || ArrayBuffer.isView(parts[0])) {
+            capturedBuffer = parts[0] as ArrayBuffer | Uint8Array;
+          }
+        }
+      };
+
+      try {
+        vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+          if (url === '/api/deposits/types') {
+            return {
+              types: [
+                { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 200000, is_active: true },
+                { id: 'dt-belanja', code: 'BELANJA', name: 'Simpanan Belanja', frequency_type: 'monthly', default_amount: 50000, is_active: true },
+                { id: 'dt-lebaran', code: 'LEBARAN', name: 'Simpanan Lebaran', frequency_type: 'monthly', default_amount: 100000, is_active: true },
+              ],
+            };
+          }
+          if (url === '/api/deposits?view=accounts&scope=active') {
+            return {
+              accounts: [
+                {
+                  id: 'md-w',
+                  member_id: 'm-1',
+                  deposit_type_id: 'dt-wajib',
+                  deposit_type_code: 'WAJIB',
+                  total_in_all_time: 200000,
+                  monthly_summary_json: JSON.stringify({
+                    '2026-11': { in: 200000, out: 0, end_bal: 200000, paid: true },
+                  }),
+                },
+                {
+                  id: 'md-b',
+                  member_id: 'm-1',
+                  deposit_type_id: 'dt-belanja',
+                  deposit_type_code: 'BELANJA',
+                  total_in_all_time: 50000,
+                  monthly_summary_json: JSON.stringify({
+                    '2026-11': { in: 50000, out: 0, end_bal: 50000, paid: true },
+                  }),
+                },
+              ],
+            };
+          }
+          if (url.startsWith('/api/deposits?view=transactions')) {
+            return { transactions: [] };
+          }
+          if (url.startsWith('/api/deposits/rates')) {
+            return { tiers: [], memberRates: [] };
+          }
+          if (url.startsWith('/api/loans/matrix')) {
+            return { loans: [], schedules: [] };
+          }
+          if (url === '/api/flexible-credits?scope=active') {
+            return {
+              credits: [
+                {
+                  id: 'fc-bon-1',
+                  member_id: 'm-1',
+                  credit_type: 'BON_TOKO',
+                  remaining_balance: 175000,
+                  due_date: '2026-12-20',
+                  status: 'ACTIVE',
+                },
+                {
+                  id: 'fc-dana-1',
+                  member_id: 'm-1',
+                  credit_type: 'DANA_TALANGAN',
+                  remaining_balance: 325000,
+                  due_date: '2026-12-25',
+                  status: 'ACTIVE',
+                },
+                {
+                  id: 'fc-bs-1',
+                  member_id: 'm-1',
+                  credit_type: 'BAYAR_SENDIRI',
+                  remaining_balance: 500000,
+                  due_date: '2026-12-30',
+                  status: 'ACTIVE',
+                },
+                {
+                  id: 'fc-bon-paid',
+                  member_id: 'm-1',
+                  credit_type: 'BON_TOKO',
+                  remaining_balance: 99999,
+                  status: 'PAID',
+                },
+              ],
+            };
+          }
+          if (url.startsWith('/api/store-credit') || url.startsWith('/api/failed-debits')) {
+            throw new Error(`Legacy endpoint must not be called when flexible_credits exists: ${url}`);
+          }
+          return {};
+        });
+
+        const res = await exportPayrollBillingBySatkerExcel({
+          year: 2026,
+          month: 11,
+          selectedSatker: 'IT',
+          members: [
+            {
+              id: 'm-1',
+              nrp: '10001',
+              nama: 'Budi Mesin3',
+              satker: 'IT',
+              status: 'aktif',
+              membership_status: 'ACTIVE',
+            },
+          ],
+        });
+
+        // LEBARAN (100k) + BON_TOKO (175k) + DANA_TALANGAN (325k) = 600k
+        expect(res.exportedCount).toBe(1);
+        expect(res.totalBill).toBe(600000);
+        expect(mockAnchor.download).toBe('Tagihan-Potong-Gaji-IT-2026-11.xlsx');
+        expect(capturedBuffer).not.toBeNull();
+
+        const parsedWb = new ExcelJS.Workbook();
+        await parsedWb.xlsx.load(capturedBuffer as unknown as ArrayBuffer);
+        const ws = parsedWb.worksheets[0];
+        const memberRow = ws.getRow(5);
+        expect(memberRow.getCell(4).value).toBe('Budi Mesin3');
+        expect(memberRow.getCell(8).value).toBe(100000); // Simp. Lebaran
+        expect(memberRow.getCell(10).value).toBe(175000); // Tagihan Bon Toko
+        expect(memberRow.getCell(11).value).toBe(325000); // Tunggakan Gagal Debet
+        expect(memberRow.getCell(12).value).toBe(600000); // Total Tagihan Potong Gaji
+      } finally {
+        globalThis.Blob = OriginalBlob;
+        if (originalWindow === undefined) {
+          delete (globalThis as any).window;
+        } else {
+          (globalThis as any).window = originalWindow;
+        }
+        if (originalDocument === undefined) {
+          delete (globalThis as any).document;
+        } else {
+          (globalThis as any).document = originalDocument;
+        }
+      }
+    });
+
+    it('importFlexibleCreditPayrollDeductions posts Mesin 3 installments batch and invalidates flexible_credits cache', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          members: [
+            { id: 'm-2', nrp: '00223344' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          processedCount: 2,
+          closedCount: 1,
+          totalAmount: 500000,
+          cashFlowRefs: ['PAYROLL-FC-2026-11'],
+        });
+
+      const progressUpdates: SalaryImportProgress[] = [];
+      const res = await importFlexibleCreditPayrollDeductions({
+        year: 2026,
+        month: 11,
+        rows: [
+          {
+            creditId: 'fc-bon-1',
+            amount: 175000,
+            notes: 'Potong gaji Bon Toko',
+          },
+          {
+            nrp: '223344',
+            creditType: 'DANA_TALANGAN',
+            settleFull: true,
+            notes: 'Potong gaji Gagal Debet (Dana Talangan)',
+          },
+          {
+            creditId: 'fc-invalid-zero',
+            amount: 0,
+          },
+        ],
+        onProgress: (p) => progressUpdates.push(p),
+      });
+
+      expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/members', { method: 'GET' });
+      expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/flexible-credits/installments', {
+        method: 'POST',
+        body: JSON.stringify({
+          batch_ref: 'PAYROLL-FC-2026-11',
+          period_year: 2026,
+          period_month: 11,
+          transaction_date: '2026-11-30',
+          method: 'potong_gaji',
+          record_cash_flow: true,
+          items: [
+            {
+              credit_id: 'fc-bon-1',
+              amount: 175000,
+              notes: 'Potong gaji Bon Toko',
+            },
+            {
+              member_id: 'm-2',
+              credit_type: 'DANA_TALANGAN',
+              settle_full: true,
+              notes: 'Potong gaji Gagal Debet (Dana Talangan)',
+            },
+          ],
+        }),
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+      expect(res).toEqual({
+        success: true,
+        processedCount: 2,
+        closedCount: 1,
+        totalAmount: 500000,
+        cashFlowRefs: ['PAYROLL-FC-2026-11'],
+        batchRef: 'PAYROLL-FC-2026-11',
+      });
+      expect(progressUpdates).toHaveLength(2);
+      expect(progressUpdates[1]).toMatchObject({
+        processed: 2,
+        total: 2,
+        updatedCount: 2,
+        skippedCount: 1,
+      });
+    });
+
+    it('processSalaryDeductionBatch executes Mesin 1 loans and Mesin 3 flexible_credits deductions and invalidates both caches', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          success: true,
+          totalInstallmentsPaid: 1,
+          totalAmountCollected: 500000,
+          cashFlowRefs: ['CF-LOAN-1'],
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          processedCount: 2,
+          closedCount: 2,
+          totalAmount: 425000,
+          cashFlowRefs: ['CF-FC-1'],
+        });
+
+      const batchRes = await processSalaryDeductionBatch({
+        year: 2026,
+        month: 12,
+        batchRef: 'BATCH-DEC-2026',
+        loanRows: [
+          {
+            loanId: 'loan-1',
+            memberId: 'm-1',
+            amount: 500000,
+            count: 1,
+          },
+        ],
+        flexibleCreditRows: [
+          {
+            creditId: 'fc-bon-1',
+            creditType: 'BON_TOKO',
+            amount: 125000,
+          },
+          {
+            creditId: 'fc-dana-1',
+            creditType: 'DANA_TALANGAN',
+            amount: 300000,
+          },
+        ],
+      });
+
+      expect(batchRes.success).toBe(true);
+      expect(batchRes.loanResult?.totalAmountCollected).toBe(500000);
+      expect(batchRes.flexibleCreditResult?.totalAmount).toBe(425000);
+      expect(batchRes.flexibleCreditResult?.closedCount).toBe(2);
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        1,
+        '/api/loans/repayments',
+        expect.objectContaining({ method: 'POST' })
+      );
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        2,
+        '/api/flexible-credits/installments',
+        expect.objectContaining({ method: 'POST' })
+      );
+      expect(invalidateSpy).toHaveBeenCalledWith('active_loans');
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
     });
   });
 });
