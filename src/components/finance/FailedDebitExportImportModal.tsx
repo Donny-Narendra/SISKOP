@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import {
   FileSpreadsheet,
   Download,
@@ -10,13 +11,18 @@ import {
   Loader2,
   FileCheck2,
   AlertTriangle,
+  Calendar,
+  ShieldCheck,
 } from 'lucide-react';
+import { ApiError } from '../../lib/apiClient';
+import { useOptionalAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
 import type { MemberAutocompleteItem } from '../common/MemberSearchAutocomplete';
 import { getStoredLocalProfile } from '../../services/settingsService';
 import {
   getAllFailedDebitDataForExport,
   importFailedDebitsBatch,
+  parseFlexibleCreditOverdueError,
   type FailedDebitImportBatchResult,
   type FailedDebitImportBatchRow,
   type FailedDebitImportMode,
@@ -46,6 +52,115 @@ type ModalTab = 'export' | 'import';
 const formatRp = (amount: number = 0): string =>
   'Rp ' + Math.round(Number(amount) || 0).toLocaleString('id-ID');
 
+function isStrictYmd(value: string): boolean {
+  if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function normalizeExcelDueDateCell(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    const y = raw.getFullYear();
+    const m = String(raw.getMonth() + 1).padStart(2, '0');
+    const d = String(raw.getDate()).padStart(2, '0');
+    const candidate = `${y}-${m}-${d}`;
+    return isStrictYmd(candidate) ? candidate : null;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  const isoMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    const candidate = `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+    return isStrictYmd(candidate) ? candidate : null;
+  }
+  const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (dmyMatch) {
+    const candidate = `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+    return isStrictYmd(candidate) ? candidate : null;
+  }
+  return null;
+}
+
+async function extractOptionalDueDatesFromExcel(
+  file: File
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  try {
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+    const firstSheetName = wb.SheetNames[0];
+    if (!firstSheetName) return result;
+    const ws = wb.Sheets[firstSheetName];
+    const rawMatrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+      header: 1,
+      defval: '',
+      raw: true,
+    });
+    if (!Array.isArray(rawMatrix) || rawMatrix.length === 0) return result;
+
+    let headerRowIdx = 0;
+    const maxScan = Math.min(rawMatrix.length, 20);
+    for (let i = 0; i < maxScan; i++) {
+      const row = rawMatrix[i];
+      if (!Array.isArray(row)) continue;
+      const normalized = row.map((cell) =>
+        String(cell ?? '')
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_')
+          .replace(/[^a-z0-9_]/g, '')
+      );
+      if (normalized.includes('nrp')) {
+        headerRowIdx = i;
+        break;
+      }
+    }
+
+    const headerRow = Array.isArray(rawMatrix[headerRowIdx])
+      ? rawMatrix[headerRowIdx]
+      : [];
+    const normalizedHeaders = headerRow.map((cell) =>
+      String(cell ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_')
+        .replace(/[^a-z0-9_]/g, '')
+    );
+
+    const DUE_ALIASES = new Set([
+      'due_date',
+      'duedate',
+      'batas_waktu',
+      'batas_waktu_pelunasan',
+      'jatuh_tempo',
+      'tgl_jatuh_tempo',
+    ]);
+    const dueColIdx = normalizedHeaders.findIndex((h) => DUE_ALIASES.has(h));
+    if (dueColIdx === -1) return result;
+
+    for (let i = headerRowIdx + 1; i < rawMatrix.length; i++) {
+      const row = rawMatrix[i];
+      if (!Array.isArray(row)) continue;
+      const parsedDue = normalizeExcelDueDateCell(row[dueColIdx]);
+      if (parsedDue) {
+        result.set(i + 1, parsedDue);
+      }
+    }
+  } catch {
+    // Non-blocking: jika kolom due_date opsional tidak ada atau gagal dipindai, gunakan input manual Batch
+  }
+  return result;
+}
+
 export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModalProps> = ({
   isOpen,
   onClose,
@@ -54,6 +169,8 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
   currentUserId,
 }) => {
   const { showToast } = useFeedback();
+  const auth = useOptionalAuth();
+  const isCallerAdmin = auth?.user?.role === 'admin';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<ModalTab>('export');
@@ -64,12 +181,29 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
   // Import states
   const [isDownloadingTemplate, setIsDownloadingTemplate] = useState<boolean>(false);
   const [importMode, setImportMode] = useState<FailedDebitImportMode>('overwrite');
-  const [importPeriodMonth, setImportPeriodMonth] = useState<number>(() => new Date().getMonth() + 1);
-  const [importPeriodYear, setImportPeriodYear] = useState<number>(() => new Date().getFullYear());
+  const [importPeriodMonth, setImportPeriodMonth] = useState<number>(
+    () => new Date().getMonth() + 1
+  );
+  const [importPeriodYear, setImportPeriodYear] = useState<number>(
+    () => new Date().getFullYear()
+  );
+  const [batchDueDate, setBatchDueDate] = useState<string>(''); // Wajib manual, tanpa default diam-diam
+  const [rowDueDatesByRowNumber, setRowDueDatesByRowNumber] = useState<
+    Map<number, string>
+  >(() => new Map());
   const [selectedFileName, setSelectedFileName] = useState<string>('');
   const [isParsingFile, setIsParsingFile] = useState<boolean>(false);
   const [parseError, setParseError] = useState<string | null>(null);
-  const [parsedResult, setParsedResult] = useState<ParsedFailedDebitImportResult | null>(null);
+  const [parsedResult, setParsedResult] = useState<ParsedFailedDebitImportResult | null>(
+    null
+  );
+
+  // Overdue Admin Override states (React UI)
+  const [overdueOverrideRequired, setOverdueOverrideRequired] = useState<boolean>(false);
+  const [overduePromptMessage, setOverduePromptMessage] = useState<string | null>(null);
+  const [overdueReason, setOverdueReason] = useState<string>('');
+  const [adminOverrideEmail, setAdminOverrideEmail] = useState<string>('');
+  const [adminOverridePassword, setAdminOverridePassword] = useState<string>('');
 
   // Batch execution states
   const [isImporting, setIsImporting] = useState<boolean>(false);
@@ -78,7 +212,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     total: number;
     label: string;
   } | null>(null);
-  const [importResult, setImportResult] = useState<FailedDebitImportBatchResult | null>(null);
+  const [importResult, setImportResult] = useState<FailedDebitImportBatchResult | null>(
+    null
+  );
 
   const memberMapByNrp = useMemo(() => {
     const map = new Map<string, FailedDebitMemberLookup>();
@@ -101,11 +237,18 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     setImportMode('overwrite');
     setImportPeriodMonth(now.getMonth() + 1);
     setImportPeriodYear(now.getFullYear());
+    setBatchDueDate('');
+    setRowDueDatesByRowNumber(new Map());
     setSelectedFileName('');
     setParseError(null);
     setParsedResult(null);
     setProgressState(null);
     setImportResult(null);
+    setOverdueOverrideRequired(false);
+    setOverduePromptMessage(null);
+    setOverdueReason('');
+    setAdminOverrideEmail('');
+    setAdminOverridePassword('');
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -125,7 +268,7 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     try {
       const { records, transactions } = await getAllFailedDebitDataForExport('all');
       if (records.length === 0) {
-        showToast('Tidak ada data Gagal Debet untuk diekspor.', 'warning');
+        showToast('Tidak ada data Gagal Debet (Dana Talangan) untuk diekspor.', 'warning');
         return;
       }
 
@@ -139,12 +282,15 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
       });
 
       showToast(
-        `Berhasil mengekspor ${records.length} data Gagal Debet ke Excel.`,
+        `Berhasil mengekspor ${records.length} data Gagal Debet (Dana Talangan) ke Excel.`,
         'success'
       );
     } catch (err: any) {
       console.error('Export failed debit error:', err);
-      showToast(err?.message || 'Gagal mengekspor data Gagal Debet.', 'error');
+      showToast(
+        err?.message || 'Gagal mengekspor data Gagal Debet (Dana Talangan).',
+        'error'
+      );
     } finally {
       setIsExporting(false);
     }
@@ -170,11 +316,18 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     setParseError(null);
     setParsedResult(null);
     setImportResult(null);
+    setRowDueDatesByRowNumber(new Map());
+    setOverdueOverrideRequired(false);
+    setOverduePromptMessage(null);
     setIsParsingFile(true);
 
     try {
-      const result = await parseFailedDebitImportFile(file, memberMapByNrp);
+      const [result, extractedDueDates] = await Promise.all([
+        parseFailedDebitImportFile(file, memberMapByNrp),
+        extractOptionalDueDatesFromExcel(file),
+      ]);
       setParsedResult(result);
+      setRowDueDatesByRowNumber(extractedDueDates);
     } catch (err: any) {
       setParseError(err?.message || 'Gagal membaca file Excel.');
     } finally {
@@ -189,10 +342,22 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
     setParsedResult(null);
     setImportResult(null);
     setProgressState(null);
+    setRowDueDatesByRowNumber(new Map());
+    setOverdueOverrideRequired(false);
+    setOverduePromptMessage(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   };
+
+  const cleanBatchDueDate = batchDueDate.trim().slice(0, 10);
+  const isBatchDueDateValid = isStrictYmd(cleanBatchDueDate);
+
+  const validRowsMissingDueDate = parsedResult
+    ? parsedResult.validRows.some(
+        (row) => !rowDueDatesByRowNumber.has(row.rowNumber) && !isBatchDueDateValid
+      )
+    : !isBatchDueDateValid;
 
   const handleProcessImport = async () => {
     if (!parsedResult || parsedResult.validRows.length === 0) {
@@ -200,20 +365,59 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
       return;
     }
 
+    if (batchDueDate.trim() && !isBatchDueDateValid) {
+      showToast(
+        'Format Batas Waktu Pelunasan (due_date) Batch tidak valid. Gunakan YYYY-MM-DD.',
+        'warning'
+      );
+      return;
+    }
+
+    if (validRowsMissingDueDate) {
+      showToast(
+        'Batas Waktu Pelunasan (due_date) Batch wajib dipilih secara manual sebelum memproses import.',
+        'warning'
+      );
+      return;
+    }
+
+    if (overdueOverrideRequired) {
+      if (!overdueReason.trim()) {
+        showToast(
+          'Alasan persetujuan overdue wajib diisi untuk melanjutkan import batch.',
+          'warning'
+        );
+        return;
+      }
+      if (!isCallerAdmin && (!adminOverrideEmail.trim() || !adminOverridePassword)) {
+        showToast(
+          'Email Admin dan Password Admin wajib diisi untuk otorisasi overdue batch.',
+          'warning'
+        );
+        return;
+      }
+    }
+
     const batchRows: FailedDebitImportBatchRow[] = parsedResult.validRows
       .filter((row) => row.memberId)
-      .map((row) => ({
-        rowNumber: row.rowNumber,
-        memberId: row.memberId as string,
-        nrp: row.nrp,
-        nama: row.namaAnggota,
-        pangkat: row.pangkat,
-        totalTalangan: row.totalTalangan,
-        sudahDibayar: row.sudahDibayar,
-        sisaHutang: row.sisaHutang,
-        status: row.debitStatus,
-        catatan: row.catatan,
-      }));
+      .map((row) => {
+        const effectiveRowDue =
+          rowDueDatesByRowNumber.get(row.rowNumber) ?? cleanBatchDueDate;
+        return {
+          rowNumber: row.rowNumber,
+          memberId: row.memberId as string,
+          nrp: row.nrp,
+          nama: row.namaAnggota,
+          pangkat: row.pangkat,
+          totalTalangan: row.totalTalangan,
+          sudahDibayar: row.sudahDibayar,
+          sisaHutang: row.sisaHutang,
+          status: row.debitStatus,
+          catatan: row.catatan,
+          dueDate: effectiveRowDue,
+          due_date: effectiveRowDue,
+        };
+      });
 
     if (batchRows.length === 0) {
       showToast('Tidak ada baris valid untuk diproses.', 'warning');
@@ -222,7 +426,12 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
 
     setIsImporting(true);
     setImportResult(null);
-    setProgressState({ current: 0, total: batchRows.length, label: 'Memulai proses impor...' });
+    setOverduePromptMessage(null);
+    setProgressState({
+      current: 0,
+      total: batchRows.length,
+      label: 'Memulai proses impor...',
+    });
 
     try {
       const effectiveImportDate = getEffectivePeriodDateIso(
@@ -235,9 +444,27 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
           importMode,
           recordCashFlow: true,
           userId: currentUserId,
+          dueDate: isBatchDueDateValid ? cleanBatchDueDate : undefined,
+          due_date: isBatchDueDateValid ? cleanBatchDueDate : undefined,
           periodYear: importPeriodYear,
           periodMonth: importPeriodMonth,
           transactionDate: effectiveImportDate,
+          ...(overdueOverrideRequired
+            ? isCallerAdmin
+              ? {
+                  overdueOverride: {
+                    approved: true,
+                    reason: overdueReason.trim(),
+                  },
+                }
+              : {
+                  adminOverrideAuth: {
+                    email: adminOverrideEmail.trim(),
+                    password: adminOverridePassword,
+                    reason: overdueReason.trim(),
+                  },
+                }
+            : {}),
         },
         (current, total, label) => {
           setProgressState({ current, total, label });
@@ -247,6 +474,8 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
       setImportResult(result);
 
       if (result.successCount > 0) {
+        setOverdueOverrideRequired(false);
+        setOverduePromptMessage(null);
         await onSuccess();
         showToast(
           `Import selesai: ${result.successCount} baris berhasil diproses${
@@ -258,6 +487,23 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
         showToast('Seluruh baris gagal diproses. Periksa detail error di bawah.', 'error');
       }
     } catch (err: any) {
+      const overdueErr = parseFlexibleCreditOverdueError(err);
+      if (overdueErr) {
+        setOverdueOverrideRequired(true);
+        setOverduePromptMessage(overdueErr.message);
+        showToast(
+          'Terdapat anggota dengan siklus Gagal Debet (Dana Talangan) overdue. Lengkapi persetujuan Admin lalu kirim ulang batch.',
+          'warning',
+          6000
+        );
+        return;
+      }
+      if (err instanceof ApiError && err.status === 403) {
+        setOverdueOverrideRequired(true);
+        setOverduePromptMessage(err.message);
+        showToast(err.message, 'error', 6000);
+        return;
+      }
       showToast(err?.message || 'Terjadi kesalahan saat memproses import data.', 'error');
     } finally {
       setIsImporting(false);
@@ -285,10 +531,10 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
             </div>
             <div>
               <h2 id="modal-failed-debit-excel-title" className="text-base font-bold">
-                Export &amp; Import Data Gagal Debet
+                Export &amp; Import Data Gagal Debet (Dana Talangan)
               </h2>
               <p className="text-xs text-slate-300">
-                Unduh dan unggah massal data Gagal Debet dengan struktur 8 kolom seragam (round-trip Excel).
+                Unduh dan unggah massal data Gagal Debet (Dana Talangan) dengan struktur 8 kolom seragam (round-trip Excel).
               </p>
             </div>
           </div>
@@ -345,7 +591,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                 <div className="text-xs leading-relaxed space-y-1">
                   <p className="font-bold text-sky-900">Fungsi Export Data (.xlsx)</p>
                   <p>
-                    Mengunduh data tanggungan Gagal Debet ke dalam <strong>1 sheet bersih</strong> (<code>Data_Gagal_Debet</code>) dengan 8 kolom seragam (<code>{FAILED_DEBIT_EXCEL_HEADERS.join(', ')}</code>) mulai baris ke-1 tanpa kop laporan dan tanpa baris <code>TOTAL</code>, sehingga file hasil ekspor dapat langsung diedit dan diunggah kembali (round-trip).
+                    Mengunduh data tanggungan Gagal Debet (Dana Talangan) ke dalam{' '}
+                    <strong>1 sheet bersih</strong> (<code>Data_Gagal_Debet</code>) dengan 8 kolom seragam (
+                    <code>{FAILED_DEBIT_EXCEL_HEADERS.join(', ')}</code>) mulai baris ke-1 tanpa kop laporan dan tanpa baris <code>TOTAL</code>, sehingga file hasil ekspor dapat langsung diedit dan diunggah kembali (round-trip).
                   </p>
                 </div>
               </div>
@@ -358,7 +606,8 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                     Cakupan Ekspor: Semua Data Gagal Debet (Aktif &amp; Lunas)
                   </p>
                   <p className="text-xs text-emerald-800 mt-1 leading-relaxed">
-                    Sistem akan mengekspor <strong>Semua Data Gagal Debet (Aktif &amp; Lunas)</strong> — mencakup seluruh rekening talangan yang masih aktif maupun yang sudah lunas penuh ke dalam berkas Excel.
+                    Sistem akan mengekspor{' '}
+                    <strong>Semua Data Gagal Debet (Aktif &amp; Lunas)</strong> — mencakup seluruh siklus dana talangan yang masih aktif maupun yang sudah lunas penuh ke dalam berkas Excel.
                   </p>
                 </div>
               </div>
@@ -396,7 +645,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                 <div className="text-xs leading-relaxed space-y-1">
                   <p className="font-bold text-amber-900">Fungsi Import Data (.xlsx)</p>
                   <p>
-                    Mendukung unggah langsung dari file hasil <strong>Export Data (.xlsx)</strong> maupun <strong>Template Import (.xlsx)</strong> dengan 8 kolom baku seragam — untuk memperbarui saldo Gagal Debet secara massal atau menambahkan tanggungan baru tanpa approval dan tanpa validasi THP.
+                    Mendukung unggah langsung dari file hasil{' '}
+                    <strong>Export Data (.xlsx)</strong> maupun{' '}
+                    <strong>Template Import (.xlsx)</strong> dengan 8 kolom baku seragam (plus kolom opsional <code>due_date</code> bila tersedia di Excel) untuk mencatat atau mengakumulasi Gagal Debet (Dana Talangan) secara massal.
                   </p>
                 </div>
               </div>
@@ -404,7 +655,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
               {/* Column Guide & Download Template */}
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div className="space-y-1 text-xs">
-                  <p className="font-bold text-slate-800">Struktur Kolom Baku Wajib (8 Kolom Seragam):</p>
+                  <p className="font-bold text-slate-800">
+                    Struktur Kolom Baku Wajib (8 Kolom Seragam):
+                  </p>
                   <p className="font-mono text-[11px] text-slate-600 break-all">
                     {FAILED_DEBIT_EXCEL_HEADERS.join(', ')}
                   </p>
@@ -424,49 +677,82 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                 </button>
               </div>
 
-              {/* Effective Period Selection */}
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <label className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                    Periode Pembukuan Impor
-                  </label>
-                  <span className="text-[11px] text-slate-600">
-                    Tanggal Efektif:{' '}
-                    <span className="font-mono font-semibold text-slate-900">
-                      {getEffectivePeriodDateIso(importPeriodYear, importPeriodMonth)
-                        .split('-')
-                        .reverse()
-                        .join('/')}
+              {/* Effective Period & Manual Batch due_date */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                      Periode Pembukuan Impor
+                    </label>
+                    <span className="text-[11px] text-slate-600">
+                      Tgl Efektif:{' '}
+                      <span className="font-mono font-semibold text-slate-900">
+                        {getEffectivePeriodDateIso(importPeriodYear, importPeriodMonth)
+                          .split('-')
+                          .reverse()
+                          .join('/')}
+                      </span>
                     </span>
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <select
-                    value={importPeriodMonth}
-                    disabled={isImporting}
-                    onChange={(e) => setImportPeriodMonth(Number(e.target.value))}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-                  >
-                    {MONTH_NAMES_ID.map((mName, idx) => (
-                      <option key={mName} value={idx + 1}>
-                        {mName}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={importPeriodYear}
-                    disabled={isImporting}
-                    onChange={(e) => setImportPeriodYear(Number(e.target.value))}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-                  >
-                    {Array.from({ length: 7 }, (_, idx) => new Date().getFullYear() - 3 + idx).map(
-                      (yr) => (
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <select
+                      value={importPeriodMonth}
+                      disabled={isImporting}
+                      onChange={(e) => setImportPeriodMonth(Number(e.target.value))}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                    >
+                      {MONTH_NAMES_ID.map((mName, idx) => (
+                        <option key={mName} value={idx + 1}>
+                          {mName}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={importPeriodYear}
+                      disabled={isImporting}
+                      onChange={(e) => setImportPeriodYear(Number(e.target.value))}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                    >
+                      {Array.from(
+                        { length: 7 },
+                        (_, idx) => new Date().getFullYear() - 3 + idx
+                      ).map((yr) => (
                         <option key={yr} value={yr}>
                           {yr}
                         </option>
-                      )
-                    )}
-                  </select>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Mandatory Manual due_date Batch */}
+                <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                  <label
+                    htmlFor="batch-import-due-date"
+                    className="flex items-center gap-1.5 text-xs font-bold text-amber-950 uppercase tracking-wide"
+                  >
+                    <Calendar className="w-4 h-4 text-amber-700" />
+                    <span>
+                      Batas Waktu Pelunasan (<code>due_date</code>) Batch{' '}
+                      <span className="text-rose-600">*</span>
+                    </span>
+                  </label>
+                  <input
+                    id="batch-import-due-date"
+                    type="date"
+                    required={validRowsMissingDueDate}
+                    disabled={isImporting}
+                    value={batchDueDate}
+                    onChange={(e) => setBatchDueDate(e.target.value)}
+                    className={`w-full px-3 py-2 bg-white border rounded-xl text-xs sm:text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 ${
+                      !isBatchDueDateValid && validRowsMissingDueDate
+                        ? 'border-rose-400 focus:ring-rose-500/20'
+                        : 'border-amber-300 focus:ring-amber-500/20 focus:border-amber-500'
+                    }`}
+                  />
+                  <p className="text-[11px] text-amber-900 leading-snug">
+                    Wajib dipilih manual (tanpa default otomatis). Diterapkan ke seluruh baris kecuali baris Excel menyertakan kolom <code>due_date</code> sendiri.
+                  </p>
                 </div>
               </div>
 
@@ -486,7 +772,7 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                       {
                         id: 'append',
                         title: 'Tambah Saldo (Append)',
-                        desc: 'Menambahkan nilai total_talangan dan sudah_dibayar ke rekening aktif anggota.',
+                        desc: 'Menambahkan nilai total_talangan dan sudah_dibayar ke siklus aktif anggota.',
                       },
                     ] as const
                   ).map((modeOpt) => {
@@ -528,7 +814,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                     Otomatis Tercatat di Laporan Keuangan (/admin/laporan-keuangan)
                   </p>
                   <p className="text-xs text-blue-800 mt-0.5 leading-relaxed">
-                    Seluruh transaksi hasil import data Gagal Debet otomatis dicatat ke <strong>/admin/laporan-keuangan</strong> sebagai <strong>Kas Keluar</strong> (untuk total dana talangan) dan <strong>Kas Masuk</strong> (untuk jumlah yang sudah dibayar).
+                    Seluruh transaksi hasil import data Gagal Debet (Dana Talangan) otomatis dicatat sebagai{' '}
+                    <strong>Kas Keluar</strong> (untuk total dana talangan baru) dan{' '}
+                    <strong>Kas Masuk</strong> (untuk jumlah yang sudah dibayar).
                   </p>
                 </div>
               </div>
@@ -604,71 +892,206 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                           <th className="px-3 py-2">Baris</th>
                           <th className="px-3 py-2">NRP</th>
                           <th className="px-3 py-2">Nama</th>
-                          <th className="px-3 py-2 text-right whitespace-nowrap">Total Talangan</th>
-                          <th className="px-3 py-2 text-right whitespace-nowrap">Sudah Dibayar</th>
-                          <th className="px-3 py-2 text-right whitespace-nowrap">Sisa Hutang</th>
+                          <th className="px-3 py-2 text-right whitespace-nowrap">
+                            Total Talangan
+                          </th>
+                          <th className="px-3 py-2 text-right whitespace-nowrap">
+                            Sudah Dibayar
+                          </th>
+                          <th className="px-3 py-2 text-right whitespace-nowrap">
+                            Sisa Hutang
+                          </th>
+                          <th className="px-3 py-2 text-center whitespace-nowrap">
+                            Batas Waktu
+                          </th>
                           <th className="px-3 py-2 text-center">Status</th>
                           <th className="px-3 py-2">Catatan</th>
                           <th className="px-3 py-2">Validasi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {parsedResult.rows.map((row) => (
-                          <tr
-                            key={row.rowNumber}
-                            className={row.status === 'invalid' ? 'bg-rose-50/50' : 'bg-white'}
-                          >
-                            <td className="px-3 py-2 font-mono text-slate-500">{row.rowNumber}</td>
-                            <td className="px-3 py-2 font-mono text-slate-800 whitespace-nowrap">
-                              {row.nrp || '-'}
-                            </td>
-                            <td className="px-3 py-2 text-slate-800 font-medium whitespace-nowrap">
-                              {row.namaAnggota}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
-                              {formatRp(row.totalTalangan)}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-emerald-700 whitespace-nowrap">
-                              {formatRp(row.sudahDibayar)}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
-                              {formatRp(row.sisaHutang)}
-                            </td>
-                            <td className="px-3 py-2 text-center whitespace-nowrap">
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                  row.debitStatus === 'paid_off'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {row.debitStatus === 'paid_off' ? 'LUNAS' : 'AKTIF'}
-                              </span>
-                            </td>
-                            <td
-                              className="px-3 py-2 text-slate-600 max-w-[180px] truncate"
-                              title={row.catatan}
+                        {parsedResult.rows.map((row) => {
+                          const effectiveRowDue =
+                            rowDueDatesByRowNumber.get(row.rowNumber) ??
+                            (isBatchDueDateValid ? cleanBatchDueDate : '');
+                          return (
+                            <tr
+                              key={row.rowNumber}
+                              className={
+                                row.status === 'invalid' ? 'bg-rose-50/50' : 'bg-white'
+                              }
                             >
-                              {row.catatan}
-                            </td>
-                            <td className="px-3 py-2">
-                              {row.status === 'valid' ? (
-                                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold whitespace-nowrap">
-                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                                  Valid
+                              <td className="px-3 py-2 font-mono text-slate-500">
+                                {row.rowNumber}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-slate-800 whitespace-nowrap">
+                                {row.nrp || '-'}
+                              </td>
+                              <td className="px-3 py-2 text-slate-800 font-medium whitespace-nowrap">
+                                {row.namaAnggota}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                                {formatRp(row.totalTalangan)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-emerald-700 whitespace-nowrap">
+                                {formatRp(row.sudahDibayar)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
+                                {formatRp(row.sisaHutang)}
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono whitespace-nowrap">
+                                {effectiveRowDue ? (
+                                  <span className="text-slate-800 font-semibold">
+                                    {effectiveRowDue}
+                                  </span>
+                                ) : (
+                                  <span className="text-rose-600 font-semibold">
+                                    Belum diisi
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-center whitespace-nowrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    row.debitStatus === 'paid_off'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {row.debitStatus === 'paid_off' ? 'LUNAS' : 'AKTIF'}
                                 </span>
-                              ) : (
-                                <span className="inline-flex items-start gap-1 text-rose-700 font-medium">
-                                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                                  <span>{row.errorReason}</span>
-                                </span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td
+                                className="px-3 py-2 text-slate-600 max-w-[180px] truncate"
+                                title={row.catatan}
+                              >
+                                {row.catatan}
+                              </td>
+                              <td className="px-3 py-2">
+                                {row.status === 'valid' ? (
+                                  <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold whitespace-nowrap">
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                    Valid
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-start gap-1 text-rose-700 font-medium">
+                                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                    <span>{row.errorReason}</span>
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
+                </div>
+              )}
+
+              {/* React Panel Persetujuan Overdue Admin saat 409 OVERDUE_ADMIN_APPROVAL_REQUIRED */}
+              {overdueOverrideRequired && (
+                <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-400 space-y-3 text-rose-950">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-xs font-extrabold uppercase tracking-wide text-rose-800">
+                        Persetujuan Overdue Admin Diperlukan (Batch Import)
+                      </p>
+                      <p className="text-xs text-rose-900 leading-relaxed">
+                        {overduePromptMessage ||
+                          'Salah satu atau lebih anggota dalam file impor memiliki siklus Gagal Debet (Dana Talangan) aktif yang sudah melewati batas waktu. Lengkapi persetujuan Admin di bawah lalu klik Proses Import Data kembali.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {isCallerAdmin ? (
+                    <div className="space-y-2 pt-2 border-t border-rose-200">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                        <ShieldCheck className="w-4 h-4 text-rose-600" />
+                        <span>Persetujuan Admin Aktif (tanpa ganti sesi)</span>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="batch-overdue-reason"
+                          className="block text-xs font-semibold text-rose-950 mb-1"
+                        >
+                          Alasan Persetujuan Overdue Batch{' '}
+                          <span className="text-rose-600">*</span>
+                        </label>
+                        <input
+                          id="batch-overdue-reason"
+                          type="text"
+                          value={overdueReason}
+                          onChange={(e) => setOverdueReason(e.target.value)}
+                          placeholder="Contoh: Disetujui Admin untuk rekonsiliasi import massal"
+                          className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 pt-2 border-t border-rose-200">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                        <ShieldCheck className="w-4 h-4 text-rose-600" />
+                        <span>
+                          Otorisasi Admin di Tempat (sesi operator tetap aktif)
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label
+                            htmlFor="batch-admin-override-email"
+                            className="block text-xs font-semibold text-rose-950 mb-1"
+                          >
+                            Email Admin <span className="text-rose-600">*</span>
+                          </label>
+                          <input
+                            id="batch-admin-override-email"
+                            type="email"
+                            autoComplete="off"
+                            value={adminOverrideEmail}
+                            onChange={(e) => setAdminOverrideEmail(e.target.value)}
+                            placeholder="admin@koperasi.id"
+                            className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="batch-admin-override-password"
+                            className="block text-xs font-semibold text-rose-950 mb-1"
+                          >
+                            Password Admin <span className="text-rose-600">*</span>
+                          </label>
+                          <input
+                            id="batch-admin-override-password"
+                            type="password"
+                            autoComplete="new-password"
+                            value={adminOverridePassword}
+                            onChange={(e) => setAdminOverridePassword(e.target.value)}
+                            placeholder="Password Admin"
+                            className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="batch-overdue-reason"
+                          className="block text-xs font-semibold text-rose-950 mb-1"
+                        >
+                          Alasan Persetujuan Overdue Batch{' '}
+                          <span className="text-rose-600">*</span>
+                        </label>
+                        <input
+                          id="batch-overdue-reason"
+                          type="text"
+                          value={overdueReason}
+                          onChange={(e) => setOverdueReason(e.target.value)}
+                          placeholder="Contoh: Disetujui Admin untuk import massal bulan berjalan"
+                          className="w-full px-3 py-2 bg-white border border-rose-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-rose-500"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -687,7 +1110,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                       style={{ width: `${progressPercent}%` }}
                     />
                   </div>
-                  <p className="text-[11px] text-emerald-800 truncate">{progressState.label}</p>
+                  <p className="text-[11px] text-emerald-800 truncate">
+                    {progressState.label}
+                  </p>
                 </div>
               )}
 
@@ -701,13 +1126,15 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                   }`}
                 >
                   <p className="font-bold">
-                    Hasil Import: {importResult.successCount} berhasil, {importResult.failedCount} gagal.
+                    Hasil Import: {importResult.successCount} berhasil,{' '}
+                    {importResult.failedCount} gagal.
                   </p>
                   {importResult.errors.length > 0 && (
                     <ul className="list-disc pl-5 space-y-1 text-[11px] text-rose-700">
                       {importResult.errors.map((errItem, idx) => (
                         <li key={`${errItem.rowNumber}-${idx}`}>
-                          Baris {errItem.rowNumber} ({errItem.nrp} - {errItem.nama}): {errItem.reason}
+                          Baris {errItem.rowNumber} ({errItem.nrp} - {errItem.nama}):{' '}
+                          {errItem.reason}
                         </li>
                       ))}
                     </ul>
@@ -741,7 +1168,9 @@ export const FailedDebitExportImportModal: React.FC<FailedDebitExportImportModal
                   ) : (
                     <Upload className="w-4 h-4" />
                   )}
-                  Proses Import Data
+                  {overdueOverrideRequired
+                    ? 'Ulangi Import dengan Persetujuan Admin'
+                    : 'Proses Import Data'}
                 </button>
               </div>
             </div>
