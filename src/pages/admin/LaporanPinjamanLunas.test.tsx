@@ -2,6 +2,104 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const hookHarness = vi.hoisted(() => ({
+  active: false,
+  index: 0,
+  states: [] as unknown[],
+  contextValue: undefined as unknown,
+  beginRender() {
+    this.index = 0;
+  },
+  reset() {
+    this.active = false;
+    this.index = 0;
+    this.states = [];
+    this.contextValue = undefined;
+  },
+}));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+
+  const useStateMock = ((initialState?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useState(initialState);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] =
+        typeof initialState === 'function'
+          ? (initialState as () => unknown)()
+          : initialState;
+    }
+    const setState = (next: unknown) => {
+      hookHarness.states[idx] =
+        typeof next === 'function'
+          ? (next as (prev: unknown) => unknown)(hookHarness.states[idx])
+          : next;
+    };
+    return [hookHarness.states[idx], setState];
+  }) as typeof actual.useState;
+
+  const useRefMock = ((initialValue?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useRef(initialValue);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] = { current: initialValue };
+    }
+    return hookHarness.states[idx];
+  }) as typeof actual.useRef;
+
+  const useEffectMock: typeof actual.useEffect = (effect, deps) => {
+    if (!hookHarness.active) {
+      return actual.useEffect(effect, deps);
+    }
+  };
+
+  const useCallbackMock = ((fn: unknown, deps: readonly unknown[]) => {
+    if (!hookHarness.active) {
+      return actual.useCallback(fn as never, deps as never);
+    }
+    return fn;
+  }) as typeof actual.useCallback;
+
+  const useMemoMock: typeof actual.useMemo = (factory, deps) => {
+    if (!hookHarness.active) {
+      return actual.useMemo(factory, deps);
+    }
+    return factory();
+  };
+
+  const useContextMock: typeof actual.useContext = (ctx) => {
+    if (!hookHarness.active) {
+      return actual.useContext(ctx);
+    }
+    return hookHarness.contextValue as never;
+  };
+
+  return {
+    ...actual,
+    useState: useStateMock,
+    useRef: useRefMock,
+    useEffect: useEffectMock,
+    useCallback: useCallbackMock,
+    useMemo: useMemoMock,
+    useContext: useContextMock,
+    default: {
+      ...((actual as { default?: Record<string, unknown> }).default ?? actual),
+      useState: useStateMock,
+      useRef: useRefMock,
+      useEffect: useEffectMock,
+      useCallback: useCallbackMock,
+      useMemo: useMemoMock,
+      useContext: useContextMock,
+    },
+  };
+});
+
 import LaporanPinjamanLunas from './LaporanPinjamanLunas';
 import LoanSubsidiaryLedgerModal, {
   buildLoanSubsidiaryLedger,
@@ -288,6 +386,124 @@ describe('LaporanPinjamanLunas Page Component', () => {
     expect(html).toContain('Siap Diringkas (4 akad)');
     expect(html).toMatch(/data-testid="btn-execute-prune-2026"[^>]*disabled=""/);
     expect(html).not.toMatch(/data-testid="btn-execute-prune-2024"[^>]*disabled=""/);
+
+    const detailModalHtml = renderToStaticMarkup(
+      <LaporanPinjamanLunas
+        initialData={combinedSummary}
+        initialLoanTypes={sampleLoanTypes}
+        initialSelectedRow={topupSettledRow}
+      />
+    );
+    expect(detailModalHtml).toContain('Lunas Kompensasi Top-Up');
+  });
+
+  it('executes safe Ringkas Arsip Tahunan modal flow via GET/POST /api/loans/prune-summaries with 0 native alert/confirm/prompt', async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const alertSpy = vi.fn();
+    const confirmSpy = vi.fn();
+    const promptSpy = vi.fn();
+    (globalThis as { window?: unknown }).window = {
+      alert: alertSpy,
+      confirm: confirmSpy,
+      prompt: promptSpy,
+    };
+
+    const findElementByTestId = (
+      node: React.ReactNode,
+      testId: string
+    ): React.ReactElement<any> | null => {
+      if (node === null || node === undefined || typeof node === 'boolean') return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const found = findElementByTestId(child, testId);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (React.isValidElement(node)) {
+        const props = (node.props ?? {}) as Record<string, any>;
+        if (props['data-testid'] === testId) return node;
+        if (props.children !== undefined) return findElementByTestId(props.children, testId);
+      }
+      return null;
+    };
+
+    const renderPage = () => {
+      hookHarness.active = true;
+      hookHarness.beginRender();
+      try {
+        return LaporanPinjamanLunas({
+          initialData: mockSummary,
+          initialLoanTypes: sampleLoanTypes,
+        });
+      } finally {
+        hookHarness.active = false;
+      }
+    };
+
+    try {
+      vi.mocked(apiFetch).mockReset();
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          success: true,
+          years: [
+            { year: 2024, active_count: 0, paid_count: 10, prunable_count: 4, eligible: true },
+          ],
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          year: 2024,
+          prunedLoansCount: 4,
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          years: [
+            { year: 2024, active_count: 0, paid_count: 10, prunable_count: 0, eligible: false },
+          ],
+        });
+
+      const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      let tree = renderPage();
+      const openBtn = findElementByTestId(tree, 'open-prune-summaries-modal-btn');
+      expect(openBtn).not.toBeNull();
+      openBtn!.props.onClick();
+      await flushMicrotasks();
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/loans/prune-summaries', { method: 'GET' });
+
+      tree = renderPage();
+      const executeBtn = findElementByTestId(tree, 'btn-execute-prune-2024');
+      expect(executeBtn).not.toBeNull();
+      executeBtn!.props.onClick();
+      await flushMicrotasks();
+
+      expect(apiFetch).toHaveBeenCalledWith('/api/loans/prune-summaries', {
+        method: 'POST',
+        body: JSON.stringify({ year: 2024 }),
+      });
+
+      tree = renderPage();
+      const bannerHtml = renderToStaticMarkup(tree as React.ReactElement);
+      expect(bannerHtml).toContain('data-testid="prune-modal-banner"');
+      expect(bannerHtml).toContain(
+        'Arsip tahun 2024 berhasil diringkas (4 akad pinjaman lunas).'
+      );
+      expect(bannerHtml).toContain('Sudah Diringkas');
+
+      expect(alertSpy).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(promptSpy).not.toHaveBeenCalled();
+      expect(bannerHtml).not.toContain('Gagal Debet');
+    } finally {
+      hookHarness.reset();
+      vi.mocked(apiFetch).mockReset();
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
   });
 });
 

@@ -3,8 +3,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ApprovalPinjaman, { buildApprovalConfirmMessage } from './ApprovalPinjaman';
-import { loanService } from '../../services/loanService';
+import { loanService, getRealtimeMemberLoans } from '../../services/loanService';
+import { apiFetch } from '../../lib/apiClient';
 import * as exportUtils from '../../lib/exportUtils';
+
+vi.mock('../../lib/apiClient', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
+}));
 
 // Mock layout
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -713,6 +718,108 @@ describe('ApprovalPinjaman Page Component', () => {
       expect(html).toContain('3.500.000');
       expect(html).toContain('otomatis dilunasi kompensasi sebelum akad baru ini diaktifkan');
       expect(html).toContain('data-testid="btn-confirm-approve-loan"');
+    });
+
+    it('hydrates approval review modal via getRealtimeMemberLoans (no loan_schedules), handles empty parallel list, and has zero native alert/confirm/prompt or Gagal Debet', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        loans: [
+          {
+            id: 'loan-old-reg',
+            loan_number: 'LN-RT-OLD',
+            member_id: 'm-rt',
+            loan_type_code: 'REGULER',
+            status: 'active',
+            principal_amount: 4000000,
+            agreed_tenor_months: 8,
+            first_due_period: '2026-08',
+            monthly_installment: 500000,
+            last_installment_amount: 500000,
+            paid_terms_count: 3,
+            paid_principal: 1500000,
+            remaining_principal: 2500000,
+            next_unpaid_period: '2026-11',
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'PAY-OLD-1',
+                date: '2026-08-25',
+                period: '2026-08',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 3,
+                amount: 1500000,
+              },
+            ]),
+          },
+          {
+            id: 'loan-par-brg',
+            loan_number: 'LN-RT-BRG',
+            member_id: 'm-rt',
+            loan_type_code: 'PEMBIAYAAN_BARANG',
+            status: 'active',
+            principal_amount: 3000000,
+            agreed_tenor_months: 6,
+            first_due_period: '2026-09',
+            monthly_installment: 500000,
+            last_installment_amount: 500000,
+            paid_terms_count: 1,
+            paid_principal: 500000,
+            remaining_principal: 2500000,
+            next_unpaid_period: '2026-10',
+            payment_history_json: '[]',
+          },
+        ],
+      });
+
+      const rtLoans = await getRealtimeMemberLoans('m-rt');
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/loans?member_id=m-rt&realtime=1',
+        { method: 'GET', cache: 'no-store' }
+      );
+      expect(rtLoans).toHaveLength(2);
+
+      const pendingTopupLoan = {
+        id: 'loan-new-rt',
+        loan_number: 'LN-2026-RT-NEW',
+        member_id: 'm-rt',
+        loan_type_id: 'lt-reg',
+        loan_type_code: 'REGULER',
+        refinanced_loan_id: 'loan-old-reg',
+        topup_settlement_amount: 2500000,
+        amount: 6000000,
+        principal_amount: 6000000,
+        tenor: 12,
+        status: 'pending',
+        transaction_date: '2026-11-15',
+        loan_types: { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler' },
+        anggota: { id: 'm-rt', nrp: '777111', nama: 'Briptu Realtime' },
+      };
+
+      const htmlWithRealtime = renderToStaticMarkup(
+        <ApprovalPinjaman
+          initialTab="PENDING"
+          initialPinjamanList={[pendingTopupLoan]}
+          initialReviewLoan={pendingTopupLoan}
+          initialReviewRealtimeLoans={rtLoans}
+        />
+      );
+      expect(htmlWithRealtime).toContain('LN-RT-OLD');
+      expect(htmlWithRealtime).toContain('LN-RT-BRG');
+      expect(htmlWithRealtime).toContain('Paralel Tetap Berjalan');
+      expect(htmlWithRealtime).toContain('Jenis Sama (Top-Up)');
+      expect(htmlWithRealtime).toContain('2.500.000');
+      expect(htmlWithRealtime).toContain('3.500.000');
+
+      const emptyRealtimeHtml = renderToStaticMarkup(
+        <ApprovalPinjaman
+          initialTab="PENDING"
+          initialPinjamanList={[{ ...pendingTopupLoan, refinanced_loan_id: null, topup_settlement_amount: 0 }]}
+          initialReviewLoan={{ ...pendingTopupLoan, refinanced_loan_id: null, topup_settlement_amount: 0 }}
+          initialReviewRealtimeLoans={[]}
+        />
+      );
+      expect(emptyRealtimeHtml).toContain('Anggota tidak memiliki pinjaman aktif lain saat ini.');
+      expect(emptyRealtimeHtml).not.toContain('data-testid="approval-topup-compensation-panel"');
+      expect(htmlWithRealtime).not.toContain('Gagal Debet');
     });
   });
 });

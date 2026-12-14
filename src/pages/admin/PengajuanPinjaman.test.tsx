@@ -13,7 +13,13 @@ import PengajuanPinjaman, {
   fetchSyncedActiveLoanApplicants,
   fetchSyncedActiveLoanTypes,
 } from './PengajuanPinjaman';
-import { loanService, MIN_REMAINING_THP } from '../../services/loanService';
+import {
+  loanService,
+  getRealtimeMemberLoans,
+  computeRealRemainingPrincipal,
+  computeEarliestUnpaidScheduleInfo,
+  MIN_REMAINING_THP,
+} from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
 import { apiFetch } from '../../lib/apiClient';
 import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
@@ -1776,6 +1782,134 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(bayarSendiriHtml).toContain('Bayar Sendiri (Mandiri)');
       expect(bayarSendiriHtml).toContain('data-testid="badge-bayar-sendiri"');
       expect(bayarSendiriHtml).toContain('BAYAR_SENDIRI (Pembayaran Mandiri)');
+    });
+
+    it('loads realtime parallel and same-type loans via getRealtimeMemberLoans without loan_schedules and renders both panels simultaneously', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockResolvedValueOnce({
+        loans: [
+          {
+            id: 'loan-rt-reg',
+            loan_number: 'LN-RT-REG',
+            member_id: 'm-rt-1',
+            loan_type_id: 'lt-reg',
+            loan_type_code: 'REGULER',
+            loan_type_name: 'Pinjaman Reguler',
+            principal_amount: 6000000,
+            agreed_tenor_months: 12,
+            first_due_period: '2026-08',
+            monthly_installment: 500000,
+            last_installment_amount: 500000,
+            paid_terms_count: 2,
+            paid_principal: 1000000,
+            remaining_principal: 5000000,
+            next_unpaid_period: '2026-10',
+            status: 'active',
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'RT-PAY-1',
+                date: '2026-08-25',
+                period: '2026-08',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 2,
+                amount: 1000000,
+              },
+            ]),
+          },
+          {
+            id: 'loan-rt-khs',
+            loan_number: 'LN-RT-KHS',
+            member_id: 'm-rt-1',
+            loan_type_id: 'lt-khusus',
+            loan_type_code: 'KHUSUS',
+            loan_type_name: 'Pinjaman Khusus',
+            principal_amount: 3000000,
+            agreed_tenor_months: 6,
+            first_due_period: '2026-09',
+            monthly_installment: 500000,
+            last_installment_amount: 500000,
+            paid_terms_count: 1,
+            paid_principal: 500000,
+            remaining_principal: 2500000,
+            next_unpaid_period: '2026-10',
+            status: 'active',
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'RT-KHS-1',
+                date: '2026-09-25',
+                period: '2026-09',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 1,
+                amount: 500000,
+              },
+            ]),
+          },
+        ],
+      });
+
+      const rtLoans = await getRealtimeMemberLoans('m-rt-1');
+      expect(mockedApiFetch).toHaveBeenCalledWith(
+        '/api/loans?member_id=m-rt-1&realtime=1',
+        { method: 'GET', cache: 'no-store' }
+      );
+      expect(rtLoans).toHaveLength(2);
+      expect(computeRealRemainingPrincipal(rtLoans[0])).toBe(5000000);
+      expect(computeEarliestUnpaidScheduleInfo(rtLoans[0]).minAllowedDateIso).toBe('2026-10-01');
+
+      const loanTypes: LoanType[] = [
+        { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler', max_duration_months: 24, is_active: true },
+        { id: 'lt-khusus', code: 'KHUSUS', name: 'Pinjaman Khusus', max_duration_months: 12, is_active: true },
+      ];
+
+      const mixedBreakdown = rtLoans.map((l) => {
+        const info = computeEarliestUnpaidScheduleInfo(l);
+        return {
+          id: l.id,
+          loanNumber: l.loan_number || l.id,
+          loanTypeId: l.loan_type_id,
+          loanTypeCode: l.loan_type_code || undefined,
+          typeName: l.loan_type_name || 'Pinjaman',
+          tenor: Number(l.agreed_tenor_months ?? l.tenor ?? 1),
+          monthlyInstallment: Number(l.monthly_installment ?? 0),
+          remainingPrincipal: computeRealRemainingPrincipal(l),
+          unpaidCount: info.unpaidCount,
+          earliestUnpaidPeriodLabel: info.earliestUnpaidPeriodLabel,
+          minAllowedDateIso: info.minAllowedDateIso,
+          minAllowedDateLabel: info.minAllowedDateLabel,
+        };
+      });
+
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-rt-1"
+          initialAnggotaList={[{ id: 'm-rt-1', nrp: '778899', nama: 'Sertu Realtime' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-reg"
+          initialPurpose="Top-Up Reguler + Paralel Khusus"
+          initialAmount={10000000}
+          initialTenor={12}
+          initialLoanDate="2026-10-10"
+          initialActiveLoanBreakdown={mixedBreakdown}
+          initialThpData={{
+            master_thp: 8000000,
+            active_installments: 1000000,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 6800000,
+          }}
+        />
+      );
+
+      expect(html).toContain('data-testid="same-type-active-loan-alert"');
+      expect(html).toContain('LN-RT-REG');
+      expect(html).toContain('min="2026-10-01"');
+      expect(html).toContain('data-testid="parallel-active-loans-panel"');
+      expect(html).toContain('LN-RT-KHS');
+      expect(html).toContain('Paralel Tetap Berjalan');
+      expect(html).toContain('[Dilunasi Top-Up]');
+      expect(html).not.toContain('Gagal Debet');
     });
   });
 });

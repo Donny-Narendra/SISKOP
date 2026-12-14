@@ -371,7 +371,11 @@ describe('LoanDetailModal Component', () => {
     expect(loan200Html).toContain('1 dari 200 periode terbayar');
     expect(loan200Html).toContain('data-testid="schedule-large-tenor-controls"');
     expect(loan200Html).toContain('Hal 1/9');
+    expect(loan200Html).toContain('2027-12-31');
     expect(loan200Html).toContain('data-testid="loan-yearly-monthly-summary-section"');
+    expect(loan200Html).toContain('2026-01');
+    expect(loan200Html).toContain('200.000.000');
+    expect(loan200Html).toContain('199.000.000');
     expect(loan200Html).toContain('Cancel Pembayaran');
     expect(loan200Html).not.toContain('Gagal Debet');
 
@@ -415,5 +419,46 @@ describe('LoanDetailModal Component', () => {
     expect(topupPaidHtml).toContain('data-testid="topup-settlement-range-info"');
     expect(topupPaidHtml).toContain('Ke-1 s/d 4');
     expect(topupPaidHtml).toContain('data-testid="monthly-summary-pruned-note"');
+
+    const regularPaidHtml = renderToStaticMarkup(
+      <LoanDetailModal
+        isOpen={true}
+        loanId="loan-modal-regular-paid"
+        onClose={vi.fn()}
+        initialPinjaman={{
+          id: 'loan-modal-regular-paid',
+          member_id: 'm-1',
+          loan_type_code: 'REGULER',
+          status: 'paid',
+          closed_reason: 'LUNAS_NORMAL',
+          principal_amount: 2000000,
+          tenor: 2,
+          first_due_period: '2026-01',
+          monthly_installment: 1000000,
+          last_installment_amount: 1000000,
+          payment_history_json: JSON.stringify([
+            {
+              ref: 'PAY-REG-1',
+              date: '2026-01-31',
+              period: '2026-01',
+              kind: 'REGULAR',
+              from_term: 1,
+              to_term: 2,
+              amount: 2000000,
+            },
+          ]),
+          monthly_summary_json: JSON.stringify({
+            '2026-01': { paid: 2000000, remaining: 0, terms_paid: 2 },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { disbursed: 2000000, paid: 2000000, end_remaining: 0, terms_paid: 2 },
+          }),
+        }}
+        initialSchedules={[]}
+      />
+    );
+    expect(regularPaidHtml).toContain('Lunas Reguler');
+    expect(regularPaidHtml).not.toContain('Lunas Kompensasi Top-Up');
+    expect(regularPaidHtml).not.toContain('Gagal Debet');
   });
 });

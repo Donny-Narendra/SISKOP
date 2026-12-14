@@ -228,6 +228,13 @@ describe('DetailPinjaman Bulk Audit Settlement Helpers & Modal', () => {
     expect(html200).toContain('Hal 1/9');
     expect(html200).toContain('data-testid="loan-yearly-monthly-summary-section"');
     expect(html200).toContain('Ringkasan Tahunan &amp; Bulanan');
+    expect(html200).toContain('2026-02');
+    expect(html200).toContain('200.000.000');
+    expect(html200).toContain('199.000.000');
+    expect(html200).toContain('200 Bulan');
+    expect(html200).toContain('199 Bulan tersisa');
+    expect(html200).toContain('2028-01-31');
+    expect(html200).toContain('Pilih Termin Ke-24');
     expect(html200).toContain('data-testid="btn-cancel-payment-PAY-2026-001"');
     expect(html200).toContain('Cancel Pembayaran');
     expect(html200).not.toContain('Gagal Debet');
@@ -323,5 +330,6 @@ describe('DetailPinjaman Bulk Audit Settlement Helpers & Modal', () => {
     );
 
     expect(regularPaidHtml).toContain('Lunas Reguler');
+    expect(regularPaidHtml).not.toContain('Gagal Debet');
   });
 });

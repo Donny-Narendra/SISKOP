@@ -21,6 +21,7 @@ interface RecordedQuery {
 
 function createMockDb(options?: {
   firstResolver?: (sql: string, bindings: unknown[]) => unknown;
+  allResolver?: (sql: string, bindings: unknown[]) => unknown[];
   throwOnPrepare?: boolean;
 }) {
   const queries: RecordedQuery[] = [];
@@ -50,8 +51,11 @@ function createMockDb(options?: {
           runCalls.push({ sql, bindings: [...entry.bindings] });
           return { success: true, meta: { changes: 1 } };
         },
-        async all() {
-          return { results: [], success: true };
+        async all<T = unknown>() {
+          const results = options?.allResolver
+            ? options.allResolver(sql, entry.bindings)
+            : [];
+          return { results: results as T[], success: true };
         },
       };
 
@@ -203,6 +207,93 @@ describe('functions/lib/dashboardMetrics helpers', () => {
 
   describe('recalculateDashboardMetrics & safeRecalculateDashboardMetrics', () => {
     it('menjalankan agregasi SQL dengan ON CONFLICT(id) DO UPDATE dan status lunas completed/paid_off/paid', async () => {
+      const now = new Date();
+      const currentPeriodWib = getCurrentPeriodWib(now);
+      const currentYearWib = getCurrentYearWib(now);
+
+      const paidActiveLoans = Array.from({ length: 10 }, (_, idx) => ({
+        id: `loan-paid-cur-${idx + 1}`,
+        loan_number: `LN-PAID-${idx + 1}`,
+        member_id: `mem-p-${idx + 1}`,
+        loan_type_id: 'lt-reg',
+        loan_type_code: 'REGULER',
+        principal_amount: 12000000,
+        amount: 12000000,
+        tenor: 12,
+        agreed_tenor_months: 12,
+        monthly_target: 1000000,
+        planned_installment_amount: 1000000,
+        monthly_installment: 1000000,
+        last_installment_amount: 1000000,
+        first_due_period: currentPeriodWib,
+        paid_terms_count: 6,
+        paid_principal: 6000000,
+        remaining_principal: 6000000,
+        sisa_pinjaman: 6000000,
+        status: 'active',
+        member_membership_status: 'ACTIVE',
+        payment_history_json: JSON.stringify([
+          {
+            ref: `PAY-${idx + 1}`,
+            date: `${currentPeriodWib}-10`,
+            period: currentPeriodWib,
+            kind: 'REGULAR',
+            from_term: 1,
+            to_term: 6,
+            amount: 6000000,
+          },
+        ]),
+        monthly_summary_json: '{}',
+        yearly_summary_json: '{}',
+      }));
+
+      const unpaidActiveLoans = Array.from({ length: 4 }, (_, idx) => ({
+        id: `loan-unpaid-cur-${idx + 1}`,
+        loan_number: `LN-UNPAID-${idx + 1}`,
+        member_id: `mem-u-${idx + 1}`,
+        loan_type_id: 'lt-reg',
+        loan_type_code: 'REGULER',
+        principal_amount: 6000000,
+        amount: 6000000,
+        tenor: 12,
+        agreed_tenor_months: 12,
+        monthly_target: 500000,
+        planned_installment_amount: 500000,
+        monthly_installment: 500000,
+        last_installment_amount: 500000,
+        first_due_period: currentPeriodWib,
+        paid_terms_count: 0,
+        paid_principal: 0,
+        remaining_principal: 6000000,
+        sisa_pinjaman: 6000000,
+        status: 'active',
+        member_membership_status: 'ACTIVE',
+        payment_history_json: '[]',
+        monthly_summary_json: '{}',
+        yearly_summary_json: '{}',
+      }));
+
+      const paidOffYearLoans = [
+        ...Array.from({ length: 9 }, (_, idx) => ({
+          id: `loan-closed-${idx + 1}`,
+          closed_at: `${currentYearWib}-05-15`,
+          payment_history_json: '[]',
+          updated_at: null,
+          disbursed_at: null,
+          approved_at: null,
+          created_at: null,
+        })),
+        {
+          id: 'loan-closed-prev-year',
+          closed_at: `${currentYearWib - 1}-12-20`,
+          payment_history_json: '[]',
+          updated_at: null,
+          disbursed_at: null,
+          approved_at: null,
+          created_at: null,
+        },
+      ];
+
       const { db, queries, runCalls } = createMockDb({
         firstResolver: (sql) => {
           if (sql.includes('FROM anggota')) {
@@ -210,12 +301,6 @@ describe('functions/lib/dashboardMetrics helpers', () => {
           }
           if (sql.includes('FROM sales')) {
             return { total_today: 1750000 };
-          }
-          if (sql.includes('active_loans_per_loan')) {
-            return { active_loans_count: 14, active_loans_balance: 84000000 };
-          }
-          if (sql.includes('paid_off_loan_dates')) {
-            return { cnt: 9 };
           }
           if (sql.includes('FROM products')) {
             return { cnt: 6 };
@@ -226,9 +311,6 @@ describe('functions/lib/dashboardMetrics helpers', () => {
           if (sql.includes('COUNT(DISTINCT md.member_id)')) {
             return { cnt: 112 };
           }
-          if (sql.includes('FROM loan_schedules ls')) {
-            return { installment_paid_count: 10, installment_unpaid_count: 4 };
-          }
           if (sql.includes('member_deposit_buckets')) {
             return {
               savings_pokok_total: 15000000,
@@ -238,6 +320,15 @@ describe('functions/lib/dashboardMetrics helpers', () => {
             };
           }
           return null;
+        },
+        allResolver: (sql) => {
+          if (sql.includes('FROM loans l')) {
+            return [...paidActiveLoans, ...unpaidActiveLoans];
+          }
+          if (sql.includes("IN ('completed', 'paid_off', 'paid')")) {
+            return paidOffYearLoans;
+          }
+          return [];
         },
       });
 
@@ -259,8 +350,11 @@ describe('functions/lib/dashboardMetrics helpers', () => {
       expect(result.savings_belanja_total).toBe(45000000);
       expect(result.savings_lebaran_total).toBe(25000000);
 
-      const paidOffQuery = queries.find((q) => q.sql.includes('paid_off_loan_dates'));
+      const paidOffQuery = queries.find((q) =>
+        q.sql.includes("IN ('completed', 'paid_off', 'paid')")
+      );
       expect(paidOffQuery?.sql).toContain("IN ('completed', 'paid_off', 'paid')");
+      expect(queries.some((q) => q.sql.includes('loan_schedules'))).toBe(false);
 
       expect(runCalls).toHaveLength(1);
       expect(runCalls[0].sql).toContain('ON CONFLICT(id) DO UPDATE SET');

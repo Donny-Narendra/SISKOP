@@ -1,7 +1,113 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const hookHarness = vi.hoisted(() => ({
+  active: false,
+  index: 0,
+  states: [] as unknown[],
+  contextValue: undefined as unknown,
+  beginRender() {
+    this.index = 0;
+  },
+  reset() {
+    this.active = false;
+    this.index = 0;
+    this.states = [];
+    this.contextValue = undefined;
+  },
+}));
+
+vi.mock('react-router-dom', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-router-dom')>();
+  return {
+    ...actual,
+    useInRouterContext: () => (hookHarness.active ? false : actual.useInRouterContext()),
+  };
+});
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+
+  const useStateMock = ((initialState?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useState(initialState);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] =
+        typeof initialState === 'function'
+          ? (initialState as () => unknown)()
+          : initialState;
+    }
+    const setState = (next: unknown) => {
+      hookHarness.states[idx] =
+        typeof next === 'function'
+          ? (next as (prev: unknown) => unknown)(hookHarness.states[idx])
+          : next;
+    };
+    return [hookHarness.states[idx], setState];
+  }) as typeof actual.useState;
+
+  const useRefMock = ((initialValue?: unknown) => {
+    if (!hookHarness.active) {
+      return actual.useRef(initialValue);
+    }
+    const idx = hookHarness.index++;
+    if (!(idx in hookHarness.states)) {
+      hookHarness.states[idx] = { current: initialValue };
+    }
+    return hookHarness.states[idx];
+  }) as typeof actual.useRef;
+
+  const useEffectMock: typeof actual.useEffect = (effect, deps) => {
+    if (!hookHarness.active) {
+      return actual.useEffect(effect, deps);
+    }
+  };
+
+  const useCallbackMock = ((fn: unknown, deps: readonly unknown[]) => {
+    if (!hookHarness.active) {
+      return actual.useCallback(fn as never, deps as never);
+    }
+    return fn;
+  }) as typeof actual.useCallback;
+
+  const useMemoMock: typeof actual.useMemo = (factory, deps) => {
+    if (!hookHarness.active) {
+      return actual.useMemo(factory, deps);
+    }
+    return factory();
+  };
+
+  const useContextMock: typeof actual.useContext = (ctx) => {
+    if (!hookHarness.active) {
+      return actual.useContext(ctx);
+    }
+    return hookHarness.contextValue as never;
+  };
+
+  return {
+    ...actual,
+    useState: useStateMock,
+    useRef: useRefMock,
+    useEffect: useEffectMock,
+    useCallback: useCallbackMock,
+    useMemo: useMemoMock,
+    useContext: useContextMock,
+    default: {
+      ...((actual as { default?: Record<string, unknown> }).default ?? actual),
+      useState: useStateMock,
+      useRef: useRefMock,
+      useEffect: useEffectMock,
+      useCallback: useCallbackMock,
+      useMemo: useMemoMock,
+      useContext: useContextMock,
+    },
+  };
+});
+
 import {
   LoanMatrix,
   loadAvailableYearsData,
@@ -18,6 +124,8 @@ import {
   getLoanMatrix,
   getLoanMatrixAvailableYears,
   getCumulativePaidUpToMonth,
+  bulkCheckAllLoansUpToMonth,
+  batchCancelLoanPayments,
   LoanMatrixSummary,
   MonthLoanCell,
 } from '../../services/loanMatrixService';
@@ -97,6 +205,8 @@ vi.mock('../../services/loanMatrixService', async () => {
     ...actual,
     getLoanMatrixAvailableYears: vi.fn().mockResolvedValue([2027, 2026, 2025, 2024]),
     getLoanMatrix: vi.fn().mockResolvedValue(mockSummaryData),
+    bulkCheckAllLoansUpToMonth: vi.fn(actual.bulkCheckAllLoansUpToMonth),
+    batchCancelLoanPayments: vi.fn(actual.batchCancelLoanPayments),
   };
 });
 
@@ -2199,6 +2309,274 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       const filtered = computeLoanMatrixKpi(pituRows, 2026, satkerSummaryData, false);
       expect(filtered.totalCollectedYTD).toBe(500000);
       expect(filtered.complianceYTD).toBe(50);
+    });
+  });
+
+  describe('Phase 117 Engine 1: Zero Native alert/confirm/prompt, Inline Bulk Error Banner, & Cancel Pembayaran Modal', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+
+    const findElementByTestId = (
+      node: React.ReactNode,
+      testId: string
+    ): React.ReactElement<any> | null => {
+      if (node === null || node === undefined || typeof node === 'boolean') {
+        return null;
+      }
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const found = findElementByTestId(child, testId);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (React.isValidElement(node)) {
+        const props = (node.props ?? {}) as Record<string, any>;
+        if (props['data-testid'] === testId) {
+          return node;
+        }
+        if (props.children !== undefined) {
+          return findElementByTestId(props.children, testId);
+        }
+      }
+      return null;
+    };
+
+    const renderLoanMatrixTree = (props: Record<string, any>) => {
+      hookHarness.active = true;
+      hookHarness.beginRender();
+      try {
+        const outerEl = LoanMatrix(props) as React.ReactElement<any>;
+        const ContentFn = outerEl.type as (p: Record<string, any>) => React.ReactNode;
+        return ContentFn(outerEl.props);
+      } finally {
+        hookHarness.active = false;
+      }
+    };
+
+    const engine1MatrixSummary: LoanMatrixSummary = {
+      year: 2026,
+      complianceYTD: 100,
+      totalCollectedYTD: 1000000,
+      projectedNextMonth: 1000000,
+      unpaidMembersCount: 1,
+      members: [
+        {
+          id: 'loan-e1-1',
+          loanId: 'loan-e1-1',
+          loanNumber: 'LN-E1-001',
+          status: 'active',
+          memberId: 'mem-e1-1',
+          nrp: '88010011',
+          nama: 'Serma Teguh',
+          satker: 'POLRES',
+          loanTypeCode: 'REGULER',
+          loanTypeName: 'Pinjaman Reguler',
+          agreedTenorMonths: 12,
+          tenor: 12,
+          totalPaidAllTime: 1000000,
+          paidInstallmentsCount: 1,
+          totalInstallmentsCount: 12,
+          isLoanActive: true,
+          totalLoans: 1,
+          complianceYTD: 100,
+          months: {
+            1: {
+              month: 1,
+              year: 2026,
+              status: 'PAID',
+              targetAmount: 1000000,
+              paidAmount: 1000000,
+              loanId: 'loan-e1-1',
+              loanNumber: 'LN-E1-001',
+              periodNumber: 1,
+              tenor: 12,
+              scheduleId: 'virt:loan-e1-1:1',
+            },
+            2: {
+              month: 2,
+              year: 2026,
+              status: 'UNPAID',
+              targetAmount: 1000000,
+              paidAmount: 0,
+              loanId: 'loan-e1-1',
+              loanNumber: 'LN-E1-001',
+              periodNumber: 2,
+              tenor: 12,
+              scheduleId: 'virt:loan-e1-1:2',
+            },
+            ...Array.from({ length: 10 }, (_, idx) => ({
+              month: idx + 3,
+              year: 2026,
+              status: 'PROJECTED' as const,
+              targetAmount: 1000000,
+              paidAmount: 0,
+              loanId: 'loan-e1-1',
+              loanNumber: 'LN-E1-001',
+              periodNumber: idx + 3,
+              tenor: 12,
+            })).reduce((acc, cell) => ({ ...acc, [cell.month]: cell }), {}),
+          },
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      hookHarness.reset();
+    });
+
+    afterEach(() => {
+      hookHarness.reset();
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+      vi.restoreAllMocks();
+    });
+
+    it('never calls window.alert, window.confirm, or window.prompt even when feedback.showToast is unavailable on bulk check error and renders inline React banner', async () => {
+      const alertSpy = vi.fn();
+      const confirmSpy = vi.fn();
+      const promptSpy = vi.fn();
+      (globalThis as { window?: unknown }).window = {
+        alert: alertSpy,
+        confirm: confirmSpy,
+        prompt: promptSpy,
+      };
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      vi.mocked(bulkCheckAllLoansUpToMonth).mockRejectedValueOnce(
+        new Error('Koneksi D1 gagal sementara')
+      );
+
+      // Simulate missing FeedbackContext (feedback?.showToast === undefined)
+      hookHarness.contextValue = undefined;
+      const baseProps = {
+        initialData: engine1MatrixSummary,
+        initialYear: 2026,
+        initialSatker: 'ALL',
+      };
+
+      let tree = renderLoanMatrixTree(baseProps);
+      const openBulkBtn = findElementByTestId(tree, 'bulk-check-all-btn');
+      expect(openBulkBtn).not.toBeNull();
+      openBulkBtn!.props.onClick();
+
+      tree = renderLoanMatrixTree(baseProps);
+      const confirmBulkBtn = findElementByTestId(tree, 'confirm-check-all-btn');
+      expect(confirmBulkBtn).not.toBeNull();
+
+      await confirmBulkBtn!.props.onClick();
+
+      expect(alertSpy).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      tree = renderLoanMatrixTree(baseProps);
+      const inlineErrorEl = findElementByTestId(tree, 'loan-matrix-inline-error');
+      expect(inlineErrorEl).not.toBeNull();
+
+      const htmlWithInlineError = renderToStaticMarkup(tree as React.ReactElement);
+      expect(htmlWithInlineError).toContain('data-testid="loan-matrix-inline-error"');
+      expect(htmlWithInlineError).toContain('role="alert"');
+      expect(htmlWithInlineError).toContain(
+        'Terjadi kesalahan saat memproses centang massal pinjaman: Koneksi D1 gagal sementara'
+      );
+      expect(htmlWithInlineError).not.toContain('Gagal Debet');
+      expect(consoleErrorSpy).toHaveBeenCalled();
+    });
+
+    it('opens Cancel Pembayaran modal, executes batchCancelLoanPayments with Audit Mode without native dialogs, and renders 409 Conflict cleanly', async () => {
+      const alertSpy = vi.fn();
+      const confirmSpy = vi.fn();
+      const promptSpy = vi.fn();
+      (globalThis as { window?: unknown }).window = {
+        alert: alertSpy,
+        confirm: confirmSpy,
+        prompt: promptSpy,
+      };
+
+      vi.mocked(getLoanMatrix).mockResolvedValueOnce(engine1MatrixSummary);
+      vi.mocked(batchCancelLoanPayments)
+        .mockResolvedValueOnce({
+          success: true,
+          action: 'cancel_pembayaran',
+          cancelledCount: 1,
+          reversedAmount: 1000000,
+          totalCancelledAmount: 1000000,
+          auditMode: true,
+        })
+        .mockRejectedValueOnce(
+          new Error('Akad lunas sudah memiliki pinjaman aktif jenis REGULER baru')
+        );
+
+      hookHarness.contextValue = undefined;
+      const baseProps = {
+        initialData: engine1MatrixSummary,
+        initialYear: 2026,
+        initialSatker: 'ALL',
+      };
+
+      let tree = renderLoanMatrixTree(baseProps);
+      const openCancelBtn = findElementByTestId(tree, 'open-cancel-pembayaran-modal-btn');
+      expect(openCancelBtn).not.toBeNull();
+      openCancelBtn!.props.onClick();
+
+      tree = renderLoanMatrixTree(baseProps);
+      const cancelModalHtml = renderToStaticMarkup(tree as React.ReactElement);
+      expect(cancelModalHtml).toContain('data-testid="cancel-pembayaran-modal"');
+      expect(cancelModalHtml).toContain('Cancel Pembayaran Angsuran');
+      expect(cancelModalHtml).toContain('Entri Terakhir / LIFO per Akad');
+      expect(cancelModalHtml).toContain('Mode Audit / Histori Saja (Tanpa Kurangi Kas Brankas)');
+      expect(cancelModalHtml).toContain('409 Conflict');
+      expect(cancelModalHtml).not.toContain('Gagal Debet');
+
+      const auditCheckbox = findElementByTestId(tree, 'cancel-audit-mode-checkbox');
+      expect(auditCheckbox).not.toBeNull();
+      auditCheckbox!.props.onChange({ target: { checked: true } });
+
+      tree = renderLoanMatrixTree(baseProps);
+      const confirmCancelBtn = findElementByTestId(tree, 'confirm-cancel-pembayaran-btn');
+      expect(confirmCancelBtn).not.toBeNull();
+      await confirmCancelBtn!.props.onClick();
+
+      expect(batchCancelLoanPayments).toHaveBeenCalledWith({
+        items: [
+          {
+            loanId: 'loan-e1-1',
+            scheduleId: 'virt:loan-e1-1:1',
+            termNumber: 1,
+            period: '2026-01',
+          },
+        ],
+        auditMode: true,
+        recordCashFlow: false,
+      });
+
+      tree = renderLoanMatrixTree(baseProps);
+      const successHtml = renderToStaticMarkup(tree as React.ReactElement);
+      expect(successHtml).toContain('data-testid="cancel-pembayaran-result"');
+      expect(successHtml).toContain('Cancel Pembayaran Berhasil Diproses');
+      expect(successHtml).toContain('data-testid="loan-matrix-inline-success"');
+
+      // Verify 409 Conflict error inside modal when re-executed
+      const finishBtn = findElementByTestId(tree, 'finish-cancel-pembayaran-btn');
+      finishBtn!.props.onClick();
+      tree = renderLoanMatrixTree(baseProps);
+      findElementByTestId(tree, 'open-cancel-pembayaran-modal-btn')!.props.onClick();
+      tree = renderLoanMatrixTree(baseProps);
+      await findElementByTestId(tree, 'confirm-cancel-pembayaran-btn')!.props.onClick();
+
+      tree = renderLoanMatrixTree(baseProps);
+      const conflictHtml = renderToStaticMarkup(tree as React.ReactElement);
+      expect(conflictHtml).toContain('data-testid="cancel-pembayaran-error"');
+      expect(conflictHtml).toContain('409 Conflict:');
+
+      expect(alertSpy).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(promptSpy).not.toHaveBeenCalled();
+      expect(conflictHtml).not.toContain('Gagal Debet');
     });
   });
 });
