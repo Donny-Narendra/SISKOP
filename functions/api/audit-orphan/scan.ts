@@ -126,6 +126,13 @@ interface MemberScanRow {
   nrp: string;
   nama: string;
   status: string;
+  membership_status?: string | null;
+}
+
+interface MemberSettlementScanRow {
+  id: string;
+  member_id: string;
+  residual_credit_id: string | null;
 }
 
 interface MemberDepositScanRow {
@@ -197,6 +204,7 @@ interface OrphanScanDataset {
   sales: SaleScanRow[];
   storeCreditPayments: StoreCreditPaymentScanRow[];
   flexibleCredits: FlexibleCreditScanRow[];
+  memberSettlements?: MemberSettlementScanRow[];
   failedDebits?: FailedDebitScanRow[];
   failedDebitTransactions?: FailedDebitTxScanRow[];
 }
@@ -226,6 +234,13 @@ const FLEXIBLE_CREDIT_REPAYMENT_CATEGORIES = new Set<string>([
   'ANGSURAN_BAYAR_SENDIRI',
   'FLEXIBLE_CREDIT_REPAYMENT',
   'PELUNASAN_SISA_KLIRING',
+]);
+
+const CLEARANCE_CASH_FLOW_CATEGORIES = new Set<string>([
+  'KLIRING_ANGGOTA_KELUAR',
+  'PELUNASAN_DEFISIT_KLIRING',
+  'PEMBAYARAN_ANGSURAN_SISA_KLIRING',
+  'PEMBAYARAN_TITIPAN_SHU',
 ]);
 
 function hasRefInSets(refId: string, sets: ReadonlyArray<Set<string>>): boolean {
@@ -508,6 +523,21 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
     }
   }
 
+  const validSettlementIds = new Set<string>();
+  const validSettlementMemberIds = new Set<string>();
+  for (const ms of dataset.memberSettlements ?? []) {
+    const msId = String(ms.id || '').trim();
+    if (msId) {
+      validSettlementIds.add(msId);
+      validSettlementIds.add(msId.toUpperCase());
+    }
+    const msMemberId = String(ms.member_id || '').trim();
+    if (msMemberId) {
+      validSettlementMemberIds.add(msMemberId);
+      validSettlementMemberIds.add(msMemberId.toUpperCase());
+    }
+  }
+
   const allValidReferenceIds = new Set<string>([
     ...validLoanIds,
     ...validScheduleIds,
@@ -575,7 +605,9 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
     if (FLEXIBLE_CREDIT_REPAYMENT_CATEGORIES.has(catKey)) {
       const hasValidRepaymentRef =
         hasRefInSets(refId, [validFlexibleCreditIds, validFlexibleInstallmentRefs]) ||
-        (catKey === 'PELUNASAN_GAGAL_DEBET' && hasRefInSets(refId, [validFailedDebitIds]));
+        (catKey === 'PELUNASAN_GAGAL_DEBET' && hasRefInSets(refId, [validFailedDebitIds])) ||
+        (catKey === 'PELUNASAN_SISA_KLIRING' &&
+          hasRefInSets(refId, [validSettlementIds, validMemberIds, validSettlementMemberIds]));
       if (refId && !hasValidRepaymentRef) {
         findings.push({
           id,
@@ -687,7 +719,7 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       catKey === 'SETORAN_SIMPANAN' ||
       catKey === 'SIMPANAN' ||
       catKey === 'PENARIKAN_SIMPANAN' ||
-      catKey === 'KLIRING_ANGGOTA_KELUAR'
+      CLEARANCE_CASH_FLOW_CATEGORIES.has(catKey)
     ) {
       const receiptCodes = extractReceiptCodes(description);
       const hasValidReceiptInDesc = receiptCodes.some((code) => validDepositReceipts.has(code));
@@ -696,18 +728,23 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       let missingTarget = '';
       let reason = '';
 
-      if (catKey === 'KLIRING_ANGGOTA_KELUAR') {
+      if (CLEARANCE_CASH_FLOW_CATEGORIES.has(catKey)) {
         const hasValidKliringRef =
           hasValidGenericRefId ||
-          (Boolean(refId) &&
-            (validMemberIds.has(refId) ||
-              validDepositTxIds.has(refId) ||
-              validMemberDepositIds.has(refId)));
+          hasRefInSets(refId, [
+            validSettlementIds,
+            validMemberIds,
+            validFlexibleCreditIds,
+            validFlexibleInstallmentRefs,
+            validSettlementMemberIds,
+            validDepositTxIds,
+            validMemberDepositIds,
+          ]);
         if (!hasValidKliringRef && !hasValidMemberNrp) {
-          missingTarget = 'anggota / deposit_transactions';
+          missingTarget = 'anggota / member_settlements / flexible_credits';
           reason = refId
-            ? `reference_id "${refId}" untuk kliring anggota keluar tidak ditemukan di tabel anggota maupun deposit_transactions.`
-            : 'Data anggota atau transaksi penutupan untuk mutasi kliring keluar tidak ditemukan.';
+            ? `reference_id "${refId}" untuk mutasi kliring anggota keluar (${cf.category}) tidak ditemukan di tabel member_settlements, anggota, maupun flexible_credits.`
+            : `Data anggota atau penyelesaian kliring keluar (${cf.category}) tidak ditemukan.`;
         }
       } else if (catKey === 'PENARIKAN_SIMPANAN') {
         const hasValidWithdrawalRef =
@@ -1347,7 +1384,12 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
         return cfRefIds.has(ref) || cfReceiptCodes.has(ref.toUpperCase());
       }) ||
       (matchedEngine1Entries.some((entry) => entry.kind === 'KOMPENSASI_TOPUP') &&
-        cfRefIds.has(loan.id))
+        cfRefIds.has(loan.id)) ||
+      (matchedEngine1Entries.some((entry) => entry.kind === 'KOMPENSASI_KLIRING') &&
+        (validSettlementMemberIds.has(loan.member_id) ||
+          ['RESIGNED', 'RESIGNED_DEBT'].includes(
+            String(member?.membership_status || '').trim().toUpperCase()
+          )))
     ) {
       hasCashFlow = true;
     } else if (periodNumber > 0 && cfLoanPeriodKeys.has(`${loanNumberUpper}::${periodNumber}`)) {
@@ -1502,6 +1544,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     salesRes,
     storeCreditPaymentsRes,
     flexibleCreditsRes,
+    memberSettlementsRes,
     failedDebitsRes,
     failedDebitTransactionsRes,
   ] = await Promise.all([
@@ -1526,7 +1569,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
               receipt_number, notes, payment_method, created_at
        FROM loan_repayments`
     ).all<LoanRepaymentScanRow>(),
-    env.DB.prepare('SELECT id, nrp, nama, status FROM anggota').all<MemberScanRow>(),
+    env.DB.prepare('SELECT id, nrp, nama, status, membership_status FROM anggota').all<MemberScanRow>(),
     env.DB.prepare(
       'SELECT id, member_id, deposit_type_id, balance, created_at FROM member_deposits'
     ).all<MemberDepositScanRow>(),
@@ -1545,6 +1588,9 @@ export const onRequestGet: AppPagesFunction = async (context) => {
               additions_json, installments_json
        FROM flexible_credits`
     ).all<FlexibleCreditScanRow>(),
+    env.DB.prepare(
+      'SELECT id, member_id, residual_credit_id FROM member_settlements'
+    ).all<MemberSettlementScanRow>(),
     env.DB.prepare('SELECT id FROM failed_debits').all<FailedDebitScanRow>(),
     env.DB.prepare('SELECT id, receipt_number FROM failed_debit_transactions').all<FailedDebitTxScanRow>(),
   ]);
@@ -1562,6 +1608,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     sales: salesRes.results ?? [],
     storeCreditPayments: storeCreditPaymentsRes.results ?? [],
     flexibleCredits: flexibleCreditsRes.results ?? [],
+    memberSettlements: memberSettlementsRes.results ?? [],
     failedDebits: failedDebitsRes.results ?? [],
     failedDebitTransactions: failedDebitTransactionsRes.results ?? [],
   };

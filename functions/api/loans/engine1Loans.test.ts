@@ -561,9 +561,18 @@ function createStatefulEngine1Db(seed?: {
         success: true,
       };
     }
-    if (norm.startsWith('SELECT id, nrp, nama, status FROM anggota')) {
+    if (
+      norm.startsWith('SELECT id, nrp, nama, status FROM anggota') ||
+      norm.startsWith('SELECT id, nrp, nama, status, membership_status FROM anggota')
+    ) {
       return {
-        results: members.map((m) => ({ id: m.id, nrp: m.nrp, nama: m.nama, status: m.status })),
+        results: members.map((m) => ({
+          id: m.id,
+          nrp: m.nrp,
+          nama: m.nama,
+          status: m.status,
+          membership_status: m.membership_status,
+        })),
         success: true,
       };
     }

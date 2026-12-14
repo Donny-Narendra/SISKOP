@@ -1,3 +1,4 @@
+import { parseDepositSummaryJson } from '../../src/shared/engines/depositSummaryEngine';
 import {
   generateVirtualLoanSchedule,
   isValidPeriodKey,
@@ -95,6 +96,118 @@ export interface ActiveLoanMetricRow extends LoanD1Row {
   member_membership_status: string | null;
 }
 
+type SavingsMetricBucket = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN' | '';
+
+interface ActiveMemberDepositMetricRow {
+  id: string;
+  member_id: string;
+  md_deposit_type_code: string | null;
+  dt_code: string | null;
+  dt_name: string | null;
+  balance: number | null;
+  total_in_all_time: number | null;
+  last_paid_period: string | null;
+  status: string | null;
+  is_terminated: number | null;
+  monthly_summary_json: string | null;
+}
+
+interface LegacyDepositTxAggRow {
+  member_deposit_id: string;
+  tx_count: number;
+  net_amount: number;
+  paid_current_wajib: number;
+}
+
+function classifyDepositMetricBucket(
+  mdCode?: string | null,
+  dtCode?: string | null,
+  dtName?: string | null
+): SavingsMetricBucket {
+  const candidates = [mdCode, dtCode, dtName]
+    .map((v) => String(v || '').trim().toUpperCase())
+    .filter(Boolean);
+
+  for (const key of candidates) {
+    if (key === 'SP' || key === 'POKOK' || key.includes('POKOK')) return 'POKOK';
+    if (key === 'SW' || key === 'WAJIB' || key.includes('WAJIB')) return 'WAJIB';
+    if (key === 'SB' || key === 'BELANJA' || key.includes('BELANJA')) return 'BELANJA';
+    if (
+      key === 'SL' ||
+      key === 'SHR' ||
+      key === 'HARI_RAYA' ||
+      key === 'THR' ||
+      key === 'LEBARAN' ||
+      key.includes('LEBARAN') ||
+      key.includes('HARI RAYA')
+    ) {
+      return 'LEBARAN';
+    }
+  }
+  return '';
+}
+
+async function fetchLegacyDepositTxAggChunked(
+  db: D1Database,
+  depositIds: string[],
+  currentMonthWib: number,
+  currentYearWib: number
+): Promise<Map<string, { txCount: number; netAmount: number; paidCurrentWajib: number }>> {
+  const result = new Map<
+    string,
+    { txCount: number; netAmount: number; paidCurrentWajib: number }
+  >();
+  const uniqueIds = Array.from(new Set(depositIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
+
+  const CHUNK = 40;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT
+           member_deposit_id,
+           COUNT(*) AS tx_count,
+           COALESCE(
+             SUM(
+               CASE
+                 WHEN LOWER(COALESCE(transaction_type, 'deposit')) IN ('withdrawal', 'termination')
+                 THEN -COALESCE(amount, 0)
+                 ELSE COALESCE(amount, 0)
+               END
+             ),
+             0
+           ) AS net_amount,
+           MAX(
+             CASE
+               WHEN for_month = ?
+                 AND for_year = ?
+                 AND LOWER(COALESCE(transaction_type, 'deposit')) = 'deposit'
+                 AND amount > 0
+               THEN 1
+               ELSE 0
+             END
+           ) AS paid_current_wajib
+         FROM deposit_transactions
+         WHERE member_deposit_id IN (${placeholders})
+         GROUP BY member_deposit_id`
+      )
+      .bind(currentMonthWib, currentYearWib, ...slice)
+      .all<LegacyDepositTxAggRow>();
+
+    for (const row of res.results ?? []) {
+      result.set(row.member_deposit_id, {
+        txCount: toIntRupiah(row.tx_count, 0),
+        netAmount: toIntRupiah(row.net_amount, 0),
+        paidCurrentWajib: toIntRupiah(row.paid_current_wajib, 0),
+      });
+    }
+  }
+
+  return result;
+}
+
 interface PaidOffLoanMetricRow {
   id: string;
   closed_at: string | null;
@@ -154,8 +267,7 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
     paidOffLoansRes,
     criticalStockRow,
     parkedNotesRow,
-    wajibPaidRow,
-    savingsRow,
+    activeMemberDepositsRes,
   ] = await Promise.all([
     db
       .prepare(
@@ -224,96 +336,96 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
     db
       .prepare(
         `SELECT
-           CASE
-             WHEN EXISTS (
-               SELECT 1
-               FROM deposit_types dep
-               WHERE UPPER(TRIM(COALESCE(dep.code, ''))) IN ('WAJIB', 'SW')
-                  OR LOWER(TRIM(COALESCE(dep.name, ''))) LIKE '%wajib%'
-             )
-             THEN COALESCE((
-               SELECT COUNT(DISTINCT md.member_id)
-               FROM deposit_transactions dt
-               JOIN member_deposits md ON md.id = dt.member_deposit_id
-               JOIN deposit_types dep ON dep.id = md.deposit_type_id
-               JOIN anggota a ON a.id = md.member_id
-               WHERE dt.for_month = ?
-                 AND dt.for_year = ?
-                 AND LOWER(COALESCE(dt.transaction_type, 'deposit')) = 'deposit'
-                 AND dt.amount > 0
-                 AND LOWER(COALESCE(a.status, '')) = 'aktif'
-                 AND UPPER(COALESCE(a.membership_status, 'ACTIVE')) = 'ACTIVE'
-                 AND (
-                   UPPER(TRIM(COALESCE(dep.code, ''))) IN ('WAJIB', 'SW')
-                   OR LOWER(TRIM(COALESCE(dep.name, ''))) LIKE '%wajib%'
-                 )
-             ), 0)
-             ELSE 0
-           END AS cnt`
+           md.id,
+           md.member_id,
+           md.deposit_type_code AS md_deposit_type_code,
+           dt.code AS dt_code,
+           dt.name AS dt_name,
+           md.balance,
+           md.total_in_all_time,
+           md.last_paid_period,
+           md.status,
+           md.is_terminated,
+           md.monthly_summary_json
+         FROM member_deposits md
+         JOIN anggota a ON a.id = md.member_id
+         JOIN deposit_types dt ON dt.id = md.deposit_type_id
+         WHERE LOWER(COALESCE(a.status, '')) = 'aktif'
+           AND UPPER(COALESCE(a.membership_status, 'ACTIVE')) = 'ACTIVE'
+           AND UPPER(COALESCE(md.status, 'ACTIVE')) = 'ACTIVE'
+           AND COALESCE(md.is_terminated, 0) = 0`
       )
-      .bind(currentMonthWib, currentYearWib)
-      .first<{ cnt: number }>(),
-    db
-      .prepare(
-        `WITH deposit_tx_agg AS (
-           SELECT
-             member_deposit_id,
-             COUNT(*) AS tx_count,
-             COALESCE(
-               SUM(
-                 CASE
-                   WHEN LOWER(COALESCE(transaction_type, 'deposit')) IN ('withdrawal', 'termination')
-                   THEN -COALESCE(amount, 0)
-                   ELSE COALESCE(amount, 0)
-                 END
-               ),
-               0
-             ) AS net_amount
-           FROM deposit_transactions
-           GROUP BY member_deposit_id
-         ),
-         member_deposit_buckets AS (
-           SELECT
-             CASE
-               WHEN UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) IN ('SP', 'POKOK')
-                 OR UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) LIKE '%POKOK%'
-               THEN 'POKOK'
-               WHEN UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) IN ('SW', 'WAJIB')
-                 OR UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) LIKE '%WAJIB%'
-               THEN 'WAJIB'
-               WHEN UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) IN ('SB', 'BELANJA')
-                 OR UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) LIKE '%BELANJA%'
-               THEN 'BELANJA'
-               WHEN UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) IN ('SL', 'SHR', 'HARI_RAYA', 'THR', 'LEBARAN')
-                 OR UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) LIKE '%LEBARAN%'
-                 OR UPPER(TRIM(COALESCE(NULLIF(TRIM(dt.code), ''), dt.name, ''))) LIKE '%HARI RAYA%'
-               THEN 'LEBARAN'
-               ELSE ''
-             END AS bucket,
-             CASE
-               WHEN COALESCE(tx.tx_count, 0) > 0 THEN COALESCE(tx.net_amount, 0)
-               ELSE COALESCE(md.balance, 0)
-             END AS effective_balance
-           FROM member_deposits md
-           JOIN anggota a ON a.id = md.member_id
-           JOIN deposit_types dt ON dt.id = md.deposit_type_id
-           LEFT JOIN deposit_tx_agg tx ON tx.member_deposit_id = md.id
-           WHERE LOWER(COALESCE(a.status, '')) = 'aktif'
-         )
-         SELECT
-           MAX(0, COALESCE(SUM(CASE WHEN bucket = 'POKOK' THEN effective_balance ELSE 0 END), 0)) AS savings_pokok_total,
-           MAX(0, COALESCE(SUM(CASE WHEN bucket = 'WAJIB' THEN effective_balance ELSE 0 END), 0)) AS savings_wajib_total,
-           MAX(0, COALESCE(SUM(CASE WHEN bucket = 'BELANJA' THEN effective_balance ELSE 0 END), 0)) AS savings_belanja_total,
-           MAX(0, COALESCE(SUM(CASE WHEN bucket = 'LEBARAN' THEN effective_balance ELSE 0 END), 0)) AS savings_lebaran_total
-         FROM member_deposit_buckets`
-      )
-      .first<{
-        savings_pokok_total: number;
-        savings_wajib_total: number;
-        savings_belanja_total: number;
-        savings_lebaran_total: number;
-      }>(),
+      .all<ActiveMemberDepositMetricRow>(),
   ]);
+
+  let savingsPokokTotal = 0;
+  let savingsWajibTotal = 0;
+  let savingsBelanjaTotal = 0;
+  let savingsLebaranTotal = 0;
+  const wajibPaidMemberIds = new Set<string>();
+  const legacyFallbackRows: Array<{
+    id: string;
+    member_id: string;
+    bucket: SavingsMetricBucket;
+    balance: number;
+    last_paid_period: string | null;
+  }> = [];
+
+  for (const dep of activeMemberDepositsRes.results ?? []) {
+    const bucket = classifyDepositMetricBucket(
+      dep.md_deposit_type_code,
+      dep.dt_code,
+      dep.dt_name
+    );
+    const monthlySummary = parseDepositSummaryJson(dep.monthly_summary_json);
+    const hasEngine2Summary = Object.keys(monthlySummary).length > 0;
+
+    if (hasEngine2Summary) {
+      const bal = toIntRupiah(dep.balance, 0);
+      if (bucket === 'POKOK') savingsPokokTotal += bal;
+      else if (bucket === 'WAJIB') {
+        savingsWajibTotal += bal;
+        const periodBucket = monthlySummary[currentPeriodWib];
+        if (Boolean(periodBucket?.paid) || toIntRupiah(periodBucket?.in, 0) > 0) {
+          wajibPaidMemberIds.add(dep.member_id);
+        }
+      } else if (bucket === 'BELANJA') savingsBelanjaTotal += bal;
+      else if (bucket === 'LEBARAN') savingsLebaranTotal += bal;
+    } else {
+      legacyFallbackRows.push({
+        id: dep.id,
+        member_id: dep.member_id,
+        bucket,
+        balance: toIntRupiah(dep.balance, 0),
+        last_paid_period: dep.last_paid_period ?? null,
+      });
+    }
+  }
+
+  if (legacyFallbackRows.length > 0) {
+    const legacyAggMap = await fetchLegacyDepositTxAggChunked(
+      db,
+      legacyFallbackRows.map((r) => r.id),
+      currentMonthWib,
+      currentYearWib
+    );
+    for (const leg of legacyFallbackRows) {
+      const agg = legacyAggMap.get(leg.id);
+      const effectiveBalance =
+        agg && agg.txCount > 0 ? agg.netAmount : leg.balance;
+      if (leg.bucket === 'POKOK') savingsPokokTotal += effectiveBalance;
+      else if (leg.bucket === 'WAJIB') {
+        savingsWajibTotal += effectiveBalance;
+        if (
+          (agg && agg.paidCurrentWajib > 0) ||
+          String(leg.last_paid_period || '').trim() === currentPeriodWib
+        ) {
+          wajibPaidMemberIds.add(leg.member_id);
+        }
+      } else if (leg.bucket === 'BELANJA') savingsBelanjaTotal += effectiveBalance;
+      else if (leg.bucket === 'LEBARAN') savingsLebaranTotal += effectiveBalance;
+    }
+  }
 
   let activeLoansCount = 0;
   let activeLoansBalance = 0;
@@ -328,7 +440,10 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
     const membershipUpper = String(loanRow.member_membership_status || 'ACTIVE')
       .trim()
       .toUpperCase();
-    if (membershipUpper !== 'ACTIVE') {
+    const loanTypeUpper = String(loanRow.lt_code ?? loanRow.loan_type_code ?? '')
+      .trim()
+      .toUpperCase();
+    if (membershipUpper !== 'ACTIVE' || loanTypeUpper === 'SISA_KLIRING') {
       continue;
     }
 
@@ -371,7 +486,7 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
   }
 
   const activeMembersCount = Math.max(0, toIntRupiah(activeMembersRow?.cnt, 0));
-  const wajibPaidCount = Math.max(0, toIntRupiah(wajibPaidRow?.cnt, 0));
+  const wajibPaidCount = Math.max(0, wajibPaidMemberIds.size);
   const wajibUnpaidCount = Math.max(0, activeMembersCount - wajibPaidCount);
 
   const row: DashboardMetricsRow = {
@@ -389,10 +504,10 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
     wajib_unpaid_count: wajibUnpaidCount,
     installment_paid_count: installmentPaidCount,
     installment_unpaid_count: installmentUnpaidCount,
-    savings_pokok_total: Math.max(0, toIntRupiah(savingsRow?.savings_pokok_total, 0)),
-    savings_wajib_total: Math.max(0, toIntRupiah(savingsRow?.savings_wajib_total, 0)),
-    savings_belanja_total: Math.max(0, toIntRupiah(savingsRow?.savings_belanja_total, 0)),
-    savings_lebaran_total: Math.max(0, toIntRupiah(savingsRow?.savings_lebaran_total, 0)),
+    savings_pokok_total: Math.max(0, savingsPokokTotal),
+    savings_wajib_total: Math.max(0, savingsWajibTotal),
+    savings_belanja_total: Math.max(0, savingsBelanjaTotal),
+    savings_lebaran_total: Math.max(0, savingsLebaranTotal),
     updated_at: nowIso,
   };
 
