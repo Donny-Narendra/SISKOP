@@ -240,6 +240,15 @@ export default function App() {
         />
 
         <Route 
+          path="/admin/kliring" 
+          element={
+            <ProtectedRoute requireAdmin={true}>
+              <SettlementClearance />
+            </ProtectedRoute>
+          } 
+        />
+
+        <Route 
           path="/admin/compliance-matrix" 
           element={
             <ProtectedRoute>
