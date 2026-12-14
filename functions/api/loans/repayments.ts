@@ -36,7 +36,6 @@ import {
   prepareUpsertLoanConsolidatedCashFlowStmt,
   type LoanD1Row,
 } from '../../lib/loanEngineD1';
-import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface RepaymentLoanRow extends LoanD1Row {
@@ -384,100 +383,38 @@ async function fetchLegacySchedulesByIdsReadOnly(
   return map;
 }
 
-async function appendSingleResignCheckStatement(
-  db: D1Database,
-  statements: D1PreparedStatement[],
-  memberId: string,
-  excludedLoanId: string,
-  isAllPaid: boolean,
-  nowIso: string
-): Promise<number | null> {
-  if (!isAllPaid || !memberId) return null;
-  const otherRunning = await db
-    .prepare(
-      `SELECT id FROM loans
-       WHERE member_id = ?
-         AND id != ?
-         AND LOWER(status) IN ${RUNNING_STATUSES_SQL}
-       LIMIT 1`
-    )
-    .bind(memberId, excludedLoanId)
-    .first<{ id: string }>();
-
-  if (!otherRunning) {
-    statements.push(
-      db
-        .prepare(
-          `UPDATE anggota
-           SET membership_status = 'READY_TO_RESIGN', updated_at = ?
-           WHERE id = ? AND membership_status = 'PENDING_RESIGNED'`
-        )
-        .bind(nowIso, memberId)
+function assertRepaymentMemberActive(params: {
+  memberId: string;
+  memberName?: string | null;
+  legacyStatus?: string | null;
+  membershipStatus?: string | null;
+}): Response | null {
+  const memSt = String(params.membershipStatus || 'ACTIVE')
+    .trim()
+    .toUpperCase();
+  const legSt = String(params.legacyStatus || 'aktif')
+    .trim()
+    .toLowerCase();
+  if (memSt !== 'ACTIVE' || (legSt !== 'aktif' && legSt !== 'active')) {
+    const effectiveStatus = memSt !== 'ACTIVE' ? memSt : legSt;
+    return jsonResponse(
+      {
+        error: `Anggota ${params.memberName || params.memberId} berstatus ${effectiveStatus} dan tidak diizinkan melakukan pembayaran angsuran pinjaman berjadwal.`,
+        code: 'MEMBER_NOT_ACTIVE',
+      },
+      403
     );
-    return statements.length - 1;
   }
-
   return null;
 }
 
-async function appendBatchResignCheckStatements(
-  db: D1Database,
-  statements: D1PreparedStatement[],
-  paidOutLoans: Array<{ memberId: string; loanId: string }>,
-  nowIso: string
-): Promise<number[]> {
-  if (paidOutLoans.length === 0) return [];
-  if (paidOutLoans.length === 1) {
-    const idx = await appendSingleResignCheckStatement(
-      db,
-      statements,
-      paidOutLoans[0]!.memberId,
-      paidOutLoans[0]!.loanId,
-      true,
-      nowIso
-    );
-    return idx !== null ? [idx] : [];
-  }
-
-  const paidOutLoanIds = new Set(paidOutLoans.map((p) => p.loanId));
-  const uniqueMemberIds = Array.from(new Set(paidOutLoans.map((p) => p.memberId)));
-  const memberStillHasActive = new Set<string>();
-
-  for (let i = 0; i < uniqueMemberIds.length; i += CHUNK_SIZE) {
-    const slice = uniqueMemberIds.slice(i, i + CHUNK_SIZE);
-    const placeholders = slice.map(() => '?').join(', ');
-    const res = await db
-      .prepare(
-        `SELECT id, member_id
-         FROM loans
-         WHERE member_id IN (${placeholders})
-           AND LOWER(status) IN ${RUNNING_STATUSES_SQL}`
-      )
-      .bind(...slice)
-      .all<{ id: string; member_id: string }>();
-    for (const row of res.results ?? []) {
-      if (!paidOutLoanIds.has(row.id)) {
-        memberStillHasActive.add(row.member_id);
-      }
-    }
-  }
-
-  const indices: number[] = [];
-  for (const memberId of uniqueMemberIds) {
-    if (!memberStillHasActive.has(memberId)) {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE anggota
-             SET membership_status = 'READY_TO_RESIGN', updated_at = ?
-             WHERE id = ? AND membership_status = 'PENDING_RESIGNED'`
-          )
-          .bind(nowIso, memberId)
-      );
-      indices.push(statements.length - 1);
-    }
-  }
-  return indices;
+function checkLoanMemberActive(loanRow: RepaymentLoanRow): Response | null {
+  return assertRepaymentMemberActive({
+    memberId: loanRow.member_id,
+    memberName: loanRow.member_nama,
+    legacyStatus: loanRow.member_status_legacy,
+    membershipStatus: loanRow.member_membership_status,
+  });
 }
 
 function buildSingleRepaymentCashFlowDescription(
@@ -777,6 +714,49 @@ async function handleBatchFifoRepayment(
       loansByMember.set(row.member_id, arr);
     }
 
+    const missingMemberIds = Array.from(
+      new Set(
+        rawItems
+          .map((item) => {
+            const lid = String(item.loan_id ?? item.loanId ?? '').trim();
+            const mid = String(item.member_id ?? item.memberId ?? '').trim();
+            return !lid && mid && (loansByMember.get(mid)?.length ?? 0) === 0 ? mid : '';
+          })
+          .filter(Boolean)
+      )
+    );
+    if (missingMemberIds.length > 0) {
+      for (let i = 0; i < missingMemberIds.length; i += CHUNK_SIZE) {
+        const slice = missingMemberIds.slice(i, i + CHUNK_SIZE);
+        const placeholders = slice.map(() => '?').join(', ');
+        const mRes = await db
+          .prepare(
+            `SELECT id, nrp, nama, status, membership_status
+             FROM anggota
+             WHERE id IN (${placeholders})`
+          )
+          .bind(...slice)
+          .all<{
+            id: string;
+            nrp: string;
+            nama: string;
+            status: string | null;
+            membership_status: string | null;
+          }>();
+        for (const m of mRes.results ?? []) {
+          const memberErr = assertRepaymentMemberActive({
+            memberId: m.id,
+            memberName: m.nama,
+            legacyStatus: m.status,
+            membershipStatus: m.membership_status,
+          });
+          if (memberErr) {
+            return memberErr;
+          }
+        }
+      }
+    }
+
     for (const item of rawItems) {
       const lid = String(item.loan_id ?? item.loanId ?? '').trim();
       const mid = String(item.member_id ?? item.memberId ?? '').trim();
@@ -800,6 +780,11 @@ async function handleBatchFifoRepayment(
       }
 
       if (!loanRow) continue;
+
+      const memberErr = checkLoanMemberActive(loanRow);
+      if (memberErr) {
+        return memberErr;
+      }
 
       const rawAmt = item.amount ?? item.amount_paid ?? item.amountPaid;
       const explicitAmount =
@@ -830,7 +815,13 @@ async function handleBatchFifoRepayment(
       const map = await fetchLoansByIdsChunked(db, ids);
       for (const id of ids) {
         const row = map.get(id);
-        if (row) candidateLoans.push(row);
+        if (row) {
+          const memberErr = checkLoanMemberActive(row);
+          if (memberErr) {
+            return memberErr;
+          }
+          candidateLoans.push(row);
+        }
       }
     } else {
       const satkerWhere = topLevelSatker
@@ -1004,7 +995,6 @@ async function handleBatchFifoRepayment(
   >();
 
   const loanUpdateStmts: D1PreparedStatement[] = [];
-  const paidOutLoans: Array<{ memberId: string; loanId: string }> = [];
   let totalInstallmentsPaid = 0;
   let totalAmountCollected = 0;
   let successCount = 0;
@@ -1064,9 +1054,6 @@ async function handleBatchFifoRepayment(
       })
     );
 
-    if (prevState.status === 'ACTIVE' && nextState.status === 'PAID') {
-      paidOutLoans.push({ memberId: loanRow.member_id, loanId });
-    }
     successCount += 1;
   }
 
@@ -1114,13 +1101,6 @@ async function handleBatchFifoRepayment(
       }
     }
 
-    const resignStmtIndices = await appendBatchResignCheckStatements(
-      db,
-      statements,
-      paidOutLoans,
-      nowIso
-    );
-
     const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
       db,
       minTxDate ?? cutoffDateStr,
@@ -1132,12 +1112,7 @@ async function handleBatchFifoRepayment(
 
     statements.push(buildBumpActiveLoansSyncStmt(db));
 
-    const batchResults = await executeChunkedBatch(db, statements, 40);
-    if (
-      resignStmtIndices.some((idx) => Number(batchResults[idx]?.meta?.changes ?? 0) > 0)
-    ) {
-      await bumpSyncVersion(db, 'anggota');
-    }
+    await executeChunkedBatch(db, statements, 40);
     await safeRecalculateDashboardMetrics(db);
   }
 
@@ -1761,6 +1736,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (!loanRow) {
       return jsonResponse({ error: 'Data pinjaman tidak ditemukan.' }, 404);
     }
+    const memberErr = checkLoanMemberActive(loanRow);
+    if (memberErr) {
+      return memberErr;
+    }
 
     const legacyIds: string[] = [];
     const selectedTerms = new Set<number>();
@@ -1943,23 +1922,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
 
     const isLoanFullyPaid = workingState.status === 'PAID';
-    const resignIdx = await appendSingleResignCheckStatement(
-      env.DB,
-      statements,
-      loanRow.member_id,
-      loanId,
-      isLoanFullyPaid,
-      nowIso
-    );
 
     const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minEffectiveDate, nowIso);
     if (dirtyStmt) statements.push(dirtyStmt);
     statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
-    const batchResults = await executeChunkedBatch(env.DB, statements, 40);
-    if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
-      await bumpSyncVersion(env.DB, 'anggota');
-    }
+    await executeChunkedBatch(env.DB, statements, 40);
     await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
@@ -2074,6 +2042,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   if (!loanRow) {
     return jsonResponse({ error: 'Data pinjaman tidak ditemukan.' }, 404);
   }
+  const memberErr = checkLoanMemberActive(loanRow);
+  if (memberErr) {
+    return memberErr;
+  }
 
   const prevState = hydrateLoanEngineState(loanRow);
   if (prevState.status !== 'ACTIVE' || prevState.remaining_principal <= 0) {
@@ -2143,22 +2115,11 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       if (preparedCf.stmt) statements.push(preparedCf.stmt);
     }
 
-    const resignIdx = await appendSingleResignCheckStatement(
-      env.DB,
-      statements,
-      loanRow.member_id,
-      loanId,
-      settled.nextState.status === 'PAID',
-      nowIso
-    );
     const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, settlementDate, nowIso);
     if (dirtyStmt) statements.push(dirtyStmt);
     statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
-    const batchResults = await executeChunkedBatch(env.DB, statements, 40);
-    if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
-      await bumpSyncVersion(env.DB, 'anggota');
-    }
+    await executeChunkedBatch(env.DB, statements, 40);
     await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
@@ -2356,23 +2317,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   const isAllPaid = workingState.status === 'PAID';
-  const resignIdx = await appendSingleResignCheckStatement(
-    env.DB,
-    statements,
-    loanRow.member_id,
-    loanId,
-    isAllPaid,
-    nowIso
-  );
 
   const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minTxDate, nowIso);
   if (dirtyStmt) statements.push(dirtyStmt);
   statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
-  const batchResults = await executeChunkedBatch(env.DB, statements, 40);
-  if (resignIdx !== null && Number(batchResults[resignIdx]?.meta?.changes ?? 0) > 0) {
-    await bumpSyncVersion(env.DB, 'anggota');
-  }
+  await executeChunkedBatch(env.DB, statements, 40);
   await safeRecalculateDashboardMetrics(env.DB);
 
   return jsonResponse(

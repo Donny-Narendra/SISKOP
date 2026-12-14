@@ -54,6 +54,8 @@ interface AccountLookupRow {
   member_nrp: string;
   member_nama: string;
   member_satker: string | null;
+  member_status?: string | null;
+  member_membership_status?: string | null;
 }
 
 interface MemberLookupRow {
@@ -61,6 +63,8 @@ interface MemberLookupRow {
   nrp: string;
   nama: string;
   satker: string | null;
+  status?: string | null;
+  membership_status?: string | null;
 }
 
 interface DepositTypeLookupRow {
@@ -76,7 +80,10 @@ interface AccountStateBundle {
   depositTypeId: string;
   depositTypeCode: string;
   depositTypeName: string;
+  memberNama?: string;
   memberSatker: string | null;
+  memberStatus?: string | null;
+  memberMembershipStatus?: string | null;
   isNew: boolean;
   state: DepositEngineState;
 }
@@ -100,7 +107,9 @@ const ACCOUNT_SELECT_SQL = `SELECT
   dt.usage_mode AS dt_usage_mode,
   a.nrp AS member_nrp,
   a.nama AS member_nama,
-  a.satker AS member_satker
+  a.satker AS member_satker,
+  a.status AS member_status,
+  a.membership_status AS member_membership_status
 FROM member_deposits md
 JOIN deposit_types dt ON dt.id = md.deposit_type_id
 JOIN anggota a ON a.id = md.member_id`;
@@ -162,10 +171,38 @@ function buildAccountBundleFromRow(row: AccountLookupRow): AccountStateBundle {
     depositTypeId: row.deposit_type_id,
     depositTypeCode: row.deposit_type_code,
     depositTypeName: row.deposit_type_name,
+    memberNama: row.member_nama,
     memberSatker: normalizeSatker(row.member_satker),
+    memberStatus: row.member_status ?? null,
+    memberMembershipStatus: row.member_membership_status ?? null,
     isNew: false,
     state: hydrateDepositEngineState(row),
   };
+}
+
+function assertDepositMemberIsActive(params: {
+  memberId: string;
+  memberName?: string | null;
+  status?: string | null;
+  membershipStatus?: string | null;
+}): Response | null {
+  const memStatus = String(params.membershipStatus || 'ACTIVE')
+    .trim()
+    .toUpperCase();
+  const legStatus = String(params.status || 'aktif')
+    .trim()
+    .toLowerCase();
+  if (memStatus !== 'ACTIVE' || legStatus !== 'aktif') {
+    const effectiveStatus = memStatus !== 'ACTIVE' ? memStatus : legStatus;
+    return jsonResponse(
+      {
+        error: `Anggota ${params.memberName || params.memberId} berstatus ${effectiveStatus} dan tidak diizinkan menerima setoran simpanan baru.`,
+        code: 'MEMBER_NOT_ACTIVE',
+      },
+      403
+    );
+  }
+  return null;
 }
 
 async function prefetchAccountsForItems(
@@ -224,7 +261,9 @@ async function prefetchAccountsForItems(
       const placeholders = slice.map(() => '?').join(', ');
       const [mRes, accRes] = await Promise.all([
         db
-          .prepare(`SELECT id, nrp, nama, satker FROM anggota WHERE id IN (${placeholders})`)
+          .prepare(
+            `SELECT id, nrp, nama, satker, status, membership_status FROM anggota WHERE id IN (${placeholders})`
+          )
           .bind(...slice)
           .all<MemberLookupRow>(),
         db
@@ -572,6 +611,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       if (!bundle) {
         return jsonResponse({ error: 'Rekening simpanan tidak ditemukan.' }, 400);
       }
+      const memberErr = assertDepositMemberIsActive({
+        memberId: bundle.memberId,
+        memberName: bundle.memberNama,
+        status: bundle.memberStatus,
+        membershipStatus: bundle.memberMembershipStatus,
+      });
+      if (memberErr) {
+        return memberErr;
+      }
       if (!itemSatker) {
         itemSatker = bundle.memberSatker ?? topLevelSatker;
       }
@@ -596,6 +644,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       const member = memberById.get(memberId);
       if (!member) {
         return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 400);
+      }
+      const memberErr = assertDepositMemberIsActive({
+        memberId: member.id,
+        memberName: member.nama,
+        status: member.status,
+        membershipStatus: member.membership_status,
+      });
+      if (memberErr) {
+        return memberErr;
       }
       const depositType = findDepositTypeByHints(depositTypesList, dtId, dtCode);
       if (!depositType) {

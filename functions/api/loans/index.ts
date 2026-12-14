@@ -98,6 +98,7 @@ interface MemberRow {
   id: string;
   nrp: string;
   nama: string;
+  status?: string | null;
   membership_status: string;
 }
 
@@ -618,13 +619,31 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   const member = await env.DB.prepare(
-    'SELECT id, nrp, nama, membership_status FROM anggota WHERE id = ? LIMIT 1'
+    'SELECT id, nrp, nama, status, membership_status FROM anggota WHERE id = ? LIMIT 1'
   )
     .bind(memberId)
     .first<MemberRow>();
 
   if (!member) {
     return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
+  }
+
+  const memberMembershipStatus = String(member.membership_status || 'ACTIVE')
+    .trim()
+    .toUpperCase();
+  const memberLegacyStatus = String(member.status || 'aktif')
+    .trim()
+    .toLowerCase();
+  if (memberMembershipStatus !== 'ACTIVE' || memberLegacyStatus !== 'aktif') {
+    const effectiveStatus =
+      memberMembershipStatus !== 'ACTIVE' ? memberMembershipStatus : memberLegacyStatus;
+    return jsonResponse(
+      {
+        error: `Anggota ${member.nama} (${member.nrp}) berstatus ${effectiveStatus} tidak diizinkan mengajukan pinjaman baru.`,
+        code: 'MEMBER_NOT_ACTIVE',
+      },
+      403
+    );
   }
 
   let loanType: LoanTypeRow | null = null;
