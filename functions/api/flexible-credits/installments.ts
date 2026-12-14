@@ -28,6 +28,7 @@ import {
   serializeFlexibleCreditResponse,
   type FlexibleCreditD1Row,
 } from '../../lib/flexibleCreditEngineD1';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 const SHU_COMPENSATION_METHODS: ReadonlySet<string> = new Set([
@@ -224,6 +225,42 @@ async function fetchActiveFlexibleCreditsByMemberIdsChunked(
   return result;
 }
 
+function buildUpgradeResignedDebtToResignedStmt(
+  db: D1Database,
+  memberId: string,
+  settledDateYmd: string,
+  nowIso: string
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE anggota
+       SET membership_status = 'RESIGNED',
+           status = 'nonaktif',
+           tgl_keluar_anggota = COALESCE(tgl_keluar_anggota, ?),
+           updated_at = ?
+       WHERE id = ?
+         AND UPPER(COALESCE(membership_status, '')) = 'RESIGNED_DEBT'`
+    )
+    .bind(settledDateYmd, nowIso, memberId);
+}
+
+function buildRevertResignedToResignedDebtStmt(
+  db: D1Database,
+  memberId: string,
+  nowIso: string
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE anggota
+       SET membership_status = 'RESIGNED_DEBT',
+           status = 'nonaktif',
+           updated_at = ?
+       WHERE id = ?
+         AND UPPER(COALESCE(membership_status, '')) = 'RESIGNED'`
+    )
+    .bind(nowIso, memberId);
+}
+
 function normalizeUrlRouteCreditId(
   params: Record<string, string | string[] | undefined> | undefined,
   explicitRouteId?: string
@@ -390,6 +427,19 @@ async function executeCancelInstallment(
 
   stmts.push(buildBumpFlexibleCreditsSyncStmt(db));
 
+  let membershipStatusUpdated: 'RESIGNED_DEBT' | undefined;
+  if (
+    creditType === 'SISA_KLIRING' &&
+    currentStatus === 'PAID' &&
+    nextState.status === 'ACTIVE'
+  ) {
+    stmts.push(
+      buildRevertResignedToResignedDebtStmt(db, targetRow.member_id, nowIso),
+      bumpSyncVersionStmt(db, 'anggota')
+    );
+    membershipStatusUpdated = 'RESIGNED_DEBT';
+  }
+
   try {
     await db.batch(stmts);
   } catch (err) {
@@ -427,6 +477,7 @@ async function executeCancelInstallment(
       cashFlowReversalAction,
       cashFlowAction: cashFlowReversalAction,
       cash_flow_action: cashFlowReversalAction,
+      ...(membershipStatusUpdated ? { membershipStatusUpdated } : {}),
     },
     200
   );
@@ -761,6 +812,7 @@ async function executeBatchInstallments(
   const stmts: D1PreparedStatement[] = [];
   const serializedCredits = [];
   let closedCount = 0;
+  const closedSisaKliringMembers = new Map<string, string>();
 
   for (const [creditId, nextState] of workingStates.entries()) {
     const metaRow = rowMetaById.get(creditId)!;
@@ -774,6 +826,15 @@ async function executeBatchInstallments(
     );
     if (nextState.status === 'PAID') {
       closedCount += 1;
+      if (
+        nextState.credit_type === 'SISA_KLIRING' &&
+        nextState.remaining_balance === 0
+      ) {
+        closedSisaKliringMembers.set(
+          nextState.member_id,
+          nextState.closed_at || topTxDate
+        );
+      }
     }
     serializedCredits.push(
       serializeFlexibleCreditResponse(nextState, {
@@ -838,6 +899,17 @@ async function executeBatchInstallments(
 
   stmts.push(buildBumpFlexibleCreditsSyncStmt(db));
 
+  let membershipStatusUpdated: 'RESIGNED' | undefined;
+  if (closedSisaKliringMembers.size > 0) {
+    for (const [memberId, settledDate] of closedSisaKliringMembers.entries()) {
+      stmts.push(
+        buildUpgradeResignedDebtToResignedStmt(db, memberId, settledDate, nowIso)
+      );
+    }
+    stmts.push(bumpSyncVersionStmt(db, 'anggota'));
+    membershipStatusUpdated = 'RESIGNED';
+  }
+
   await executeChunkedBatch(db, stmts, 40);
 
   return jsonResponse(
@@ -854,6 +926,7 @@ async function executeBatchInstallments(
       cashFlowRefs,
       credits: serializedCredits,
       items: itemSummaries,
+      ...(membershipStatusUpdated ? { membershipStatusUpdated } : {}),
     },
     200
   );
@@ -1059,6 +1132,25 @@ export async function handleFlexibleCreditInstallmentPost(
 
   stmts.push(buildBumpFlexibleCreditsSyncStmt(env.DB));
 
+  let membershipStatusUpdated: 'RESIGNED' | undefined;
+  if (
+    nextState.credit_type === 'SISA_KLIRING' &&
+    isCycleClosed &&
+    nextState.status === 'PAID' &&
+    nextState.remaining_balance === 0
+  ) {
+    stmts.push(
+      buildUpgradeResignedDebtToResignedStmt(
+        env.DB,
+        nextState.member_id,
+        nextState.closed_at || transactionDate,
+        nowIso
+      ),
+      bumpSyncVersionStmt(env.DB, 'anggota')
+    );
+    membershipStatusUpdated = 'RESIGNED';
+  }
+
   await env.DB.batch(stmts);
 
   const serialized = serializeFlexibleCreditResponse(nextState, {
@@ -1082,6 +1174,7 @@ export async function handleFlexibleCreditInstallmentPost(
       cashFlowRecorded,
       cash_flow_recorded: cashFlowRecorded,
       receiptNumber: installmentRef ?? null,
+      ...(membershipStatusUpdated ? { membershipStatusUpdated } : {}),
     },
     200
   );
