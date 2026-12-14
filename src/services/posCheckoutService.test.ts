@@ -5,16 +5,19 @@ import * as cashierShiftService from './cashierShiftService';
 import * as posCreditService from './posCreditService';
 import * as masterSyncCache from '../utils/masterSyncCache';
 import type { MemberDeposit } from './depositManagementService';
+import type { FlexibleCreditRecord } from './flexibleCreditService';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
   ApiError: class ApiError extends Error {
     status: number;
+    code?: string;
     data?: unknown;
-    constructor(status: number, message: string, data?: unknown) {
+    constructor(status: number, message: string, data?: unknown, code?: string) {
       super(message);
       this.name = 'ApiError';
       this.status = status;
+      this.code = code;
       this.data = data;
     }
   },
@@ -23,6 +26,7 @@ vi.mock('../lib/apiClient', () => ({
 describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(apiFetch).mockReset();
     await masterSyncCache.clearAllMasterSyncCache();
   });
 
@@ -214,6 +218,7 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
       paidCash: 0,
       paidDeposit: 0,
       paidCredit: 50000, // butuh kredit 50.000 > 20.000
+      creditDueDate: '2026-12-31',
       paymentScheme: 'store_credit',
     };
 
@@ -363,6 +368,7 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
       paidCash: 2000,
       paidDeposit: 2000,
       paidCredit: 2000,
+      creditDueDate: '2026-12-31',
       paymentScheme: 'split',
     };
 
@@ -375,6 +381,7 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
       paid_deposit: 2000,
       paid_credit: 2000,
       paid_cash: 2000,
+      credit_due_date: '2026-12-31',
       payment_scheme: 'split',
     });
   });
@@ -433,8 +440,48 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
     );
   });
 
-  describe('Store Credit & Transaction Date Integration', () => {
-    it('should forward store_credit_tenor to /api/pos/checkout for store_credit scheme', async () => {
+  describe('Store Credit (Mesin 3 BON_TOKO) & Transaction Date Integration', () => {
+    it('rejects checkout client-side when paidCredit > 0 and creditDueDate is missing or invalid', async () => {
+      const financialsSpy = vi.spyOn(posCreditService, 'getMemberFinancials');
+
+      const missingRes = await processCheckout({
+        memberId: 'member-atomic-credit',
+        cashierId: 'cashier-10',
+        cart: [{ id: 'prod-1', name: 'Barang Bon', qty: 1, price: 80000 }],
+        subtotal: 80000,
+        discount: 0,
+        totalAmount: 80000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 80000,
+        paymentScheme: 'store_credit',
+        creditDueDate: '',
+      });
+
+      expect(missingRes.success).toBe(false);
+      expect(missingRes.error).toContain('Batas waktu pelunasan (due_date) wajib diisi');
+
+      const invalidDateRes = await processCheckout({
+        memberId: 'member-atomic-credit',
+        cashierId: 'cashier-10',
+        cart: [{ id: 'prod-1', name: 'Barang Bon', qty: 1, price: 80000 }],
+        subtotal: 80000,
+        discount: 0,
+        totalAmount: 80000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 80000,
+        paymentScheme: 'store_credit',
+        creditDueDate: '2026-02-30',
+      });
+
+      expect(invalidDateRes.success).toBe(false);
+      expect(invalidDateRes.error).toContain('Batas waktu pelunasan (due_date) wajib diisi');
+      expect(financialsSpy).not.toHaveBeenCalled();
+      expect(apiFetch).not.toHaveBeenCalled();
+    });
+
+    it('forwards credit_due_date (and omits store_credit_tenor) to /api/pos/checkout for store_credit scheme', async () => {
       vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
         belanjaBalance: 0,
         remainingCreditLimit: 1000000,
@@ -445,6 +492,24 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
         success: true,
         sale_id: 'sale-uuid-atomic-credit',
         sale_number: 'POS2612-0006',
+        flexible_credit: {
+          id: 'fc-bon-1',
+          member_id: 'member-atomic-credit',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-12-14',
+          last_addition_date: '2026-12-14',
+          due_date: '2027-01-15',
+          total_principal_accumulated: 80000,
+          total_paid: 0,
+          remaining_balance: 80000,
+          addition_count: 1,
+          installment_count: 0,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { date: '2026-12-14', period: '2026-12', amount: 80000, due_date: '2027-01-15', ref: 'POS2612-0006' },
+          ]),
+          installments_json: '[]',
+        },
       });
 
       const payload = {
@@ -457,23 +522,184 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
         paidCash: 0,
         paidDeposit: 0,
         paidCredit: 80000,
+        creditDueDate: '2027-01-15',
         paymentScheme: 'store_credit',
-        storeCreditTenor: 3,
+        transactionDate: '2026-12-14',
       };
 
       const res = await processCheckout(payload);
 
       expect(res.success).toBe(true);
       expect(res.saleId).toBe('sale-uuid-atomic-credit');
+      expect(res.flexibleCredit).toMatchObject({
+        id: 'fc-bon-1',
+        credit_type: 'BON_TOKO',
+        due_date: '2027-01-15',
+        remaining_balance: 80000,
+      });
       const [url, options] = vi.mocked(apiFetch).mock.calls[0];
       expect(url).toBe('/api/pos/checkout');
-      expect(JSON.parse(String(options?.body))).toMatchObject({
+      const sentBody = JSON.parse(String(options?.body));
+      expect(sentBody).toMatchObject({
         member_id: 'member-atomic-credit',
         cashier_id: 'cashier-10',
         total_amount: 80000,
         paid_credit: 80000,
+        credit_due_date: '2027-01-15',
         payment_scheme: 'store_credit',
-        store_credit_tenor: 3,
+      });
+      expect(sentBody.store_credit_tenor).toBeUndefined();
+    });
+
+    it('returns requiresOverdueOverride and overdueDetails on 409 OVERDUE_ADMIN_APPROVAL_REQUIRED, then succeeds on retry with adminOverrideAuth', async () => {
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValue({
+        belanjaBalance: 0,
+        remainingCreditLimit: 1000000,
+        thpSafetyThreshold: 1500000,
+      });
+
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new ApiError(
+          409,
+          'Bon Toko anggota sudah jatuh tempo. Memerlukan otorisasi Admin.',
+          {
+            code: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+            details: {
+              remaining_balance: 150000,
+              due_date: '2026-01-10',
+            },
+          },
+          'OVERDUE_ADMIN_APPROVAL_REQUIRED'
+        )
+      );
+
+      const firstAttempt = await processCheckout({
+        memberId: 'member-overdue-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 50000 }],
+        subtotal: 50000,
+        discount: 0,
+        totalAmount: 50000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 50000,
+        creditDueDate: '2026-12-30',
+        paymentScheme: 'store_credit',
+        transactionDate: '2026-12-14',
+      });
+
+      expect(firstAttempt).toEqual({
+        success: false,
+        error: 'Bon Toko anggota sudah jatuh tempo. Memerlukan otorisasi Admin.',
+        requiresOverdueOverride: true,
+        errorCode: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+        overdueDetails: {
+          remainingBalance: 150000,
+          dueDate: '2026-01-10',
+        },
+      });
+
+      // Simulate wrong admin credentials (403)
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new ApiError(
+          403,
+          'Kredensial Admin tidak valid.',
+          {
+            code: 'INVALID_ADMIN_OVERRIDE_CREDENTIALS',
+            details: {
+              remaining_balance: 150000,
+              due_date: '2026-01-10',
+            },
+          },
+          'INVALID_ADMIN_OVERRIDE_CREDENTIALS'
+        )
+      );
+
+      const badAuthAttempt = await processCheckout({
+        memberId: 'member-overdue-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 50000 }],
+        subtotal: 50000,
+        discount: 0,
+        totalAmount: 50000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 50000,
+        creditDueDate: '2026-12-30',
+        paymentScheme: 'store_credit',
+        transactionDate: '2026-12-14',
+        adminOverrideAuth: {
+          email: 'admin@koperasi.id',
+          password: 'wrong',
+          reason: 'Kebutuhan mendesak',
+        },
+      });
+
+      expect(badAuthAttempt).toEqual({
+        success: false,
+        error: 'Kredensial Admin tidak valid.',
+        requiresOverdueOverride: true,
+        errorCode: 'INVALID_ADMIN_OVERRIDE_CREDENTIALS',
+        overdueDetails: {
+          remainingBalance: 150000,
+          dueDate: '2026-01-10',
+        },
+      });
+
+      // Retry with valid adminOverrideAuth
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-overdue-ok',
+        sale_number: 'POS2612-0099',
+        flexible_credit: {
+          id: 'fc-bon-overdue-1',
+          member_id: 'member-overdue-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-01-01',
+          last_addition_date: '2026-12-14',
+          due_date: '2026-12-30',
+          total_principal_accumulated: 200000,
+          total_paid: 0,
+          remaining_balance: 200000,
+          addition_count: 2,
+          installment_count: 0,
+          status: 'ACTIVE',
+        },
+      });
+
+      const retryRes = await processCheckout({
+        memberId: 'member-overdue-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 50000 }],
+        subtotal: 50000,
+        discount: 0,
+        totalAmount: 50000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 50000,
+        creditDueDate: '2026-12-30',
+        paymentScheme: 'store_credit',
+        transactionDate: '2026-12-14',
+        adminOverrideAuth: {
+          email: ' admin@koperasi.id ',
+          password: 'secret-admin-pass',
+          reason: ' Disetujui oleh pengurus ',
+        },
+      });
+
+      expect(retryRes.success).toBe(true);
+      expect(retryRes.saleNumber).toBe('POS2612-0099');
+      expect(retryRes.flexibleCredit?.remaining_balance).toBe(200000);
+      expect(retryRes.flexibleCredit?.due_date).toBe('2026-12-30');
+
+      const [, retryOptions] = vi.mocked(apiFetch).mock.calls[2];
+      expect(JSON.parse(String(retryOptions?.body))).toMatchObject({
+        credit_due_date: '2026-12-30',
+        admin_override_auth: {
+          email: 'admin@koperasi.id',
+          password: 'secret-admin-pass',
+          reason: 'Disetujui oleh pengurus',
+        },
       });
     });
 
@@ -773,6 +999,193 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
         end_bal: 110000,
         refs: ['POS2612-0091'],
       });
+    });
+  });
+
+  describe('In-place local flexible_credits cache patch on paidCredit > 0', () => {
+    it('patches flexible_credits cache in place via patchCachedMasterData on 201 checkout without calling /api/sync/versions or GET /api/flexible-credits', async () => {
+      const initialFlexibleCredits: FlexibleCreditRecord[] = [
+        {
+          id: 'fc-bon-1',
+          member_id: 'member-bon-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-12-01',
+          last_addition_date: '2026-12-01',
+          due_date: '2026-12-15',
+          total_principal_accumulated: 100000,
+          total_paid: 0,
+          remaining_balance: 100000,
+          addition_count: 1,
+          installment_count: 0,
+          status: 'ACTIVE',
+          closed_at: null,
+          additions: [
+            { date: '2026-12-01', period: '2026-12', amount: 100000, due_date: '2026-12-15', ref: 'POS2612-0010' },
+          ],
+          installments: [],
+          monthly_summary: { '2026-12': { added: 100000, paid: 0, end_bal: 100000 } },
+          yearly_summary: { '2026': { added: 100000, paid: 0, end_bal: 100000 } },
+        },
+        {
+          id: 'fc-dana-other',
+          member_id: 'member-bon-1',
+          credit_type: 'DANA_TALANGAN',
+          opened_date: '2026-11-20',
+          last_addition_date: '2026-11-20',
+          due_date: '2026-12-20',
+          total_principal_accumulated: 250000,
+          total_paid: 0,
+          remaining_balance: 250000,
+          addition_count: 1,
+          installment_count: 0,
+          status: 'ACTIVE',
+          closed_at: null,
+          additions: [],
+          installments: [],
+          monthly_summary: {},
+          yearly_summary: {},
+        },
+      ];
+
+      await masterSyncCache.loadSyncedMasterData<FlexibleCreditRecord[]>({
+        tableName: 'flexible_credits',
+        prefetchedVersions: { versions: { flexible_credits: 15 }, updatedAt: {} },
+        fetcher: async () => initialFlexibleCredits,
+      });
+
+      const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedMasterData');
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+        belanjaBalance: 0,
+        remainingCreditLimit: 900000,
+        thpSafetyThreshold: 1500000,
+      });
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-bon-201',
+        sale_number: 'POS2612-0101',
+        flexible_credit: {
+          id: 'fc-bon-1',
+          member_id: 'member-bon-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-12-01',
+          last_addition_date: '2026-12-14',
+          due_date: '2026-12-30',
+          total_principal_accumulated: 175000,
+          total_paid: 0,
+          remaining_balance: 175000,
+          addition_count: 2,
+          installment_count: 0,
+          status: 'ACTIVE',
+          closed_at: null,
+          additions_json: JSON.stringify([
+            { date: '2026-12-01', period: '2026-12', amount: 100000, due_date: '2026-12-15', ref: 'POS2612-0010' },
+            { date: '2026-12-14', period: '2026-12', amount: 75000, due_date: '2026-12-30', ref: 'POS2612-0101' },
+          ]),
+          installments_json: '[]',
+          monthly_summary_json: JSON.stringify({
+            '2026-12': { added: 175000, paid: 0, end_bal: 175000 },
+          }),
+          yearly_summary_json: JSON.stringify({
+            '2026': { added: 175000, paid: 0, end_bal: 175000 },
+          }),
+        },
+      });
+
+      const res = await processCheckout({
+        memberId: 'member-bon-1',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Sembako', qty: 1, price: 75000 }],
+        subtotal: 75000,
+        discount: 0,
+        totalAmount: 75000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 75000,
+        creditDueDate: '2026-12-30',
+        paymentScheme: 'store_credit',
+        transactionDate: '2026-12-14',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.saleNumber).toBe('POS2612-0101');
+      expect(res.flexibleCredit?.remaining_balance).toBe(175000);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/pos/checkout', expect.objectContaining({ method: 'POST' }));
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      expect(patchSpy.mock.calls[0]?.[0]).toBe('flexible_credits');
+      expect(patchSpy.mock.calls[0]?.[2]).toBeUndefined();
+
+      const cachedAfter = await masterSyncCache.getCachedMasterWithinCooldown<FlexibleCreditRecord[]>(
+        'flexible_credits'
+      );
+      expect(cachedAfter?.version).toBe(15);
+      expect(cachedAfter?.data).toHaveLength(2);
+      const patchedBon = cachedAfter?.data.find((item) => item.id === 'fc-bon-1');
+      expect(patchedBon).toMatchObject({
+        id: 'fc-bon-1',
+        credit_type: 'BON_TOKO',
+        due_date: '2026-12-30',
+        total_principal_accumulated: 175000,
+        remaining_balance: 175000,
+        addition_count: 2,
+      });
+      // Same member's DANA_TALANGAN stays untouched
+      expect(cachedAfter?.data.find((item) => item.id === 'fc-dana-other')?.remaining_balance).toBe(250000);
+    });
+
+    it('keeps checkout successful even if flexible_credits cache is empty or patchCachedMasterData rejects', async () => {
+      vi.spyOn(posCreditService, 'getMemberFinancials').mockResolvedValueOnce({
+        belanjaBalance: 0,
+        remainingCreditLimit: 900000,
+        thpSafetyThreshold: 1500000,
+      });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-bon-empty-cache',
+        sale_number: 'POS2612-0102',
+        flexible_credit: {
+          id: 'fc-bon-new',
+          member_id: 'member-bon-new',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-12-14',
+          last_addition_date: '2026-12-14',
+          due_date: '2026-12-28',
+          total_principal_accumulated: 60000,
+          total_paid: 0,
+          remaining_balance: 60000,
+          addition_count: 1,
+          installment_count: 0,
+          status: 'ACTIVE',
+        },
+      });
+      vi.spyOn(masterSyncCache, 'patchCachedMasterData').mockRejectedValueOnce(
+        new Error('IDB error')
+      );
+
+      const res = await processCheckout({
+        memberId: 'member-bon-new',
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Sabun', qty: 1, price: 60000 }],
+        subtotal: 60000,
+        discount: 0,
+        totalAmount: 60000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 60000,
+        creditDueDate: '2026-12-28',
+        paymentScheme: 'store_credit',
+        transactionDate: '2026-12-14',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.saleId).toBe('sale-bon-empty-cache');
+      expect(res.flexibleCredit?.id).toBe('fc-bon-new');
     });
   });
 });

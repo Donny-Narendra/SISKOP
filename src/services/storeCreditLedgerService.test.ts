@@ -1,8 +1,12 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   getStoreCreditSummary,
   getStoreCreditLedger,
   settleStoreCredit,
+  payStoreCreditInstallment,
+  cancelStoreCreditInstallment,
+  getSyncedActiveStoreCreditCycles,
+  getAllStoreCreditCycles,
   getMemberActiveDebt,
   getMembersWithDebt,
   sanitizeNumber,
@@ -21,15 +25,35 @@ import {
   extractInstallmentPeriodNumber,
   resolvePaymentEffectiveTimestamp,
 } from './storeCreditLedgerService';
-import { apiFetch } from '../lib/apiClient';
+import { apiFetch, ApiError } from '../lib/apiClient';
+import * as masterSyncCache from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
+  ApiError: class ApiError extends Error {
+    status: number;
+    code?: string;
+    data?: unknown;
+    constructor(status: number, message: string, data?: unknown, code?: string) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status;
+      this.code = code;
+      this.data = data;
+    }
+  },
 }));
 
-describe('storeCreditLedgerService', () => {
-  beforeEach(() => {
+describe('storeCreditLedgerService (Mesin 3 BON_TOKO)', () => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(apiFetch).mockReset();
+    await masterSyncCache.clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
   describe('sanitizeNumber & Pure Helpers', () => {
@@ -73,20 +97,60 @@ describe('storeCreditLedgerService', () => {
   });
 
   describe('getStoreCreditSummary', () => {
-    it('memuat ringkasan metrik global Piutang Bon Toko dari GET /api/store-credit', async () => {
+    it('memuat ringkasan metrik global Piutang Bon Toko dari GET /api/flexible-credits?credit_type=BON_TOKO&status=ALL', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        summary: {
-          totalCreditSales: 450000,
-          totalPaid: 350000,
-          outstandingDebt: 100000,
-          activeDebtorCount: 1,
-          totalTransactions: 5,
-        },
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-11-01',
+            last_addition_date: '2026-11-10',
+            due_date: '2026-12-20',
+            total_principal_accumulated: 300000,
+            total_paid: 200000,
+            remaining_balance: 100000,
+            addition_count: 2,
+            installment_count: 1,
+            status: 'ACTIVE',
+            additions: [
+              { date: '2026-11-01', period: '2026-11', amount: 150000, due_date: '2026-11-30' },
+              { date: '2026-11-10', period: '2026-11', amount: 150000, due_date: '2026-12-20' },
+            ],
+            installments: [
+              { installment_number: 1, date: '2026-11-15', period: '2026-11', amount: 200000, balance_after: 100000 },
+            ],
+          },
+          {
+            id: 'fc-bon-2',
+            member_id: 'm-2',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-10-01',
+            last_addition_date: '2026-10-01',
+            due_date: '2026-10-31',
+            total_principal_accumulated: 150000,
+            total_paid: 150000,
+            remaining_balance: 0,
+            addition_count: 1,
+            installment_count: 1,
+            status: 'PAID',
+            closed_at: '2026-10-20',
+            additions: [
+              { date: '2026-10-01', period: '2026-10', amount: 150000, due_date: '2026-10-31' },
+            ],
+            installments: [
+              { installment_number: 1, date: '2026-10-20', period: '2026-10', amount: 150000, balance_after: 0 },
+            ],
+          },
+        ],
       });
 
       const summary = await getStoreCreditSummary();
 
-      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/flexible-credits?credit_type=BON_TOKO&status=ALL',
+        { method: 'GET', cache: 'no-store' }
+      );
       expect(summary.totalCreditSales).toBe(450000);
       expect(summary.totalPaid).toBe(350000);
       expect(summary.outstandingDebt).toBe(100000);
@@ -109,10 +173,11 @@ describe('storeCreditLedgerService', () => {
   });
 
   describe('getStoreCreditLedger', () => {
-    it('memuat mutasi buku besar bon toko dengan running_debt dan parent_invoice_no dari /api/store-credit', async () => {
+    it('memuat mutasi buku besar bon toko dengan metadata Mesin 3 (due_date, is_overdue, installment_number) dari /api/store-credit', async () => {
       const mockLedger = [
         {
           id: 'sale-101',
+          credit_id: 'fc-bon-1',
           date: '2026-11-01T08:00:00Z',
           member_id: 'm-1',
           member_name: 'Serma Agus',
@@ -122,12 +187,18 @@ describe('storeCreditLedgerService', () => {
           debit: 100000,
           credit: 0,
           running_debt: 100000,
+          due_date: '2026-12-01',
+          is_overdue: false,
+          remaining_balance: 80000,
+          addition_count: 2,
+          installment_count: 1,
           status: 'PARTIAL',
           cashier_name: 'Kasir Toko Maya',
           source_type: 'sale',
         },
         {
           id: 'pay-201',
+          credit_id: 'fc-bon-1',
           date: '2026-11-02T09:00:00Z',
           member_id: 'm-1',
           member_name: 'Serma Agus',
@@ -135,7 +206,8 @@ describe('storeCreditLedgerService', () => {
           reference_no: 'BYR-001',
           parent_invoice_no: 'INV-20261101-01',
           period_number: 1,
-          description: 'Cicilan gaji Nov',
+          installment_number: 1,
+          description: 'Angsuran ke-1 Bon Toko',
           debit: 0,
           credit: 70000,
           running_debt: 30000,
@@ -145,6 +217,7 @@ describe('storeCreditLedgerService', () => {
         },
         {
           id: 'sale-102',
+          credit_id: 'fc-bon-1',
           date: '2026-11-03T10:00:00Z',
           member_id: 'm-1',
           member_name: 'Serma Agus',
@@ -154,6 +227,8 @@ describe('storeCreditLedgerService', () => {
           debit: 50000,
           credit: 0,
           running_debt: 80000,
+          due_date: '2026-12-15',
+          is_overdue: false,
           status: 'UNPAID',
           cashier_name: 'Kasir Toko Maya',
           source_type: 'sale',
@@ -177,8 +252,11 @@ describe('storeCreditLedgerService', () => {
       expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
       expect(ledger.items).toHaveLength(3);
       expect(ledger.items[0].running_debt).toBe(100000);
+      expect(ledger.items[0].due_date).toBe('2026-12-01');
+      expect(ledger.items[0].addition_count).toBe(2);
       expect(ledger.items[1].running_debt).toBe(30000);
       expect(ledger.items[1].parent_invoice_no).toBe('INV-20261101-01');
+      expect(ledger.items[1].installment_number).toBe(1);
       expect(ledger.items[2].running_debt).toBe(80000);
       expect(ledger.totalItems).toBe(3);
     });
@@ -222,11 +300,14 @@ describe('storeCreditLedgerService', () => {
     });
   });
 
-  describe('settleStoreCredit', () => {
-    it('mengirim pembayaran cicilan ke POST /api/store-credit/payments dan mengembalikan paymentId', async () => {
+  describe('settleStoreCredit, payStoreCreditInstallment & cancelStoreCreditInstallment', () => {
+    it('mengirim pembayaran cicilan ke POST /api/store-credit/payments dan menginvalidasi cache flexible_credits', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
       vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
         paymentId: 'new-pay-uuid',
+        installmentNumber: 1,
+        isCycleClosed: false,
       });
 
       const res = await settleStoreCredit({
@@ -240,6 +321,8 @@ describe('storeCreditLedgerService', () => {
 
       expect(res.success).toBe(true);
       expect(res.paymentId).toBe('new-pay-uuid');
+      expect(res.installmentNumber).toBe(1);
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
       expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
         method: 'POST',
         body: JSON.stringify({
@@ -257,7 +340,62 @@ describe('storeCreditLedgerService', () => {
       });
     });
 
-    it('mendukung pelunasan global per anggota tanpa saleId untuk alokasi FIFO di D1', async () => {
+    it('settleStoreCredit dengan creditId langsung memanggil /api/flexible-credits/:id/installments (Angsuran ke-n)', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        installmentNumber: 2,
+        isCycleClosed: true,
+        cashFlowRecorded: true,
+        credit: {
+          id: 'fc-bon-1',
+          member_id: 'm-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-11-01',
+          last_addition_date: '2026-11-01',
+          due_date: '2026-12-15',
+          total_principal_accumulated: 100000,
+          total_paid: 100000,
+          remaining_balance: 0,
+          addition_count: 1,
+          installment_count: 2,
+          status: 'PAID',
+          closed_at: '2026-11-25',
+          installments: [
+            { installment_number: 1, date: '2026-11-10', period: '2026-11', amount: 40000, balance_after: 60000, method: 'tunai', ref: 'ANG-1' },
+            { installment_number: 2, date: '2026-11-25', period: '2026-11', amount: 60000, balance_after: 0, method: 'tunai', ref: 'ANG-2' },
+          ],
+        },
+      });
+
+      const res = await settleStoreCredit({
+        memberId: 'm-1',
+        creditId: 'fc-bon-1',
+        amount: 60000,
+        paymentMethod: 'tunai',
+        referenceNo: 'ANG-2',
+        transactionDate: '2026-11-25',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.installmentNumber).toBe(2);
+      expect(res.isCycleClosed).toBe(true);
+      expect(res.receiptNumber).toBe('ANG-2');
+      expect(res.credit?.status).toBe('PAID');
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+      expect(apiFetch).toHaveBeenCalledWith('/api/flexible-credits/fc-bon-1/installments', {
+        method: 'POST',
+        body: JSON.stringify({
+          credit_id: 'fc-bon-1',
+          amount: 60000,
+          transaction_date: '2026-11-25',
+          method: 'tunai',
+          ref: 'ANG-2',
+        }),
+      });
+    });
+
+    it('mendukung pelunasan global per anggota tanpa saleId untuk alokasi Mesin 3 di D1', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
         payment: { id: 'pay-fifo-1' },
@@ -310,86 +448,334 @@ describe('storeCreditLedgerService', () => {
       expect(resNoMember.error).toContain('Pilih anggota');
       expect(apiFetch).not.toHaveBeenCalled();
     });
+
+    it('payStoreCreditInstallment mengambil siklus aktif real-time bila creditId tidak diberikan dan menyetor Angsuran ke-n', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce({
+          credits: [
+            {
+              id: 'fc-bon-rt-1',
+              member_id: 'm-rt',
+              credit_type: 'BON_TOKO',
+              opened_date: '2026-12-01',
+              last_addition_date: '2026-12-01',
+              due_date: '2026-12-30',
+              total_principal_accumulated: 120000,
+              total_paid: 20000,
+              remaining_balance: 100000,
+              addition_count: 1,
+              installment_count: 1,
+              status: 'ACTIVE',
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          installmentNumber: 2,
+          isCycleClosed: true,
+          cashFlowRecorded: true,
+          credit: {
+            id: 'fc-bon-rt-1',
+            member_id: 'm-rt',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-12-01',
+            last_addition_date: '2026-12-01',
+            due_date: '2026-12-30',
+            total_principal_accumulated: 120000,
+            total_paid: 120000,
+            remaining_balance: 0,
+            addition_count: 1,
+            installment_count: 2,
+            status: 'PAID',
+            closed_at: '2026-12-14',
+            installments: [
+              { installment_number: 1, date: '2026-12-05', period: '2026-12', amount: 20000, balance_after: 100000, method: 'tunai', ref: 'ANG-1' },
+              { installment_number: 2, date: '2026-12-14', period: '2026-12', amount: 100000, balance_after: 0, method: 'tunai', ref: 'ANG-2' },
+            ],
+          },
+        });
+
+      const res = await payStoreCreditInstallment({
+        memberId: 'm-rt',
+        amount: 0,
+        settleFull: true,
+        paymentMethod: 'tunai',
+        receiptNo: 'ANG-2',
+        transactionDate: '2026-12-14',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.creditId).toBe('fc-bon-rt-1');
+      expect(res.installmentNumber).toBe(2);
+      expect(res.isCycleClosed).toBe(true);
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        1,
+        '/api/flexible-credits?member_id=m-rt&realtime=1&credit_type=BON_TOKO',
+        { method: 'GET', cache: 'no-store' }
+      );
+      expect(apiFetch).toHaveBeenNthCalledWith(
+        2,
+        '/api/flexible-credits/fc-bon-rt-1/installments',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            credit_id: 'fc-bon-rt-1',
+            amount: 100000,
+            transaction_date: '2026-12-14',
+            method: 'tunai',
+            ref: 'ANG-2',
+          }),
+        }
+      );
+    });
+
+    it('cancelStoreCreditInstallment membatalkan Angsuran ke-n, mengembalikan status ACTIVE, dan menginvalidasi cache flexible_credits', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        cashFlowAction: 'decremented',
+        cancelledInstallment: {
+          installment_number: 2,
+          date: '2026-12-14',
+          period: '2026-12',
+          amount: 60000,
+          balance_after: 0,
+        },
+        credit: {
+          id: 'fc-bon-1',
+          member_id: 'm-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-11-01',
+          last_addition_date: '2026-11-01',
+          due_date: '2026-12-15',
+          total_principal_accumulated: 100000,
+          total_paid: 40000,
+          remaining_balance: 60000,
+          addition_count: 1,
+          installment_count: 1,
+          status: 'ACTIVE',
+          closed_at: null,
+        },
+      });
+
+      const res = await cancelStoreCreditInstallment({
+        creditId: 'fc-bon-1',
+        installmentNumber: 2,
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.credit?.status).toBe('ACTIVE');
+      expect(res.credit?.remaining_balance).toBe(60000);
+      expect(res.cancelledInstallment?.installment_number).toBe(2);
+      expect(res.cashFlowAction).toBe('decremented');
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+      expect(apiFetch).toHaveBeenCalledWith('/api/flexible-credits/installments', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'cancel_installment',
+          credit_id: 'fc-bon-1',
+          installment_number: 2,
+        }),
+      });
+
+      // 409 Conflict guard when another ACTIVE cycle exists
+      vi.mocked(apiFetch).mockRejectedValueOnce(
+        new ApiError(
+          409,
+          'Sudah ada siklus BON_TOKO ACTIVE yang lebih baru.',
+          { code: 'ACTIVE_CYCLE_ALREADY_EXISTS' },
+          'ACTIVE_CYCLE_ALREADY_EXISTS'
+        )
+      );
+      const conflictRes = await cancelStoreCreditInstallment({
+        creditId: 'fc-bon-1',
+        installmentNumber: 1,
+      });
+      expect(conflictRes).toEqual({
+        success: false,
+        error: 'Sudah ada siklus BON_TOKO ACTIVE yang lebih baru.',
+        errorCode: 'ACTIVE_CYCLE_ALREADY_EXISTS',
+      });
+    });
   });
 
   describe('getMemberActiveDebt & getMembersWithDebt', () => {
-    it('getMemberActiveDebt mengembalikan sisa utang bon anggota dengan tepat dan clamping >= 0', async () => {
-      vi.mocked(apiFetch).mockResolvedValueOnce({ unpaidBalance: 40000 });
+    it('getMemberActiveDebt membaca sisa utang BON_TOKO aktif secara real-time dari Mesin 3', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            remaining_balance: 40000,
+            status: 'ACTIVE',
+            due_date: '2026-12-30',
+          },
+        ],
+      });
 
       const debt = await getMemberActiveDebt('m-1');
       expect(apiFetch).toHaveBeenCalledWith(
-        '/api/store-credit?mode=member-summary&member_id=m-1',
-        { method: 'GET' }
+        '/api/flexible-credits?member_id=m-1&realtime=1&credit_type=BON_TOKO',
+        { method: 'GET', cache: 'no-store' }
       );
       expect(debt).toBe(40000);
 
-      vi.mocked(apiFetch).mockResolvedValueOnce({ unpaidBalance: -5000 });
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            remaining_balance: -5000,
+            status: 'ACTIVE',
+          },
+        ],
+      });
       expect(await getMemberActiveDebt('m-1')).toBe(0);
     });
 
-    it('getMembersWithDebt mengembalikan daftar anggota yang masih memiliki sisa utang > 0 terurut nama', async () => {
+    it('getMembersWithDebt membaca cache flexible_credits (BON_TOKO) dan mengurutkan anggota berutang aktif berdasarkan nama', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        ledger: [
-          { member_id: 'm-2', member_name: 'Zainal', member_nrp: '222', debit: 100000, credit: 0 },
-          { member_id: 'm-1', member_name: 'Andi', member_nrp: '111', debit: 150000, credit: 50000 },
-          { member_id: 'm-3', member_name: 'Lunas Member', member_nrp: '333', debit: 80000, credit: 80000 },
+        credits: [
+          {
+            id: 'fc-bon-2',
+            member_id: 'm-2',
+            credit_type: 'BON_TOKO',
+            member_nama: 'Zainal',
+            member_nrp: '222',
+            remaining_balance: 100000,
+            due_date: '2026-12-31',
+            is_overdue: false,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            member_nama: 'Andi',
+            member_nrp: '111',
+            remaining_balance: 100000,
+            due_date: '2026-01-10',
+            is_overdue: true,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bon-3',
+            member_id: 'm-3',
+            credit_type: 'BON_TOKO',
+            member_nama: 'Lunas Member',
+            member_nrp: '333',
+            remaining_balance: 0,
+            status: 'PAID',
+          },
+          {
+            id: 'fc-dana-1',
+            member_id: 'm-4',
+            credit_type: 'DANA_TALANGAN',
+            member_nama: 'Bukan Bon Toko',
+            member_nrp: '444',
+            remaining_balance: 200000,
+            status: 'ACTIVE',
+          },
         ],
       });
 
       const debtors = await getMembersWithDebt();
-      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/flexible-credits?scope=active', {
+        method: 'GET',
+      });
       expect(debtors).toEqual([
-        { id: 'm-1', nama: 'Andi', nrp: '111', debt: 100000 },
-        { id: 'm-2', nama: 'Zainal', nrp: '222', debt: 100000 },
+        {
+          id: 'm-1',
+          nama: 'Andi',
+          nrp: '111',
+          debt: 100000,
+          creditId: 'fc-bon-1',
+          dueDate: '2026-01-10',
+          isOverdue: true,
+        },
+        {
+          id: 'm-2',
+          nama: 'Zainal',
+          nrp: '222',
+          debt: 100000,
+          creditId: 'fc-bon-2',
+          dueDate: '2026-12-31',
+          isOverdue: false,
+        },
       ]);
     });
   });
 
   describe('getMemberUnpaidStoreCreditSummary & createOrTakeoverStoreCreditPlan', () => {
-    it('mengambil sisa saldo, activePlan, existingTenor, dan existingMonthlyInstallment dari member-summary', async () => {
+    it('mengambil sisa saldo, due_date, is_overdue, activeCredit, dan activePlan Mesin 3 secara real-time', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        unpaidBalance: 150000,
-        activePlan: {
-          id: 'plan-1',
-          member_id: 'm-1',
-          total_amount: 150000,
-          tenor_months: 3,
-          monthly_installment: 50000,
-          status: 'active',
-        },
-        existingTenor: 3,
-        existingMonthlyInstallment: 50000,
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-01-05',
+            last_addition_date: '2026-01-10',
+            due_date: '2026-01-20',
+            is_overdue: true,
+            total_principal_accumulated: 200000,
+            total_paid: 50000,
+            remaining_balance: 150000,
+            addition_count: 2,
+            installment_count: 1,
+            status: 'ACTIVE',
+            additions: [
+              { date: '2026-01-05', period: '2026-01', amount: 100000, due_date: '2026-01-15' },
+              { date: '2026-01-10', period: '2026-01', amount: 100000, due_date: '2026-01-20' },
+            ],
+            installments: [
+              { installment_number: 1, date: '2026-01-12', period: '2026-01', amount: 50000, balance_after: 150000 },
+            ],
+          },
+        ],
       });
 
       const summary = await getMemberUnpaidStoreCreditSummary('m-1');
       expect(apiFetch).toHaveBeenCalledWith(
-        '/api/store-credit?mode=member-summary&member_id=m-1',
-        { method: 'GET' }
+        '/api/flexible-credits?member_id=m-1&realtime=1&credit_type=BON_TOKO',
+        { method: 'GET', cache: 'no-store' }
       );
       expect(summary.unpaidBalance).toBe(150000);
-      expect(summary.activePlan?.id).toBe('plan-1');
-      expect(summary.existingTenor).toBe(3);
-      expect(summary.existingMonthlyInstallment).toBe(50000);
+      expect(summary.due_date).toBe('2026-01-20');
+      expect(summary.is_overdue).toBe(true);
+      expect(summary.addition_count).toBe(2);
+      expect(summary.installment_count).toBe(1);
+      expect(summary.activePlan?.id).toBe('fc-bon-1');
+      expect(summary.activePlan?.due_date).toBe('2026-01-20');
+      expect(summary.activePlan?.is_overdue).toBe(true);
+      expect(summary.activePlan?.schedules).toEqual([]);
+      expect(summary.activeCredit?.id).toBe('fc-bon-1');
     });
 
     it('mengembalikan default aman jika memberId kosong atau API error', async () => {
-      expect(await getMemberUnpaidStoreCreditSummary('')).toEqual({
+      const expectedDefault = {
         unpaidBalance: 0,
         activePlan: null,
         existingTenor: 1,
         existingMonthlyInstallment: 0,
-      });
+        due_date: null,
+        is_overdue: false,
+        addition_count: 0,
+        installment_count: 0,
+        activeCredit: null,
+      };
+
+      expect(await getMemberUnpaidStoreCreditSummary('')).toEqual(expectedDefault);
 
       vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Network error'));
-      expect(await getMemberUnpaidStoreCreditSummary('m-1')).toEqual({
-        unpaidBalance: 0,
-        activePlan: null,
-        existingTenor: 1,
-        existingMonthlyInstallment: 0,
-      });
+      expect(await getMemberUnpaidStoreCreditSummary('m-1')).toEqual(expectedDefault);
     });
 
-    it('createOrTakeoverStoreCreditPlan mengembalikan pesan bahwa takeover dijalankan atomik di /api/pos/checkout', async () => {
+    it('createOrTakeoverStoreCreditPlan mengembalikan pesan bahwa akumulasi dijalankan atomik di /api/pos/checkout', async () => {
       const res = await createOrTakeoverStoreCreditPlan({
         memberId: 'm-1',
         saleId: 's-1',
@@ -403,39 +789,133 @@ describe('storeCreditLedgerService', () => {
     });
   });
 
-  describe('getActiveStoreCreditPlans & payStoreCreditSchedule', () => {
-    it('getActiveStoreCreditPlans mengambil rencana aktif dan mengurutkan schedules berdasarkan period_number', async () => {
+  describe('getActiveStoreCreditPlans, getSyncedActiveStoreCreditCycles & payStoreCreditSchedule', () => {
+    it('getActiveStoreCreditPlans membaca BON_TOKO dari cache flexible_credits dan mengurutkan berdasarkan due_date', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          versions: { flexible_credits: 7 },
+          updatedAt: {},
+        }),
+      } as Response);
+
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        plans: [
+        credits: [
           {
-            id: 'plan-1',
+            id: 'fc-bon-late',
+            member_id: 'm-2',
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-12-01',
+            last_addition_date: '2026-12-01',
+            due_date: '2026-12-25',
+            is_overdue: false,
+            total_principal_accumulated: 120000,
+            total_paid: 20000,
+            remaining_balance: 100000,
+            addition_count: 1,
+            installment_count: 1,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bon-soon',
             member_id: 'm-1',
-            status: 'active',
-            schedules: [
-              { id: 'sch-2', period_number: 2, target_amount: 50000 },
-              { id: 'sch-1', period_number: 1, target_amount: 50000 },
-            ],
+            credit_type: 'BON_TOKO',
+            opened_date: '2026-11-15',
+            last_addition_date: '2026-11-15',
+            due_date: '2026-12-05',
+            is_overdue: true,
+            total_principal_accumulated: 80000,
+            total_paid: 0,
+            remaining_balance: 80000,
+            addition_count: 1,
+            installment_count: 0,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-dana-skip',
+            member_id: 'm-3',
+            credit_type: 'DANA_TALANGAN',
+            remaining_balance: 500000,
+            status: 'ACTIVE',
           },
         ],
       });
 
       const plans = await getActiveStoreCreditPlans();
-      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit?plan_status=active', {
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith('/api/flexible-credits?scope=active', {
         method: 'GET',
       });
-      expect(plans).toHaveLength(1);
-      expect(plans[0].schedules.map((s) => s.period_number)).toEqual([1, 2]);
+      expect(plans).toHaveLength(2);
+      expect(plans.map((p) => p.id)).toEqual(['fc-bon-soon', 'fc-bon-late']);
+      expect(plans[0].is_overdue).toBe(true);
+      expect(plans[0].remaining_balance).toBe(80000);
+      expect(plans[0].schedules).toEqual([]);
+
+      // Subsequent call hits local 'flexible_credits' cache without calling apiFetch again
+      const cachedCycles = await getSyncedActiveStoreCreditCycles();
+      expect(cachedCycles).toHaveLength(2);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({ credits: [] });
+      await getAllStoreCreditCycles('PAID');
+      expect(apiFetch).toHaveBeenLastCalledWith(
+        '/api/flexible-credits?credit_type=BON_TOKO&status=PAID',
+        { method: 'GET', cache: 'no-store' }
+      );
     });
 
-    it('payStoreCreditSchedule mengirim action pay_schedule ke POST /api/store-credit/payments', async () => {
+    it('payStoreCreditSchedule mengirim Angsuran ke-n ke /api/flexible-credits/:id/installments bila creditId disediakan', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
       vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
-        scheduleId: 'sch-1',
+        installmentNumber: 1,
+        isCycleClosed: false,
+        credit: {
+          id: 'fc-bon-1',
+          member_id: 'm-1',
+          credit_type: 'BON_TOKO',
+          remaining_balance: 50000,
+          status: 'ACTIVE',
+        },
+      });
+
+      const res = await payStoreCreditSchedule({
+        scheduleId: 'fc-bon-1',
+        creditId: 'fc-bon-1',
+        amount: 50000,
+        paymentMethod: 'potong_gaji',
+        receiptNo: 'KWT-ANGS-01',
+        notes: 'Angsuran ke-1',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.paymentId).toBe('fc-bon-1#1');
+      expect(res.installmentNumber).toBe(1);
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+      expect(apiFetch).toHaveBeenCalledWith('/api/flexible-credits/fc-bon-1/installments', {
+        method: 'POST',
+        body: JSON.stringify({
+          credit_id: 'fc-bon-1',
+          amount: 50000,
+          method: 'potong_gaji',
+          ref: 'KWT-ANGS-01',
+          notes: 'Angsuran ke-1',
+        }),
+      });
+    });
+
+    it('payStoreCreditSchedule mengirim action pay_schedule + credit_id ke POST /api/store-credit/payments pada jalur kompatibilitas', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        scheduleId: 'fc-bon-legacy',
         paymentId: 'pay-sch-1',
       });
 
       const res = await payStoreCreditSchedule({
-        scheduleId: 'sch-1',
+        scheduleId: 'fc-bon-legacy',
         amount: 50000,
         paymentMethod: 'potong_gaji',
         receiptNo: 'KWT-ANGS-01',
@@ -444,14 +924,19 @@ describe('storeCreditLedgerService', () => {
 
       expect(res).toEqual({
         success: true,
-        scheduleId: 'sch-1',
+        scheduleId: 'fc-bon-legacy',
         paymentId: 'pay-sch-1',
+        installmentNumber: undefined,
+        isCycleClosed: undefined,
+        credit: undefined,
       });
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
       expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
         method: 'POST',
         body: JSON.stringify({
           action: 'pay_schedule',
-          schedule_id: 'sch-1',
+          schedule_id: 'fc-bon-legacy',
+          credit_id: 'fc-bon-legacy',
           amount: 50000,
           payment_method: 'potong_gaji',
           receipt_number: 'KWT-ANGS-01',
@@ -467,25 +952,25 @@ describe('storeCreditLedgerService', () => {
         paymentMethod: 'tunai',
       });
       expect(noSched.success).toBe(false);
-      expect(noSched.error).toContain('ID jadwal angsuran');
+      expect(noSched.error).toContain('ID jadwal / siklus angsuran wajib diisi');
 
       const zeroAmt = await payStoreCreditSchedule({
-        scheduleId: 'sch-1',
+        scheduleId: 'fc-bon-1',
         amount: 0,
         paymentMethod: 'tunai',
       });
       expect(zeroAmt.success).toBe(false);
       expect(zeroAmt.error).toContain('Nominal pembayaran harus lebih dari 0');
 
-      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Schedule sudah lunas'));
+      vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Siklus sudah lunas'));
       const errRes = await payStoreCreditSchedule({
-        scheduleId: 'sch-1',
+        scheduleId: 'fc-bon-1',
         amount: 50000,
         paymentMethod: 'tunai',
       });
       expect(errRes).toEqual({
         success: false,
-        error: 'Schedule sudah lunas',
+        error: 'Siklus sudah lunas',
       });
     });
   });
@@ -535,15 +1020,28 @@ describe('storeCreditLedgerService', () => {
       ).toBe('Pelunasan Bon Toko (Transfer Bank) | Piutang -Rp 40.000');
     });
 
-    it('getOutstandingStoreCreditSummary returns totalOutstandingReceivable and activeDebtorsCount', async () => {
+    it('getOutstandingStoreCreditSummary returns totalOutstandingReceivable and activeDebtorsCount from Mesin 3', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        summary: {
-          totalCreditSales: 300000,
-          totalPaid: 50000,
-          outstandingDebt: 250000,
-          activeDebtorCount: 2,
-          totalTransactions: 3,
-        },
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            total_principal_accumulated: 200000,
+            total_paid: 50000,
+            remaining_balance: 150000,
+            status: 'ACTIVE',
+          },
+          {
+            id: 'fc-bon-2',
+            member_id: 'm-2',
+            credit_type: 'BON_TOKO',
+            total_principal_accumulated: 100000,
+            total_paid: 0,
+            remaining_balance: 100000,
+            status: 'ACTIVE',
+          },
+        ],
       });
 
       const summary = await getOutstandingStoreCreditSummary();
@@ -557,23 +1055,50 @@ describe('storeCreditLedgerService', () => {
   });
 
   describe('getActiveStoreCreditByMember & applyStoreCreditShuOffset', () => {
-    it('mengembalikan sisa piutang bon toko aktif per member_id hingga tanggal asOfDate', async () => {
+    it('mengembalikan sisa piutang bon toko aktif per member_id hingga tanggal asOfDate dari flexible_credits', async () => {
       vi.mocked(apiFetch).mockResolvedValueOnce({
-        ledger: [
-          { member_id: 'm-1', debit: 18000, credit: 0 },
-          { member_id: 'm-2', debit: 50000, credit: 0 },
-          { member_id: 'm-2', debit: 0, credit: 50000 },
+        credits: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            status: 'PAID',
+            additions: [
+              { date: '2026-11-10', period: '2026-11', amount: 18000, due_date: '2026-12-10' },
+            ],
+            installments: [
+              // Dibayar setelah asOfDate 2026-12-31 sehingga belum terhitung pada posisi 2026-12-31
+              { installment_number: 1, date: '2027-01-05', period: '2027-01', amount: 18000, balance_after: 0 },
+            ],
+          },
+          {
+            id: 'fc-bon-2',
+            member_id: 'm-2',
+            credit_type: 'BON_TOKO',
+            status: 'PAID',
+            additions: [
+              { date: '2026-10-01', period: '2026-10', amount: 50000, due_date: '2026-11-01' },
+            ],
+            installments: [
+              { installment_number: 1, date: '2026-11-15', period: '2026-11', amount: 50000, balance_after: 0 },
+            ],
+          },
         ],
       });
 
       const activeMap = await getActiveStoreCreditByMember('2026-12-31');
-      expect(apiFetch).toHaveBeenCalledWith('/api/store-credit?end_date=2026-12-31', {
-        method: 'GET',
-      });
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/flexible-credits?credit_type=BON_TOKO&status=ALL',
+        {
+          method: 'GET',
+          cache: 'no-store',
+        }
+      );
       expect(activeMap).toEqual({ 'm-1': 18000 });
     });
 
-    it('melunasi tagihan bon toko via kompensasi_potong_shu pada /api/store-credit/payments dan mengembalikan agregat sukses', async () => {
+    it('melunasi tagihan bon toko via kompensasi_potong_shu pada /api/store-credit/payments dan menginvalidasi cache flexible_credits', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
       vi.mocked(apiFetch).mockResolvedValueOnce({
         success: true,
         payments: [{ id: 'pay-shu-1', amount: 18000 }],
@@ -594,6 +1119,7 @@ describe('storeCreditLedgerService', () => {
         settledSchedulesCount: 1,
         errors: [],
       });
+      expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
       expect(apiFetch).toHaveBeenCalledTimes(1);
       expect(apiFetch).toHaveBeenCalledWith('/api/store-credit/payments', {
         method: 'POST',
