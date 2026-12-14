@@ -1,4 +1,12 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import {
+  addFlexibleCreditAmount,
+  applyFlexibleCreditInstallment,
+  createFlexibleCreditCycle,
+  isFlexibleCreditOverdue,
+  type FlexibleCreditAdditionEntry,
+  type FlexibleCreditEngineState,
+  type FlexibleCreditInstallmentEntry,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -12,6 +20,20 @@ import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import {
+  buildBumpFlexibleCreditsSyncStmt,
+  buildInsertFlexibleCreditStmt,
+  buildInsertUnitFlexibleCreditCashFlowStmt,
+  buildUpdateFlexibleCreditEngineStmt,
+  findActiveFlexibleCredit,
+  FlexibleCreditHttpError,
+  hydrateFlexibleCreditFromRow,
+  prepareUpsertFlexibleCreditBatchCashFlowStmt,
+  serializeFlexibleCreditResponse,
+  verifyOverdueAdminOverride,
+  type FlexibleCreditD1Row,
+  type SerializedFlexibleCreditResponse,
+} from '../../lib/flexibleCreditEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 type FailedDebitStatus = 'active' | 'paid_off';
@@ -21,44 +43,8 @@ interface FailedDebitMemberRow {
   id: string;
   nrp: string;
   nama: string;
+  satker?: string | null;
   tanggal_lahir: string | null;
-}
-
-interface FailedDebitRow {
-  id: string;
-  member_id: string;
-  total_principal: number;
-  total_paid: number;
-  remaining_balance: number;
-  status: FailedDebitStatus;
-  period_year: number | null;
-  period_month: number | null;
-  transaction_date: string;
-  notes: string | null;
-  created_by: string | null;
-  created_at: string;
-  updated_at: string;
-  member_nrp?: string | null;
-  member_nama?: string | null;
-  member_tanggal_lahir?: string | null;
-}
-
-interface FailedDebitTxRow {
-  id: string;
-  failed_debit_id: string;
-  member_id: string;
-  tx_type: FailedDebitTxType;
-  amount: number;
-  balance_after: number;
-  payment_method: string | null;
-  receipt_number: string | null;
-  tx_date: string;
-  period_year: number | null;
-  period_month: number | null;
-  transaction_date: string;
-  description: string;
-  created_by: string | null;
-  created_at: string;
 }
 
 const TX_TYPE_SORT_PRIORITY: Record<FailedDebitTxType, number> = {
@@ -70,18 +56,21 @@ const TX_TYPE_SORT_PRIORITY: Record<FailedDebitTxType, number> = {
 
 function isValidYmd(value: unknown): value is string {
   if (typeof value !== 'string') return false;
-  const trimmed = value.trim().slice(0, 10);
+  const trimmed = value.trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
   const [y, m, d] = trimmed.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   return (
+    !Number.isNaN(dt.getTime()) &&
     dt.getUTCFullYear() === y &&
     dt.getUTCMonth() === m - 1 &&
     dt.getUTCDate() === d
   );
 }
 
-function extractYearMonthFromDate(raw?: string | null): { year: number; month: number } | null {
+function extractYearMonthFromDate(
+  raw?: string | null
+): { year: number; month: number } | null {
   if (!raw || !isValidYmd(raw)) return null;
   const ymd = raw.trim().slice(0, 10);
   return {
@@ -100,11 +89,15 @@ function resolveEffectivePeriod(params: {
   transactionDate: string;
 } {
   const py =
-    params.periodYear !== null && params.periodYear !== undefined && params.periodYear !== ''
+    params.periodYear !== null &&
+    params.periodYear !== undefined &&
+    params.periodYear !== ''
       ? Math.trunc(Number(params.periodYear))
       : Number.NaN;
   const pm =
-    params.periodMonth !== null && params.periodMonth !== undefined && params.periodMonth !== ''
+    params.periodMonth !== null &&
+    params.periodMonth !== undefined &&
+    params.periodMonth !== ''
       ? Math.trunc(Number(params.periodMonth))
       : Number.NaN;
 
@@ -157,103 +150,160 @@ function formatMemberLabel(
   return fallbackMemberId ? `Anggota (${fallbackMemberId.slice(0, 8)})` : 'Anggota';
 }
 
-function normalizeTransactionRow(raw: FailedDebitTxRow) {
-  const effDate = String(raw.transaction_date || raw.tx_date || getTodayJakartaIso()).slice(0, 10);
-  const txDate = String(raw.tx_date || effDate).slice(0, 10);
-  const ym = extractYearMonthFromDate(effDate);
-  const py =
-    raw.period_year !== null && raw.period_year !== undefined
-      ? Number(raw.period_year)
-      : ym?.year ?? null;
-  const pm =
-    raw.period_month !== null && raw.period_month !== undefined
-      ? Number(raw.period_month)
-      : ym?.month ?? null;
-
-  return {
-    id: String(raw.id),
-    failed_debit_id: String(raw.failed_debit_id),
-    member_id: String(raw.member_id),
-    tx_type: raw.tx_type,
-    amount: toIntRupiah(raw.amount, 0),
-    balance_after: toIntRupiah(raw.balance_after, 0),
-    payment_method: raw.payment_method ?? null,
-    receipt_number: raw.receipt_number ?? null,
-    tx_date: txDate,
-    transaction_date: effDate,
-    period_year: py,
-    period_month: pm,
-    description: String(raw.description || ''),
-    created_by: raw.created_by ?? null,
-    created_at: String(raw.created_at || ''),
-  };
+function makeTalanganRef(txDate: string): string {
+  const ymdCompact = txDate.replace(/-/g, '').slice(2);
+  const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase();
+  return `TAL-${ymdCompact}-${rand}`;
 }
 
-function sortTransactionsChronologically<
-  T extends {
-    transaction_date?: string;
-    tx_date?: string;
-    created_at?: string;
+function mapSerializedCycleToLegacy(
+  serialized: SerializedFlexibleCreditResponse,
+  rawRow?: Pick<FlexibleCreditD1Row, 'created_at' | 'updated_at'> | null
+) {
+  const transactions: Array<{
+    id: string;
+    failed_debit_id: string;
+    member_id: string;
     tx_type: FailedDebitTxType;
-  }
->(txs: T[]): T[] {
-  return [...txs].sort((a, b) => {
-    const aDate = String(a.transaction_date || a.tx_date || '');
-    const bDate = String(b.transaction_date || b.tx_date || '');
-    const dateCmp = aDate.localeCompare(bDate);
+    amount: number;
+    balance_after: number;
+    payment_method: string | null;
+    receipt_number: string | null;
+    installment_number?: number;
+    due_date?: string;
+    overdue_override?: boolean;
+    prev_due?: string | null;
+    new_due?: string | null;
+    approved_by?: string | null;
+    reason?: string | null;
+    tx_date: string;
+    transaction_date: string;
+    period_year: number | null;
+    period_month: number | null;
+    description: string;
+    created_by: string | null;
+    created_at: string;
+  }> = [];
+
+  serialized.additions.forEach((add: FlexibleCreditAdditionEntry, idx: number) => {
+    const seq = add.seq ?? idx + 1;
+    const ym = extractYearMonthFromDate(add.date);
+    const txType: FailedDebitTxType = idx === 0 ? 'disbursement' : 'topup';
+    transactions.push({
+      id: `fc-add-${serialized.id}-${seq}`,
+      failed_debit_id: serialized.id,
+      member_id: serialized.member_id,
+      tx_type: txType,
+      amount: add.amount,
+      balance_after: add.new_rem ?? add.amount,
+      payment_method: null,
+      receipt_number: add.ref ?? null,
+      due_date: add.due_date,
+      overdue_override: add.overdue_override ?? false,
+      prev_due: add.prev_due ?? null,
+      new_due: add.new_due ?? null,
+      approved_by: add.approved_by ?? null,
+      reason: add.reason ?? null,
+      tx_date: add.date,
+      transaction_date: add.date,
+      period_year: ym?.year ?? null,
+      period_month: ym?.month ?? null,
+      description: add.notes || 'Gagal Debet (Dana Talangan)',
+      created_by: null,
+      created_at: rawRow?.created_at ?? add.date,
+    });
+  });
+
+  serialized.installments.forEach((inst: FlexibleCreditInstallmentEntry) => {
+    const ym = extractYearMonthFromDate(inst.date);
+    transactions.push({
+      id: `fc-inst-${serialized.id}-${inst.installment_number}`,
+      failed_debit_id: serialized.id,
+      member_id: serialized.member_id,
+      tx_type: 'payment',
+      amount: inst.amount,
+      balance_after: inst.balance_after,
+      payment_method: inst.method ?? null,
+      receipt_number: inst.ref ?? null,
+      installment_number: inst.installment_number,
+      tx_date: inst.date,
+      transaction_date: inst.date,
+      period_year: ym?.year ?? null,
+      period_month: ym?.month ?? null,
+      description:
+        inst.notes ||
+        `Angsuran ke-${inst.installment_number} Gagal Debet (Dana Talangan)`,
+      created_by: null,
+      created_at: rawRow?.updated_at ?? inst.date,
+    });
+  });
+
+  transactions.sort((a, b) => {
+    const dateCmp = a.transaction_date.localeCompare(b.transaction_date);
     if (dateCmp !== 0) return dateCmp;
-    const createdCmp = String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    if (createdCmp !== 0) return createdCmp;
     const prioA = TX_TYPE_SORT_PRIORITY[a.tx_type] ?? 99;
     const prioB = TX_TYPE_SORT_PRIORITY[b.tx_type] ?? 99;
-    return prioA - prioB;
+    if (prioA !== prioB) return prioA - prioB;
+    if (a.tx_type === 'payment' && b.tx_type === 'payment') {
+      return (a.installment_number ?? 0) - (b.installment_number ?? 0);
+    }
+    return a.id.localeCompare(b.id);
   });
-}
 
-function normalizeRecord(
-  row: FailedDebitRow,
-  member: FailedDebitMemberRow | null,
-  transactions: ReturnType<typeof normalizeTransactionRow>[]
-) {
-  const sortedTxs = sortTransactionsChronologically(transactions);
-  const fallbackEffDate = String(
-    row.transaction_date ||
-      sortedTxs[0]?.transaction_date ||
-      sortedTxs[0]?.tx_date ||
-      String(row.created_at || '').slice(0, 10) ||
-      getTodayJakartaIso()
-  ).slice(0, 10);
-  const ym = extractYearMonthFromDate(fallbackEffDate);
-  const py =
-    row.period_year !== null && row.period_year !== undefined
-      ? Number(row.period_year)
-      : ym?.year ?? null;
-  const pm =
-    row.period_month !== null && row.period_month !== undefined
-      ? Number(row.period_month)
-      : ym?.month ?? null;
+  const openYm = extractYearMonthFromDate(serialized.opened_date);
+  const latestAddition = serialized.additions[serialized.additions.length - 1];
+  const member: FailedDebitMemberRow | null = serialized.member_id
+    ? {
+        id: serialized.member_id,
+        nrp: String(serialized.member_nrp || ''),
+        nama: String(serialized.member_nama || ''),
+        satker: serialized.member_satker ?? null,
+        tanggal_lahir: serialized.member_tanggal_lahir ?? null,
+      }
+    : null;
 
-  return {
-    id: String(row.id),
-    member_id: String(row.member_id),
-    total_principal: toIntRupiah(row.total_principal, 0),
-    total_paid: toIntRupiah(row.total_paid, 0),
-    remaining_balance: toIntRupiah(row.remaining_balance, 0),
-    status: (row.status === 'paid_off' ? 'paid_off' : 'active') as FailedDebitStatus,
-    notes: row.notes ?? null,
-    transaction_date: fallbackEffDate,
-    period_year: py,
-    period_month: pm,
-    created_by: row.created_by ?? null,
-    created_at: String(row.created_at || ''),
-    updated_at: String(row.updated_at || ''),
+  const record = {
+    id: serialized.id,
+    member_id: serialized.member_id,
+    credit_type: serialized.credit_type,
+    total_principal: serialized.total_principal_accumulated,
+    total_principal_accumulated: serialized.total_principal_accumulated,
+    total_paid: serialized.total_paid,
+    remaining_balance: serialized.remaining_balance,
+    status: (serialized.status === 'PAID' ? 'paid_off' : 'active') as FailedDebitStatus,
+    engine_status: serialized.status,
+    opened_date: serialized.opened_date,
+    last_addition_date: serialized.last_addition_date,
+    due_date: serialized.due_date,
+    is_overdue: serialized.is_overdue,
+    addition_count: serialized.addition_count,
+    installment_count: serialized.installment_count,
+    closed_at: serialized.closed_at,
+    additions: serialized.additions,
+    installments: serialized.installments,
+    monthly_summary: serialized.monthly_summary,
+    yearly_summary: serialized.yearly_summary,
+    notes: latestAddition?.notes ?? null,
+    transaction_date: serialized.opened_date,
+    period_year: openYm?.year ?? null,
+    period_month: openYm?.month ?? null,
+    created_by: null,
+    created_at: String(rawRow?.created_at || serialized.opened_date),
+    updated_at: String(serialized.updated_at || rawRow?.updated_at || serialized.opened_date),
     anggota: member,
-    transactions: sortedTxs,
-    latest_transaction: sortedTxs.length > 0 ? sortedTxs[sortedTxs.length - 1] : null,
-    transaction_count: sortedTxs.length,
+    transactions,
+    latest_transaction:
+      transactions.length > 0 ? transactions[transactions.length - 1] : null,
+    transaction_count: transactions.length,
   };
+
+  return { record, transactions };
 }
 
+/**
+ * Compatibility GET endpoint untuk Gagal Debet (Dana Talangan) di atas Mesin 3
+ * (`flexible_credits` `credit_type = 'DANA_TALANGAN'`).
+ */
 export const onRequestGet: AppPagesFunction = async (context) => {
   const { request, env, data } = context;
   if (!data.user) {
@@ -262,116 +312,107 @@ export const onRequestGet: AppPagesFunction = async (context) => {
 
   const url = new URL(request.url);
   const rawStatus = (url.searchParams.get('status') || 'all').trim().toLowerCase();
-  if (rawStatus !== 'all' && rawStatus !== 'active' && rawStatus !== 'paid_off') {
+  if (
+    rawStatus !== 'all' &&
+    rawStatus !== 'active' &&
+    rawStatus !== 'paid_off' &&
+    rawStatus !== 'paid'
+  ) {
     return jsonResponse(
       { error: 'Parameter status harus bernilai "active", "paid_off", atau "all".' },
       400
     );
   }
 
-  const failedDebitIdParam = (url.searchParams.get('failed_debit_id') || '').trim();
+  const failedDebitIdParam = (
+    url.searchParams.get('failed_debit_id') ||
+    url.searchParams.get('credit_id') ||
+    ''
+  ).trim();
   const memberIdParam = (url.searchParams.get('member_id') || '').trim();
+  const rawSearch = (url.searchParams.get('search') || '').trim().toLowerCase();
 
-  const whereClauses: string[] = [];
+  const whereClauses: string[] = ["fc.credit_type = 'DANA_TALANGAN'"];
   const params: unknown[] = [];
 
-  if (rawStatus === 'active' || rawStatus === 'paid_off') {
-    whereClauses.push('fd.status = ?');
-    params.push(rawStatus);
+  if (rawStatus === 'active') {
+    whereClauses.push("fc.status = 'ACTIVE'");
+  } else if (rawStatus === 'paid_off' || rawStatus === 'paid') {
+    whereClauses.push("fc.status = 'PAID'");
   }
   if (failedDebitIdParam) {
-    whereClauses.push('fd.id = ?');
+    whereClauses.push('fc.id = ?');
     params.push(failedDebitIdParam);
   }
   if (memberIdParam) {
-    whereClauses.push('fd.member_id = ?');
+    whereClauses.push('fc.member_id = ?');
     params.push(memberIdParam);
   }
-
-  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-  const recordsSql = `SELECT
-      fd.id, fd.member_id, fd.total_principal, fd.total_paid, fd.remaining_balance,
-      fd.status, fd.period_year, fd.period_month, fd.transaction_date, fd.notes,
-      fd.created_by, fd.created_at, fd.updated_at,
-      a.nrp AS member_nrp, a.nama AS member_nama, a.tanggal_lahir AS member_tanggal_lahir
-    FROM failed_debits fd
-    LEFT JOIN anggota a ON a.id = fd.member_id
-    ${whereSql}
-    ORDER BY fd.updated_at DESC, fd.created_at DESC`;
-
-  const txWhereClauses: string[] = [];
-  const txParams: unknown[] = [];
-  if (failedDebitIdParam) {
-    txWhereClauses.push('failed_debit_id = ?');
-    txParams.push(failedDebitIdParam);
-  }
-  if (memberIdParam) {
-    txWhereClauses.push('member_id = ?');
-    txParams.push(memberIdParam);
-  }
-  const txWhereSql = txWhereClauses.length > 0 ? `WHERE ${txWhereClauses.join(' AND ')}` : '';
-
-  const [recordsRes, txRes] = await Promise.all([
-    env.DB.prepare(recordsSql)
-      .bind(...params)
-      .all<FailedDebitRow>(),
-    env.DB.prepare(
-      `SELECT id, failed_debit_id, member_id, tx_type, amount, balance_after,
-              payment_method, receipt_number, tx_date, period_year, period_month,
-              transaction_date, description, created_by, created_at
-       FROM failed_debit_transactions
-       ${txWhereSql}
-       ORDER BY transaction_date ASC, created_at ASC`
-    )
-      .bind(...txParams)
-      .all<FailedDebitTxRow>(),
-  ]);
-
-  const rawRecords = recordsRes.results ?? [];
-  const recordIdSet = new Set(rawRecords.map((r) => r.id));
-
-  const txsByRecordId = new Map<string, ReturnType<typeof normalizeTransactionRow>[]>();
-  const allNormalizedTxs = sortTransactionsChronologically(
-    (txRes.results ?? [])
-      .filter((t) => recordIdSet.size === 0 || recordIdSet.has(t.failed_debit_id))
-      .map(normalizeTransactionRow)
-  );
-
-  for (const tx of allNormalizedTxs) {
-    const list = txsByRecordId.get(tx.failed_debit_id) ?? [];
-    list.push(tx);
-    txsByRecordId.set(tx.failed_debit_id, list);
+  if (rawSearch) {
+    const like = `%${rawSearch}%`;
+    whereClauses.push(
+      `(LOWER(COALESCE(a.nrp, '')) LIKE ?
+        OR LOWER(COALESCE(a.nama, '')) LIKE ?
+        OR LOWER(COALESCE(a.satker, '')) LIKE ?
+        OR LOWER(fc.id) LIKE ?)`
+    );
+    params.push(like, like, like, like);
   }
 
-  const records = rawRecords.map((row) => {
-    const member: FailedDebitMemberRow | null = row.member_id
-      ? {
-          id: row.member_id,
-          nrp: String(row.member_nrp || ''),
-          nama: String(row.member_nama || ''),
-          tanggal_lahir: row.member_tanggal_lahir ?? null,
-        }
-      : null;
-    return normalizeRecord(row, member, txsByRecordId.get(row.id) ?? []);
-  });
+  const res = await env.DB.prepare(
+    `SELECT fc.*,
+            a.nrp AS member_nrp,
+            a.nama AS member_nama,
+            a.satker AS member_satker,
+            a.tanggal_lahir AS member_tanggal_lahir
+     FROM flexible_credits fc
+     JOIN anggota a ON a.id = fc.member_id
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY CASE WHEN fc.status = 'ACTIVE' THEN 0 ELSE 1 END,
+              fc.due_date ASC,
+              fc.updated_at DESC,
+              fc.id ASC`
+  )
+    .bind(...params)
+    .all<FlexibleCreditD1Row>();
+
+  const todayIso = getTodayJakartaIso();
+  const records: Array<ReturnType<typeof mapSerializedCycleToLegacy>['record']> = [];
+  const allNormalizedTxs: Array<
+    ReturnType<typeof mapSerializedCycleToLegacy>['transactions'][number]
+  > = [];
 
   let totalActiveBalance = 0;
   let activeMemberCount = 0;
   let totalPaidAmount = 0;
   let paidOffCount = 0;
 
-  for (const rec of records) {
-    totalPaidAmount += rec.total_paid;
-    if (rec.status === 'active') {
+  for (const row of res.results ?? []) {
+    const serialized = serializeFlexibleCreditResponse(row, { asOfDate: todayIso });
+    const mapped = mapSerializedCycleToLegacy(serialized, row);
+    records.push(mapped.record);
+    allNormalizedTxs.push(...mapped.transactions);
+
+    totalPaidAmount += mapped.record.total_paid;
+    if (mapped.record.status === 'active') {
       activeMemberCount += 1;
-      totalActiveBalance += rec.remaining_balance;
-    } else if (rec.status === 'paid_off') {
+      totalActiveBalance += mapped.record.remaining_balance;
+    } else {
       paidOffCount += 1;
     }
   }
 
+  allNormalizedTxs.sort((a, b) => {
+    const dateCmp = a.transaction_date.localeCompare(b.transaction_date);
+    if (dateCmp !== 0) return dateCmp;
+    const prioA = TX_TYPE_SORT_PRIORITY[a.tx_type] ?? 99;
+    const prioB = TX_TYPE_SORT_PRIORITY[b.tx_type] ?? 99;
+    if (prioA !== prioB) return prioA - prioB;
+    return a.id.localeCompare(b.id);
+  });
+
   const history = failedDebitIdParam
-    ? sortTransactionsChronologically((txRes.results ?? []).map(normalizeTransactionRow))
+    ? records.find((r) => r.id === failedDebitIdParam)?.transactions ?? []
     : [];
 
   return jsonResponse({
@@ -387,6 +428,11 @@ export const onRequestGet: AppPagesFunction = async (context) => {
   });
 };
 
+/**
+ * Compatibility POST endpoint untuk Gagal Debet (`DANA_TALANGAN` pada `flexible_credits`):
+ * - `action='record'` (default): tambah/akumulasi DANA_TALANGAN dengan manual `due_date` & `verifyOverdueAdminOverride`.
+ * - `action='batch_import'`: impor batch DANA_TALANGAN dengan preload 1 batch query, konsolidasi cash_flow, & bump 1x.
+ */
 export const onRequestPost: AppPagesFunction = async (context) => {
   const { request, env, data } = context;
   if (!data.user) {
@@ -404,14 +450,21 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       : 'record';
 
   // ---------------------------------------------------------------------------
-  // MODE A: BATCH IMPORT FAILED DEBITS (Overwrite / Append)
+  // MODE A: BATCH IMPORT DANA_TALANGAN -> Mesin 3 (cloudflare-d1-bulk-import)
   // ---------------------------------------------------------------------------
   if (action === 'batch_import') {
-    const denied = requireAdmin(context);
-    if (denied) return denied;
+    if (data.user.role !== 'admin') {
+      return jsonResponse(
+        { error: 'Forbidden: Hanya Admin yang dapat mengimpor data Gagal Debet.' },
+        403
+      );
+    }
 
     if (!Array.isArray(body.rows) || body.rows.length === 0) {
-      return jsonResponse({ error: 'Data rows impor Gagal Debet wajib diisi.' }, 400);
+      return jsonResponse(
+        { error: 'Data rows impor Gagal Debet wajib diisi.' },
+        400
+      );
     }
 
     const importMode =
@@ -421,59 +474,154 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const defaultPeriodYear = body.periodYear ?? body.period_year ?? null;
     const defaultPeriodMonth = body.periodMonth ?? body.period_month ?? null;
     const defaultTransactionDate = body.transactionDate ?? body.transaction_date ?? null;
+    const defaultDueDate = body.due_date ?? body.dueDate ?? null;
 
-    const [membersRes, existingFdRes] = await Promise.all([
-      env.DB.prepare('SELECT id, nrp, nama, tanggal_lahir FROM anggota').all<FailedDebitMemberRow>(),
+    if (
+      defaultDueDate !== null &&
+      defaultDueDate !== undefined &&
+      defaultDueDate !== '' &&
+      !isValidYmd(defaultDueDate)
+    ) {
+      return jsonResponse(
+        {
+          error:
+            'Format batch due_date tidak valid. Gunakan format YYYY-MM-DD.',
+          code: 'DUE_DATE_REQUIRED',
+        },
+        400
+      );
+    }
+
+    const recordCashFlow = !(
+      body.recordCashFlow === false ||
+      body.record_cash_flow === false ||
+      body.recordCashOut === false ||
+      body.record_cash_out === false
+    );
+
+    // Preload anggota & existing DANA_TALANGAN rows dalam 1 env.DB.batch()
+    const [membersRes, existingTalanganRes] = await env.DB.batch([
       env.DB.prepare(
-        'SELECT id, member_id, total_principal, total_paid, remaining_balance, status FROM failed_debits'
-      ).all<
-        Pick<
-          FailedDebitRow,
-          'id' | 'member_id' | 'total_principal' | 'total_paid' | 'remaining_balance' | 'status'
-        >
-      >(),
+        'SELECT id, nrp, nama, satker, tanggal_lahir FROM anggota'
+      ),
+      env.DB.prepare(
+        `SELECT fc.*,
+                a.nrp AS member_nrp,
+                a.nama AS member_nama,
+                a.satker AS member_satker,
+                a.tanggal_lahir AS member_tanggal_lahir
+         FROM flexible_credits fc
+         LEFT JOIN anggota a ON a.id = fc.member_id
+         WHERE fc.credit_type = 'DANA_TALANGAN'`
+      ),
     ]);
 
     const memberById = new Map<string, FailedDebitMemberRow>();
     const memberByNrp = new Map<string, FailedDebitMemberRow>();
-    for (const m of membersRes.results ?? []) {
+    for (const m of (membersRes?.results ?? []) as FailedDebitMemberRow[]) {
       memberById.set(m.id, m);
-      if (m.nrp) memberByNrp.set(m.nrp.trim(), m);
+      if (m.nrp) memberByNrp.set(m.nrp.trim().toUpperCase(), m);
     }
 
-    const existingFdIdsByMember = new Map<string, string[]>();
-    const activeFdByMember = new Map<
-      string,
-      {
-        id: string;
-        total_principal: number;
-        total_paid: number;
-        remaining_balance: number;
-        status: FailedDebitStatus;
+    const existingRowsByMember = new Map<string, FlexibleCreditD1Row[]>();
+    const activeRowByMember = new Map<string, FlexibleCreditD1Row>();
+    for (const fc of (existingTalanganRes?.results ?? []) as FlexibleCreditD1Row[]) {
+      const list = existingRowsByMember.get(fc.member_id) ?? [];
+      list.push(fc);
+      existingRowsByMember.set(fc.member_id, list);
+      if (fc.status === 'ACTIVE') {
+        activeRowByMember.set(fc.member_id, fc);
       }
-    >();
+    }
 
-    for (const fd of existingFdRes.results ?? []) {
-      const idList = existingFdIdsByMember.get(fd.member_id) ?? [];
-      idList.push(fd.id);
-      existingFdIdsByMember.set(fd.member_id, idList);
+    const nowIso = new Date().toISOString();
+    const ymdTag = getTodayJakartaIso().replace(/-/g, '').slice(2);
+    const batchRand = crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase();
+    const batchOutRef = `TAL-BATCH-${ymdTag}-${batchRand}`;
+    const batchInRef = `ANG-TAL-BATCH-${ymdTag}-${batchRand}`;
 
-      if (fd.status === 'active') {
-        activeFdByMember.set(fd.member_id, {
-          id: fd.id,
-          total_principal: toIntRupiah(fd.total_principal, 0),
-          total_paid: toIntRupiah(fd.total_paid, 0),
-          remaining_balance: toIntRupiah(fd.remaining_balance, 0),
-          status: 'active',
+    // Pass 1: cek terlebih dahulu apakah ada target row append yang overdue (butuh Admin override)
+    let verifiedBatchOverdueOverride: { approvedBy: string; reason: string } | undefined;
+    if (importMode === 'append') {
+      for (const rawItem of body.rows as unknown[]) {
+        const rawRow = (rawItem ?? {}) as Record<string, unknown>;
+        const rawMemberId = String(rawRow.memberId ?? rawRow.member_id ?? '').trim();
+        const rawNrp = String(rawRow.nrp ?? '').trim().toUpperCase();
+        const member =
+          (rawMemberId ? memberById.get(rawMemberId) : undefined) ??
+          (rawNrp ? memberByNrp.get(rawNrp) : undefined);
+        if (!member) continue;
+
+        const existingActive = activeRowByMember.get(member.id);
+        if (!existingActive) continue;
+
+        const totalTalangan = Math.max(
+          0,
+          toIntRupiah(rawRow.totalTalangan ?? rawRow.total_principal ?? rawRow.amount, 0)
+        );
+        if (totalTalangan <= 0) continue;
+
+        const disbursementPeriod = resolveEffectivePeriod({
+          periodYear: rawRow.periodYear ?? rawRow.period_year ?? defaultPeriodYear,
+          periodMonth: rawRow.periodMonth ?? rawRow.period_month ?? defaultPeriodMonth,
+          fallbackDate:
+            rawRow.transactionDate ?? rawRow.transaction_date ?? defaultTransactionDate,
         });
+
+        const prevState = hydrateFlexibleCreditFromRow(existingActive);
+        if (isFlexibleCreditOverdue(prevState, disbursementPeriod.transactionDate)) {
+          try {
+            const verified = await verifyOverdueAdminOverride(env.DB, data.user, body, {
+              creditType: 'DANA_TALANGAN',
+              remainingBalance: prevState.remaining_balance,
+              dueDate: prevState.due_date,
+            });
+            verifiedBatchOverdueOverride = {
+              approvedBy: verified.approvedBy,
+              reason: verified.reason,
+            };
+            break;
+          } catch (err) {
+            if (err instanceof FlexibleCreditHttpError) {
+              return jsonResponse(
+                {
+                  error: err.message,
+                  code: err.code,
+                  ...(err.details ?? {}),
+                  ...(err.details ? { details: err.details } : {}),
+                },
+                err.status
+              );
+            }
+            throw err;
+          }
+        }
       }
     }
 
     const clearedMemberIds = new Set<string>();
-    const statements: D1PreparedStatement[] = [];
-    const errors: Array<{ rowNumber: number; nrp: string; nama: string; reason: string }> = [];
+    const preStatements: D1PreparedStatement[] = [];
+    const workingStateById = new Map<string, FlexibleCreditEngineState>();
+    const originalUpdatedAtById = new Map<string, string | null>();
+    const insertedCycleIds = new Set<string>();
+    const activeCycleIdByMember = new Map<string, string>();
+    for (const [mId, row] of activeRowByMember.entries()) {
+      activeCycleIdByMember.set(mId, row.id);
+      originalUpdatedAtById.set(row.id, row.updated_at ?? null);
+    }
+
+    const errors: Array<{
+      rowNumber: number;
+      nrp: string;
+      nama: string;
+      reason: string;
+    }> = [];
     let clearedExistingRecords = false;
     let minBatchDate: string | null = null;
+    let maxOutDate: string | null = null;
+    let maxInDate: string | null = null;
+    let totalDisbursedOut = 0;
+    let totalPaidIn = 0;
     let successCount = 0;
     let failedCount = 0;
 
@@ -486,7 +634,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       const member =
         (rawMemberId ? memberById.get(rawMemberId) : undefined) ??
-        (rawNrp ? memberByNrp.get(rawNrp) : undefined);
+        (rawNrp ? memberByNrp.get(rawNrp.toUpperCase()) : undefined);
 
       if (!member) {
         failedCount += 1;
@@ -499,28 +647,51 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         continue;
       }
 
-      const memberId = member.id;
       const nrp = rawNrp || member.nrp;
       const nama = rawNama || member.nama;
-      const memberLabel = formatMemberLabel(member, memberId);
 
-      const totalTalangan = Math.max(0, toIntRupiah(rawRow?.totalTalangan ?? rawRow?.total_principal, 0));
-      const sudahDibayar = Math.max(0, toIntRupiah(rawRow?.sudahDibayar ?? rawRow?.total_paid, 0));
-      const sisaHutangRaw = rawRow?.sisaHutang ?? rawRow?.remaining_balance;
-      const sisaHutang =
-        sisaHutangRaw !== undefined && sisaHutangRaw !== null && sisaHutangRaw !== ''
-          ? Math.max(0, toIntRupiah(sisaHutangRaw, 0))
-          : Math.max(0, totalTalangan - sudahDibayar);
-      const rowStatus: FailedDebitStatus =
-        rawRow?.status === 'paid_off' || sisaHutang === 0 ? 'paid_off' : 'active';
+      const rawDue = rawRow?.due_date ?? rawRow?.dueDate ?? defaultDueDate;
+      if (!isValidYmd(rawDue)) {
+        failedCount += 1;
+        errors.push({
+          rowNumber,
+          nrp,
+          nama,
+          reason: 'Batas waktu pelunasan (due_date) wajib berformat YYYY-MM-DD.',
+        });
+        continue;
+      }
+      const dueDate = String(rawDue).trim();
+
+      const totalTalangan = Math.max(
+        0,
+        toIntRupiah(rawRow?.totalTalangan ?? rawRow?.total_principal ?? rawRow?.amount, 0)
+      );
+      const sudahDibayar = Math.max(
+        0,
+        toIntRupiah(rawRow?.sudahDibayar ?? rawRow?.total_paid, 0)
+      );
+
+      if (totalTalangan <= 0 && sudahDibayar <= 0) {
+        failedCount += 1;
+        errors.push({
+          rowNumber,
+          nrp,
+          nama,
+          reason: 'Nominal talangan atau pembayaran harus lebih besar dari Rp 0.',
+        });
+        continue;
+      }
+
       const catatan =
-        String(rawRow?.catatan ?? rawRow?.notes ?? '').trim() || 'Import Data Gagal Debet';
-      const nowIso = new Date().toISOString();
+        String(rawRow?.catatan ?? rawRow?.notes ?? '').trim() ||
+        'Import Data Gagal Debet (Dana Talangan)';
 
       const disbursementPeriod = resolveEffectivePeriod({
         periodYear: rawRow?.periodYear ?? rawRow?.period_year ?? defaultPeriodYear,
         periodMonth: rawRow?.periodMonth ?? rawRow?.period_month ?? defaultPeriodMonth,
-        fallbackDate: rawRow?.transactionDate ?? rawRow?.transaction_date ?? defaultTransactionDate,
+        fallbackDate:
+          rawRow?.transactionDate ?? rawRow?.transaction_date ?? defaultTransactionDate,
       });
 
       const paymentPeriod = resolveEffectivePeriod({
@@ -538,323 +709,255 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           disbursementPeriod.transactionDate,
       });
 
-      minBatchDate = pickEarliestDate(
-        minBatchDate,
-        disbursementPeriod.transactionDate,
-        sudahDibayar > 0 ? paymentPeriod.transactionDate : null
-      );
-
-      if (importMode === 'overwrite' && !clearedMemberIds.has(memberId)) {
-        const oldIds = existingFdIdsByMember.get(memberId) ?? [];
-        if (oldIds.length > 0) {
+      if (importMode === 'overwrite' && !clearedMemberIds.has(member.id)) {
+        const oldRows = existingRowsByMember.get(member.id) ?? [];
+        if (oldRows.length > 0) {
           clearedExistingRecords = true;
-        }
-        for (const oldId of oldIds) {
-          statements.push(
+          const refSet = new Set<string>();
+          for (const oldRow of oldRows) {
+            refSet.add(oldRow.id);
+            const oldState = hydrateFlexibleCreditFromRow(oldRow);
+            for (const add of oldState.additions) {
+              if (add.ref) refSet.add(add.ref);
+            }
+            for (const inst of oldState.installments) {
+              if (inst.ref) refSet.add(inst.ref);
+            }
+            workingStateById.delete(oldRow.id);
+          }
+          const refs = Array.from(refSet);
+          for (let r = 0; r < refs.length; r += 40) {
+            const slice = refs.slice(r, r + 40);
+            const placeholders = slice.map(() => '?').join(', ');
+            preStatements.push(
+              env.DB.prepare(
+                `DELETE FROM cash_flow
+                 WHERE reference_id IN (${placeholders})
+                   AND category IN ('TALANGAN_GAGAL_DEBET', 'PELUNASAN_GAGAL_DEBET')`
+              ).bind(...slice)
+            );
+          }
+          preStatements.push(
             env.DB.prepare(
-              `DELETE FROM cash_flow
-               WHERE reference_id = ?
-                 AND category IN ('TALANGAN_GAGAL_DEBET', 'PELUNASAN_GAGAL_DEBET')`
-            ).bind(oldId)
+              "DELETE FROM flexible_credits WHERE member_id = ? AND credit_type = 'DANA_TALANGAN'"
+            ).bind(member.id)
           );
         }
-        statements.push(
-          env.DB.prepare('DELETE FROM failed_debit_transactions WHERE member_id = ?').bind(memberId),
-          env.DB.prepare('DELETE FROM failed_debits WHERE member_id = ?').bind(memberId)
-        );
-        clearedMemberIds.add(memberId);
-        activeFdByMember.delete(memberId);
+        clearedMemberIds.add(member.id);
+        activeRowByMember.delete(member.id);
+        activeCycleIdByMember.delete(member.id);
       }
 
-      const existingActive = activeFdByMember.get(memberId);
+      const activeId = activeCycleIdByMember.get(member.id);
+      let workingState: FlexibleCreditEngineState | undefined = activeId
+        ? workingStateById.get(activeId) ??
+          (activeRowByMember.has(member.id)
+            ? hydrateFlexibleCreditFromRow(activeRowByMember.get(member.id)!)
+            : undefined)
+        : undefined;
 
-      if (existingActive) {
-        const newPrincipal = existingActive.total_principal + totalTalangan;
-        const newPaid = existingActive.total_paid + sudahDibayar;
-        const newRemaining = Math.max(0, newPrincipal - newPaid);
-        const balanceAfterTopup = existingActive.remaining_balance + totalTalangan;
-        const newStatus: FailedDebitStatus = newRemaining === 0 ? 'paid_off' : 'active';
-
-        statements.push(
-          env.DB.prepare(
-            `UPDATE failed_debits
-             SET total_principal = ?,
-                 total_paid = ?,
-                 remaining_balance = ?,
-                 status = ?,
-                 notes = ?,
-                 updated_at = ?
-             WHERE id = ?`
-          ).bind(
-            newPrincipal,
-            newPaid,
-            newRemaining,
-            newStatus,
-            catatan,
-            nowIso,
-            existingActive.id
-          )
-        );
-
-        if (totalTalangan > 0 || sudahDibayar === 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO failed_debit_transactions (
-                 id, failed_debit_id, member_id, tx_type, amount, balance_after,
-                 tx_date, period_year, period_month, transaction_date, description,
-                 created_by, created_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              existingActive.id,
-              memberId,
-              totalTalangan > 0 ? 'topup' : 'note_adjustment',
-              totalTalangan,
-              balanceAfterTopup,
-              disbursementPeriod.transactionDate,
-              disbursementPeriod.periodYear,
-              disbursementPeriod.periodMonth,
-              disbursementPeriod.transactionDate,
-              catatan,
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (sudahDibayar > 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO failed_debit_transactions (
-                 id, failed_debit_id, member_id, tx_type, amount, balance_after,
-                 tx_date, period_year, period_month, transaction_date, description,
-                 created_by, created_at
-               ) VALUES (?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              existingActive.id,
-              memberId,
-              sudahDibayar,
-              newRemaining,
-              paymentPeriod.transactionDate,
-              paymentPeriod.periodYear,
-              paymentPeriod.periodMonth,
-              paymentPeriod.transactionDate,
-              'Pembayaran Terakumulasi (Import)',
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (totalTalangan > 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO cash_flow (
-                 id, direction, amount, category, reference_id, description,
-                 transaction_date, created_by, created_at
-               ) VALUES (?, 'out', ?, 'TALANGAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              totalTalangan,
-              existingActive.id,
-              `Dana Talangan Gagal Debet (Import) — ${memberLabel} (${catatan})`,
-              disbursementPeriod.transactionDate,
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (sudahDibayar > 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO cash_flow (
-                 id, direction, amount, category, reference_id, description,
-                 transaction_date, created_by, created_at
-               ) VALUES (?, 'in', ?, 'PELUNASAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              sudahDibayar,
-              existingActive.id,
-              `Pelunasan Gagal Debet (Import) — ${memberLabel} (Sisa: Rp ${newRemaining.toLocaleString('id-ID')})`,
-              paymentPeriod.transactionDate,
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (newStatus === 'active') {
-          activeFdByMember.set(memberId, {
-            id: existingActive.id,
-            total_principal: newPrincipal,
-            total_paid: newPaid,
-            remaining_balance: newRemaining,
-            status: 'active',
+      if (!workingState) {
+        if (totalTalangan <= 0) {
+          failedCount += 1;
+          errors.push({
+            rowNumber,
+            nrp,
+            nama,
+            reason:
+              'Nominal talangan baru harus > 0 karena anggota belum memiliki siklus DANA_TALANGAN aktif.',
           });
-        } else {
-          activeFdByMember.delete(memberId);
+          continue;
+        }
+        const newId = crypto.randomUUID();
+        workingState = createFlexibleCreditCycle({
+          id: newId,
+          member_id: member.id,
+          credit_type: 'DANA_TALANGAN',
+          opened_date: disbursementPeriod.transactionDate,
+          due_date: dueDate,
+          initial_amount: totalTalangan,
+          ref: recordCashFlow ? batchOutRef : undefined,
+          notes: catatan,
+        });
+        insertedCycleIds.add(newId);
+        totalDisbursedOut += totalTalangan;
+        minBatchDate = pickEarliestDate(minBatchDate, disbursementPeriod.transactionDate);
+        if (!maxOutDate || disbursementPeriod.transactionDate > maxOutDate) {
+          maxOutDate = disbursementPeriod.transactionDate;
+        }
+      } else if (totalTalangan > 0) {
+        const isOverdue = isFlexibleCreditOverdue(
+          workingState,
+          disbursementPeriod.transactionDate
+        );
+        if (isOverdue && !verifiedBatchOverdueOverride) {
+          try {
+            const verified = await verifyOverdueAdminOverride(env.DB, data.user, body, {
+              creditType: 'DANA_TALANGAN',
+              remainingBalance: workingState.remaining_balance,
+              dueDate: workingState.due_date,
+            });
+            verifiedBatchOverdueOverride = {
+              approvedBy: verified.approvedBy,
+              reason: verified.reason,
+            };
+          } catch (err) {
+            if (err instanceof FlexibleCreditHttpError) {
+              return jsonResponse(
+                {
+                  error: err.message,
+                  code: err.code,
+                  ...(err.details ?? {}),
+                  ...(err.details ? { details: err.details } : {}),
+                },
+                err.status
+              );
+            }
+            throw err;
+          }
         }
 
-        successCount += 1;
+        workingState = addFlexibleCreditAmount(workingState, {
+          transactionDate: disbursementPeriod.transactionDate,
+          amount: totalTalangan,
+          dueDate,
+          ref: recordCashFlow ? batchOutRef : undefined,
+          notes: catatan,
+          overdueOverride: isOverdue ? verifiedBatchOverdueOverride : undefined,
+        });
+        totalDisbursedOut += totalTalangan;
+        minBatchDate = pickEarliestDate(minBatchDate, disbursementPeriod.transactionDate);
+        if (!maxOutDate || disbursementPeriod.transactionDate > maxOutDate) {
+          maxOutDate = disbursementPeriod.transactionDate;
+        }
+      }
+
+      if (sudahDibayar > 0) {
+        const cappedPaid = Math.min(sudahDibayar, workingState.remaining_balance);
+        if (cappedPaid > 0) {
+          workingState = applyFlexibleCreditInstallment(workingState, {
+            transactionDate: paymentPeriod.transactionDate,
+            amount: cappedPaid,
+            method: 'import',
+            ref: recordCashFlow ? batchInRef : undefined,
+            notes: 'Pembayaran Terakumulasi (Import)',
+          }).nextState;
+          totalPaidIn += cappedPaid;
+          minBatchDate = pickEarliestDate(minBatchDate, paymentPeriod.transactionDate);
+          if (!maxInDate || paymentPeriod.transactionDate > maxInDate) {
+            maxInDate = paymentPeriod.transactionDate;
+          }
+        }
+      }
+
+      workingStateById.set(workingState.id, workingState);
+      if (workingState.status === 'ACTIVE') {
+        activeCycleIdByMember.set(member.id, workingState.id);
       } else {
-        const newFdId = crypto.randomUUID();
+        activeCycleIdByMember.delete(member.id);
+        activeRowByMember.delete(member.id);
+      }
+      successCount += 1;
+    }
 
+    const statements: D1PreparedStatement[] = [...preStatements];
+
+    for (const [cycleId, nextState] of workingStateById.entries()) {
+      if (insertedCycleIds.has(cycleId)) {
+        statements.push(buildInsertFlexibleCreditStmt(env.DB, nextState, nowIso));
+      } else {
         statements.push(
-          env.DB.prepare(
-            `INSERT INTO failed_debits (
-               id, member_id, total_principal, total_paid, remaining_balance, status,
-               period_year, period_month, transaction_date, notes, created_by, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            newFdId,
-            memberId,
-            totalTalangan,
-            sudahDibayar,
-            sisaHutang,
-            rowStatus,
-            disbursementPeriod.periodYear,
-            disbursementPeriod.periodMonth,
-            disbursementPeriod.transactionDate,
-            catatan,
-            data.user.id,
-            nowIso,
-            nowIso
-          ),
-          env.DB.prepare(
-            `INSERT INTO failed_debit_transactions (
-               id, failed_debit_id, member_id, tx_type, amount, balance_after,
-               tx_date, period_year, period_month, transaction_date, description,
-               created_by, created_at
-             ) VALUES (?, ?, ?, 'disbursement', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(
-            crypto.randomUUID(),
-            newFdId,
-            memberId,
-            totalTalangan,
-            totalTalangan,
-            disbursementPeriod.transactionDate,
-            disbursementPeriod.periodYear,
-            disbursementPeriod.periodMonth,
-            disbursementPeriod.transactionDate,
-            catatan,
-            data.user.id,
+          buildUpdateFlexibleCreditEngineStmt(
+            env.DB,
+            originalUpdatedAtById.get(cycleId) ?? null,
+            nextState,
             nowIso
           )
         );
+      }
+    }
 
-        if (sudahDibayar > 0) {
-          const balanceAfterPayment = Math.max(0, totalTalangan - sudahDibayar);
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO failed_debit_transactions (
-                 id, failed_debit_id, member_id, tx_type, amount, balance_after,
-                 tx_date, period_year, period_month, transaction_date, description,
-                 created_by, created_at
-               ) VALUES (?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              newFdId,
-              memberId,
-              sudahDibayar,
-              balanceAfterPayment,
-              paymentPeriod.transactionDate,
-              paymentPeriod.periodYear,
-              paymentPeriod.periodMonth,
-              paymentPeriod.transactionDate,
-              'Pembayaran Terakumulasi (Import)',
-              data.user.id,
-              nowIso
-            )
-          );
-        }
+    if (recordCashFlow && totalDisbursedOut > 0) {
+      const outTxDate = maxOutDate || getTodayJakartaIso();
+      const buildOutDesc = (amt: number) =>
+        `Dana Talangan Gagal Debet (Import Batch [${batchOutRef}]) — Rp ${Math.round(amt).toLocaleString('id-ID')}`;
+      const outCf = await prepareUpsertFlexibleCreditBatchCashFlowStmt(env.DB, {
+        creditType: 'DANA_TALANGAN',
+        direction: 'out',
+        referenceId: batchOutRef,
+        amount: totalDisbursedOut,
+        category: 'TALANGAN_GAGAL_DEBET',
+        description: buildOutDesc(totalDisbursedOut),
+        transactionDate: outTxDate,
+        createdBy: data.user.id,
+        nowIso,
+        mergeDescription: (_prevDesc, nextAmt) => buildOutDesc(nextAmt),
+      });
+      if (outCf.stmt) {
+        statements.push(outCf.stmt);
+      }
+    }
 
-        if (totalTalangan > 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO cash_flow (
-                 id, direction, amount, category, reference_id, description,
-                 transaction_date, created_by, created_at
-               ) VALUES (?, 'out', ?, 'TALANGAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              totalTalangan,
-              newFdId,
-              `Dana Talangan Gagal Debet (Import) — ${memberLabel} (${catatan})`,
-              disbursementPeriod.transactionDate,
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (sudahDibayar > 0) {
-          statements.push(
-            env.DB.prepare(
-              `INSERT INTO cash_flow (
-                 id, direction, amount, category, reference_id, description,
-                 transaction_date, created_by, created_at
-               ) VALUES (?, 'in', ?, 'PELUNASAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              sudahDibayar,
-              newFdId,
-              `Pelunasan Gagal Debet (Import) — ${memberLabel} (Sisa: Rp ${sisaHutang.toLocaleString('id-ID')})`,
-              paymentPeriod.transactionDate,
-              data.user.id,
-              nowIso
-            )
-          );
-        }
-
-        if (rowStatus === 'active') {
-          activeFdByMember.set(memberId, {
-            id: newFdId,
-            total_principal: totalTalangan,
-            total_paid: sudahDibayar,
-            remaining_balance: sisaHutang,
-            status: 'active',
-          });
-        }
-
-        successCount += 1;
+    if (recordCashFlow && totalPaidIn > 0) {
+      const inTxDate = maxInDate || getTodayJakartaIso();
+      const buildInDesc = (amt: number) =>
+        `Pelunasan Gagal Debet (Import Batch [${batchInRef}]) — Rp ${Math.round(amt).toLocaleString('id-ID')}`;
+      const inCf = await prepareUpsertFlexibleCreditBatchCashFlowStmt(env.DB, {
+        creditType: 'DANA_TALANGAN',
+        direction: 'in',
+        referenceId: batchInRef,
+        amount: totalPaidIn,
+        category: 'PELUNASAN_GAGAL_DEBET',
+        description: buildInDesc(totalPaidIn),
+        transactionDate: inTxDate,
+        createdBy: data.user.id,
+        nowIso,
+        mergeDescription: (_prevDesc, nextAmt) => buildInDesc(nextAmt),
+      });
+      if (inCf.stmt) {
+        statements.push(inCf.stmt);
       }
     }
 
     if (statements.length > 0) {
       if (clearedExistingRecords) {
-        statements.push(buildMarkAllFiscalMonthsDirtyStmt(env.DB));
+        statements.push(buildMarkAllFiscalMonthsDirtyStmt(env.DB, nowIso));
       } else {
-        const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minBatchDate);
+        const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, minBatchDate, nowIso);
         if (dirtyStmt) {
           statements.push(dirtyStmt);
         }
       }
-      await executeChunkedBatch(env.DB, statements, 60);
+      statements.push(buildBumpFlexibleCreditsSyncStmt(env.DB));
+      await executeChunkedBatch(env.DB, statements, 50);
     }
 
     return jsonResponse({
       successCount,
       failedCount,
       errors,
+      batchOutRef: totalDisbursedOut > 0 ? batchOutRef : null,
+      batchInRef: totalPaidIn > 0 ? batchInRef : null,
     });
   }
 
   // ---------------------------------------------------------------------------
-  // MODE B: CREATE NEW FAILED DEBIT / TOPUP / NOTE ADJUSTMENT
+  // MODE B: CREATE NEW DANA_TALANGAN / ACCUMULATE TOPUP / NOTE ADJUSTMENT
   // ---------------------------------------------------------------------------
   const memberId = String(body.memberId ?? body.member_id ?? '').trim();
   if (!memberId) {
     return jsonResponse({ error: 'Anggota wajib dipilih terlebih dahulu.' }, 400);
   }
 
-  const cleanDesc = String(body.description ?? '').trim();
+  const cleanDesc = String(body.description ?? body.notes ?? '').trim();
   if (!cleanDesc) {
-    return jsonResponse({ error: 'Keterangan / catatan gagal debet wajib diisi.' }, 400);
+    return jsonResponse(
+      { error: 'Keterangan / catatan gagal debet wajib diisi.' },
+      400
+    );
   }
 
-  const rawNum = Number(body.amount);
+  const rawNum = Number(body.amount ?? body.nominal);
   if (!Number.isFinite(rawNum) || rawNum < 0) {
     return jsonResponse(
       { error: 'Nominal talangan gagal debet tidak boleh negatif.' },
@@ -866,24 +969,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const effectivePeriod = resolveEffectivePeriod({
     periodYear: body.periodYear ?? body.period_year,
     periodMonth: body.periodMonth ?? body.period_month,
-    fallbackDate: body.transactionDate ?? body.transaction_date ?? body.txDate ?? body.tx_date,
+    fallbackDate:
+      body.transactionDate ?? body.transaction_date ?? body.txDate ?? body.tx_date,
   });
 
   const [memberRow, existingActive] = await Promise.all([
     env.DB.prepare(
-      'SELECT id, nrp, nama, tanggal_lahir FROM anggota WHERE id = ? LIMIT 1'
+      'SELECT id, nrp, nama, satker, tanggal_lahir FROM anggota WHERE id = ? LIMIT 1'
     )
       .bind(memberId)
       .first<FailedDebitMemberRow>(),
-    env.DB.prepare(
-      `SELECT id, member_id, total_principal, total_paid, remaining_balance, status,
-              period_year, period_month, transaction_date, notes, created_by, created_at, updated_at
-       FROM failed_debits
-       WHERE member_id = ? AND status = 'active'
-       LIMIT 1`
-    )
-      .bind(memberId)
-      .first<FailedDebitRow>(),
+    findActiveFlexibleCredit(env.DB, memberId, 'DANA_TALANGAN'),
   ]);
 
   if (!memberRow) {
@@ -892,319 +988,278 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const memberLabel = formatMemberLabel(memberRow, memberId);
   const nowIso = new Date().toISOString();
+  const rawDueDate = body.due_date ?? body.dueDate;
 
-  if (existingActive) {
-    const newTotalPrincipal = toIntRupiah(existingActive.total_principal, 0) + cleanAmount;
-    const newRemaining = toIntRupiah(existingActive.remaining_balance, 0) + cleanAmount;
-    const txType: FailedDebitTxType = cleanAmount > 0 ? 'topup' : 'note_adjustment';
-    const mode: 'topup' | 'note_adjustment' =
-      cleanAmount > 0 ? 'topup' : 'note_adjustment';
-    const txId = crypto.randomUUID();
+  // Kasus amount === 0 (note_adjustment): hanya diizinkan bila siklus ACTIVE sudah ada
+  if (cleanAmount === 0) {
+    if (!existingActive) {
+      return jsonResponse(
+        { error: 'Nominal talangan baru harus lebih besar dari Rp 0.' },
+        400
+      );
+    }
 
-    const statements: D1PreparedStatement[] = [
-      env.DB.prepare(
-        `UPDATE failed_debits
-         SET total_principal = ?,
-             remaining_balance = ?,
-             notes = ?,
-             updated_at = ?
-         WHERE id = ? AND status = 'active'`
-      ).bind(newTotalPrincipal, newRemaining, cleanDesc, nowIso, existingActive.id),
-      env.DB.prepare(
-        `INSERT INTO failed_debit_transactions (
-           id, failed_debit_id, member_id, tx_type, amount, balance_after,
-           tx_date, period_year, period_month, transaction_date, description,
-           created_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        txId,
-        existingActive.id,
-        memberId,
-        txType,
-        cleanAmount,
-        newRemaining,
-        effectivePeriod.transactionDate,
-        effectivePeriod.periodYear,
-        effectivePeriod.periodMonth,
-        effectivePeriod.transactionDate,
-        cleanDesc,
-        data.user.id,
+    const prevState = hydrateFlexibleCreditFromRow(existingActive);
+    const updatedAdditions = prevState.additions.map((entry, idx) =>
+      idx === prevState.additions.length - 1
+        ? {
+            ...entry,
+            notes: cleanDesc,
+          }
+        : entry
+    );
+    const nextDue = isValidYmd(rawDueDate) ? String(rawDueDate).trim() : prevState.due_date;
+    const nextState: FlexibleCreditEngineState = {
+      ...prevState,
+      due_date: nextDue,
+      additions: updatedAdditions,
+    };
+
+    await env.DB.batch([
+      buildUpdateFlexibleCreditEngineStmt(
+        env.DB,
+        existingActive.updated_at ?? null,
+        nextState,
         nowIso
       ),
-    ];
+      buildBumpFlexibleCreditsSyncStmt(env.DB),
+    ]);
 
-    if (cleanAmount > 0) {
-      statements.push(
-        env.DB.prepare(
-          `INSERT INTO cash_flow (
-             id, direction, amount, category, reference_id, description,
-             transaction_date, created_by, created_at
-           ) VALUES (?, 'out', ?, 'TALANGAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-        ).bind(
-          crypto.randomUUID(),
-          cleanAmount,
-          existingActive.id,
-          `Dana Talangan Gagal Debet — ${memberLabel} (${cleanDesc})`,
-          effectivePeriod.transactionDate,
-          data.user.id,
-          nowIso
-        )
-      );
-      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
-        env.DB,
-        effectivePeriod.transactionDate,
-        nowIso
-      );
-      if (dirtyStmt) {
-        statements.push(dirtyStmt);
-      }
-    }
+    const serialized = serializeFlexibleCreditResponse(nextState, {
+      member_nrp: memberRow.nrp,
+      member_nama: memberRow.nama,
+      member_satker: memberRow.satker,
+      member_tanggal_lahir: memberRow.tanggal_lahir,
+      updated_at: nowIso,
+      asOfDate: getTodayJakartaIso(),
+    });
+    const mapped = mapSerializedCycleToLegacy(serialized, {
+      created_at: existingActive.created_at ?? nowIso,
+      updated_at: nowIso,
+    });
 
-    const batchRes = await env.DB.batch(statements);
-    if (Number(batchRes[0]?.meta?.changes ?? 0) === 0) {
-      return jsonResponse(
-        { error: 'Konflik status rekening Gagal Debet aktif. Silakan muat ulang.' },
-        409
-      );
-    }
-
-    const txRow = normalizeTransactionRow({
-      id: txId,
+    const noteTx = {
+      id: `fc-note-${existingActive.id}-${Date.now()}`,
       failed_debit_id: existingActive.id,
       member_id: memberId,
-      tx_type: txType,
-      amount: cleanAmount,
-      balance_after: newRemaining,
+      tx_type: 'note_adjustment' as const,
+      amount: 0,
+      balance_after: nextState.remaining_balance,
       payment_method: null,
       receipt_number: null,
       tx_date: effectivePeriod.transactionDate,
+      transaction_date: effectivePeriod.transactionDate,
       period_year: effectivePeriod.periodYear,
       period_month: effectivePeriod.periodMonth,
-      transaction_date: effectivePeriod.transactionDate,
       description: cleanDesc,
       created_by: data.user.id,
       created_at: nowIso,
-    });
-
-    const record = normalizeRecord(
-      {
-        ...existingActive,
-        total_principal: newTotalPrincipal,
-        remaining_balance: newRemaining,
-        notes: cleanDesc,
-        updated_at: nowIso,
-      },
-      memberRow,
-      [txRow]
-    );
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'failed_debits',
-      recordId: existingActive.id,
-      action: cleanAmount > 0 ? 'TOPUP_FAILED_DEBIT' : 'ADJUST_FAILED_DEBIT_NOTE',
-      oldData: {
-        total_principal: existingActive.total_principal,
-        remaining_balance: existingActive.remaining_balance,
-        notes: existingActive.notes,
-      },
-      newData: {
-        total_principal: newTotalPrincipal,
-        remaining_balance: newRemaining,
-        notes: cleanDesc,
-        transaction_date: effectivePeriod.transactionDate,
-      },
-      notes: `${mode === 'topup' ? 'Topup' : 'Catatan'} Gagal Debet ${memberLabel}: Rp ${cleanAmount.toLocaleString('id-ID')}`,
-    });
+    };
 
     return jsonResponse(
       {
-        record,
-        transaction: txRow,
-        mode,
-        cashFlowRecorded: cleanAmount > 0,
+        record: mapped.record,
+        transaction: noteTx,
+        mode: 'note_adjustment',
+        cashFlowRecorded: false,
+        flexible_credit: serialized,
       },
       200
     );
   }
 
-  if (cleanAmount <= 0) {
+  // Untuk penambahan pokok (amount > 0), due_date manual wajib
+  if (!isValidYmd(rawDueDate)) {
     return jsonResponse(
-      { error: 'Nominal talangan baru harus lebih besar dari Rp 0.' },
+      {
+        error:
+          'Batas waktu pelunasan (due_date) wajib diisi secara manual dengan format YYYY-MM-DD.',
+        code: 'DUE_DATE_REQUIRED',
+      },
       400
     );
   }
+  const dueDate = String(rawDueDate).trim();
 
-  const newFdId = crypto.randomUUID();
-  const txId = crypto.randomUUID();
-  const cfId = crypto.randomUUID();
-
-  const createStatements: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `INSERT INTO failed_debits (
-         id, member_id, total_principal, total_paid, remaining_balance, status,
-         period_year, period_month, transaction_date, notes, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, 0, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      newFdId,
-      memberId,
-      cleanAmount,
-      cleanAmount,
-      effectivePeriod.periodYear,
-      effectivePeriod.periodMonth,
-      effectivePeriod.transactionDate,
-      cleanDesc,
-      data.user.id,
-      nowIso,
-      nowIso
-    ),
-    env.DB.prepare(
-      `INSERT INTO failed_debit_transactions (
-         id, failed_debit_id, member_id, tx_type, amount, balance_after,
-         tx_date, period_year, period_month, transaction_date, description,
-         created_by, created_at
-       ) VALUES (?, ?, ?, 'disbursement', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      txId,
-      newFdId,
-      memberId,
-      cleanAmount,
-      cleanAmount,
-      effectivePeriod.transactionDate,
-      effectivePeriod.periodYear,
-      effectivePeriod.periodMonth,
-      effectivePeriod.transactionDate,
-      cleanDesc,
-      data.user.id,
-      nowIso
-    ),
-    env.DB.prepare(
-      `INSERT INTO cash_flow (
-         id, direction, amount, category, reference_id, description,
-         transaction_date, created_by, created_at
-       ) VALUES (?, 'out', ?, 'TALANGAN_GAGAL_DEBET', ?, ?, ?, ?, ?)`
-    ).bind(
-      cfId,
-      cleanAmount,
-      newFdId,
-      `Dana Talangan Gagal Debet — ${memberLabel} (${cleanDesc})`,
-      effectivePeriod.transactionDate,
-      data.user.id,
-      nowIso
-    ),
-  ];
-
-  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
-    env.DB,
-    effectivePeriod.transactionDate,
-    nowIso
+  const recordCashFlow = !(
+    body.recordCashFlow === false ||
+    body.record_cash_flow === false ||
+    body.recordCashOut === false ||
+    body.record_cash_out === false
   );
-  if (dirtyStmt) {
-    createStatements.push(dirtyStmt);
+  const explicitRef =
+    typeof body.ref === 'string' && body.ref.trim()
+      ? body.ref.trim()
+      : typeof body.reference_id === 'string' && body.reference_id.trim()
+      ? body.reference_id.trim()
+      : undefined;
+  const additionRef = explicitRef ?? makeTalanganRef(effectivePeriod.transactionDate);
+
+  let nextState: FlexibleCreditEngineState;
+  let mode: 'created' | 'topup';
+  let writeCycleStmt: D1PreparedStatement;
+
+  if (!existingActive) {
+    mode = 'created';
+    nextState = createFlexibleCreditCycle({
+      id: crypto.randomUUID(),
+      member_id: memberId,
+      credit_type: 'DANA_TALANGAN',
+      opened_date: effectivePeriod.transactionDate,
+      due_date: dueDate,
+      initial_amount: cleanAmount,
+      ref: additionRef,
+      notes: cleanDesc,
+    });
+    writeCycleStmt = buildInsertFlexibleCreditStmt(env.DB, nextState, nowIso);
+  } else {
+    mode = 'topup';
+    const prevState = hydrateFlexibleCreditFromRow(existingActive);
+    let overdueOverride: { approvedBy: string; reason: string } | undefined;
+
+    if (isFlexibleCreditOverdue(prevState, effectivePeriod.transactionDate)) {
+      try {
+        const verified = await verifyOverdueAdminOverride(env.DB, data.user, body, {
+          creditType: 'DANA_TALANGAN',
+          remainingBalance: prevState.remaining_balance,
+          dueDate: prevState.due_date,
+        });
+        overdueOverride = {
+          approvedBy: verified.approvedBy,
+          reason: verified.reason,
+        };
+      } catch (err) {
+        if (err instanceof FlexibleCreditHttpError) {
+          return jsonResponse(
+            {
+              error: err.message,
+              code: err.code,
+              ...(err.details ?? {}),
+              ...(err.details ? { details: err.details } : {}),
+            },
+            err.status
+          );
+        }
+        throw err;
+      }
+    }
+
+    nextState = addFlexibleCreditAmount(prevState, {
+      transactionDate: effectivePeriod.transactionDate,
+      amount: cleanAmount,
+      dueDate,
+      ref: additionRef,
+      notes: cleanDesc,
+      overdueOverride,
+    });
+    writeCycleStmt = buildUpdateFlexibleCreditEngineStmt(
+      env.DB,
+      existingActive.updated_at ?? null,
+      nextState,
+      nowIso
+    );
   }
 
-  await env.DB.batch(createStatements);
+  const statements: D1PreparedStatement[] = [writeCycleStmt];
+  if (recordCashFlow) {
+    statements.push(
+      buildInsertUnitFlexibleCreditCashFlowStmt(env.DB, {
+        direction: 'out',
+        amount: cleanAmount,
+        category: 'TALANGAN_GAGAL_DEBET',
+        referenceId: additionRef,
+        description: `Gagal Debet (Dana Talangan) — ${memberLabel} (${cleanDesc}) [${additionRef}]`,
+        transactionDate: effectivePeriod.transactionDate,
+        createdBy: data.user.id,
+        nowIso,
+      })
+    );
+    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+      env.DB,
+      effectivePeriod.transactionDate,
+      nowIso
+    );
+    if (dirtyStmt) {
+      statements.push(dirtyStmt);
+    }
+  }
+  statements.push(buildBumpFlexibleCreditsSyncStmt(env.DB));
 
-  const txRow = normalizeTransactionRow({
-    id: txId,
-    failed_debit_id: newFdId,
-    member_id: memberId,
-    tx_type: 'disbursement',
-    amount: cleanAmount,
-    balance_after: cleanAmount,
-    payment_method: null,
-    receipt_number: null,
-    tx_date: effectivePeriod.transactionDate,
-    period_year: effectivePeriod.periodYear,
-    period_month: effectivePeriod.periodMonth,
-    transaction_date: effectivePeriod.transactionDate,
-    description: cleanDesc,
-    created_by: data.user.id,
-    created_at: nowIso,
+  try {
+    await env.DB.batch(statements);
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (
+      msg.includes('uq_flexible_credits_active') ||
+      msg.includes('unique constraint')
+    ) {
+      return jsonResponse(
+        {
+          error:
+            'Konflik siklus aktif DANA_TALANGAN untuk anggota ini. Silakan muat ulang.',
+          code: 'ACTIVE_FLEXIBLE_CREDIT_CYCLE_CONFLICT',
+        },
+        409
+      );
+    }
+    throw err;
+  }
+
+  const serialized = serializeFlexibleCreditResponse(nextState, {
+    member_nrp: memberRow.nrp,
+    member_nama: memberRow.nama,
+    member_satker: memberRow.satker,
+    member_tanggal_lahir: memberRow.tanggal_lahir,
+    updated_at: nowIso,
+    asOfDate: getTodayJakartaIso(),
   });
-
-  const record = normalizeRecord(
-    {
-      id: newFdId,
-      member_id: memberId,
-      total_principal: cleanAmount,
-      total_paid: 0,
-      remaining_balance: cleanAmount,
-      status: 'active',
-      period_year: effectivePeriod.periodYear,
-      period_month: effectivePeriod.periodMonth,
-      transaction_date: effectivePeriod.transactionDate,
-      notes: cleanDesc,
-      created_by: data.user.id,
-      created_at: nowIso,
-      updated_at: nowIso,
-    },
-    memberRow,
-    [txRow]
-  );
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'failed_debits',
-    recordId: newFdId,
-    action: 'CREATE_FAILED_DEBIT',
-    newData: {
-      member_id: memberId,
-      amount: cleanAmount,
-      transaction_date: effectivePeriod.transactionDate,
-      notes: cleanDesc,
-    },
-    notes: `Catat Dana Talangan Gagal Debet ${memberLabel}: Rp ${cleanAmount.toLocaleString('id-ID')}`,
+  const mapped = mapSerializedCycleToLegacy(serialized, {
+    created_at: existingActive?.created_at ?? nowIso,
+    updated_at: nowIso,
   });
+  const txRow =
+    mapped.transactions
+      .filter((t) => t.tx_type === 'disbursement' || t.tx_type === 'topup')
+      .slice(-1)[0] ?? mapped.record.latest_transaction;
 
   return jsonResponse(
     {
-      record,
+      record: mapped.record,
       transaction: txRow,
-      mode: 'created',
-      cashFlowRecorded: true,
+      mode,
+      cashFlowRecorded: recordCashFlow,
+      flexible_credit: serialized,
     },
-    201
+    mode === 'created' ? 201 : 200
   );
 };
 
+/**
+ * Compatibility DELETE endpoint untuk mereset seluruh data DANA_TALANGAN pada `flexible_credits`
+ * beserta arus kas terkait (tanpa menulis log audit atau tabel legacy).
+ */
 export const onRequestDelete: AppPagesFunction = async (context) => {
-  const denied = requireAdmin(context);
-  if (denied) return denied;
-
   const { env, data } = context;
+  if (!data.user) {
+    return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
+  }
+  if (data.user.role !== 'admin') {
+    return jsonResponse(
+      { error: 'Forbidden: Hanya Admin yang dapat mereset data Gagal Debet.' },
+      403
+    );
+  }
 
-  const [fdCountRow, txCountRow] = await Promise.all([
-    env.DB.prepare('SELECT COUNT(*) AS cnt FROM failed_debits').first<{ cnt: number }>(),
-    env.DB.prepare('SELECT COUNT(*) AS cnt FROM failed_debit_transactions').first<{ cnt: number }>(),
-  ]);
-
+  const nowIso = new Date().toISOString();
   await env.DB.batch([
     env.DB.prepare(
       "DELETE FROM cash_flow WHERE category IN ('TALANGAN_GAGAL_DEBET', 'PELUNASAN_GAGAL_DEBET')"
     ),
-    env.DB.prepare('DELETE FROM failed_debit_transactions'),
-    env.DB.prepare('DELETE FROM failed_debits'),
-    buildMarkAllFiscalMonthsDirtyStmt(env.DB),
+    env.DB.prepare("DELETE FROM flexible_credits WHERE credit_type = 'DANA_TALANGAN'"),
+    buildMarkAllFiscalMonthsDirtyStmt(env.DB, nowIso),
+    buildBumpFlexibleCreditsSyncStmt(env.DB),
   ]);
-
-  await writeAuditLog(env.DB, {
-    userId: data.user!.id,
-    userEmail: data.user!.email,
-    performerName: data.user!.full_name,
-    tableName: 'failed_debits',
-    recordId: 'RESET_ALL',
-    action: 'RESET_ALL_FAILED_DEBITS',
-    oldData: {
-      failed_debits_count: toIntRupiah(fdCountRow?.cnt, 0),
-      transactions_count: toIntRupiah(txCountRow?.cnt, 0),
-    },
-    notes: 'Admin mereset seluruh data Gagal Debet dan mutasi kas terkait.',
-  });
 
   return jsonResponse({ success: true });
 };
