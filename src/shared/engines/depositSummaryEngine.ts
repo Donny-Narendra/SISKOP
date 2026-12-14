@@ -204,6 +204,23 @@ function assertValidPeriodKey(periodKey: string): void {
   }
 }
 
+function assertValidIsoDate(dateStr: string, label = 'Tanggal'): string {
+  const trimmed = typeof dateStr === 'string' ? dateStr.trim() : '';
+  if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(trimmed)) {
+    throw new Error(`${label} harus berformat YYYY-MM-DD: ${String(dateStr ?? '')}`);
+  }
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  if (
+    utc.getUTCFullYear() !== y ||
+    utc.getUTCMonth() + 1 !== m ||
+    utc.getUTCDate() !== d
+  ) {
+    throw new Error(`${label} bukan tanggal kalender yang valid: ${trimmed}`);
+  }
+  return trimmed;
+}
+
 /**
  * Merekalkulasi estafet `end_bal` bulanan secara kronologis, total_in_all_time,
  * total_out_all_time, balance akhir, last_paid_period, dan yearly_summary.
@@ -617,4 +634,71 @@ export function applyDepositWithdrawal(
     ...deposit,
     monthly_summary: nextMonthly,
   });
+}
+
+/**
+ * Penutupan penuh rekening simpanan pada Kliring Pengunduran Diri Anggota.
+ * Berbeda dari `applyDepositWithdrawal`, fungsi ini mengosongkan 100% saldo
+ * tanpa terhalang `usage_mode` (`TIDAK_DITARIK` / `KHUSUS_BELANJA_POS` / `PENCAIRAN_MASSAL`)
+ * dan menutup status rekening menjadi `'CLOSED'`.
+ */
+export function applyDepositClearanceCloseout(
+  deposit: DepositEngineState,
+  settlementDate: string,
+  ref?: string
+): { nextState: DepositEngineState; closedAmount: number } {
+  const cleanDate = assertValidIsoDate(settlementDate, 'Tanggal kliring');
+  const periodKey = cleanDate.slice(0, 7);
+  assertValidPeriodKey(periodKey);
+
+  const closedAmount = Math.max(0, Math.trunc(Number(deposit.balance) || 0));
+  if (closedAmount === 0) {
+    return {
+      nextState: {
+        ...deposit,
+        balance: 0,
+        status: 'CLOSED',
+      },
+      closedAmount: 0,
+    };
+  }
+
+  const existing = deposit.monthly_summary[periodKey] ?? {
+    in: 0,
+    out: 0,
+    end_bal: closedAmount,
+    paid: false,
+    refs: [],
+  };
+
+  const refs = existing.refs ? [...existing.refs] : [];
+  const cleanRef = typeof ref === 'string' ? ref.trim() : '';
+  if (cleanRef) {
+    refs.push(cleanRef);
+  }
+
+  const nextMonthly: Record<string, DepositMonthlySummaryBucket> = {
+    ...deposit.monthly_summary,
+    [periodKey]: {
+      in: existing.in,
+      out: existing.out + closedAmount,
+      end_bal: existing.end_bal,
+      paid: existing.paid,
+      ...(refs.length > 0 ? { refs } : {}),
+    },
+  };
+
+  const rebuilt = rebuildDepositSummaries({
+    ...deposit,
+    monthly_summary: nextMonthly,
+  });
+
+  return {
+    nextState: {
+      ...rebuilt,
+      balance: 0,
+      status: 'CLOSED',
+    },
+    closedAmount,
+  };
 }

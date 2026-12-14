@@ -161,6 +161,7 @@ export function buildUpdateMemberDepositEngineStmt(
       ? null
       : toIntRupiah(state.custom_monthly_rate, 0);
   const status = state.status === 'CLOSED' ? 'CLOSED' : 'ACTIVE';
+  const isTerminated = status === 'CLOSED' ? 1 : 0;
   const monthlySummaryJson = JSON.stringify(state.monthly_summary ?? {});
   const yearlySummaryJson = JSON.stringify(state.yearly_summary ?? {});
 
@@ -175,6 +176,7 @@ export function buildUpdateMemberDepositEngineStmt(
          last_paid_period = ?,
          custom_monthly_rate = ?,
          status = ?,
+         is_terminated = ?,
          monthly_summary_json = ?,
          yearly_summary_json = ?,
          updated_at = ?
@@ -187,6 +189,7 @@ export function buildUpdateMemberDepositEngineStmt(
            OR COALESCE(last_paid_period, '') != COALESCE(?, '')
            OR custom_monthly_rate IS NOT ?
            OR COALESCE(status, '') != COALESCE(?, '')
+           OR COALESCE(is_terminated, 0) != ?
            OR monthly_summary_json != ?
            OR yearly_summary_json != ?
          )`
@@ -199,6 +202,7 @@ export function buildUpdateMemberDepositEngineStmt(
       lastPaidPeriod,
       customMonthlyRate,
       status,
+      isTerminated,
       monthlySummaryJson,
       yearlySummaryJson,
       nowIso,
@@ -210,6 +214,7 @@ export function buildUpdateMemberDepositEngineStmt(
       lastPaidPeriod,
       customMonthlyRate,
       status,
+      isTerminated,
       monthlySummaryJson,
       yearlySummaryJson
     );

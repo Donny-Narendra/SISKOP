@@ -475,6 +475,7 @@ function createStatefulEngine2Db(seed?: {
         lastPaidPeriod,
         customMonthlyRate,
         status,
+        isTerminated,
         monthlyJson,
         yearlyJson,
         updatedAt,
@@ -490,6 +491,7 @@ function createStatefulEngine2Db(seed?: {
         (target.last_paid_period ?? '') !== String(lastPaidPeriod ?? '') ||
         target.custom_monthly_rate !== (customMonthlyRate === null ? null : Number(customMonthlyRate)) ||
         target.status !== String(status) ||
+        Number(target.is_terminated ?? 0) !== Number(isTerminated) ||
         target.monthly_summary_json !== String(monthlyJson) ||
         target.yearly_summary_json !== String(yearlyJson);
 
@@ -501,6 +503,7 @@ function createStatefulEngine2Db(seed?: {
       target.last_paid_period = lastPaidPeriod === null ? null : String(lastPaidPeriod);
       target.custom_monthly_rate = customMonthlyRate === null ? null : Number(customMonthlyRate);
       target.status = String(status);
+      target.is_terminated = Number(isTerminated);
       target.monthly_summary_json = String(monthlyJson);
       target.yearly_summary_json = String(yearlyJson);
       target.updated_at = String(updatedAt);
