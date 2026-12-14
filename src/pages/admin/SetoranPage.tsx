@@ -21,7 +21,7 @@ import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { apiFetch } from '../../lib/apiClient';
-import { Anggota, getSyncedActiveMembers } from '../../services/koperasiService';
+import { Anggota, getSyncedSetoranEligibleMembers } from '../../services/koperasiService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import {
   calculateMemberCumulativeBills,
@@ -165,7 +165,7 @@ function computeFifoPreview(item: MemberBillingItem, payAmount: number): FifoPre
 export async function fetchSyncedActiveSetoranMembers(options?: {
   forceRefresh?: boolean;
 }): Promise<Anggota[]> {
-  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+  return getSyncedSetoranEligibleMembers({ forceRefresh: options?.forceRefresh });
 }
 
 export const SetoranPage: React.FC = () => {
@@ -260,7 +260,7 @@ export const SetoranPage: React.FC = () => {
         setMembers(activeMembers);
         if (options?.showFeedback) {
           showToast(
-            `Daftar anggota disegarkan (${activeMembers.length} anggota aktif).`,
+            `Daftar anggota disegarkan (${activeMembers.length} anggota).`,
             'success'
           );
         }
@@ -465,6 +465,12 @@ export const SetoranPage: React.FC = () => {
       );
 
       await loadMemberBills(selectedMember, selectedYear, selectedMonth);
+      if (
+        String(selectedMember.membership_status || '').trim().toUpperCase() === 'RESIGNED_DEBT' &&
+        receipt.lines.some((line) => line.code === 'SISA_KLIRING' && line.remainingAfter <= 0)
+      ) {
+        void loadActiveMembers();
+      }
       setPaymentMethod('potong_gaji');
     } catch (err: any) {
       showToast(
@@ -595,6 +601,11 @@ export const SetoranPage: React.FC = () => {
                               <span className="text-sm font-bold text-slate-900 truncate">
                                 {m.nama}
                               </span>
+                              {String(m.membership_status || '').trim().toUpperCase() === 'RESIGNED_DEBT' && (
+                                <span className="text-[11px] font-semibold bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 rounded-full shrink-0">
+                                  Keluar — Sisa Kliring
+                                </span>
+                              )}
                               {satkerText && (
                                 <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
                                   {satkerText}
@@ -727,6 +738,17 @@ export const SetoranPage: React.FC = () => {
                   <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
                     No. Ref: {formatMemberNoRef(selectedMember.nomor_referensi)}
                   </span>
+                  {String(
+                    billingSummary.member.membership_status ||
+                      selectedMember.membership_status ||
+                      ''
+                  )
+                    .trim()
+                    .toUpperCase() === 'RESIGNED_DEBT' && (
+                    <span className="text-[11px] font-semibold bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 rounded-full shrink-0">
+                      Keluar — Sisa Kliring
+                    </span>
+                  )}
                   {formatMemberSatker(selectedMember.satker) && (
                     <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
                       {formatMemberSatker(selectedMember.satker)}
@@ -783,6 +805,25 @@ export const SetoranPage: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {/* RESIGNED_DEBT Notice */}
+            {String(
+              billingSummary.member.membership_status ||
+                selectedMember.membership_status ||
+                ''
+            )
+              .trim()
+              .toUpperCase() === 'RESIGNED_DEBT' && (
+              <div
+                data-testid="resigned-debt-setoran-notice"
+                className="bg-purple-50 border border-purple-200 rounded-2xl px-4 py-3 flex items-start gap-3 text-purple-900 shadow-xs"
+              >
+                <AlertCircle className="w-5 h-5 text-purple-600 shrink-0 mt-0.5" />
+                <p className="text-sm font-medium">
+                  Anggota berstatus Keluar — Sisa Kliring. Hanya pelunasan Sisa Kliring yang aktif.
+                </p>
+              </div>
+            )}
 
             {/* Main Checkout Split: Left Item Breakdown, Right Payment Summary */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

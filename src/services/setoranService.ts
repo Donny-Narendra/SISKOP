@@ -123,6 +123,8 @@ export interface MemberBillingSummary {
     nrp: string;
     tanggal_lahir?: string | null;
     created_at?: string;
+    membership_status?: string;
+    status?: string;
   };
   selectedYear: number;
   selectedMonth: number;
@@ -432,6 +434,42 @@ export async function resolveSetoranSavingsCutoffDate(
   return `${fallbackYear}-01-01`;
 }
 
+function mapFlexibleCreditsToBillingItems(
+  flexibleCredits: FlexibleCreditRecord[],
+  todayJakartaIso: string,
+  allowedCreditTypes?: Set<string>
+): MemberBillingItem[] {
+  const items: MemberBillingItem[] = [];
+  for (const fc of flexibleCredits) {
+    if (!fc || fc.status !== 'ACTIVE' || Number(fc.remaining_balance || 0) <= 0) {
+      continue;
+    }
+    const normalizedType = String(fc.credit_type || '').trim().toUpperCase();
+    if (allowedCreditTypes && !allowedCreditTypes.has(normalizedType)) {
+      continue;
+    }
+    const isOverdue = isFlexibleCreditOverdue(fc, todayJakartaIso);
+    items.push({
+      id: `fc:${fc.id}`,
+      category: 'flexible_credit',
+      code: fc.credit_type,
+      name: getFlexibleCreditBillingLabel(fc.credit_type),
+      flexibleCreditId: fc.id,
+      creditType: fc.credit_type,
+      dueDate: fc.due_date,
+      isOverdue,
+      installmentCount: fc.installment_count,
+      additionCount: fc.addition_count,
+      totalDue: fc.remaining_balance,
+      arrearsAmount: isOverdue ? fc.remaining_balance : 0,
+      currentMonthAmount: isOverdue ? 0 : fc.remaining_balance,
+      unpaidMonths: [],
+      canPayPartial: true,
+    });
+  }
+  return items;
+}
+
 /**
  * Calculates cumulative unpaid & partial obligations (savings + Pokok + active loans)
  * from the post-cut-off effective period up to `(selectedYear, selectedMonth)`.
@@ -479,9 +517,17 @@ export async function calculateMemberCumulativeBills(
     memberRecord = { ...memberOrId };
   }
 
+  const normalizedMembershipStatus = String(memberRecord.membership_status || '')
+    .trim()
+    .toUpperCase();
+  const isResignedDebt = normalizedMembershipStatus === 'RESIGNED_DEBT';
+
   if (
-    (memberRecord.membership_status || '').toUpperCase() === 'SUSPENDED' ||
-    (memberRecord.status && memberRecord.status.toLowerCase() === 'nonaktif')
+    !isResignedDebt &&
+    (normalizedMembershipStatus === 'SUSPENDED' ||
+      normalizedMembershipStatus === 'RESIGNED' ||
+      normalizedMembershipStatus === 'BLOCKED' ||
+      (memberRecord.status && memberRecord.status.toLowerCase() === 'nonaktif'))
   ) {
     return {
       member: {
@@ -490,6 +536,8 @@ export async function calculateMemberCumulativeBills(
         nrp: memberRecord.nrp,
         tanggal_lahir: memberRecord.tanggal_lahir ?? null,
         created_at: memberRecord.created_at,
+        membership_status: memberRecord.membership_status,
+        status: memberRecord.status,
       },
       selectedYear,
       selectedMonth,
@@ -500,6 +548,51 @@ export async function calculateMemberCumulativeBills(
       totalTagihan: 0,
       totalTunggakan: 0,
       totalBulanIni: 0,
+    };
+  }
+
+  // Eks-anggota berstatus RESIGNED_DEBT: lewati Simpanan & Pinjaman Berjadwal, muat SISA_KLIRING saja
+  if (isResignedDebt) {
+    const flexibleCredits = await getRealtimeMemberFlexibleCredits(memberRecord.id).catch((err) => {
+      if (
+        err instanceof TypeError ||
+        (err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number')
+      ) {
+        throw err;
+      }
+      console.warn('getRealtimeMemberFlexibleCredits fallback:', err);
+      return [] as FlexibleCreditRecord[];
+    });
+
+    const todayJakartaIso = getTodayJakartaIsoDate();
+    const items = mapFlexibleCreditsToBillingItems(
+      flexibleCredits,
+      todayJakartaIso,
+      new Set(['SISA_KLIRING'])
+    );
+    const totalTagihan = items.reduce((s, item) => s + item.totalDue, 0);
+    const totalTunggakan = items.reduce((s, item) => s + item.arrearsAmount, 0);
+    const totalBulanIni = items.reduce((s, item) => s + item.currentMonthAmount, 0);
+
+    return {
+      member: {
+        id: memberRecord.id,
+        nama: memberRecord.nama,
+        nrp: memberRecord.nrp,
+        tanggal_lahir: memberRecord.tanggal_lahir ?? null,
+        created_at: memberRecord.created_at,
+        membership_status: memberRecord.membership_status,
+        status: memberRecord.status,
+      },
+      selectedYear,
+      selectedMonth,
+      savingsCutoffDate: null,
+      loansCutoffDate: null,
+      items,
+      settledItems: [],
+      totalTagihan,
+      totalTunggakan,
+      totalBulanIni,
     };
   }
 
@@ -944,29 +1037,7 @@ export async function calculateMemberCumulativeBills(
 
   // 5C. Active Flexible Credits (Mesin 3: BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, SISA_KLIRING)
   const todayJakartaIso = getTodayJakartaIsoDate();
-  for (const fc of flexibleCredits) {
-    if (!fc || fc.status !== 'ACTIVE' || Number(fc.remaining_balance || 0) <= 0) {
-      continue;
-    }
-    const isOverdue = isFlexibleCreditOverdue(fc, todayJakartaIso);
-    items.push({
-      id: `fc:${fc.id}`,
-      category: 'flexible_credit',
-      code: fc.credit_type,
-      name: getFlexibleCreditBillingLabel(fc.credit_type),
-      flexibleCreditId: fc.id,
-      creditType: fc.credit_type,
-      dueDate: fc.due_date,
-      isOverdue,
-      installmentCount: fc.installment_count,
-      additionCount: fc.addition_count,
-      totalDue: fc.remaining_balance,
-      arrearsAmount: isOverdue ? fc.remaining_balance : 0,
-      currentMonthAmount: isOverdue ? 0 : fc.remaining_balance,
-      unpaidMonths: [],
-      canPayPartial: true,
-    });
-  }
+  items.push(...mapFlexibleCreditsToBillingItems(flexibleCredits, todayJakartaIso));
 
   const totalTagihan = items.reduce((s, item) => s + item.totalDue, 0);
   const totalTunggakan = items.reduce((s, item) => s + item.arrearsAmount, 0);
@@ -1329,6 +1400,7 @@ export async function processMemberPayment(
   }
 
   // 3b. Persist flexible credit installments via Mesin 3 (Angsuran ke-n + cash_flow + sync_versions)
+  let hasSisaKliringPayoff = false;
   for (const fcPayment of flexibleCreditPaymentQueue) {
     const payRes = await payFlexibleCreditInstallment(fcPayment.flexibleCreditId, {
       amount: fcPayment.payAmount,
@@ -1344,6 +1416,23 @@ export async function processMemberPayment(
     const isOverdueItem = Boolean(
       fcPayment.item.isOverdue || fcPayment.item.arrearsAmount > 0
     );
+    const remainingAfter =
+      typeof payRes.credit?.remaining_balance === 'number'
+        ? payRes.credit.remaining_balance
+        : Math.max(0, fcPayment.item.totalDue - fcPayment.payAmount);
+
+    const creditTypeCode = String(
+      fcPayment.item.creditType || fcPayment.item.code || ''
+    )
+      .trim()
+      .toUpperCase();
+    if (
+      creditTypeCode === 'SISA_KLIRING' &&
+      (payRes.credit?.status === 'PAID' || remainingAfter <= 0)
+    ) {
+      hasSisaKliringPayoff = true;
+    }
+
     receiptLines.push({
       id: `${fcPayment.item.id}-angsuran-${nextInstallmentNo}`,
       category: 'flexible_credit',
@@ -1355,11 +1444,15 @@ export async function processMemberPayment(
       year: null,
       month: null,
       amount: fcPayment.payAmount,
-      remainingAfter:
-        typeof payRes.credit?.remaining_balance === 'number'
-          ? payRes.credit.remaining_balance
-          : Math.max(0, fcPayment.item.totalDue - fcPayment.payAmount),
+      remainingAfter,
     });
+  }
+
+  if (hasSisaKliringPayoff) {
+    await Promise.all([
+      invalidateMasterCache('flexible_credits'),
+      invalidateMasterCache('anggota'),
+    ]);
   }
 
   // 4. Load official koperasi profile for receipt header

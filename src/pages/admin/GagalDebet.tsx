@@ -23,7 +23,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { ApiError } from '../../lib/apiClient';
-import { getAnggota } from '../../services/koperasiService';
+import { getSyncedActiveMembers } from '../../services/koperasiService';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
 import MemberSearchAutocomplete, {
@@ -242,8 +242,8 @@ export default function GagalDebet() {
 
         const [recordsRes, membersList] = await Promise.all([
           recordsPromise,
-          getAnggota().catch((err) => {
-            console.warn('Gagal memuat daftar anggota:', err);
+          getSyncedActiveMembers({ forceRefresh }).catch((err) => {
+            console.warn('Gagal memuat daftar anggota aktif:', err);
             return [];
           }),
         ]);

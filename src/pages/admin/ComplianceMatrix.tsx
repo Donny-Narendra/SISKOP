@@ -571,6 +571,17 @@ export function computeBulkCheckTargetMonths(
   };
 }
 
+const INACTIVE_COMPLIANCE_MEMBER_STATUSES = new Set([
+  'SUSPENDED',
+  'RESIGNED',
+  'RESIGNED_DEBT',
+  'BLOCKED',
+]);
+
+function isInactiveComplianceMemberStatus(status?: string | null): boolean {
+  return INACTIVE_COMPLIANCE_MEMBER_STATUSES.has(String(status || '').trim().toUpperCase());
+}
+
 export function buildBulkCheckPlan(params: {
   rows: ComplianceMatrixRow[];
   targetType: BulkCheckTargetType;
@@ -598,7 +609,7 @@ export function buildBulkCheckPlan(params: {
   let totalAmount = 0;
 
   for (const row of rows) {
-    if ((row.membership_status || '').toUpperCase() === 'SUSPENDED') continue;
+    if (isInactiveComplianceMemberStatus(row.membership_status)) continue;
     if (((row as any).status || 'aktif').toLowerCase() !== 'aktif') continue;
 
     for (const monthNum of targetMonths) {
@@ -1520,7 +1531,7 @@ function ComplianceMatrixContent({
 
   const currentMonthColIdx = rollingMonths.length - 1;
   const membersInArrears = satkerScopedData.filter(row => {
-    if ((row.membership_status || '').toUpperCase() === 'SUSPENDED') return false;
+    if (isInactiveComplianceMemberStatus(row.membership_status)) return false;
     const currentMonthData = row.months[currentMonthColIdx] ?? row.months[CURRENT_MONTH];
     if (currentMonthData) {
       const isWajibArrears = currentMonthData.wajib ? currentMonthData.wajib.status === 'unpaid' : currentMonthData.w <= 0;
@@ -1572,7 +1583,7 @@ function ComplianceMatrixContent({
       ? Math.min(100, Math.round((totalKumulatif / totalReferenceAmount) * 100))
       : 100;
 
-    const isMemberSuspended = (row.membership_status || '').toUpperCase() === 'SUSPENDED';
+    const isMemberSuspended = isInactiveComplianceMemberStatus(row.membership_status);
 
     // Evaluasi fallback jika baris bulan belum memiliki sub-item eksplisit
     let fallbackStatusW: 'paid' | 'unpaid' | 'not_applicable' | 'partial' | 'unbilled' | 'frozen' = isMemberSuspended ? 'frozen' : 'unpaid';
@@ -2389,6 +2400,14 @@ function ComplianceMatrixContent({
                             className="inline-flex items-center gap-1 text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-300 px-2 py-0.5 rounded-full"
                           >
                             Nonaktif Sementara
+                          </span>
+                        )}
+                        {(row.membership_status || '').toUpperCase() === 'RESIGNED_DEBT' && (
+                          <span
+                            title="Eks-anggota berstatus Keluar (Sisa Kliring) — simpanan telah ditutup"
+                            className="inline-flex items-center gap-1 text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 rounded-full"
+                          >
+                            Keluar (Sisa Kliring)
                           </span>
                         )}
                         {row.pokokLunas ? (

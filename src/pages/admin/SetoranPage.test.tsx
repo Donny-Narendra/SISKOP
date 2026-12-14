@@ -4,8 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '../../lib/apiClient';
 import SetoranPage, { fetchSyncedActiveSetoranMembers } from './SetoranPage';
 
-const { mockGetSyncedActiveMembers } = vi.hoisted(() => ({
-  mockGetSyncedActiveMembers: vi.fn(),
+const { mockGetSyncedSetoranEligibleMembers } = vi.hoisted(() => ({
+  mockGetSyncedSetoranEligibleMembers: vi.fn(),
 }));
 
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -35,14 +35,14 @@ vi.mock('../../services/koperasiService', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/koperasiService')>();
   return {
     ...actual,
-    getSyncedActiveMembers: mockGetSyncedActiveMembers,
+    getSyncedSetoranEligibleMembers: mockGetSyncedSetoranEligibleMembers,
   };
 });
 
 describe('SetoranPage - Synced Member Cache & Manual Refresh', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetSyncedActiveMembers.mockResolvedValue([
+    mockGetSyncedSetoranEligibleMembers.mockResolvedValue([
       {
         id: 'm-1',
         nomor_referensi: 'REF-001',
@@ -51,6 +51,15 @@ describe('SetoranPage - Synced Member Cache & Manual Refresh', () => {
         satker: 'POLRES METRO',
         status: 'aktif',
         membership_status: 'ACTIVE',
+      },
+      {
+        id: 'm-2',
+        nomor_referensi: 'REF-002',
+        nrp: '88010099',
+        nama: 'Ex Anggota Sisa Kliring',
+        satker: 'POLRES METRO',
+        status: 'nonaktif',
+        membership_status: 'RESIGNED_DEBT',
       },
     ]);
   });
@@ -64,15 +73,16 @@ describe('SetoranPage - Synced Member Cache & Manual Refresh', () => {
     expect(html).toContain('title="Muat ulang tagihan"');
   });
 
-  it('delegates fetchSyncedActiveSetoranMembers() and forceRefresh to getSyncedActiveMembers without direct /api/members calls', async () => {
+  it('delegates fetchSyncedActiveSetoranMembers() and forceRefresh to getSyncedSetoranEligibleMembers without direct /api/members calls', async () => {
     const initialMembers = await fetchSyncedActiveSetoranMembers();
-    expect(mockGetSyncedActiveMembers).toHaveBeenNthCalledWith(1, { forceRefresh: undefined });
-    expect(initialMembers).toHaveLength(1);
+    expect(mockGetSyncedSetoranEligibleMembers).toHaveBeenNthCalledWith(1, { forceRefresh: undefined });
+    expect(initialMembers).toHaveLength(2);
     expect(initialMembers[0].nama).toBe('Budi Santoso');
+    expect(initialMembers[1].membership_status).toBe('RESIGNED_DEBT');
 
     const refreshedMembers = await fetchSyncedActiveSetoranMembers({ forceRefresh: true });
-    expect(mockGetSyncedActiveMembers).toHaveBeenNthCalledWith(2, { forceRefresh: true });
-    expect(refreshedMembers).toHaveLength(1);
+    expect(mockGetSyncedSetoranEligibleMembers).toHaveBeenNthCalledWith(2, { forceRefresh: true });
+    expect(refreshedMembers).toHaveLength(2);
     expect(apiFetch).not.toHaveBeenCalled();
   });
 });

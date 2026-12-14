@@ -115,11 +115,21 @@ export interface BulkUnpaidStatsByYear {
   firstUnpaidMonth: number | null;
 }
 
+const INACTIVE_LOAN_MEMBER_STATUSES = new Set([
+  'SUSPENDED',
+  'RESIGNED',
+  'RESIGNED_DEBT',
+  'BLOCKED',
+]);
+
 const isEligibleBulkRow = (row: LoanMatrixMember, year: number): boolean => {
   const { isLoanCompleted } = getRowComplianceInfo(row, year);
-  const isSuspended =
-    (row.anggota?.membership_status || row.membershipStatus || '').toUpperCase() === 'SUSPENDED';
-  return !isLoanCompleted && !isSuspended;
+  const memberStatus = String(
+    row.anggota?.membership_status || row.membershipStatus || ''
+  )
+    .trim()
+    .toUpperCase();
+  return !isLoanCompleted && !INACTIVE_LOAN_MEMBER_STATUSES.has(memberStatus);
 };
 
 const ELIGIBLE_BULK_CELL_STATUSES = new Set(['UNPAID', 'PARTIAL', 'PROJECTED', 'PROJECTION']);
@@ -2000,6 +2010,14 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                               className="px-1.5 py-0.2 bg-amber-100 text-amber-800 border border-amber-300 rounded-full text-[10px] font-semibold"
                             >
                               Angsuran Dibekukan
+                            </span>
+                          )}
+                          {(row.anggota?.membership_status || row.membershipStatus || '').toUpperCase() === 'RESIGNED_DEBT' && (
+                            <span
+                              title="Eks-anggota berstatus Keluar (Sisa Kliring) — tidak ikut centang massal pinjaman"
+                              className="px-1.5 py-0.2 bg-purple-100 text-purple-800 border border-purple-300 rounded-full text-[10px] font-semibold"
+                            >
+                              Keluar (Sisa Kliring)
                             </span>
                           )}
                         </div>
