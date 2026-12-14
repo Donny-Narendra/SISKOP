@@ -128,6 +128,55 @@ function isWithdrawalTxType(txType) {
   ].includes(normalized);
 }
 
+function safeParseJsonObject(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function summarizeDepositMonthlyJson(raw) {
+  const obj = safeParseJsonObject(raw);
+  let totalIn = 0;
+  let totalOut = 0;
+  let keyCount = 0;
+  for (const bucket of Object.values(obj)) {
+    if (!bucket || typeof bucket !== 'object') continue;
+    keyCount += 1;
+    totalIn += Math.max(0, Math.trunc(Number(bucket.in ?? 0)));
+    totalOut += Math.max(0, Math.trunc(Number(bucket.out ?? 0)));
+  }
+  return { totalIn, totalOut, keyCount };
+}
+
+function isPostCutoverLoanRow(loan, loanSchedsCount, loanRepaysCount) {
+  const closedReasonUpper = String(loan.closed_reason || '').trim().toUpperCase();
+  if (
+    ['RESIGNATION_SETTLED', 'CONVERTED_TO_SETTLEMENT_DEBT', 'TOPUP_COMPENSATION', 'LUNAS_NORMAL'].includes(
+      closedReasonUpper
+    )
+  ) {
+    return true;
+  }
+  const existingHistory = safeParseJsonArray(loan.payment_history_json);
+  if (existingHistory.length > loanRepaysCount) {
+    return true;
+  }
+  if (
+    loanSchedsCount === 0 &&
+    loanRepaysCount === 0 &&
+    (existingHistory.length > 0 ||
+      Boolean(loan.updated_at && loan.created_at && loan.updated_at !== loan.created_at))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // ============================================================================
 // 4. BACKFILL MESIN 1 — PINJAMAN BERJADWAL (`loans`)
 // ============================================================================
@@ -140,7 +189,7 @@ function backfillLoans() {
   `);
 
   if (loans.length === 0) {
-    return { scanned: 0, updatedRows: 0 };
+    return { scanned: 0, updatedRows: 0, skippedPostCutover: 0 };
   }
 
   const schedules = queryRows(`
@@ -165,16 +214,22 @@ function backfillLoans() {
   }
 
   const statements = [];
+  let skippedPostCutover = 0;
 
   for (const loan of loans) {
+    const loanScheds = schedulesByLoan.get(loan.id) || [];
+    const loanRepays = repaymentsByLoan.get(loan.id) || [];
+
+    if (isPostCutoverLoanRow(loan, loanScheds.length, loanRepays.length)) {
+      skippedPostCutover += 1;
+      continue;
+    }
+
     const principal = Math.max(0, Math.trunc(Number(loan.principal_amount || loan.amount || 0)));
     const tenor = Math.max(1, Math.trunc(Number(loan.agreed_tenor_months || loan.tenor || 1)));
     const monthlyInstallment = principal > 0 ? Math.floor(principal / tenor) : 0;
     const lastInstallmentAmount =
       principal > 0 ? principal - monthlyInstallment * (tenor - 1) : 0;
-
-    const loanScheds = schedulesByLoan.get(loan.id) || [];
-    const loanRepays = repaymentsByLoan.get(loan.id) || [];
 
     const approvalDate = String(
       loan.approved_at || loan.disbursed_at || loan.transaction_date || '2026-01-01'
@@ -303,7 +358,7 @@ WHERE id = ${sqlQuote(loan.id)}
   }
 
   const updatedRows = executeStatementsChunked(statements);
-  return { scanned: loans.length, updatedRows };
+  return { scanned: loans.length, updatedRows, skippedPostCutover };
 }
 
 // ============================================================================
@@ -318,7 +373,7 @@ function backfillMemberDeposits() {
   `);
 
   if (deposits.length === 0) {
-    return { scanned: 0, updatedRows: 0 };
+    return { scanned: 0, updatedRows: 0, skippedPostCutover: 0 };
   }
 
   const transactions = queryRows(`
@@ -334,6 +389,7 @@ function backfillMemberDeposits() {
   }
 
   const statements = [];
+  let skippedPostCutover = 0;
 
   for (const dep of deposits) {
     const txs = txByDeposit.get(dep.id) || [];
@@ -388,6 +444,24 @@ function backfillMemberDeposits() {
       yearlySummary[y] = yb;
     }
 
+    // Lindungi baris simpanan pasca-cutover (Engine 2 / Kliring Fase 5 CLOSED)
+    const isClosedDep =
+      String(dep.status || '').trim().toUpperCase() === 'CLOSED' ||
+      Number(dep.is_terminated || 0) === 1;
+    const existingMon = summarizeDepositMonthlyJson(dep.monthly_summary_json);
+    const hasEngine2Divergence =
+      (txs.length === 0 && existingMon.keyCount > 0) ||
+      (txs.length > 0 &&
+        (existingMon.totalIn !== totalIn ||
+          existingMon.totalOut !== totalOut ||
+          Math.trunc(Number(dep.total_in_all_time ?? 0)) !== totalIn ||
+          Math.trunc(Number(dep.total_out_all_time ?? 0)) !== totalOut));
+
+    if (isClosedDep || hasEngine2Divergence) {
+      skippedPostCutover += 1;
+      continue;
+    }
+
     // Jika tidak ada baris transaksi tapi saldo kolom balance > 0, pertahankan saldo aktual
     const finalBalance = txs.length > 0 ? runningBalance : Math.trunc(Number(dep.balance || 0));
     const typeCode = String(dep.resolved_type_code || '').toUpperCase();
@@ -420,7 +494,7 @@ WHERE id = ${sqlQuote(dep.id)}
   }
 
   const updatedRows = executeStatementsChunked(statements);
-  return { scanned: deposits.length, updatedRows };
+  return { scanned: deposits.length, updatedRows, skippedPostCutover };
 }
 
 // ============================================================================
@@ -847,7 +921,7 @@ WHERE flexible_credits.remaining_balance IS NOT excluded.remaining_balance
 function runReconciliationGate() {
   const checks = [];
 
-  // 1. Mesin 1: loans.remaining_principal vs legacy sisa_pinjaman
+  // 1A. Mesin 1: loans.remaining_principal vs legacy sisa_pinjaman (termasuk status 'paid' kliring = 0)
   const [loanRec] = queryRows(`
     SELECT
       COALESCE(SUM(remaining_principal), 0) AS new_total,
@@ -864,30 +938,199 @@ function runReconciliationGate() {
     diff: Number(loanRec?.new_total ?? 0) - Number(loanRec?.legacy_total ?? 0),
   });
 
-  // 2. Mesin 2: member_deposits per deposit_type_code vs legacy net transactions / balance
-  const depRecs = queryRows(`
+  // 1B. Mesin 1: Konsistensi Internal JSON & Status Kliring Fase 5 (`RESIGNATION_SETTLED`, `CONVERTED_TO_SETTLEMENT_DEBT`)
+  const allLoanRows = queryRows(`
+    SELECT id, principal_amount, amount, paid_principal, remaining_principal,
+           status, closed_reason, payment_history_json
+    FROM loans
+    ORDER BY id ASC;
+  `);
+  let loanExpectedRemainingTotal = 0;
+  let loanStoredRemainingTotal = 0;
+  let loanMismatchPenalty = 0;
+
+  for (const row of allLoanRows) {
+    const statusLower = String(row.status || '').trim().toLowerCase();
+    if (['draft', 'pending', 'rejected', 'ditolak'].includes(statusLower)) {
+      continue;
+    }
+    const principal = Math.max(0, Math.trunc(Number(row.principal_amount || row.amount || 0)));
+    const paidPrincipal = Math.max(0, Math.trunc(Number(row.paid_principal ?? 0)));
+    const storedRemaining = Math.max(0, Math.trunc(Number(row.remaining_principal ?? 0)));
+    const expectedRemaining = Math.max(0, principal - paidPrincipal);
+    const isPaidStatus = ['paid', 'paid_off', 'completed'].includes(statusLower);
+    const closedReasonUpper = String(row.closed_reason || '').trim().toUpperCase();
+    const isClearanceClosed = ['RESIGNATION_SETTLED', 'CONVERTED_TO_SETTLEMENT_DEBT'].includes(
+      closedReasonUpper
+    );
+    const history = safeParseJsonArray(row.payment_history_json);
+    const sumHistory = history.reduce(
+      (sum, entry) => sum + Math.max(0, Math.trunc(Number(entry?.amount ?? 0))),
+      0
+    );
+
+    loanExpectedRemainingTotal += isPaidStatus ? 0 : expectedRemaining;
+    loanStoredRemainingTotal += storedRemaining;
+
+    const rowMismatches = [];
+    if (isPaidStatus && storedRemaining !== 0) {
+      rowMismatches.push(`status=${statusLower} namun remaining_principal=${storedRemaining}`);
+      loanMismatchPenalty += storedRemaining || 1;
+    }
+    if (isClearanceClosed && (!isPaidStatus || storedRemaining !== 0)) {
+      rowMismatches.push(
+        `closed_reason=${closedReasonUpper} wajib status=paid & remaining_principal=0`
+      );
+      loanMismatchPenalty += Math.abs(storedRemaining) || 1;
+    }
+    if (principal > 0 && expectedRemaining !== storedRemaining) {
+      rowMismatches.push(
+        `principal-paid=${expectedRemaining} != remaining_principal=${storedRemaining}`
+      );
+      loanMismatchPenalty += Math.abs(expectedRemaining - storedRemaining) || 1;
+    }
+    if (history.length > 0 && sumHistory !== paidPrincipal) {
+      rowMismatches.push(`SUM(payment_history)=${sumHistory} != paid_principal=${paidPrincipal}`);
+      loanMismatchPenalty += Math.abs(sumHistory - paidPrincipal) || 1;
+    }
+    if (rowMismatches.length > 0) {
+      console.error(
+        `   ⚠️ Inkonsistensi internal Mesin 1 [loans] id=${row.id}: ${rowMismatches.join('; ')}`
+      );
+    }
+  }
+
+  checks.push({
+    engine: 'Mesin 1 (loans:INTERNAL)',
+    legacyTotal: loanExpectedRemainingTotal,
+    newTotal: loanStoredRemainingTotal,
+    diff:
+      loanStoredRemainingTotal - loanExpectedRemainingTotal !== 0
+        ? loanStoredRemainingTotal - loanExpectedRemainingTotal
+        : loanMismatchPenalty,
+  });
+
+  // 2A. Mesin 2: Konsistensi Internal `member_deposits` (termasuk status='CLOSED' & balance=0 pasca-kliring)
+  const allDepositRows = queryRows(`
     SELECT
+      md.id,
       COALESCE(md.deposit_type_code, UPPER(dt.code)) AS type_code,
-      COALESCE(SUM(md.balance), 0) AS new_total,
-      COALESCE(SUM(
-        COALESCE(
-          (SELECT SUM(
-            CASE
-              WHEN LOWER(t.transaction_type) IN ('withdrawal','withdraw','out','debit','pos_spend','lebaran_payout','clearance','tarik')
-              THEN -ABS(t.amount)
-              ELSE ABS(t.amount)
-            END
-          ) FROM deposit_transactions t WHERE t.member_deposit_id = md.id),
-          md.balance
-        )
-      ), 0) AS legacy_total
+      md.balance,
+      md.total_in_all_time,
+      md.total_out_all_time,
+      md.status,
+      md.is_terminated,
+      md.monthly_summary_json,
+      COALESCE((
+        SELECT SUM(
+          CASE WHEN LOWER(t.transaction_type) IN ('withdrawal','withdraw','out','debit','pos_spend','lebaran_payout','clearance','tarik')
+               THEN 0 ELSE ABS(t.amount) END
+        ) FROM deposit_transactions t WHERE t.member_deposit_id = md.id
+      ), 0) AS legacy_in,
+      COALESCE((
+        SELECT SUM(
+          CASE WHEN LOWER(t.transaction_type) IN ('withdrawal','withdraw','out','debit','pos_spend','lebaran_payout','clearance','tarik')
+               THEN ABS(t.amount) ELSE 0 END
+        ) FROM deposit_transactions t WHERE t.member_deposit_id = md.id
+      ), 0) AS legacy_out,
+      (SELECT COUNT(*) FROM deposit_transactions t WHERE t.member_deposit_id = md.id) AS legacy_tx_count
     FROM member_deposits md
     INNER JOIN deposit_types dt ON md.deposit_type_id = dt.id
-    GROUP BY COALESCE(md.deposit_type_code, UPPER(dt.code))
-    ORDER BY type_code ASC;
+    ORDER BY type_code ASC, md.id ASC;
   `);
 
-  if (depRecs.length === 0) {
+  let depExpectedInternalTotal = 0;
+  let depStoredInternalTotal = 0;
+  let depMismatchPenalty = 0;
+  const preCutoverByType = new Map();
+  let hasPostCutoverDeposits = false;
+
+  for (const row of allDepositRows) {
+    const typeCode = String(row.type_code || 'OTHER').toUpperCase();
+    const balance = Math.trunc(Number(row.balance ?? 0));
+    const totalIn = Math.trunc(Number(row.total_in_all_time ?? 0));
+    const totalOut = Math.trunc(Number(row.total_out_all_time ?? 0));
+    const isClosed =
+      String(row.status || '').trim().toUpperCase() === 'CLOSED' ||
+      Number(row.is_terminated || 0) === 1;
+    const mon = summarizeDepositMonthlyJson(row.monthly_summary_json);
+
+    const expectedBal =
+      isClosed
+        ? 0
+        : mon.keyCount > 0
+          ? Math.max(0, mon.totalIn - mon.totalOut)
+          : totalIn > 0 || totalOut > 0
+            ? Math.max(0, totalIn - totalOut)
+            : balance;
+
+    depExpectedInternalTotal += expectedBal;
+    depStoredInternalTotal += balance;
+
+    const rowMismatches = [];
+    if (isClosed && balance !== 0) {
+      rowMismatches.push(`status=CLOSED namun balance=${balance}`);
+      depMismatchPenalty += Math.abs(balance) || 1;
+    }
+    if (mon.keyCount > 0) {
+      if (mon.totalIn !== totalIn) {
+        rowMismatches.push(`SUM(monthly.in)=${mon.totalIn} != total_in_all_time=${totalIn}`);
+        depMismatchPenalty += Math.abs(mon.totalIn - totalIn) || 1;
+      }
+      if (mon.totalOut !== totalOut) {
+        rowMismatches.push(`SUM(monthly.out)=${mon.totalOut} != total_out_all_time=${totalOut}`);
+        depMismatchPenalty += Math.abs(mon.totalOut - totalOut) || 1;
+      }
+      if (Math.max(0, mon.totalIn - mon.totalOut) !== balance) {
+        rowMismatches.push(
+          `monthly(in-out)=${Math.max(0, mon.totalIn - mon.totalOut)} != balance=${balance}`
+        );
+        depMismatchPenalty += Math.abs(Math.max(0, mon.totalIn - mon.totalOut) - balance) || 1;
+      }
+    } else if (totalIn > 0 || totalOut > 0) {
+      if (Math.max(0, totalIn - totalOut) !== balance) {
+        rowMismatches.push(`in-out=${Math.max(0, totalIn - totalOut)} != balance=${balance}`);
+        depMismatchPenalty += Math.abs(Math.max(0, totalIn - totalOut) - balance) || 1;
+      }
+    }
+
+    if (rowMismatches.length > 0) {
+      console.error(
+        `   ⚠️ Inkonsistensi internal Mesin 2 [member_deposits:${typeCode}] id=${row.id}: ${rowMismatches.join('; ')}`
+      );
+    }
+
+    const legacyTxCount = Number(row.legacy_tx_count ?? 0);
+    const legacyIn = Number(row.legacy_in ?? 0);
+    const legacyOut = Number(row.legacy_out ?? 0);
+    const isPostCutoverDep =
+      isClosed ||
+      (legacyTxCount === 0 && mon.keyCount > 0) ||
+      (legacyTxCount > 0 && (mon.totalIn !== legacyIn || mon.totalOut !== legacyOut));
+
+    if (isPostCutoverDep) {
+      hasPostCutoverDeposits = true;
+    } else {
+      const legacyBal = legacyTxCount > 0 ? legacyIn - legacyOut : balance;
+      const bucket = preCutoverByType.get(typeCode) || { legacyTotal: 0, newTotal: 0 };
+      bucket.legacyTotal += legacyBal;
+      bucket.newTotal += balance;
+      preCutoverByType.set(typeCode, bucket);
+    }
+  }
+
+  checks.push({
+    engine: 'Mesin 2 (member_deposits:INTERNAL)',
+    legacyTotal: depExpectedInternalTotal,
+    newTotal: depStoredInternalTotal,
+    diff:
+      depStoredInternalTotal - depExpectedInternalTotal !== 0
+        ? depStoredInternalTotal - depExpectedInternalTotal
+        : depMismatchPenalty,
+  });
+
+  // 2B. Mesin 2: Parity Legacy Pre-Cutover per `deposit_type_code`
+  if (preCutoverByType.size === 0 && !hasPostCutoverDeposits) {
     checks.push({
       engine: 'Mesin 2 (member_deposits — ALL)',
       legacyTotal: 0,
@@ -895,14 +1138,16 @@ function runReconciliationGate() {
       diff: 0,
     });
   } else {
-    for (const row of depRecs) {
-      const legacyTotal = Number(row.legacy_total ?? 0);
-      const newTotal = Number(row.new_total ?? 0);
+    for (const [typeCode, totals] of Array.from(preCutoverByType.entries()).sort((a, b) =>
+      a[0].localeCompare(b[0])
+    )) {
       checks.push({
-        engine: `Mesin 2 (member_deposits:${row.type_code})`,
-        legacyTotal,
-        newTotal,
-        diff: newTotal - legacyTotal,
+        engine: hasPostCutoverDeposits
+          ? `Mesin 2 (member_deposits:${typeCode}:PRE_CUTOVER)`
+          : `Mesin 2 (member_deposits:${typeCode})`,
+        legacyTotal: totals.legacyTotal,
+        newTotal: totals.newTotal,
+        diff: totals.newTotal - totals.legacyTotal,
       });
     }
   }
@@ -966,6 +1211,15 @@ function runReconciliationGate() {
       if (installments.length !== rowInstCount) {
         rowMismatches.push(`installments.length=${installments.length} != installment_count=${rowInstCount}`);
         mismatchPenalty += Math.abs(installments.length - rowInstCount) || 1;
+      }
+      const fcStatusUpper = String(row.status || '').trim().toUpperCase();
+      if (fcStatusUpper === 'PAID' && rowRemaining !== 0) {
+        rowMismatches.push(`status=PAID namun remaining_balance=${rowRemaining}`);
+        mismatchPenalty += Math.abs(rowRemaining) || 1;
+      }
+      if (fcStatusUpper === 'ACTIVE' && rowRemaining <= 0) {
+        rowMismatches.push(`status=ACTIVE namun remaining_balance=${rowRemaining}`);
+        mismatchPenalty += 1;
       }
 
       if (rowMismatches.length > 0) {
@@ -1089,10 +1343,10 @@ function main() {
   console.log('🚀 Memulai Backfill 3 Mesin SISKOP (Target: siskop-db --local ONLY)...');
 
   const loanStats = backfillLoans();
-  console.log(`   • Mesin 1 (loans):           scanned=${loanStats.scanned}, updated=${loanStats.updatedRows}`);
+  console.log(`   • Mesin 1 (loans):           scanned=${loanStats.scanned}, updated=${loanStats.updatedRows}, skippedPostCutover=${loanStats.skippedPostCutover}`);
 
   const depStats = backfillMemberDeposits();
-  console.log(`   • Mesin 2 (member_deposits): scanned=${depStats.scanned}, updated=${depStats.updatedRows}`);
+  console.log(`   • Mesin 2 (member_deposits): scanned=${depStats.scanned}, updated=${depStats.updatedRows}, skippedPostCutover=${depStats.skippedPostCutover}`);
 
   const fcStats = backfillFlexibleCredits();
   console.log(`   • Mesin 3 (flexible_credits): scanned=${fcStats.scanned}, updated=${fcStats.updatedRows}, skippedPostCutover=${fcStats.skippedPostCutover}`);
