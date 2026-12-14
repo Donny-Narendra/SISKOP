@@ -1921,7 +1921,7 @@ export async function calculateMonthlySnapshotD1(
         } else {
           const yearlySummary = parseDepositYearlySummaryJson(md.yearly_summary_json);
           const yearKeys = Object.keys(yearlySummary)
-            .filter((y) => /^\d{4}$/.test(y) && Number(y) <= year)
+            .filter((y) => /^\d{4}$/.test(y) && Number(y) < year)
             .sort();
           if (yearKeys.length > 0) {
             b.opening += Math.max(
