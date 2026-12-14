@@ -217,6 +217,21 @@ export function isRunningLoanStatus(status?: string | null): boolean {
   return ACTIVE_RUNNING_LOAN_STATUSES.includes(String(status || '').trim().toLowerCase());
 }
 
+/**
+ * Memformat nama tampilan jenis pinjaman Mesin 1.
+ * Produk `BSSIPA` tetap berjalan di Mesin 1 dan dilabeli eksplisit sebagai
+ * `"Bayar Sendiri (Berjadwal/Markup)"` agar terbedakan dari Mesin 3 `BAYAR_SENDIRI`.
+ */
+export function formatLoanTypeDisplayName(
+  loanType?: { code?: string | null; name?: string | null } | null
+): string {
+  if (!loanType) return '';
+  if (String(loanType.code || '').trim().toUpperCase() === 'BSSIPA') {
+    return 'Bayar Sendiri (Berjadwal/Markup)';
+  }
+  return String(loanType.name || loanType.code || '').trim();
+}
+
 export function isGoodsMarkupLoanType(loanType?: Partial<LoanType> | null): boolean {
   if (!loanType) return false;
   if (loanType.financing_scheme === 'GOODS_MARKUP') return true;
@@ -1500,6 +1515,7 @@ export const loanService = {
   normalizeEngine1LoanRow,
   buildVirtualSchedulesForLoanRow,
   getActiveSameTypeLoanSummary,
+  formatLoanTypeDisplayName,
   syncInitialLoanBalances,
   bulkSettleLoanInstallments,
   bulkImportLoanTypes,
@@ -1964,6 +1980,22 @@ export const loanService = {
     transactionDate?: string,
     loanTypeCode?: string
   ) {
+    const normalizedExplicitTypeCode =
+      typeof loanTypeCode === 'string' && loanTypeCode.trim()
+        ? loanTypeCode.trim().toUpperCase()
+        : undefined;
+    const trimmedLoanTypeId =
+      typeof loanTypeId === 'string' && loanTypeId.trim() ? loanTypeId.trim() : undefined;
+
+    if (
+      normalizedExplicitTypeCode === 'BAYAR_SENDIRI' ||
+      (trimmedLoanTypeId && trimmedLoanTypeId.toUpperCase() === 'BAYAR_SENDIRI')
+    ) {
+      throw new Error(
+        'Pinjaman BAYAR_SENDIRI diproses melalui Mesin 3 (Piutang Bergulir) via flexibleCreditService, bukan melalui pinjaman berjadwal Mesin 1.'
+      );
+    }
+
     const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
     let effectiveAmount = Number(amount || 0);
     let costPrice = effectiveAmount;
@@ -2021,22 +2053,10 @@ export const loanService = {
       );
     }
 
-    const normalizedExplicitTypeCode =
-      typeof loanTypeCode === 'string' && loanTypeCode.trim()
-        ? loanTypeCode.trim().toUpperCase()
-        : typeof loanTypeId === 'string' &&
-            loanTypeId.trim().toUpperCase() === 'BAYAR_SENDIRI'
-          ? 'BAYAR_SENDIRI'
-          : undefined;
-
-    let targetLoanTypeId =
-      typeof loanTypeId === 'string' &&
-      loanTypeId.trim().toUpperCase() !== 'BAYAR_SENDIRI'
-        ? loanTypeId.trim()
-        : undefined;
+    let targetLoanTypeId = trimmedLoanTypeId;
     let resolvedLoanTypeCode = normalizedExplicitTypeCode;
 
-    if (!targetLoanTypeId && resolvedLoanTypeCode !== 'BAYAR_SENDIRI') {
+    if (!targetLoanTypeId) {
       const activeTypes = await getActiveLoanTypes();
       if (!activeTypes || activeTypes.length === 0) {
         throw new Error('Tidak ada Tipe Pinjaman (Loan Type) yang aktif di sistem.');
@@ -2050,6 +2070,11 @@ export const loanService = {
       targetLoanTypeId = matchedType.id;
       if (!resolvedLoanTypeCode && matchedType.code) {
         resolvedLoanTypeCode = String(matchedType.code).trim().toUpperCase();
+      }
+      if (resolvedLoanTypeCode === 'BAYAR_SENDIRI') {
+        throw new Error(
+          'Pinjaman BAYAR_SENDIRI diproses melalui Mesin 3 (Piutang Bergulir) via flexibleCreditService, bukan melalui pinjaman berjadwal Mesin 1.'
+        );
       }
     }
 
@@ -2138,6 +2163,25 @@ export const loanService = {
       typeof (params as CreateLoanApplicationParams).memberId === 'string'
     ) {
       return this.createLoanApplication(params as CreateLoanApplicationParams);
+    }
+    const rawParams = (params ?? {}) as Record<string, unknown>;
+    const rawTypeCandidates = [
+      rawParams.loan_type_code,
+      rawParams.loanTypeCode,
+      rawParams.loan_type,
+      rawParams.loan_type_id,
+      rawParams.loanTypeId,
+    ];
+    if (
+      rawTypeCandidates.some(
+        (candidate) =>
+          typeof candidate === 'string' &&
+          candidate.trim().toUpperCase() === 'BAYAR_SENDIRI'
+      )
+    ) {
+      throw new Error(
+        'Pinjaman BAYAR_SENDIRI diproses melalui Mesin 3 (Piutang Bergulir) via flexibleCreditService, bukan melalui pinjaman berjadwal Mesin 1.'
+      );
     }
     const res = await apiFetch<{ success?: boolean; loan: Loan }>('/api/loans', {
       method: 'POST',
