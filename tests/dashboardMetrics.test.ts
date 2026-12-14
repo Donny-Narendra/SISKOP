@@ -294,6 +294,74 @@ describe('functions/lib/dashboardMetrics helpers', () => {
         },
       ];
 
+      const engine2DepositRows = [
+        ...Array.from({ length: 112 }, (_, idx) => ({
+          id: `md-wajib-${idx + 1}`,
+          member_id: `mem-wajib-${idx + 1}`,
+          md_deposit_type_code: 'WAJIB',
+          dt_code: 'WAJIB',
+          dt_name: 'Simpanan Wajib',
+          balance: idx === 0 ? 1200000 : 800000, // 1,200,000 + 111 * 800,000 = 90,000,000
+          total_in_all_time: idx === 0 ? 1200000 : 800000,
+          last_paid_period: currentPeriodWib,
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: JSON.stringify({
+            [currentPeriodWib]: {
+              in: 100000,
+              out: 0,
+              end_bal: idx === 0 ? 1200000 : 800000,
+              paid: true,
+            },
+          }),
+        })),
+        {
+          id: 'md-pokok-all',
+          member_id: 'mem-wajib-1',
+          md_deposit_type_code: 'POKOK',
+          dt_code: 'POKOK',
+          dt_name: 'Simpanan Pokok',
+          balance: 15000000,
+          total_in_all_time: 15000000,
+          last_paid_period: currentPeriodWib,
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: JSON.stringify({
+            [currentPeriodWib]: { in: 15000000, out: 0, end_bal: 15000000, paid: true },
+          }),
+        },
+        {
+          id: 'md-belanja-all',
+          member_id: 'mem-wajib-1',
+          md_deposit_type_code: 'BELANJA',
+          dt_code: 'BELANJA',
+          dt_name: 'Simpanan Belanja',
+          balance: 45000000,
+          total_in_all_time: 45000000,
+          last_paid_period: currentPeriodWib,
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: JSON.stringify({
+            [currentPeriodWib]: { in: 45000000, out: 0, end_bal: 45000000, paid: true },
+          }),
+        },
+        {
+          id: 'md-lebaran-all',
+          member_id: 'mem-wajib-1',
+          md_deposit_type_code: 'LEBARAN',
+          dt_code: 'LEBARAN',
+          dt_name: 'Simpanan Lebaran',
+          balance: 25000000,
+          total_in_all_time: 25000000,
+          last_paid_period: currentPeriodWib,
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: JSON.stringify({
+            [currentPeriodWib]: { in: 25000000, out: 0, end_bal: 25000000, paid: true },
+          }),
+        },
+      ];
+
       const { db, queries, runCalls } = createMockDb({
         firstResolver: (sql) => {
           if (sql.includes('FROM anggota')) {
@@ -308,20 +376,12 @@ describe('functions/lib/dashboardMetrics helpers', () => {
           if (sql.includes('FROM parked_notes')) {
             return { cnt: 4 };
           }
-          if (sql.includes('COUNT(DISTINCT md.member_id)')) {
-            return { cnt: 112 };
-          }
-          if (sql.includes('member_deposit_buckets')) {
-            return {
-              savings_pokok_total: 15000000,
-              savings_wajib_total: 90000000,
-              savings_belanja_total: 45000000,
-              savings_lebaran_total: 25000000,
-            };
-          }
           return null;
         },
         allResolver: (sql) => {
+          if (sql.includes('FROM member_deposits md')) {
+            return engine2DepositRows;
+          }
           if (sql.includes('FROM loans l')) {
             return [...paidActiveLoans, ...unpaidActiveLoans];
           }
