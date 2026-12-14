@@ -1,93 +1,57 @@
+import {
+  isFlexibleCreditOverdue,
+  type FlexibleCreditAdditionEntry,
+  type FlexibleCreditInstallmentEntry,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../lib/auth';
-import { getEffectivePeriodDateIso, getTodayJakartaIso, toIntRupiah } from '../../lib/d1Helpers';
+import { getTodayJakartaIso, toIntRupiah } from '../../lib/d1Helpers';
+import {
+  findActiveFlexibleCredit,
+  hydrateFlexibleCreditFromRow,
+  serializeFlexibleCreditResponse,
+  type FlexibleCreditD1Row,
+  type SerializedFlexibleCreditResponse,
+} from '../../lib/flexibleCreditEngineD1';
 import { computeMemberMonthlyLoanDueFromRows, type LoanD1Row } from '../../lib/loanEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 const THP_SAFETY_THRESHOLD = 1_500_000;
 
-interface CreditSaleRow {
+interface FlexibleCreditRowWithRef extends FlexibleCreditD1Row {
+  member_nomor_referensi?: string | null;
+}
+
+interface UnifiedBonLedgerEntry {
   id: string;
-  sale_number: string | null;
-  member_id: string | null;
-  cashier_id: string | null;
-  total_amount: number;
-  paid_credit: number;
-  payment_scheme: string;
-  sale_status: string;
+  credit_id: string;
+  source_type: 'sale' | 'payment';
+  date: string;
+  member_id: string;
+  member_name: string;
+  member_nrp: string;
+  member_satker: string | null;
+  member_nomor_referensi: string | null;
+  member_tanggal_lahir: string | null;
+  reference_no: string;
+  debit: number;
+  credit: number;
+  status: 'PAID' | 'PARTIAL' | 'UNPAID';
+  notes?: string;
+  payment_method: string;
+  cashier_name: string;
+  created_at: string;
+  is_pos_sale: boolean;
+  parent_invoice_no?: string;
+  period_number?: number;
+  installment_number?: number;
   transaction_date: string | null;
   period_year: number | null;
   period_month: number | null;
-  created_at: string;
-  member_nomor_referensi: string | null;
-  member_nrp: string | null;
-  member_nama: string | null;
-  member_satker: string | null;
-  member_tanggal_lahir: string | null;
-  cashier_name: string | null;
-}
-
-interface CreditPaymentRow {
-  id: string;
-  sale_id: string | null;
-  member_id: string | null;
-  amount: number;
-  payment_date: string | null;
-  transaction_date: string | null;
-  period_year: number | null;
-  period_month: number | null;
-  payment_method: string | null;
-  receipt_number: string | null;
-  notes: string | null;
-  created_by: string | null;
-  created_at: string;
-  sale_number: string | null;
-  sale_member_id: string | null;
-  member_nomor_referensi: string | null;
-  member_nrp: string | null;
-  member_nama: string | null;
-  member_satker: string | null;
-  member_tanggal_lahir: string | null;
-  cashier_name: string | null;
-}
-
-interface PlanRow {
-  id: string;
-  member_id: string;
-  latest_sale_id: string | null;
-  previous_unpaid_balance: number;
-  new_credit_amount: number;
-  total_consolidated_debt: number;
-  tenor_months: number;
-  monthly_installment: number;
-  status: 'active' | 'superseded' | 'paid_off';
-  created_by: string | null;
-  created_at: string;
-  updated_at: string;
-  member_nomor_referensi: string | null;
-  member_nrp: string | null;
-  member_nama: string | null;
-  member_satker: string | null;
-  member_tanggal_lahir: string | null;
-}
-
-interface ScheduleRow {
-  id: string;
-  plan_id: string;
-  member_id: string;
-  period_number: number;
-  due_year: number;
-  due_month: number;
   due_date: string;
-  period_year: number | null;
-  period_month: number | null;
-  transaction_date: string | null;
-  target_amount: number;
-  paid_amount: number;
-  status: 'unpaid' | 'partial' | 'paid';
-  paid_at: string | null;
-  receipt_number: string | null;
-  notes: string | null;
-  created_at: string;
+  is_overdue: boolean;
+  remaining_balance: number;
+  addition_count: number;
+  installment_count: number;
 }
 
 function extractYmd(raw?: string | null): string {
@@ -96,139 +60,95 @@ function extractYmd(raw?: string | null): string {
   return match ? match[1] : '';
 }
 
-function resolveEffectiveYmd(row: {
-  transaction_date?: string | null;
-  period_year?: number | null;
-  period_month?: number | null;
-  payment_date?: string | null;
-  created_at?: string | null;
-}): string {
-  const explicitTx = extractYmd(row.transaction_date);
-  if (explicitTx) return explicitTx;
-  const py = Number(row.period_year);
-  const pm = Number(row.period_month);
-  if (
-    Number.isInteger(py) &&
-    py >= 1900 &&
-    py <= 2100 &&
-    Number.isInteger(pm) &&
-    pm >= 1 &&
-    pm <= 12
-  ) {
-    return getEffectivePeriodDateIso(py, pm);
-  }
-  return extractYmd(row.payment_date) || extractYmd(row.created_at);
-}
-
-function extractParentInvoiceFromNotes(notes?: string | null): string | undefined {
-  if (!notes) return undefined;
-  const match = String(notes).match(/Ref:\s*([A-Za-z0-9_-]+)/i);
-  return match?.[1]?.trim() || undefined;
-}
-
-function extractPeriodNumber(refNo?: string | null, notes?: string | null): number | undefined {
-  if (refNo) {
-    const m = String(refNo).match(/-P(\d+)(?:-|$)/i);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > 0) return n;
-    }
-  }
-  if (notes) {
-    const m = String(notes).match(/Periode(?:\s+Ke-?)?\s*(\d+)/i);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > 0) return n;
-    }
-  }
-  return undefined;
-}
-
-async function computeMemberUnpaidSummary(db: D1Database, memberId: string) {
-  const activePlan = await db
-    .prepare(
-      `SELECT *
-       FROM store_credit_installment_plans
-       WHERE member_id = ? AND status = 'active'
-       ORDER BY created_at DESC
-       LIMIT 1`
-    )
-    .bind(memberId)
-    .first<Omit<PlanRow, 'member_nomor_referensi' | 'member_nrp' | 'member_nama' | 'member_satker' | 'member_tanggal_lahir'>>();
-
-  if (activePlan) {
-    const schedRes = await db
-      .prepare(
-        `SELECT *
-         FROM store_credit_schedules
-         WHERE plan_id = ?
-         ORDER BY period_number ASC`
-      )
-      .bind(activePlan.id)
-      .all<ScheduleRow>();
-
-    const schedules = (schedRes.results ?? []).map((s) => ({
-      ...s,
-      target_amount: Number(s.target_amount ?? 0),
-      paid_amount: Number(s.paid_amount ?? 0),
-    }));
-
-    const unpaidBalance = schedules.reduce(
-      (sum, s) => sum + Math.max(0, s.target_amount - s.paid_amount),
-      0
-    );
-
-    return {
-      unpaidBalance,
-      activePlan: {
-        ...activePlan,
-        previous_unpaid_balance: Number(activePlan.previous_unpaid_balance ?? 0),
-        new_credit_amount: Number(activePlan.new_credit_amount ?? 0),
-        total_consolidated_debt: Number(activePlan.total_consolidated_debt ?? 0),
-        tenor_months: Number(activePlan.tenor_months ?? 1),
-        monthly_installment: Number(activePlan.monthly_installment ?? 0),
-        schedules,
-      },
-      existingTenor: Math.max(1, Number(activePlan.tenor_months ?? 1)),
-      existingMonthlyInstallment: Number(activePlan.monthly_installment ?? 0),
-    };
-  }
-
-  const [salesCreditRow, paymentsRow] = await Promise.all([
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(paid_credit), 0) AS total_credit
-         FROM sales
-         WHERE member_id = ?
-           AND paid_credit > 0
-           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')`
-      )
-      .bind(memberId)
-      .first<{ total_credit: number }>(),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(scp.amount), 0) AS total_paid
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id
-         WHERE scp.member_id = ? OR s.member_id = ?`
-      )
-      .bind(memberId, memberId)
-      .first<{ total_paid: number }>(),
-  ]);
-
-  const unpaidBalance = Math.max(
-    0,
-    Number(salesCreditRow?.total_credit ?? 0) - Number(paymentsRow?.total_paid ?? 0)
-  );
+function synthesizeBonPlanFromSerialized(
+  s: SerializedFlexibleCreditResponse,
+  row: FlexibleCreditRowWithRef
+) {
+  const latestAdd: FlexibleCreditAdditionEntry | undefined =
+    s.additions[s.additions.length - 1];
+  const latestAmount = latestAdd?.amount ?? s.total_principal_accumulated;
+  const previousUnpaid =
+    latestAdd?.prev_rem !== undefined
+      ? latestAdd.prev_rem
+      : Math.max(0, s.total_principal_accumulated - latestAmount);
 
   return {
-    unpaidBalance,
-    activePlan: null,
-    existingTenor: 1,
-    existingMonthlyInstallment: unpaidBalance,
+    id: s.id,
+    member_id: s.member_id,
+    credit_type: s.credit_type,
+    latest_sale_id: null,
+    previous_unpaid_balance: previousUnpaid,
+    new_credit_amount: latestAmount,
+    total_consolidated_debt: s.total_principal_accumulated,
+    total_principal_accumulated: s.total_principal_accumulated,
+    total_paid: s.total_paid,
+    remaining_balance: s.remaining_balance,
+    tenor_months: 1,
+    monthly_installment: s.remaining_balance,
+    status: s.status === 'PAID' ? ('paid_off' as const) : ('active' as const),
+    opened_date: s.opened_date,
+    last_addition_date: s.last_addition_date,
+    due_date: s.due_date,
+    is_overdue: s.is_overdue,
+    addition_count: s.addition_count,
+    installment_count: s.installment_count,
+    closed_at: s.closed_at,
+    additions: s.additions,
+    installments: s.installments,
+    monthly_summary: s.monthly_summary,
+    yearly_summary: s.yearly_summary,
+    created_by: null,
+    created_at: row.created_at ?? s.opened_date,
+    updated_at: s.updated_at ?? row.created_at ?? s.opened_date,
+    anggota: {
+      id: s.member_id,
+      nomor_referensi: row.member_nomor_referensi ?? null,
+      nama: s.member_nama || 'Anggota',
+      nrp: s.member_nrp || '-',
+      satker: s.member_satker ?? null,
+      tanggal_lahir: s.member_tanggal_lahir ?? null,
+    },
+    schedules: [],
   };
 }
 
+async function computeMemberUnpaidSummary(
+  db: D1Database,
+  memberId: string,
+  todayIso: string
+) {
+  const activeBon = await findActiveFlexibleCredit(db, memberId, 'BON_TOKO');
+  if (!activeBon) {
+    return {
+      unpaidBalance: 0,
+      activePlan: null,
+      existingTenor: 1,
+      existingMonthlyInstallment: 0,
+      due_date: null,
+      addition_count: 0,
+      installment_count: 0,
+      is_overdue: false,
+    };
+  }
+
+  const serialized = serializeFlexibleCreditResponse(activeBon, { asOfDate: todayIso });
+  const activePlan = synthesizeBonPlanFromSerialized(serialized, activeBon);
+
+  return {
+    unpaidBalance: serialized.remaining_balance,
+    activePlan,
+    existingTenor: 1,
+    existingMonthlyInstallment: serialized.remaining_balance,
+    due_date: serialized.due_date,
+    addition_count: serialized.addition_count,
+    installment_count: serialized.installment_count,
+    is_overdue: serialized.is_overdue,
+  };
+}
+
+/**
+ * Compatibility GET endpoint untuk Bon Toko di atas Mesin 3 (`flexible_credits` `credit_type = 'BON_TOKO'`).
+ */
 export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
@@ -237,8 +157,9 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const url = new URL(request.url);
   const mode = (url.searchParams.get('mode') || '').trim().toLowerCase();
   const memberId = (url.searchParams.get('member_id') || '').trim();
+  const todayIso = getTodayJakartaIso();
 
-  // Mode 1: Member financials for POS split-payment validation
+  // Mode 1: Member financials untuk validasi limit kredit & banner overdue POS
   if (mode === 'member-financials') {
     if (!memberId) {
       return jsonResponse({ error: 'member_id wajib diisi.' }, 400);
@@ -254,11 +175,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
     }
 
-    const todayIso = getTodayJakartaIso();
     const targetYear = Number(todayIso.slice(0, 4));
     const targetMonth = Number(todayIso.slice(5, 7));
 
-    const [belanjaRow, activeLoansRes, rutinRow, unpaidSummary] = await Promise.all([
+    const [belanjaRow, activeLoansRes, rutinRow, activeBon] = await Promise.all([
       env.DB.prepare(
         `SELECT md.balance
          FROM member_deposits md
@@ -306,7 +226,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       )
         .bind(memberId)
         .first<{ total_rutin: number }>(),
-      computeMemberUnpaidSummary(env.DB, memberId),
+      findActiveFlexibleCredit(env.DB, memberId, 'BON_TOKO'),
     ]);
 
     const thp = Math.max(0, toIntRupiah(member.take_home_pay, 0));
@@ -323,11 +243,20 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       )
     );
     const simpananRutin = Math.max(0, toIntRupiah(rutinRow?.total_rutin, 0));
-    const bonBerjalan = unpaidSummary.unpaidBalance;
+    const bonBerjalan = activeBon
+      ? Math.max(0, toIntRupiah(activeBon.remaining_balance, 0))
+      : 0;
     const remainingCreditLimit = Math.max(
       0,
       thp - (cicilanBulanIni + simpananRutin) - THP_SAFETY_THRESHOLD - bonBerjalan
     );
+    const bonDueDate = activeBon?.due_date ?? null;
+    const isBonOverdue = activeBon
+      ? isFlexibleCreditOverdue(hydrateFlexibleCreditFromRow(activeBon), todayIso)
+      : false;
+    const activeFlexibleCredit = activeBon
+      ? serializeFlexibleCreditResponse(activeBon, { asOfDate: todayIso })
+      : null;
 
     return jsonResponse(
       {
@@ -337,6 +266,9 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
         bonBerjalan,
         thpSafetyThreshold: THP_SAFETY_THRESHOLD,
         remainingCreditLimit,
+        bonDueDate,
+        isBonOverdue,
+        activeFlexibleCredit,
       },
       200
     );
@@ -348,275 +280,152 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       return jsonResponse({ error: 'member_id wajib diisi.' }, 400);
     }
 
-    const summary = await computeMemberUnpaidSummary(env.DB, memberId);
+    const summary = await computeMemberUnpaidSummary(env.DB, memberId, todayIso);
     return jsonResponse(summary, 200);
   }
 
-  // Mode 3: Full store credit ledger, summary, plans & schedules
+  // Mode 3: Full store credit ledger, summary & synthesized plans from Mesin 3 (BON_TOKO)
   const statusFilter = (url.searchParams.get('status') || 'ALL').trim().toUpperCase();
   const startDate = (url.searchParams.get('start_date') || '').trim();
   const endDate = (url.searchParams.get('end_date') || '').trim();
   const search = (url.searchParams.get('search') || '').trim().toLowerCase();
   const planStatus = (url.searchParams.get('plan_status') || 'active').trim().toLowerCase();
 
-  const salesWhere: string[] = [
-    's.paid_credit > 0',
-    "LOWER(COALESCE(s.sale_status, 'completed')) NOT IN ('cancelled', 'parked')",
-  ];
-  const salesBind: unknown[] = [];
+  const whereClauses: string[] = ["fc.credit_type = 'BON_TOKO'"];
+  const bindParams: unknown[] = [];
   if (memberId) {
-    salesWhere.push('s.member_id = ?');
-    salesBind.push(memberId);
+    whereClauses.push('fc.member_id = ?');
+    bindParams.push(memberId);
   }
 
-  const payWhere: string[] = ['scp.amount > 0'];
-  const payBind: unknown[] = [];
-  if (memberId) {
-    payWhere.push('(scp.member_id = ? OR s.member_id = ?)');
-    payBind.push(memberId, memberId);
-  }
+  const cyclesRes = await env.DB.prepare(
+    `SELECT fc.*,
+            a.nomor_referensi AS member_nomor_referensi,
+            a.nrp AS member_nrp,
+            a.nama AS member_nama,
+            a.satker AS member_satker,
+            a.tanggal_lahir AS member_tanggal_lahir
+     FROM flexible_credits fc
+     LEFT JOIN anggota a ON a.id = fc.member_id
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY fc.opened_date ASC, fc.created_at ASC, fc.id ASC`
+  )
+    .bind(...bindParams)
+    .all<FlexibleCreditRowWithRef>();
 
-  const planWhere: string[] = [];
-  const planBind: unknown[] = [];
-  if (memberId) {
-    planWhere.push('p.member_id = ?');
-    planBind.push(memberId);
-  }
-  if (planStatus !== 'all') {
-    planWhere.push('p.status = ?');
-    planBind.push(planStatus);
-  }
+  const rawRows = cyclesRes.results ?? [];
+  const unified: UnifiedBonLedgerEntry[] = [];
+  const plans: Array<ReturnType<typeof synthesizeBonPlanFromSerialized>> = [];
 
-  const [salesRes, payRes, plansRes, schedRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT
-         s.id, s.sale_number, s.member_id, s.cashier_id,
-         s.total_amount, s.paid_credit, s.payment_scheme, s.sale_status,
-         s.transaction_date, s.period_year, s.period_month, s.created_at,
-         a.nomor_referensi AS member_nomor_referensi,
-         a.nrp AS member_nrp,
-         a.nama AS member_nama,
-         a.satker AS member_satker,
-         a.tanggal_lahir AS member_tanggal_lahir,
-         u.full_name AS cashier_name
-       FROM sales s
-       LEFT JOIN anggota a ON a.id = s.member_id
-       LEFT JOIN users u ON u.id = s.cashier_id
-       WHERE ${salesWhere.join(' AND ')}`
-    )
-      .bind(...salesBind)
-      .all<CreditSaleRow>(),
-    env.DB.prepare(
-      `SELECT
-         scp.id, scp.sale_id, scp.member_id, scp.amount,
-         scp.payment_date, scp.transaction_date, scp.period_year, scp.period_month,
-         scp.payment_method, scp.receipt_number, scp.notes, scp.created_by, scp.created_at,
-         s.sale_number AS sale_number,
-         s.member_id AS sale_member_id,
-         COALESCE(am.nomor_referensi, asale.nomor_referensi) AS member_nomor_referensi,
-         COALESCE(am.nrp, asale.nrp) AS member_nrp,
-         COALESCE(am.nama, asale.nama) AS member_nama,
-         COALESCE(am.satker, asale.satker) AS member_satker,
-         COALESCE(am.tanggal_lahir, asale.tanggal_lahir) AS member_tanggal_lahir,
-         u.full_name AS cashier_name
-       FROM store_credit_payments scp
-       LEFT JOIN sales s ON s.id = scp.sale_id
-       LEFT JOIN anggota am ON am.id = scp.member_id
-       LEFT JOIN anggota asale ON asale.id = s.member_id
-       LEFT JOIN users u ON u.id = scp.created_by
-       WHERE ${payWhere.join(' AND ')}`
-    )
-      .bind(...payBind)
-      .all<CreditPaymentRow>(),
-    env.DB.prepare(
-      `SELECT
-         p.*,
-         a.nomor_referensi AS member_nomor_referensi,
-         a.nrp AS member_nrp,
-         a.nama AS member_nama,
-         a.satker AS member_satker,
-         a.tanggal_lahir AS member_tanggal_lahir
-       FROM store_credit_installment_plans p
-       LEFT JOIN anggota a ON a.id = p.member_id
-       ${planWhere.length > 0 ? `WHERE ${planWhere.join(' AND ')}` : ''}
-       ORDER BY p.created_at DESC`
-    )
-      .bind(...planBind)
-      .all<PlanRow>(),
-    env.DB.prepare(
-      `SELECT sc.*
-       FROM store_credit_schedules sc
-       JOIN store_credit_installment_plans p ON p.id = sc.plan_id
-       ${planWhere.length > 0 ? `WHERE ${planWhere.join(' AND ')}` : ''}
-       ORDER BY sc.period_number ASC`
-    )
-      .bind(...planBind)
-      .all<ScheduleRow>(),
-  ]);
+  for (const row of rawRows) {
+    const serialized = serializeFlexibleCreditResponse(row, { asOfDate: todayIso });
 
-  const rawSales = salesRes.results ?? [];
-  const rawPayments = payRes.results ?? [];
-  const rawPlans = plansRes.results ?? [];
-  const rawSchedules = (schedRes.results ?? []).map((sc) => ({
-    ...sc,
-    target_amount: Number(sc.target_amount ?? 0),
-    paid_amount: Number(sc.paid_amount ?? 0),
-  }));
-
-  const salePaidMap = new Map<string, number>();
-  const saleNumberMap = new Map<string, string>();
-  const saleTimeMap = new Map<string, number>();
-
-  for (const s of rawSales) {
-    const invNo = s.sale_number || `INV-${s.id.slice(0, 8)}`;
-    saleNumberMap.set(s.id, invNo);
-    const effYmd = resolveEffectiveYmd(s) || s.created_at;
-    const ts = new Date(effYmd).getTime();
-    if (!Number.isNaN(ts)) saleTimeMap.set(s.id, ts);
-  }
-
-  for (const p of rawPayments) {
-    if (p.sale_id) {
-      salePaidMap.set(p.sale_id, (salePaidMap.get(p.sale_id) || 0) + Number(p.amount ?? 0));
+    const matchesPlanStatus =
+      planStatus === 'all' ||
+      (planStatus === 'active' && serialized.status === 'ACTIVE') ||
+      ((planStatus === 'paid' || planStatus === 'paid_off') && serialized.status === 'PAID');
+    if (matchesPlanStatus) {
+      plans.push(synthesizeBonPlanFromSerialized(serialized, row));
     }
-  }
 
-  interface UnifiedEntry {
-    id: string;
-    source_type: 'sale' | 'payment';
-    date: string;
-    member_id: string;
-    member_name: string;
-    member_nrp: string;
-    member_satker: string | null;
-    member_nomor_referensi: string | null;
-    member_tanggal_lahir: string | null;
-    reference_no: string;
-    sale_id?: string;
-    debit: number;
-    credit: number;
-    status: 'PAID' | 'PARTIAL' | 'UNPAID';
-    notes?: string;
-    payment_method: string;
-    cashier_name: string;
-    created_at: string;
-    is_pos_sale: boolean;
-    parent_invoice_no?: string;
-    period_number?: number;
-    transaction_date: string | null;
-    period_year: number | null;
-    period_month: number | null;
-  }
+    const memberName = row.member_nama || 'Anggota Toko';
+    const memberNrp = row.member_nrp || '-';
+    const cycleRefPrefix = `BON-${row.id.slice(0, 8)}`;
 
-  const unified: UnifiedEntry[] = [];
+    serialized.additions.forEach((add: FlexibleCreditAdditionEntry, idx: number) => {
+      const seq = add.seq ?? idx + 1;
+      const refNo = add.ref || `${cycleRefPrefix}-${seq}`;
+      const txYmd = extractYmd(add.date) || serialized.opened_date;
+      const [pyStr, pmStr] = txYmd.split('-');
+      const py = Number(pyStr);
+      const pm = Number(pmStr);
 
-  for (const s of rawSales) {
-    const debitAmt = Math.max(0, Number(s.paid_credit ?? 0));
-    const invNo = s.sale_number || `INV-${s.id.slice(0, 8)}`;
-    const directPaid = salePaidMap.get(s.id) || 0;
-    const effYmd = resolveEffectiveYmd(s);
-    const createdYmd = extractYmd(s.created_at);
-    const displayDate =
-      effYmd && createdYmd && effYmd === createdYmd && s.created_at
-        ? s.created_at
-        : effYmd || s.created_at;
+      unified.push({
+        id: `fc-add-${row.id}-${seq}`,
+        credit_id: row.id,
+        source_type: 'sale',
+        date: txYmd,
+        member_id: row.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        member_satker: row.member_satker ?? null,
+        member_nomor_referensi: row.member_nomor_referensi ?? null,
+        member_tanggal_lahir: row.member_tanggal_lahir ?? null,
+        reference_no: refNo,
+        debit: add.amount,
+        credit: 0,
+        status: serialized.status === 'PAID' ? 'PAID' : 'UNPAID',
+        notes: add.notes || 'Belanja Kasir POS (Bon Toko)',
+        payment_method: 'store_credit',
+        cashier_name: 'Kasir Toko / Petugas',
+        created_at: row.created_at || txYmd,
+        is_pos_sale: true,
+        parent_invoice_no: refNo,
+        transaction_date: txYmd,
+        period_year: Number.isInteger(py) ? py : null,
+        period_month: Number.isInteger(pm) ? pm : null,
+        due_date: add.due_date || serialized.due_date,
+        is_overdue: serialized.is_overdue,
+        remaining_balance: serialized.remaining_balance,
+        addition_count: serialized.addition_count,
+        installment_count: serialized.installment_count,
+      });
+    });
 
-    const status: 'PAID' | 'PARTIAL' | 'UNPAID' =
-      directPaid >= debitAmt ? 'PAID' : directPaid > 0 ? 'PARTIAL' : 'UNPAID';
+    serialized.installments.forEach((inst: FlexibleCreditInstallmentEntry) => {
+      const refNo =
+        inst.ref || `ANG-${row.id.slice(0, 8)}-${inst.installment_number}`;
+      const txYmd = extractYmd(inst.date) || serialized.last_addition_date;
+      const [pyStr, pmStr] = txYmd.split('-');
+      const py = Number(pyStr);
+      const pm = Number(pmStr);
+      const method = inst.method || 'potong_gaji';
 
-    unified.push({
-      id: `sale-${s.id}`,
-      source_type: 'sale',
-      date: displayDate,
-      member_id: s.member_id || '',
-      member_name: s.member_nama || 'Anggota Toko',
-      member_nrp: s.member_nrp || '-',
-      member_satker: s.member_satker ?? null,
-      member_nomor_referensi: s.member_nomor_referensi ?? null,
-      member_tanggal_lahir: s.member_tanggal_lahir ?? null,
-      reference_no: invNo,
-      sale_id: s.id,
-      debit: debitAmt,
-      credit: 0,
-      status,
-      notes: 'Belanja Kasir POS (Bon Toko)',
-      payment_method: s.payment_scheme || 'store_credit',
-      cashier_name: s.cashier_name || 'Kasir Toko / Petugas',
-      created_at: s.created_at || displayDate,
-      is_pos_sale: true,
-      parent_invoice_no: invNo,
-      transaction_date: effYmd || null,
-      period_year: s.period_year ?? null,
-      period_month: s.period_month ?? null,
+      unified.push({
+        id: `fc-inst-${row.id}-${inst.installment_number}`,
+        credit_id: row.id,
+        source_type: 'payment',
+        date: txYmd,
+        member_id: row.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        member_satker: row.member_satker ?? null,
+        member_nomor_referensi: row.member_nomor_referensi ?? null,
+        member_tanggal_lahir: row.member_tanggal_lahir ?? null,
+        reference_no: refNo,
+        debit: 0,
+        credit: inst.amount,
+        status: 'PAID',
+        notes:
+          inst.notes ||
+          `Angsuran ke-${inst.installment_number} Bon Toko (${method})`,
+        payment_method: method,
+        cashier_name: 'Kasir Toko / Petugas',
+        created_at: row.updated_at || txYmd,
+        is_pos_sale: false,
+        period_number: inst.installment_number,
+        installment_number: inst.installment_number,
+        transaction_date: txYmd,
+        period_year: Number.isInteger(py) ? py : null,
+        period_month: Number.isInteger(pm) ? pm : null,
+        due_date: serialized.due_date,
+        is_overdue: serialized.is_overdue,
+        remaining_balance: serialized.remaining_balance,
+        addition_count: serialized.addition_count,
+        installment_count: serialized.installment_count,
+      });
     });
   }
-
-  for (const p of rawPayments) {
-    const creditAmt = Math.max(0, Number(p.amount ?? 0));
-    const resolvedMemberId = p.member_id || p.sale_member_id || '';
-    const refNo = p.receipt_number || `BYR-${p.id.slice(0, 8)}`;
-    const effYmd = resolveEffectiveYmd(p);
-    const createdYmd = extractYmd(p.created_at);
-    const displayDate =
-      effYmd && createdYmd && effYmd === createdYmd && p.created_at
-        ? p.created_at
-        : effYmd || p.created_at;
-    const parentInvoiceNo =
-      (p.sale_id && saleNumberMap.get(p.sale_id)) ||
-      p.sale_number ||
-      extractParentInvoiceFromNotes(p.notes);
-    const periodNo = extractPeriodNumber(refNo, p.notes);
-
-    unified.push({
-      id: `pay-${p.id}`,
-      source_type: 'payment',
-      date: displayDate,
-      member_id: resolvedMemberId,
-      member_name: p.member_nama || 'Anggota Toko',
-      member_nrp: p.member_nrp || '-',
-      member_satker: p.member_satker ?? null,
-      member_nomor_referensi: p.member_nomor_referensi ?? null,
-      member_tanggal_lahir: p.member_tanggal_lahir ?? null,
-      reference_no: refNo,
-      sale_id: p.sale_id ?? undefined,
-      debit: 0,
-      credit: creditAmt,
-      status: 'PAID',
-      notes: p.notes || `Pelunasan Bon Toko (${p.payment_method || 'potong_gaji'})`,
-      payment_method: p.payment_method || 'potong_gaji',
-      cashier_name: p.cashier_name || 'Kasir Toko / Petugas',
-      created_at: p.created_at || displayDate,
-      is_pos_sale: false,
-      parent_invoice_no: parentInvoiceNo,
-      period_number: periodNo,
-      transaction_date: effYmd || null,
-      period_year: p.period_year ?? null,
-      period_month: p.period_month ?? null,
-    });
-  }
-
-  const getSortTs = (tx: UnifiedEntry): number => {
-    const rawTs = new Date(tx.date).getTime();
-    const safeTs = Number.isNaN(rawTs) ? 0 : rawTs;
-    if (tx.source_type === 'payment' && tx.sale_id && saleTimeMap.has(tx.sale_id)) {
-      const parentTs = saleTimeMap.get(tx.sale_id)!;
-      if (safeTs < parentTs) {
-        return parentTs + (tx.period_number || 1);
-      }
-    }
-    return safeTs;
-  };
 
   unified.sort((a, b) => {
-    const diff = getSortTs(a) - getSortTs(b);
-    if (diff !== 0) return diff;
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
     if (a.source_type !== b.source_type) {
       return a.source_type === 'sale' ? -1 : 1;
     }
     if (
       a.source_type === 'payment' &&
       b.source_type === 'payment' &&
-      a.member_id === b.member_id &&
+      a.credit_id === b.credit_id &&
       a.period_number !== undefined &&
       b.period_number !== undefined &&
       a.period_number !== b.period_number
@@ -627,7 +436,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   });
 
   const memberDebtMap = new Map<string, number>();
-  const ledger: Array<UnifiedEntry & { running_debt: number }> = [];
+  const ledger: Array<UnifiedBonLedgerEntry & { running_debt: number }> = [];
   let totalCreditSales = 0;
   let totalPaid = 0;
 
@@ -676,37 +485,6 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     if (debt > 0) activeDebtorCount++;
   }
 
-  const schedulesByPlan = new Map<string, typeof rawSchedules>();
-  for (const sc of rawSchedules) {
-    const list = schedulesByPlan.get(sc.plan_id) || [];
-    list.push(sc);
-    schedulesByPlan.set(sc.plan_id, list);
-  }
-
-  const plans = rawPlans.map((p) => ({
-    id: p.id,
-    member_id: p.member_id,
-    latest_sale_id: p.latest_sale_id,
-    previous_unpaid_balance: Number(p.previous_unpaid_balance ?? 0),
-    new_credit_amount: Number(p.new_credit_amount ?? 0),
-    total_consolidated_debt: Number(p.total_consolidated_debt ?? 0),
-    tenor_months: Number(p.tenor_months ?? 1),
-    monthly_installment: Number(p.monthly_installment ?? 0),
-    status: p.status,
-    created_by: p.created_by,
-    created_at: p.created_at,
-    updated_at: p.updated_at,
-    anggota: {
-      id: p.member_id,
-      nomor_referensi: p.member_nomor_referensi ?? null,
-      nama: p.member_nama || 'Anggota',
-      nrp: p.member_nrp || '-',
-      satker: p.member_satker ?? null,
-      tanggal_lahir: p.member_tanggal_lahir ?? null,
-    },
-    schedules: schedulesByPlan.get(p.id) || [],
-  }));
-
   const summary = {
     totalCreditSales,
     totalPaid,
@@ -720,7 +498,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       summary,
       ledger,
       plans,
-      schedules: rawSchedules,
+      schedules: [],
       totalItems: ledger.length,
     },
     200

@@ -1,4 +1,9 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import {
+  applyFlexibleCreditInstallment,
+  normalizeFlexibleCreditType,
+  parseFlexibleCreditInstallmentsJson,
+  type FlexibleCreditEngineState,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -8,7 +13,19 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
+import {
+  buildBumpFlexibleCreditsSyncStmt,
+  buildInsertUnitFlexibleCreditCashFlowStmt,
+  buildUpdateFlexibleCreditEngineStmt,
+  findActiveFlexibleCredit,
+  findFlexibleCreditById,
+  hydrateFlexibleCreditFromRow,
+  prepareUpsertFlexibleCreditBatchCashFlowStmt,
+  serializeFlexibleCreditResponse,
+  type FlexibleCreditD1Row,
+} from '../../lib/flexibleCreditEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
+import { handleFlexibleCreditInstallmentPost } from '../flexible-credits/installments';
 
 interface MemberMini {
   id: string;
@@ -16,37 +33,12 @@ interface MemberMini {
   nama: string;
 }
 
-interface PlanMini {
-  id: string;
-  member_id: string;
-  latest_sale_id: string | null;
-  status: 'active' | 'superseded' | 'paid_off';
-}
-
-interface ScheduleMini {
-  id: string;
-  plan_id: string;
-  member_id: string;
-  period_number: number;
-  due_year: number;
-  due_month: number;
-  due_date: string;
-  period_year: number | null;
-  period_month: number | null;
-  target_amount: number;
-  paid_amount: number;
-  status: 'unpaid' | 'partial' | 'paid';
-  notes: string | null;
-}
-
-interface CreditSaleMini {
-  id: string;
-  sale_number: string | null;
-  member_id: string | null;
-  paid_credit: number;
-  transaction_date: string | null;
-  created_at: string;
-}
+const SHU_COMPENSATION_METHODS: ReadonlySet<string> = new Set([
+  'KOMPENSASI_SHU',
+  'KOMPENSASI_SHU_RAT',
+  'KOMPENSASI_POTONG_SHU',
+  'POTONG_SHU',
+]);
 
 function isValidYmd(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -81,9 +73,16 @@ function parseOptionalInt(value: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function isShuCompensationMethod(method: string): boolean {
+  const normalized = method.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  return SHU_COMPENSATION_METHODS.has(normalized);
+}
+
 function formatMethodLabel(method: string): string {
   const norm = method.trim().toUpperCase().replace(/[\s-]+/g, '_');
-  if (norm === 'KOMPENSASI_POTONG_SHU' || norm === 'POTONG_SHU') return 'Kompensasi Potong SHU';
+  if (norm === 'KOMPENSASI_POTONG_SHU' || norm === 'POTONG_SHU' || norm === 'KOMPENSASI_SHU') {
+    return 'Kompensasi Potong SHU';
+  }
   if (norm === 'PAYROLL_DEDUCTION' || norm === 'POTONG_GAJI') return 'Potong Gaji';
   if (norm === 'TRANSFER' || norm === 'TRANSFER_BANK') return 'Transfer Bank';
   if (norm === 'TUNAI' || norm === 'CASH' || norm === 'TUNAI_KASIR') return 'Tunai Kasir';
@@ -120,7 +119,7 @@ function formatCashFlowDescription(params: {
   return `Pelunasan Bon Toko (${methodLabel}${receiptTag})${memberSegment} | Piutang -Rp ${fmtPaid}${remSegment}`;
 }
 
-class CompactReceiptSequence {
+class CompactBonReceiptSequence {
   private prefixMax = new Map<string, number>();
 
   async next(db: D1Database, dateYmd: string): Promise<string> {
@@ -130,18 +129,26 @@ class CompactReceiptSequence {
     let maxSeq = this.prefixMax.get(prefix);
     if (maxSeq === undefined) {
       const res = await db
-        .prepare('SELECT receipt_number FROM store_credit_payments WHERE receipt_number LIKE ?')
-        .bind(`${prefix}%`)
-        .all<{ receipt_number: string | null }>();
+        .prepare(
+          `SELECT installments_json
+           FROM flexible_credits
+           WHERE credit_type = 'BON_TOKO'
+             AND installments_json LIKE ?`
+        )
+        .bind(`%${prefix}%`)
+        .all<{ installments_json: string | null }>();
 
       maxSeq = 0;
       for (const row of res.results ?? []) {
-        const clean = String(row.receipt_number || '').trim().toUpperCase();
-        if (clean.startsWith(prefix)) {
-          const tail = clean.slice(prefix.length);
-          if (/^\d+$/.test(tail)) {
-            const num = Number.parseInt(tail, 10);
-            if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+        const entries = parseFlexibleCreditInstallmentsJson(row.installments_json);
+        for (const inst of entries) {
+          const clean = String(inst.ref || '').trim().toUpperCase();
+          if (clean.startsWith(prefix)) {
+            const tail = clean.slice(prefix.length);
+            if (/^\d+$/.test(tail)) {
+              const num = Number.parseInt(tail, 10);
+              if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+            }
           }
         }
       }
@@ -153,72 +160,178 @@ class CompactReceiptSequence {
   }
 }
 
-async function computeMemberCurrentDebt(db: D1Database, memberId: string): Promise<number> {
-  const [salesRow, payRow] = await Promise.all([
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(paid_credit), 0) AS total_credit
-         FROM sales
-         WHERE member_id = ?
-           AND paid_credit > 0
-           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')`
-      )
-      .bind(memberId)
-      .first<{ total_credit: number }>(),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(scp.amount), 0) AS total_paid
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id
-         WHERE scp.member_id = ? OR s.member_id = ?`
-      )
-      .bind(memberId, memberId)
-      .first<{ total_paid: number }>(),
-  ]);
-
-  return Math.max(0, Number(salesRow?.total_credit ?? 0) - Number(payRow?.total_paid ?? 0));
-}
-
-async function getMemberOpenCreditSales(
+async function fetchMembersForBatch(
   db: D1Database,
-  memberId: string
-): Promise<Array<{ id: string; sale_number: string | null; remaining: number }>> {
-  const [salesRes, payRes] = await Promise.all([
-    db
-      .prepare(
-        `SELECT id, sale_number, member_id, paid_credit, transaction_date, created_at
-         FROM sales
-         WHERE member_id = ?
-           AND paid_credit > 0
-           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')
-         ORDER BY transaction_date ASC, created_at ASC`
-      )
-      .bind(memberId)
-      .all<CreditSaleMini>(),
-    db
-      .prepare(
-        `SELECT scp.sale_id, COALESCE(SUM(scp.amount), 0) AS paid_sum
-         FROM store_credit_payments scp
-         JOIN sales s ON s.id = scp.sale_id
-         WHERE s.member_id = ?
-         GROUP BY scp.sale_id`
-      )
-      .bind(memberId)
-      .all<{ sale_id: string; paid_sum: number }>(),
-  ]);
+  memberIds: string[],
+  nrps: string[]
+): Promise<{
+  byId: Map<string, MemberMini>;
+  byNrp: Map<string, MemberMini>;
+}> {
+  const byId = new Map<string, MemberMini>();
+  const byNrp = new Map<string, MemberMini>();
+  const CHUNK = 40;
 
-  const paidBySale = new Map<string, number>();
-  for (const row of payRes.results ?? []) {
-    if (row.sale_id) paidBySale.set(row.sale_id, Number(row.paid_sum ?? 0));
+  const uniqueIds = Array.from(new Set(memberIds.map((id) => id.trim()).filter(Boolean)));
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(`SELECT id, nrp, nama FROM anggota WHERE id IN (${placeholders})`)
+      .bind(...slice)
+      .all<MemberMini>();
+    for (const m of res.results ?? []) {
+      byId.set(m.id, m);
+      if (m.nrp) byNrp.set(m.nrp.trim().toUpperCase(), m);
+    }
   }
 
-  return (salesRes.results ?? []).map((s) => ({
-    id: s.id,
-    sale_number: s.sale_number,
-    remaining: Math.max(0, Number(s.paid_credit ?? 0) - (paidBySale.get(s.id) || 0)),
-  }));
+  const uniqueNrps = Array.from(
+    new Set(
+      nrps
+        .map((n) => n.trim().toUpperCase())
+        .filter((n) => n.length > 0 && !byNrp.has(n))
+    )
+  );
+  for (let i = 0; i < uniqueNrps.length; i += CHUNK) {
+    const slice = uniqueNrps.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(`SELECT id, nrp, nama FROM anggota WHERE UPPER(TRIM(nrp)) IN (${placeholders})`)
+      .bind(...slice)
+      .all<MemberMini>();
+    for (const m of res.results ?? []) {
+      byId.set(m.id, m);
+      if (m.nrp) byNrp.set(m.nrp.trim().toUpperCase(), m);
+    }
+  }
+
+  return { byId, byNrp };
 }
 
+async function fetchActiveBonTokoByMemberIds(
+  db: D1Database,
+  memberIds: string[]
+): Promise<Map<string, FlexibleCreditD1Row>> {
+  const result = new Map<string, FlexibleCreditD1Row>();
+  const uniqueIds = Array.from(new Set(memberIds.map((id) => id.trim()).filter(Boolean)));
+  const CHUNK = 40;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT fc.*,
+                a.nrp AS member_nrp,
+                a.nama AS member_nama,
+                a.satker AS member_satker,
+                a.tanggal_lahir AS member_tanggal_lahir
+         FROM flexible_credits fc
+         LEFT JOIN anggota a ON a.id = fc.member_id
+         WHERE fc.member_id IN (${placeholders})
+           AND fc.credit_type = 'BON_TOKO'
+           AND fc.status = 'ACTIVE'`
+      )
+      .bind(...slice)
+      .all<FlexibleCreditD1Row>();
+    for (const row of res.results ?? []) {
+      result.set(row.member_id, row);
+    }
+  }
+  return result;
+}
+
+async function resolveBonCreditForCancel(
+  db: D1Database,
+  body: Record<string, unknown>
+): Promise<{ creditId: string; error?: Response }> {
+  const explicitId = String(
+    body.credit_id ??
+      body.flexible_credit_id ??
+      body.creditId ??
+      body.flexibleCreditId ??
+      ''
+  ).trim();
+  if (explicitId) {
+    const row = await findFlexibleCreditById(db, explicitId);
+    if (!row) {
+      return {
+        creditId: '',
+        error: jsonResponse({ error: 'Siklus Bon Toko tidak ditemukan.' }, 404),
+      };
+    }
+    if (normalizeFlexibleCreditType(row.credit_type) !== 'BON_TOKO') {
+      return {
+        creditId: '',
+        error: jsonResponse(
+          { error: 'Endpoint ini hanya mendukung pembatalan angsuran BON_TOKO.' },
+          400
+        ),
+      };
+    }
+    return { creditId: row.id };
+  }
+
+  const memberId = String(body.member_id ?? body.memberId ?? '').trim();
+  if (!memberId) {
+    return {
+      creditId: '',
+      error: jsonResponse(
+        { error: 'credit_id atau member_id wajib diisi untuk pembatalan angsuran.' },
+        400
+      ),
+    };
+  }
+
+  const refCandidate = String(
+    body.ref ?? body.receipt_number ?? body.receiptNumber ?? ''
+  ).trim();
+  const candidatesRes = await db
+    .prepare(
+      `SELECT id, credit_type, status, installments_json, updated_at
+       FROM flexible_credits
+       WHERE member_id = ? AND credit_type = 'BON_TOKO'
+       ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END,
+                updated_at DESC,
+                created_at DESC`
+    )
+    .bind(memberId)
+    .all<{
+      id: string;
+      credit_type: string;
+      status: string;
+      installments_json: string | null;
+      updated_at: string | null;
+    }>();
+
+  const rows = candidatesRes.results ?? [];
+  if (rows.length === 0) {
+    return {
+      creditId: '',
+      error: jsonResponse({ error: 'Siklus Bon Toko anggota tidak ditemukan.' }, 404),
+    };
+  }
+
+  if (refCandidate) {
+    const matched = rows.find((r) =>
+      parseFlexibleCreditInstallmentsJson(r.installments_json).some(
+        (inst) =>
+          typeof inst.ref === 'string' &&
+          inst.ref.trim().toLowerCase() === refCandidate.toLowerCase()
+      )
+    );
+    if (matched) {
+      return { creditId: matched.id };
+    }
+  }
+
+  return { creditId: rows[0]!.id };
+}
+
+/**
+ * Compatibility POST endpoint untuk pembayaran / batch potong gaji / pembatalan angsuran Bon Toko
+ * di atas Mesin 3 (`flexible_credits` `credit_type = 'BON_TOKO'`).
+ */
 export const onRequestPost: AppPagesFunction = async (context) => {
   const { request, env, data } = context;
   if (!data.user) {
@@ -243,326 +356,103 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       ? 'pay_schedule'
       : 'settle';
 
-  const receiptSeq = new CompactReceiptSequence();
+  // ============================================================================
+  // ACTION 0: CANCEL INSTALLMENT (Delegasi ke Mesin 3 + guard 409)
+  // ============================================================================
+  if (rawAction === 'cancel_installment') {
+    const resolved = await resolveBonCreditForCancel(env.DB, body);
+    if (resolved.error) return resolved.error;
+
+    const forwardedBody: Record<string, unknown> = {
+      ...body,
+      action: 'cancel_installment',
+      credit_id: resolved.creditId,
+    };
+    const forwardedRequest = new Request(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: JSON.stringify(forwardedBody),
+    }) as unknown as typeof request;
+    return handleFlexibleCreditInstallmentPost({
+      ...context,
+      request: forwardedRequest,
+    });
+  }
+
+  const receiptSeq = new CompactBonReceiptSequence();
   const nowIso = new Date().toISOString();
 
   // ============================================================================
-  // ACTION 1: PAY SCHEDULE (Per-Installment / Period)
+  // ACTION 1 & 2: PAY_SCHEDULE / SETTLE / SETTLE_FULL (Angsuran ke-n BON_TOKO)
   // ============================================================================
-  if (rawAction === 'pay_schedule') {
-    const scheduleIdParam = String(body.schedule_id ?? body.scheduleId ?? '').trim();
+  if (
+    rawAction === 'pay_schedule' ||
+    rawAction === 'settle' ||
+    rawAction === 'settle_full'
+  ) {
+    const creditIdParam = String(
+      body.credit_id ??
+        body.flexible_credit_id ??
+        body.creditId ??
+        body.flexibleCreditId ??
+        ''
+    ).trim();
     const memberIdParam = String(body.member_id ?? body.memberId ?? '').trim();
-    const reqPeriodYear = parseOptionalInt(body.period_year ?? body.periodYear);
-    const reqPeriodMonth = parseOptionalInt(body.period_month ?? body.periodMonth);
+    const scheduleIdParam = String(body.schedule_id ?? body.scheduleId ?? '').trim();
 
-    let schedule: ScheduleMini | null = null;
-    if (scheduleIdParam) {
-      schedule = await env.DB.prepare(
-        'SELECT * FROM store_credit_schedules WHERE id = ? LIMIT 1'
-      )
-        .bind(scheduleIdParam)
-        .first<ScheduleMini>();
-    } else if (memberIdParam && isValidPeriod(reqPeriodYear, reqPeriodMonth)) {
-      schedule = await env.DB.prepare(
-        `SELECT sc.*
-         FROM store_credit_schedules sc
-         JOIN store_credit_installment_plans p ON p.id = sc.plan_id
-         WHERE sc.member_id = ?
-           AND p.status = 'active'
-           AND sc.due_year = ?
-           AND sc.due_month = ?
-         ORDER BY sc.period_number ASC
-         LIMIT 1`
-      )
-        .bind(memberIdParam, reqPeriodYear, reqPeriodMonth)
-        .first<ScheduleMini>();
+    let targetRow: FlexibleCreditD1Row | null = null;
+    if (creditIdParam) {
+      targetRow = await findFlexibleCreditById(env.DB, creditIdParam);
+    } else if (memberIdParam) {
+      targetRow = await findActiveFlexibleCredit(env.DB, memberIdParam, 'BON_TOKO');
+    } else if (scheduleIdParam) {
+      targetRow = await findFlexibleCreditById(env.DB, scheduleIdParam);
     } else {
       return jsonResponse(
-        { error: 'schedule_id atau (member_id + period_year + period_month) wajib diisi.' },
+        { error: 'member_id atau credit_id wajib diisi.' },
         400
       );
     }
 
-    if (!schedule) {
-      return jsonResponse({ error: 'Jadwal angsuran bon toko tidak ditemukan.' }, 404);
-    }
-
-    const amount = toIntRupiah(body.amount, 0);
-    if (amount <= 0) {
-      return jsonResponse({ error: 'Nominal pembayaran harus lebih dari Rp 0.' }, 400);
-    }
-
-    const [plan, member, siblingRes, currentDebtBefore] = await Promise.all([
-      env.DB.prepare(
-        'SELECT id, member_id, latest_sale_id, status FROM store_credit_installment_plans WHERE id = ? LIMIT 1'
-      )
-        .bind(schedule.plan_id)
-        .first<PlanMini>(),
-      env.DB.prepare('SELECT id, nrp, nama FROM anggota WHERE id = ? LIMIT 1')
-        .bind(schedule.member_id)
-        .first<MemberMini>(),
-      env.DB.prepare(
-        'SELECT id, status FROM store_credit_schedules WHERE plan_id = ?'
-      )
-        .bind(schedule.plan_id)
-        .all<{ id: string; status: string }>(),
-      computeMemberCurrentDebt(env.DB, schedule.member_id),
-    ]);
-
-    if (!plan) {
-      return jsonResponse({ error: 'Rencana angsuran bon toko induk tidak ditemukan.' }, 404);
-    }
-
-    const periodYear =
-      reqPeriodYear ?? schedule.period_year ?? schedule.due_year ?? null;
-    const periodMonth =
-      reqPeriodMonth ?? schedule.period_month ?? schedule.due_month ?? null;
-    const hasPeriod = isValidPeriod(periodYear, periodMonth);
-
-    const effectiveTxDate = hasPeriod
-      ? getEffectivePeriodDateIso(periodYear!, periodMonth!)
-      : isValidYmd(body.transaction_date)
-      ? String(body.transaction_date).trim()
-      : getTodayJakartaIso();
-
-    const [effYear, effMonth] = effectiveTxDate.split('-').map(Number);
-    const finalPeriodYear = hasPeriod ? periodYear! : effYear;
-    const finalPeriodMonth = hasPeriod ? periodMonth! : effMonth;
-
-    const paymentMethod =
-      typeof body.payment_method === 'string' && body.payment_method.trim()
-        ? body.payment_method.trim()
-        : typeof body.paymentMethod === 'string' && body.paymentMethod.trim()
-        ? body.paymentMethod.trim()
-        : 'potong_gaji';
-
-    const rawReceipt = String(body.receipt_number ?? body.receiptNo ?? '').trim();
-    const receiptNumber = rawReceipt || (await receiptSeq.next(env.DB, effectiveTxDate));
-
-    const currentPaid = Math.max(0, Number(schedule.paid_amount ?? 0));
-    const targetAmount = Math.max(0, Number(schedule.target_amount ?? 0));
-    const newPaid = currentPaid + amount;
-    const newScheduleStatus: 'paid' | 'partial' =
-      newPaid >= targetAmount ? 'paid' : 'partial';
-
-    const siblings = siblingRes.results ?? [];
-    const allSiblingsPaid =
-      siblings.length > 0 &&
-      siblings.every((s) =>
-        s.id === schedule!.id ? newScheduleStatus === 'paid' : s.status === 'paid'
+    if (!targetRow) {
+      return jsonResponse(
+        { error: 'Siklus Bon Toko aktif untuk anggota ini tidak ditemukan.' },
+        404
       );
-
-    let linkedSaleId = plan.latest_sale_id;
-    let parentInvoiceNo: string | null = null;
-    if (linkedSaleId) {
-      const sRow = await env.DB.prepare('SELECT sale_number FROM sales WHERE id = ? LIMIT 1')
-        .bind(linkedSaleId)
-        .first<{ sale_number: string | null }>();
-      parentInvoiceNo = sRow?.sale_number ?? null;
-    } else {
-      const openSales = await getMemberOpenCreditSales(env.DB, plan.member_id);
-      const firstOpen = openSales.find((s) => s.remaining > 0) || openSales[0];
-      if (firstOpen) {
-        linkedSaleId = firstOpen.id;
-        parentInvoiceNo = firstOpen.sale_number;
-      }
     }
-
-    const baseNote =
-      typeof body.notes === 'string' && body.notes.trim()
-        ? /periode/i.test(body.notes.trim())
-          ? body.notes.trim()
-          : `Angsuran Bon Periode Ke-${schedule.period_number} - ${body.notes.trim()}`
-        : `Angsuran Bon Periode Ke-${schedule.period_number}`;
-    const noteWithRef =
-      parentInvoiceNo && !/\bRef:\s*[A-Za-z0-9_-]+/i.test(baseNote)
-        ? `${baseNote} | Ref: ${parentInvoiceNo}`
-        : baseNote;
-    const formattedPaymentNotes = `[${formatMethodLabel(paymentMethod)}] ${noteWithRef}`.trim();
-
-    const paymentId = crypto.randomUUID();
-    const cashFlowId = crypto.randomUUID();
-    const remainingDebtAfter = Math.max(0, currentDebtBefore - amount);
-    const cfDesc = formatCashFlowDescription({
-      paymentMethod,
-      receiptNumber,
-      memberNrp: member?.nrp ?? null,
-      memberName: member?.nama ?? null,
-      paidAmount: amount,
-      remainingDebt: remainingDebtAfter,
-    });
-
-    const statements: D1PreparedStatement[] = [
-      env.DB.prepare(
-        `UPDATE store_credit_schedules
-         SET paid_amount = ?,
-             status = ?,
-             paid_at = ?,
-             receipt_number = ?,
-             notes = ?,
-             transaction_date = ?,
-             period_year = ?,
-             period_month = ?
-         WHERE id = ?`
-      ).bind(
-        newPaid,
-        newScheduleStatus,
-        nowIso,
-        receiptNumber,
-        typeof body.notes === 'string' && body.notes.trim()
-          ? body.notes.trim()
-          : schedule.notes,
-        effectiveTxDate,
-        finalPeriodYear,
-        finalPeriodMonth,
-        schedule.id
-      ),
-      env.DB.prepare(
-        `INSERT INTO store_credit_payments (
-           id, sale_id, member_id, amount, payment_date, transaction_date,
-           period_year, period_month, payment_method, receipt_number, notes,
-           created_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        paymentId,
-        linkedSaleId,
-        plan.member_id,
-        amount,
-        effectiveTxDate,
-        effectiveTxDate,
-        finalPeriodYear,
-        finalPeriodMonth,
-        paymentMethod,
-        receiptNumber,
-        formattedPaymentNotes,
-        data.user.id,
-        nowIso
-      ),
-      env.DB.prepare(
-        `INSERT INTO cash_flow (
-           id, direction, amount, category, reference_id, description,
-           transaction_date, created_by, created_at
-         ) VALUES (?, 'in', ?, 'Pelunasan Bon Toko', ?, ?, ?, ?, ?)`
-      ).bind(
-        cashFlowId,
-        amount,
-        paymentId,
-        cfDesc,
-        effectiveTxDate,
-        data.user.id,
-        nowIso
-      ),
-    ];
-
-    if (allSiblingsPaid) {
-      statements.push(
-        env.DB.prepare(
-          `UPDATE store_credit_installment_plans
-           SET status = 'paid_off', updated_at = ?
-           WHERE id = ?`
-        ).bind(nowIso, plan.id)
+    if (normalizeFlexibleCreditType(targetRow.credit_type) !== 'BON_TOKO') {
+      return jsonResponse(
+        { error: 'Siklus piutang yang dipilih bukan berjenis BON_TOKO.' },
+        400
       );
     }
 
-    const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveTxDate, nowIso);
-    if (dirtyStmt) {
-      statements.push(dirtyStmt);
+    const prevState = hydrateFlexibleCreditFromRow(targetRow);
+    if (prevState.status !== 'ACTIVE' || prevState.remaining_balance <= 0) {
+      return jsonResponse(
+        { error: 'Siklus Bon Toko ini sudah lunas (PAID).' },
+        409
+      );
     }
 
-    await env.DB.batch(statements);
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'store_credit_payments',
-      recordId: paymentId,
-      action: 'PAY_STORE_CREDIT_SCHEDULE',
-      newData: {
-        schedule_id: schedule.id,
-        plan_id: plan.id,
-        member_id: plan.member_id,
-        amount,
-        receipt_number: receiptNumber,
-        transaction_date: effectiveTxDate,
-        period_year: finalPeriodYear,
-        period_month: finalPeriodMonth,
-        plan_paid_off: allSiblingsPaid,
-      },
-      notes: `Pelunasan jadwal bon toko Periode ${schedule.period_number} (${receiptNumber}): Rp ${amount.toLocaleString('id-ID')}`,
-    });
-
-    return jsonResponse(
-      {
-        success: true,
-        payment: {
-          id: paymentId,
-          sale_id: linkedSaleId,
-          member_id: plan.member_id,
-          amount,
-          transaction_date: effectiveTxDate,
-          period_year: finalPeriodYear,
-          period_month: finalPeriodMonth,
-          payment_method: paymentMethod,
-          receipt_number: receiptNumber,
-        },
-        paymentId,
-        scheduleId: schedule.id,
-        planPaidOff: allSiblingsPaid,
-        effectiveTransactionDate: effectiveTxDate,
-        cashFlowId,
-      },
-      201
-    );
-  }
-
-  // ============================================================================
-  // ACTION 2: SETTLE / SETTLE_FULL (FIFO Schedule & Sale Allocation)
-  // ============================================================================
-  if (rawAction === 'settle_full' || rawAction === 'settle') {
-    const memberId = String(body.member_id ?? body.memberId ?? '').trim();
-    if (!memberId) {
-      return jsonResponse({ error: 'member_id wajib diisi.' }, 400);
-    }
-
-    const member = await env.DB.prepare(
-      'SELECT id, nrp, nama FROM anggota WHERE id = ? LIMIT 1'
-    )
-      .bind(memberId)
-      .first<MemberMini>();
-    if (!member) {
-      return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
-    }
-
-    const [openSales, unpaidSchedRes, currentDebtBefore] = await Promise.all([
-      getMemberOpenCreditSales(env.DB, memberId),
-      env.DB.prepare(
-        `SELECT sc.*
-         FROM store_credit_schedules sc
-         JOIN store_credit_installment_plans p ON p.id = sc.plan_id
-         WHERE sc.member_id = ?
-           AND p.status = 'active'
-           AND sc.status IN ('unpaid', 'partial')
-         ORDER BY sc.due_year ASC, sc.due_month ASC, sc.period_number ASC`
-      )
-        .bind(memberId)
-        .all<ScheduleMini>(),
-      computeMemberCurrentDebt(env.DB, memberId),
-    ]);
-
-    const unpaidSchedules = unpaidSchedRes.results ?? [];
-    const scheduleDebt = unpaidSchedules.reduce(
-      (sum, sc) => sum + Math.max(0, Number(sc.target_amount) - Number(sc.paid_amount)),
-      0
-    );
-
-    let amount = toIntRupiah(body.amount, 0);
-    if (rawAction === 'settle_full' && amount <= 0) {
-      amount = Math.max(currentDebtBefore, scheduleDebt);
+    let amount = toIntRupiah(body.amount ?? body.nominal, 0);
+    if (
+      (rawAction === 'settle_full' || body.settle_full === true || body.settleFull === true) &&
+      amount <= 0
+    ) {
+      amount = prevState.remaining_balance;
     }
     if (amount <= 0) {
       return jsonResponse(
-        { error: 'Nominal pelunasan harus lebih dari Rp 0 (atau tidak ada sisa bon aktif).' },
+        { error: 'Nominal pembayaran harus lebih dari Rp 0.' },
+        400
+      );
+    }
+    if (amount > prevState.remaining_balance) {
+      return jsonResponse(
+        {
+          error: `Nominal pembayaran (${amount}) melebihi sisa Bon Toko (${prevState.remaining_balance}).`,
+        },
         400
       );
     }
@@ -570,13 +460,18 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const reqPeriodYear = parseOptionalInt(body.period_year ?? body.periodYear);
     const reqPeriodMonth = parseOptionalInt(body.period_month ?? body.periodMonth);
     const hasPeriod = isValidPeriod(reqPeriodYear, reqPeriodMonth);
+    const rawTxDate =
+      body.transaction_date ??
+      body.transactionDate ??
+      body.payment_date ??
+      body.paymentDate;
 
     const effectiveTxDate = hasPeriod
-      ? isValidYmd(body.transaction_date)
-        ? String(body.transaction_date).trim()
+      ? isValidYmd(rawTxDate)
+        ? String(rawTxDate).trim()
         : getEffectivePeriodDateIso(reqPeriodYear!, reqPeriodMonth!)
-      : isValidYmd(body.transaction_date)
-      ? String(body.transaction_date).trim()
+      : isValidYmd(rawTxDate)
+      ? String(rawTxDate).trim()
       : getTodayJakartaIso();
 
     const [effYear, effMonth] = effectiveTxDate.split('-').map(Number);
@@ -588,267 +483,147 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         ? body.payment_method.trim()
         : typeof body.paymentMethod === 'string' && body.paymentMethod.trim()
         ? body.paymentMethod.trim()
+        : typeof body.method === 'string' && body.method.trim()
+        ? body.method.trim()
         : 'potong_gaji';
 
-    const baseReceipt = String(
-      body.receipt_number ?? body.referenceNo ?? body.receiptNo ?? ''
+    const recordCashFlow = !(
+      body.record_cash_flow === false ||
+      body.recordCashFlow === false ||
+      body.audit === true ||
+      body.audit_mode === true ||
+      body.auditMode === true
+    );
+    const shouldWriteCashFlow = recordCashFlow && !isShuCompensationMethod(paymentMethod);
+
+    const rawReceipt = String(
+      body.receipt_number ?? body.referenceNo ?? body.receiptNo ?? body.ref ?? ''
     ).trim();
-    const baseReceiptNo = baseReceipt || (await receiptSeq.next(env.DB, effectiveTxDate));
+    const receiptNumber =
+      rawReceipt || (await receiptSeq.next(env.DB, effectiveTxDate));
 
-    const statements: D1PreparedStatement[] = [];
+    const notes =
+      typeof body.notes === 'string' && body.notes.trim()
+        ? body.notes.trim()
+        : undefined;
 
-    // A. Allocate FIFO to active plan schedules
-    let schedRemaining = amount;
-    const touchedPlans = new Map<string, Set<string>>();
-
-    for (const sc of unpaidSchedules) {
-      if (schedRemaining <= 0) break;
-      const due = Math.max(0, Number(sc.target_amount) - Number(sc.paid_amount));
-      if (due <= 0) continue;
-
-      const payThis = Math.min(schedRemaining, due);
-      const nextPaid = Number(sc.paid_amount) + payThis;
-      const nextStatus: 'paid' | 'partial' =
-        nextPaid >= Number(sc.target_amount) ? 'paid' : 'partial';
-      schedRemaining -= payThis;
-
-      statements.push(
-        env.DB.prepare(
-          `UPDATE store_credit_schedules
-           SET paid_amount = ?,
-               status = ?,
-               paid_at = ?,
-               receipt_number = ?,
-               transaction_date = ?,
-               period_year = ?,
-               period_month = ?
-           WHERE id = ?`
-        ).bind(
-          nextPaid,
-          nextStatus,
-          nowIso,
-          baseReceiptNo,
-          effectiveTxDate,
-          finalPeriodYear,
-          finalPeriodMonth,
-          sc.id
-        )
-      );
-
-      if (nextStatus === 'paid') {
-        const set = touchedPlans.get(sc.plan_id) || new Set<string>();
-        set.add(sc.id);
-        touchedPlans.set(sc.plan_id, set);
-      }
-    }
-
-    // Check if any touched active plan now has all schedules paid
-    for (const [planId, newlyPaidIds] of touchedPlans.entries()) {
-      const allScheds = await env.DB.prepare(
-        'SELECT id, status FROM store_credit_schedules WHERE plan_id = ?'
-      )
-        .bind(planId)
-        .all<{ id: string; status: string }>();
-
-      const allPaid =
-        (allScheds.results ?? []).length > 0 &&
-        (allScheds.results ?? []).every(
-          (s) => s.status === 'paid' || newlyPaidIds.has(s.id)
-        );
-
-      if (allPaid) {
-        statements.push(
-          env.DB.prepare(
-            `UPDATE store_credit_installment_plans
-             SET status = 'paid_off', updated_at = ?
-             WHERE id = ?`
-          ).bind(nowIso, planId)
-        );
-      }
-    }
-
-    // B. Allocate payment records against open credit sales (or specific sale_id)
-    const targetSaleId =
-      typeof body.sale_id === 'string' && body.sale_id.trim()
-        ? body.sale_id.trim()
-        : typeof body.saleId === 'string' && body.saleId.trim()
-        ? body.saleId.trim()
-        : null;
-
-    const saleAllocations: Array<{
-      saleId: string | null;
-      saleNumber: string | null;
-      amount: number;
-    }> = [];
-
-    if (targetSaleId) {
-      const matched = openSales.find((s) => s.id === targetSaleId);
-      saleAllocations.push({
-        saleId: targetSaleId,
-        saleNumber: matched?.sale_number ?? null,
+    const { nextState, installmentNumber, isCycleClosed } =
+      applyFlexibleCreditInstallment(prevState, {
+        transactionDate: effectiveTxDate,
         amount,
-      });
-    } else {
-      const positiveOpen = openSales.filter((s) => s.remaining > 0);
-      if (positiveOpen.length > 0) {
-        let unallocated = amount;
-        for (let i = 0; i < positiveOpen.length; i++) {
-          if (unallocated <= 0) break;
-          const s = positiveOpen[i];
-          const isLast = i === positiveOpen.length - 1;
-          const payThis = isLast ? unallocated : Math.min(unallocated, s.remaining);
-          saleAllocations.push({
-            saleId: s.id,
-            saleNumber: s.sale_number,
-            amount: payThis,
-          });
-          unallocated -= payThis;
-        }
-      } else {
-        const fallbackSale = openSales[openSales.length - 1];
-        saleAllocations.push({
-          saleId: fallbackSale?.id ?? null,
-          saleNumber: fallbackSale?.sale_number ?? null,
-          amount,
-        });
-      }
-    }
-
-    const createdPayments: Array<Record<string, unknown>> = [];
-    let runningDebt = Math.max(amount, currentDebtBefore);
-    let firstPaymentId = '';
-    let firstCashFlowId = '';
-
-    for (let i = 0; i < saleAllocations.length; i++) {
-      const alloc = saleAllocations[i];
-      const receiptNo =
-        i === 0
-          ? baseReceiptNo
-          : await receiptSeq.next(env.DB, effectiveTxDate);
-
-      const baseNotes =
-        typeof body.notes === 'string' && body.notes.trim()
-          ? body.notes.trim()
-          : 'Pelunasan Bon Toko';
-      const notesWithRef =
-        alloc.saleNumber && !/\bRef:\s*[A-Za-z0-9_-]+/i.test(baseNotes)
-          ? `${baseNotes} | Ref: ${alloc.saleNumber}`
-          : baseNotes;
-      const formattedNotes = `[${formatMethodLabel(paymentMethod)}] ${notesWithRef}`.trim();
-
-      const paymentId = crypto.randomUUID();
-      const cashFlowId = crypto.randomUUID();
-      if (!firstPaymentId) firstPaymentId = paymentId;
-      if (!firstCashFlowId) firstCashFlowId = cashFlowId;
-
-      runningDebt = Math.max(0, runningDebt - alloc.amount);
-      const cfDesc = formatCashFlowDescription({
-        paymentMethod,
-        receiptNumber: receiptNo,
-        memberNrp: member.nrp,
-        memberName: member.nama,
-        paidAmount: alloc.amount,
-        remainingDebt: runningDebt,
+        method: paymentMethod,
+        ref: receiptNumber,
+        notes,
       });
 
+    const cashFlowId = crypto.randomUUID();
+    const paymentId = `${nextState.id}#${installmentNumber}`;
+    const cfDesc = formatCashFlowDescription({
+      paymentMethod,
+      receiptNumber,
+      memberNrp: targetRow.member_nrp ?? null,
+      memberName: targetRow.member_nama ?? null,
+      paidAmount: amount,
+      remainingDebt: nextState.remaining_balance,
+    });
+
+    const statements: D1PreparedStatement[] = [
+      buildUpdateFlexibleCreditEngineStmt(
+        env.DB,
+        targetRow.updated_at ?? null,
+        nextState,
+        nowIso
+      ),
+    ];
+
+    if (shouldWriteCashFlow) {
       statements.push(
-        env.DB.prepare(
-          `INSERT INTO store_credit_payments (
-             id, sale_id, member_id, amount, payment_date, transaction_date,
-             period_year, period_month, payment_method, receipt_number, notes,
-             created_by, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          paymentId,
-          alloc.saleId,
-          memberId,
-          alloc.amount,
-          effectiveTxDate,
-          effectiveTxDate,
-          finalPeriodYear,
-          finalPeriodMonth,
-          paymentMethod,
-          receiptNo,
-          formattedNotes,
-          data.user.id,
-          nowIso
-        ),
-        env.DB.prepare(
-          `INSERT INTO cash_flow (
-             id, direction, amount, category, reference_id, description,
-             transaction_date, created_by, created_at
-           ) VALUES (?, 'in', ?, 'Pelunasan Bon Toko', ?, ?, ?, ?, ?)`
-        ).bind(
-          cashFlowId,
-          alloc.amount,
-          paymentId,
-          cfDesc,
-          effectiveTxDate,
-          data.user.id,
-          nowIso
-        )
+        buildInsertUnitFlexibleCreditCashFlowStmt(env.DB, {
+          id: cashFlowId,
+          direction: 'in',
+          amount,
+          category: 'Pelunasan Bon Toko',
+          referenceId: receiptNumber,
+          description: cfDesc,
+          transactionDate: effectiveTxDate,
+          createdBy: data.user.id,
+          nowIso,
+        })
       );
-
-      createdPayments.push({
-        id: paymentId,
-        sale_id: alloc.saleId,
-        member_id: memberId,
-        amount: alloc.amount,
-        transaction_date: effectiveTxDate,
-        period_year: finalPeriodYear,
-        period_month: finalPeriodMonth,
-        payment_method: paymentMethod,
-        receipt_number: receiptNo,
-        cash_flow_id: cashFlowId,
-      });
     }
 
     const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, effectiveTxDate, nowIso);
     if (dirtyStmt) {
       statements.push(dirtyStmt);
     }
+    statements.push(buildBumpFlexibleCreditsSyncStmt(env.DB));
 
-    await executeChunkedBatch(env.DB, statements);
+    await env.DB.batch(statements);
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'store_credit_payments',
-      recordId: firstPaymentId,
-      action: rawAction === 'settle_full' ? 'SETTLE_FULL_STORE_CREDIT' : 'SETTLE_STORE_CREDIT',
-      newData: {
-        member_id: memberId,
-        amount,
-        payment_method: paymentMethod,
-        transaction_date: effectiveTxDate,
-        payments_count: createdPayments.length,
-      },
-      notes: `Pelunasan bon toko ${member.nrp} - ${member.nama}: Rp ${amount.toLocaleString('id-ID')}`,
+    const serialized = serializeFlexibleCreditResponse(nextState, {
+      member_nrp: targetRow.member_nrp,
+      member_nama: targetRow.member_nama,
+      member_satker: targetRow.member_satker,
+      member_tanggal_lahir: targetRow.member_tanggal_lahir,
+      updated_at: nowIso,
+      asOfDate: getTodayJakartaIso(),
     });
+
+    const paymentObj = {
+      id: paymentId,
+      credit_id: nextState.id,
+      sale_id: null,
+      member_id: nextState.member_id,
+      amount,
+      transaction_date: effectiveTxDate,
+      period_year: finalPeriodYear,
+      period_month: finalPeriodMonth,
+      payment_method: paymentMethod,
+      receipt_number: receiptNumber,
+      installment_number: installmentNumber,
+      cash_flow_id: shouldWriteCashFlow ? cashFlowId : null,
+    };
 
     return jsonResponse(
       {
         success: true,
-        payment: createdPayments[0] ?? null,
-        payments: createdPayments,
-        paymentId: firstPaymentId,
-        cashFlowId: firstCashFlowId,
+        payment: paymentObj,
+        payments: [paymentObj],
+        paymentId,
+        receiptNumber,
+        scheduleId: scheduleIdParam || nextState.id,
+        planPaidOff: isCycleClosed,
+        installmentNumber,
+        installment_number: installmentNumber,
+        isCycleClosed,
+        is_cycle_closed: isCycleClosed,
+        cashFlowId: shouldWriteCashFlow ? cashFlowId : null,
+        cashFlowRecorded: shouldWriteCashFlow,
         effectiveTransactionDate: effectiveTxDate,
+        credit: serialized,
+        flexible_credit: serialized,
       },
       201
     );
   }
 
   // ============================================================================
-  // ACTION 3: BATCH SALARY IMPORT (Potong Gaji Kolektif Bon Toko)
+  // ACTION 3: BATCH SALARY IMPORT (Potong Gaji Kolektif Bon Toko -> Mesin 3)
   // ============================================================================
   if (rawAction === 'batch_salary_import') {
-    const adminErr = requireAdmin(context);
-    if (adminErr) return adminErr;
+    if (data.user.role !== 'admin') {
+      return jsonResponse(
+        { error: 'Forbidden: Hanya Admin yang dapat menjalankan impor potong gaji.' },
+        403
+      );
+    }
 
-    const periodYear = parseOptionalInt(body.period_year ?? body.periodYear ?? body.year);
-    const periodMonth = parseOptionalInt(body.period_month ?? body.periodMonth ?? body.month);
+    const periodYear = parseOptionalInt(
+      body.period_year ?? body.periodYear ?? body.year
+    );
+    const periodMonth = parseOptionalInt(
+      body.period_month ?? body.periodMonth ?? body.month
+    );
 
     if (!isValidPeriod(periodYear, periodMonth)) {
       return jsonResponse(
@@ -859,94 +634,56 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const rawItems = Array.isArray(body.items) ? (body.items as unknown[]) : [];
     if (rawItems.length === 0) {
-      return jsonResponse({ error: 'Daftar items potong gaji bon toko tidak boleh kosong.' }, 400);
+      return jsonResponse(
+        { error: 'Daftar items potong gaji bon toko tidak boleh kosong.' },
+        400
+      );
     }
 
     const effectiveTxDate = getEffectivePeriodDateIso(periodYear!, periodMonth!);
+    const recordCashFlow = !(
+      body.record_cash_flow === false ||
+      body.recordCashFlow === false ||
+      body.audit === true ||
+      body.audit_mode === true ||
+      body.auditMode === true
+    );
 
-    const [membersRes, plansRes, schedRes, salesRes, payRes] = await Promise.all([
-      env.DB.prepare('SELECT id, nrp, nama FROM anggota').all<MemberMini>(),
-      env.DB.prepare(
-        `SELECT id, member_id, latest_sale_id, status
-         FROM store_credit_installment_plans
-         WHERE status = 'active'`
-      ).all<PlanMini>(),
-      env.DB.prepare(
-        `SELECT sc.*
-         FROM store_credit_schedules sc
-         JOIN store_credit_installment_plans p ON p.id = sc.plan_id
-         WHERE p.status = 'active'
-           AND sc.status IN ('unpaid', 'partial')
-         ORDER BY sc.due_year ASC, sc.due_month ASC, sc.period_number ASC`
-      ).all<ScheduleMini>(),
-      env.DB.prepare(
-        `SELECT id, sale_number, member_id, paid_credit, transaction_date, created_at
-         FROM sales
-         WHERE paid_credit > 0
-           AND LOWER(COALESCE(sale_status, 'completed')) NOT IN ('cancelled', 'parked')
-         ORDER BY transaction_date ASC, created_at ASC`
-      ).all<CreditSaleMini>(),
-      env.DB.prepare(
-        `SELECT scp.sale_id, scp.member_id, scp.amount, s.member_id AS sale_member_id
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id`
-      ).all<{ sale_id: string | null; member_id: string | null; amount: number; sale_member_id: string | null }>(),
-    ]);
-
-    const memberById = new Map<string, MemberMini>();
-    const memberByNrp = new Map<string, MemberMini>();
-    for (const m of membersRes.results ?? []) {
-      memberById.set(m.id, m);
-      if (m.nrp) memberByNrp.set(m.nrp.trim().toUpperCase(), m);
+    const requestedMemberIds: string[] = [];
+    const requestedNrps: string[] = [];
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      const mId = String(obj.member_id ?? obj.memberId ?? '').trim();
+      const nrp = String(obj.nrp ?? '').trim();
+      if (mId) requestedMemberIds.push(mId);
+      if (nrp) requestedNrps.push(nrp);
     }
 
-    const schedulesByMember = new Map<string, ScheduleMini[]>();
-    for (const sc of schedRes.results ?? []) {
-      const list = schedulesByMember.get(sc.member_id) || [];
-      list.push(sc);
-      schedulesByMember.set(sc.member_id, list);
-    }
+    const { byId: memberById, byNrp: memberByNrp } = await fetchMembersForBatch(
+      env.DB,
+      requestedMemberIds,
+      requestedNrps
+    );
+    const activeBonByMemberId = await fetchActiveBonTokoByMemberIds(
+      env.DB,
+      Array.from(memberById.keys())
+    );
 
-    const planById = new Map<string, PlanMini>();
-    for (const p of plansRes.results ?? []) {
-      planById.set(p.id, p);
-    }
+    const yymm = `${String(periodYear).slice(-2)}${String(periodMonth).padStart(2, '0')}`;
+    const defaultBatchRef =
+      String(body.batch_ref ?? body.batchRef ?? body.receipt_number ?? '').trim() ||
+      `BON-BATCH-${yymm}-${crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase()}`;
 
-    const paidBySale = new Map<string, number>();
-    const totalCreditByMember = new Map<string, number>();
-    const totalPaidByMember = new Map<string, number>();
-    for (const p of payRes.results ?? []) {
-      const amt = Number(p.amount ?? 0);
-      if (p.sale_id) {
-        paidBySale.set(p.sale_id, (paidBySale.get(p.sale_id) || 0) + amt);
-      }
-      const mId = p.member_id || p.sale_member_id;
-      if (mId) {
-        totalPaidByMember.set(mId, (totalPaidByMember.get(mId) || 0) + amt);
-      }
-    }
-
-    const openSalesByMember = new Map<
-      string,
-      Array<{ id: string; sale_number: string | null; remaining: number }>
-    >();
-    for (const s of salesRes.results ?? []) {
-      if (!s.member_id) continue;
-      const creditAmt = Number(s.paid_credit ?? 0);
-      totalCreditByMember.set(
-        s.member_id,
-        (totalCreditByMember.get(s.member_id) || 0) + creditAmt
-      );
-      const rem = Math.max(0, creditAmt - (paidBySale.get(s.id) || 0));
-      const list = openSalesByMember.get(s.member_id) || [];
-      list.push({ id: s.id, sale_number: s.sale_number, remaining: rem });
-      openSalesByMember.set(s.member_id, list);
-    }
-
-    const statements: D1PreparedStatement[] = [];
+    const workingStates = new Map<string, FlexibleCreditEngineState>();
+    const rowMetaById = new Map<string, FlexibleCreditD1Row>();
     const createdPayments: Array<Record<string, unknown>> = [];
     const errors: string[] = [];
-    const touchedPlanPaidIds = new Map<string, Set<string>>();
+    const cashFlowBuckets = new Map<
+      string,
+      { ref: string; amount: number; count: number; memberIds: Set<string> }
+    >();
+
     let processedCount = 0;
     let skippedCount = 0;
     let totalAmount = 0;
@@ -959,11 +696,31 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       const obj = raw as Record<string, unknown>;
       const mId = String(obj.member_id ?? obj.memberId ?? '').trim();
       const nrp = String(obj.nrp ?? '').trim().toUpperCase();
-      const member = (mId && memberById.get(mId)) || (nrp && memberByNrp.get(nrp)) || null;
+      const member =
+        (mId && memberById.get(mId)) || (nrp && memberByNrp.get(nrp)) || null;
 
       if (!member) {
         skippedCount += 1;
         errors.push(`Anggota tidak ditemukan (${mId || nrp || 'tanpa identitas'}).`);
+        continue;
+      }
+
+      const activeRow = activeBonByMemberId.get(member.id);
+      if (!activeRow) {
+        skippedCount += 1;
+        errors.push(
+          `Anggota ${member.nama} (${member.nrp}) tidak memiliki siklus BON_TOKO aktif.`
+        );
+        continue;
+      }
+
+      const currentState =
+        workingStates.get(activeRow.id) ?? hydrateFlexibleCreditFromRow(activeRow);
+      rowMetaById.set(activeRow.id, activeRow);
+
+      if (currentState.status !== 'ACTIVE' || currentState.remaining_balance <= 0) {
+        skippedCount += 1;
+        errors.push(`Siklus BON_TOKO anggota ${member.nama} sudah lunas.`);
         continue;
       }
 
@@ -972,175 +729,110 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         skippedCount += 1;
         continue;
       }
+      if (amount > currentState.remaining_balance) {
+        skippedCount += 1;
+        errors.push(
+          `Nominal potong gaji ${member.nama} (${amount}) melebihi sisa Bon Toko (${currentState.remaining_balance}).`
+        );
+        continue;
+      }
 
       const paymentMethod =
         typeof obj.payment_method === 'string' && obj.payment_method.trim()
           ? obj.payment_method.trim()
           : 'potong_gaji';
-
-      // Prioritize period-matching schedule, then remaining unpaid schedules FIFO
-      const memberScheds = schedulesByMember.get(member.id) || [];
-      const sortedScheds = [...memberScheds].sort((a, b) => {
-        const aExact = a.due_year === periodYear && a.due_month === periodMonth ? 0 : 1;
-        const bExact = b.due_year === periodYear && b.due_month === periodMonth ? 0 : 1;
-        if (aExact !== bExact) return aExact - bExact;
-        if (a.due_year !== b.due_year) return a.due_year - b.due_year;
-        if (a.due_month !== b.due_month) return a.due_month - b.due_month;
-        return a.period_number - b.period_number;
-      });
-
-      const receiptNo =
+      const writeCashFlow = recordCashFlow && !isShuCompensationMethod(paymentMethod);
+      const explicitItemRef =
         typeof obj.receipt_number === 'string' && obj.receipt_number.trim()
           ? obj.receipt_number.trim()
-          : await receiptSeq.next(env.DB, effectiveTxDate);
+          : typeof obj.ref === 'string' && obj.ref.trim()
+          ? obj.ref.trim()
+          : undefined;
+      const itemRef = writeCashFlow
+        ? explicitItemRef || defaultBatchRef
+        : explicitItemRef || (await receiptSeq.next(env.DB, effectiveTxDate));
 
-      let schedRem = amount;
-      for (const sc of sortedScheds) {
-        if (schedRem <= 0) break;
-        const due = Math.max(0, Number(sc.target_amount) - Number(sc.paid_amount));
-        if (due <= 0) continue;
-        const payThis = Math.min(schedRem, due);
-        sc.paid_amount = Number(sc.paid_amount) + payThis;
-        const nextStatus: 'paid' | 'partial' =
-          sc.paid_amount >= Number(sc.target_amount) ? 'paid' : 'partial';
-        sc.status = nextStatus;
-        schedRem -= payThis;
-
-        statements.push(
-          env.DB.prepare(
-            `UPDATE store_credit_schedules
-             SET paid_amount = ?,
-                 status = ?,
-                 paid_at = ?,
-                 receipt_number = ?,
-                 transaction_date = ?,
-                 period_year = ?,
-                 period_month = ?
-             WHERE id = ?`
-          ).bind(
-            sc.paid_amount,
-            nextStatus,
-            nowIso,
-            receiptNo,
-            effectiveTxDate,
-            periodYear,
-            periodMonth,
-            sc.id
-          )
-        );
-
-        if (nextStatus === 'paid') {
-          const set = touchedPlanPaidIds.get(sc.plan_id) || new Set<string>();
-          set.add(sc.id);
-          touchedPlanPaidIds.set(sc.plan_id, set);
-        }
-      }
-
-      const memberSales = openSalesByMember.get(member.id) || [];
-      const targetSale = memberSales.find((s) => s.remaining > 0) || memberSales[0] || null;
-      if (targetSale) {
-        targetSale.remaining = Math.max(0, targetSale.remaining - amount);
-      }
-
-      const prevDebt = Math.max(
-        amount,
-        (totalCreditByMember.get(member.id) || 0) - (totalPaidByMember.get(member.id) || 0)
-      );
-      totalPaidByMember.set(member.id, (totalPaidByMember.get(member.id) || 0) + amount);
-      const remDebt = Math.max(0, prevDebt - amount);
-
-      const paymentId = crypto.randomUUID();
-      const cashFlowId = crypto.randomUUID();
       const rawNote =
         typeof obj.notes === 'string' && obj.notes.trim()
           ? obj.notes.trim()
           : `Potong Gaji Bon Toko Periode ${String(periodMonth).padStart(2, '0')}/${periodYear}`;
-      const noteWithRef =
-        targetSale?.sale_number && !/\bRef:\s*[A-Za-z0-9_-]+/i.test(rawNote)
-          ? `${rawNote} | Ref: ${targetSale.sale_number}`
-          : rawNote;
-      const formattedNotes = `[${formatMethodLabel(paymentMethod)}] ${noteWithRef}`.trim();
-      const cfDesc = formatCashFlowDescription({
-        paymentMethod,
-        receiptNumber: receiptNo,
-        memberNrp: member.nrp,
-        memberName: member.nama,
-        paidAmount: amount,
-        remainingDebt: remDebt,
+
+      const applied = applyFlexibleCreditInstallment(currentState, {
+        transactionDate: effectiveTxDate,
+        amount,
+        method: paymentMethod,
+        ref: itemRef,
+        notes: rawNote,
       });
 
-      statements.push(
-        env.DB.prepare(
-          `INSERT INTO store_credit_payments (
-             id, sale_id, member_id, amount, payment_date, transaction_date,
-             period_year, period_month, payment_method, receipt_number, notes,
-             created_by, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          paymentId,
-          targetSale?.id ?? null,
-          member.id,
-          amount,
-          effectiveTxDate,
-          effectiveTxDate,
-          periodYear,
-          periodMonth,
-          paymentMethod,
-          receiptNo,
-          formattedNotes,
-          data.user.id,
-          nowIso
-        ),
-        env.DB.prepare(
-          `INSERT INTO cash_flow (
-             id, direction, amount, category, reference_id, description,
-             transaction_date, created_by, created_at
-           ) VALUES (?, 'in', ?, 'Pelunasan Bon Toko', ?, ?, ?, ?, ?)`
-        ).bind(
-          cashFlowId,
-          amount,
-          paymentId,
-          cfDesc,
-          effectiveTxDate,
-          data.user.id,
-          nowIso
-        )
-      );
-
+      workingStates.set(activeRow.id, applied.nextState);
       processedCount += 1;
       totalAmount += amount;
+
+      if (writeCashFlow) {
+        const bucket = cashFlowBuckets.get(itemRef) ?? {
+          ref: itemRef,
+          amount: 0,
+          count: 0,
+          memberIds: new Set<string>(),
+        };
+        bucket.amount += amount;
+        bucket.count += 1;
+        bucket.memberIds.add(member.id);
+        cashFlowBuckets.set(itemRef, bucket);
+      }
+
       createdPayments.push({
-        id: paymentId,
+        id: `${activeRow.id}#${applied.installmentNumber}`,
+        credit_id: activeRow.id,
         member_id: member.id,
-        sale_id: targetSale?.id ?? null,
+        sale_id: null,
         amount,
-        receipt_number: receiptNo,
+        receipt_number: itemRef,
+        installment_number: applied.installmentNumber,
         transaction_date: effectiveTxDate,
-        cash_flow_id: cashFlowId,
+        remaining_balance: applied.nextState.remaining_balance,
       });
     }
 
-    for (const [planId, newlyPaidIds] of touchedPlanPaidIds.entries()) {
-      if (!planById.has(planId)) continue;
-      const allScheds = await env.DB.prepare(
-        'SELECT id, status FROM store_credit_schedules WHERE plan_id = ?'
-      )
-        .bind(planId)
-        .all<{ id: string; status: string }>();
+    const statements: D1PreparedStatement[] = [];
+    for (const [creditId, nextState] of workingStates.entries()) {
+      const metaRow = rowMetaById.get(creditId)!;
+      statements.push(
+        buildUpdateFlexibleCreditEngineStmt(
+          env.DB,
+          metaRow.updated_at ?? null,
+          nextState,
+          nowIso
+        )
+      );
+    }
 
-      const allPaid =
-        (allScheds.results ?? []).length > 0 &&
-        (allScheds.results ?? []).every(
-          (s) => s.status === 'paid' || newlyPaidIds.has(s.id)
-        );
-      if (allPaid) {
-        statements.push(
-          env.DB.prepare(
-            `UPDATE store_credit_installment_plans
-             SET status = 'paid_off', updated_at = ?
-             WHERE id = ?`
-          ).bind(nowIso, planId)
-        );
+    let firstCashFlowId: string | null = null;
+    if (recordCashFlow) {
+      for (const bucket of cashFlowBuckets.values()) {
+        if (bucket.amount <= 0) continue;
+        const buildDesc = (amt: number) =>
+          `Pelunasan Bon Toko Potong Gaji Batch [${bucket.ref}] (${bucket.memberIds.size} anggota, ${bucket.count} angsuran — Rp ${Math.round(amt).toLocaleString('id-ID')})`;
+
+        const prepared = await prepareUpsertFlexibleCreditBatchCashFlowStmt(env.DB, {
+          creditType: 'BON_TOKO',
+          direction: 'in',
+          referenceId: bucket.ref,
+          amount: bucket.amount,
+          category: 'Pelunasan Bon Toko',
+          description: buildDesc(bucket.amount),
+          periodYear,
+          periodMonth,
+          transactionDate: effectiveTxDate,
+          createdBy: data.user.id,
+          nowIso,
+          mergeDescription: (_prevDesc, nextAmt) => buildDesc(nextAmt),
+        });
+        if (prepared.stmt) {
+          statements.push(prepared.stmt);
+          if (!firstCashFlowId) firstCashFlowId = prepared.cashFlowId;
+        }
       }
     }
 
@@ -1149,26 +841,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       if (dirtyStmt) {
         statements.push(dirtyStmt);
       }
-
-      await executeChunkedBatch(env.DB, statements);
-
-      await writeAuditLog(env.DB, {
-        userId: data.user.id,
-        userEmail: data.user.email,
-        performerName: data.user.full_name,
-        tableName: 'store_credit_payments',
-        recordId: `BATCH_${periodYear}_${periodMonth}`,
-        action: 'BATCH_SALARY_IMPORT',
-        newData: {
-          period_year: periodYear,
-          period_month: periodMonth,
-          processedCount,
-          skippedCount,
-          totalAmount,
-          effectiveTransactionDate: effectiveTxDate,
-        },
-        notes: `Impor potong gaji bon toko ${String(periodMonth).padStart(2, '0')}/${periodYear}: ${processedCount} anggota, total Rp ${totalAmount.toLocaleString('id-ID')}`,
-      });
+      statements.push(buildBumpFlexibleCreditsSyncStmt(env.DB));
+      await executeChunkedBatch(env.DB, statements, 40);
     }
 
     return jsonResponse(
@@ -1179,9 +853,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         totalAmount,
         errors,
         effectiveTransactionDate: effectiveTxDate,
+        batchRef: defaultBatchRef,
         payment: createdPayments[0] ?? null,
         payments: createdPayments,
-        cashFlowId: (createdPayments[0]?.cash_flow_id as string) ?? null,
+        cashFlowId: firstCashFlowId,
+        cashFlowRecorded: Boolean(firstCashFlowId),
       },
       201
     );
@@ -1190,7 +866,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   return jsonResponse(
     {
       error:
-        "action tidak valid. Gunakan 'pay_schedule', 'settle_full', 'settle', atau 'batch_salary_import'.",
+        "action tidak valid. Gunakan 'pay_schedule', 'settle_full', 'settle', 'batch_salary_import', atau 'cancel_installment'.",
     },
     400
   );
