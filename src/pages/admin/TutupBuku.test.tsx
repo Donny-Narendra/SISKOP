@@ -744,4 +744,124 @@ describe('exportMonthlyArchiveRowPdf helper', () => {
     expect(html).toContain('- Rp 18.000');
     expect(html).toContain('5.482.000');
   });
+
+  it('renders ex-member badges, SISA_KLIRING auto-offset, Titipan SHU mode, and prunedLoansCandidateCount in RAT UI & confirm modal', () => {
+    const exMemberPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      prunedLoansCandidateCount: 7,
+      memberRows: [
+        ...samplePreview.memberRows,
+        {
+          memberId: 'm-ex-1',
+          nrp: '000999',
+          nama: 'Dedi Pensiun',
+          satker: 'PITU',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-999',
+          settlementDate: '2026-10-15',
+          activeSisaKliring: 400_000,
+          totalSavingsContribution: 20_000_000,
+          totalTransactionContribution: 5_000_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={{
+          ...createDefaultRatSettings(2026),
+          payout_method: 'CREDIT_SAVINGS',
+        }}
+        initialPreview={exMemberPreview}
+        initialExMemberUnclaimedShuMode="ACCRUED_PAYABLE"
+        initialConfirmModalOpen={true}
+      />
+    );
+
+    expect(html).toContain('Rincian Pembagian SHU Anggota (Aktif &amp; Eks-Anggota Tahun Berjalan)');
+    expect(html).toContain('data-testid="shu-ex-member-count-pill"');
+    expect(html).toContain('data-testid="shu-member-status-filter-pills"');
+    expect(html).toContain('Keluar Okt — Hak SHU Disisihkan');
+    expect(html).toContain('Sisa Kliring: Rp 400.000');
+    expect(html).toContain('Potong Sisa Kliring (Rp)');
+    expect(html).toContain('Sisa Utang Setelah SHU: Rp 0 (Lunas)');
+    expect(html).toContain('Dibayarkan Tunai Langsung (Cash Out)');
+    expect(html).toContain('Titipan SHU Belum Diambil (Catat Kewajiban Passiva)');
+    expect(html).toContain('Arsip monthly_summary_json pinjaman lunas yang akan diringkas: 7 akad');
+    expect(html).toContain('Arsip monthly_summary_json pinjaman lunas yang akan diringkas:');
+    expect(html).toContain('7 akad');
+    expect(html).toContain('Eks-anggota keluar tidak memakai kredit simpanan');
+  });
+
+  it('renders Titipan SHU Belum Diambil badge and Serahkan Tunai button for closed ACCRUED_PAYABLE ex-members', () => {
+    const closedRecord = {
+      id: 'closing-2026',
+      fiscal_year: 2026,
+      closing_date: '2026-12-31',
+      opening_next_year_date: '2027-01-01',
+      closing_cash_balance: 75_000_000,
+      closing_loan_receivable: 18_000_000,
+      closing_store_receivable: 0,
+      closing_member_savings: 60_000_000,
+      net_shu_amount: 10_000_000,
+      reserve_fund_amount: 2_000_000,
+      member_shu_total: 5_500_000,
+      other_fund_amount: 2_500_000,
+      payout_method: 'CASH_PAYOUT' as const,
+      status: 'CLOSED' as const,
+      shu_accrued_payable: 1_200_000,
+      executed_at: '2026-12-31T23:59:00Z',
+    };
+
+    const closedExPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      isClosed: true,
+      closingRecord: closedRecord,
+      shuAccruedPayable: 1_200_000,
+      totalSisaKliringOffset: 300_000,
+      prunedLoansCandidateCount: 0,
+      prunedLoansCount: 4,
+      memberRows: [
+        ...samplePreview.memberRows,
+        {
+          memberId: 'm-ex-accrued',
+          nrp: '000888',
+          nama: 'Eko Pensiun',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-888',
+          settlementDate: '2026-08-20',
+          totalSavingsContribution: 10_000_000,
+          totalTransactionContribution: 2_000_000,
+          jasaModalAmount: 700_000,
+          jasaUsahaAmount: 800_000,
+          totalShuReceived: 1_500_000,
+          sisaKliringDeduction: 300_000,
+          netShuPayable: 1_200_000,
+          payoutStatus: 'ACCRUED_PAYABLE',
+          exMemberPayoutMode: 'ACCRUED_PAYABLE',
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={closedExPreview}
+        initialClosingsHistory={[closedRecord]}
+      />
+    );
+
+    expect(html).toContain('Keluar Agt — Hak SHU Disisihkan');
+    expect(html).toContain('Titipan SHU Belum Diambil');
+    expect(html).toContain('data-testid="claim-accrued-shu-btn-m-ex-accrued"');
+    expect(html).toContain('Serahkan Tunai');
+    expect(html).toContain('Arsip monthly_summary_json pinjaman lunas yang diringkas: 4 akad');
+  });
 });

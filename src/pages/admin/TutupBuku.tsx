@@ -42,6 +42,7 @@ import {
   SATKER_UNASSIGNED,
 } from '../../utils/satkerHelper';
 import {
+  claimAccruedExMemberShu,
   computeYearEndPreview,
   createDefaultRatSettings,
   executeYearEndClosing,
@@ -54,7 +55,9 @@ import {
   saveYearEndSettings,
   validateRatSettings,
   type AnnualShuLiquidityBreakdown,
+  type ExMemberUnclaimedShuMode,
   type FiscalYearClosingRecord,
+  type MemberShuPreviewRow,
   type PriorYearAdjustmentDirection,
   type PriorYearAdjustmentRecord,
   type PriorYearAdjustmentTarget,
@@ -137,8 +140,41 @@ export interface TutupBukuProps {
   initialClosingsHistory?: FiscalYearClosingRecord[];
   initialMonthlyArchives?: MonthlyClosingRecord[];
   initialActiveStoreCreditByMember?: Record<string, number>;
+  initialExMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
   initialConfirmModalOpen?: boolean;
   initialNotes?: string;
+}
+
+type MemberStatusFilter = 'ALL' | 'ACTIVE' | 'EX_MEMBER';
+
+interface EnrichedMemberShuRow extends MemberShuPreviewRow {
+  _isExMember: boolean;
+}
+
+const SHORT_MONTH_NAMES_ID = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+  'Jul', 'Agt', 'Sep', 'Okt', 'Nov', 'Des',
+] as const;
+
+function formatExMemberExitBadge(settlementDate?: string | null): string {
+  if (!settlementDate) return 'Keluar — Hak SHU Disisihkan';
+  const isoMatch = String(settlementDate).trim().match(/^\d{4}-(\d{2})-\d{2}/);
+  let monthIdx = -1;
+  if (isoMatch) {
+    monthIdx = Number(isoMatch[1]) - 1;
+  } else {
+    const parsed = new Date(settlementDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      monthIdx = parsed.getMonth();
+    }
+  }
+  const shortMonth =
+    monthIdx >= 0 && monthIdx < SHORT_MONTH_NAMES_ID.length
+      ? SHORT_MONTH_NAMES_ID[monthIdx]
+      : '';
+  return shortMonth
+    ? `Keluar ${shortMonth} — Hak SHU Disisihkan`
+    : 'Keluar — Hak SHU Disisihkan';
 }
 
 const formatRp = (n: number): string =>
@@ -182,10 +218,11 @@ export default function TutupBuku({
   initialClosingsHistory = [],
   initialMonthlyArchives = [],
   initialActiveStoreCreditByMember,
+  initialExMemberUnclaimedShuMode = 'CASH_PAYOUT',
   initialConfirmModalOpen = false,
   initialNotes = '',
 }: TutupBukuProps = {}) {
-  const { showToast } = useFeedback();
+  const { showToast, showConfirm } = useFeedback();
   const inRouter = useInRouterContext();
   const defaultYear = initialFiscalYear ?? new Date().getFullYear();
 
@@ -202,6 +239,10 @@ export default function TutupBuku({
     initialActiveStoreCreditByMember ?? {}
   );
   const [offsetBonFromShu, setOffsetBonFromShu] = useState<boolean>(true);
+  const [exMemberUnclaimedShuMode, setExMemberUnclaimedShuMode] =
+    useState<ExMemberUnclaimedShuMode>(initialExMemberUnclaimedShuMode);
+  const [memberStatusFilter, setMemberStatusFilter] = useState<MemberStatusFilter>('ALL');
+  const [claimingMemberId, setClaimingMemberId] = useState<string | null>(null);
   const [closingsHistory, setClosingsHistory] = useState<FiscalYearClosingRecord[]>(
     initialClosingsHistory
   );
@@ -274,6 +315,14 @@ export default function TutupBuku({
           target_deposit_type_code:
             rec.target_deposit_type_code ?? loadedSettings.target_deposit_type_code,
         });
+        const hasAccrued =
+          (preview.shuAccruedPayable ?? rec.shu_accrued_payable ?? 0) > 0 ||
+          preview.memberRows.some(
+            (r) =>
+              String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE' ||
+              r.exMemberPayoutMode === 'ACCRUED_PAYABLE'
+          );
+        setExMemberUnclaimedShuMode(hasAccrued ? 'ACCRUED_PAYABLE' : 'CASH_PAYOUT');
       } else {
         setSettings(loadedSettings);
       }
@@ -340,10 +389,13 @@ export default function TutupBuku({
       activeDebtorCount: effectiveActiveDebtorCount,
     };
     if (enrichedPreview.isClosed) return enrichedPreview;
-    return recalculatePreviewWithSettings(enrichedPreview, settings);
+    return recalculatePreviewWithSettings(enrichedPreview, settings, {
+      exMemberUnclaimedShuMode,
+    });
   }, [
     rawPreview,
     settings,
+    exMemberUnclaimedShuMode,
     effectiveDeferredMargin,
     effectiveUnpaidStoreCreditBalance,
     effectiveActiveStoreCreditCount,
@@ -369,10 +421,69 @@ export default function TutupBuku({
     [preview?.memberRows]
   );
 
-  const enrichedMemberRows = useMemo(() => {
+  const enrichedMemberRows: EnrichedMemberShuRow[] = useMemo(() => {
     const rows = preview?.memberRows ?? [];
     return rows.map((r) => {
       const grossShu = Math.max(0, Math.round(Number(r.totalShuReceived) || 0));
+      const isExMember = Boolean(
+        r.isExMember ||
+          r.settlementId ||
+          r.memberStatus === 'RESIGNED' ||
+          r.memberStatus === 'RESIGNED_DEBT'
+      );
+
+      if (isExMember) {
+        const activeSisaKliring = Math.max(0, Math.round(Number(r.activeSisaKliring ?? 0)));
+        const sisaKliringDeduction = Math.max(
+          0,
+          Math.round(
+            Number(
+              r.sisaKliringDeduction ??
+                (!isClosed && activeSisaKliring > 0 ? Math.min(grossShu, activeSisaKliring) : 0)
+            )
+          )
+        );
+        const remainingSisaKliringAfterShu = Math.max(
+          0,
+          Math.round(
+            Number(
+              r.remainingSisaKliringAfterShu ??
+                Math.max(0, activeSisaKliring - sisaKliringDeduction)
+            )
+          )
+        );
+        const netShuPayable = Math.max(
+          0,
+          Math.round(Number(r.netShuPayable ?? grossShu - sisaKliringDeduction))
+        );
+        const exMemberPayoutMode = isClosed
+          ? r.exMemberPayoutMode ??
+            (String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE'
+              ? 'ACCRUED_PAYABLE'
+              : sisaKliringDeduction > 0 && netShuPayable === 0
+                ? 'OFFSET_TO_DEBT'
+                : 'CASH_PAYOUT')
+          : sisaKliringDeduction > 0 && netShuPayable === 0
+            ? 'OFFSET_TO_DEBT'
+            : exMemberUnclaimedShuMode;
+
+        return {
+          ...r,
+          _isExMember: true,
+          isExMember: true,
+          memberStatus:
+            r.memberStatus ?? (activeSisaKliring > 0 ? 'RESIGNED_DEBT' : 'RESIGNED'),
+          remainingStoreCredit: 0,
+          bonDeduction: 0,
+          remainingBonAfterShu: 0,
+          activeSisaKliring,
+          sisaKliringDeduction,
+          remainingSisaKliringAfterShu,
+          netShuPayable,
+          exMemberPayoutMode,
+        };
+      }
+
       if (isClosed && (r.bonDeduction !== undefined || r.netShuPayable !== undefined)) {
         const remainingStoreCredit = Math.max(0, Math.round(Number(r.remainingStoreCredit ?? 0)));
         const bonDeduction = Math.max(0, Math.round(Number(r.bonDeduction ?? 0)));
@@ -383,10 +494,13 @@ export default function TutupBuku({
         );
         return {
           ...r,
+          _isExMember: false,
           remainingStoreCredit,
           bonDeduction,
           netShuPayable,
           remainingBonAfterShu,
+          sisaKliringDeduction: 0,
+          remainingSisaKliringAfterShu: 0,
         };
       }
       const remainingStoreCredit = Math.max(
@@ -400,13 +514,102 @@ export default function TutupBuku({
       const remainingBonAfterShu = Math.max(0, remainingStoreCredit - bonDeduction);
       return {
         ...r,
+        _isExMember: false,
         remainingStoreCredit,
         bonDeduction,
         netShuPayable,
         remainingBonAfterShu,
+        sisaKliringDeduction: 0,
+        remainingSisaKliringAfterShu: 0,
       };
     });
-  }, [preview?.memberRows, activeBonByMember, offsetBonFromShu, isClosed]);
+  }, [preview?.memberRows, activeBonByMember, offsetBonFromShu, exMemberUnclaimedShuMode, isClosed]);
+
+  const exMemberSummary = useMemo(() => {
+    let activeMemberCount = 0;
+    let exMemberCount = 0;
+    let exMemberResignedDebtCount = 0;
+    let exMemberGrossShu = 0;
+    let totalSisaKliringOffset = 0;
+    let sisaKliringAffectedCount = 0;
+    let exMemberNetShuTotal = 0;
+    let activeNetShuTotal = 0;
+    let closedAccruedCount = 0;
+    let closedAccruedAmount = 0;
+
+    for (const r of enrichedMemberRows) {
+      const gross = Math.max(0, Math.round(Number(r.totalShuReceived) || 0));
+      const net = Math.max(0, Math.round(Number(r.netShuPayable ?? gross) || 0));
+      if (!r._isExMember) {
+        activeMemberCount += 1;
+        activeNetShuTotal += net;
+        continue;
+      }
+
+      exMemberCount += 1;
+      exMemberGrossShu += gross;
+      const skDed = Math.max(0, Math.round(Number(r.sisaKliringDeduction ?? 0)));
+      const activeSk = Math.max(0, Math.round(Number(r.activeSisaKliring ?? 0)));
+      if (r.memberStatus === 'RESIGNED_DEBT' || activeSk > 0 || skDed > 0) {
+        exMemberResignedDebtCount += 1;
+      }
+      if (skDed > 0) {
+        sisaKliringAffectedCount += 1;
+      }
+      totalSisaKliringOffset += skDed;
+      exMemberNetShuTotal += net;
+
+      if (String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE') {
+        closedAccruedCount += 1;
+        closedAccruedAmount += net;
+      }
+    }
+
+    const exMemberCashOut = isClosed
+      ? exMemberRowsTotalCashOut(enrichedMemberRows)
+      : exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+        ? 0
+        : exMemberNetShuTotal;
+    const exMemberAccruedPayable = isClosed
+      ? Math.max(
+          0,
+          Math.round(
+            Number(
+              preview?.shuAccruedPayable ??
+                preview?.closingRecord?.shu_accrued_payable ??
+                closedAccruedAmount
+            )
+          )
+        )
+      : exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+        ? exMemberNetShuTotal
+        : 0;
+
+    return {
+      activeMemberCount,
+      exMemberCount,
+      exMemberResignedDebtCount,
+      exMemberGrossShu,
+      totalSisaKliringOffset,
+      sisaKliringAffectedCount,
+      exMemberNetShuTotal,
+      activeNetShuTotal,
+      exMemberCashOut,
+      exMemberAccruedPayable,
+      closedAccruedCount,
+    };
+  }, [enrichedMemberRows, exMemberUnclaimedShuMode, isClosed, preview?.shuAccruedPayable, preview?.closingRecord?.shu_accrued_payable]);
+
+  function exMemberRowsTotalCashOut(rows: EnrichedMemberShuRow[]): number {
+    return rows
+      .filter(
+        (r) =>
+          r._isExMember &&
+          String(r.payoutStatus || '').toUpperCase() !== 'ACCRUED_PAYABLE' &&
+          r.exMemberPayoutMode !== 'ACCRUED_PAYABLE'
+      )
+      .reduce((s, r) => s + Math.max(0, Math.round(Number(r.netShuPayable ?? r.totalShuReceived))), 0);
+  }
 
   const bonOffsetSummary = useMemo(() => {
     let totalGrossShu = 0;
@@ -442,30 +645,52 @@ export default function TutupBuku({
 
   const effectiveNetShuCashOut = useMemo(() => {
     if (!preview) return 0;
-    return Math.max(0, preview.memberShuTotal - bonOffsetSummary.totalBonOffset);
-  }, [preview, bonOffsetSummary.totalBonOffset]);
+    if (exMemberSummary.exMemberCount === 0) {
+      if (settings.payout_method !== 'CASH_PAYOUT') return 0;
+      return Math.max(0, preview.memberShuTotal - bonOffsetSummary.totalBonOffset);
+    }
+    if (settings.payout_method === 'CASH_PAYOUT') {
+      return exMemberSummary.activeNetShuTotal + exMemberSummary.exMemberCashOut;
+    }
+    return exMemberSummary.exMemberCashOut;
+  }, [preview, settings.payout_method, bonOffsetSummary.totalBonOffset, exMemberSummary]);
 
   const effectivePostShuCashBalance = useMemo(() => {
     if (!preview) return 0;
     if (isClosed) return preview.postShuCashBalance;
-    if (settings.payout_method !== 'CASH_PAYOUT') return preview.closingCashBalance;
+    if (exMemberSummary.exMemberCount === 0 && settings.payout_method !== 'CASH_PAYOUT') {
+      return preview.closingCashBalance;
+    }
     return preview.closingCashBalance - effectiveNetShuCashOut;
-  }, [preview, isClosed, settings.payout_method, effectiveNetShuCashOut]);
+  }, [preview, isClosed, settings.payout_method, effectiveNetShuCashOut, exMemberSummary.exMemberCount]);
 
   const effectivePostShuMemberSavings = useMemo(() => {
     if (!preview) return 0;
     if (isClosed) return preview.postShuMemberSavings;
     if (settings.payout_method !== 'CREDIT_SAVINGS') return preview.closingMemberSavings;
-    return preview.closingMemberSavings + bonOffsetSummary.totalNetCashShuOut;
-  }, [preview, isClosed, settings.payout_method, bonOffsetSummary.totalNetCashShuOut]);
+    if (exMemberSummary.exMemberCount === 0) {
+      return preview.closingMemberSavings + bonOffsetSummary.totalNetCashShuOut;
+    }
+    return preview.closingMemberSavings + exMemberSummary.activeNetShuTotal;
+  }, [preview, isClosed, settings.payout_method, bonOffsetSummary.totalNetCashShuOut, exMemberSummary]);
 
   const showBonOffsetColumns =
     (!isClosed && offsetBonFromShu && bonOffsetSummary.debtorMemberCount > 0) ||
     bonOffsetSummary.totalBonOffset > 0;
+  const showSisaKliringColumn =
+    exMemberSummary.totalSisaKliringOffset > 0 || exMemberSummary.exMemberResignedDebtCount > 0;
+  const showExMemberStatusColumn = exMemberSummary.exMemberCount > 0;
+  const showGrossAndNetColumns = showBonOffsetColumns || showSisaKliringColumn;
 
   const filteredMemberRows = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
     return enrichedMemberRows.filter((r) => {
+      if (memberStatusFilter === 'ACTIVE' && r._isExMember) {
+        return false;
+      }
+      if (memberStatusFilter === 'EX_MEMBER' && !r._isExMember) {
+        return false;
+      }
       if (!matchesSatkerFilter(r.satker, selectedShuSatker)) {
         return false;
       }
@@ -477,11 +702,11 @@ export default function TutupBuku({
         String(r.satker || '').toLowerCase().includes(q)
       );
     });
-  }, [enrichedMemberRows, memberSearch, selectedShuSatker]);
+  }, [enrichedMemberRows, memberSearch, selectedShuSatker, memberStatusFilter]);
 
   useEffect(() => {
     setShuCurrentPage(1);
-  }, [memberSearch, selectedShuSatker, shuPageSize, fiscalYear]);
+  }, [memberSearch, selectedShuSatker, memberStatusFilter, shuPageSize, fiscalYear]);
 
   const shuTotalPages = Math.max(1, Math.ceil(filteredMemberRows.length / shuPageSize));
   const safeShuPage = Math.min(shuCurrentPage, shuTotalPages);
@@ -517,6 +742,7 @@ export default function TutupBuku({
         jasaUsaha: acc.jasaUsaha + r.jasaUsahaAmount,
         totalShu: acc.totalShu + r.totalShuReceived,
         bonDeduction: acc.bonDeduction + (r.bonDeduction ?? 0),
+        sisaKliringDeduction: acc.sisaKliringDeduction + (r.sisaKliringDeduction ?? 0),
         netShuPayable: acc.netShuPayable + (r.netShuPayable ?? r.totalShuReceived),
       }),
       {
@@ -526,6 +752,7 @@ export default function TutupBuku({
         jasaUsaha: 0,
         totalShu: 0,
         bonDeduction: 0,
+        sisaKliringDeduction: 0,
         netShuPayable: 0,
       }
     );
@@ -670,7 +897,14 @@ export default function TutupBuku({
         setKoperasiProfile(profile);
       }
       exportYearEndRatBeritaAcaraPdf({
-        preview,
+        preview: {
+          ...preview,
+          memberRows: enrichedMemberRows,
+          totalSisaKliringOffset: exMemberSummary.totalSisaKliringOffset,
+          shuAccruedPayable: exMemberSummary.exMemberAccruedPayable,
+          exMemberCount: exMemberSummary.exMemberCount,
+          exMemberShuTotal: exMemberSummary.exMemberGrossShu,
+        },
         settings,
         monthlyArchives,
         closingNotes: closingNotes || preview.closingRecord?.notes || undefined,
@@ -773,6 +1007,7 @@ export default function TutupBuku({
       const result = await executeYearEndClosing(fiscalYear, settings, closingNotes, {
         offsetUnpaidStoreCredit: offsetBonFromShu,
         activeStoreCreditByMember: activeBonByMember,
+        exMemberUnclaimedShuMode,
       });
       setRawPreview(result.preview);
       setIsConfirmModalOpen(false);
@@ -783,10 +1018,21 @@ export default function TutupBuku({
       ]);
       setClosingsHistory(refreshedHistory);
       setActiveBonByMember(refreshedActiveBon || {});
-      const offsetMsg =
-        result.totalBonOffset && result.totalBonOffset > 0
-          ? ` Pelunasan otomatis Bon Toko sebesar ${formatRp(result.totalBonOffset)} (${result.settledBonMembersCount || 0} anggota) selesai.`
-          : '';
+      const extraMsgs: string[] = [];
+      if (result.totalBonOffset && result.totalBonOffset > 0) {
+        extraMsgs.push(
+          `Pelunasan Bon Toko ${formatRp(result.totalBonOffset)} (${result.settledBonMembersCount || 0} anggota)`
+        );
+      }
+      if (result.totalSisaKliringOffset && result.totalSisaKliringOffset > 0) {
+        extraMsgs.push(
+          `Kompensasi Sisa Kliring ${formatRp(result.totalSisaKliringOffset)} (${result.settledSisaKliringCount || 0} eks-anggota)`
+        );
+      }
+      if (result.shuAccruedPayable && result.shuAccruedPayable > 0) {
+        extraMsgs.push(`Titipan SHU Belum Diambil ${formatRp(result.shuAccruedPayable)}`);
+      }
+      const offsetMsg = extraMsgs.length > 0 ? ` ${extraMsgs.join(' • ')}.` : '';
       showToast(
         `Tutup Buku Tahun ${fiscalYear} berhasil! Saldo awal ${fiscalYear + 1} resmi dibuka.${offsetMsg}`,
         'success'
@@ -796,6 +1042,37 @@ export default function TutupBuku({
       showToast(err?.message || 'Gagal mengeksekusi tutup buku akhir tahun.', 'error');
     } finally {
       setExecuting(false);
+    }
+  };
+
+  const handleClaimAccruedShu = async (row: EnrichedMemberShuRow) => {
+    if (!isClosed || claimingMemberId) return;
+    const netAmount = Math.max(0, Math.round(Number(row.netShuPayable ?? row.totalShuReceived)));
+    const confirmed = await showConfirm({
+      title: 'Serahkan Tunai Titipan SHU Eks-Anggota',
+      message: `Konfirmasi penyerahan tunai Titipan SHU Tahun Buku ${fiscalYear} kepada ${row.nama} (${row.nrp || '-'}) sebesar ${formatRp(netAmount)}? Pencairan ini akan mencatat arus kas keluar kategori PEMBAYARAN_TITIPAN_SHU dan melunasi kewajiban Titipan SHU eks-anggota.`,
+      confirmText: 'Ya, Serahkan Tunai',
+      cancelText: 'Batal',
+      variant: 'primary',
+    });
+    if (!confirmed) return;
+
+    setClaimingMemberId(row.memberId);
+    try {
+      const claim = await claimAccruedExMemberShu({
+        fiscalYear,
+        memberId: row.memberId,
+      });
+      showToast(
+        `Titipan SHU ${claim.member_nama} sebesar ${formatRp(claim.amount_paid)} berhasil diserahkan tunai.`,
+        'success'
+      );
+      await loadYearData(fiscalYear);
+    } catch (err: any) {
+      console.error('Claim accrued ex-member SHU error:', err);
+      showToast(err?.message || 'Gagal menyerahkan tunai Titipan SHU.', 'error');
+    } finally {
+      setClaimingMemberId(null);
     }
   };
 
@@ -1338,7 +1615,10 @@ export default function TutupBuku({
                       </span>
                     </div>
                     <p className="text-xs text-slate-600 mt-1">
-                      Menambahkan hak SHU langsung ke rekening simpanan anggota (<code className="font-mono bg-white px-1 rounded border border-slate-200">deposit_transactions</code>) tanpa mengurangi kas brankas.
+                      Menambahkan hak SHU anggota <strong>AKTIF</strong> langsung ke rekening simpanan (<code className="font-mono bg-white px-1 rounded border border-slate-200">member_deposits</code>) tanpa mengurangi kas brankas.
+                    </p>
+                    <p className="text-[11px] text-indigo-800/90 mt-1 font-medium">
+                      Eks-anggota keluar tidak memakai kredit simpanan — sisa SHU bersih eks-anggota tetap disalurkan via Tunai atau Titipan SHU Belum Diambil.
                     </p>
                     {settings.payout_method === 'CREDIT_SAVINGS' && (
                       <div className="mt-2.5 flex items-center gap-2">
@@ -1572,6 +1852,145 @@ export default function TutupBuku({
                         ? 'Kas keluar bersih dari brankas'
                         : 'Netto dikreditkan ke simpanan'}
                     </p>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 5. Mode Sisa SHU Eks-Anggota, Kompensasi Sisa Kliring & Ringkas Arsip Pinjaman */}
+            <div className="space-y-3 pt-1" data-testid="ex-member-shu-config-section">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="block text-xs font-bold uppercase tracking-wider text-slate-600">
+                    5. MODE SISA SHU EKS-ANGGOTA (KELUAR / PENSIUN) &amp; RINGKAS ARSIP PINJAMAN
+                  </span>
+                  <InfoTooltip
+                    title="Hak SHU Anggota Keluar & Titipan SHU Belum Diambil"
+                    content="Anggota yang keluar/pensiun tahun berjalan tetap berhak atas SHU proporsional hingga tanggal kliring. Jika memiliki Sisa Kliring (RESIGNED_DEBT), SHU otomatis memotong utang tersebut terlebih dahulu. Sisa bersihnya dapat dibayarkan tunai langsung atau dicatat sebagai Titipan SHU Belum Diambil (Passiva)."
+                  />
+                </div>
+                {exMemberSummary.exMemberCount > 0 ? (
+                  <span
+                    data-testid="ex-member-summary-pill"
+                    className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200"
+                  >
+                    {exMemberSummary.exMemberCount} eks-anggota • Hak SHU {formatRp(exMemberSummary.exMemberGrossShu)}
+                    {exMemberSummary.totalSisaKliringOffset > 0
+                      ? ` • Potong Sisa Kliring ${formatRp(exMemberSummary.totalSisaKliringOffset)}`
+                      : ''}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                    Belum ada eks-anggota tahun berjalan pada daftar SHU
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <label
+                  className={`flex items-start gap-3 p-4 rounded-xl border-2 transition-all ${
+                    exMemberUnclaimedShuMode === 'CASH_PAYOUT'
+                      ? 'border-emerald-500 bg-emerald-50/60 shadow-xs'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  } ${isClosed ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="radio"
+                    name="ex_member_unclaimed_shu_mode"
+                    value="CASH_PAYOUT"
+                    disabled={isClosed}
+                    checked={exMemberUnclaimedShuMode === 'CASH_PAYOUT'}
+                    onChange={() => !isClosed && setExMemberUnclaimedShuMode('CASH_PAYOUT')}
+                    className="mt-1 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Banknote className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <span className="text-sm font-bold text-slate-900">
+                        Dibayarkan Tunai Langsung (Cash Out)
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Sisa hak SHU bersih eks-anggota (setelah otomatis memotong Sisa Kliring bila ada) langsung dicatat keluar kas saat Tutup Buku RAT.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-3 p-4 rounded-xl border-2 transition-all ${
+                    exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+                      ? 'border-amber-500 bg-amber-50/60 shadow-xs'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  } ${isClosed ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="radio"
+                    name="ex_member_unclaimed_shu_mode"
+                    value="ACCRUED_PAYABLE"
+                    disabled={isClosed}
+                    checked={exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'}
+                    onChange={() => !isClosed && setExMemberUnclaimedShuMode('ACCRUED_PAYABLE')}
+                    className="mt-1 text-amber-600 focus:ring-amber-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span className="text-sm font-bold text-slate-900">
+                        Titipan SHU Belum Diambil (Catat Kewajiban Passiva)
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Menahan kas brankas dan membukukan sisa hak SHU eks-anggota ke kewajiban Passiva (<code className="font-mono bg-white px-1 rounded border border-slate-200">shu_accrued_payable</code>) untuk diserahkan tunai saat eks-anggota mengambilnya.
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {preview && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div
+                    data-testid="sisa-kliring-offset-summary-card"
+                    className="rounded-xl border border-amber-200 bg-amber-50/60 px-4 py-3 text-xs text-amber-950 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                        Auto-Offset Sisa Kliring Eks-Anggota
+                      </p>
+                      <p className="mt-0.5 text-amber-900">
+                        {exMemberSummary.sisaKliringAffectedCount > 0
+                          ? `${exMemberSummary.sisaKliringAffectedCount} eks-anggota terpotong Sisa Kliring otomatis (${formatRp(exMemberSummary.totalSisaKliringOffset)})`
+                          : 'Tidak ada saldo Sisa Kliring yang terpotong SHU pada tahun buku ini'}
+                      </p>
+                      {exMemberSummary.exMemberAccruedPayable > 0 && (
+                        <p className="mt-0.5 font-semibold text-amber-900">
+                          Titipan SHU Belum Diambil (Passiva): {formatRp(exMemberSummary.exMemberAccruedPayable)}
+                        </p>
+                      )}
+                    </div>
+                    <span className="text-sm font-bold tabular-nums text-amber-900 whitespace-nowrap">
+                      {formatRp(exMemberSummary.totalSisaKliringOffset)}
+                    </span>
+                  </div>
+
+                  <div
+                    data-testid="pruned-loans-summary-card"
+                    className="rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 text-xs text-slate-700 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        Ringkas Arsip Pinjaman Lunas (Engine 1)
+                      </p>
+                      <p className="mt-0.5 text-slate-700">
+                        {isClosed
+                          ? `Arsip monthly_summary_json pinjaman lunas yang diringkas: ${preview.prunedLoansCount ?? preview.prunedLoansCandidateCount ?? 0} akad`
+                          : `Arsip monthly_summary_json pinjaman lunas yang akan diringkas: ${preview.prunedLoansCandidateCount ?? 0} akad`}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-white border border-slate-200 font-bold text-slate-800 whitespace-nowrap">
+                      {isClosed
+                        ? `${preview.prunedLoansCount ?? preview.prunedLoansCandidateCount ?? 0} akad`
+                        : `${preview.prunedLoansCandidateCount ?? 0} akad`}
+                    </span>
                   </div>
                 </div>
               )}
@@ -1960,10 +2379,14 @@ export default function TutupBuku({
                   </p>
                   <p className="text-[11px] text-sky-700 mt-1">
                     {settings.payout_method === 'CASH_PAYOUT'
-                      ? bonOffsetSummary.totalBonOffset > 0
-                        ? `Hemat kas ${formatRp(bonOffsetSummary.totalBonOffset)} dari potong bon`
+                      ? bonOffsetSummary.totalBonOffset > 0 ||
+                        exMemberSummary.totalSisaKliringOffset > 0 ||
+                        exMemberSummary.exMemberAccruedPayable > 0
+                        ? `Hemat kas ${formatRp(bonOffsetSummary.totalBonOffset + exMemberSummary.totalSisaKliringOffset + exMemberSummary.exMemberAccruedPayable)} (potong utang/titipan)`
                         : 'Saldo awal kas usai pembayaran SHU tunai'
-                      : 'Tetap utuh (SHU dikreditkan ke simpanan)'}
+                      : exMemberSummary.exMemberCashOut > 0
+                        ? `Keluar kas ${formatRp(exMemberSummary.exMemberCashOut)} untuk SHU tunai eks-anggota`
+                        : 'Tetap utuh (SHU dikreditkan ke simpanan)'}
                   </p>
                 </div>
               </div>
@@ -2209,7 +2632,7 @@ export default function TutupBuku({
 
             {/* TABEL RINCIAN PEMBAGIAN SHU PER ANGGOTA */}
             <section
-              aria-label="Rincian Pembagian SHU per Anggota"
+              aria-label="Rincian Pembagian SHU Anggota"
               className="bg-white rounded-2xl border border-outline-variant/30 shadow-sm overflow-hidden"
             >
               <div className="px-5 py-4 border-b border-outline-variant/20 flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -2217,8 +2640,16 @@ export default function TutupBuku({
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-base font-bold text-primary flex items-center gap-2">
                       <Users className="w-4 h-4 text-teal-600" />
-                      Rincian Pembagian SHU per Anggota Aktif
+                      Rincian Pembagian SHU Anggota (Aktif &amp; Eks-Anggota Tahun Berjalan)
                     </h2>
+                    {exMemberSummary.exMemberCount > 0 && (
+                      <span
+                        data-testid="shu-ex-member-count-pill"
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-300"
+                      >
+                        {exMemberSummary.exMemberCount} Eks-Anggota Disisihkan
+                      </span>
+                    )}
                     {preview.memberSnapshotSource?.source === 'monthly_member_summaries' &&
                       preview.memberSnapshotSource.periodMonth && (
                         <span
@@ -2248,14 +2679,50 @@ export default function TutupBuku({
                     )}
                   </div>
                   <p className="text-xs text-on-surface-variant mt-0.5">
-                    {filteredMemberRows.length === 0
-                      ? `Menampilkan 0 dari ${preview.memberRows.length} anggota aktif`
-                      : `Menampilkan ${shuStartIdx}–${shuEndIdx} dari ${preview.memberRows.length} anggota aktif${
-                          filteredMemberRows.length !== preview.memberRows.length
-                            ? ` (terfilter: ${filteredMemberRows.length})`
-                            : ''
-                        }`}
+                    {exMemberSummary.exMemberCount === 0
+                      ? filteredMemberRows.length === 0
+                        ? `Menampilkan 0 dari ${preview.memberRows.length} anggota aktif`
+                        : `Menampilkan ${shuStartIdx}–${shuEndIdx} dari ${preview.memberRows.length} anggota aktif${
+                            filteredMemberRows.length !== preview.memberRows.length
+                              ? ` (terfilter: ${filteredMemberRows.length})`
+                              : ''
+                          }`
+                      : filteredMemberRows.length === 0
+                        ? `Menampilkan 0 dari ${preview.memberRows.length} anggota (${exMemberSummary.activeMemberCount} aktif • ${exMemberSummary.exMemberCount} eks-anggota)`
+                        : `Menampilkan ${shuStartIdx}–${shuEndIdx} dari ${preview.memberRows.length} anggota (${exMemberSummary.activeMemberCount} aktif • ${exMemberSummary.exMemberCount} eks-anggota)${
+                            filteredMemberRows.length !== preview.memberRows.length
+                              ? ` (terfilter: ${filteredMemberRows.length})`
+                              : ''
+                          }`}
                   </p>
+                  {exMemberSummary.exMemberCount > 0 && (
+                    <div
+                      data-testid="shu-member-status-filter-pills"
+                      className="flex flex-wrap items-center gap-1.5 mt-2"
+                    >
+                      {(
+                        [
+                          { key: 'ALL' as const, label: `Semua (${enrichedMemberRows.length})` },
+                          { key: 'ACTIVE' as const, label: `Anggota Aktif (${exMemberSummary.activeMemberCount})` },
+                          { key: 'EX_MEMBER' as const, label: `Eks-Anggota (${exMemberSummary.exMemberCount})` },
+                        ]
+                      ).map((tab) => (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          data-testid={`shu-status-filter-${tab.key.toLowerCase()}`}
+                          onClick={() => setMemberStatusFilter(tab.key)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors cursor-pointer ${
+                            memberStatusFilter === tab.key
+                              ? 'bg-primary text-white border-primary shadow-xs'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full md:w-auto">
@@ -2349,14 +2816,21 @@ export default function TutupBuku({
                       <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                         Jasa Peminjam ({settings.member_borrower_pct}%)
                       </th>
-                      {showBonOffsetColumns ? (
+                      {showGrossAndNetColumns ? (
                         <>
                           <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                             SHU Kotor (Rp)
                           </th>
-                          <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-amber-700">
-                            Potong Bon Toko (Rp)
-                          </th>
+                          {showBonOffsetColumns && (
+                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                              Potong Bon Toko (Rp)
+                            </th>
+                          )}
+                          {showSisaKliringColumn && (
+                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                              Potong Sisa Kliring (Rp)
+                            </th>
+                          )}
                           <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
                             SHU Bersih Diterima (Rp)
                           </th>
@@ -2366,20 +2840,40 @@ export default function TutupBuku({
                           Total SHU Diterima (Rp)
                         </th>
                       )}
+                      {showExMemberStatusColumn && (
+                        <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          Status &amp; Aksi Penyerahan
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody>
                     {paginatedMemberRows.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={showBonOffsetColumns ? 8 : 6}
+                          colSpan={
+                            5 +
+                            (showGrossAndNetColumns
+                              ? 2 + (showBonOffsetColumns ? 1 : 0) + (showSisaKliringColumn ? 1 : 0)
+                              : 1) +
+                            (showExMemberStatusColumn ? 1 : 0)
+                          }
                           className="py-10 text-center text-sm text-slate-500"
                         >
-                          Tidak ada data anggota aktif yang cocok.
+                          Tidak ada data anggota yang cocok.
                         </td>
                       </tr>
                     ) : (
-                      paginatedMemberRows.map((row, idx) => (
+                      paginatedMemberRows.map((row, idx) => {
+                        const isClosedAccrued =
+                          isClosed &&
+                          String(row.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE';
+                        const isResignedDebt =
+                          row._isExMember &&
+                          (row.memberStatus === 'RESIGNED_DEBT' ||
+                            (row.activeSisaKliring ?? 0) > 0 ||
+                            (row.sisaKliringDeduction ?? 0) > 0);
+                        return (
                         <tr
                           key={row.memberId}
                           className={`border-b border-slate-100 hover:bg-slate-50/80 transition-colors ${
@@ -2401,6 +2895,30 @@ export default function TutupBuku({
                                   {String(row.satker).trim()}
                                 </span>
                               )}
+                              {row._isExMember && (
+                                <span
+                                  data-testid={`ex-member-badge-${row.memberId}`}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200"
+                                >
+                                  {formatExMemberExitBadge(row.settlementDate)}
+                                </span>
+                              )}
+                              {isResignedDebt && (
+                                <span
+                                  data-testid={`sisa-kliring-pill-${row.memberId}`}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200"
+                                >
+                                  Sisa Kliring: {formatRp(row.activeSisaKliring ?? row.sisaKliringDeduction ?? 0)}
+                                </span>
+                              )}
+                              {isClosedAccrued && (
+                                <span
+                                  data-testid={`titipan-shu-badge-${row.memberId}`}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
+                                >
+                                  Titipan SHU Belum Diambil
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] font-mono text-slate-500 mt-0.5">
                               NRP: {row.nrp || '-'}
@@ -2419,27 +2937,47 @@ export default function TutupBuku({
                           <td className="px-4 py-3 text-right tabular-nums text-teal-700 font-semibold">
                             {formatRp(row.jasaUsahaAmount)}
                           </td>
-                          {showBonOffsetColumns ? (
+                          {showGrossAndNetColumns ? (
                             <>
                               <td className="px-4 py-3 text-right tabular-nums text-slate-700 font-semibold">
                                 {formatRp(row.totalShuReceived)}
                               </td>
-                              <td className="px-4 py-3 text-right tabular-nums">
-                                {(row.bonDeduction ?? 0) > 0 ? (
-                                  <div className="inline-flex flex-col items-end">
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                                      - {formatRp(row.bonDeduction ?? 0)}
-                                    </span>
-                                    <span className="text-[10px] text-amber-800 mt-0.5 font-medium">
-                                      {(row.remainingBonAfterShu ?? 0) > 0
-                                        ? `Sisa bon: ${formatRp(row.remainingBonAfterShu ?? 0)}`
-                                        : 'Lunas'}
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <span className="text-slate-400">-</span>
-                                )}
-                              </td>
+                              {showBonOffsetColumns && (
+                                <td className="px-4 py-3 text-right tabular-nums">
+                                  {(row.bonDeduction ?? 0) > 0 ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                        - {formatRp(row.bonDeduction ?? 0)}
+                                      </span>
+                                      <span className="text-[10px] text-amber-800 mt-0.5 font-medium">
+                                        {(row.remainingBonAfterShu ?? 0) > 0
+                                          ? `Sisa bon: ${formatRp(row.remainingBonAfterShu ?? 0)}`
+                                          : 'Lunas'}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">-</span>
+                                  )}
+                                </td>
+                              )}
+                              {showSisaKliringColumn && (
+                                <td className="px-4 py-3 text-right tabular-nums">
+                                  {(row.sisaKliringDeduction ?? 0) > 0 ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-300">
+                                        - {formatRp(row.sisaKliringDeduction ?? 0)}
+                                      </span>
+                                      <span className="text-[10px] text-rose-800 mt-0.5 font-medium">
+                                        {(row.remainingSisaKliringAfterShu ?? 0) > 0
+                                          ? `Sisa Utang Setelah SHU: ${formatRp(row.remainingSisaKliringAfterShu ?? 0)}`
+                                          : 'Sisa Utang Setelah SHU: Rp 0 (Lunas)'}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">-</span>
+                                  )}
+                                </td>
+                              )}
                               <td className="px-4 py-3 text-right tabular-nums text-emerald-800 font-bold">
                                 {formatRp(row.netShuPayable ?? row.totalShuReceived)}
                               </td>
@@ -2449,8 +2987,50 @@ export default function TutupBuku({
                               {formatRp(row.totalShuReceived)}
                             </td>
                           )}
+                          {showExMemberStatusColumn && (
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              {!row._isExMember ? (
+                                <span className="text-[11px] font-medium text-slate-500">
+                                  {settings.payout_method === 'CREDIT_SAVINGS'
+                                    ? `Kredit Simpanan (${settings.target_deposit_type_code || 'BELANJA'})`
+                                    : 'Tunai / Transfer'}
+                                </span>
+                              ) : isClosedAccrued ? (
+                                <div className="inline-flex flex-col items-end gap-1.5">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                    Titipan SHU Belum Diambil
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid={`claim-accrued-shu-btn-${row.memberId}`}
+                                    disabled={claimingMemberId === row.memberId}
+                                    onClick={() => handleClaimAccruedShu(row)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-xs cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Banknote className="w-3 h-3" />
+                                    {claimingMemberId === row.memberId
+                                      ? 'Memproses...'
+                                      : 'Serahkan Tunai'}
+                                  </button>
+                                </div>
+                              ) : row.exMemberPayoutMode === 'OFFSET_TO_DEBT' ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200">
+                                  Kompensasi Utang Kliring
+                                </span>
+                              ) : row.exMemberPayoutMode === 'ACCRUED_PAYABLE' ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                  Titipan SHU (Passiva)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  {isClosed ? 'Diserahkan Tunai' : 'Cash Out (Non-Simpanan)'}
+                                </span>
+                              )}
+                            </td>
+                          )}
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                   {filteredMemberRows.length > 0 && (
@@ -2473,16 +3053,25 @@ export default function TutupBuku({
                         <td className="px-4 py-3 text-right font-bold text-teal-800 tabular-nums">
                           {formatRp(filteredTotals.jasaUsaha)}
                         </td>
-                        {showBonOffsetColumns ? (
+                        {showGrossAndNetColumns ? (
                           <>
                             <td className="px-4 py-3 text-right font-bold text-slate-800 tabular-nums">
                               {formatRp(filteredTotals.totalShu)}
                             </td>
-                            <td className="px-4 py-3 text-right font-bold text-amber-800 tabular-nums">
-                              {filteredTotals.bonDeduction > 0
-                                ? `- ${formatRp(filteredTotals.bonDeduction)}`
-                                : formatRp(0)}
-                            </td>
+                            {showBonOffsetColumns && (
+                              <td className="px-4 py-3 text-right font-bold text-amber-800 tabular-nums">
+                                {filteredTotals.bonDeduction > 0
+                                  ? `- ${formatRp(filteredTotals.bonDeduction)}`
+                                  : formatRp(0)}
+                              </td>
+                            )}
+                            {showSisaKliringColumn && (
+                              <td className="px-4 py-3 text-right font-bold text-rose-800 tabular-nums">
+                                {filteredTotals.sisaKliringDeduction > 0
+                                  ? `- ${formatRp(filteredTotals.sisaKliringDeduction)}`
+                                  : formatRp(0)}
+                              </td>
+                            )}
                             <td className="px-4 py-3 text-right font-bold text-emerald-900 tabular-nums">
                               {formatRp(filteredTotals.netShuPayable)}
                             </td>
@@ -2490,6 +3079,11 @@ export default function TutupBuku({
                         ) : (
                           <td className="px-4 py-3 text-right font-bold text-emerald-900 tabular-nums">
                             {formatRp(filteredTotals.totalShu)}
+                          </td>
+                        )}
+                        {showExMemberStatusColumn && (
+                          <td className="px-4 py-3 text-right text-[11px] font-semibold text-slate-600">
+                            {exMemberSummary.exMemberCount} Eks-Anggota
                           </td>
                         )}
                       </tr>
@@ -2604,9 +3198,15 @@ export default function TutupBuku({
                     Satu klik akan mengunci laporan tahun {fiscalYear}, membukukan{' '}
                     {settings.payout_method === 'CASH_PAYOUT'
                       ? `kas keluar Pembagian SHU sebesar ${formatRp(effectiveNetShuCashOut)}`
-                      : `kredit simpanan SHU untuk ${enrichedMemberRows.filter((r) => (r.netShuPayable ?? r.totalShuReceived) > 0).length} anggota`}
+                      : `kredit simpanan SHU untuk ${enrichedMemberRows.filter((r) => !r._isExMember && (r.netShuPayable ?? r.totalShuReceived) > 0).length} anggota aktif`}
                     {offsetBonFromShu && bonOffsetSummary.totalBonOffset > 0
                       ? `, melunasi Bon Toko sebesar ${formatRp(bonOffsetSummary.totalBonOffset)} (${bonOffsetSummary.affectedMemberCount} anggota)`
+                      : ''}
+                    {exMemberSummary.totalSisaKliringOffset > 0
+                      ? `, memotong Sisa Kliring eks-anggota sebesar ${formatRp(exMemberSummary.totalSisaKliringOffset)} (${exMemberSummary.sisaKliringAffectedCount} eks-anggota)`
+                      : ''}
+                    {exMemberSummary.exMemberAccruedPayable > 0
+                      ? `, mencatat Titipan SHU Belum Diambil sebesar ${formatRp(exMemberSummary.exMemberAccruedPayable)}`
                       : ''}
                     , dan membuka saldo awal tahun buku {fiscalYear + 1} per 1 Januari {fiscalYear + 1}.
                   </p>
@@ -2818,12 +3418,38 @@ export default function TutupBuku({
                   </div>
                 )}
                 <div className="pt-2 border-t border-slate-200 flex justify-between">
-                  <span>Metode Penyaluran SHU:</span>
+                  <span>Metode Penyaluran SHU (Anggota Aktif):</span>
                   <strong className="text-slate-900">
                     {settings.payout_method === 'CASH_PAYOUT'
                       ? 'Tunai / Transfer (Kas Keluar)'
                       : `Kredit ke Simpanan (${settings.target_deposit_type_code})`}
                   </strong>
+                </div>
+                {exMemberSummary.totalSisaKliringOffset > 0 && (
+                  <div className="flex justify-between text-rose-800">
+                    <span>
+                      Auto-Offset Sisa Kliring ({exMemberSummary.sisaKliringAffectedCount} eks-anggota):
+                    </span>
+                    <strong>- {formatRp(exMemberSummary.totalSisaKliringOffset)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span>Mode Sisa SHU Eks-Anggota:</span>
+                  <strong className="text-slate-900">
+                    {exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+                      ? 'Titipan SHU Belum Diambil (Catat Kewajiban Passiva)'
+                      : 'Dibayarkan Tunai Langsung (Cash Out)'}
+                  </strong>
+                </div>
+                {exMemberSummary.exMemberAccruedPayable > 0 && (
+                  <div className="flex justify-between text-amber-800">
+                    <span>Titipan SHU Belum Diambil (Passiva):</span>
+                    <strong>{formatRp(exMemberSummary.exMemberAccruedPayable)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between text-slate-600">
+                  <span>Arsip monthly_summary_json pinjaman lunas yang akan diringkas:</span>
+                  <strong>{preview.prunedLoansCandidateCount ?? 0} akad</strong>
                 </div>
               </div>
 
