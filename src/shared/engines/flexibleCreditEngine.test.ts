@@ -3,7 +3,17 @@ import {
   addFlexibleCreditAmount,
   applyFlexibleCreditInstallment,
   cancelFlexibleCreditInstallment,
+  cancelFlexibleCreditInstallmentByRefOrNumber,
   createFlexibleCreditCycle,
+  hydrateFlexibleCreditStateFromRow,
+  isFlexibleCreditOverdue,
+  isValidFlexibleCreditType,
+  normalizeFlexibleCreditStatus,
+  normalizeFlexibleCreditType,
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+  parseFlexibleCreditMonthlySummaryJson,
+  parseFlexibleCreditYearlySummaryJson,
 } from './flexibleCreditEngine';
 
 describe('Mesin 3 — flexibleCreditEngine', () => {
@@ -170,5 +180,243 @@ describe('Mesin 3 — flexibleCreditEngine', () => {
     expect(paid.isCycleClosed).toBe(true);
     expect(paid.nextState.status).toBe('PAID');
     expect(paid.nextState.remaining_balance).toBe(0);
+  });
+
+  it('tracks seq, prev_rem, and new_rem across interleaved additions and installments', () => {
+    let credit = createFlexibleCreditCycle({
+      id: 'fc-bayar-1',
+      member_id: 'mem-3',
+      credit_type: 'BAYAR_SENDIRI',
+      opened_date: '2026-01-05',
+      due_date: '2026-03-05',
+      initial_amount: 2_000_000,
+      ref: 'BS-001',
+    });
+    expect(credit.additions[0]).toMatchObject({
+      seq: 1,
+      prev_rem: 0,
+      new_rem: 2_000_000,
+    });
+
+    const p1 = applyFlexibleCreditInstallment(credit, {
+      transactionDate: '2026-01-20',
+      amount: 500_000,
+      method: 'tunai',
+      ref: 'ANG-BS-1',
+    });
+    credit = p1.nextState;
+
+    credit = addFlexibleCreditAmount(credit, {
+      transactionDate: '2026-02-01',
+      amount: 1_000_000,
+      dueDate: '2026-04-01',
+      ref: 'BS-002',
+    });
+    expect(credit.remaining_balance).toBe(2_500_000);
+    expect(credit.additions[1]).toMatchObject({
+      seq: 2,
+      prev_rem: 1_500_000,
+      new_rem: 2_500_000,
+    });
+  });
+
+  it('parses JSON columns safely regardless of corrupt strings, nulls, or pre-parsed values', () => {
+    expect(parseFlexibleCreditAdditionsJson(null)).toEqual([]);
+    expect(parseFlexibleCreditAdditionsJson('')).toEqual([]);
+    expect(parseFlexibleCreditAdditionsJson('{bad json')).toEqual([]);
+    expect(parseFlexibleCreditAdditionsJson('{"not":"an_array"}')).toEqual([]);
+
+    const additionsJson = JSON.stringify([
+      {
+        seq: 1,
+        date: '2026-01-10',
+        amount: 250_000,
+        due_date: '2026-02-10',
+        prev_rem: 0,
+        new_rem: 250_000,
+        ref: 'POS-1',
+      },
+    ]);
+    expect(parseFlexibleCreditAdditionsJson(additionsJson)).toEqual([
+      {
+        seq: 1,
+        date: '2026-01-10',
+        period: '2026-01',
+        amount: 250_000,
+        due_date: '2026-02-10',
+        prev_rem: 0,
+        new_rem: 250_000,
+        ref: 'POS-1',
+      },
+    ]);
+
+    const compactAdditions = [
+      { dt: '2026-02-01', amt: '100000', due: '2026-03-01', ref: 'POS-2' },
+    ];
+    expect(parseFlexibleCreditAdditionsJson(compactAdditions)).toEqual([
+      {
+        date: '2026-02-01',
+        period: '2026-02',
+        amount: 100_000,
+        due_date: '2026-03-01',
+        ref: 'POS-2',
+      },
+    ]);
+
+    expect(parseFlexibleCreditInstallmentsJson('not-json')).toEqual([]);
+    expect(
+      parseFlexibleCreditInstallmentsJson([
+        { dt: '2026-02-15', amt: 50_000, rem_after: 200_000, m: 'tunai', ref: 'KW-10' },
+      ])
+    ).toEqual([
+      {
+        installment_number: 1,
+        date: '2026-02-15',
+        period: '2026-02',
+        amount: 50_000,
+        balance_after: 200_000,
+        method: 'tunai',
+        ref: 'KW-10',
+      },
+    ]);
+
+    expect(parseFlexibleCreditMonthlySummaryJson('{invalid')).toEqual({});
+    expect(
+      parseFlexibleCreditMonthlySummaryJson('{"2026-01":{"added":250000,"paid":50000,"end_bal":200000}}')
+    ).toEqual({
+      '2026-01': { added: 250_000, paid: 50_000, end_bal: 200_000 },
+    });
+
+    expect(parseFlexibleCreditYearlySummaryJson(undefined)).toEqual({});
+    expect(
+      parseFlexibleCreditYearlySummaryJson({ '2026': { added: 250_000, paid: 50_000, end_bal: 200_000 } })
+    ).toEqual({
+      '2026': { added: 250_000, paid: 50_000, end_bal: 200_000 },
+    });
+  });
+
+  it('hydrates D1 row and rebuilds summaries when monthly_summary_json is empty', () => {
+    expect(isValidFlexibleCreditType('bon_toko')).toBe(true);
+    expect(isValidFlexibleCreditType('INVALID')).toBe(false);
+    expect(normalizeFlexibleCreditType('dana_talangan')).toBe('DANA_TALANGAN');
+    expect(() => normalizeFlexibleCreditType('UNKNOWN')).toThrow(/tidak valid/i);
+    expect(normalizeFlexibleCreditType('UNKNOWN', 'BON_TOKO')).toBe('BON_TOKO');
+    expect(normalizeFlexibleCreditStatus('paid_off')).toBe('PAID');
+    expect(normalizeFlexibleCreditStatus('ACTIVE')).toBe('ACTIVE');
+
+    const hydrated = hydrateFlexibleCreditStateFromRow({
+      id: 'fc-hydrate-1',
+      member_id: 'mem-10',
+      credit_type: 'bon_toko',
+      opened_date: '2026-01-10',
+      last_addition_date: '2026-02-01',
+      due_date: '2026-02-28',
+      total_principal_accumulated: 300_000,
+      total_paid: 100_000,
+      remaining_balance: 200_000,
+      addition_count: 2,
+      installment_count: 1,
+      status: 'ACTIVE',
+      additions_json: JSON.stringify([
+        { date: '2026-01-10', period: '2026-01', amount: 200_000, due_date: '2026-02-10', ref: 'POS-1' },
+        { date: '2026-02-01', period: '2026-02', amount: 100_000, due_date: '2026-02-28', ref: 'POS-2' },
+      ]),
+      installments_json: JSON.stringify([
+        { installment_number: 1, date: '2026-02-10', period: '2026-02', amount: 100_000, balance_after: 200_000, ref: 'KW-1' },
+      ]),
+      monthly_summary_json: '{}',
+      yearly_summary_json: '{}',
+    });
+
+    expect(hydrated.credit_type).toBe('BON_TOKO');
+    expect(hydrated.remaining_balance).toBe(200_000);
+    expect(hydrated.monthly_summary).toEqual({
+      '2026-01': { added: 200_000, paid: 0, end_bal: 200_000 },
+      '2026-02': { added: 100_000, paid: 100_000, end_bal: 200_000 },
+    });
+    expect(hydrated.yearly_summary).toEqual({
+      '2026': { added: 300_000, paid: 100_000, end_bal: 200_000 },
+    });
+  });
+
+  it('detects overdue status accurately across dates and balances', () => {
+    const activeCredit = {
+      due_date: '2026-02-15',
+      remaining_balance: 150_000,
+      status: 'ACTIVE' as const,
+    };
+    expect(isFlexibleCreditOverdue(activeCredit, '2026-02-14')).toBe(false);
+    expect(isFlexibleCreditOverdue(activeCredit, '2026-02-15')).toBe(false);
+    expect(isFlexibleCreditOverdue(activeCredit, '2026-02-16')).toBe(true);
+    expect(
+      isFlexibleCreditOverdue(
+        { due_date: '2026-02-15', remaining_balance: 0, status: 'PAID' },
+        '2026-02-16'
+      )
+    ).toBe(false);
+    expect(isFlexibleCreditOverdue('2026-02-15', '2026-02-16', 50_000)).toBe(true);
+    expect(isFlexibleCreditOverdue('2026-02-15', '2026-02-16', 0)).toBe(false);
+  });
+
+  it('cancels installment by ref or installmentNumber and shifts summaries', () => {
+    let credit = createFlexibleCreditCycle({
+      id: 'fc-cancel-ref',
+      member_id: 'mem-11',
+      credit_type: 'DANA_TALANGAN',
+      opened_date: '2026-01-05',
+      due_date: '2026-02-05',
+      initial_amount: 500_000,
+    });
+    credit = applyFlexibleCreditInstallment(credit, {
+      transactionDate: '2026-01-15',
+      amount: 200_000,
+      ref: 'ANG-REF-1',
+    }).nextState;
+    credit = applyFlexibleCreditInstallment(credit, {
+      transactionDate: '2026-02-01',
+      amount: 300_000,
+      ref: 'ANG-REF-2',
+    }).nextState;
+
+    expect(credit.status).toBe('PAID');
+
+    // Cancel by ref (case-insensitive & whitespace tolerant)
+    const afterCancelRef = cancelFlexibleCreditInstallmentByRefOrNumber(credit, {
+      ref: '  ang-ref-1  ',
+    });
+    expect(afterCancelRef.cancelledInstallment.amount).toBe(200_000);
+    expect(afterCancelRef.nextState.status).toBe('ACTIVE');
+    expect(afterCancelRef.nextState.remaining_balance).toBe(200_000);
+    expect(afterCancelRef.nextState.installment_count).toBe(1);
+    expect(afterCancelRef.nextState.installments[0]).toMatchObject({
+      installment_number: 1,
+      ref: 'ANG-REF-2',
+      balance_after: 200_000,
+    });
+    expect(afterCancelRef.nextState.monthly_summary['2026-01']).toEqual({
+      added: 500_000,
+      paid: 0,
+      end_bal: 500_000,
+    });
+    expect(afterCancelRef.nextState.monthly_summary['2026-02']).toEqual({
+      added: 0,
+      paid: 300_000,
+      end_bal: 200_000,
+    });
+
+    // Cancel remaining by installmentNumber
+    const afterCancelNum = cancelFlexibleCreditInstallmentByRefOrNumber(
+      afterCancelRef.nextState,
+      { installmentNumber: 1 }
+    );
+    expect(afterCancelNum.nextState.remaining_balance).toBe(500_000);
+    expect(afterCancelNum.nextState.installment_count).toBe(0);
+
+    expect(() =>
+      cancelFlexibleCreditInstallmentByRefOrNumber(credit, { ref: 'TIDAK-ADA' })
+    ).toThrow(/tidak ditemukan/i);
+    expect(() => cancelFlexibleCreditInstallmentByRefOrNumber(credit, {})).toThrow(
+      /wajib diisi/i
+    );
   });
 });
