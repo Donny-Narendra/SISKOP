@@ -1,9 +1,15 @@
 import {
+  applyDepositIn,
+  createDepositEngineState,
+  inferDepositUsageMode,
   parseDepositSummaryJson,
   parseDepositYearlySummaryJson,
+  rebuildDepositSummaries,
+  type DepositEngineState,
+  type DepositUsageMode,
 } from '../../../src/shared/engines/depositSummaryEngine';
 import { applyFlexibleCreditInstallment } from '../../../src/shared/engines/flexibleCreditEngine';
-import { isValidPeriodKey } from '../../../src/shared/engines/loanScheduleEngine';
+import { isValidIsoDate, isValidPeriodKey } from '../../../src/shared/engines/loanScheduleEngine';
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
@@ -14,6 +20,12 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildBumpMemberDepositsSyncStmt,
+  buildUpdateMemberDepositEngineStmt,
+  hydrateDepositEngineState,
+  type MemberDepositEngineRow,
+} from '../../lib/depositEngineD1';
 import {
   analyzeFlexibleCreditsForPeriod,
   buildMarkFiscalMonthDirtyStmt,
@@ -32,6 +44,8 @@ import {
   hydrateFlexibleCreditFromRow,
   type FlexibleCreditD1Row,
 } from '../../lib/flexibleCreditEngineD1';
+import { pruneArchivedLoanMonthlySummaryInD1 } from '../../lib/loanEngineD1';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction, AuthUser } from '../../lib/types';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
@@ -2075,13 +2089,14 @@ async function upsertRatSettingsD1(db: D1Database, settings: RatShuSettingsD1): 
 async function resolveTargetDepositTypeD1(
   db: D1Database,
   targetCode: string
-): Promise<{ id: string; code: string; name: string }> {
+): Promise<{ id: string; code: string; name: string; usage_mode: DepositUsageMode }> {
   const res = await db
-    .prepare('SELECT id, code, name, can_be_withdrawn, is_active FROM deposit_types')
+    .prepare('SELECT id, code, name, usage_mode, can_be_withdrawn, is_active FROM deposit_types')
     .all<{
       id: string;
       code: string;
       name: string;
+      usage_mode?: string | null;
       can_be_withdrawn: number;
       is_active: number;
     }>();
@@ -2095,12 +2110,24 @@ async function resolveTargetDepositTypeD1(
       String(dt.code || '').toUpperCase() === String(targetCode || '').toUpperCase()
   );
   if (exactMatch) {
-    return { id: exactMatch.id, code: exactMatch.code || normalizedTarget, name: exactMatch.name || normalizedTarget };
+    const resolvedCode = exactMatch.code || normalizedTarget;
+    return {
+      id: exactMatch.id,
+      code: resolvedCode,
+      name: exactMatch.name || normalizedTarget,
+      usage_mode: inferDepositUsageMode(resolvedCode, exactMatch.usage_mode),
+    };
   }
 
   const withdrawable = activeTypes.find((dt) => Number(dt.can_be_withdrawn) === 1);
   if (withdrawable) {
-    return { id: withdrawable.id, code: withdrawable.code || DEFAULT_DEPOSIT_CODE, name: withdrawable.name };
+    const resolvedCode = withdrawable.code || DEFAULT_DEPOSIT_CODE;
+    return {
+      id: withdrawable.id,
+      code: resolvedCode,
+      name: withdrawable.name,
+      usage_mode: inferDepositUsageMode(resolvedCode, withdrawable.usage_mode),
+    };
   }
 
   throw new YearEndHttpError(
@@ -2205,15 +2232,6 @@ export async function executeYearEndClosingD1(
     );
   }
 
-  const savedSettings = await upsertRatSettingsD1(db, settings);
-  const preview = await computeYearEndPreviewD1(db, fiscalYear, savedSettings);
-  if (preview.isClosed) {
-    throw new YearEndHttpError(
-      409,
-      `Tahun buku ${fiscalYear} sudah berstatus CLOSED (terkunci) dan tidak dapat dieksekusi ulang.`
-    );
-  }
-
   const optionsObj =
     body.options && typeof body.options === 'object' && !Array.isArray(body.options)
       ? (body.options as Record<string, unknown>)
@@ -2221,52 +2239,155 @@ export async function executeYearEndClosingD1(
   const isOffsetEnabled = Boolean(
     optionsObj.offsetUnpaidStoreCredit ?? body.offsetUnpaidStoreCredit
   );
+  const exMemberUnclaimedShuMode = normalizeExMemberUnclaimedShuMode(
+    optionsObj.exMemberUnclaimedShuMode ?? body.exMemberUnclaimedShuMode
+  );
 
-  let effectiveMemberRows = preview.memberRows;
-  let totalBonOffset = 0;
-  let netCashShuOut = preview.memberShuTotal;
-  let totalNetMemberPayable = preview.totalDistributedToMembers;
-  let effectivePostShuCashBalance = preview.postShuCashBalance;
-  let effectivePostShuMemberSavings = preview.postShuMemberSavings;
-  let effectivePostStoreReceivable = preview.closingStoreReceivable;
+  const savedSettings = await upsertRatSettingsD1(db, settings);
+  const preview = await computeYearEndPreviewD1(db, fiscalYear, {
+    ...savedSettings,
+    exMemberUnclaimedShuMode,
+  });
+  if (preview.isClosed) {
+    throw new YearEndHttpError(
+      409,
+      `Tahun buku ${fiscalYear} sudah berstatus CLOSED (terkunci) dan tidak dapat dieksekusi ulang.`
+    );
+  }
 
-  if (isOffsetEnabled) {
-    const providedMap =
-      optionsObj.activeStoreCreditByMember && typeof optionsObj.activeStoreCreditByMember === 'object'
-        ? (optionsObj.activeStoreCreditByMember as Record<string, number>)
-        : null;
-    const bonMap = providedMap ?? (await getActiveStoreCreditByMemberD1(db, preview.closingDate));
+  const bonMap = isOffsetEnabled
+    ? optionsObj.activeStoreCreditByMember && typeof optionsObj.activeStoreCreditByMember === 'object'
+      ? (optionsObj.activeStoreCreditByMember as Record<string, number>)
+      : await getActiveStoreCreditByMemberD1(db, preview.closingDate)
+    : {};
 
-    effectiveMemberRows = preview.memberRows.map((row) => {
-      const remainingStoreCredit = Math.max(0, toIntRupiah(bonMap[row.memberId], 0));
-      const grossShu = Math.max(0, toIntRupiah(row.totalShuReceived, 0));
+  const activeSisaKliringRes = await db
+    .prepare(
+      `SELECT *
+       FROM flexible_credits
+       WHERE credit_type = 'SISA_KLIRING'
+         AND status = 'ACTIVE'
+         AND remaining_balance > 0`
+    )
+    .all<FlexibleCreditD1Row>();
+
+  const activeSisaKliringByMemberId = new Map<string, FlexibleCreditD1Row>();
+  const liveSisaKliringBalanceByMemberId = new Map<string, number>();
+  for (const fcRow of activeSisaKliringRes.results ?? []) {
+    if (!fcRow.member_id) continue;
+    if (!activeSisaKliringByMemberId.has(fcRow.member_id)) {
+      activeSisaKliringByMemberId.set(fcRow.member_id, fcRow);
+    }
+    const rem = Math.max(0, toIntRupiah(fcRow.remaining_balance, 0));
+    liveSisaKliringBalanceByMemberId.set(
+      fcRow.member_id,
+      (liveSisaKliringBalanceByMemberId.get(fcRow.member_id) || 0) + rem
+    );
+  }
+
+  const effectiveMemberRows: MemberShuPreviewRowD1[] = preview.memberRows.map((row) => {
+    const grossShu = Math.max(0, toIntRupiah(row.totalShuReceived, 0));
+
+    if (!row.isExMember) {
+      const remainingStoreCredit = isOffsetEnabled
+        ? Math.max(0, toIntRupiah(bonMap[row.memberId], 0))
+        : 0;
       const bonDeduction = Math.min(grossShu, remainingStoreCredit);
       const netShuPayable = Math.max(0, grossShu - bonDeduction);
       return {
         ...row,
+        memberStatus: 'ACTIVE',
+        isExMember: false,
         remainingStoreCredit,
         bonDeduction,
-        netShuPayable,
         remainingBonAfterShu: Math.max(0, remainingStoreCredit - bonDeduction),
+        activeSisaKliring: 0,
+        sisaKliringDeduction: 0,
+        remainingSisaKliringAfterShu: 0,
+        netShuPayable,
+        payoutStatus: 'PAID',
       };
-    });
+    }
 
-    totalBonOffset = effectiveMemberRows.reduce((s, r) => s + toIntRupiah(r.bonDeduction, 0), 0);
-    totalNetMemberPayable = effectiveMemberRows.reduce(
-      (s, r) => s + toIntRupiah(r.netShuPayable ?? r.totalShuReceived, 0),
-      0
+    const activeSisaKliring = Math.max(
+      0,
+      liveSisaKliringBalanceByMemberId.get(row.memberId) ?? toIntRupiah(row.activeSisaKliring, 0)
     );
-    netCashShuOut = Math.max(0, preview.memberShuTotal - totalBonOffset);
-    effectivePostShuCashBalance =
-      savedSettings.payout_method === 'CASH_PAYOUT'
-        ? preview.closingCashBalance - netCashShuOut
-        : preview.closingCashBalance;
-    effectivePostShuMemberSavings =
-      savedSettings.payout_method === 'CREDIT_SAVINGS'
-        ? preview.closingMemberSavings + totalNetMemberPayable
-        : preview.closingMemberSavings;
-    effectivePostStoreReceivable = Math.max(0, preview.closingStoreReceivable - totalBonOffset);
-  }
+    const sisaKliringDeduction =
+      activeSisaKliring > 0 ? Math.min(grossShu, activeSisaKliring) : 0;
+    const remainingSisaKliringAfterShu = Math.max(0, activeSisaKliring - sisaKliringDeduction);
+    const netShuPayable = Math.max(0, grossShu - sisaKliringDeduction);
+    const exMemberPayoutMode: ExMemberShuPayoutMode =
+      sisaKliringDeduction > 0 && netShuPayable === 0
+        ? 'OFFSET_TO_DEBT'
+        : exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+          ? 'ACCRUED_PAYABLE'
+          : 'CASH_PAYOUT';
+    const payoutStatus =
+      exMemberPayoutMode === 'ACCRUED_PAYABLE' && netShuPayable > 0 ? 'ACCRUED_PAYABLE' : 'PAID';
+
+    return {
+      ...row,
+      isExMember: true,
+      remainingStoreCredit: 0,
+      bonDeduction: 0,
+      remainingBonAfterShu: 0,
+      activeSisaKliring,
+      sisaKliringDeduction,
+      remainingSisaKliringAfterShu,
+      netShuPayable,
+      exMemberPayoutMode,
+      payoutStatus,
+    };
+  });
+
+  const activeRows = effectiveMemberRows.filter((r) => !r.isExMember);
+  const exMemberRows = effectiveMemberRows.filter((r) => r.isExMember);
+
+  const totalBonOffset = activeRows.reduce((s, r) => s + toIntRupiah(r.bonDeduction, 0), 0);
+  const totalSisaKliringOffset = exMemberRows.reduce(
+    (s, r) => s + toIntRupiah(r.sisaKliringDeduction, 0),
+    0
+  );
+  const shuAccruedPayable = exMemberRows
+    .filter((r) => r.payoutStatus === 'ACCRUED_PAYABLE')
+    .reduce((s, r) => s + toIntRupiah(r.netShuPayable, 0), 0);
+  const exMemberCashOut = exMemberRows
+    .filter((r) => r.payoutStatus === 'PAID')
+    .reduce((s, r) => s + toIntRupiah(r.netShuPayable, 0), 0);
+  const activeNetTotal = activeRows.reduce(
+    (s, r) => s + toIntRupiah(r.netShuPayable ?? r.totalShuReceived, 0),
+    0
+  );
+
+  const netCashShuOut =
+    savedSettings.payout_method === 'CASH_PAYOUT'
+      ? exMemberRows.length === 0 && !isOffsetEnabled
+        ? preview.memberShuTotal
+        : activeNetTotal + exMemberCashOut
+      : exMemberCashOut;
+
+  const effectivePostShuCashBalance = preview.closingCashBalance - netCashShuOut;
+  const effectivePostShuMemberSavings =
+    savedSettings.payout_method === 'CREDIT_SAVINGS'
+      ? preview.closingMemberSavings + activeNetTotal
+      : preview.closingMemberSavings;
+  const effectivePostStoreReceivable = Math.max(0, preview.closingStoreReceivable - totalBonOffset);
+
+  const activeCreditTargets =
+    savedSettings.payout_method === 'CREDIT_SAVINGS'
+      ? activeRows
+          .map((r) => ({
+            ...r,
+            creditAmount: Math.max(0, toIntRupiah(r.netShuPayable ?? r.totalShuReceived, 0)),
+          }))
+          .filter((r) => r.creditAmount > 0)
+      : [];
+
+  const targetType =
+    savedSettings.payout_method === 'CREDIT_SAVINGS' && activeCreditTargets.length > 0
+      ? await resolveTargetDepositTypeD1(db, savedSettings.target_deposit_type_code)
+      : null;
 
   const closingId = crypto.randomUUID();
   const cleanNotes = typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim() : null;
@@ -2285,7 +2406,7 @@ export async function executeYearEndClosingD1(
          member_borrower_amount, member_depositor_amount,
          management_fund_amount, employee_fund_amount, social_fund_amount, education_fund_amount,
          member_shu_pct, other_fund_pct, member_business_pct, member_capital_pct,
-         target_deposit_type_code, payout_method, shu_distribution_basis,
+         target_deposit_type_code, payout_method, shu_distribution_basis, shu_accrued_payable,
          status, notes, executed_at
        ) VALUES (
          ?, ?, ?, ?,
@@ -2298,7 +2419,7 @@ export async function executeYearEndClosingD1(
          ?, ?,
          ?, ?, ?, ?,
          ?, ?, ?, ?,
-         ?, ?, ?,
+         ?, ?, ?, ?,
          'CLOSED', ?, ?
        )`
     )
@@ -2342,6 +2463,7 @@ export async function executeYearEndClosingD1(
       savedSettings.target_deposit_type_code,
       savedSettings.payout_method,
       savedSettings.shu_distribution_basis,
+      shuAccruedPayable,
       cleanNotes,
       nowIso
     )
@@ -2354,7 +2476,7 @@ export async function executeYearEndClosingD1(
            id, closing_id, fiscal_year, member_id,
            total_savings_contribution, total_transaction_contribution,
            jasa_modal_amount, jasa_usaha_amount, total_shu_received, payout_status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID')`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         crypto.randomUUID(),
@@ -2365,15 +2487,16 @@ export async function executeYearEndClosingD1(
         row.totalTransactionContribution,
         row.jasaModalAmount,
         row.jasaUsahaAmount,
-        row.totalShuReceived
+        row.totalShuReceived,
+        row.payoutStatus ?? 'PAID'
       )
   );
-  await executeChunkedBatch(db, distStmts, 40);
+  await executeChunkedBatch(db, distStmts, 25);
 
   // Pelunasan kompensasi Bon Toko ke Mesin 3 (`flexible_credits` BON_TOKO) bila aktif & totalBonOffset > 0
   let settledBonMembersCount = 0;
   if (isOffsetEnabled && totalBonOffset > 0) {
-    const bonRows = effectiveMemberRows.filter((r) => toIntRupiah(r.bonDeduction, 0) > 0);
+    const bonRows = activeRows.filter((r) => toIntRupiah(r.bonDeduction, 0) > 0);
     const activeBonRes = await db
       .prepare(
         `SELECT *
@@ -2424,21 +2547,125 @@ export async function executeYearEndClosingD1(
 
     if (bonStmts.length > 0) {
       bonStmts.push(buildBumpFlexibleCreditsSyncStmt(db));
-      await executeChunkedBatch(db, bonStmts, 40);
+      await executeChunkedBatch(db, bonStmts, 25);
     }
+  }
+
+  // Auto-offset SHU Eks-Anggota RESIGNED_DEBT ke SISA_KLIRING (0 cash_flow untuk bagian offset)
+  let settledSisaKliringCount = 0;
+  let upgradedToResignedCount = 0;
+  if (totalSisaKliringOffset > 0) {
+    const skStmts: D1PreparedStatement[] = [];
+    let skSeq = 1;
+
+    for (const r of exMemberRows) {
+      const deduction = toIntRupiah(r.sisaKliringDeduction, 0);
+      if (deduction <= 0) continue;
+
+      const fcRow = activeSisaKliringByMemberId.get(r.memberId);
+      if (!fcRow) continue;
+
+      const engineState = hydrateFlexibleCreditFromRow(fcRow);
+      const payAmt = Math.min(deduction, engineState.remaining_balance);
+      if (payAmt <= 0) continue;
+
+      const receiptNo = `SHU-SK-${fiscalYear}-${String(skSeq).padStart(4, '0')}`;
+      skSeq += 1;
+
+      const { nextState } = applyFlexibleCreditInstallment(engineState, {
+        transactionDate: preview.closingDate,
+        amount: payAmt,
+        method: 'KOMPENSASI_SHU',
+        ref: receiptNo,
+        notes: `Kompensasi Potong SHU RAT Tahun Buku ${fiscalYear} atas Sisa Kliring`,
+      });
+
+      skStmts.push(
+        buildUpdateFlexibleCreditEngineStmt(db, fcRow.updated_at, nextState, nowIso)
+      );
+      settledSisaKliringCount += 1;
+
+      if (nextState.remaining_balance === 0 && nextState.status === 'PAID') {
+        skStmts.push(
+          db
+            .prepare(
+              `UPDATE anggota
+               SET membership_status = 'RESIGNED',
+                   status = 'nonaktif',
+                   updated_at = ?
+               WHERE id = ?
+                 AND membership_status = 'RESIGNED_DEBT'`
+            )
+            .bind(nowIso, r.memberId)
+        );
+        r.memberStatus = 'RESIGNED';
+        upgradedToResignedCount += 1;
+      }
+    }
+
+    if (skStmts.length > 0) {
+      skStmts.push(buildBumpFlexibleCreditsSyncStmt(db));
+      if (upgradedToResignedCount > 0) {
+        skStmts.push(bumpSyncVersionStmt(db, 'anggota'));
+      }
+      await executeChunkedBatch(db, skStmts, 25);
+    }
+  }
+
+  // Perbarui member_settlements agar eks-anggota tidak pernah muncul ulang pada RAT tahun Y+1
+  const settlementUpdateStmts: D1PreparedStatement[] = [];
+  for (const r of exMemberRows) {
+    if (!r.settlementId) continue;
+    const compensated = toIntRupiah(r.sisaKliringDeduction, 0);
+    const distributed = toIntRupiah(r.netShuPayable, 0);
+    const shuStatus =
+      r.exMemberPayoutMode === 'OFFSET_TO_DEBT'
+        ? 'COMPENSATED_TO_DEBT'
+        : r.payoutStatus === 'ACCRUED_PAYABLE'
+          ? 'ACCRUED_PAYABLE'
+          : 'DISTRIBUTED';
+    const shuPayoutMode = r.exMemberPayoutMode ?? 'CASH_PAYOUT';
+
+    settlementUpdateStmts.push(
+      db
+        .prepare(
+          `UPDATE member_settlements
+           SET shu_status = ?,
+               shu_closing_id = ?,
+               shu_distributed_amount = ?,
+               shu_compensated_amount = ?,
+               shu_payout_mode = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(shuStatus, closingId, distributed, compensated, shuPayoutMode, nowIso, r.settlementId)
+    );
+  }
+  if (settlementUpdateStmts.length > 0) {
+    await executeChunkedBatch(db, settlementUpdateStmts, 25);
   }
 
   let cashFlowInserted = false;
   let creditedSavingsCount = 0;
 
-  if (preview.memberShuTotal > 0) {
+  if (preview.memberShuTotal > 0 || netCashShuOut > 0 || activeCreditTargets.length > 0) {
+    const fmtRp = (n: number) => 'Rp ' + Math.round(n).toLocaleString('id-ID');
+
     if (savedSettings.payout_method === 'CASH_PAYOUT') {
-      const cashOutAmount = isOffsetEnabled ? netCashShuOut : preview.memberShuTotal;
-      if (cashOutAmount > 0) {
-        const fmtRp = (n: number) => 'Rp ' + Math.round(n).toLocaleString('id-ID');
+      if (netCashShuOut > 0) {
+        const deductionNotes: string[] = [];
+        if (isOffsetEnabled && totalBonOffset > 0) {
+          deductionNotes.push(`Kompensasi Bon Toko ${fmtRp(totalBonOffset)}`);
+        }
+        if (totalSisaKliringOffset > 0) {
+          deductionNotes.push(`Kompensasi Sisa Kliring ${fmtRp(totalSisaKliringOffset)}`);
+        }
+        if (shuAccruedPayable > 0) {
+          deductionNotes.push(`Titipan SHU Belum Diambil ${fmtRp(shuAccruedPayable)}`);
+        }
         const cfDesc =
-          isOffsetEnabled && totalBonOffset > 0
-            ? `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear} (Alokasi ${fmtRp(preview.memberShuTotal)} − Kompensasi Bon Toko ${fmtRp(totalBonOffset)})`
+          deductionNotes.length > 0
+            ? `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear} (Alokasi ${fmtRp(preview.memberShuTotal)} − ${deductionNotes.join(', ')})`
             : `Pembagian SHU Anggota RAT Tahun Buku ${fiscalYear}`;
         await db
           .prepare(
@@ -2449,7 +2676,7 @@ export async function executeYearEndClosingD1(
           )
           .bind(
             crypto.randomUUID(),
-            cashOutAmount,
+            netCashShuOut,
             closingId,
             cfDesc,
             preview.closingDate,
@@ -2460,86 +2687,132 @@ export async function executeYearEndClosingD1(
         cashFlowInserted = true;
       }
     } else {
-      const targetType = await resolveTargetDepositTypeD1(db, savedSettings.target_deposit_type_code);
-      const rowsToCredit = effectiveMemberRows
-        .map((r) => ({
-          ...r,
-          creditAmount: isOffsetEnabled
-            ? Math.max(0, toIntRupiah(r.netShuPayable ?? r.totalShuReceived, 0))
-            : Math.max(0, toIntRupiah(r.totalShuReceived, 0)),
-        }))
-        .filter((r) => r.creditAmount > 0);
-
-      if (rowsToCredit.length > 0) {
+      // CREDIT_SAVINGS: hanya mengkreditkan rekening Engine 2 `member_deposits` milik anggota ACTIVE (0 deposit_transactions)
+      if (targetType && activeCreditTargets.length > 0) {
         const existingMdsRes = await db
-          .prepare('SELECT id, member_id, balance FROM member_deposits WHERE deposit_type_id = ?')
+          .prepare(
+            `SELECT md.id, md.member_id, md.deposit_type_id,
+                    COALESCE(md.deposit_type_code, dt.code) AS deposit_type_code,
+                    dt.usage_mode AS dt_usage_mode,
+                    md.balance, md.total_in_all_time, md.total_out_all_time,
+                    md.last_paid_period, md.custom_monthly_rate,
+                    md.status, md.is_terminated,
+                    md.monthly_summary_json, md.yearly_summary_json
+             FROM member_deposits md
+             LEFT JOIN deposit_types dt ON dt.id = md.deposit_type_id
+             WHERE md.deposit_type_id = ?`
+          )
           .bind(targetType.id)
-          .all<{ id: string; member_id: string; balance: number }>();
+          .all<MemberDepositEngineRow>();
 
-        const mdByMemberId = new Map<string, { id: string; balance: number }>();
+        const stateByMemberId = new Map<string, DepositEngineState>();
         for (const md of existingMdsRes.results ?? []) {
-          mdByMemberId.set(md.member_id, { id: md.id, balance: toIntRupiah(md.balance, 0) });
+          stateByMemberId.set(md.member_id, hydrateDepositEngineState(md));
         }
 
         const createMdStmts: D1PreparedStatement[] = [];
-        for (const r of rowsToCredit) {
-          if (!mdByMemberId.has(r.memberId)) {
+        for (const r of activeCreditTargets) {
+          if (!stateByMemberId.has(r.memberId)) {
             const newMdId = crypto.randomUUID();
-            mdByMemberId.set(r.memberId, { id: newMdId, balance: 0 });
+            stateByMemberId.set(
+              r.memberId,
+              createDepositEngineState({
+                id: newMdId,
+                member_id: r.memberId,
+                deposit_type_code: targetType.code,
+                usage_mode: targetType.usage_mode,
+              })
+            );
             createMdStmts.push(
               db
                 .prepare(
-                  'INSERT INTO member_deposits (id, member_id, deposit_type_id, balance) VALUES (?, ?, ?, 0)'
+                  `INSERT INTO member_deposits (
+                     id, member_id, deposit_type_id, deposit_type_code, balance,
+                     total_in_all_time, total_out_all_time, last_paid_period, custom_monthly_rate,
+                     status, monthly_summary_json, yearly_summary_json, is_terminated,
+                     created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, 0, 0, 0, NULL, NULL, 'ACTIVE', '{}', '{}', 0, ?, ?)`
                 )
-                .bind(newMdId, r.memberId, targetType.id)
+                .bind(newMdId, r.memberId, targetType.id, targetType.code, nowIso, nowIso)
             );
           }
         }
-        await executeChunkedBatch(db, createMdStmts, 40);
+        if (createMdStmts.length > 0) {
+          await executeChunkedBatch(db, createMdStmts, 25);
+        }
 
         const creditStmts: D1PreparedStatement[] = [];
-        for (const r of rowsToCredit) {
-          const md = mdByMemberId.get(r.memberId);
-          if (!md) continue;
+        const periodKey = `${fiscalYear}-12`;
+        for (const r of activeCreditTargets) {
+          const currentState = stateByMemberId.get(r.memberId);
+          if (!currentState || currentState.status !== 'ACTIVE') continue;
           const refNo = `SHU-RAT-${fiscalYear}-${r.nrp || r.memberId.slice(0, 6)}`;
-          creditStmts.push(
-            db
-              .prepare(
-                `INSERT INTO deposit_transactions (
-                   id, member_deposit_id, amount, transaction_type,
-                   for_month, for_year, period_month, period_year,
-                   transaction_date, payment_method, reference_no, description,
-                   created_by, created_at
-                 ) VALUES (?, ?, ?, 'deposit', 12, ?, 12, ?, ?, 'kredit_shu_rat', ?, ?, ?, ?)`
-              )
-              .bind(
-                crypto.randomUUID(),
-                md.id,
-                r.creditAmount,
-                fiscalYear,
-                fiscalYear,
-                preview.closingDate,
-                refNo,
-                `Pembagian SHU RAT Tahun Buku ${fiscalYear} — ${targetType.name} (Jasa Modal + Jasa Usaha)`,
-                user.id,
-                `${fiscalYear}-12-31T23:59:00.000Z`
-              ),
-            db
-              .prepare(
-                `UPDATE member_deposits
-                 SET balance = COALESCE(balance, 0) + ?, updated_at = ?
-                 WHERE id = ?`
-              )
-              .bind(r.creditAmount, nowIso, md.id)
-          );
+          const nextState = applyDepositIn(currentState, {
+            amount: r.creditAmount,
+            periodKey,
+            ref: refNo,
+            marksCompliancePaid: false,
+          });
+          creditStmts.push(buildUpdateMemberDepositEngineStmt(db, nextState, nowIso));
           creditedSavingsCount += 1;
         }
-        await executeChunkedBatch(db, creditStmts, 40);
-        if (creditedSavingsCount > 0) {
-          await safeRecalculateDashboardMetrics(db);
+        if (creditStmts.length > 0) {
+          creditStmts.push(buildBumpMemberDepositsSyncStmt(db));
+          await executeChunkedBatch(db, creditStmts, 25);
         }
       }
+
+      // Eks-anggota tidak memiliki rekening simpanan aktif: sisa SHU bersih dibayarkan tunai bila CASH_PAYOUT
+      if (exMemberCashOut > 0) {
+        await db
+          .prepare(
+            `INSERT INTO cash_flow (
+               id, direction, amount, category, reference_id, description,
+               transaction_date, created_by, created_at
+             ) VALUES (?, 'out', ?, 'PEMBAGIAN_SHU_RAT', ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            exMemberCashOut,
+            closingId,
+            `Pembagian SHU Tunai Eks-Anggota RAT Tahun Buku ${fiscalYear}`,
+            preview.closingDate,
+            user.id,
+            `${fiscalYear}-12-31T23:59:00.000Z`
+          )
+          .run();
+        cashFlowInserted = true;
+      }
+
+      if (creditedSavingsCount > 0) {
+        await safeRecalculateDashboardMetrics(db);
+      }
     }
+  }
+
+  // Pruning arsip monthly_summary_json pada akad pinjaman lunas (tahunan + tahun sebelumnya yang 0 akad aktif)
+  const loansForPruningRes = await db
+    .prepare(
+      `SELECT status, disbursed_at, approved_at, transaction_date, created_at, monthly_summary_json
+       FROM loans`
+    )
+    .all<{
+      status: string | null;
+      disbursed_at: string | null;
+      approved_at: string | null;
+      transaction_date: string | null;
+      created_at: string | null;
+      monthly_summary_json: string | null;
+    }>();
+  const { candidateYears } = countLoanPruningCandidates(
+    loansForPruningRes.results ?? [],
+    fiscalYear
+  );
+  const pruneTargetYears = Array.from(new Set([...candidateYears, fiscalYear])).sort((a, b) => a - b);
+  let prunedLoansCount = 0;
+  for (const yr of pruneTargetYears) {
+    const pruneRes = await pruneArchivedLoanMonthlySummaryInD1(db, yr);
+    prunedLoansCount += pruneRes.prunedLoansCount;
   }
 
   await markFiscalMonthDirtySafe(
@@ -2565,13 +2838,22 @@ export async function executeYearEndClosingD1(
     totalBonOffset,
     netCashShuOut,
     settledBonMembersCount,
+    totalSisaKliringOffset,
+    settledSisaKliringCount,
+    upgradedToResignedCount,
+    shuAccruedPayable,
+    prunedLoansCount,
+    effectivePostStoreReceivable,
     preview: {
       ...preview,
       postShuCashBalance: effectivePostShuCashBalance,
       postShuMemberSavings: effectivePostShuMemberSavings,
+      shuAccruedPayable,
+      totalSisaKliringOffset,
+      prunedLoansCount,
       isClosed: true,
       closingRecord,
-      memberRows: effectiveMemberRows.map((r) => ({ ...r, payoutStatus: 'PAID' })),
+      memberRows: effectiveMemberRows,
     },
   };
 }
@@ -2722,6 +3004,178 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       return jsonResponse({ result }, 200);
     }
 
+    if (action === 'claim_accrued_shu') {
+      const memberId = String(body.member_id ?? body.memberId ?? '').trim();
+      if (!memberId) {
+        return jsonResponse({ error: 'member_id wajib diisi.' }, 400);
+      }
+
+      const fiscalYear = Math.trunc(Number(body.fiscal_year ?? body.fiscalYear));
+      if (!Number.isInteger(fiscalYear) || fiscalYear < 2000 || fiscalYear > 2100) {
+        return jsonResponse({ error: 'fiscal_year tidak valid (wajib 2000-2100).' }, 400);
+      }
+
+      const rawClaimDate = body.claim_date ?? body.claimDate;
+      const claimDate =
+        typeof rawClaimDate === 'string' && rawClaimDate.trim()
+          ? rawClaimDate.trim()
+          : getTodayJakartaIso();
+      if (!isValidIsoDate(claimDate)) {
+        return jsonResponse({ error: 'claim_date harus berformat YYYY-MM-DD yang valid.' }, 400);
+      }
+
+      const closingRow = await env.DB.prepare(
+        `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
+         FROM fiscal_year_closings
+         WHERE fiscal_year = ? AND status = 'CLOSED'
+         LIMIT 1`
+      )
+        .bind(fiscalYear)
+        .first<{
+          id: string;
+          fiscal_year: number;
+          closing_date: string;
+          shu_accrued_payable: number;
+          status: string;
+        }>();
+      if (!closingRow) {
+        return jsonResponse(
+          { error: `Tahun buku ${fiscalYear} belum berstatus CLOSED.` },
+          404
+        );
+      }
+
+      const distRow = await env.DB.prepare(
+        `SELECT smd.id, smd.closing_id, smd.fiscal_year, smd.member_id,
+                smd.total_shu_received, smd.payout_status,
+                a.nrp AS member_nrp, a.nama AS member_nama
+         FROM shu_member_distributions smd
+         LEFT JOIN anggota a ON a.id = smd.member_id
+         WHERE smd.closing_id = ? AND smd.member_id = ?
+         LIMIT 1`
+      )
+        .bind(closingRow.id, memberId)
+        .first<{
+          id: string;
+          closing_id: string;
+          fiscal_year: number;
+          member_id: string;
+          total_shu_received: number;
+          payout_status: string;
+          member_nrp: string | null;
+          member_nama: string | null;
+        }>();
+      if (!distRow) {
+        return jsonResponse(
+          { error: `Data distribusi SHU anggota untuk tahun buku ${fiscalYear} tidak ditemukan.` },
+          404
+        );
+      }
+      if (String(distRow.payout_status || '').trim().toUpperCase() !== 'ACCRUED_PAYABLE') {
+        return jsonResponse(
+          {
+            error: `SHU anggota berstatus "${distRow.payout_status}" dan tidak berstatus ACCRUED_PAYABLE.`,
+          },
+          409
+        );
+      }
+
+      const settlementRow = await env.DB.prepare(
+        `SELECT id, shu_status, shu_distributed_amount, shu_compensated_amount
+         FROM member_settlements
+         WHERE member_id = ?
+           AND (shu_closing_id = ? OR shu_eligible_year = ?)
+         ORDER BY CASE WHEN shu_closing_id = ? THEN 0 ELSE 1 END ASC, created_at DESC
+         LIMIT 1`
+      )
+        .bind(memberId, closingRow.id, fiscalYear, closingRow.id)
+        .first<{
+          id: string;
+          shu_status: string | null;
+          shu_distributed_amount: number | null;
+          shu_compensated_amount: number | null;
+        }>();
+
+      const netPayable =
+        settlementRow && toIntRupiah(settlementRow.shu_distributed_amount, 0) > 0
+          ? toIntRupiah(settlementRow.shu_distributed_amount, 0)
+          : Math.max(
+              0,
+              toIntRupiah(distRow.total_shu_received, 0) -
+                toIntRupiah(settlementRow?.shu_compensated_amount, 0)
+            );
+      if (netPayable <= 0) {
+        return jsonResponse(
+          { error: 'Nominal Titipan SHU bersih yang dapat diserahkan adalah Rp 0.' },
+          400
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const cashFlowId = crypto.randomUUID();
+      const cfRefId = settlementRow?.id ?? memberId;
+      const memberLabel = [distRow.member_nrp, distRow.member_nama]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .join(' - ');
+      const cfDesc = memberLabel
+        ? `Pembayaran Titipan SHU Eks-Anggota Tahun Buku ${fiscalYear} — ${memberLabel}`
+        : `Pembayaran Titipan SHU Eks-Anggota Tahun Buku ${fiscalYear}`;
+
+      const claimStmts: D1PreparedStatement[] = [
+        env.DB.prepare(
+          `INSERT INTO cash_flow (
+             id, direction, amount, category, reference_id, description,
+             transaction_date, created_by, created_at
+           ) VALUES (?, 'out', ?, 'PEMBAYARAN_TITIPAN_SHU', ?, ?, ?, ?, ?)`
+        ).bind(cashFlowId, netPayable, cfRefId, cfDesc, claimDate, data.user.id, nowIso),
+        env.DB.prepare(
+          `UPDATE shu_member_distributions
+           SET payout_status = 'PAID'
+           WHERE id = ?
+             AND UPPER(COALESCE(payout_status, '')) = 'ACCRUED_PAYABLE'`
+        ).bind(distRow.id),
+      ];
+
+      if (settlementRow) {
+        claimStmts.push(
+          env.DB.prepare(
+            `UPDATE member_settlements
+             SET shu_status = 'DISTRIBUTED',
+                 shu_payout_mode = 'CASH_PAYOUT',
+                 updated_at = ?
+             WHERE id = ?`
+          ).bind(nowIso, settlementRow.id)
+        );
+      }
+
+      const dirtyStmt = buildMarkFiscalMonthDirtyStmt(env.DB, claimDate, nowIso);
+      if (dirtyStmt) {
+        claimStmts.push(dirtyStmt);
+      }
+
+      await env.DB.batch(claimStmts);
+
+      return jsonResponse(
+        {
+          success: true,
+          claim: {
+            fiscal_year: fiscalYear,
+            closing_id: closingRow.id,
+            member_id: memberId,
+            member_nrp: distRow.member_nrp ?? '',
+            member_nama: distRow.member_nama ?? 'Eks-Anggota',
+            settlement_id: settlementRow?.id ?? null,
+            amount_paid: netPayable,
+            claim_date: claimDate,
+            cash_flow_id: cashFlowId,
+            payout_status: 'PAID',
+            shu_status: 'DISTRIBUTED',
+          },
+        },
+        200
+      );
+    }
+
     if (action === 'prior_adjustment') {
       const closedFiscalYear = Math.trunc(Number(body.closedFiscalYear ?? body.closed_fiscal_year));
       if (!Number.isInteger(closedFiscalYear) || closedFiscalYear < 2000 || closedFiscalYear > 2100) {
@@ -2828,51 +3282,103 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         }
 
         const existingMd = await env.DB.prepare(
-          'SELECT id, balance FROM member_deposits WHERE member_id = ? AND deposit_type_id = ? LIMIT 1'
+          `SELECT md.id, md.member_id, md.deposit_type_id,
+                  COALESCE(md.deposit_type_code, dt.code) AS deposit_type_code,
+                  dt.usage_mode AS dt_usage_mode,
+                  md.balance, md.total_in_all_time, md.total_out_all_time,
+                  md.last_paid_period, md.custom_monthly_rate,
+                  md.status, md.is_terminated,
+                  md.monthly_summary_json, md.yearly_summary_json
+           FROM member_deposits md
+           LEFT JOIN deposit_types dt ON dt.id = md.deposit_type_id
+           WHERE md.member_id = ? AND md.deposit_type_id = ?
+           LIMIT 1`
         )
           .bind(memberId, targetType.id)
-          .first<{ id: string; balance: number }>();
+          .first<MemberDepositEngineRow>();
 
         let memberDepositId = existingMd?.id || '';
-        if (!memberDepositId) {
+        let depositState: DepositEngineState;
+        if (!existingMd) {
+          if (direction === 'DECREASE') {
+            return jsonResponse(
+              {
+                error: `Rekening simpanan ${targetType.name} anggota belum ada atau bersaldo Rp 0 sehingga tidak dapat dikurangi.`,
+              },
+              400
+            );
+          }
           memberDepositId = crypto.randomUUID();
+          depositState = createDepositEngineState({
+            id: memberDepositId,
+            member_id: memberId,
+            deposit_type_code: targetType.code,
+            usage_mode: targetType.usage_mode,
+          });
           stmts.push(
             env.DB.prepare(
-              'INSERT INTO member_deposits (id, member_id, deposit_type_id, balance) VALUES (?, ?, ?, 0)'
-            ).bind(memberDepositId, memberId, targetType.id)
+              `INSERT INTO member_deposits (
+                 id, member_id, deposit_type_id, deposit_type_code, balance,
+                 total_in_all_time, total_out_all_time, last_paid_period, custom_monthly_rate,
+                 status, monthly_summary_json, yearly_summary_json, is_terminated,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, 0, 0, 0, NULL, NULL, 'ACTIVE', '{}', '{}', 0, ?, ?)`
+            ).bind(memberDepositId, memberId, targetType.id, targetType.code, nowIso, nowIso)
           );
+        } else {
+          depositState = hydrateDepositEngineState(existingMd);
+          if (depositState.status !== 'ACTIVE') {
+            return jsonResponse(
+              { error: `Rekening simpanan ${targetType.name} berstatus CLOSED dan tidak dapat dikoreksi.` },
+              400
+            );
+          }
         }
 
-        depositTransactionId = crypto.randomUUID();
-        const txType = direction === 'INCREASE' ? 'deposit' : 'withdrawal';
-        const signedDelta = direction === 'INCREASE' ? cleanAmount : -cleanAmount;
+        const effectivePeriodKey = `${effectiveYear}-01`;
+        let nextDepositState: DepositEngineState;
+        if (direction === 'INCREASE') {
+          nextDepositState = applyDepositIn(depositState, {
+            amount: cleanAmount,
+            periodKey: effectivePeriodKey,
+            ref: cleanRef,
+            marksCompliancePaid: false,
+          });
+        } else {
+          if (cleanAmount > depositState.balance) {
+            return jsonResponse(
+              {
+                error: `Nominal pengurangan koreksi (Rp ${cleanAmount.toLocaleString('id-ID')}) melebihi saldo simpanan saat ini (Rp ${depositState.balance.toLocaleString('id-ID')}).`,
+              },
+              400
+            );
+          }
+          const existingBucket = depositState.monthly_summary[effectivePeriodKey] ?? {
+            in: 0,
+            out: 0,
+            end_bal: depositState.balance,
+            paid: false,
+            refs: [],
+          };
+          const refs = existingBucket.refs ? [...existingBucket.refs, cleanRef] : [cleanRef];
+          nextDepositState = rebuildDepositSummaries({
+            ...depositState,
+            monthly_summary: {
+              ...depositState.monthly_summary,
+              [effectivePeriodKey]: {
+                in: existingBucket.in,
+                out: existingBucket.out + cleanAmount,
+                end_bal: existingBucket.end_bal,
+                paid: existingBucket.paid,
+                refs,
+              },
+            },
+          });
+        }
 
         stmts.push(
-          env.DB.prepare(
-            `INSERT INTO deposit_transactions (
-               id, member_deposit_id, amount, transaction_type,
-               for_month, for_year, period_month, period_year,
-               transaction_date, payment_method, reference_no, description,
-               created_by, created_at
-             ) VALUES (?, ?, ?, ?, 1, ?, 1, ?, ?, 'koreksi_pasca_rat', ?, ?, ?, ?)`
-          ).bind(
-            depositTransactionId,
-            memberDepositId,
-            cleanAmount,
-            txType,
-            effectiveYear,
-            effectiveYear,
-            effectiveDate,
-            cleanRef,
-            `Koreksi Saldo Awal Pasca-RAT ${closedFiscalYear} [${cleanRef}] — ${cleanReason}`,
-            data.user.id,
-            effectiveTimestamp
-          ),
-          env.DB.prepare(
-            `UPDATE member_deposits
-             SET balance = MAX(0, COALESCE(balance, 0) + ?), updated_at = ?
-             WHERE id = ?`
-          ).bind(signedDelta, nowIso, memberDepositId)
+          buildUpdateMemberDepositEngineStmt(env.DB, nextDepositState, nowIso),
+          buildBumpMemberDepositsSyncStmt(env.DB)
         );
 
         cashFlowId = crypto.randomUUID();
@@ -2886,7 +3392,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
             cashFlowId,
             cashDirection,
             cleanAmount,
-            depositTransactionId,
+            adjId,
             `Penyesuaian Simpanan ${targetType.name} Awal Tahun ${effectiveYear} (Pasca-RAT ${closedFiscalYear}) [${cleanRef}] — ${cleanReason}`,
             effectiveDate,
             data.user.id,
@@ -2950,7 +3456,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     return jsonResponse(
-      { error: 'Action tidak valid. Gunakan "save_settings", "close", atau "prior_adjustment".' },
+      {
+        error:
+          'Action tidak valid. Gunakan "save_settings", "close", "claim_accrued_shu", atau "prior_adjustment".',
+      },
       400
     );
   } catch (err) {
