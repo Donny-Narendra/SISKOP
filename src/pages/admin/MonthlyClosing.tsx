@@ -31,15 +31,19 @@ import {
   buildSnapshotFromClosingRecord,
   calculateMonthlySnapshot,
   computeMonthlyBalanceSheet,
+  formatMonthlyMemberStatusLabel,
   getMonthNameId,
   getMonthlyClosingsByYear,
   getMonthlyMemberSummaries,
   MONTH_NAMES_ID,
+  resolveDisplayLoanTypes,
+  resolveEffectiveClosingLoan,
   saveMonthlyClosing,
   toMonthlyMemberSummaryRow,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
   type MonthlyMemberSummaryRow,
+  type MonthlyMemberSummaryStatus,
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingExcel } from '../../utils/monthlyClosingExcelExporter';
 import {
@@ -54,7 +58,30 @@ import {
   SATKER_UNASSIGNED,
 } from '../../utils/satkerHelper';
 
-export type MemberBreakdownStatusFilter = 'ALL' | 'ACTIVE' | 'RESIGNED';
+export type MemberBreakdownStatusFilter = 'ALL' | 'ACTIVE' | 'RESIGNED_DEBT' | 'RESIGNED';
+
+function renderMemberStatusBadge(status: MonthlyMemberSummaryStatus | string) {
+  const label = formatMonthlyMemberStatusLabel(status, 'ui');
+  if (status === 'RESIGNED_DEBT') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-50 text-purple-700 border border-purple-200">
+        {label}
+      </span>
+    );
+  }
+  if (status === 'RESIGNED') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+        {label}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+      {label}
+    </span>
+  );
+}
 
 export interface MemberBreakdownTotals {
   count: number;
@@ -93,7 +120,7 @@ function summarizeMemberBreakdown(
 ): MemberBreakdownTotals {
   return rows.reduce<MemberBreakdownTotals>(
     (acc, row) => {
-      const loan = Number(row.closingLoan) || 0;
+      const loan = resolveEffectiveClosingLoan(row);
       const storeCredit = Number(row.closingStoreCredit) || 0;
       const failedDebit = Number(row.closingFailedDebit) || 0;
       return {
@@ -428,12 +455,12 @@ function MonthlyClosingContent({
     [filteredSavingsRows, savingsStartIdx, savingsPageSize]
   );
 
-  // Tabel 3B: Anggota dengan Kewajiban Pinjaman / Bon Toko / Talangan Gagal Debet > 0
+  // Tabel 3B: Anggota dengan Kewajiban Pinjaman / Sisa Kliring / Bon Toko / Talangan Gagal Debet > 0
   const allReceivablesRows = useMemo(
     () =>
       activeMemberSummaries.filter((r) => {
         const total =
-          (Number(r.closingLoan) || 0) +
+          resolveEffectiveClosingLoan(r) +
           (Number(r.closingStoreCredit) || 0) +
           (Number(r.closingFailedDebit) || 0);
         return total > 0;
@@ -444,7 +471,7 @@ function MonthlyClosingContent({
     () =>
       memberSummaryView.filteredRows.filter((r) => {
         const total =
-          (Number(r.closingLoan) || 0) +
+          resolveEffectiveClosingLoan(r) +
           (Number(r.closingStoreCredit) || 0) +
           (Number(r.closingFailedDebit) || 0);
         return total > 0;
@@ -677,7 +704,7 @@ function MonthlyClosingContent({
       }
       if (memberStatusFilter !== 'ALL') {
         filterParts.push(
-          `Status: ${memberStatusFilter === 'ACTIVE' ? 'Aktif' : 'Keluar / Kliring'}`
+          `Status: ${formatMonthlyMemberStatusLabel(memberStatusFilter, 'ui')}`
         );
       }
       const activeFilterLabel = filterParts.length > 0 ? filterParts.join(' | ') : undefined;
@@ -1032,11 +1059,19 @@ function MonthlyClosingContent({
                             </span>
                           </div>
 
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="text-slate-600">
-                              Piutang Pinjaman Anggota ({snapshot.activeLoanCount} berkas)
-                            </span>
-                            <span className="font-semibold text-slate-900">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex flex-col">
+                              <span className="text-slate-600">
+                                Piutang Pinjaman Anggota ({snapshot.activeLoanCount} berkas)
+                              </span>
+                              {(snapshot.totalSisaKliringReceivable ?? 0) > 0 && (
+                                <span className="text-[11px] text-purple-700">
+                                  Termasuk Sisa Kliring Eks-Anggota:{' '}
+                                  {formatRp(snapshot.totalSisaKliringReceivable ?? 0)}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-semibold text-slate-900 whitespace-nowrap">
                               {formatRp(balanceSheet.totalLoanReceivable)}
                             </span>
                           </div>
@@ -1098,7 +1133,7 @@ function MonthlyClosingContent({
                           </p>
                           <InfoTooltip
                             title="Keseimbangan Neraca (Aktiva = Passiva)"
-                            content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota & Hutang Supplier (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan (YTD) yang terakumulasi hingga bulan terpilih."
+                            content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota, Hutang Supplier, & Titipan SHU Belum Diambil (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan (YTD) yang terakumulasi hingga bulan terpilih."
                             align="right"
                             iconClassName="text-emerald-600/80 hover:text-emerald-800"
                             testId="info-tooltip-monthly-neraca"
@@ -1147,6 +1182,25 @@ function MonthlyClosingContent({
                                 {formatRp(balanceSheet.unpaidSupplierDebt)}
                               </span>
                             </div>
+
+                            {balanceSheet.shuAccruedPayable > 0 && (
+                              <div className="flex items-start justify-between gap-3">
+                                <div>
+                                  <p className="text-slate-700 font-medium">
+                                    Titipan SHU Belum Diambil
+                                  </p>
+                                  <p className="text-[11px] text-slate-400">
+                                    Hak SHU eks-anggota belum dicairkan dari tutup buku RAT
+                                  </p>
+                                </div>
+                                <span
+                                  data-testid="monthly-balance-shu-accrued-payable"
+                                  className="font-semibold text-purple-800 whitespace-nowrap"
+                                >
+                                  {formatRp(balanceSheet.shuAccruedPayable)}
+                                </span>
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -1447,7 +1501,8 @@ function MonthlyClosingContent({
                   >
                     <option value="ALL">Semua</option>
                     <option value="ACTIVE">Aktif</option>
-                    <option value="RESIGNED">Keluar / Kliring</option>
+                    <option value="RESIGNED_DEBT">Keluar — Sisa Kliring</option>
+                    <option value="RESIGNED">Keluar (Kliring)</option>
                   </select>
 
                   <button
@@ -1539,7 +1594,6 @@ function MonthlyClosingContent({
                       ) : (
                         paginatedSavingsRows.map((row, idx) => {
                           const rowNumber = savingsStartIdx + idx + 1;
-                          const isResigned = row.memberStatus === 'RESIGNED';
                           const satkerLabel = row.satker?.trim();
                           const refLabel = row.nomorReferensi?.trim();
                           return (
@@ -1573,15 +1627,7 @@ function MonthlyClosingContent({
                                 </div>
                               </td>
                               <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                                {isResigned ? (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
-                                    Keluar / Kliring
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    Aktif
-                                  </span>
-                                )}
+                                {renderMemberStatusBadge(row.memberStatus)}
                               </td>
                               <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
                                 {formatRp(row.closingPokok)}
@@ -1770,17 +1816,13 @@ function MonthlyClosingContent({
                       ) : (
                         paginatedReceivablesRows.map((row, idx) => {
                           const rowNumber = receivablesStartIdx + idx + 1;
-                          const isResigned = row.memberStatus === 'RESIGNED';
                           const satkerLabel = row.satker?.trim();
                           const refLabel = row.nomorReferensi?.trim();
-                          const loanVal = Number(row.closingLoan) || 0;
+                          const loanVal = resolveEffectiveClosingLoan(row);
                           const storeCreditVal = Number(row.closingStoreCredit) || 0;
                           const failedDebitVal = Number(row.closingFailedDebit) || 0;
                           const totalObligation = loanVal + storeCreditVal + failedDebitVal;
-                          const activeTypes =
-                            loanVal > 0 && Array.isArray(row.activeLoanTypes)
-                              ? row.activeLoanTypes
-                              : [];
+                          const activeTypes = resolveDisplayLoanTypes(row);
 
                           return (
                             <tr
@@ -1813,15 +1855,7 @@ function MonthlyClosingContent({
                                 </div>
                               </td>
                               <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                                {isResigned ? (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
-                                    Keluar / Kliring
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    Aktif
-                                  </span>
-                                )}
+                                {renderMemberStatusBadge(row.memberStatus)}
                               </td>
                               <td className="px-3 py-2.5 text-right text-slate-700 whitespace-nowrap">
                                 <div className="flex flex-col items-end gap-1">
@@ -1830,14 +1864,21 @@ function MonthlyClosingContent({
                                   </span>
                                   {activeTypes.length > 0 && (
                                     <div className="flex flex-wrap justify-end gap-1">
-                                      {activeTypes.map((lt) => (
-                                        <span
-                                          key={lt.typeName}
-                                          className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-700 border border-blue-200"
-                                        >
-                                          {lt.typeName}: {formatRp(lt.remaining)}
-                                        </span>
-                                      ))}
+                                      {activeTypes.map((lt) => {
+                                        const isKliring = lt.typeCode === 'SISA_KLIRING';
+                                        return (
+                                          <span
+                                            key={`${lt.typeCode || lt.typeId || lt.typeName}-${lt.remaining}`}
+                                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                                              isKliring
+                                                ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                                : 'bg-blue-50 text-blue-700 border-blue-200'
+                                            }`}
+                                          >
+                                            {lt.typeName}: {formatRp(lt.remaining)}
+                                          </span>
+                                        );
+                                      })}
                                     </div>
                                   )}
                                 </div>

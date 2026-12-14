@@ -664,4 +664,78 @@ describe('MonthlyClosing Page Component & Helpers', () => {
     // Andi Wijaya has 0 savings so appears only in 3B (2 anggota in 3A, 2 anggota in 3B)
     expect(html).toContain('Andi Wijaya');
   });
+
+  it('renders 3-status filter/badges, RESIGNED_DEBT Sisa Kliring in Tabel 3B, and Titipan SHU Belum Diambil in Neraca Passiva', () => {
+    const resignedDebtMember: MonthlyMemberSummaryRow = {
+      ...sampleMembers[2],
+      memberId: 'm-debt-1',
+      memberNrp: '000999',
+      memberName: 'Darmawan Eks',
+      satker: 'NGAWI',
+      memberStatus: 'RESIGNED_DEBT',
+      closingPokok: 0,
+      closingWajib: 0,
+      closingBelanja: 0,
+      closingLebaran: 0,
+      closingSavingsTotal: 0,
+      closingLoan: 750_000,
+      closingSisaKliring: 750_000,
+      activeLoanTypes: [
+        {
+          typeId: null,
+          typeCode: 'SISA_KLIRING',
+          typeName: 'Sisa Kliring Anggota Keluar',
+          remaining: 750_000,
+        },
+      ],
+      closingStoreCredit: 0,
+      closingFailedDebit: 0,
+      closingTotalReceivables: 750_000,
+    };
+
+    const threeStatusMembers: MonthlyMemberSummaryRow[] = [
+      sampleMembers[0],
+      {
+        ...sampleMembers[1],
+        closingLoan: 0,
+        closingStoreCredit: 0,
+        closingFailedDebit: 0,
+        closingTotalReceivables: 0,
+      },
+      resignedDebtMember,
+    ];
+
+    const filterRes = filterAndSummarizeMemberRows(threeStatusMembers, '', 'RESIGNED_DEBT');
+    expect(filterRes.filteredRows.map((r) => r.memberId)).toEqual(['m-debt-1']);
+    expect(filterRes.filteredTotals.loan).toBe(750_000);
+
+    const balancedSnapshot: MonthlyClosingSnapshot = {
+      ...sampleSnapshot,
+      totalLoanReceivable: 3_950_000,
+      totalSisaKliringReceivable: 750_000,
+      totalStoreCreditReceivable: 450_000,
+      shuAccruedPayable: 600_000,
+      memberSummaries: threeStatusMembers,
+    };
+
+    const html = renderToStaticMarkup(
+      <MonthlyClosing
+        initialFiscalYear={2026}
+        initialPeriodMonth={11}
+        initialSnapshot={balancedSnapshot}
+        initialClosings={[sampleClosingRecord]}
+        initialMemberSummaries={threeStatusMembers}
+      />
+    );
+
+    expect(html).toContain('<option value="RESIGNED_DEBT">Keluar — Sisa Kliring</option>');
+    expect(html).toContain('<option value="RESIGNED">Keluar (Kliring)</option>');
+    expect(html).toContain('>Keluar — Sisa Kliring<');
+    expect(html).toContain('Sisa Kliring: Rp 750.000');
+    expect(html).toContain('Termasuk Sisa Kliring Eks-Anggota: Rp 750.000');
+    expect(html).toContain('Titipan SHU Belum Diambil');
+    expect(html).toContain('data-testid="monthly-balance-shu-accrued-payable"');
+    expect(html).toContain('Rp 600.000');
+    expect(html).toContain('BALANCE 100% • Aktiva = Passiva');
+  });
 });
