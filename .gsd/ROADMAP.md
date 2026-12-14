@@ -2225,9 +2225,15 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 - Adaptasi `scripts/backfill-three-engines.mjs` untuk konsistensi internal 4 jenis `flexible_credits`, `162/162` berkas Vitest (`2.279` tests), `6/6` skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/118/E2E-REPORT.md` & rekonsiliasi **Rp 0**
 
 ### Phase 119 (3-Engine Fase 5): Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive
-**Status:** ⬜ Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 118
 **Objective:** Perluasan CHECK `RESIGNED_DEBT` pada `anggota.membership_status` & `monthly_member_summaries`, penutupan atomik 3 mesin -> `SISA_KLIRING` + pembekuan hak SHU di `member_settlements`, integrasi Tabel 3B `/admin/tutup-bulan` & RAT, dan arsip tabel lama.
+**Deliverables (Waves 1–6, Plans 119-1 s/d 119-14):**
+- Migrasi lokal `0018_phase119_clearance_closing_shu.sql` (`--local` ONLY; `0014`–`0018` menunggu persetujuan eksplisit user untuk `--remote`), memperluas CHECK `RESIGNED_DEBT` dan menambah kolom `closing_sisa_kliring` serta `shu_accrued_payable` dengan 0 `DROP TABLE` permanen pada tabel legacy
+- Pure Clearance Engine (`src/shared/engines/clearanceEngine.ts`) & atomic closeout (`functions/lib/clearanceEngineD1.ts`, `functions/lib/depositEngineD1.ts`) untuk 4 mode kliring (`SURPLUS`, `IMPAS`, `DEFICIT_PAID`, `DEFICIT_INSTALLMENT` -> `SISA_KLIRING`), pembekuan basis SHU pra-kliring, dan waterfall deterministik (`BON_TOKO -> DANA_TALANGAN -> BAYAR_SENDIRI -> Non-Reguler -> REGULER/GAJISIPA`)
+- Cutover backend (`/api/settlements/*`, `/api/flexible-credits/installments` auto-transition `RESIGNED_DEBT <-> RESIGNED`, `audit-orphan/scan`, `dashboardMetrics`, guard `ACTIVE`-only transaksi, `fiscalMonthlySummary`, `reports/financial`, `monthly-closing/*`, `year-end/*` RAT eks-anggota + `KOMPENSASI_SHU` + `ACCRUED_PAYABLE` + `claim_accrued_shu` + loan pruning)
+- Cutover frontend & exporters (`/admin/clearance` & `/admin/kliring`, `/admin/tutup-bulan`, `/admin/laporan-keuangan`, `/admin/tutup-buku`, `/admin/anggota`, `/admin/setoran`) dengan 0 `audit_logs` writes dan 0 dialog native browser
+- Rekonsiliasi `scripts/backfill-three-engines.mjs` **Rp 0**, `7/7` skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/119/E2E-REPORT.md`, `170/170` berkas Vitest (`2.328` tests), `tsc` (frontend & `functions/tsconfig.json`), `npm run build`, dan `validate-all.ps1` lulus 100%
 
 
 

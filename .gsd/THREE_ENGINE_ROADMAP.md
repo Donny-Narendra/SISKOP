@@ -1,8 +1,8 @@
 # Master Roadmap 5 Fase — Arsitektur 3 Mesin "1 Baris + JSON" SISKOP
 
-> **Status:** Fase 4 ✅ Complete (Siap menuju Fase 5 — Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive)  
+> **Status:** Fase 1–5 ✅ Complete (Seluruh Peta Jalan 5 Fase Arsitektur 3 Mesin "1 Baris + JSON" Selesai & Terverifikasi Lokal)  
 > **Pola Migrasi:** Expand → Backfill → Switch → Archive  
-> **Target Database:** Cloudflare D1 (`siskop-db`, migrasi lokal `--local` only hingga persetujuan eksplisit `--remote`)
+> **Target Database:** Cloudflare D1 (`siskop-db`, migrasi lokal `0014`–`0018` `--local` only hingga persetujuan eksplisit `--remote`)
 
 ---
 
@@ -59,4 +59,4 @@
 | **Fase 2** | Cutover Mesin 2 — Simpanan (`member_deposits`) | Migrasi endpoint setoran batch + **cancel pembayaran**, POS Belanja atomik (0 baris `cash_flow`), Pencairan Massal Lebaran 100% + cancel pencairan, cache lokal `member_deposits` | ✅ Complete |
 | **Fase 3** | Cutover Mesin 1 — Pinjaman Berjadwal (`loans`) | Stop tulis `loan_schedules`, jadwal virtual 1..200, angsuran FIFO batch + **cancel pembayaran**, Top-Up 1 baris rentang, pruning arsip `monthly_summary_json`, cache lokal `active_loans` | ✅ Complete |
 | **Fase 4** | Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`) | Penyatuan `BON_TOKO`, `DANA_TALANGAN`, `BAYAR_SENDIRI`, akumulasi + manual `due_date` + overdue Admin override, Angsuran ke-n, siklus `PAID`, cache lokal `flexible_credits` | ✅ Complete |
-| **Fase 5** | Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive | Perluasan CHECK `RESIGNED_DEBT`, penutupan atomik 3 mesin -> `SISA_KLIRING` + pembekuan SHU di `member_settlements`, integrasi Tabel 3B `/admin/tutup-bulan` & RAT, arsip tabel lama | ⬜ Planned |
+| **Fase 5** | Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive | Perluasan CHECK `RESIGNED_DEBT` (`0018` `--local`), penutupan atomik 3 mesin -> `SISA_KLIRING` + pembekuan SHU di `member_settlements`, Tabel 3B `/admin/tutup-bulan`, `Titipan SHU` & `KOMPENSASI_SHU` RAT + loan pruning, `7/7` E2E & rekonsiliasi **Rp 0** | ✅ Complete |
