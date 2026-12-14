@@ -7,7 +7,11 @@ import SummaryPanel from '../../components/pos/SummaryPanel';
 import QuantityModal from '../../components/pos/QuantityModal';
 import CameraScannerModal from '../../components/pos/CameraScannerModal';
 import ReceiptModal from '../../components/pos/ReceiptModal';
-import SplitPaymentModal, { PrimaryPaymentMode } from '../../components/pos/SplitPaymentModal';
+import SplitPaymentModal, {
+  PrimaryPaymentMode,
+  type SplitPaymentConfirmPayload,
+  type SplitPaymentOverdueServerError,
+} from '../../components/pos/SplitPaymentModal';
 import ParkedTransactionsModal from '../../components/pos/ParkedTransactionsModal';
 import BukaKasirModal from '../../components/pos/BukaKasirModal';
 import TutupKasirModal from '../../components/pos/TutupKasirModal';
@@ -15,8 +19,11 @@ import EditItemPriceModal from '../../components/pos/EditItemPriceModal';
 import OperatorOpnameDrawer from '../../components/pos/OperatorOpnameDrawer';
 import QuickAddProductModal from '../../components/pos/QuickAddProductModal';
 import PrinterSettingsModal from '../../components/pos/PrinterSettingsModal';
-import { processCheckout, type CheckoutPayload } from '../../services/posCheckoutService';
-import type { CheckoutResult } from '../../types/pos';
+import {
+  processCheckout,
+  type CheckoutPayload,
+  type PosCheckoutResult,
+} from '../../services/posCheckoutService';
 import { getMemberFinancials, MemberFinancials } from '../../services/posCreditService';
 import { holdTransaction, getParkedSales } from '../../services/posParkedService';
 import { getPosSettings } from '../../services/posSettingsService';
@@ -49,7 +56,6 @@ import {
 } from '../../utils/masterSyncCache';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
-  DEFAULT_MAX_LOAN_AGE_YEARS,
   getKoperasiProfile,
   KoperasiProfile,
 } from '../../services/settingsService';
@@ -150,13 +156,14 @@ export async function executePosCheckoutWithRefresh(params: {
   checkoutPayload: CheckoutPayload;
   selectedMemberId?: string | null;
   cart: CartItem[];
-  onSuccess: (res: CheckoutResult) => void;
+  onSuccess: (res: PosCheckoutResult) => void;
   onFailure: (errorMessage: string) => void;
+  onOverdueOverrideRequired?: (res: PosCheckoutResult) => void;
   onFinancialsRefreshed: (financials: MemberFinancials) => void;
-  runCheckout?: (payload: CheckoutPayload) => Promise<CheckoutResult>;
+  runCheckout?: (payload: CheckoutPayload) => Promise<PosCheckoutResult>;
   fetchFinancials?: (memberId: string) => Promise<MemberFinancials>;
   syncStock?: (cart: CartItem[]) => void;
-}): Promise<CheckoutResult> {
+}): Promise<PosCheckoutResult> {
   const runCheckout = params.runCheckout ?? processCheckout;
   const fetchFinancials = params.fetchFinancials ?? getMemberFinancials;
   const res = await runCheckout(params.checkoutPayload);
@@ -170,6 +177,9 @@ export async function executePosCheckoutWithRefresh(params: {
     }
     params.onSuccess(res);
   } else {
+    if (res.requiresOverdueOverride) {
+      params.onOverdueOverrideRequired?.(res);
+    }
     params.onFailure(res.error || 'Checkout gagal');
     if (params.selectedMemberId) {
       fetchFinancials(params.selectedMemberId)
@@ -383,6 +393,9 @@ export default function POSPage() {
   const [initialPaymentMethod, setInitialPaymentMethod] = useState('Tunai');
   const [memberFinancials, setMemberFinancials] = useState<MemberFinancials | null>(null);
   const [isLoadingFinancials, setIsLoadingFinancials] = useState(false);
+  const [isSubmittingCheckout, setIsSubmittingCheckout] = useState(false);
+  const [overduePromptDetails, setOverduePromptDetails] =
+    useState<SplitPaymentOverdueServerError | null>(null);
 
   const [isRefreshingCatalog, setIsRefreshingCatalog] = useState(false);
 
@@ -576,6 +589,7 @@ export default function POSPage() {
 
   useEffect(() => {
     let active = true;
+    setOverduePromptDetails(null);
     if (!selectedMember?.id) {
       setMemberFinancials(null);
       setIsLoadingFinancials(false);
@@ -705,6 +719,7 @@ export default function POSPage() {
           if (!selectedMember) {
             setInitialPaymentMethod('Tunai');
           }
+          setOverduePromptDetails(null);
           setModals(m => ({ ...m, splitPayment: true }));
         }
       }
@@ -750,104 +765,122 @@ export default function POSPage() {
     setTimeout(() => searchInputRef.current?.focus(), 100);
   };
 
-  const handleCheckoutConfirm = async (payload: {
-    paidCash: number;
-    paidDeposit: number;
-    paidCredit: number;
-    scheme: string;
-    storeCreditTenor?: number;
-    transactionDate?: string;
-  }) => {
+  const currentUserRole = auth?.user?.role ?? currentCashier?.role ?? 'operator';
+
+  const handleCheckoutConfirm = async (payload: SplitPaymentConfirmPayload) => {
     if (!activeShift) {
       showToast('Shift kasir belum aktif! Harap buka shift kasir terlebih dahulu.', 'error');
       setModals(m => ({ ...m, bukaKasir: true }));
       return;
     }
+    if (isSubmittingCheckout) return;
 
+    setIsSubmittingCheckout(true);
     const cashierId = activeShift.cashier_id || currentCashier?.id || null;
-    await executePosCheckoutWithRefresh({
-      checkoutPayload: {
-        memberId: selectedMember?.id || null,
-        memberNrp: selectedMember?.nrp || null,
-        memberName: selectedMember?.nama || null,
-        cashierId,
-        shiftId: activeShift.id,
+    try {
+      await executePosCheckoutWithRefresh({
+        checkoutPayload: {
+          memberId: selectedMember?.id || null,
+          memberNrp: selectedMember?.nrp || null,
+          memberName: selectedMember?.nama || null,
+          cashierId,
+          shiftId: activeShift.id,
+          cart,
+          subtotal,
+          discount,
+          totalAmount: total,
+          paidCash: payload.paidCash,
+          paidDeposit: payload.paidDeposit,
+          paidCredit: payload.paidCredit,
+          paymentScheme: payload.scheme,
+          creditDueDate: payload.creditDueDate,
+          overdueOverride: payload.overdueOverride,
+          adminOverrideAuth: payload.adminOverrideAuth,
+          transactionDate: payload.transactionDate,
+        },
+        selectedMemberId: selectedMember?.id || null,
         cart,
-        subtotal,
-        discount,
-        totalAmount: total,
-        paidCash: payload.paidCash,
-        paidDeposit: payload.paidDeposit,
-        paidCredit: payload.paidCredit,
-        paymentScheme: payload.scheme,
-        storeCreditTenor: payload.storeCreditTenor,
-        transactionDate: payload.transactionDate,
-      },
-      selectedMemberId: selectedMember?.id || null,
-      cart,
-      syncStock: syncLocalCatalogStock,
-      onFinancialsRefreshed: setMemberFinancials,
-      onFailure: (errorMsg) => {
-        showToast(errorMsg, 'error');
-      },
-      onSuccess: (res) => {
-        setLastPayment(payload);
-        setLastSaleNumber(res.saleNumber || null);
-        setModals((m) => ({ ...m, splitPayment: false, receipt: true }));
+        syncStock: syncLocalCatalogStock,
+        onFinancialsRefreshed: setMemberFinancials,
+        onOverdueOverrideRequired: (errRes) => {
+          setOverduePromptDetails((prev) => ({
+            code: errRes.errorCode,
+            message: errRes.error,
+            remainingBalance:
+              errRes.overdueDetails?.remainingBalance ?? prev?.remainingBalance,
+            dueDate: errRes.overdueDetails?.dueDate || prev?.dueDate,
+          }));
+        },
+        onFailure: (errorMsg) => {
+          showToast(errorMsg, 'error');
+        },
+        onSuccess: (res) => {
+          const resolvedCreditDueDate =
+            payload.creditDueDate || res.flexibleCredit?.due_date || undefined;
+          setOverduePromptDetails(null);
+          setLastPayment({
+            ...payload,
+            ...(resolvedCreditDueDate ? { creditDueDate: resolvedCreditDueDate } : {}),
+          });
+          setLastSaleNumber(res.saleNumber || null);
+          setModals((m) => ({ ...m, splitPayment: false, receipt: true }));
 
-        if (printerConfig.autoPrint) {
-          const now = new Date();
-          const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-          const isExplicitBackdate =
-            Boolean(payload.transactionDate) && payload.transactionDate !== todayIso;
-          const totalPaid =
-            (payload.paidCash || 0) + (payload.paidDeposit || 0) + (payload.paidCredit || 0);
-          const receiptPayload: PosPrintableReceipt = {
-            saleNumber: res.saleNumber || generateCompactRegisterSync('POS'),
-            transactionDate: isExplicitBackdate ? payload.transactionDate : now,
-            cashierName: activeShift.cashier_name || currentCashier?.nama || 'Kasir POS',
-            memberName: selectedMember?.nama || null,
-            memberNrp: selectedMember?.nrp || null,
-            memberSatker: selectedMember?.satker || null,
-            items: cart.map((item) => ({
-              id: item.id,
-              name: item.name,
-              qty: item.qty,
-              unit: item.unit,
-              price: item.price,
-              subtotal: item.price * item.qty,
-            })),
-            subtotal,
-            discount,
-            discountPercentage: memberDiscountPercentage,
-            total,
-            paidCash: payload.paidCash,
-            paidDeposit: payload.paidDeposit,
-            paidCredit: payload.paidCredit,
-            changeAmount: Math.max(0, totalPaid - total),
-            profile: koperasiProfile || undefined,
-          };
+          if (printerConfig.autoPrint) {
+            const now = new Date();
+            const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+            const isExplicitBackdate =
+              Boolean(payload.transactionDate) && payload.transactionDate !== todayIso;
+            const totalPaid =
+              (payload.paidCash || 0) + (payload.paidDeposit || 0) + (payload.paidCredit || 0);
+            const receiptPayload: PosPrintableReceipt = {
+              saleNumber: res.saleNumber || generateCompactRegisterSync('POS'),
+              transactionDate: isExplicitBackdate ? payload.transactionDate : now,
+              cashierName: activeShift.cashier_name || currentCashier?.nama || 'Kasir POS',
+              memberName: selectedMember?.nama || null,
+              memberNrp: selectedMember?.nrp || null,
+              memberSatker: selectedMember?.satker || null,
+              items: cart.map((item) => ({
+                id: item.id,
+                name: item.name,
+                qty: item.qty,
+                unit: item.unit,
+                price: item.price,
+                subtotal: item.price * item.qty,
+              })),
+              subtotal,
+              discount,
+              discountPercentage: memberDiscountPercentage,
+              total,
+              paidCash: payload.paidCash,
+              paidDeposit: payload.paidDeposit,
+              paidCredit: payload.paidCredit,
+              changeAmount: Math.max(0, totalPaid - total),
+              profile: koperasiProfile || undefined,
+            };
 
-          void printPosReceipt(receiptPayload, printerConfig)
-            .then((printRes) => {
-              if (!printRes.ok) {
+            void printPosReceipt(receiptPayload, printerConfig)
+              .then((printRes) => {
+                if (!printRes.ok) {
+                  showToast(
+                    printRes.message ||
+                      'Cetak otomatis gagal. Periksa koneksi printer atau cetak dari struk.',
+                    'warning'
+                  );
+                }
+              })
+              .catch((printErr) => {
+                console.warn('Auto-print struk gagal:', printErr);
                 showToast(
-                  printRes.message ||
-                    'Cetak otomatis gagal. Periksa koneksi printer atau cetak dari struk.',
+                  'Cetak otomatis gagal. Silakan cetak manual dari modal struk.',
                   'warning'
                 );
-              }
-            })
-            .catch((printErr) => {
-              console.warn('Auto-print struk gagal:', printErr);
-              showToast(
-                'Cetak otomatis gagal. Silakan cetak manual dari modal struk.',
-                'warning'
-              );
-            });
-        }
-      },
-    });
+              });
+          }
+        },
+      });
+    } finally {
+      setIsSubmittingCheckout(false);
+    }
   };
 
   const handleReloadParked = (items: CartItem[], memberId?: string | null) => {
@@ -894,6 +927,7 @@ export default function POSPage() {
             if (!selectedMember) {
               setInitialPaymentMethod('Tunai');
             }
+            setOverduePromptDetails(null);
             setModals(m => ({...m, splitPayment: true}));
           }
         }}
@@ -1014,6 +1048,7 @@ export default function POSPage() {
               if(cart.length>0) {
                 const effectiveMethod = !selectedMember ? 'Tunai' : method;
                 setInitialPaymentMethod(effectiveMethod);
+                setOverduePromptDetails(null);
                 setModals(m => ({...m, splitPayment: true}));
               } 
             }}
@@ -1064,7 +1099,10 @@ export default function POSPage() {
       
       <SplitPaymentModal 
         isOpen={modals.splitPayment}
-        onClose={() => setModals(m => ({...m, splitPayment: false}))}
+        onClose={() => {
+          setOverduePromptDetails(null);
+          setModals(m => ({...m, splitPayment: false}));
+        }}
         cart={cart}
         total={total}
         memberId={selectedMember?.id || null}
@@ -1072,7 +1110,10 @@ export default function POSPage() {
         initialMethod={!selectedMember ? 'Tunai' : initialPaymentMethod}
         primaryMode={resolvedPrimaryMode}
         initialFinancials={!selectedMember ? null : memberFinancials}
-        maxLoanAgeYears={koperasiProfile?.max_loan_age_years ?? DEFAULT_MAX_LOAN_AGE_YEARS}
+        currentUserRole={currentUserRole}
+        overdueServerError={overduePromptDetails}
+        isSubmitting={isSubmittingCheckout}
+        onClearOverdueServerError={() => setOverduePromptDetails(null)}
         onConfirm={handleCheckoutConfirm}
       />
       
