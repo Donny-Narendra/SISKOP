@@ -1,3 +1,7 @@
+import {
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { parseLoanPaymentHistoryJson } from '../../../src/shared/engines/loanScheduleEngine';
 import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
@@ -10,7 +14,8 @@ type OrphanSourceTable =
   | 'member_deposits'
   | 'loan_schedules'
   | 'loan_repayments'
-  | 'deposit_transactions';
+  | 'deposit_transactions'
+  | 'flexible_credits';
 
 type OrphanAnomalyType = 'orphan_delete' | 'missing_receipt_and_cashflow';
 
@@ -23,7 +28,8 @@ type OrphanModuleCategory =
   | 'Jadwal Angsuran'
   | 'Pembayaran Angsuran'
   | 'Transaksi Simpanan'
-  | 'Angsuran Tanpa Kwitansi/Kas';
+  | 'Angsuran Tanpa Kwitansi/Kas'
+  | 'Piutang Bergulir';
 
 interface OrphanRecordItem {
   id: string;
@@ -154,6 +160,30 @@ interface StoreCreditPaymentScanRow {
   amount: number;
 }
 
+interface FlexibleCreditScanRow {
+  id: string;
+  member_id: string;
+  credit_type: string;
+  opened_date: string;
+  last_addition_date: string;
+  due_date: string;
+  total_principal_accumulated: number;
+  total_paid: number;
+  remaining_balance: number;
+  status: string;
+  additions_json: string | null;
+  installments_json: string | null;
+}
+
+interface FailedDebitScanRow {
+  id: string;
+}
+
+interface FailedDebitTxScanRow {
+  id: string;
+  receipt_number: string | null;
+}
+
 interface OrphanScanDataset {
   cashFlows: CashFlowScanRow[];
   loans: LoanScanRow[];
@@ -166,6 +196,9 @@ interface OrphanScanDataset {
   lebaranCycles: never[];
   sales: SaleScanRow[];
   storeCreditPayments: StoreCreditPaymentScanRow[];
+  flexibleCredits: FlexibleCreditScanRow[];
+  failedDebits?: FailedDebitScanRow[];
+  failedDebitTransactions?: FailedDebitTxScanRow[];
 }
 
 const EXEMPT_CASH_FLOW_CATEGORIES = new Set<string>([
@@ -180,9 +213,26 @@ const EXEMPT_CASH_FLOW_CATEGORIES = new Set<string>([
   'PEMBELIAN_BARANG',
   'PEMBAGIAN_SHU_RAT',
   'KOREKSI_PEMBATALAN',
-  'TALANGAN_GAGAL_DEBET',
-  'PELUNASAN_GAGAL_DEBET',
 ]);
+
+const FLEXIBLE_CREDIT_OUTFLOW_CATEGORIES = new Set<string>([
+  'TALANGAN_GAGAL_DEBET',
+  'PENCAIRAN_BAYAR_SENDIRI',
+  'FLEXIBLE_CREDIT_DISBURSEMENT',
+]);
+
+const FLEXIBLE_CREDIT_REPAYMENT_CATEGORIES = new Set<string>([
+  'PELUNASAN_GAGAL_DEBET',
+  'ANGSURAN_BAYAR_SENDIRI',
+  'FLEXIBLE_CREDIT_REPAYMENT',
+  'PELUNASAN_SISA_KLIRING',
+]);
+
+function hasRefInSets(refId: string, sets: ReadonlyArray<Set<string>>): boolean {
+  if (!refId) return false;
+  const upper = refId.toUpperCase();
+  return sets.some((s) => s.has(refId) || s.has(upper));
+}
 
 function normalizeCategoryKey(category?: string | null): string {
   return String(category || '')
@@ -410,6 +460,54 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
     }
   }
 
+  const validFlexibleCreditIds = new Set<string>();
+  const validFlexibleAdditionRefs = new Set<string>();
+  const validFlexibleInstallmentRefs = new Set<string>();
+  for (const fc of dataset.flexibleCredits ?? []) {
+    if (fc.id) {
+      const fcId = String(fc.id).trim();
+      if (fcId) {
+        validFlexibleCreditIds.add(fcId);
+        validFlexibleCreditIds.add(fcId.toUpperCase());
+      }
+    }
+    for (const add of parseFlexibleCreditAdditionsJson(fc.additions_json)) {
+      const ref = String(add.ref || '').trim();
+      if (ref) {
+        validFlexibleAdditionRefs.add(ref);
+        validFlexibleAdditionRefs.add(ref.toUpperCase());
+      }
+    }
+    for (const inst of parseFlexibleCreditInstallmentsJson(fc.installments_json)) {
+      const ref = String(inst.ref || '').trim();
+      if (ref) {
+        validFlexibleInstallmentRefs.add(ref);
+        validFlexibleInstallmentRefs.add(ref.toUpperCase());
+      }
+    }
+  }
+
+  const validFailedDebitIds = new Set<string>();
+  for (const fd of dataset.failedDebits ?? []) {
+    const fdId = String(fd.id || '').trim();
+    if (fdId) {
+      validFailedDebitIds.add(fdId);
+      validFailedDebitIds.add(fdId.toUpperCase());
+    }
+  }
+  for (const fdt of dataset.failedDebitTransactions ?? []) {
+    const fdtId = String(fdt.id || '').trim();
+    if (fdtId) {
+      validFailedDebitIds.add(fdtId);
+      validFailedDebitIds.add(fdtId.toUpperCase());
+    }
+    const receiptNo = String(fdt.receipt_number || '').trim();
+    if (receiptNo) {
+      validFailedDebitIds.add(receiptNo);
+      validFailedDebitIds.add(receiptNo.toUpperCase());
+    }
+  }
+
   const allValidReferenceIds = new Set<string>([
     ...validLoanIds,
     ...validScheduleIds,
@@ -442,6 +540,64 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       catKey.startsWith('SALDO_AWAL') ||
       catKey.startsWith('SALDO-AWAL')
     ) {
+      continue;
+    }
+
+    if (FLEXIBLE_CREDIT_OUTFLOW_CATEGORIES.has(catKey)) {
+      const hasValidOutflowRef =
+        hasRefInSets(refId, [validFlexibleCreditIds, validFlexibleAdditionRefs]) ||
+        (catKey === 'TALANGAN_GAGAL_DEBET' && hasRefInSets(refId, [validFailedDebitIds]));
+      if (refId && !hasValidOutflowRef) {
+        findings.push({
+          id,
+          sourceTable: 'cash_flow',
+          anomalyType: 'orphan_delete',
+          recommendedActionLabel: 'Hapus Permanen',
+          referenceCode,
+          transactionDate,
+          moduleCategory: 'Arus Kas Retail/Bon',
+          description: description || `(${cf.category})`,
+          amount,
+          direction,
+          missingTarget:
+            catKey === 'TALANGAN_GAGAL_DEBET'
+              ? 'flexible_credits / failed_debits'
+              : 'flexible_credits',
+          reason: `reference_id "${refId}" pada mutasi ${catKey} tidak ditemukan di tabel flexible_credits${
+            catKey === 'TALANGAN_GAGAL_DEBET' ? ' maupun arsip failed_debits' : ''
+          }.`,
+          rawRecord: cf as unknown as Record<string, unknown>,
+        });
+      }
+      continue;
+    }
+
+    if (FLEXIBLE_CREDIT_REPAYMENT_CATEGORIES.has(catKey)) {
+      const hasValidRepaymentRef =
+        hasRefInSets(refId, [validFlexibleCreditIds, validFlexibleInstallmentRefs]) ||
+        (catKey === 'PELUNASAN_GAGAL_DEBET' && hasRefInSets(refId, [validFailedDebitIds]));
+      if (refId && !hasValidRepaymentRef) {
+        findings.push({
+          id,
+          sourceTable: 'cash_flow',
+          anomalyType: 'orphan_delete',
+          recommendedActionLabel: 'Hapus Permanen',
+          referenceCode,
+          transactionDate,
+          moduleCategory: 'Arus Kas Retail/Bon',
+          description: description || `(${cf.category})`,
+          amount,
+          direction,
+          missingTarget:
+            catKey === 'PELUNASAN_GAGAL_DEBET'
+              ? 'flexible_credits / failed_debits'
+              : 'flexible_credits',
+          reason: `reference_id "${refId}" pada mutasi ${catKey} tidak ditemukan di tabel flexible_credits${
+            catKey === 'PELUNASAN_GAGAL_DEBET' ? ' maupun arsip failed_debits' : ''
+          }.`,
+          rawRecord: cf as unknown as Record<string, unknown>,
+        });
+      }
       continue;
     }
 
@@ -628,13 +784,16 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
       if (catKey === 'PELUNASAN_BON_TOKO') {
         const hasValidBonRef =
           hasValidGenericRefId ||
-          (Boolean(refId) &&
-            (validCreditPaymentIds.has(refId) ||
-              validSaleIds.has(refId) ||
-              validCreditReceipts.has(refId.toUpperCase())));
+          hasRefInSets(refId, [
+            validFlexibleCreditIds,
+            validFlexibleInstallmentRefs,
+            validCreditPaymentIds,
+            validSaleIds,
+            validCreditReceipts,
+          ]);
         if (refId && !hasValidBonRef) {
-          missingTarget = 'store_credit_payments';
-          reason = `reference_id "${refId}" pada pelunasan bon toko tidak ditemukan di tabel store_credit_payments maupun sales.`;
+          missingTarget = 'flexible_credits / store_credit_payments';
+          reason = `reference_id "${refId}" pada pelunasan bon toko tidak ditemukan di tabel flexible_credits, store_credit_payments, maupun sales.`;
         }
       } else {
         const hasValidSaleRef =
@@ -694,6 +853,29 @@ function analyzeOrphanRecords(dataset: OrphanScanDataset): OrphanRecordItem[] {
           ? `member_id "${memberId || '-'}" pada kontrak pinjaman tidak terdaftar di tabel anggota.`
           : `refinanced_loan_id "${refinancedLoanId}" pada kontrak pinjaman tidak ditemukan di tabel loans.`,
         rawRecord: loan as unknown as Record<string, unknown>,
+      });
+    }
+  }
+
+  // 2b. Scan flexible_credits without valid anggota
+  for (const fc of dataset.flexibleCredits ?? []) {
+    if (!fc.id) continue;
+    const memberId = fc.member_id ? String(fc.member_id).trim() : '';
+    if (!memberId || !validMemberIds.has(memberId)) {
+      findings.push({
+        id: fc.id,
+        sourceTable: 'flexible_credits',
+        anomalyType: 'orphan_delete',
+        recommendedActionLabel: 'Hapus Permanen',
+        referenceCode: `FC-${fc.id.slice(0, 8).toUpperCase()}`,
+        transactionDate: String(fc.last_addition_date || fc.opened_date || ''),
+        moduleCategory: 'Piutang Bergulir',
+        description: `Piutang bergulir ${fc.credit_type} yatim (member_id: ${memberId || '-'})`,
+        amount: toIntRupiah(fc.remaining_balance ?? fc.total_principal_accumulated, 0),
+        direction: 'neutral',
+        missingTarget: 'anggota',
+        reason: `member_id "${memberId || '-'}" pada piutang bergulir tidak terdaftar di tabel anggota.`,
+        rawRecord: fc as unknown as Record<string, unknown>,
       });
     }
   }
@@ -1305,7 +1487,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
 
   const { env } = context;
 
-  // Query all 9 primary D1 tables in parallel without a 1000-row cap.
+  // Query primary D1 tables in parallel without a 1000-row cap.
   // `loan_installments` is an unused legacy schema in D1, and
   // `lebaran_disbursement_cycles` (added via D1 migration 0006) is not scanned here;
   // both intentionally default to empty arrays [].
@@ -1319,6 +1501,9 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     depositTransactionsRes,
     salesRes,
     storeCreditPaymentsRes,
+    flexibleCreditsRes,
+    failedDebitsRes,
+    failedDebitTransactionsRes,
   ] = await Promise.all([
     env.DB.prepare(
       'SELECT id, direction, amount, category, reference_id, description, transaction_date, created_at FROM cash_flow'
@@ -1354,6 +1539,14 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     env.DB.prepare(
       'SELECT id, sale_id, receipt_number, amount FROM store_credit_payments'
     ).all<StoreCreditPaymentScanRow>(),
+    env.DB.prepare(
+      `SELECT id, member_id, credit_type, opened_date, last_addition_date, due_date,
+              total_principal_accumulated, total_paid, remaining_balance, status,
+              additions_json, installments_json
+       FROM flexible_credits`
+    ).all<FlexibleCreditScanRow>(),
+    env.DB.prepare('SELECT id FROM failed_debits').all<FailedDebitScanRow>(),
+    env.DB.prepare('SELECT id, receipt_number FROM failed_debit_transactions').all<FailedDebitTxScanRow>(),
   ]);
 
   const dataset: OrphanScanDataset = {
@@ -1368,6 +1561,9 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     lebaranCycles: [],
     sales: salesRes.results ?? [],
     storeCreditPayments: storeCreditPaymentsRes.results ?? [],
+    flexibleCredits: flexibleCreditsRes.results ?? [],
+    failedDebits: failedDebitsRes.results ?? [],
+    failedDebitTransactions: failedDebitTransactionsRes.results ?? [],
   };
 
   const items = analyzeOrphanRecords(dataset);
