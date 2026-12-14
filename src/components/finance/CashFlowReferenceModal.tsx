@@ -28,6 +28,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   getCashFlowReferenceBreakdown,
+  isFlexibleCreditCategory,
   isLoanDisbursementCategory,
   isLoanInstallmentCategory,
   isMemberDepositBatchCategory,
@@ -129,6 +130,10 @@ const getContractJournalChipLabel = (item: CashFlowReferenceModalItem): string =
       ? 'Pembiayaan'
       : 'Pencairan';
   }
+  const angMatch = String(item.deskripsi || '').match(/\bAngsuran\s*ke-(\d+)\b/i);
+  if (angMatch?.[1]) {
+    return `Angsuran ke-${angMatch[1]}`;
+  }
   const blnMatch = String(item.deskripsi || '').match(/\bBln\s*ke-(\d+)\b/i);
   if (blnMatch?.[1]) {
     return `Bln ke-${blnMatch[1]}`;
@@ -214,13 +219,36 @@ const formatPaymentMethodLabel = (method?: string | null): string => {
   return String(method);
 };
 
+const extractFlexibleDueDateFromNotes = (raw?: string | null): string | null => {
+  const match = String(raw || '').match(/Batas\s+waktu\s*:\s*(\d{4}-\d{2}-\d{2})/i);
+  return match?.[1] || null;
+};
+
 const formatHeaderCategoryLabel = (category?: string | null): string => {
   const catUpper = String(category || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
   if (catUpper === 'TALANGAN_GAGAL_DEBET') {
-    return 'Talangan Gagal Debet';
+    return 'Gagal Debet (Dana Talangan)';
   }
   if (catUpper === 'PELUNASAN_GAGAL_DEBET') {
-    return 'Pelunasan Gagal Debet';
+    return 'Pelunasan Gagal Debet (Dana Talangan)';
+  }
+  if (
+    catUpper === 'PENCAIRAN_BAYAR_SENDIRI' ||
+    catUpper === 'FLEXIBLE_CREDIT_DISBURSEMENT'
+  ) {
+    return 'Pencairan Bayar Sendiri (Piutang Bergulir)';
+  }
+  if (
+    catUpper === 'ANGSURAN_BAYAR_SENDIRI' ||
+    catUpper === 'FLEXIBLE_CREDIT_REPAYMENT'
+  ) {
+    return 'Angsuran Bayar Sendiri (Piutang Bergulir)';
+  }
+  if (catUpper === 'PELUNASAN_BON_TOKO') {
+    return 'Pelunasan Bon Toko';
+  }
+  if (catUpper === 'PELUNASAN_SISA_KLIRING') {
+    return 'Pelunasan Sisa Kliring';
   }
   if (isPosCashSaleCategory(category)) {
     return 'Penjualan POS';
@@ -312,6 +340,18 @@ const buildSubsidiarySummaryRows = (
   switch (breakdown.kind) {
     case 'loan_disbursement': {
       const ld = breakdown.loanDisbursement;
+      const isMesin3 = isFlexibleCreditCategory(breakdown.journal.category);
+      if (isMesin3) {
+        return [
+          ['Sumber Buku Pembantu', 'Piutang Bergulir (Mesin 3)'],
+          ['No. Siklus / Referensi', ld.loanNumber || '-'],
+          ['Anggota', ld.member ? `${ld.member.nama} (${ld.member.nrp})` : '-'],
+          ['Jenis Piutang Mesin 3', ld.loanTypeName || 'Pinjaman Bayar Sendiri (Piutang Bergulir)'],
+          ['Pencairan & Total Akumulasi', `${formatRp(ld.amount)} (Akumulasi: ${formatRp(ld.principalAmount ?? ld.amount)})`],
+          ['Riwayat Siklus & Status', `Penambahan ke-${ld.tenor} • ${ld.status === 'paid' ? 'Lunas' : 'Aktif'}`],
+          ['Tanggal Pencairan', formatDateTimeId(ld.disbursedAt)],
+        ];
+      }
       const rows: Array<[string, string]> = [
         ['Sumber Buku Pembantu', 'Pencairan Pinjaman / Pembiayaan Anggota'],
         ['No. Kontrak', ld.loanNumber || '-'],
@@ -342,6 +382,26 @@ const buildSubsidiarySummaryRows = (
 
     case 'loan_installment': {
       const inst = breakdown.loanInstallment;
+      const isMesin3 = isFlexibleCreditCategory(breakdown.journal.category);
+      if (isMesin3) {
+        const rows: Array<[string, string]> = [
+          ['Sumber Buku Pembantu', 'Angsuran Piutang Bergulir (Mesin 3)'],
+          ['No. Referensi / Siklus', inst.loanNumber || '-'],
+          ['Anggota', inst.member ? `${inst.member.nama} (${inst.member.nrp})` : '-'],
+          ['Jenis Piutang Mesin 3', inst.loanTypeName || 'Pinjaman Bayar Sendiri (Piutang Bergulir)'],
+          [
+            'Progres Angsuran',
+            inst.periodNumber !== null ? `Angsuran ke-${inst.periodNumber}` : '-',
+          ],
+          [
+            'Batas Waktu (due_date)',
+            inst.dueDate ? `${formatDateLongId(inst.dueDate)} (${inst.dueDate})` : '-',
+          ],
+          ['Sisa Piutang & Status', `${inst.itemDescription || '-'} • ${inst.status === 'paid' ? 'Lunas' : 'Aktif'}`],
+          ['Metode Pembayaran', formatPaymentMethodLabel(inst.paymentMethod)],
+        ];
+        return rows;
+      }
       const rows: Array<[string, string]> = [
         ['Sumber Buku Pembantu', 'Angsuran Pinjaman / Pembiayaan Anggota'],
         ['No. Kontrak', inst.loanNumber || '-'],
@@ -471,14 +531,19 @@ const buildSubsidiarySummaryRows = (
 
     case 'store_credit_payment': {
       const sc = breakdown.storeCreditPayment;
-      return [
-        ['Sumber Buku Pembantu', 'Pelunasan Bon Toko Anggota'],
+      const bonDueDate = extractFlexibleDueDateFromNotes(sc.notes);
+      const rows: Array<[string, string]> = [
+        ['Sumber Buku Pembantu', 'Pelunasan Bon Toko Anggota (Mesin 3)'],
         ['No. Kwitansi', sc.receiptNumber || '-'],
         ['Anggota', sc.member ? `${sc.member.nama} (${sc.member.nrp})` : '-'],
-        ['Nota Terkait', sc.saleNumber || '-'],
+        ['Nota / Ref Terkait', sc.saleNumber || '-'],
         ['Pelunasan Dibayar', formatRp(sc.amount)],
         ['Sisa Piutang Bon', formatRp(sc.afterBalance ?? 0)],
       ];
+      if (bonDueDate) {
+        rows.push(['Batas Waktu (due_date)', `${formatDateLongId(bonDueDate)} (${bonDueDate})`]);
+      }
+      return rows;
     }
 
     case 'deposit_cancellation_reversal': {
@@ -520,13 +585,27 @@ const buildSubsidiarySummaryRows = (
 
     case 'FAILED_DEBIT_DETAIL': {
       const fd = breakdown.failedDebitDetail;
-      return [
-        ['Sumber Buku Pembantu', 'Dana Talangan Gagal Debet'],
+      const fdDueDate = extractFlexibleDueDateFromNotes(fd.failedDebit.notes);
+      const additionCount = fd.transactions.filter(
+        (tx) => tx.tx_type === 'disbursement' || tx.tx_type === 'topup'
+      ).length;
+      const installmentCount = fd.transactions.filter(
+        (tx) => tx.tx_type === 'payment'
+      ).length;
+      const rows: Array<[string, string]> = [
+        ['Sumber Buku Pembantu', 'Gagal Debet (Dana Talangan) — Mesin 3'],
         ['Anggota', fd.member ? `${fd.member.nama} (${fd.member.nrp})` : '-'],
-        ['Total Pokok Talangan', formatRp(fd.failedDebit.total_principal)],
+        ['Total Akumulasi Talangan', formatRp(fd.failedDebit.total_principal)],
         ['Total Terbayar / Sisa', `${formatRp(fd.failedDebit.total_paid)} / ${formatRp(fd.failedDebit.remaining_balance)}`],
-        ['Riwayat Mutasi', `${fd.transactions.length} transaksi`],
       ];
+      if (fdDueDate) {
+        rows.push(['Batas Waktu (due_date)', `${formatDateLongId(fdDueDate)} (${fdDueDate})`]);
+      }
+      rows.push([
+        'Riwayat Mutasi',
+        `${fd.transactions.length} transaksi (${additionCount} penambahan, ${installmentCount} angsuran)`,
+      ]);
+      return rows;
     }
 
     case 'journal_only':
@@ -1833,6 +1912,11 @@ function CashFlowReferenceModalContent({
                     <div>
                       <p className="text-slate-500">Catatan</p>
                       <p className="font-medium text-slate-700 mt-0.5">{scp.notes || '-'}</p>
+                      {extractFlexibleDueDateFromNotes(scp.notes) && (
+                        <p className="text-[11px] font-semibold text-amber-800 mt-1 font-mono">
+                          Batas Waktu: {extractFlexibleDueDateFromNotes(scp.notes)}
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -2966,6 +3050,9 @@ function CashFlowReferenceModalContent({
 
             const hasPortionSplit =
               inst.principalPortion !== null || inst.marginPortion !== null;
+            const isMesin3Installment = isFlexibleCreditCategory(
+              breakdown.journal.category
+            );
 
             return (
               <div className="space-y-4">
@@ -2977,16 +3064,22 @@ function CashFlowReferenceModalContent({
                     <div className="flex flex-wrap items-center gap-2">
                       <Receipt className="w-4 h-4 text-emerald-600" />
                       <h4 className="text-sm font-bold text-slate-900">
-                        Bukti Angsuran Pinjaman Anggota
+                        {isMesin3Installment
+                          ? 'Bukti Angsuran Piutang Bergulir (Mesin 3)'
+                          : 'Bukti Angsuran Pinjaman Anggota'}
                       </h4>
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        {inst.isGoodsFinancing
+                        {isMesin3Installment
+                          ? inst.loanTypeName || formatHeaderCategoryLabel(breakdown.journal.category)
+                          : inst.isGoodsFinancing
                           ? 'Angsuran Pembiayaan Barang'
                           : 'Angsuran Pinjaman'}
                       </span>
                       {inst.periodNumber !== null && (
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                          Bln ke-{inst.periodNumber}
+                          {isMesin3Installment
+                            ? `Angsuran ke-${inst.periodNumber}`
+                            : `Bln ke-${inst.periodNumber}`}
                         </span>
                       )}
                     </div>
@@ -3047,19 +3140,35 @@ function CashFlowReferenceModalContent({
                       </p>
                     </div>
                     <div>
-                      <p className="text-slate-500">Periode Angsuran</p>
+                      <p className="text-slate-500">
+                        {isMesin3Installment ? 'Progres Angsuran' : 'Periode Angsuran'}
+                      </p>
                       <p className="font-semibold text-slate-800 mt-0.5">
                         {inst.periodNumber !== null
-                          ? inst.tenor
+                          ? isMesin3Installment
+                            ? `Angsuran ke-${inst.periodNumber}`
+                            : inst.tenor
                             ? `Bulan ke-${inst.periodNumber} dari ${inst.tenor} Bln`
                             : `Bulan ke-${inst.periodNumber}`
                           : '-'}
                       </p>
                     </div>
+                    {isMesin3Installment && inst.dueDate && (
+                      <div>
+                        <p className="text-slate-500">Batas Waktu (due_date)</p>
+                        <p className="font-mono font-semibold text-amber-800 mt-0.5">
+                          {formatDateLongId(inst.dueDate)} ({inst.dueDate})
+                        </p>
+                      </div>
+                    )}
                     <div>
-                      <p className="text-slate-500">Rincian Pokok &amp; Margin</p>
+                      <p className="text-slate-500">
+                        {isMesin3Installment ? 'Status & Sisa Piutang' : 'Rincian Pokok & Margin'}
+                      </p>
                       <p className="font-semibold text-slate-800 mt-0.5 tabular-nums">
-                        {hasPortionSplit
+                        {isMesin3Installment
+                          ? `${inst.itemDescription || '-'} • ${inst.status === 'paid' ? 'Lunas' : 'Aktif'}`
+                          : hasPortionSplit
                           ? `Pokok: ${formatRp(inst.principalPortion ?? 0)} • Margin: ${formatRp(
                               inst.marginPortion ?? 0
                             )}`
@@ -3229,6 +3338,10 @@ function CashFlowReferenceModalContent({
               ? `${LOAN_LEDGER_ROUTE}?${traceQuery}`
               : LOAN_LEDGER_ROUTE;
 
+            const isMesin3Disbursement = isFlexibleCreditCategory(
+              breakdown.journal.category
+            );
+
             return (
               <div className="space-y-4">
                 <div
@@ -3239,7 +3352,9 @@ function CashFlowReferenceModalContent({
                     <div className="flex flex-wrap items-center gap-2">
                       <Wallet className="w-4 h-4 text-purple-600" />
                       <h4 className="text-sm font-bold text-slate-900">
-                        Bukti Pencairan Pinjaman Anggota
+                        {isMesin3Disbursement
+                          ? 'Bukti Pencairan Piutang Bergulir (Mesin 3)'
+                          : 'Bukti Pencairan Pinjaman Anggota'}
                       </h4>
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-50 text-purple-700 border border-purple-200">
                         {ld.loanTypeName ||
@@ -3296,11 +3411,23 @@ function CashFlowReferenceModalContent({
                       </div>
                     )}
                     <div>
-                      <p className="text-slate-500">Tenor / Status</p>
+                      <p className="text-slate-500">
+                        {isMesin3Disbursement ? 'Riwayat Siklus / Status' : 'Tenor / Status'}
+                      </p>
                       <p className="font-semibold text-slate-800 mt-0.5">
-                        {ld.tenor} bulan • {ld.status}
+                        {isMesin3Disbursement
+                          ? `Penambahan ke-${ld.tenor} • ${ld.status === 'paid' ? 'Lunas' : 'Aktif'}`
+                          : `${ld.tenor} bulan • ${ld.status}`}
                       </p>
                     </div>
+                    {isMesin3Disbursement && ld.principalAmount !== undefined && (
+                      <div>
+                        <p className="text-slate-500">Total Akumulasi Siklus</p>
+                        <p className="font-bold text-slate-900 mt-0.5 tabular-nums">
+                          {formatRp(ld.principalAmount)}
+                        </p>
+                      </div>
+                    )}
                     <div>
                       <p className="text-slate-500">Tanggal Pencairan</p>
                       <p className="font-semibold text-slate-800 mt-0.5">
@@ -3710,6 +3837,13 @@ function CashFlowReferenceModalContent({
             const member = fdDetail.member;
             const isActiveStatus = fd.status === 'active';
             const isOutTx = fdDetail.direction === 'out';
+            const fdDueDate = extractFlexibleDueDateFromNotes(fd.notes);
+            const fdAdditionsCount = fdDetail.transactions.filter(
+              (tx) => tx.tx_type === 'disbursement' || tx.tx_type === 'topup'
+            ).length;
+            const fdInstallmentsCount = fdDetail.transactions.filter(
+              (tx) => tx.tx_type === 'payment'
+            ).length;
             const traceQuery = encodeURIComponent(member?.nrp || member?.nama || '');
             const failedDebitUrl = `${FAILED_DEBIT_ROUTE}?search=${traceQuery}&status=all`;
 
@@ -3819,6 +3953,14 @@ function CashFlowReferenceModalContent({
                         {formatRp(fd.remaining_balance)}
                       </p>
                     </div>
+                    {fdDueDate && (
+                      <div>
+                        <p className="text-slate-500">Batas Waktu (due_date)</p>
+                        <p className="font-mono font-bold text-amber-800 mt-0.5">
+                          {formatDateLongId(fdDueDate)} ({fdDueDate})
+                        </p>
+                      </div>
+                    )}
                     {fd.notes && (
                       <div>
                         <p className="text-slate-500">Catatan Rekening</p>
@@ -3832,10 +3974,10 @@ function CashFlowReferenceModalContent({
                 <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-slate-800">
-                      Riwayat Mutasi Rekening Gagal Debet
+                      Riwayat Mutasi Rekening Gagal Debet (Penambahan &amp; Angsuran)
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      {fdDetail.transactions.length} mutasi tercatat
+                      {fdAdditionsCount} penambahan • {fdInstallmentsCount} angsuran
                     </span>
                   </div>
                   <div className="overflow-x-auto">
