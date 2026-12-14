@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import {
   loanService,
@@ -6,6 +6,7 @@ import {
   MIN_REMAINING_THP,
   calculateTHPEligibility,
   getLoanSettings,
+  formatLoanTypeDisplayName,
   isGoodsMarkupLoanType,
   calculateGoodsMarkupScheduleSplit,
   isRunningLoanStatus,
@@ -19,9 +20,71 @@ import {
   loadSavingsRateConfig,
   resolveMemberSavingsRate
 } from '../../services/savingsRateService';
-import { Loader2, Plus, Calculator, AlertCircle, CheckCircle, RefreshCw } from 'lucide-react';
+import {
+  addFlexibleCredit,
+  cancelFlexibleCreditInstallment,
+  getRealtimeMemberFlexibleCredits,
+  isFlexibleCreditOverdue,
+  parseFlexibleCreditOverdueError,
+  payFlexibleCreditInstallment,
+  type FlexibleCreditRecord,
+} from '../../services/flexibleCreditService';
+import { useOptionalAuth } from '../../contexts/AuthContext';
+import { useFeedback, type FeedbackContextType } from '../../context/FeedbackContext';
+import {
+  Loader2,
+  Plus,
+  Calculator,
+  AlertCircle,
+  CheckCircle,
+  RefreshCw,
+  Calendar,
+  AlertTriangle,
+  ShieldCheck,
+  Banknote,
+  RotateCcw,
+} from 'lucide-react';
 import MemberSelectAutosuggest from '../../components/common/MemberSelectAutosuggest';
 import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loanEligibility';
+
+function useOptionalFeedback(): FeedbackContextType | null {
+  try {
+    return useFeedback();
+  } catch {
+    return null;
+  }
+}
+
+function getBayarSendiriDueStatus(
+  dueDate: string | null | undefined,
+  remainingBalance: number,
+  status: 'ACTIVE' | 'PAID',
+  refDate: string
+): { tone: 'paid' | 'overdue' | 'due_soon' | 'normal'; text: string } {
+  if (status === 'PAID' || remainingBalance <= 0) {
+    return { tone: 'paid', text: 'Lunas' };
+  }
+  const cleanDue = typeof dueDate === 'string' ? dueDate.trim().slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+    return { tone: 'normal', text: 'Aktif' };
+  }
+  const baseDate = /^\d{4}-\d{2}-\d{2}$/.test(refDate) ? refDate : getTodayLocalIso();
+  const [ry, rm, rd] = baseDate.split('-').map(Number);
+  const [dy, dm, dd] = cleanDue.split('-').map(Number);
+  const diffDays = Math.round(
+    (Date.UTC(dy, dm - 1, dd) - Date.UTC(ry, rm - 1, rd)) / 86_400_000
+  );
+  if (diffDays < 0) {
+    return { tone: 'overdue', text: `Overdue ${Math.abs(diffDays)} hr` };
+  }
+  if (diffDays <= 7) {
+    return {
+      tone: 'due_soon',
+      text: diffDays === 0 ? 'Jatuh Tempo Hari Ini' : `Jatuh Tempo ${diffDays} hr`,
+    };
+  }
+  return { tone: 'normal', text: 'Aktif' };
+}
 
 export const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val);
@@ -550,6 +613,20 @@ export async function submitLoanApplication(
   transactionDate?: string,
   loanTypeCode?: string
 ) {
+  const cleanLoanTypeCode =
+    typeof loanTypeCode === 'string' && loanTypeCode.trim()
+      ? loanTypeCode.trim().toUpperCase()
+      : undefined;
+
+  if (
+    cleanLoanTypeCode === 'BAYAR_SENDIRI' ||
+    String(selectedLoanTypeId || '').trim().toUpperCase() === 'BAYAR_SENDIRI'
+  ) {
+    throw new Error(
+      'Pinjaman BAYAR_SENDIRI diproses melalui Mesin 3 (Piutang Bergulir) via flexibleCreditService, bukan melalui /api/loans.'
+    );
+  }
+
   const isGoodsMarkup = goodsOptions?.financingScheme === 'GOODS_MARKUP';
 
   if (isGoodsMarkup) {
@@ -572,10 +649,6 @@ export async function submitLoanApplication(
   }
 
   const trimmedTxDate = typeof transactionDate === 'string' ? transactionDate.trim() : '';
-  const cleanLoanTypeCode =
-    typeof loanTypeCode === 'string' && loanTypeCode.trim()
-      ? loanTypeCode.trim().toUpperCase()
-      : undefined;
 
   if (isGoodsMarkup) {
     const totalAkad = Math.round(Number(goodsOptions?.costPrice || 0)) + Math.round(Number(goodsOptions?.markupAmount ?? 0));
@@ -690,6 +763,7 @@ export interface PengajuanPinjamanProps {
   initialMarkupPercent?: number | '';
   initialActiveLoanBreakdown?: ActiveLoanBreakdownItem[];
   initialLoanDate?: string;
+  initialBayarSendiriCredits?: FlexibleCreditRecord[];
 }
 
 export default function PengajuanPinjaman({
@@ -711,8 +785,13 @@ export default function PengajuanPinjaman({
   initialMarkupAmount,
   initialMarkupPercent,
   initialActiveLoanBreakdown,
-  initialLoanDate
+  initialLoanDate,
+  initialBayarSendiriCredits
 }: PengajuanPinjamanProps = {}) {
+  const auth = useOptionalAuth();
+  const feedback = useOptionalFeedback();
+  const isCallerAdmin = auth?.user?.role === 'admin';
+
   const [loanTypes, setLoanTypes] = useState<LoanType[]>(initialLoanTypes || []);
   const [selectedLoanTypeId, setSelectedLoanTypeId] = useState<string>(initialSelectedLoanTypeId || '');
   const [anggotaList, setAnggotaList] = useState<any[]>(initialAnggotaList || []);
@@ -734,8 +813,43 @@ export default function PengajuanPinjaman({
   const [markupAmount, setMarkupAmount] = useState<number | ''>(initialMarkupAmount ?? '');
   const [markupPercent, setMarkupPercent] = useState<number | ''>(initialMarkupPercent ?? '');
 
+  // State Mesin 3: Pinjaman Bayar Sendiri (Piutang Bergulir)
+  const [bayarSendiriCredits, setBayarSendiriCredits] = useState<FlexibleCreditRecord[]>(
+    initialBayarSendiriCredits || []
+  );
+  const [loadingBayarSendiri, setLoadingBayarSendiri] = useState<boolean>(false);
+  const [bayarSendiriError, setBayarSendiriError] = useState<string | null>(null);
+  const [lastBayarSendiriSyncedAt, setLastBayarSendiriSyncedAt] = useState<string | null>(null);
+  const [bayarSendiriDueDate, setBayarSendiriDueDate] = useState<string>('');
+  const [bayarSendiriNotes, setBayarSendiriNotes] = useState<string>('');
+  const [bayarSendiriOverdueReason, setBayarSendiriOverdueReason] = useState<string>('');
+  const [bayarSendiriAdminEmail, setBayarSendiriAdminEmail] = useState<string>('');
+  const [bayarSendiriAdminPassword, setBayarSendiriAdminPassword] = useState<string>('');
+  const [bayarSendiriOverdueError, setBayarSendiriOverdueError] = useState<string | null>(null);
+  const [showOverdueOverrideFromServer, setShowOverdueOverrideFromServer] = useState<boolean>(false);
+
+  // State pembayaran Angsuran ke-n & pembatalan siklus BAYAR_SENDIRI
+  const [bsPayAmount, setBsPayAmount] = useState<string>('');
+  const [bsPayDate, setBsPayDate] = useState<string>(() => getTodayLocalIso());
+  const [bsPayMethod, setBsPayMethod] = useState<'tunai' | 'transfer_bank' | 'potong_gaji'>('tunai');
+  const [bsPayNotes, setBsPayNotes] = useState<string>('');
+  const [submittingBsPayment, setSubmittingBsPayment] = useState<boolean>(false);
+  const [cancelingInstallmentKey, setCancelingInstallmentKey] = useState<string | null>(null);
+  const [pendingInlineCancel, setPendingInlineCancel] = useState<{
+    creditId: string;
+    installmentNumber: number;
+    amount: number;
+    ref?: string;
+  } | null>(null);
+
   const selectedLoanType = loanTypes.find(lt => String(lt.id) === String(selectedLoanTypeId));
-  const isGoodsMarkup = isGoodsMarkupLoanType(selectedLoanType);
+  const selectedLoanTypeCode = selectedLoanType?.code
+    ? String(selectedLoanType.code).trim().toUpperCase()
+    : selectedLoanTypeId && String(selectedLoanTypeId).trim().toUpperCase() === 'BAYAR_SENDIRI'
+      ? 'BAYAR_SENDIRI'
+      : '';
+  const isBayarSendiriMode = selectedLoanTypeCode === 'BAYAR_SENDIRI';
+  const isGoodsMarkup = !isBayarSendiriMode && isGoodsMarkupLoanType(selectedLoanType);
   const maxTenor = Number(selectedLoanType?.max_duration_months || 12);
   const availableTenors = calculateAvailableTenors(selectedLoanType?.max_duration_months);
 
@@ -764,12 +878,31 @@ export default function PengajuanPinjaman({
     (itemDescription.trim().length > 0 && numericCostPrice > 0 && computedMarkupAmount >= 0);
 
   const handleLoanTypeChange = (newTypeId: string) => {
+    const normalized = String(newTypeId || '').trim().toUpperCase();
+    if (normalized === 'BAYAR_SENDIRI') {
+      setSelectedLoanTypeId('BAYAR_SENDIRI');
+      setTenor('');
+      setError(null);
+      setSuccess(null);
+      setBayarSendiriOverdueError(null);
+      setShowOverdueOverrideFromServer(false);
+      return;
+    }
+    const matched = loanTypes.find(lt => String(lt.id) === String(newTypeId));
+    if (matched && String(matched.code || '').trim().toUpperCase() === 'BAYAR_SENDIRI') {
+      setSelectedLoanTypeId('BAYAR_SENDIRI');
+      setTenor('');
+      setError(null);
+      setSuccess(null);
+      return;
+    }
+
     setSelectedLoanTypeId(newTypeId);
     if (!newTypeId) {
       setTenor('');
       return;
     }
-    const newType = loanTypes.find(lt => String(lt.id) === String(newTypeId));
+    const newType = matched;
     const newMaxTenor = Number(newType?.max_duration_months || 12);
     const newAvailableTenors = calculateAvailableTenors(newType?.max_duration_months);
     if (tenorMode === 'PRESET' && typeof tenor === 'number' && (tenor > newMaxTenor || !newAvailableTenors.includes(tenor))) {
@@ -861,6 +994,59 @@ export default function PengajuanPinjaman({
       console.error('Gagal memuat jenis pinjaman:', err);
     }
   }
+
+  const loadBayarSendiriCredits = useCallback(
+    async (memberId: string, options?: { showFeedback?: boolean }) => {
+      if (!memberId) {
+        setBayarSendiriCredits([]);
+        setBayarSendiriError(null);
+        setLastBayarSendiriSyncedAt(null);
+        return;
+      }
+      setLoadingBayarSendiri(true);
+      setBayarSendiriError(null);
+      try {
+        const list = await getRealtimeMemberFlexibleCredits(memberId, 'BAYAR_SENDIRI');
+        const sorted = [...list].sort((a, b) => {
+          if (a.status !== b.status) return a.status === 'ACTIVE' ? -1 : 1;
+          return String(b.last_addition_date || '').localeCompare(String(a.last_addition_date || ''));
+        });
+        setBayarSendiriCredits(sorted);
+        setLastBayarSendiriSyncedAt(
+          new Date().toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        );
+        if (options?.showFeedback) {
+          feedback?.showToast?.(
+            'Saldo Pinjaman Bayar Sendiri berhasil disegarkan secara realtime.',
+            'success'
+          );
+        }
+      } catch (err: any) {
+        const message = err?.message || 'Gagal memuat saldo Pinjaman Bayar Sendiri anggota.';
+        setBayarSendiriError(message);
+        feedback?.showToast?.(message, 'error');
+      } finally {
+        setLoadingBayarSendiri(false);
+      }
+    },
+    [feedback]
+  );
+
+  useEffect(() => {
+    if (selectedAnggota && isBayarSendiriMode) {
+      void loadBayarSendiriCredits(selectedAnggota);
+    } else if (!isBayarSendiriMode && initialBayarSendiriCredits === undefined) {
+      setBayarSendiriCredits([]);
+      setBayarSendiriError(null);
+      setShowOverdueOverrideFromServer(false);
+      setBayarSendiriOverdueError(null);
+      setPendingInlineCancel(null);
+    }
+  }, [selectedAnggota, isBayarSendiriMode, loadBayarSendiriCredits, initialBayarSendiriCredits]);
 
   useEffect(() => {
     if (selectedAnggota) {
@@ -998,11 +1184,12 @@ export default function PengajuanPinjaman({
             )
           );
           const typeName =
-            loan.loan_types?.name ||
-            loan.loan_type_name ||
-            (resolvedTypeCode === 'BAYAR_SENDIRI'
-              ? 'Bayar Sendiri (Mandiri)'
-              : resolvedTypeCode || 'Pinjaman Koperasi');
+            formatLoanTypeDisplayName({
+              code: resolvedTypeCode,
+              name: loan.loan_types?.name || loan.loan_type_name,
+            }) ||
+            resolvedTypeCode ||
+            'Pinjaman Koperasi';
 
           return {
             id: String(loan.id),
@@ -1082,13 +1269,35 @@ export default function PengajuanPinjaman({
       ? calculateGoodsMarkupScheduleSplit(numericCostPrice, computedMarkupAmount, effectiveTenor)[0]
       : null;
 
-  const selectedLoanTypeCode = selectedLoanType?.code
-    ? String(selectedLoanType.code).trim().toUpperCase()
-    : selectedLoanTypeId && String(selectedLoanTypeId).trim().toUpperCase() === 'BAYAR_SENDIRI'
-      ? 'BAYAR_SENDIRI'
-      : '';
+  const activeBayarSendiriCycle =
+    bayarSendiriCredits.find((c) => c.status === 'ACTIVE' && c.remaining_balance > 0) || null;
+  const activeBayarSendiriRemaining = activeBayarSendiriCycle?.remaining_balance ?? 0;
+  const numericBayarSendiriAmount = isBayarSendiriMode
+    ? Math.max(0, Math.round(Number(amount || 0)))
+    : 0;
+  const simulatedBayarSendiriTotal = activeBayarSendiriRemaining + numericBayarSendiriAmount;
+  const effectiveBayarSendiriTxDate =
+    loanDate && /^\d{4}-\d{2}-\d{2}$/.test(loanDate.trim())
+      ? loanDate.trim()
+      : getTodayLocalIso();
+  const isActiveBayarSendiriOverdue = Boolean(
+    isBayarSendiriMode &&
+      activeBayarSendiriCycle &&
+      isFlexibleCreditOverdue(activeBayarSendiriCycle, effectiveBayarSendiriTxDate)
+  );
+  const needsBayarSendiriOverdueOverride =
+    isBayarSendiriMode && (isActiveBayarSendiriOverdue || showOverdueOverrideFromServer);
+  const activeCycleDueStatus = activeBayarSendiriCycle
+    ? getBayarSendiriDueStatus(
+        activeBayarSendiriCycle.due_date,
+        activeBayarSendiriCycle.remaining_balance,
+        activeBayarSendiriCycle.status,
+        effectiveBayarSendiriTxDate
+      )
+    : null;
 
   const isSameTypeActiveItem = (item: ActiveLoanBreakdownItem): boolean => {
+    if (isBayarSendiriMode) return false;
     if (!selectedLoanTypeId && !selectedLoanTypeCode) return false;
     if (Number(item.remainingPrincipal || 0) <= 0) return false;
     if (selectedLoanTypeCode && item.loanTypeCode) {
@@ -1162,8 +1371,202 @@ export default function PengajuanPinjaman({
     maxLoanAgeYears
   );
 
+  const isBayarSendiriFormValid =
+    Boolean(selectedAnggota) &&
+    numericBayarSendiriAmount > 0 &&
+    /^\d{4}-\d{2}-\d{2}$/.test(bayarSendiriDueDate.trim()) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(effectiveBayarSendiriTxDate) &&
+    (!needsBayarSendiriOverdueOverride ||
+      (isCallerAdmin
+        ? bayarSendiriOverdueReason.trim().length > 0
+        : bayarSendiriAdminEmail.trim().length > 0 &&
+          bayarSendiriAdminPassword.length > 0 &&
+          bayarSendiriOverdueReason.trim().length > 0));
+
+  const handlePayBayarSendiriInstallment = async (
+    e: React.FormEvent,
+    cycle: FlexibleCreditRecord
+  ) => {
+    e.preventDefault();
+    if (!selectedAnggota) return;
+    const numericPay = Math.round(Number(bsPayAmount.replace(/[^0-9]/g, '') || 0));
+    if (numericPay < 1 || numericPay > cycle.remaining_balance) {
+      const msg = `Nominal angsuran harus di antara Rp 1 s/d ${formatCurrency(cycle.remaining_balance)}.`;
+      setError(msg);
+      feedback?.showToast?.(msg, 'error');
+      return;
+    }
+    setSubmittingBsPayment(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const res = await payFlexibleCreditInstallment(cycle.id, {
+        amount: numericPay,
+        transactionDate: bsPayDate || getTodayLocalIso(),
+        method: bsPayMethod,
+        notes: bsPayNotes.trim() || undefined,
+      });
+      const msg = res.isCycleClosed
+        ? `Angsuran ke-${res.installmentNumber} sebesar ${formatCurrency(numericPay)} dicatat. Siklus Bayar Sendiri LUNAS!`
+        : `Angsuran ke-${res.installmentNumber} sebesar ${formatCurrency(numericPay)} berhasil dicatat.`;
+      setSuccess(msg);
+      feedback?.showToast?.(msg, 'success');
+      setBsPayAmount('');
+      setBsPayNotes('');
+      await loadBayarSendiriCredits(selectedAnggota);
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal mencatat angsuran Bayar Sendiri.';
+      setError(msg);
+      feedback?.showToast?.(msg, 'error');
+    } finally {
+      setSubmittingBsPayment(false);
+    }
+  };
+
+  const executeCancelBayarSendiriInstallment = async (
+    creditId: string,
+    installmentNumber: number,
+    ref?: string
+  ) => {
+    const key = `${creditId}:${installmentNumber}`;
+    setCancelingInstallmentKey(key);
+    setError(null);
+    setSuccess(null);
+    try {
+      await cancelFlexibleCreditInstallment(creditId, {
+        installmentNumber,
+        ref,
+      });
+      const msg = `Angsuran ke-${installmentNumber} berhasil dibatalkan dan saldo dipulihkan.`;
+      setSuccess(msg);
+      feedback?.showToast?.(msg, 'success');
+      setPendingInlineCancel(null);
+      if (selectedAnggota) {
+        await loadBayarSendiriCredits(selectedAnggota);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal membatalkan angsuran Bayar Sendiri.';
+      setError(msg);
+      feedback?.showToast?.(msg, 'error');
+    } finally {
+      setCancelingInstallmentKey(null);
+    }
+  };
+
+  const handleCancelBayarSendiriInstallment = async (
+    cycle: FlexibleCreditRecord,
+    inst: FlexibleCreditRecord['installments'][number]
+  ) => {
+    if (feedback?.showConfirm) {
+      const confirmed = await feedback.showConfirm({
+        title: `Batalkan Angsuran ke-${inst.installment_number}?`,
+        message: `Angsuran ke-${inst.installment_number} sebesar ${formatCurrency(inst.amount)} (${inst.date}) akan dibatalkan, sisa utang siklus dipulihkan, dan arus kas masuk terkait dikoreksi.`,
+        confirmText: 'Ya, Batalkan Angsuran',
+        cancelText: 'Batal',
+        variant: 'danger',
+      });
+      if (!confirmed) return;
+      await executeCancelBayarSendiriInstallment(cycle.id, inst.installment_number, inst.ref);
+      return;
+    }
+
+    setPendingInlineCancel({
+      creditId: cycle.id,
+      installmentNumber: inst.installment_number,
+      amount: inst.amount,
+      ref: inst.ref,
+    });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    if (isBayarSendiriMode) {
+      if (!selectedAnggota) {
+        setError('Silakan pilih anggota pemohon terlebih dahulu.');
+        return;
+      }
+      if (numericBayarSendiriAmount <= 0) {
+        setError('Nominal pencairan Pinjaman Bayar Sendiri harus lebih besar dari Rp 0.');
+        return;
+      }
+      const cleanDueDate = bayarSendiriDueDate.trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDueDate)) {
+        setError('Batas Waktu Pelunasan (due_date) wajib diisi secara manual.');
+        return;
+      }
+      if (needsBayarSendiriOverdueOverride) {
+        if (!bayarSendiriOverdueReason.trim()) {
+          setError('Alasan persetujuan overdue wajib diisi.');
+          return;
+        }
+        if (!isCallerAdmin && (!bayarSendiriAdminEmail.trim() || !bayarSendiriAdminPassword)) {
+          setError('Email Admin dan Password Admin wajib diisi untuk persetujuan overdue.');
+          return;
+        }
+      }
+
+      setError(null);
+      setSuccess(null);
+      setBayarSendiriOverdueError(null);
+      setSubmitting(true);
+      try {
+        const result = await addFlexibleCredit({
+          memberId: selectedAnggota,
+          creditType: 'BAYAR_SENDIRI',
+          amount: numericBayarSendiriAmount,
+          dueDate: cleanDueDate,
+          transactionDate: effectiveBayarSendiriTxDate,
+          notes: bayarSendiriNotes.trim() || undefined,
+          overdueOverride:
+            needsBayarSendiriOverdueOverride && isCallerAdmin
+              ? { approved: true, reason: bayarSendiriOverdueReason.trim() }
+              : undefined,
+          adminOverrideAuth:
+            needsBayarSendiriOverdueOverride && !isCallerAdmin
+              ? {
+                  email: bayarSendiriAdminEmail.trim(),
+                  password: bayarSendiriAdminPassword,
+                  reason: bayarSendiriOverdueReason.trim(),
+                }
+              : undefined,
+        });
+
+        const msg =
+          result.mode === 'accumulate'
+            ? `Penambahan Pinjaman Bayar Sendiri sebesar ${formatCurrency(numericBayarSendiriAmount)} berhasil diakumulasikan ke siklus aktif (Total sisa: ${formatCurrency(result.credit.remaining_balance)}).`
+            : `Pencairan Pinjaman Bayar Sendiri sebesar ${formatCurrency(numericBayarSendiriAmount)} berhasil dicatat di Mesin 3 (Batas waktu: ${cleanDueDate}).`;
+        setSuccess(msg);
+        feedback?.showToast?.(msg, 'success');
+
+        setAmount('');
+        setBayarSendiriDueDate('');
+        setBayarSendiriNotes('');
+        setBayarSendiriOverdueReason('');
+        setBayarSendiriAdminEmail('');
+        setBayarSendiriAdminPassword('');
+        setBayarSendiriOverdueError(null);
+        setShowOverdueOverrideFromServer(false);
+        await loadBayarSendiriCredits(selectedAnggota);
+      } catch (err: any) {
+        const overdueErr = parseFlexibleCreditOverdueError(err);
+        if (overdueErr) {
+          setShowOverdueOverrideFromServer(true);
+          setBayarSendiriOverdueError(overdueErr.message);
+          setError(overdueErr.message);
+        } else {
+          const msg = err?.message || 'Gagal mencatat Pinjaman Bayar Sendiri.';
+          setError(msg);
+          if (needsBayarSendiriOverdueOverride) {
+            setBayarSendiriOverdueError(msg);
+          }
+        }
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (!isGoodsFormValid) {
       setError('Silakan lengkapi Nama Barang dan Harga Beli / Modal Supplier yang valid.');
       return;
@@ -1365,7 +1768,7 @@ export default function PengajuanPinjaman({
                       <div className="font-bold text-sky-900">
                         Pinjaman Aktif Paralel Anggota ({activeLoanBreakdown.length} Akad Aktif)
                       </div>
-                      {selectedLoanType && (
+                      {selectedLoanType && !isBayarSendiriMode && (
                         <span
                           className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
                             sameTypeActiveLoans.length > 0
@@ -1405,7 +1808,7 @@ export default function PengajuanPinjaman({
                                 <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
                                   Top-Up Kompensasi
                                 </span>
-                              ) : selectedLoanType ? (
+                              ) : selectedLoanType || isBayarSendiriMode ? (
                                 <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
                                   Paralel Tetap Berjalan
                                 </span>
@@ -1439,18 +1842,32 @@ export default function PengajuanPinjaman({
                   </label>
                   <select 
                     required
-                    value={selectedLoanTypeId}
+                    value={isBayarSendiriMode ? 'BAYAR_SENDIRI' : selectedLoanTypeId}
                     onChange={e => handleLoanTypeChange(e.target.value)}
                     className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                   >
                     <option value="">-- Pilih Jenis Pinjaman --</option>
-                    {loanTypes.map(lt => (
-                      <option key={lt.id} value={lt.id}>
-                        {lt.name} (Maks. {lt.max_duration_months} Bulan)
-                      </option>
-                    ))}
+                    {loanTypes
+                      .filter((lt) => String(lt.code || '').trim().toUpperCase() !== 'BAYAR_SENDIRI')
+                      .map(lt => (
+                        <option key={lt.id} value={lt.id}>
+                          {formatLoanTypeDisplayName(lt)} (Maks. {lt.max_duration_months} Bulan)
+                        </option>
+                      ))}
+                    <option value="BAYAR_SENDIRI">
+                      Pinjaman Bayar Sendiri (Piutang Bergulir)
+                    </option>
                   </select>
-                  {selectedLoanType && (
+                  {isBayarSendiriMode ? (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <span
+                        data-testid="badge-bayar-sendiri"
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200"
+                      >
+                        Pinjaman Bayar Sendiri (Piutang Bergulir — Mesin 3, 0% Bunga)
+                      </span>
+                    </div>
+                  ) : selectedLoanType ? (
                     <div className="mt-2 flex flex-wrap items-center gap-2">
                       {isGoodsMarkup ? (
                         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
@@ -1461,17 +1878,9 @@ export default function PengajuanPinjaman({
                           0% Bunga — Tanpa Biaya Tambahan
                         </span>
                       )}
-                      {selectedLoanTypeCode === 'BAYAR_SENDIRI' && (
-                        <span
-                          data-testid="badge-bayar-sendiri"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200"
-                        >
-                          BAYAR_SENDIRI (Pembayaran Mandiri)
-                        </span>
-                      )}
                     </div>
-                  )}
-                  {sameTypeSettlementTotal > 0 && (
+                  ) : null}
+                  {!isBayarSendiriMode && sameTypeSettlementTotal > 0 && (
                     <div
                       data-testid="same-type-active-loan-alert"
                       className="mt-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1"
@@ -1498,22 +1907,27 @@ export default function PengajuanPinjaman({
                     htmlFor="loan-effective-date"
                     className="block text-sm font-medium text-gray-700 mb-1"
                   >
-                    Tanggal Pengajuan / Pencairan <span className="text-red-500">*</span>
+                    {isBayarSendiriMode
+                      ? 'Tanggal Transaksi / Pencairan'
+                      : 'Tanggal Pengajuan / Pencairan'}{' '}
+                    <span className="text-red-500">*</span>
                   </label>
                   <input
                     id="loan-effective-date"
                     data-testid="input-loan-date"
                     type="date"
                     required
-                    min={minAllowedLoanDate || undefined}
+                    min={!isBayarSendiriMode ? minAllowedLoanDate || undefined : undefined}
                     value={loanDate}
                     onChange={(e) => setLoanDate(e.target.value || getTodayLocalIso())}
                     className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                   />
                   <p className="mt-1.5 text-xs text-slate-500">
-                    Default hari ini. Ubah ke tanggal lampau jika sedang mendata ulang pinjaman audit.
+                    {isBayarSendiriMode
+                      ? 'Tanggal pembukuan transaksi pencairan di Mesin 3.'
+                      : 'Default hari ini. Ubah ke tanggal lampau jika sedang mendata ulang pinjaman audit.'}
                   </p>
-                  {minAllowedLoanDate && (
+                  {!isBayarSendiriMode && minAllowedLoanDate && (
                     <div
                       data-testid="loan-date-floor-notice"
                       className="mt-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed"
@@ -1523,7 +1937,7 @@ export default function PengajuanPinjaman({
                       <strong>{minAllowedDateLabel || minAllowedLoanDate}</strong>.
                     </div>
                   )}
-                  {isLoanDateBeforeFloor && (
+                  {!isBayarSendiriMode && isLoanDateBeforeFloor && (
                     <p
                       data-testid="loan-date-floor-error"
                       className="mt-1.5 text-xs font-semibold text-rose-600"
@@ -1531,7 +1945,7 @@ export default function PengajuanPinjaman({
                       Tanggal pengajuan/pencairan tidak boleh lebih awal dari {minAllowedDateLabel || minAllowedLoanDate}.
                     </p>
                   )}
-                  {isBackdatedLoanDate(loanDate) && (
+                  {!isBayarSendiriMode && isBackdatedLoanDate(loanDate) && (
                     <div
                       data-testid="badge-backdate-audit"
                       className="mt-2 inline-flex items-start gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
@@ -1545,7 +1959,303 @@ export default function PengajuanPinjaman({
                 </div>
               </div>
 
-              {isGoodsMarkup ? (
+              {isBayarSendiriMode ? (
+                <div
+                  data-testid="bayar-sendiri-mesin3-form"
+                  className="space-y-5 p-4 sm:p-5 rounded-xl bg-teal-50/40 border border-teal-200"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-teal-200/70 pb-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-teal-900">
+                        Pencairan &amp; Akumulasi Piutang Bergulir (Mesin 3)
+                      </h3>
+                      <p className="text-xs text-teal-700 mt-0.5">
+                        Tanpa tenor bulanan — batas waktu pelunasan wajib diisi manual setiap pencairan/penambahan.
+                      </p>
+                    </div>
+                    {selectedAnggota && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void loadBayarSendiriCredits(selectedAnggota, { showFeedback: true })
+                        }
+                        disabled={loadingBayarSendiri}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-teal-300 bg-white hover:bg-teal-50 text-xs font-semibold text-teal-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${loadingBayarSendiri ? 'animate-spin' : ''}`}
+                        />
+                        <span>Refresh Saldo</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedAnggota && (
+                    <div
+                      data-testid="bayar-sendiri-accumulation-box"
+                      className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                        activeCycleDueStatus?.tone === 'overdue'
+                          ? 'bg-red-50 border-red-300 text-red-900'
+                          : activeCycleDueStatus?.tone === 'due_soon'
+                          ? 'bg-yellow-50 border-yellow-300 text-yellow-900'
+                          : 'bg-white border-teal-200 text-slate-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold">
+                          {activeBayarSendiriCycle
+                            ? 'Siklus Aktif Berjalan (Mode Akumulasi)'
+                            : 'Belum Ada Siklus Aktif (Buka Siklus Baru)'}
+                        </span>
+                        {activeBayarSendiriCycle && activeCycleDueStatus && (
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                              activeCycleDueStatus.tone === 'overdue'
+                                ? 'bg-red-100 text-red-800 border-red-300'
+                                : activeCycleDueStatus.tone === 'due_soon'
+                                ? 'bg-yellow-100 text-yellow-800 border-yellow-300'
+                                : 'bg-teal-100 text-teal-800 border-teal-200'
+                            }`}
+                          >
+                            <Calendar className="w-3 h-3" />
+                            Batas Waktu: {activeBayarSendiriCycle.due_date} ({activeCycleDueStatus.text})
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                        <div className="bg-white/80 border border-black/5 rounded-lg p-2">
+                          <div className="text-[11px] text-slate-500">Sisa Lama</div>
+                          <div className="font-mono font-bold text-slate-900">
+                            {formatCurrency(activeBayarSendiriRemaining)}
+                          </div>
+                        </div>
+                        <div className="bg-white/80 border border-black/5 rounded-lg p-2">
+                          <div className="text-[11px] text-slate-500">Pencairan Baru</div>
+                          <div className="font-mono font-bold text-teal-700">
+                            + {formatCurrency(numericBayarSendiriAmount)}
+                          </div>
+                        </div>
+                        <div className="bg-white/80 border border-black/5 rounded-lg p-2">
+                          <div className="text-[11px] text-slate-500">Total Baru</div>
+                          <div className="font-mono font-extrabold text-slate-900">
+                            {formatCurrency(simulatedBayarSendiriTotal)}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="bayar-sendiri-amount"
+                        className="block text-sm font-medium text-gray-700 mb-1"
+                      >
+                        Nominal Pencairan (Rp) <span className="text-red-500">*</span>
+                      </label>
+                      <input
+                        id="bayar-sendiri-amount"
+                        data-testid="input-bayar-sendiri-amount"
+                        type="number"
+                        min="1"
+                        required
+                        value={amount}
+                        onChange={(e) =>
+                          setAmount(e.target.value === '' ? '' : Number(e.target.value))
+                        }
+                        placeholder="Contoh: 2000000"
+                        className="w-full px-4 py-2 bg-white border border-gray-300 rounded-lg font-mono font-semibold focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="bayar-sendiri-due-date"
+                        className="block text-sm font-medium text-gray-700 mb-1"
+                      >
+                        Batas Waktu Pelunasan (due_date) <span className="text-red-500">*</span>
+                      </label>
+                      <input
+                        id="bayar-sendiri-due-date"
+                        data-testid="input-bayar-sendiri-due-date"
+                        type="date"
+                        required
+                        value={bayarSendiriDueDate}
+                        onChange={(e) => {
+                          setBayarSendiriDueDate(e.target.value);
+                          setBayarSendiriOverdueError(null);
+                        }}
+                        className="w-full px-4 py-2 bg-white border border-gray-300 rounded-lg font-mono focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                      />
+                      {!bayarSendiriDueDate && (
+                        <p className="mt-1 text-[11px] text-amber-700">
+                          Wajib diisi manual oleh petugas (tanpa tanggal bawaan).
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="bayar-sendiri-notes"
+                      className="block text-sm font-medium text-gray-700 mb-1"
+                    >
+                      Catatan / Keterangan (Opsional)
+                    </label>
+                    <input
+                      id="bayar-sendiri-notes"
+                      type="text"
+                      value={bayarSendiriNotes}
+                      onChange={(e) => setBayarSendiriNotes(e.target.value)}
+                      placeholder="Contoh: Pinjaman Bayar Sendiri kebutuhan mendesak"
+                      className="w-full px-4 py-2 bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                    />
+                  </div>
+
+                  {needsBayarSendiriOverdueOverride && (
+                    <div
+                      data-testid="bayar-sendiri-overdue-override-panel"
+                      className="p-4 rounded-xl bg-red-50 border-2 border-red-300 space-y-3 text-red-950"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <p className="text-xs font-extrabold uppercase tracking-wide text-red-800">
+                            Persetujuan Overdue Admin Diperlukan
+                          </p>
+                          <p className="text-xs text-red-900 leading-relaxed">
+                            Siklus aktif Pinjaman Bayar Sendiri telah melewati batas waktu{' '}
+                            <strong className="font-mono">
+                              {activeBayarSendiriCycle?.due_date || '-'}
+                            </strong>
+                            . Penambahan baru wajib disertai batas waktu baru, alasan, dan otorisasi Admin.
+                          </p>
+                        </div>
+                      </div>
+
+                      {bayarSendiriOverdueError && (
+                        <div className="p-2.5 rounded-lg bg-red-100 border border-red-300 text-xs font-semibold text-red-900">
+                          {bayarSendiriOverdueError}
+                        </div>
+                      )}
+
+                      {isCallerAdmin ? (
+                        <div className="space-y-2 pt-2 border-t border-red-200">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-red-800">
+                            <ShieldCheck className="w-4 h-4 text-red-600" />
+                            <span>Persetujuan Admin Aktif (tanpa ganti sesi)</span>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="bs-overdue-reason"
+                              className="block text-xs font-semibold text-red-950 mb-1"
+                            >
+                              Alasan Persetujuan Overdue <span className="text-red-600">*</span>
+                            </label>
+                            <input
+                              id="bs-overdue-reason"
+                              type="text"
+                              required
+                              value={bayarSendiriOverdueReason}
+                              onChange={(e) => {
+                                setBayarSendiriOverdueReason(e.target.value);
+                                setBayarSendiriOverdueError(null);
+                              }}
+                              placeholder="Contoh: Disetujui Admin dengan janji pelunasan baru"
+                              className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-red-500"
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5 pt-2 border-t border-red-200">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-red-800">
+                            <ShieldCheck className="w-4 h-4 text-red-600" />
+                            <span>Otorisasi Admin di Tempat (sesi operator tetap aktif)</span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label
+                                htmlFor="bs-admin-override-email"
+                                className="block text-xs font-semibold text-red-950 mb-1"
+                              >
+                                Email Admin <span className="text-red-600">*</span>
+                              </label>
+                              <input
+                                id="bs-admin-override-email"
+                                type="email"
+                                required
+                                autoComplete="off"
+                                value={bayarSendiriAdminEmail}
+                                onChange={(e) => {
+                                  setBayarSendiriAdminEmail(e.target.value);
+                                  setBayarSendiriOverdueError(null);
+                                }}
+                                placeholder="admin@koperasi.id"
+                                className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-red-500"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="bs-admin-override-password"
+                                className="block text-xs font-semibold text-red-950 mb-1"
+                              >
+                                Password Admin <span className="text-red-600">*</span>
+                              </label>
+                              <input
+                                id="bs-admin-override-password"
+                                type="password"
+                                required
+                                autoComplete="new-password"
+                                value={bayarSendiriAdminPassword}
+                                onChange={(e) => {
+                                  setBayarSendiriAdminPassword(e.target.value);
+                                  setBayarSendiriOverdueError(null);
+                                }}
+                                placeholder="Password Admin"
+                                className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-red-500"
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="bs-overdue-reason"
+                              className="block text-xs font-semibold text-red-950 mb-1"
+                            >
+                              Alasan Persetujuan Overdue <span className="text-red-600">*</span>
+                            </label>
+                            <input
+                              id="bs-overdue-reason"
+                              type="text"
+                              required
+                              value={bayarSendiriOverdueReason}
+                              onChange={(e) => {
+                                setBayarSendiriOverdueReason(e.target.value);
+                                setBayarSendiriOverdueError(null);
+                              }}
+                              placeholder="Contoh: Disetujui Admin untuk penambahan siklus overdue"
+                              className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-red-500"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-3 border-t border-teal-200/70 flex justify-end">
+                    <button
+                      type="submit"
+                      data-testid="submit-bayar-sendiri"
+                      disabled={submitting || !isBayarSendiriFormValid}
+                      className="flex items-center gap-2 px-6 py-2.5 bg-teal-600 text-white rounded-lg hover:bg-teal-700 font-medium disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {submitting ? <Loader2 className="w-5 h-5 animate-spin" /> : <Plus className="w-5 h-5" />}
+                      {activeBayarSendiriCycle
+                        ? 'Tambah Akumulasi Bayar Sendiri'
+                        : 'Catat Pencairan Bayar Sendiri'}
+                    </button>
+                  </div>
+                </div>
+              ) : isGoodsMarkup ? (
                 <div className="p-4 sm:p-5 rounded-xl bg-teal-50/50 border border-teal-200 space-y-5">
                   <div className="flex items-center justify-between border-b border-teal-200/70 pb-3">
                     <div>
@@ -1712,166 +2422,579 @@ export default function PengajuanPinjaman({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {!isGoodsMarkup && (
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Plafon Pinjaman (Rp)</label>
-                    <input 
-                      type="number"
-                      min="1"
-                      required
-                      value={amount}
-                      onChange={e => setAmount(Number(e.target.value) || '')}
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                    />
-                  </div>
-                )}
-                <div className="space-y-2">
-                  <label className="block text-sm font-semibold text-slate-700">
-                    Tenor (Bulan) <span className="text-rose-500">*</span>
-                  </label>
-                  <select
-                    value={tenorMode === 'CUSTOM' ? 'CUSTOM' : tenor}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'CUSTOM') {
-                        setTenorMode('CUSTOM');
-                        setTenor('');
-                        if (!customTenorInput) setCustomTenorInput('3');
-                      } else {
-                        setTenorMode('PRESET');
-                        setTenor(val ? Number(val) : '');
-                      }
-                    }}
-                    disabled={!selectedLoanTypeId}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-800 text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
-                    required
-                  >
-                    <option value="">
-                      {selectedLoanTypeId ? '-- Pilih Tenor --' : '-- Pilih Jenis Pinjaman Terlebih Dahulu --'}
-                    </option>
-                    {availableTenors.map((t) => (
-                      <option key={t} value={t}>
-                        {t} Bulan
-                      </option>
-                    ))}
-                    {selectedLoanTypeId && (
-                      <option value="CUSTOM">
-                        Custom (Tentukan Sendiri: 1 – {maxTenor} Bulan)
-                      </option>
-                    )}
-                  </select>
-
-                  {tenorMode === 'CUSTOM' && selectedLoanTypeId && (
-                    <div className="pt-1 space-y-1">
-                      <div className="relative">
-                        <input
+              {!isBayarSendiriMode && (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {!isGoodsMarkup && (
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">Plafon Pinjaman (Rp)</label>
+                        <input 
                           type="number"
-                          min={1}
-                          max={maxTenor}
-                          step={1}
-                          value={customTenorInput}
-                          onChange={(e) => setCustomTenorInput(e.target.value)}
-                          placeholder={`Masukkan jumlah bulan (1 - ${maxTenor})`}
-                          className={`w-full px-3.5 py-2.5 pr-16 rounded-xl border text-sm font-semibold focus:outline-none focus:ring-2 ${
-                            effectiveTenor < 1 || effectiveTenor > maxTenor
-                              ? 'border-rose-300 bg-rose-50/40 text-rose-800 focus:ring-rose-500'
-                              : 'border-blue-300 bg-blue-50/30 text-slate-900 focus:ring-blue-500'
-                          }`}
+                          min="1"
                           required
+                          value={amount}
+                          onChange={e => setAmount(Number(e.target.value) || '')}
+                          className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                         />
-                        <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
-                          Bulan
-                        </span>
                       </div>
-                      {effectiveTenor > maxTenor ? (
-                        <p className="text-xs text-rose-600 font-medium">
-                          Tenor custom tidak boleh melebihi batas maksimal jenis pinjaman ini ({maxTenor} Bulan).
-                        </p>
-                      ) : effectiveTenor < 1 ? (
-                        <p className="text-xs text-rose-600 font-medium">
-                          Masukkan minimal 1 bulan tenor pinjaman.
-                        </p>
-                      ) : (
-                        <p className="text-[11px] text-slate-500">
-                          Batas tenor yang diizinkan untuk <strong>{selectedLoanType?.name}</strong>: 1 s/d {maxTenor} Bulan.
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {selectedAnggota && effectiveTenor > 0 && (
-                    ageEligibility.hasBirthDate && ageEligibility.projectedEndAgeYears !== null ? (
-                      <div
-                        className={`mt-2 p-3 rounded-xl border text-xs flex items-start gap-2 ${
-                          ageEligibility.eligible
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                            : 'bg-rose-50 border-rose-200 text-rose-700'
-                        }`}
+                    )}
+                    <div className="space-y-2">
+                      <label className="block text-sm font-semibold text-slate-700">
+                        Tenor (Bulan) <span className="text-rose-500">*</span>
+                      </label>
+                      <select
+                        value={tenorMode === 'CUSTOM' ? 'CUSTOM' : tenor}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === 'CUSTOM') {
+                            setTenorMode('CUSTOM');
+                            setTenor('');
+                            if (!customTenorInput) setCustomTenorInput('3');
+                          } else {
+                            setTenorMode('PRESET');
+                            setTenor(val ? Number(val) : '');
+                          }
+                        }}
+                        disabled={!selectedLoanTypeId}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-800 text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                        required
                       >
-                        {ageEligibility.eligible ? (
-                          <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                        ) : (
-                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <option value="">
+                          {selectedLoanTypeId ? '-- Pilih Tenor --' : '-- Pilih Jenis Pinjaman Terlebih Dahulu --'}
+                        </option>
+                        {availableTenors.map((t) => (
+                          <option key={t} value={t}>
+                            {t} Bulan
+                          </option>
+                        ))}
+                        {selectedLoanTypeId && (
+                          <option value="CUSTOM">
+                            Custom (Tentukan Sendiri: 1 – {maxTenor} Bulan)
+                          </option>
                         )}
-                        <div className="space-y-0.5">
-                          <div className="font-semibold">
-                            {ageEligibility.formattedSummary} (Batas Maks: {maxLoanAgeYears} Thn)
+                      </select>
+
+                      {tenorMode === 'CUSTOM' && selectedLoanTypeId && (
+                        <div className="pt-1 space-y-1">
+                          <div className="relative">
+                            <input
+                              type="number"
+                              min={1}
+                              max={maxTenor}
+                              step={1}
+                              value={customTenorInput}
+                              onChange={(e) => setCustomTenorInput(e.target.value)}
+                              placeholder={`Masukkan jumlah bulan (1 - ${maxTenor})`}
+                              className={`w-full px-3.5 py-2.5 pr-16 rounded-xl border text-sm font-semibold focus:outline-none focus:ring-2 ${
+                                effectiveTenor < 1 || effectiveTenor > maxTenor
+                                  ? 'border-rose-300 bg-rose-50/40 text-rose-800 focus:ring-rose-500'
+                                  : 'border-blue-300 bg-blue-50/30 text-slate-900 focus:ring-blue-500'
+                              }`}
+                              required
+                            />
+                            <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
+                              Bulan
+                            </span>
                           </div>
-                          {!ageEligibility.eligible && ageEligibility.errorMessage && (
-                            <p className="text-rose-700 font-medium leading-relaxed">
-                              {ageEligibility.errorMessage}
+                          {effectiveTenor > maxTenor ? (
+                            <p className="text-xs text-rose-600 font-medium">
+                              Tenor custom tidak boleh melebihi batas maksimal jenis pinjaman ini ({maxTenor} Bulan).
+                            </p>
+                          ) : effectiveTenor < 1 ? (
+                            <p className="text-xs text-rose-600 font-medium">
+                              Masukkan minimal 1 bulan tenor pinjaman.
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-500">
+                              Batas tenor yang diizinkan untuk <strong>{selectedLoanType?.name}</strong>: 1 s/d {maxTenor} Bulan.
                             </p>
                           )}
                         </div>
-                      </div>
-                    ) : (
-                      <p className="mt-1.5 text-[11px] text-slate-500">
-                        Tanggal lahir anggota belum diisi (validasi usia dilewati).
-                      </p>
-                    )
-                  )}
-                </div>
-              </div>
+                      )}
 
-              <div className="pt-4 border-t border-gray-100 flex justify-end">
-                <button
-                  type="submit"
-                  disabled={submitting || !selectedAnggota || !selectedLoanTypeId || !isGoodsFormValid || !isTenorValid || !isTopUpValid || isLoanDateBeforeFloor || !ageEligibility.eligible || (thpData !== null && !isTHPEligible())}
-                  className="flex items-center gap-2 px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium disabled:opacity-50 transition-colors"
-                >
-                  {submitting ? <Loader2 className="w-5 h-5 animate-spin" /> : <Plus className="w-5 h-5" />}
-                  Ajukan Pinjaman
-                </button>
-              </div>
+                      {selectedAnggota && effectiveTenor > 0 && (
+                        ageEligibility.hasBirthDate && ageEligibility.projectedEndAgeYears !== null ? (
+                          <div
+                            className={`mt-2 p-3 rounded-xl border text-xs flex items-start gap-2 ${
+                              ageEligibility.eligible
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-rose-50 border-rose-200 text-rose-700'
+                            }`}
+                          >
+                            {ageEligibility.eligible ? (
+                              <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                            )}
+                            <div className="space-y-0.5">
+                              <div className="font-semibold">
+                                {ageEligibility.formattedSummary} (Batas Maks: {maxLoanAgeYears} Thn)
+                              </div>
+                              {!ageEligibility.eligible && ageEligibility.errorMessage && (
+                                <p className="text-rose-700 font-medium leading-relaxed">
+                                  {ageEligibility.errorMessage}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-1.5 text-[11px] text-slate-500">
+                            Tanggal lahir anggota belum diisi (validasi usia dilewati).
+                          </p>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-gray-100 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={submitting || !selectedAnggota || !selectedLoanTypeId || !isGoodsFormValid || !isTenorValid || !isTopUpValid || isLoanDateBeforeFloor || !ageEligibility.eligible || (thpData !== null && !isTHPEligible())}
+                      className="flex items-center gap-2 px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium disabled:opacity-50 transition-colors"
+                    >
+                      {submitting ? <Loader2 className="w-5 h-5 animate-spin" /> : <Plus className="w-5 h-5" />}
+                      Ajukan Pinjaman
+                    </button>
+                  </div>
+                </>
+              )}
             </form>
           </div>
         </div>
 
         <div className="lg:col-span-1">
-          <SimulationPanel
-            thpData={thpData}
-            selectedMember={selectedMemberObj || null}
-            activeLoanBreakdown={activeLoanBreakdown}
-            sameTypeActiveLoans={sameTypeActiveLoans}
-            selectedLoanTypeName={selectedLoanType?.name}
-            newInstallment={calculateCicilan()}
-            amount={isGoodsMarkup ? totalCreditPrice : amount}
-            tenor={effectiveTenor || ''}
-            onSelectTenor={(t) => {
-              setTenorMode('PRESET');
-              setTenor(t);
-            }}
-            maxTenor={selectedLoanType ? selectedLoanType.max_duration_months : undefined}
-            minRemainingThp={minRemainingThp}
-            isGoodsMarkup={isGoodsMarkup}
-            itemDescription={itemDescription}
-            costPrice={numericCostPrice}
-            markupAmount={computedMarkupAmount}
-            loanDate={loanDate}
-          />
+          {isBayarSendiriMode ? (
+            <div
+              data-testid="bayar-sendiri-simulation-panel"
+              className="bg-white rounded-xl shadow-sm border border-teal-200 p-6 space-y-4"
+            >
+              <div className="flex items-center gap-2 text-teal-900 border-b border-teal-100 pb-3">
+                <Calculator className="w-5 h-5 text-teal-600" />
+                <h2 className="font-bold text-base">Simulasi Piutang Bergulir</h2>
+              </div>
+
+              <div className="space-y-2.5 text-sm">
+                <div className="flex justify-between text-slate-600">
+                  <span>Sisa Lama</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {formatCurrency(activeBayarSendiriRemaining)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Pencairan Baru</span>
+                  <span className="font-mono font-bold text-teal-700">
+                    + {formatCurrency(numericBayarSendiriAmount)}
+                  </span>
+                </div>
+                <div className="flex justify-between pt-2.5 border-t border-slate-200 text-slate-900 font-bold">
+                  <span>Total Baru</span>
+                  <span className="font-mono text-base text-teal-800">
+                    {formatCurrency(simulatedBayarSendiriTotal)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Batas Waktu Sebelumnya</span>
+                  <span className="font-mono font-semibold text-slate-800">
+                    {activeBayarSendiriCycle?.due_date || '-'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Batas Waktu Baru</span>
+                  <span className="font-mono font-semibold text-teal-800">
+                    {bayarSendiriDueDate || 'Wajib diisi manual'}
+                  </span>
+                </div>
+                {lastBayarSendiriSyncedAt && (
+                  <div className="flex justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-200">
+                    <span>Realtime Sync</span>
+                    <span className="font-mono">{lastBayarSendiriSyncedAt}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-900 leading-relaxed">
+                Mesin 3 (0% bunga): Arus kas keluar hanya dicatat sebesar{' '}
+                <strong>Pencairan Baru ({formatCurrency(numericBayarSendiriAmount)})</strong>, dan
+                anggota dapat mengangsur nominal bebas (<strong>Angsuran ke-n</strong>).
+              </div>
+            </div>
+          ) : (
+            <SimulationPanel
+              thpData={thpData}
+              selectedMember={selectedMemberObj || null}
+              activeLoanBreakdown={activeLoanBreakdown}
+              sameTypeActiveLoans={sameTypeActiveLoans}
+              selectedLoanTypeName={selectedLoanType?.name}
+              newInstallment={calculateCicilan()}
+              amount={isGoodsMarkup ? totalCreditPrice : amount}
+              tenor={effectiveTenor || ''}
+              onSelectTenor={(t) => {
+                setTenorMode('PRESET');
+                setTenor(t);
+              }}
+              maxTenor={selectedLoanType ? selectedLoanType.max_duration_months : undefined}
+              minRemainingThp={minRemainingThp}
+              isGoodsMarkup={isGoodsMarkup}
+              itemDescription={itemDescription}
+              costPrice={numericCostPrice}
+              markupAmount={computedMarkupAmount}
+              loanDate={loanDate}
+            />
+          )}
         </div>
       </div>
+
+      {isBayarSendiriMode && selectedAnggota && (
+        <div
+          data-testid="bayar-sendiri-manage-panel"
+          className="mt-6 bg-white rounded-xl shadow-sm border border-teal-200 p-6 space-y-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-lg bg-teal-50 text-teal-700 border border-teal-200">
+                <Banknote className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Kelola &amp; Angsuran ke-n Piutang Bayar Sendiri
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Riwayat pencairan, batas waktu pelunasan, pembayaran nominal bebas, dan pembatalan angsuran Mesin 3.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void loadBayarSendiriCredits(selectedAnggota, { showFeedback: true })
+              }
+              disabled={loadingBayarSendiri}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-teal-50 text-xs font-semibold text-slate-700 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingBayarSendiri ? 'animate-spin' : ''}`}
+              />
+              <span>Muat Ulang Siklus</span>
+            </button>
+          </div>
+
+          {pendingInlineCancel && (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-300 flex flex-wrap items-center justify-between gap-3 text-xs text-red-950">
+              <div>
+                Konfirmasi pembatalan{' '}
+                <strong>Angsuran ke-{pendingInlineCancel.installmentNumber}</strong> sebesar{' '}
+                <strong className="font-mono">
+                  {formatCurrency(pendingInlineCancel.amount)}
+                </strong>
+                ?
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingInlineCancel(null)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(cancelingInstallmentKey)}
+                  onClick={() =>
+                    void executeCancelBayarSendiriInstallment(
+                      pendingInlineCancel.creditId,
+                      pendingInlineCancel.installmentNumber,
+                      pendingInlineCancel.ref
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 cursor-pointer"
+                >
+                  Ya, Batalkan Angsuran
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadingBayarSendiri ? (
+            <div className="py-8 text-center text-sm text-slate-500 flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-teal-600" />
+              Memuat siklus Pinjaman Bayar Sendiri...
+            </div>
+          ) : bayarSendiriError ? (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
+              {bayarSendiriError}
+            </div>
+          ) : bayarSendiriCredits.length === 0 ? (
+            <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+              Belum ada siklus Pinjaman Bayar Sendiri (Mesin 3) untuk anggota ini.
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {activeBayarSendiriCycle && (
+                <form
+                  onSubmit={(e) => void handlePayBayarSendiriInstallment(e, activeBayarSendiriCycle)}
+                  className="p-4 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-emerald-950">
+                        Bayar Angsuran ke-{(activeBayarSendiriCycle.installment_count || 0) + 1} (Nominal Bebas)
+                      </h3>
+                      <p className="text-xs text-emerald-800">
+                        Sisa utang siklus aktif:{' '}
+                        <strong className="font-mono">
+                          {formatCurrency(activeBayarSendiriCycle.remaining_balance)}
+                        </strong>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBsPayAmount(String(activeBayarSendiriCycle.remaining_balance))
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Lunasi Penuh ({formatCurrency(activeBayarSendiriCycle.remaining_balance)})
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Nominal Bayar (Rp) *
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max={activeBayarSendiriCycle.remaining_balance}
+                        required
+                        value={bsPayAmount}
+                        onChange={(e) => setBsPayAmount(e.target.value)}
+                        placeholder="Nominal bebas..."
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm font-mono font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Tanggal Pembayaran *
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={bsPayDate}
+                        onChange={(e) => setBsPayDate(e.target.value || getTodayLocalIso())}
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Metode Pembayaran
+                      </label>
+                      <select
+                        value={bsPayMethod}
+                        onChange={(e) =>
+                          setBsPayMethod(
+                            e.target.value as 'tunai' | 'transfer_bank' | 'potong_gaji'
+                          )
+                        }
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm"
+                      >
+                        <option value="tunai">Tunai</option>
+                        <option value="transfer_bank">Transfer Bank</option>
+                        <option value="potong_gaji">Potong Gaji</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Catatan (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={bsPayNotes}
+                        onChange={(e) => setBsPayNotes(e.target.value)}
+                        placeholder="Keterangan angsuran..."
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={submittingBsPayment || !bsPayAmount}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      {submittingBsPayment ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle className="w-4 h-4" />
+                      )}
+                      Catat Angsuran ke-{(activeBayarSendiriCycle.installment_count || 0) + 1}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {bayarSendiriCredits.map((cycle) => {
+                const dueStatus = getBayarSendiriDueStatus(
+                  cycle.due_date,
+                  cycle.remaining_balance,
+                  cycle.status,
+                  effectiveBayarSendiriTxDate
+                );
+                return (
+                  <div
+                    key={cycle.id}
+                    className="rounded-xl border border-slate-200 p-4 space-y-4 bg-slate-50/40"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-bold text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded">
+                          {cycle.id}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                            cycle.status === 'PAID'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-teal-50 text-teal-800 border-teal-200'
+                          }`}
+                        >
+                          {cycle.status === 'PAID' ? 'LUNAS' : 'AKTIF'}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                            dueStatus.tone === 'overdue'
+                              ? 'bg-red-50 text-red-800 border-red-300'
+                              : dueStatus.tone === 'due_soon'
+                              ? 'bg-yellow-50 text-yellow-800 border-yellow-300'
+                              : dueStatus.tone === 'paid'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          <Calendar className="w-3 h-3" />
+                          Batas Waktu: {cycle.due_date} ({dueStatus.text})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 text-xs">
+                        <span>
+                          Akumulasi:{' '}
+                          <strong className="font-mono">
+                            {formatCurrency(cycle.total_principal_accumulated)}
+                          </strong>
+                        </span>
+                        <span>
+                          Terbayar:{' '}
+                          <strong className="font-mono text-emerald-700">
+                            {formatCurrency(cycle.total_paid)}
+                          </strong>
+                        </span>
+                        <span>
+                          Sisa:{' '}
+                          <strong className="font-mono text-slate-900">
+                            {formatCurrency(cycle.remaining_balance)}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                      <div className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
+                        <div className="font-bold text-slate-800">
+                          Riwayat Pencairan / Penambahan ({cycle.additions.length})
+                        </div>
+                        {cycle.additions.length === 0 ? (
+                          <p className="text-slate-400 italic">Belum ada data pencairan.</p>
+                        ) : (
+                          <div className="space-y-2">
+                            {cycle.additions.map((add, idx) => (
+                              <div
+                                key={`${cycle.id}-add-${idx}`}
+                                className="p-2 rounded-lg bg-slate-50 border border-slate-200 space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-mono font-semibold text-slate-800">
+                                    {add.date} • Tempo: {add.due_date}
+                                  </span>
+                                  <span className="font-mono font-bold text-teal-700">
+                                    + {formatCurrency(add.amount)}
+                                  </span>
+                                </div>
+                                {add.notes && (
+                                  <div className="text-slate-600">{add.notes}</div>
+                                )}
+                                {add.overdue_override && (
+                                  <div className="p-1.5 rounded bg-red-50 border border-red-200 text-[11px] text-red-900">
+                                    <strong>Overdue Override:</strong> {add.prev_due} →{' '}
+                                    {add.new_due} | Disetujui oleh:{' '}
+                                    <strong>{add.approved_by}</strong> | Alasan: {add.reason}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="bg-white rounded-lg border border-slate-200 p-3 space-y-2">
+                        <div className="font-bold text-slate-800">
+                          Riwayat Angsuran ({cycle.installments.length})
+                        </div>
+                        {cycle.installments.length === 0 ? (
+                          <p className="text-slate-400 italic">Belum ada pembayaran angsuran.</p>
+                        ) : (
+                          <div className="space-y-2">
+                            {cycle.installments.map((inst) => {
+                              const cancelKey = `${cycle.id}:${inst.installment_number}`;
+                              return (
+                                <div
+                                  key={cancelKey}
+                                  className="p-2 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2"
+                                >
+                                  <div className="space-y-0.5">
+                                    <div className="font-semibold text-slate-900">
+                                      Angsuran ke-{inst.installment_number} •{' '}
+                                      <span className="font-mono">{inst.date}</span>
+                                    </div>
+                                    <div className="text-[11px] text-slate-600">
+                                      Bayar:{' '}
+                                      <strong className="font-mono text-emerald-700">
+                                        {formatCurrency(inst.amount)}
+                                      </strong>{' '}
+                                      • Sisa:{' '}
+                                      <strong className="font-mono">
+                                        {formatCurrency(inst.balance_after)}
+                                      </strong>
+                                      {inst.method ? ` • ${inst.method}` : ''}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={cancelingInstallmentKey === cancelKey}
+                                    onClick={() =>
+                                      void handleCancelBayarSendiriInstallment(cycle, inst)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-[11px] font-semibold text-red-700 disabled:opacity-50 cursor-pointer shrink-0"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    Batalkan Angsuran
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </AdminLayout>
   );
 }
