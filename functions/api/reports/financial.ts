@@ -5,6 +5,7 @@ import {
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import {
+  analyzeFlexibleCreditsForPeriod,
   calculateRepaymentPortions,
   consolidateTopupRows,
   deduplicateClearanceRows,
@@ -20,6 +21,7 @@ import {
   resolveRepaymentEffectiveYmd,
   type CashFlowItemLike,
   type FiscalMonthlySummaryRow,
+  type FlexibleCreditSummaryQueryRow,
 } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
@@ -258,6 +260,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     unpaidSupplierRow,
     failedDebitTxRes,
     failedDebitsRes,
+    flexibleCreditsRes,
     closedFiscalRow,
   ] = await Promise.all([
     skipPrePeriodScan
@@ -548,12 +551,25 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       .all<{ failed_debit_id: string; tx_type: string; amount: number }>(),
     db
       .prepare(
-        `SELECT id, total_principal, total_paid, remaining_balance
+        `SELECT id, member_id, total_principal, total_paid, remaining_balance
          FROM failed_debits
          WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
       )
       .bind(endDate)
-      .all<{ id: string; total_principal: number; total_paid: number; remaining_balance: number }>(),
+      .all<{
+        id: string;
+        member_id: string | null;
+        total_principal: number;
+        total_paid: number;
+        remaining_balance: number;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
     db
       .prepare(
         `SELECT * FROM fiscal_year_closings WHERE fiscal_year = ? AND status = 'CLOSED' LIMIT 1`
@@ -1009,7 +1025,16 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }));
 
   // ── C. Ringkasan Neraca As-Of endDate ──
-  // C1. Loan receivable as-of endDate
+  const flexAnalysis = analyzeFlexibleCreditsForPeriod(
+    flexibleCreditsRes.results ?? [],
+    endDate
+  );
+  const flexBonSummary = flexAnalysis.byType.BON_TOKO;
+  const flexTalanganSummary = flexAnalysis.byType.DANA_TALANGAN;
+  const flexBayarSendiriSummary = flexAnalysis.byType.BAYAR_SENDIRI;
+  const flexSisaKliringSummary = flexAnalysis.byType.SISA_KLIRING;
+
+  // C1. Loan receivable as-of endDate (Mesin 1 loans + Mesin 3 BAYAR_SENDIRI / SISA_KLIRING)
   let totalLoanReceivable = 0;
   let activeLoanCount = 0;
   const activeBorrowerIds = new Set<string>();
@@ -1056,6 +1081,22 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       activeBorrowerIds.add(loan.member_id || loan.id);
     }
   }
+
+  for (const [mId, bucket] of flexBayarSendiriSummary.byMember.entries()) {
+    if (bucket.remainingAsOf > 0) {
+      totalLoanReceivable += bucket.remainingAsOf;
+      activeBorrowerIds.add(mId);
+    }
+  }
+  activeLoanCount += flexBayarSendiriSummary.activeCycleCount;
+
+  for (const [mId, bucket] of flexSisaKliringSummary.byMember.entries()) {
+    if (bucket.remainingAsOf > 0) {
+      totalLoanReceivable += bucket.remainingAsOf;
+      activeBorrowerIds.add(mId);
+    }
+  }
+  activeLoanCount += flexSisaKliringSummary.activeCycleCount;
 
   const loanReceivableSummary = {
     totalLoanReceivable,
@@ -1122,37 +1163,47 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     totalStockUnits,
   };
 
-  // C4. Store credit summary as-of endDate
-  const creditByMember = new Map<string, number>();
-  const paidByMember = new Map<string, number>();
-  let totalCreditSales = 0;
-  let totalRepaid = 0;
+  // C4. Store credit summary as-of endDate (Mesin 3 BON_TOKO + fallback arsip pra-cutover)
+  const legacyCreditByMember = new Map<string, number>();
+  const legacyPaidByMember = new Map<string, number>();
+  let totalCreditSales = flexBonSummary.totalAddedAsOf;
+  let totalRepaid = flexBonSummary.totalPaidAsOf;
   let unlinkedRepaid = 0;
 
   for (const sc of storeCreditSalesRes.results ?? []) {
+    if (sc.member_id && flexBonSummary.memberIds.has(sc.member_id)) continue;
+    if (flexBonSummary.refs.has(sc.id)) continue;
     const amt = Math.max(0, toIntRupiah(sc.paid_credit, 0));
     totalCreditSales += amt;
     const key = sc.member_id || `sale:${sc.id}`;
-    creditByMember.set(key, (creditByMember.get(key) || 0) + amt);
+    legacyCreditByMember.set(key, (legacyCreditByMember.get(key) || 0) + amt);
   }
   for (const sp of storeCreditPayRes.results ?? []) {
+    const mKey = sp.member_id || sp.sale_member_id || '';
+    if (mKey && flexBonSummary.memberIds.has(mKey)) continue;
+    if (sp.sale_id && flexBonSummary.refs.has(sp.sale_id)) continue;
     const amt = Math.max(0, toIntRupiah(sp.amount, 0));
     totalRepaid += amt;
     const key = sp.member_id || sp.sale_member_id || (sp.sale_id ? `sale:${sp.sale_id}` : '');
-    if (key) paidByMember.set(key, (paidByMember.get(key) || 0) + amt);
+    if (key) legacyPaidByMember.set(key, (legacyPaidByMember.get(key) || 0) + amt);
     else unlinkedRepaid += amt;
   }
 
-  let totalOutstandingReceivable = 0;
-  let activeDebtorsCount = 0;
-  for (const [key, credit] of creditByMember.entries()) {
-    const rem = Math.max(0, credit - (paidByMember.get(key) || 0));
+  let legacyOutstandingReceivable = 0;
+  const activeBonDebtorIds = new Set<string>(flexBonSummary.debtorMemberIds);
+  for (const [key, credit] of legacyCreditByMember.entries()) {
+    const rem = Math.max(0, credit - (legacyPaidByMember.get(key) || 0));
     if (rem > 0) {
-      totalOutstandingReceivable += rem;
-      activeDebtorsCount += 1;
+      legacyOutstandingReceivable += rem;
+      activeBonDebtorIds.add(key);
     }
   }
-  totalOutstandingReceivable = Math.max(0, totalOutstandingReceivable - unlinkedRepaid);
+  if (legacyCreditByMember.size > 0) {
+    legacyOutstandingReceivable = Math.max(0, legacyOutstandingReceivable - unlinkedRepaid);
+  }
+  const totalOutstandingReceivable =
+    flexBonSummary.totalRemainingAsOf + legacyOutstandingReceivable;
+  const activeDebtorsCount = activeBonDebtorIds.size;
   const storeCreditSummary = {
     totalOutstandingReceivable,
     activeDebtorsCount,
@@ -1160,7 +1211,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     totalRepaid,
   };
 
-  // C5. Unpaid supplier debt & failed debit receivable as-of endDate
+  // C5. Unpaid supplier debt & failed debit receivable as-of endDate (Mesin 3 DANA_TALANGAN + fallback arsip)
   const unpaidSupplierDebt = currentMonthSummary
     ? currentMonthSummary.closing_supplier_debt
     : Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
@@ -1171,11 +1222,25 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     storeCreditSummary.totalOutstandingReceivable = currentMonthSummary.closing_bon_receivable;
   }
 
+  const fdMemberById = new Map<string, string>();
+  for (const fd of failedDebitsRes.results ?? []) {
+    if (fd.id && fd.member_id) {
+      fdMemberById.set(fd.id, fd.member_id);
+    }
+  }
+
   const fdIdsWithTx = new Set<string>();
   let fdDisbTotal = 0;
   let fdPaidTotal = 0;
   for (const tx of failedDebitTxRes.results ?? []) {
     fdIdsWithTx.add(tx.failed_debit_id);
+    const txMemberId = fdMemberById.get(tx.failed_debit_id);
+    if (
+      flexTalanganSummary.legacyIds.has(tx.failed_debit_id) ||
+      (txMemberId && flexTalanganSummary.memberIds.has(txMemberId))
+    ) {
+      continue;
+    }
     const amt = Math.max(0, toIntRupiah(tx.amount, 0));
     const txType = String(tx.tx_type || '').toLowerCase();
     if (txType === 'disbursement' || txType === 'topup') fdDisbTotal += amt;
@@ -1184,12 +1249,32 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   let fdFallbackNet = 0;
   for (const fd of failedDebitsRes.results ?? []) {
     if (fdIdsWithTx.has(fd.id)) continue;
+    if (
+      flexTalanganSummary.legacyIds.has(fd.id) ||
+      (fd.member_id && flexTalanganSummary.memberIds.has(fd.member_id))
+    ) {
+      continue;
+    }
     fdFallbackNet += Math.max(
       0,
       toIntRupiah(fd.total_principal, 0) - toIntRupiah(fd.total_paid, 0)
     );
   }
-  const totalFailedDebitReceivable = Math.max(0, fdDisbTotal - fdPaidTotal + fdFallbackNet);
+  const legacyFailedDebitReceivable = Math.max(0, fdDisbTotal - fdPaidTotal + fdFallbackNet);
+  const totalFailedDebitReceivable =
+    flexTalanganSummary.totalRemainingAsOf + legacyFailedDebitReceivable;
+
+  const flexibleCreditSummary = {
+    bonTokoReceivable: flexBonSummary.totalRemainingAsOf,
+    danaTalanganReceivable: flexTalanganSummary.totalRemainingAsOf,
+    bayarSendiriReceivable: flexBayarSendiriSummary.totalRemainingAsOf,
+    sisaKliringReceivable: flexSisaKliringSummary.totalRemainingAsOf,
+    totalFlexibleReceivable:
+      flexBonSummary.totalRemainingAsOf +
+      flexTalanganSummary.totalRemainingAsOf +
+      flexBayarSendiriSummary.totalRemainingAsOf +
+      flexSisaKliringSummary.totalRemainingAsOf,
+  };
 
   // C6. 2-Sided Balance Sheet (Aktiva = Passiva)
   const totalCurrentAssets =
@@ -1291,6 +1376,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       memberSavingsSummary,
       inventoryAssetSummary,
       storeCreditSummary,
+      flexibleCreditSummary,
       unpaidSupplierDebt,
       totalFailedDebitReceivable,
       balanceSheet,

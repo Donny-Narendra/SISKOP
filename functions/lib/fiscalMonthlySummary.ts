@@ -1,4 +1,11 @@
 import {
+  isValidFlexibleCreditType,
+  normalizeFlexibleCreditType,
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+  type FlexibleCreditType,
+} from '../../src/shared/engines/flexibleCreditEngine';
+import {
   executeChunkedBatch,
   getEffectivePeriodDateIso,
   toIntRupiah,
@@ -71,6 +78,220 @@ export interface ClearanceRowLike {
   description?: string | null;
   deskripsi?: string | null;
   created_at?: string | null;
+}
+
+export interface FlexibleCreditSummaryQueryRow {
+  id: string;
+  member_id: string;
+  credit_type: string;
+  total_principal_accumulated?: number | null;
+  total_paid?: number | null;
+  remaining_balance?: number | null;
+  status?: string | null;
+  additions_json?: string | null;
+  installments_json?: string | null;
+  opened_date?: string | null;
+  closed_at?: string | null;
+}
+
+export interface FlexibleCreditMemberPeriodBucket {
+  beforeAdded: number;
+  beforePaid: number;
+  beforeRemaining: number;
+  inMonthAdded: number;
+  inMonthPaid: number;
+  addedAsOf: number;
+  paidAsOf: number;
+  remainingAsOf: number;
+  hasInMonthActivity: boolean;
+}
+
+export interface FlexibleCreditTypePeriodSummary {
+  totalAddedAsOf: number;
+  totalPaidAsOf: number;
+  totalRemainingAsOf: number;
+  activeCycleCount: number;
+  memberIds: Set<string>;
+  debtorMemberIds: Set<string>;
+  legacyIds: Set<string>;
+  refs: Set<string>;
+  byMember: Map<string, FlexibleCreditMemberPeriodBucket>;
+}
+
+export interface FlexibleCreditPeriodAnalysis {
+  byType: Record<FlexibleCreditType, FlexibleCreditTypePeriodSummary>;
+}
+
+function createEmptyTypeSummary(): FlexibleCreditTypePeriodSummary {
+  return {
+    totalAddedAsOf: 0,
+    totalPaidAsOf: 0,
+    totalRemainingAsOf: 0,
+    activeCycleCount: 0,
+    memberIds: new Set<string>(),
+    debtorMemberIds: new Set<string>(),
+    legacyIds: new Set<string>(),
+    refs: new Set<string>(),
+    byMember: new Map<string, FlexibleCreditMemberPeriodBucket>(),
+  };
+}
+
+function stripBackfillFlexibleCreditPrefix(id: string): string {
+  if (id.startsWith('fc-bon-')) return id.slice(7);
+  if (id.startsWith('fc-fd-')) return id.slice(6);
+  return id;
+}
+
+/**
+ * Mengagregasi seluruh baris `flexible_credits` (Mesin 3) as-of `endDate` (opsional rentang `startDate..endDate`)
+ * dengan mengurai `additions_json` & `installments_json` tanpa menyentuh tabel legacy.
+ */
+export function analyzeFlexibleCreditsForPeriod(
+  rows: FlexibleCreditSummaryQueryRow[],
+  endDate: string,
+  startDate?: string | null
+): FlexibleCreditPeriodAnalysis {
+  const byType: Record<FlexibleCreditType, FlexibleCreditTypePeriodSummary> = {
+    BON_TOKO: createEmptyTypeSummary(),
+    DANA_TALANGAN: createEmptyTypeSummary(),
+    BAYAR_SENDIRI: createEmptyTypeSummary(),
+    SISA_KLIRING: createEmptyTypeSummary(),
+  };
+
+  const validStart = startDate ? extractValidYmd(startDate) : null;
+
+  for (const row of rows) {
+    if (!isValidFlexibleCreditType(row.credit_type)) continue;
+    const creditType = normalizeFlexibleCreditType(row.credit_type);
+    const bucket = byType[creditType];
+    const memberId = String(row.member_id || '').trim();
+    const rowId = String(row.id || '').trim();
+    if (memberId) bucket.memberIds.add(memberId);
+    if (rowId) bucket.legacyIds.add(stripBackfillFlexibleCreditPrefix(rowId));
+
+    const openedYmd = extractValidYmd(row.opened_date);
+    const closedYmd = extractValidYmd(row.closed_at);
+
+    const parsedAdditions = parseFlexibleCreditAdditionsJson(row.additions_json);
+    const additions =
+      parsedAdditions.length > 0
+        ? parsedAdditions
+        : toIntRupiah(row.total_principal_accumulated, 0) > 0
+          ? [
+              {
+                date: openedYmd || '1970-01-01',
+                period: (openedYmd || '1970-01-01').slice(0, 7),
+                amount: Math.max(0, toIntRupiah(row.total_principal_accumulated, 0)),
+                due_date: openedYmd || '1970-01-01',
+              },
+            ]
+          : [];
+
+    const parsedInstallments = parseFlexibleCreditInstallmentsJson(row.installments_json);
+    const installments =
+      parsedInstallments.length > 0
+        ? parsedInstallments
+        : toIntRupiah(row.total_paid, 0) > 0
+          ? [
+              {
+                installment_number: 1,
+                date: closedYmd || openedYmd || '1970-01-01',
+                period: (closedYmd || openedYmd || '1970-01-01').slice(0, 7),
+                amount: Math.max(0, toIntRupiah(row.total_paid, 0)),
+                balance_after: Math.max(0, toIntRupiah(row.remaining_balance, 0)),
+              },
+            ]
+          : [];
+
+    let beforeAdded = 0;
+    let inMonthAdded = 0;
+    let addedAsOf = 0;
+    for (const addEntry of additions) {
+      if (addEntry.ref) {
+        const refTrim = addEntry.ref.trim();
+        if (refTrim) bucket.refs.add(refTrim);
+      }
+      const amt = Math.max(0, toIntRupiah(addEntry.amount, 0));
+      if (amt <= 0) continue;
+
+      const effDate =
+        extractValidYmd(addEntry.date) ||
+        (addEntry.period ? extractValidYmd(`${addEntry.period}-01`) : null) ||
+        openedYmd;
+      if (effDate && effDate > endDate) continue;
+
+      addedAsOf += amt;
+      if (validStart && effDate && effDate < validStart) {
+        beforeAdded += amt;
+      } else {
+        inMonthAdded += amt;
+      }
+    }
+
+    let beforePaid = 0;
+    let inMonthPaid = 0;
+    let paidAsOf = 0;
+    for (const instEntry of installments) {
+      if (instEntry.ref) {
+        const refTrim = instEntry.ref.trim();
+        if (refTrim) bucket.refs.add(refTrim);
+      }
+      const amt = Math.max(0, toIntRupiah(instEntry.amount, 0));
+      if (amt <= 0) continue;
+
+      const effDate =
+        extractValidYmd(instEntry.date) ||
+        (instEntry.period ? extractValidYmd(`${instEntry.period}-01`) : null) ||
+        openedYmd;
+      if (effDate && effDate > endDate) continue;
+
+      paidAsOf += amt;
+      if (validStart && effDate && effDate < validStart) {
+        beforePaid += amt;
+      } else {
+        inMonthPaid += amt;
+      }
+    }
+
+    const beforeRemaining = Math.max(0, beforeAdded - beforePaid);
+    const remainingAsOf = Math.max(0, addedAsOf - paidAsOf);
+
+    bucket.totalAddedAsOf += addedAsOf;
+    bucket.totalPaidAsOf += paidAsOf;
+    bucket.totalRemainingAsOf += remainingAsOf;
+    if (remainingAsOf > 0) {
+      bucket.activeCycleCount += 1;
+      if (memberId) bucket.debtorMemberIds.add(memberId);
+    }
+
+    if (memberId) {
+      const existing = bucket.byMember.get(memberId) ?? {
+        beforeAdded: 0,
+        beforePaid: 0,
+        beforeRemaining: 0,
+        inMonthAdded: 0,
+        inMonthPaid: 0,
+        addedAsOf: 0,
+        paidAsOf: 0,
+        remainingAsOf: 0,
+        hasInMonthActivity: false,
+      };
+      existing.beforeAdded += beforeAdded;
+      existing.beforePaid += beforePaid;
+      existing.beforeRemaining += beforeRemaining;
+      existing.inMonthAdded += inMonthAdded;
+      existing.inMonthPaid += inMonthPaid;
+      existing.addedAsOf += addedAsOf;
+      existing.paidAsOf += paidAsOf;
+      existing.remainingAsOf += remainingAsOf;
+      if (inMonthAdded > 0 || inMonthPaid > 0) {
+        existing.hasInMonthActivity = true;
+      }
+      bucket.byMember.set(memberId, existing);
+    }
+  }
+
+  return { byType };
 }
 
 // ─── Pure Date & Validation Helpers ──────────────────────────────────────────
@@ -1018,6 +1239,7 @@ export async function recalculateFiscalSummariesFrom(
     allMemberDepositsRes,
     storeCreditPayRes,
     unpaidPurchasesRes,
+    flexibleCreditsRes,
   ] = await Promise.all([
     db
       .prepare(
@@ -1222,6 +1444,13 @@ export async function recalculateFiscalSummariesFrom(
         eff_date: string;
         created_at: string;
       }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
   ]);
 
   // Pre-index shared datasets in memory
@@ -1229,6 +1458,7 @@ export async function recalculateFiscalSummariesFrom(
   const rangeSalesRows = rangeSalesRes.results ?? [];
   const storeCreditSales = storeCreditSalesRes.results ?? [];
   const storeCreditPayments = storeCreditPayRes.results ?? [];
+  const allFlexibleCredits = flexibleCreditsRes.results ?? [];
   const allLoans = allLoansRes.results ?? [];
   const topupRelations = extractTopupRelationsFromLoans(allLoans);
   const opnameAdjustments = rangeOpnameRes.results ?? [];
@@ -1431,7 +1661,13 @@ export async function recalculateFiscalSummariesFrom(
     const ytdNetShu = ytdNetShuSoFar + monthlyNetShu;
 
     // 3e. As-of mEnd balances (C1 Loan Receivable, C2 Member Savings, C4 Bon Receivable, C5 Supplier Debt)
-    let closingLoanReceivable = 0;
+    const flexAnalysisAsOf = analyzeFlexibleCreditsForPeriod(allFlexibleCredits, mEnd);
+    const flexBonSummary = flexAnalysisAsOf.byType.BON_TOKO;
+    const flexBayarSendiriSummary = flexAnalysisAsOf.byType.BAYAR_SENDIRI;
+    const flexSisaKliringSummary = flexAnalysisAsOf.byType.SISA_KLIRING;
+
+    let closingLoanReceivable =
+      flexBayarSendiriSummary.totalRemainingAsOf + flexSisaKliringSummary.totalRemainingAsOf;
     for (const loan of allLoans) {
       const statusLower = String(loan.status || '').trim().toLowerCase();
       if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(statusLower)) continue;
@@ -1513,6 +1749,8 @@ export async function recalculateFiscalSummariesFrom(
     const paidByMember = new Map<string, number>();
     let unlinkedRepaid = 0;
     for (const sc of storeCreditSales) {
+      if (sc.member_id && flexBonSummary.memberIds.has(sc.member_id)) continue;
+      if (flexBonSummary.refs.has(sc.id)) continue;
       const eff = extractValidYmd(sc.eff_date) || extractValidYmd(sc.created_at);
       if (eff && eff > mEnd) continue;
       const amt = Math.max(0, toIntRupiah(sc.paid_credit, 0));
@@ -1520,6 +1758,9 @@ export async function recalculateFiscalSummariesFrom(
       creditByMember.set(key, (creditByMember.get(key) || 0) + amt);
     }
     for (const sp of storeCreditPayments) {
+      const mKey = sp.member_id || sp.sale_member_id || '';
+      if (mKey && flexBonSummary.memberIds.has(mKey)) continue;
+      if (sp.sale_id && flexBonSummary.refs.has(sp.sale_id)) continue;
       const eff = extractValidYmd(sp.eff_date) || extractValidYmd(sp.created_at);
       if (eff && eff > mEnd) continue;
       const amt = Math.max(0, toIntRupiah(sp.amount, 0));
@@ -1527,12 +1768,15 @@ export async function recalculateFiscalSummariesFrom(
       if (key) paidByMember.set(key, (paidByMember.get(key) || 0) + amt);
       else unlinkedRepaid += amt;
     }
-    let closingBonReceivable = 0;
+    let legacyBonReceivable = 0;
     for (const [key, credit] of creditByMember.entries()) {
       const rem = Math.max(0, credit - (paidByMember.get(key) || 0));
-      if (rem > 0) closingBonReceivable += rem;
+      if (rem > 0) legacyBonReceivable += rem;
     }
-    closingBonReceivable = Math.max(0, closingBonReceivable - unlinkedRepaid);
+    if (creditByMember.size > 0) {
+      legacyBonReceivable = Math.max(0, legacyBonReceivable - unlinkedRepaid);
+    }
+    const closingBonReceivable = flexBonSummary.totalRemainingAsOf + legacyBonReceivable;
 
     let closingSupplierDebt = 0;
     for (const p of unpaidPurchases) {

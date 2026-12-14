@@ -1,5 +1,9 @@
 import { jsonResponse } from '../../lib/auth';
 import { getEffectivePeriodDateIso, toIntRupiah } from '../../lib/d1Helpers';
+import {
+  analyzeFlexibleCreditsForPeriod,
+  type FlexibleCreditSummaryQueryRow,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
 export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED';
@@ -688,6 +692,7 @@ export async function calculateMonthlySnapshotD1(
     productsRes,
     unpaidSupplierRow,
     opnameRes,
+    flexibleCreditsRes,
   ] = await Promise.all([
     db.prepare(cfSql).bind(...cfBindings).all<{
       id: string;
@@ -922,6 +927,13 @@ export async function calculateMonthlySnapshotD1(
         unit_cost: number;
         created_at: string;
       }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
   ]);
 
   // ── 1. Arus Kas ──
@@ -1137,12 +1149,38 @@ export async function calculateMonthlySnapshotD1(
     }
   }
 
-  // ── 2c. Bon Toko & Belanja Anggota ──
+  // ── 2c. Bon Toko & Belanja Anggota (utamakan Mesin 3 flexible_credits BON_TOKO) ──
+  const flexPeriodAnalysis = analyzeFlexibleCreditsForPeriod(
+    flexibleCreditsRes.results ?? [],
+    monthEndDate,
+    monthStartDate
+  );
+  const flexBon = flexPeriodAnalysis.byType.BON_TOKO;
+  const flexTalangan = flexPeriodAnalysis.byType.DANA_TALANGAN;
+  const flexBayarSendiri = flexPeriodAnalysis.byType.BAYAR_SENDIRI;
+  const flexSisaKliring = flexPeriodAnalysis.byType.SISA_KLIRING;
+
   const memberPriorCreditSales = new Map<string, number>();
   const memberNewStoreCreditMap = new Map<string, number>();
   const memberMonthlyShoppingMap = new Map<string, number>();
   const memberYtdShoppingScanMap = new Map<string, number>();
   const memberHasStoreActivityInMonth = new Set<string>();
+
+  for (const [mId, bucket] of flexBon.byMember.entries()) {
+    if (bucket.hasInMonthActivity) {
+      memberHasStoreActivityInMonth.add(mId);
+    }
+  }
+  for (const [mId, bucket] of flexBayarSendiri.byMember.entries()) {
+    if (bucket.hasInMonthActivity) {
+      memberHasLoanActivityInMonth.add(mId);
+    }
+  }
+  for (const [mId, bucket] of flexSisaKliring.byMember.entries()) {
+    if (bucket.hasInMonthActivity) {
+      memberHasLoanActivityInMonth.add(mId);
+    }
+  }
 
   const unlinkedPriorCreditSalesBySale = new Map<string, number>();
   let unlinkedNewStoreCredit = 0;
@@ -1155,19 +1193,26 @@ export async function calculateMonthlySnapshotD1(
     const inMonth = !d || (d >= monthStartDate && d <= monthEndDate);
     const isPrior = d !== '' && d < monthStartDate;
     const inYtd = !d || (d >= yearStartDate && d <= monthEndDate);
+    const isCoveredByFlexBon = Boolean(
+      (mId && flexBon.memberIds.has(mId)) || flexBon.refs.has(s.id)
+    );
 
     if (mId) {
       if (inMonth) {
-        if (totalAmt > 0 || creditAmt > 0) memberHasStoreActivityInMonth.add(mId);
+        if (totalAmt > 0 || (!isCoveredByFlexBon && creditAmt > 0)) {
+          memberHasStoreActivityInMonth.add(mId);
+        }
         memberMonthlyShoppingMap.set(mId, (memberMonthlyShoppingMap.get(mId) || 0) + totalAmt);
-        memberNewStoreCreditMap.set(mId, (memberNewStoreCreditMap.get(mId) || 0) + creditAmt);
-      } else if (isPrior) {
+        if (!isCoveredByFlexBon) {
+          memberNewStoreCreditMap.set(mId, (memberNewStoreCreditMap.get(mId) || 0) + creditAmt);
+        }
+      } else if (isPrior && !isCoveredByFlexBon) {
         memberPriorCreditSales.set(mId, (memberPriorCreditSales.get(mId) || 0) + creditAmt);
       }
       if (inYtd) {
         memberYtdShoppingScanMap.set(mId, (memberYtdShoppingScanMap.get(mId) || 0) + totalAmt);
       }
-    } else if (creditAmt > 0) {
+    } else if (creditAmt > 0 && !isCoveredByFlexBon) {
       if (inMonth) unlinkedNewStoreCredit += creditAmt;
       else if (isPrior) {
         unlinkedPriorCreditSalesBySale.set(
@@ -1192,6 +1237,9 @@ export async function calculateMonthlySnapshotD1(
     const isPrior = pDate !== '' && pDate < monthStartDate;
     const isInMonth = !pDate || (pDate >= monthStartDate && pDate <= monthEndDate);
     const mId = p.member_id || p.sale_member_id || '';
+    if ((mId && flexBon.memberIds.has(mId)) || (p.sale_id && flexBon.refs.has(p.sale_id))) {
+      continue;
+    }
 
     if (mId) {
       if (isInMonth) {
@@ -1258,7 +1306,7 @@ export async function calculateMonthlySnapshotD1(
     clearanceDateByMemberId.set(m.id, extractDatePart(m.updated_at) || '');
   }
 
-  // ── 2e. Gagal Debet (Dana Talangan) ──
+  // ── 2e. Gagal Debet (Dana Talangan — utamakan Mesin 3 flexible_credits DANA_TALANGAN) ──
   const memberPriorFailedDebitDisb = new Map<string, number>();
   const memberNewFailedDebitInMonth = new Map<string, number>();
   const memberPriorFailedDebitPaid = new Map<string, number>();
@@ -1266,10 +1314,22 @@ export async function calculateMonthlySnapshotD1(
   const memberHasFailedDebitActivityInMonth = new Set<string>();
   const fdIdsWithTx = new Set<string>();
 
+  for (const [mId, bucket] of flexTalangan.byMember.entries()) {
+    if (bucket.hasInMonthActivity) {
+      memberHasFailedDebitActivityInMonth.add(mId);
+    }
+  }
+
   for (const tx of failedDebitTxRes.results ?? []) {
     if (tx.failed_debit_id) fdIdsWithTx.add(tx.failed_debit_id);
     const mId = tx.member_id;
     if (!mId) continue;
+    if (
+      flexTalangan.memberIds.has(mId) ||
+      (tx.failed_debit_id && flexTalangan.legacyIds.has(tx.failed_debit_id))
+    ) {
+      continue;
+    }
     const txType = String(tx.tx_type || '').toLowerCase().trim();
     const amt = Math.max(0, toIntRupiah(tx.amount, 0));
     if (amt <= 0) continue;
@@ -1298,6 +1358,9 @@ export async function calculateMonthlySnapshotD1(
     if (fdIdsWithTx.has(fd.id)) continue;
     const mId = fd.member_id;
     if (!mId) continue;
+    if (flexTalangan.memberIds.has(mId) || flexTalangan.legacyIds.has(fd.id)) {
+      continue;
+    }
     const principal = Math.max(0, toIntRupiah(fd.total_principal, 0));
     const paid = Math.max(0, toIntRupiah(fd.total_paid, 0));
     if (principal <= 0 && paid <= 0) continue;
@@ -1639,6 +1702,48 @@ export async function calculateMonthlySnapshotD1(
       }
     }
 
+    // Mesin 3 Pinjaman Bergulir: BAYAR_SENDIRI & SISA_KLIRING masuk ke komponen piutang pinjaman
+    const flexLoanBuckets: Array<{
+      bucket: ReturnType<typeof flexBayarSendiri.byMember.get>;
+      typeCode: 'BAYAR_SENDIRI' | 'SISA_KLIRING';
+      typeName: string;
+    }> = [
+      {
+        bucket: flexBayarSendiri.byMember.get(mId),
+        typeCode: 'BAYAR_SENDIRI',
+        typeName: 'Pinjaman Bayar Sendiri (Piutang Bergulir)',
+      },
+      {
+        bucket: flexSisaKliring.byMember.get(mId),
+        typeCode: 'SISA_KLIRING',
+        typeName: 'Sisa Kliring Anggota Keluar',
+      },
+    ];
+    for (const entry of flexLoanBuckets) {
+      const b = entry.bucket;
+      if (!b) continue;
+      memberEligibleLoanCount += 1;
+      newLoan += b.inMonthAdded;
+      paidLoan += b.inMonthPaid;
+      if (!hasValidMemberRollForward) {
+        openingLoan += b.beforeRemaining;
+        bootstrapClosingLoan += b.remainingAsOf;
+      }
+      if (b.remainingAsOf > 0) {
+        memberActiveLoans += 1;
+        const existingType = activeLoanTypeMap.get(entry.typeName);
+        if (existingType) existingType.remaining += b.remainingAsOf;
+        else {
+          activeLoanTypeMap.set(entry.typeName, {
+            typeId: null,
+            typeCode: entry.typeCode,
+            typeName: entry.typeName,
+            remaining: b.remainingAsOf,
+          });
+        }
+      }
+    }
+
     let closingLoan = hasValidMemberRollForward
       ? Math.max(0, Math.round(openingLoan + newLoan - paidLoan))
       : Math.max(0, Math.round(bootstrapClosingLoan));
@@ -1658,32 +1763,55 @@ export async function calculateMonthlySnapshotD1(
         ? []
         : Array.from(activeLoanTypeMap.values()).sort((a, b) => b.remaining - a.remaining);
 
-    // Store credit
+    // Store credit (utamakan Mesin 3 BON_TOKO bila anggota sudah memakai flexible_credits)
+    const flexBonMember = flexBon.byMember.get(mId);
+    const hasFlexBonMember = flexBon.memberIds.has(mId);
     const openingStoreCredit = hasValidMemberRollForward
       ? Math.max(0, toIntRupiah(prevMember?.closing_store_credit, 0))
-      : Math.max(0, Math.round((memberPriorCreditSales.get(mId) || 0) - (memberPriorPaidSc.get(mId) || 0)));
-    const newStoreCredit = Math.round(memberNewStoreCreditMap.get(mId) || 0);
-    let paidStoreCredit = Math.round(memberPaidScInMonth.get(mId) || 0);
-    let closingStoreCredit = Math.max(0, Math.round(openingStoreCredit + newStoreCredit - paidStoreCredit));
+      : hasFlexBonMember
+        ? Math.max(0, flexBonMember?.beforeRemaining ?? 0)
+        : Math.max(
+            0,
+            Math.round((memberPriorCreditSales.get(mId) || 0) - (memberPriorPaidSc.get(mId) || 0))
+          );
+    const newStoreCredit = hasFlexBonMember
+      ? Math.max(0, flexBonMember?.inMonthAdded ?? 0)
+      : Math.round(memberNewStoreCreditMap.get(mId) || 0);
+    let paidStoreCredit = hasFlexBonMember
+      ? Math.max(0, flexBonMember?.inMonthPaid ?? 0)
+      : Math.round(memberPaidScInMonth.get(mId) || 0);
+    let closingStoreCredit = hasValidMemberRollForward || !hasFlexBonMember
+      ? Math.max(0, Math.round(openingStoreCredit + newStoreCredit - paidStoreCredit))
+      : Math.max(0, flexBonMember?.remainingAsOf ?? 0);
     if (spec.needsResignationClearance) {
       const residual = Math.max(0, Math.round(openingStoreCredit + newStoreCredit - paidStoreCredit));
       if (residual > 0) paidStoreCredit += residual;
       closingStoreCredit = 0;
     }
 
-    // Failed debit
+    // Failed debit (utamakan Mesin 3 DANA_TALANGAN bila anggota sudah memakai flexible_credits)
+    const flexFdMember = flexTalangan.byMember.get(mId);
+    const hasFlexFdMember = flexTalangan.memberIds.has(mId);
     const openingFailedDebit = hasValidMemberRollForward
       ? Math.max(0, toIntRupiah(prevMember?.closing_failed_debit, 0))
-      : Math.max(
-          0,
-          Math.round((memberPriorFailedDebitDisb.get(mId) || 0) - (memberPriorFailedDebitPaid.get(mId) || 0))
-        );
-    const newFailedDebit = Math.round(memberNewFailedDebitInMonth.get(mId) || 0);
-    let paidFailedDebit = Math.round(memberPaidFailedDebitInMonth.get(mId) || 0);
-    let closingFailedDebit = Math.max(
-      0,
-      Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit)
-    );
+      : hasFlexFdMember
+        ? Math.max(0, flexFdMember?.beforeRemaining ?? 0)
+        : Math.max(
+            0,
+            Math.round(
+              (memberPriorFailedDebitDisb.get(mId) || 0) -
+                (memberPriorFailedDebitPaid.get(mId) || 0)
+            )
+          );
+    const newFailedDebit = hasFlexFdMember
+      ? Math.max(0, flexFdMember?.inMonthAdded ?? 0)
+      : Math.round(memberNewFailedDebitInMonth.get(mId) || 0);
+    let paidFailedDebit = hasFlexFdMember
+      ? Math.max(0, flexFdMember?.inMonthPaid ?? 0)
+      : Math.round(memberPaidFailedDebitInMonth.get(mId) || 0);
+    let closingFailedDebit = hasValidMemberRollForward || !hasFlexFdMember
+      ? Math.max(0, Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit))
+      : Math.max(0, flexFdMember?.remainingAsOf ?? 0);
     if (spec.needsResignationClearance) {
       const residual = Math.max(0, Math.round(openingFailedDebit + newFailedDebit - paidFailedDebit));
       if (residual > 0) paidFailedDebit += residual;
