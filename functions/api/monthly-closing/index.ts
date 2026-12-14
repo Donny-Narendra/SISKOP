@@ -1,6 +1,7 @@
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, toIntRupiah } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
+import type { MonthlyMemberSummaryStatus } from './preview';
 
 function mapMonthlyClosingRow(row: Record<string, unknown>) {
   return {
@@ -23,6 +24,7 @@ function mapMonthlyClosingRow(row: Record<string, unknown>) {
     total_failed_debit_receivable: toIntRupiah(row.total_failed_debit_receivable, 0),
     inventory_valuation: toIntRupiah(row.inventory_valuation, 0),
     unpaid_supplier_debt: toIntRupiah(row.unpaid_supplier_debt, 0),
+    shu_accrued_payable: toIntRupiah(row.shu_accrued_payable, 0),
     total_assets: toIntRupiah(row.total_assets, 0),
     total_liabilities: toIntRupiah(row.total_liabilities, 0),
     initial_capital_and_reserves: toIntRupiah(row.initial_capital_and_reserves, 0),
@@ -54,6 +56,14 @@ function mapMonthlyMemberSummaryRow(row: Record<string, unknown>) {
   const closingLoan = toIntRupiah(row.closing_loan, 0);
   const closingStoreCredit = toIntRupiah(row.closing_store_credit, 0);
   const closingFailedDebit = toIntRupiah(row.closing_failed_debit, 0);
+  const closingSisaKliring = toIntRupiah(row.closing_sisa_kliring, 0);
+  const upperStatus = String(row.member_status || '').trim().toUpperCase();
+  const memberStatus: MonthlyMemberSummaryStatus =
+    upperStatus === 'RESIGNED_DEBT'
+      ? 'RESIGNED_DEBT'
+      : upperStatus === 'RESIGNED'
+        ? 'RESIGNED'
+        : 'ACTIVE';
   return {
     id: String(row.id),
     monthly_closing_id: row.monthly_closing_id ? String(row.monthly_closing_id) : null,
@@ -64,7 +74,7 @@ function mapMonthlyMemberSummaryRow(row: Record<string, unknown>) {
     member_name: String(row.member_name || ''),
     satker: row.satker ? String(row.satker).trim() : null,
     nomor_referensi: row.nomor_referensi ? String(row.nomor_referensi).trim() : null,
-    member_status: String(row.member_status || '').toUpperCase() === 'RESIGNED' ? 'RESIGNED' : 'ACTIVE',
+    member_status: memberStatus,
     opening_pokok: toIntRupiah(row.opening_pokok, 0),
     in_pokok: toIntRupiah(row.in_pokok, 0),
     out_pokok: toIntRupiah(row.out_pokok, 0),
@@ -94,6 +104,7 @@ function mapMonthlyMemberSummaryRow(row: Record<string, unknown>) {
     new_failed_debit: toIntRupiah(row.new_failed_debit, 0),
     paid_failed_debit: toIntRupiah(row.paid_failed_debit, 0),
     closing_failed_debit: closingFailedDebit,
+    closing_sisa_kliring: closingSisaKliring,
     closing_total_receivables: closingLoan + closingStoreCredit + closingFailedDebit,
     monthly_shopping: toIntRupiah(row.monthly_shopping, 0),
     ytd_shopping: toIntRupiah(row.ytd_shopping, 0),

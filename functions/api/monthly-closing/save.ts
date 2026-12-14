@@ -48,6 +48,7 @@ async function persistClosingSnapshot(
          total_savings_balance, savings_pokok, savings_wajib, savings_belanja, savings_lebaran,
          active_loan_count, total_loan_receivable, total_store_credit_receivable,
          total_failed_debit_receivable, inventory_valuation, unpaid_supplier_debt,
+         shu_accrued_payable,
          total_assets, total_liabilities, initial_capital_and_reserves, total_equity, total_passiva,
          monthly_revenue, monthly_cogs, monthly_financing_margin, monthly_opname_impact,
          monthly_opex, monthly_net_shu,
@@ -60,6 +61,7 @@ async function persistClosingSnapshot(
          ?, ?, ?, ?, ?,
          ?, ?, ?,
          ?, ?, ?,
+         ?,
          ?, ?, ?, ?, ?,
          ?, ?, ?, ?,
          ?, ?,
@@ -84,6 +86,7 @@ async function persistClosingSnapshot(
          total_failed_debit_receivable = excluded.total_failed_debit_receivable,
          inventory_valuation = excluded.inventory_valuation,
          unpaid_supplier_debt = excluded.unpaid_supplier_debt,
+         shu_accrued_payable = excluded.shu_accrued_payable,
          total_assets = excluded.total_assets,
          total_liabilities = excluded.total_liabilities,
          initial_capital_and_reserves = excluded.initial_capital_and_reserves,
@@ -129,6 +132,7 @@ async function persistClosingSnapshot(
       snapshot.totalFailedDebitReceivable,
       snapshot.inventoryValuation,
       snapshot.unpaidSupplierDebt,
+      snapshot.shuAccruedPayable,
       snapshot.totalAssets,
       snapshot.totalLiabilities,
       snapshot.initialCapitalAndReserves,
@@ -205,6 +209,7 @@ async function persistClosingSnapshot(
                opening_loan, new_loan, paid_loan, closing_loan,
                opening_store_credit, new_store_credit, paid_store_credit, closing_store_credit,
                opening_failed_debit, new_failed_debit, paid_failed_debit, closing_failed_debit,
+               closing_sisa_kliring,
                monthly_shopping, ytd_shopping, monthly_loan_margin, ytd_loan_margin,
                created_at, updated_at
              ) VALUES (
@@ -218,6 +223,7 @@ async function persistClosingSnapshot(
                ?, ?, ?, ?,
                ?, ?, ?, ?,
                ?, ?, ?, ?,
+               ?,
                ?, ?, ?, ?,
                ?, ?
              )
@@ -256,6 +262,7 @@ async function persistClosingSnapshot(
                new_failed_debit = excluded.new_failed_debit,
                paid_failed_debit = excluded.paid_failed_debit,
                closing_failed_debit = excluded.closing_failed_debit,
+               closing_sisa_kliring = excluded.closing_sisa_kliring,
                monthly_shopping = excluded.monthly_shopping,
                ytd_shopping = excluded.ytd_shopping,
                monthly_loan_margin = excluded.monthly_loan_margin,
@@ -295,6 +302,7 @@ async function persistClosingSnapshot(
                OR monthly_member_summaries.new_failed_debit IS NOT excluded.new_failed_debit
                OR monthly_member_summaries.paid_failed_debit IS NOT excluded.paid_failed_debit
                OR monthly_member_summaries.closing_failed_debit IS NOT excluded.closing_failed_debit
+               OR monthly_member_summaries.closing_sisa_kliring IS NOT excluded.closing_sisa_kliring
                OR monthly_member_summaries.monthly_shopping IS NOT excluded.monthly_shopping
                OR monthly_member_summaries.ytd_shopping IS NOT excluded.ytd_shopping
                OR monthly_member_summaries.monthly_loan_margin IS NOT excluded.monthly_loan_margin
@@ -339,6 +347,7 @@ async function persistClosingSnapshot(
             m.newFailedDebit,
             m.paidFailedDebit,
             m.closingFailedDebit,
+            m.closingSisaKliring,
             m.monthlyShopping,
             m.ytdShopping,
             m.monthlyLoanMargin,
