@@ -1,9 +1,9 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkAllFiscalMonthsDirtyStmt } from '../../lib/fiscalMonthlySummary';
-import { bumpSyncVersion } from '../../lib/syncVersion';
+import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface PosSettingsRow {
@@ -154,7 +154,6 @@ async function handleUpdatePosSettings(
   const denied = requireAdmin(context);
   if (denied) return denied;
 
-  const actor = context.data.user!;
   const body = await parseJsonBody(context.request);
   if (!body) {
     return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
@@ -257,18 +256,6 @@ async function handleUpdatePosSettings(
     .run();
 
   const updated = await readPosSettings(context.env.DB);
-
-  await writeAuditLog(context.env.DB, {
-    userId: actor.id,
-    userEmail: actor.email,
-    performerName: actor.full_name,
-    tableName: 'pos_settings',
-    recordId: '1',
-    action: 'UPDATE',
-    oldData: current,
-    newData: updated,
-    notes: 'Pembaruan pengaturan kasir POS',
-  });
 
   return jsonResponse({ success: true, settings: updated }, 200);
 }
@@ -415,7 +402,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const denied = requireAdmin(context);
     if (denied) return denied;
 
-    const actor = context.data.user!;
     const existingTables = await getExistingTableSet(context.env.DB);
 
     const [salesCountRow, purchasesCountRow, returnsCountRow, depositPosCountRow] =
@@ -447,6 +433,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const statements: D1PreparedStatement[] = [];
 
+    if (existingTables.has('flexible_credits')) {
+      statements.push(
+        context.env.DB.prepare("DELETE FROM flexible_credits WHERE credit_type = 'BON_TOKO'")
+      );
+    }
     if (existingTables.has('store_credit_payments')) {
       statements.push(context.env.DB.prepare('DELETE FROM store_credit_payments'));
     }
@@ -517,6 +508,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     if (statements.length > 0) {
+      if (existingTables.has('flexible_credits') && existingTables.has('sync_versions')) {
+        statements.push(bumpSyncVersionStmt(context.env.DB, 'flexible_credits'));
+      }
       if (existingTables.has('fiscal_monthly_summaries')) {
         const dirtyStmt = buildMarkAllFiscalMonthsDirtyStmt(context.env.DB, nowIso);
         if (dirtyStmt) {
@@ -526,22 +520,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       await context.env.DB.batch(statements);
       await safeRecalculateDashboardMetrics(context.env.DB);
     }
-
-    await writeAuditLog(context.env.DB, {
-      userId: actor.id,
-      userEmail: actor.email,
-      performerName: actor.full_name,
-      tableName: 'sales',
-      recordId: 'POS_RESET_HISTORY',
-      action: 'RESET_POS_HISTORY',
-      newData: {
-        deleted_sales: deletedSales,
-        deleted_purchases: deletedPurchases,
-        deleted_returns: deletedReturns,
-        restored_deposit_tx_count: depositPosCount,
-      },
-      notes: `Admin mereset riwayat POS & pengadaan (${deletedSales} penjualan, ${deletedPurchases} pembelian, ${deletedReturns} retur). Katalog & stok produk tetap utuh.`,
-    });
 
     return jsonResponse(
       {

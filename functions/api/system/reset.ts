@@ -1,8 +1,8 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
-import { bumpSyncVersion } from '../../lib/syncVersion';
+import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 const PREVIEW_TABLES = [
@@ -15,6 +15,7 @@ const PREVIEW_TABLES = [
   { table: 'purchases', label: 'Pembelian / Restock' },
   { table: 'purchase_returns', label: 'Retur Pembelian' },
   { table: 'store_credit_payments', label: 'Bon & Kredit Toko' },
+  { table: 'flexible_credits', label: 'Piutang Bergulir (Mesin 3)' },
   { table: 'fiscal_year_closings', label: 'Tutup Buku' },
   { table: 'lebaran_disbursement_cycles', label: 'Pencairan Lebaran' },
 ] as const;
@@ -39,6 +40,7 @@ const TRANSACTIONAL_TABLES_DELETE_ORDER = [
   'monthly_member_summaries',
   'monthly_closings',
   'member_clearance_logs',
+  'flexible_credits',
   'failed_debit_transactions',
   'failed_debits',
   'store_credit_payments',
@@ -73,6 +75,7 @@ const ALL_MEMBERS_TABLES_DELETE_ORDER = [
   'fiscal_monthly_summaries',
   'monthly_member_summaries',
   'member_clearance_logs',
+  'flexible_credits',
   'failed_debit_transactions',
   'failed_debits',
   'store_credit_payments',
@@ -161,6 +164,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const statements: D1PreparedStatement[] = [];
     const truncatedTables: string[] = [];
+    let clearedFlexibleCredits = false;
 
     for (const table of TRANSACTIONAL_TABLES_DELETE_ORDER) {
       if (!existingTables.has(table)) continue;
@@ -170,6 +174,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
             'UPDATE loans SET refinanced_loan_id = NULL WHERE refinanced_loan_id IS NOT NULL'
           )
         );
+      }
+      if (table === 'flexible_credits') {
+        clearedFlexibleCredits = true;
       }
       statements.push(context.env.DB.prepare(`DELETE FROM ${table}`));
       truncatedTables.push(table);
@@ -196,6 +203,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    if (clearedFlexibleCredits && existingTables.has('sync_versions')) {
+      statements.push(bumpSyncVersionStmt(context.env.DB, 'flexible_credits'));
+    }
+
     const batchResults =
       statements.length > 0 ? await context.env.DB.batch(statements) : [];
 
@@ -209,22 +220,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (restoredMembersCount > 0) {
       await bumpSyncVersion(context.env.DB, 'anggota');
     }
-
-    await writeAuditLog(context.env.DB, {
-      userId: context.data.user!.id,
-      userEmail: context.data.user!.email,
-      performerName: context.data.user!.full_name,
-      tableName: 'system',
-      recordId: 'TRANSACTIONAL_RESET',
-      action: 'RESET_TRANSACTIONAL',
-      newData: {
-        truncated_count: truncatedTables.length,
-        truncated_tables: truncatedTables,
-        preserved_tables: [...PRESERVED_MASTER_TABLES],
-        restored_members_count: restoredMembersCount,
-      },
-      notes: `Admin mengeksekusi reset data transaksional (${truncatedTables.length} tabel dikosongkan, ${restoredMembersCount} anggota dipulihkan ke ACTIVE).`,
-    });
 
     return jsonResponse(
       {
@@ -264,6 +259,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         'loans',
         'loan_schedules',
         'loan_repayments',
+        'flexible_credits',
         'failed_debits',
         'store_credit_payments',
         'member_clearance_logs',
@@ -287,6 +283,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         "UPPER(category) LIKE '%BON%'",
         "UPPER(category) LIKE '%KLIRING%'",
         "UPPER(category) LIKE '%GAGAL_DEBET%'",
+        "UPPER(category) LIKE '%TALANGAN%'",
+        "UPPER(category) LIKE '%BAYAR_SENDIRI%'",
         "UPPER(category) LIKE '%RESIGN%'",
       ];
 
@@ -298,6 +296,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     let anggotaDeleteIndex = -1;
+    let clearedFlexibleCredits = false;
     for (const table of ALL_MEMBERS_TABLES_DELETE_ORDER) {
       if (!existingTables.has(table)) continue;
       if (table === 'loans') {
@@ -307,10 +306,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           )
         );
       }
+      if (table === 'flexible_credits') {
+        clearedFlexibleCredits = true;
+      }
       if (table === 'anggota') {
         anggotaDeleteIndex = statements.length;
       }
       statements.push(context.env.DB.prepare(`DELETE FROM ${table}`));
+    }
+
+    if (clearedFlexibleCredits && existingTables.has('sync_versions')) {
+      statements.push(bumpSyncVersionStmt(context.env.DB, 'flexible_credits'));
     }
 
     const batchResults =
@@ -333,20 +339,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       cashFlowDeleteIndex >= 0
         ? Number(batchResults[cashFlowDeleteIndex]?.meta?.changes ?? 0)
         : 0;
-
-    await writeAuditLog(context.env.DB, {
-      userId: context.data.user!.id,
-      userEmail: context.data.user!.email,
-      performerName: context.data.user!.full_name,
-      tableName: 'anggota',
-      recordId: 'SYSTEM',
-      action: 'RESET_ALL',
-      newData: {
-        members_deleted: membersDeleted,
-        cash_flow_deleted: cashFlowDeleted,
-      },
-      notes: `Admin melakukan reset massal seluruh data anggota (${membersDeleted} anggota, ${cashFlowDeleted} mutasi arus kas terkait).`,
-    });
 
     return jsonResponse(
       {
