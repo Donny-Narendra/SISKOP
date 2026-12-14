@@ -4,11 +4,13 @@ import {
   CreditCard,
   Coins,
   CheckCircle2,
-  AlertCircle,
+  AlertTriangle,
+  Clock,
   Loader2,
   Wallet,
   Building2,
-  Receipt
+  Receipt,
+  Calendar,
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -17,9 +19,9 @@ import {
   generateNextCompactRegister,
 } from '../../utils/receiptGenerator';
 import {
-  settleStoreCredit,
-  getMemberActiveDebt,
-  getMembersWithDebt
+  payStoreCreditInstallment,
+  getMemberUnpaidStoreCreditSummary,
+  getMembersWithDebt,
 } from '../../services/storeCreditLedgerService';
 
 interface MemberOption {
@@ -27,11 +29,62 @@ interface MemberOption {
   nama: string;
   nrp: string;
   debt: number;
+  creditId?: string;
+  dueDate?: string;
+  isOverdue?: boolean;
 }
 
 function getLocalTodayIso(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal browser
+  }
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function getDueDateStatus(dueDate: string | null | undefined, remainingBalance: number): {
+  tone: 'paid' | 'overdue' | 'due_soon' | 'normal';
+  diffDays: number | null;
+  label: string;
+} {
+  if (remainingBalance <= 0) {
+    return { tone: 'paid', diffDays: null, label: 'Lunas' };
+  }
+  const cleanDue = typeof dueDate === 'string' ? dueDate.trim().slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDue)) {
+    return { tone: 'normal', diffDays: null, label: '-' };
+  }
+  const today = getLocalTodayIso();
+  const [ty, tm, td] = today.split('-').map(Number);
+  const [dy, dm, dd] = cleanDue.split('-').map(Number);
+  const diffDays = Math.round(
+    (Date.UTC(dy, dm - 1, dd) - Date.UTC(ty, tm - 1, td)) / 86_400_000
+  );
+  if (diffDays < 0) {
+    return {
+      tone: 'overdue',
+      diffDays,
+      label: `Overdue (${Math.abs(diffDays)} hari)`,
+    };
+  }
+  if (diffDays <= 7) {
+    return {
+      tone: 'due_soon',
+      diffDays,
+      label: diffDays === 0 ? 'Jatuh Tempo Hari Ini' : `Jatuh Tempo ${diffDays} Hari`,
+    };
+  }
+  return { tone: 'normal', diffDays, label: 'Aktif' };
 }
 
 interface BayarBonModalProps {
@@ -39,8 +92,11 @@ interface BayarBonModalProps {
   onClose: () => void;
   onSuccess: () => void;
   initialMemberId?: string;
+  initialCreditId?: string;
   initialSaleId?: string;
   initialDebtAmount?: number;
+  initialDueDate?: string | null;
+  initialInstallmentCount?: number;
   initialReceiptNo?: string;
   initialMemberName?: string;
 }
@@ -50,63 +106,124 @@ export default function BayarBonModal({
   onClose,
   onSuccess,
   initialMemberId,
-  initialSaleId,
+  initialCreditId,
   initialDebtAmount,
+  initialDueDate,
+  initialInstallmentCount,
   initialReceiptNo,
-  initialMemberName
+  initialMemberName,
 }: BayarBonModalProps) {
   const { showToast } = useFeedback();
 
   const [members, setMembers] = useState<MemberOption[]>([]);
   const [selectedMemberId, setSelectedMemberId] = useState<string>(initialMemberId || '');
+  const [activeCreditId, setActiveCreditId] = useState<string>(initialCreditId || '');
   const [currentDebt, setCurrentDebt] = useState<number>(initialDebtAmount || 0);
+  const [dueDate, setDueDate] = useState<string>(initialDueDate || '');
+  const [installmentCount, setInstallmentCount] = useState<number>(initialInstallmentCount || 0);
   const [amount, setAmount] = useState<string>(initialDebtAmount ? String(initialDebtAmount) : '');
-  const [paymentMethod, setPaymentMethod] = useState<'potong_gaji' | 'tunai' | 'transfer'>('potong_gaji');
+  const [paymentMethod, setPaymentMethod] = useState<'potong_gaji' | 'tunai' | 'transfer_bank'>('potong_gaji');
   const [transactionDate, setTransactionDate] = useState<string>(getLocalTodayIso);
   const [referenceNo, setReferenceNo] = useState<string>(() => formatCompactRegister('KB', 1));
   const [notes, setNotes] = useState<string>(
-    initialReceiptNo ? `Pelunasan Bon Struk #${initialReceiptNo}` : 'Pelunasan Bon Toko Kasir'
+    initialReceiptNo ? `Angsuran Bon Struk #${initialReceiptNo}` : 'Angsuran Bon Toko Kasir'
   );
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isLoadingMembers, setIsLoadingMembers] = useState<boolean>(false);
 
   useEffect(() => {
-    if (isOpen) {
-      setTransactionDate(getLocalTodayIso());
-      if (initialMemberId) {
-        setSelectedMemberId(initialMemberId);
-        if (initialDebtAmount !== undefined) {
-          setCurrentDebt(initialDebtAmount);
-          setAmount(String(initialDebtAmount));
-        } else {
-          loadMemberDebt(initialMemberId);
+    if (!isOpen) return;
+    setTransactionDate(getLocalTodayIso());
+    setNotes(
+      initialReceiptNo ? `Angsuran Bon Struk #${initialReceiptNo}` : 'Angsuran Bon Toko Kasir'
+    );
+
+    if (initialMemberId) {
+      setSelectedMemberId(initialMemberId);
+      setActiveCreditId(initialCreditId || '');
+      if (initialDebtAmount !== undefined) {
+        setCurrentDebt(initialDebtAmount);
+        setAmount(String(initialDebtAmount));
+      }
+      if (initialDueDate !== undefined) {
+        setDueDate(initialDueDate || '');
+      }
+      if (initialInstallmentCount !== undefined) {
+        setInstallmentCount(initialInstallmentCount);
+      }
+      loadMemberCreditState(initialMemberId, initialDebtAmount === undefined);
+    } else {
+      setActiveCreditId('');
+      setDueDate('');
+      setInstallmentCount(0);
+      loadDebtorMembers();
+    }
+
+    const syncFallback = formatCompactRegister('KB', 1);
+    setReferenceNo(syncFallback);
+    generateNextCompactRegister({
+      table: 'flexible_credits',
+      column: 'installments_json',
+      prefix: 'KB',
+    })
+      .then((nextCode) => {
+        setReferenceNo((prev) => (prev === syncFallback ? nextCode : prev));
+      })
+      .catch(() => {});
+  }, [
+    isOpen,
+    initialMemberId,
+    initialCreditId,
+    initialDebtAmount,
+    initialDueDate,
+    initialInstallmentCount,
+    initialReceiptNo,
+  ]);
+
+  const loadMemberCreditState = async (memberId: string, overwriteAmount = true) => {
+    try {
+      const summary = await getMemberUnpaidStoreCreditSummary(memberId);
+      const activeCredit = summary.activeCredit;
+      if (activeCredit) {
+        setActiveCreditId(activeCredit.id);
+        setDueDate(activeCredit.due_date || '');
+        setInstallmentCount(activeCredit.installment_count || 0);
+        setCurrentDebt(activeCredit.remaining_balance);
+        if (overwriteAmount) {
+          setAmount(String(activeCredit.remaining_balance));
         }
       } else {
-        loadDebtorMembers();
+        setActiveCreditId(summary.activePlan?.id || '');
+        setDueDate(summary.due_date || '');
+        setInstallmentCount(summary.installment_count || 0);
+        setCurrentDebt(summary.unpaidBalance);
+        if (overwriteAmount) {
+          setAmount(String(summary.unpaidBalance));
+        }
       }
-      const syncFallback = formatCompactRegister('KB', 1);
-      setReferenceNo(syncFallback);
-      generateNextCompactRegister({
-        table: 'store_credit_payments',
-        column: 'receipt_number',
-        prefix: 'KB',
-      })
-        .then((nextCode) => {
-          setReferenceNo((prev) => (prev === syncFallback ? nextCode : prev));
-        })
-        .catch(() => {});
+    } catch (err) {
+      console.warn('Gagal memuat siklus Bon Toko aktif:', err);
     }
-  }, [isOpen, initialMemberId, initialDebtAmount]);
+  };
 
   const loadDebtorMembers = async () => {
     setIsLoadingMembers(true);
     try {
       const data = await getMembersWithDebt();
       setMembers(data);
-      if (data.length > 0 && !selectedMemberId) {
-        setSelectedMemberId(data[0].id);
-        setCurrentDebt(data[0].debt);
-        setAmount(String(data[0].debt));
+      if (data.length > 0) {
+        const target = data.find((m) => m.id === selectedMemberId) || data[0];
+        setSelectedMemberId(target.id);
+        setActiveCreditId(target.creditId || '');
+        setDueDate(target.dueDate || '');
+        setCurrentDebt(target.debt);
+        setAmount(String(target.debt));
+        await loadMemberCreditState(target.id, true);
+      } else {
+        setSelectedMemberId('');
+        setActiveCreditId('');
+        setCurrentDebt(0);
+        setAmount('');
       }
     } catch (err) {
       console.warn('Gagal memuat daftar anggota berutang:', err);
@@ -115,24 +232,17 @@ export default function BayarBonModal({
     }
   };
 
-  const loadMemberDebt = async (memberId: string) => {
-    try {
-      const debt = await getMemberActiveDebt(memberId);
-      setCurrentDebt(debt);
-      setAmount(String(debt));
-    } catch (err) {
-      console.warn('Gagal memuat sisa utang:', err);
-    }
-  };
-
   const handleMemberChange = async (memberId: string) => {
     setSelectedMemberId(memberId);
-    const found = members.find(m => m.id === memberId);
+    const found = members.find((m) => m.id === memberId);
     if (found) {
+      setActiveCreditId(found.creditId || '');
+      setDueDate(found.dueDate || '');
       setCurrentDebt(found.debt);
       setAmount(String(found.debt));
-    } else {
-      await loadMemberDebt(memberId);
+    }
+    if (memberId) {
+      await loadMemberCreditState(memberId, true);
     }
   };
 
@@ -143,50 +253,61 @@ export default function BayarBonModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!selectedMemberId) {
-      showToast('Pilih anggota yang akan melunasi bon.', 'warning');
+    if (!selectedMemberId && !activeCreditId) {
+      showToast('Pilih anggota yang akan membayar angsuran bon.', 'warning');
       return;
     }
 
-    const numericAmount = Number(amount);
-    if (isNaN(numericAmount) || numericAmount <= 0) {
-      showToast('Nominal pelunasan harus lebih dari Rp 0.', 'warning');
+    const numericAmount = Math.round(Number(amount));
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      showToast('Nominal angsuran harus lebih dari Rp 0.', 'warning');
       return;
     }
 
-    if (numericAmount > currentDebt && currentDebt > 0) {
-      showToast(`Nominal pelunasan melebihi sisa utang (${formatCurrency(currentDebt)}).`, 'warning');
+    if (currentDebt > 0 && numericAmount > currentDebt) {
+      showToast(
+        `Nominal angsuran melebihi sisa utang (${formatCurrency(currentDebt)}).`,
+        'warning'
+      );
       return;
     }
 
     setIsLoading(true);
     try {
-      const res = await settleStoreCredit({
+      const res = await payStoreCreditInstallment({
+        creditId: activeCreditId || undefined,
         memberId: selectedMemberId,
-        saleId: initialSaleId || null,
         amount: numericAmount,
-        paymentMethod: paymentMethod,
-        referenceNo: referenceNo,
-        notes: notes,
+        paymentMethod,
+        receiptNo: referenceNo.trim() || undefined,
+        notes: notes.trim() || undefined,
         transactionDate: transactionDate || getLocalTodayIso(),
+        settleFull: currentDebt > 0 && numericAmount === currentDebt,
       });
 
       if (res.success) {
-        showToast(`Pelunasan bon sebesar ${formatCurrency(numericAmount)} berhasil dicatat.`, 'success');
+        const angsuranNo = res.installmentNumber ?? installmentCount + 1;
+        showToast(
+          `Angsuran ke-${angsuranNo} Bon Toko sebesar ${formatCurrency(numericAmount)} berhasil dicatat.`,
+          'success'
+        );
         onSuccess();
         onClose();
       } else {
-        showToast(res.error || 'Gagal menyimpan pelunasan bon toko.', 'error');
+        showToast(res.error || 'Gagal menyimpan angsuran bon toko.', 'error');
       }
     } catch (err: any) {
       console.error('Error bayar bon:', err);
-      showToast(err.message || 'Terjadi kesalahan sistem saat memproses pelunasan.', 'error');
+      showToast(err?.message || 'Terjadi kesalahan sistem saat memproses angsuran.', 'error');
     } finally {
       setIsLoading(false);
     }
   };
 
   if (!isOpen) return null;
+
+  const dueStatus = getDueDateStatus(dueDate, currentDebt);
+  const nextInstallmentNumber = installmentCount + 1;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150">
@@ -199,19 +320,23 @@ export default function BayarBonModal({
             </div>
             <div>
               <h3 className="font-bold text-base">Catat Pelunasan Bon Toko</h3>
-              <p className="text-xs text-rose-200">Pembayaran Piutang Belanja Kasir Anggota</p>
+              <p className="text-xs text-rose-200">
+                Pembayaran Angsuran ke-{nextInstallmentNumber} Piutang Belanja Kasir Anggota
+              </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="text-rose-200 hover:text-white p-1 rounded-lg hover:bg-rose-600/50 transition-colors"
+            title="Tutup"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs sm:text-sm">
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs sm:text-sm max-h-[85vh] overflow-y-auto">
           {/* Member Selection */}
           <div>
             <label className="block text-xs font-semibold text-gray-700 mb-1">
@@ -224,14 +349,14 @@ export default function BayarBonModal({
             ) : (
               <select
                 value={selectedMemberId}
-                onChange={e => handleMemberChange(e.target.value)}
+                onChange={(e) => handleMemberChange(e.target.value)}
                 disabled={isLoadingMembers || members.length === 0}
                 className="w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500"
               >
                 {members.length === 0 ? (
                   <option value="">Tidak ada anggota dengan utang aktif</option>
                 ) : (
-                  members.map(m => (
+                  members.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.nama} ({m.nrp}) — Sisa Bon: {formatCurrency(m.debt)}
                     </option>
@@ -241,29 +366,66 @@ export default function BayarBonModal({
             )}
           </div>
 
-          {/* Sisa Utang Bon Aktif Info Card */}
-          <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl flex items-center justify-between">
-            <div>
-              <span className="text-xs text-rose-800 font-medium">Total Sisa Bon Tertunggak:</span>
-              <div className="text-xl font-bold text-rose-900 mt-0.5">
-                {formatCurrency(currentDebt)}
+          {/* Sisa Utang Bon Aktif & Batas Waktu Card */}
+          <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-xl space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="text-xs text-rose-800 font-medium">
+                  Total Sisa Bon Tertunggak:
+                </span>
+                <div className="text-xl font-bold text-rose-900 mt-0.5">
+                  {formatCurrency(currentDebt)}
+                </div>
+              </div>
+              <div className="flex flex-col items-end gap-1.5">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                  Angsuran ke-{nextInstallmentNumber}
+                </span>
+                {currentDebt > 0 && (
+                  <button
+                    type="button"
+                    onClick={handlePayFull}
+                    className="px-3 py-1 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm transition-colors"
+                  >
+                    Lunasi Penuh
+                  </button>
+                )}
               </div>
             </div>
-            {currentDebt > 0 && (
-              <button
-                type="button"
-                onClick={handlePayFull}
-                className="px-2.5 py-1 text-xs font-semibold text-rose-700 bg-white border border-rose-300 hover:bg-rose-100 rounded-lg shadow-sm transition-colors"
+
+            {dueDate && (
+              <div
+                className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-xs ${
+                  dueStatus.tone === 'overdue'
+                    ? 'bg-rose-100 border-rose-300 text-rose-900'
+                    : dueStatus.tone === 'due_soon'
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-white border-rose-200/70 text-gray-700'
+                }`}
               >
-                Lunasi Semua
-              </button>
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Calendar className="w-3.5 h-3.5" />
+                  Batas Waktu: <strong className="font-mono">{dueDate}</strong>
+                </span>
+                {dueStatus.tone === 'overdue' ? (
+                  <span className="inline-flex items-center gap-1 font-bold text-rose-800">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {dueStatus.label}
+                  </span>
+                ) : dueStatus.tone === 'due_soon' ? (
+                  <span className="inline-flex items-center gap-1 font-bold text-amber-800">
+                    <Clock className="w-3.5 h-3.5" />
+                    {dueStatus.label}
+                  </span>
+                ) : null}
+              </div>
             )}
           </div>
 
           {/* Nominal Pelunasan */}
           <div>
             <label className="block text-xs font-semibold text-gray-700 mb-1">
-              Nominal Pelunasan (Rp)
+              Nominal Pelunasan (Rp) — Bebas (1 s/d {formatCurrency(currentDebt)})
             </label>
             <div className="relative">
               <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 font-bold">
@@ -274,16 +436,16 @@ export default function BayarBonModal({
                 min="1"
                 max={currentDebt > 0 ? currentDebt : undefined}
                 value={amount}
-                onChange={e => setAmount(e.target.value)}
+                onChange={(e) => setAmount(e.target.value)}
                 placeholder="0"
                 required
                 className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg font-semibold text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500"
               />
             </div>
             {/* Quick buttons */}
-            <div className="flex items-center gap-1.5 mt-2">
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
               <span className="text-[11px] text-gray-500">Preset:</span>
-              {[50000, 100000, 200000].map(val => (
+              {[50000, 100000, 200000].map((val) => (
                 <button
                   key={val}
                   type="button"
@@ -342,7 +504,7 @@ export default function BayarBonModal({
 
               <label
                 className={`flex flex-col items-center justify-center p-2.5 rounded-xl border cursor-pointer text-xs transition-colors ${
-                  paymentMethod === 'transfer'
+                  paymentMethod === 'transfer_bank'
                     ? 'border-blue-600 bg-blue-50/50 text-blue-900 font-semibold'
                     : 'border-gray-200 hover:bg-gray-50 text-gray-600'
                 }`}
@@ -350,9 +512,9 @@ export default function BayarBonModal({
                 <input
                   type="radio"
                   name="paymentMethod"
-                  value="transfer"
-                  checked={paymentMethod === 'transfer'}
-                  onChange={() => setPaymentMethod('transfer')}
+                  value="transfer_bank"
+                  checked={paymentMethod === 'transfer_bank'}
+                  onChange={() => setPaymentMethod('transfer_bank')}
                   className="sr-only"
                 />
                 <Wallet className="w-4 h-4 mb-1 text-blue-600" />
@@ -362,7 +524,7 @@ export default function BayarBonModal({
             {paymentMethod === 'tunai' && (
               <p className="text-[11px] text-emerald-700 mt-1.5 flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Otomatis dicatat ke buku arus kas (cash flow) kategori penjualan/pelunasan toko.
+                Otomatis dicatat ke buku arus kas (cash flow) kategori Pelunasan Bon Toko.
               </p>
             )}
           </div>
@@ -391,7 +553,7 @@ export default function BayarBonModal({
               <input
                 type="text"
                 value={referenceNo}
-                onChange={e => setReferenceNo(e.target.value)}
+                onChange={(e) => setReferenceNo(e.target.value)}
                 required
                 className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 text-xs font-mono"
               />
@@ -406,8 +568,8 @@ export default function BayarBonModal({
             <input
               type="text"
               value={notes}
-              onChange={e => setNotes(e.target.value)}
-              placeholder="Keterangan tambahan pelunasan..."
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Keterangan tambahan angsuran..."
               className="w-full border border-gray-300 rounded-lg px-3 py-2 text-gray-900 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 text-xs"
             />
           </div>
@@ -445,4 +607,3 @@ export default function BayarBonModal({
     </div>
   );
 }
-
