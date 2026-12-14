@@ -203,11 +203,22 @@ describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live 
     expect(html).toContain('Refresh Katalog');
   });
 
-  it('keeps getMemberFinancials uncached and live from D1 for a selected member', async () => {
+  it('keeps getMemberFinancials uncached and live from D1 for a selected member including Mesin 3 Bon Toko fields', async () => {
     mockApiFetch.mockResolvedValueOnce({
       belanjaBalance: 250000,
       remainingCreditLimit: 1100000,
       thpSafetyThreshold: 1500000,
+      bonBerjalan: 150000,
+      bonDueDate: '2026-07-01',
+      isBonOverdue: false,
+      activeFlexibleCredit: {
+        id: 'fc-bon-1',
+        member_id: 'mem-001',
+        credit_type: 'BON_TOKO',
+        remaining_balance: 150000,
+        due_date: '2026-07-01',
+        status: 'ACTIVE',
+      },
     });
 
     const financials = await getMemberFinancials('mem-001');
@@ -217,11 +228,16 @@ describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live 
       '/api/store-credit?mode=member-financials&member_id=mem-001',
       { method: 'GET' }
     );
-    expect(financials).toEqual({
+    expect(financials).toMatchObject({
       belanjaBalance: 250000,
       remainingCreditLimit: 1100000,
       thpSafetyThreshold: 1500000,
+      bonBerjalan: 150000,
+      bonDueDate: '2026-07-01',
+      isBonOverdue: false,
     });
+    expect(financials.activeFlexibleCredit?.id).toBe('fc-bon-1');
+    expect(financials.activeFlexibleCredit?.credit_type).toBe('BON_TOKO');
   });
 
   it('combines anggota and products into 1 getServerSyncVersions call on mount without writing legacy localStorage', async () => {
@@ -677,5 +693,181 @@ describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live 
     );
     expect(cartItems).toHaveLength(1);
     expect(refreshedFinancials[1].belanjaBalance).toBe(50000);
+  });
+
+  it('passes creditDueDate, handles 409 requiresOverdueOverride, retries with adminOverrideAuth, and avoids flexible_credits reload storm', async () => {
+    const fetchSpy = vi.fn(async () => makeVersionsResponse({ anggota: 4, products: 9 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const cartItems: CartItem[] = [
+      {
+        id: 'p-1',
+        product_id: 'p-1',
+        barcode: 'SKU-1',
+        name: 'Gula Pasir 1kg',
+        unit: 'kg',
+        price: 50000,
+        stock: 20,
+        qty: 1,
+      },
+    ];
+
+    const onSuccess = vi.fn();
+    const onFailure = vi.fn();
+    const onOverdueOverrideRequired = vi.fn();
+    const onFinancialsRefreshed = vi.fn();
+    const syncStock = vi.fn();
+    const fetchFinancials = vi.fn().mockResolvedValue({
+      belanjaBalance: 0,
+      remainingCreditLimit: 950000,
+      thpSafetyThreshold: 1500000,
+      bonBerjalan: 150000,
+      bonDueDate: '2026-01-10',
+      isBonOverdue: true,
+    });
+
+    // 1. Checkout Bon Toko tanpa otorisasi saat overdue -> 409 OVERDUE_ADMIN_APPROVAL_REQUIRED
+    const runCheckout409 = vi.fn().mockResolvedValue({
+      success: false,
+      error: 'Bon Toko melewati batas waktu 2026-01-10. Diperlukan persetujuan Admin.',
+      requiresOverdueOverride: true,
+      errorCode: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+      overdueDetails: {
+        remainingBalance: 150000,
+        dueDate: '2026-01-10',
+      },
+    });
+
+    await executePosCheckoutWithRefresh({
+      checkoutPayload: {
+        memberId: 'mem-001',
+        cashierId: 'cashier-1',
+        shiftId: 'shift-1',
+        cart: cartItems,
+        subtotal: 50000,
+        discount: 0,
+        totalAmount: 50000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 50000,
+        paymentScheme: 'store_credit',
+        creditDueDate: '2026-07-31',
+      },
+      selectedMemberId: 'mem-001',
+      cart: cartItems,
+      syncStock,
+      onSuccess,
+      onFailure,
+      onOverdueOverrideRequired,
+      onFinancialsRefreshed,
+      runCheckout: runCheckout409,
+      fetchFinancials,
+    });
+
+    await Promise.resolve();
+    expect(runCheckout409).toHaveBeenCalledWith(
+      expect.objectContaining({
+        paidCredit: 50000,
+        creditDueDate: '2026-07-31',
+      })
+    );
+    expect(syncStock).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onOverdueOverrideRequired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requiresOverdueOverride: true,
+        errorCode: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+        overdueDetails: { remainingBalance: 150000, dueDate: '2026-01-10' },
+      })
+    );
+    expect(onFailure).toHaveBeenCalledWith(
+      'Bon Toko melewati batas waktu 2026-01-10. Diperlukan persetujuan Admin.'
+    );
+    expect(fetchFinancials).toHaveBeenCalledTimes(1);
+    expect(fetchFinancials).toHaveBeenCalledWith('mem-001');
+
+    // 2. Retry dengan adminOverrideAuth + creditDueDate baru -> sukses tanpa reload storm
+    onOverdueOverrideRequired.mockClear();
+    onFailure.mockClear();
+    fetchFinancials.mockResolvedValueOnce({
+      belanjaBalance: 0,
+      remainingCreditLimit: 900000,
+      thpSafetyThreshold: 1500000,
+      bonBerjalan: 200000,
+      bonDueDate: '2026-07-31',
+      isBonOverdue: false,
+    });
+
+    const runCheckout200 = vi.fn().mockResolvedValue({
+      success: true,
+      saleId: 'sale-bon-2',
+      saleNumber: 'POS2606-002',
+      flexibleCredit: {
+        id: 'fc-bon-1',
+        member_id: 'mem-001',
+        credit_type: 'BON_TOKO',
+        remaining_balance: 200000,
+        due_date: '2026-07-31',
+        status: 'ACTIVE',
+      },
+    });
+
+    await executePosCheckoutWithRefresh({
+      checkoutPayload: {
+        memberId: 'mem-001',
+        cashierId: 'cashier-1',
+        shiftId: 'shift-1',
+        cart: cartItems,
+        subtotal: 50000,
+        discount: 0,
+        totalAmount: 50000,
+        paidCash: 0,
+        paidDeposit: 0,
+        paidCredit: 50000,
+        paymentScheme: 'store_credit',
+        creditDueDate: '2026-07-31',
+        adminOverrideAuth: {
+          email: 'admin@koperasi.id',
+          password: 'secret-password',
+          reason: 'Disetujui Admin kasir',
+        },
+      },
+      selectedMemberId: 'mem-001',
+      cart: cartItems,
+      syncStock,
+      onSuccess,
+      onFailure,
+      onOverdueOverrideRequired,
+      onFinancialsRefreshed,
+      runCheckout: runCheckout200,
+      fetchFinancials,
+    });
+
+    await Promise.resolve();
+    expect(runCheckout200).toHaveBeenCalledWith(
+      expect.objectContaining({
+        creditDueDate: '2026-07-31',
+        adminOverrideAuth: {
+          email: 'admin@koperasi.id',
+          password: 'secret-password',
+          reason: 'Disetujui Admin kasir',
+        },
+      })
+    );
+    expect(syncStock).toHaveBeenCalledWith(cartItems);
+    expect(onSuccess).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        saleNumber: 'POS2606-002',
+      })
+    );
+    expect(onOverdueOverrideRequired).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+    // Anti-reload-storm: checkout tidak memanggil /api/sync/versions atau GET /api/flexible-credits
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockApiFetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/flexible-credits'),
+      expect.anything()
+    );
   });
 });

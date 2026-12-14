@@ -6,8 +6,9 @@ import SplitPaymentModal, {
   applyBonChange,
   applyCashChange,
   getInitialSplitAmounts,
-  calculateStoreCreditSimulation,
+  calculateFlexibleCreditAccumulationPreview,
 } from './SplitPaymentModal';
+import { formatCurrency } from '../../utils/formatCurrency';
 
 describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
   const dummyMember = {
@@ -352,50 +353,31 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
     });
   });
 
-  describe('calculateStoreCreditSimulation', () => {
-    it('calculates simulation correctly for 1 month without previous unpaid balance', () => {
-      const res = calculateStoreCreditSimulation(0, 100000, 1);
+  describe('calculateFlexibleCreditAccumulationPreview', () => {
+    it('calculates accumulation preview without previous unpaid balance', () => {
+      const res = calculateFlexibleCreditAccumulationPreview(0, 100000);
+      expect(res.previousDebt).toBe(0);
+      expect(res.newCredit).toBe(100000);
       expect(res.consolidatedTotal).toBe(100000);
-      expect(res.safeTenor).toBe(1);
-      expect(res.monthlyInstallment).toBe(100000);
     });
 
-    it('calculates consolidated simulation correctly for 3 months with previous unpaid balance', () => {
-      const res = calculateStoreCreditSimulation(150000, 150000, 3);
+    it('calculates accumulation preview accurately when member has existing bon balance', () => {
+      const res = calculateFlexibleCreditAccumulationPreview(150000, 150000);
+      expect(res.previousDebt).toBe(150000);
+      expect(res.newCredit).toBe(150000);
       expect(res.consolidatedTotal).toBe(300000);
-      expect(res.safeTenor).toBe(3);
-      expect(res.monthlyInstallment).toBe(100000);
     });
 
-    it('calculates simulation for 6 and 12 months with accurate installment division', () => {
-      const res6 = calculateStoreCreditSimulation(200000, 100000, 6);
-      expect(res6.consolidatedTotal).toBe(300000);
-      expect(res6.safeTenor).toBe(6);
-      expect(res6.monthlyInstallment).toBe(50000);
-
-      const res12 = calculateStoreCreditSimulation(300000, 300000, 12);
-      expect(res12.consolidatedTotal).toBe(600000);
-      expect(res12.safeTenor).toBe(12);
-      expect(res12.monthlyInstallment).toBe(50000);
-    });
-
-    it('handles rounding accurately for odd divisions', () => {
-      const res = calculateStoreCreditSimulation(100000, 0, 3);
-      expect(res.consolidatedTotal).toBe(100000);
-      expect(res.safeTenor).toBe(3);
-      expect(res.monthlyInstallment).toBe(33333);
-    });
-
-    it('guards against negative values, NaN, and zero tenor by defaulting to tenor 1', () => {
-      const res = calculateStoreCreditSimulation(-50000, -20000, 0);
+    it('guards against negative values and NaN safely', () => {
+      const res = calculateFlexibleCreditAccumulationPreview(-50000, Number.NaN);
+      expect(res.previousDebt).toBe(0);
+      expect(res.newCredit).toBe(0);
       expect(res.consolidatedTotal).toBe(0);
-      expect(res.safeTenor).toBe(1);
-      expect(res.monthlyInstallment).toBe(0);
     });
   });
 
-  describe('Store Credit Installment Simulation Card Rendering', () => {
-    it('renders simulation card with tenor buttons (1, 2, 3, 6, 12 Bln, Custom) for members in store_credit mode', () => {
+  describe('Mesin 3 Bon Toko Summary, Manual due_date & Overdue Override Rendering', () => {
+    it('renders Mesin 3 accumulation summary and empty mandatory manual due_date input without tenor buttons', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
@@ -406,65 +388,52 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
           memberId: dummyMember.id,
           isNonMember: false,
           primaryMode: 'store_credit',
-          initialFinancials: { belanjaBalance: 0, remainingCreditLimit: 500000 },
-          initialStoreCreditSummary: {
-            unpaidBalance: 50000,
-            activePlan: null,
+          initialTransactionDate: '2026-06-20',
+          initialFinancials: {
+            belanjaBalance: 0,
+            remainingCreditLimit: 500000,
+            bonBerjalan: 50000,
+            bonDueDate: '2026-07-15',
+            isBonOverdue: false,
           },
           onConfirm: () => {},
         })
       );
 
-      // Simulation card is rendered
-      expect(markup).toContain('Total Bon Toko Sebelumnya (Belum Lunas):');
-      expect(markup).toContain('Pilihan Tenor Angsuran:');
-      expect(markup).toContain('1 Bln');
-      expect(markup).toContain('2 Bln');
-      expect(markup).toContain('3 Bln');
-      expect(markup).toContain('6 Bln');
-      expect(markup).toContain('12 Bln');
-      expect(markup).toContain('Custom');
-      expect(markup).toContain('Akumulasi Bon (Sisa Lama + Nota Baru):');
-      expect(markup).toContain('Simulasi Potong Gaji (1x Angsuran):');
-    });
+      expect(markup).toContain('Ringkasan Piutang Bon Toko (Mesin 3)');
+      expect(markup).toContain('Sisa Bon Sebelumnya:');
+      expect(markup).toContain(formatCurrency(50000));
+      expect(markup).toContain('Batas Waktu Sebelumnya:');
+      expect(markup).toContain('2026-07-15');
+      expect(markup).toContain('Tambahan Bon Nota Ini:');
+      expect(markup).toContain(formatCurrency(100000));
+      expect(markup).toContain('Total Akumulasi Bon Baru:');
+      expect(markup).toContain(formatCurrency(150000));
 
-    it('displays notice when member has an active previous installment plan being superseded', () => {
-      const dummyActivePlan = {
-        id: 'plan-old',
-        member_id: dummyMember.id,
-        previous_unpaid_balance: 0,
-        new_credit_amount: 150000,
-        total_consolidated_debt: 150000,
-        tenor_months: 6,
-        monthly_installment: 25000,
-        status: 'active' as const,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      const markup = renderToStaticMarkup(
-        React.createElement(SplitPaymentModal, {
-          isOpen: true,
-          onClose: () => {},
-          cart: dummyCart,
-          total: 150000,
-          selectedMember: dummyMember,
-          memberId: dummyMember.id,
-          isNonMember: false,
-          primaryMode: 'store_credit',
-          initialFinancials: { belanjaBalance: 0, remainingCreditLimit: 500000 },
-          initialStoreCreditSummary: {
-            unpaidBalance: 150000,
-            activePlan: dummyActivePlan,
-          },
-          onConfirm: () => {},
-        })
+      // Manual due_date wajib tanpa nilai default otomatis
+      expect(markup).toContain('Batas Waktu Pelunasan (due_date)');
+      expect(markup).toContain('id="pos-credit-due-date"');
+      expect(markup).toContain('type="date"');
+      expect(markup).toContain('required=""');
+      expect(markup).toContain('value=""');
+      expect(markup).toContain('Wajib diisi manual oleh kasir (tidak ada tanggal bawaan otomatis).');
+      expect(markup).toContain('Batas waktu pelunasan (due_date) wajib diisi secara manual untuk Bon Toko.');
+      expect(markup).toMatch(
+        /<button[^>]*disabled=""[^>]*>\s*<span[^>]*>check_circle<\/span>\s*<span>Konfirmasi &amp; Cetak Struk<\/span>/
       );
 
-      expect(markup).toContain('* Menggantikan rencana tenor bon toko sebelumnya (6 Bln).');
+      // Tidak boleh ada pilihan tenor bulanan Mesin 1 / legacy
+      expect(markup).not.toContain('Pilihan Tenor Angsuran');
+      expect(markup).not.toContain('1 Bln');
+      expect(markup).not.toContain('2 Bln');
+      expect(markup).not.toContain('3 Bln');
+      expect(markup).not.toContain('6 Bln');
+      expect(markup).not.toContain('12 Bln');
+      expect(markup).not.toContain('Simulasi Potong Gaji');
+      expect(markup).not.toContain('Proyeksi Usia Lunas');
     });
 
-    it('renders custom tenor input when custom tenor is chosen or passed', () => {
+    it('renders MemberCreditBadge running Bon Toko balance and near-due warning when due within 7 days', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
@@ -475,23 +444,26 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
           memberId: dummyMember.id,
           isNonMember: false,
           primaryMode: 'store_credit',
-          initialFinancials: { belanjaBalance: 0, remainingCreditLimit: 500000 },
-          initialStoreCreditSummary: {
-            unpaidBalance: 0,
-            activePlan: null,
+          initialTransactionDate: '2026-06-10',
+          initialFinancials: {
+            belanjaBalance: 20000,
+            remainingCreditLimit: 500000,
+            bonBerjalan: 75000,
+            bonDueDate: '2026-06-14',
+            isBonOverdue: false,
           },
-          initialStoreCreditTenor: 5,
           onConfirm: () => {},
         })
       );
 
-      expect(markup).toContain('Bulan Tenor:');
-      expect(markup).toContain('value="5"');
-      expect(markup).toContain('Bulan (1 - 60)');
-      expect(markup).toContain('Simulasi Potong Gaji (5x Angsuran):');
+      expect(markup).toContain('Bon Toko Berjalan:');
+      expect(markup).toContain(formatCurrency(75000));
+      expect(markup).toContain('Jatuh Tempo 4 Hari');
+      expect(markup).not.toContain('TERLAMBAT / OVERDUE');
+      expect(markup).not.toContain('Peringatan Overdue — Diperlukan Persetujuan Admin');
     });
 
-    it('does NOT render simulation card for non-members even if store_credit mode was requested', () => {
+    it('does NOT render Mesin 3 Bon Toko summary or due_date for non-members even if store_credit mode requested', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
@@ -506,13 +478,12 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
         })
       );
 
-      expect(markup).not.toContain('Total Bon Toko Sebelumnya (Belum Lunas):');
-      expect(markup).not.toContain('Pilihan Tenor Angsuran:');
-      expect(markup).not.toContain('Akumulasi Bon (Sisa Lama + Nota Baru):');
-      expect(markup).not.toContain('Simulasi Potong Gaji');
+      expect(markup).not.toContain('Ringkasan Piutang Bon Toko (Mesin 3)');
+      expect(markup).not.toContain('Batas Waktu Pelunasan (due_date)');
+      expect(markup).not.toContain('Peringatan Overdue');
     });
 
-    it('does NOT render simulation card when member is paying entirely in cash', () => {
+    it('does NOT render Mesin 3 Bon Toko summary or due_date when member is paying entirely in cash', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
@@ -528,74 +499,113 @@ describe('SplitPaymentModal - Customer Identity & Member Rendering', () => {
         })
       );
 
-      expect(markup).not.toContain('Total Bon Toko Sebelumnya (Belum Lunas):');
-      expect(markup).not.toContain('Pilihan Tenor Angsuran:');
-      expect(markup).not.toContain('Akumulasi Bon (Sisa Lama + Nota Baru):');
+      expect(markup).not.toContain('Ringkasan Piutang Bon Toko (Mesin 3)');
+      expect(markup).not.toContain('Batas Waktu Pelunasan (due_date)');
     });
   });
 
-  describe('Bon Toko Max Age + Tenor Validation', () => {
-    const fiftySevenYearsAgoIso = new Date(
-      Date.now() - 57 * 365.2425 * 24 * 60 * 60 * 1000
-    )
-      .toISOString()
-      .slice(0, 10);
-
-    const seniorMember = {
-      id: 'm-senior',
-      nrp: '57002',
-      nama: 'Bripka Senior',
-      tanggal_lahir: fiftySevenYearsAgoIso,
-    };
-
-    it('allows 57-year-old member choosing 6 months Bon Toko tenor when max age is 58', () => {
+  describe('Overdue Banner, React Admin Override Form & Backdated Nota', () => {
+    it('renders red overdue banner and on-the-spot Admin override form (Email Admin, Password Admin, Alasan) for operator', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
           onClose: () => {},
           cart: dummyCart,
-          total: 100000,
-          selectedMember: seniorMember,
-          memberId: seniorMember.id,
+          total: 50000,
+          selectedMember: dummyMember,
+          memberId: dummyMember.id,
           isNonMember: false,
           primaryMode: 'store_credit',
-          initialFinancials: { belanjaBalance: 0, remainingCreditLimit: 500000 },
-          initialStoreCreditSummary: { unpaidBalance: 0, activePlan: null },
-          initialStoreCreditTenor: 6,
-          maxLoanAgeYears: 58,
+          currentUserRole: 'operator',
+          initialTransactionDate: '2026-06-15',
+          initialFinancials: {
+            belanjaBalance: 0,
+            remainingCreditLimit: 500000,
+            bonBerjalan: 150000,
+            bonDueDate: '2026-06-10',
+            isBonOverdue: true,
+          },
           onConfirm: () => {},
         })
       );
 
-      expect(markup).toContain('Proyeksi Usia Lunas:');
-      expect(markup).toContain('(Batas Maks: 58 Thn)');
-      expect(markup).not.toContain('Pengajuan ditolak:');
-      expect(markup).not.toMatch(/<button[^>]*disabled=""[^>]*>\s*<span[^>]*>check_circle<\/span>\s*<span>Konfirmasi &amp; Cetak Struk<\/span>/);
+      expect(markup).toContain('TERLAMBAT / OVERDUE');
+      expect(markup).toContain('Peringatan Overdue — Diperlukan Persetujuan Admin');
+      expect(markup).toContain(formatCurrency(150000));
+      expect(markup).toContain('2026-06-10');
+      expect(markup).toContain('Otorisasi Admin di Tempat (sesi kasir tetap aktif)');
+      expect(markup).toContain('Email Admin');
+      expect(markup).toContain('id="pos-admin-override-email"');
+      expect(markup).toContain('Password Admin');
+      expect(markup).toContain('id="pos-admin-override-password"');
+      expect(markup).toContain('Alasan Persetujuan Overdue');
+      expect(markup).toContain('id="pos-overdue-reason"');
+      expect(markup).not.toContain('Persetujuan Admin Aktif (tanpa ganti sesi)');
     });
 
-    it('blocks 57-year-old member choosing 24 months Bon Toko tenor when max age is 58', () => {
+    it('renders reason-only Admin override form without password fields when caller role is admin', () => {
       const markup = renderToStaticMarkup(
         React.createElement(SplitPaymentModal, {
           isOpen: true,
           onClose: () => {},
           cart: dummyCart,
-          total: 100000,
-          selectedMember: seniorMember,
-          memberId: seniorMember.id,
+          total: 50000,
+          selectedMember: dummyMember,
+          memberId: dummyMember.id,
           isNonMember: false,
           primaryMode: 'store_credit',
-          initialFinancials: { belanjaBalance: 0, remainingCreditLimit: 500000 },
-          initialStoreCreditSummary: { unpaidBalance: 0, activePlan: null },
-          initialStoreCreditTenor: 24,
-          maxLoanAgeYears: 58,
+          currentUserRole: 'admin',
+          initialTransactionDate: '2026-06-15',
+          initialFinancials: {
+            belanjaBalance: 0,
+            remainingCreditLimit: 500000,
+            bonBerjalan: 150000,
+            bonDueDate: '2026-06-10',
+            isBonOverdue: true,
+          },
           onConfirm: () => {},
         })
       );
 
-      expect(markup).toContain('Proyeksi Usia Lunas:');
-      expect(markup).toContain('Pengajuan ditolak:');
-      expect(markup).toContain('melebihi batas usia maksimal 58 tahun');
-      expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>\s*<span[^>]*>check_circle<\/span>\s*<span>Konfirmasi &amp; Cetak Struk<\/span>/);
+      expect(markup).toContain('Peringatan Overdue — Diperlukan Persetujuan Admin');
+      expect(markup).toContain('Persetujuan Admin Aktif (tanpa ganti sesi)');
+      expect(markup).toContain('Alasan Persetujuan Overdue (wajib)');
+      expect(markup).toContain('id="pos-overdue-reason"');
+      expect(markup).not.toContain('id="pos-admin-override-email"');
+      expect(markup).not.toContain('id="pos-admin-override-password"');
+    });
+
+    it('renders overdueServerError message and override form after 409 OVERDUE_ADMIN_APPROVAL_REQUIRED response', () => {
+      const markup = renderToStaticMarkup(
+        React.createElement(SplitPaymentModal, {
+          isOpen: true,
+          onClose: () => {},
+          cart: dummyCart,
+          total: 50000,
+          selectedMember: dummyMember,
+          memberId: dummyMember.id,
+          isNonMember: false,
+          primaryMode: 'store_credit',
+          currentUserRole: 'operator',
+          initialFinancials: {
+            belanjaBalance: 0,
+            remainingCreditLimit: 500000,
+          },
+          overdueServerError: {
+            code: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+            message: 'Bon Toko aktif sudah melewati jatuh tempo 2026-01-10. Perlu persetujuan Admin.',
+            remainingBalance: 150000,
+            dueDate: '2026-01-10',
+          },
+          onConfirm: () => {},
+        })
+      );
+
+      expect(markup).toContain('Peringatan Overdue — Diperlukan Persetujuan Admin');
+      expect(markup).toContain('Bon Toko aktif sudah melewati jatuh tempo 2026-01-10. Perlu persetujuan Admin.');
+      expect(markup).toContain(formatCurrency(150000));
+      expect(markup).toContain('2026-01-10');
+      expect(markup).toContain('id="pos-admin-override-email"');
     });
 
     it('renders optional Tanggal Pembukuan Nota date input with Nota Susulan badge when backdated', () => {
