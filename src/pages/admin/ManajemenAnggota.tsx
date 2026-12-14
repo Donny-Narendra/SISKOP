@@ -634,11 +634,12 @@ export default function ManajemenAnggota({
   const paginatedList = filteredList.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   const getStatusText = (status?: string) => {
-    switch (status) {
+    switch (String(status || '').trim().toUpperCase()) {
       case 'ACTIVE': return 'Aktif';
       case 'SUSPENDED': return 'Nonaktif Sementara';
       case 'PENDING_RESIGNED': return 'Menunggu Resign';
       case 'READY_TO_RESIGN': return 'Siap Resign';
+      case 'RESIGNED_DEBT': return 'Keluar (Sisa Kliring)';
       case 'RESIGNED': return 'Resign';
       case 'BLOCKED': return 'Diblokir';
       default: return 'Aktif';
@@ -1533,6 +1534,7 @@ export default function ManajemenAnggota({
                           anggota.membership_status === 'SUSPENDED' ? 'bg-amber-100 text-amber-800 border border-amber-300' :
                           anggota.membership_status === 'PENDING_RESIGNED' ? 'bg-orange-100 text-orange-800' :
                           anggota.membership_status === 'READY_TO_RESIGN' ? 'bg-blue-100 text-blue-800' :
+                          anggota.membership_status === 'RESIGNED_DEBT' ? 'bg-purple-100 text-purple-800 border border-purple-300' :
                           anggota.membership_status === 'RESIGNED' ? 'bg-gray-100 text-gray-800' :
                           'bg-red-100 text-red-800'
                         }`}
@@ -1551,7 +1553,7 @@ export default function ManajemenAnggota({
                         >
                           <Eye className="w-4 h-4" />
                         </button>
-                        {!['RESIGNED', 'BLOCKED'].includes(
+                        {!['RESIGNED', 'RESIGNED_DEBT', 'BLOCKED'].includes(
                           String(anggota.membership_status || '').toUpperCase()
                         ) && (
                           <button
@@ -1798,6 +1800,8 @@ export default function ManajemenAnggota({
                           className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
                             editingAnggota?.membership_status === 'SUSPENDED'
                               ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                              : editingAnggota?.membership_status === 'RESIGNED_DEBT'
+                              ? 'bg-purple-100 text-purple-800 border border-purple-200'
                               : editingAnggota?.membership_status === 'RESIGNED'
                               ? 'bg-slate-200 text-slate-700'
                               : editingAnggota?.membership_status === 'BLOCKED'
@@ -1807,6 +1811,8 @@ export default function ManajemenAnggota({
                         >
                           {editingAnggota?.membership_status === 'SUSPENDED'
                             ? 'Nonaktif Sementara (Beku)'
+                            : editingAnggota?.membership_status === 'RESIGNED_DEBT'
+                            ? 'Keluar (Sisa Kliring)'
                             : editingAnggota?.membership_status === 'RESIGNED'
                             ? 'Keluar / Resigned'
                             : editingAnggota?.membership_status === 'BLOCKED'

@@ -45,7 +45,7 @@ export interface Anggota {
   tanggal_lahir?: string | null;
   tgl_awal_anggota?: string | null;
   status?: string;
-  membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED' | 'BLOCKED';
+  membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED_DEBT' | 'RESIGNED' | 'BLOCKED';
   suspended_at?: string | null;
   suspension_reason?: string | null;
   master_thp?: number;
@@ -100,7 +100,7 @@ export interface CreateMemberInput {
   bank_account_number?: string;
   tgl_awal_anggota?: string;
   status?: string;
-  membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED' | 'BLOCKED';
+  membership_status?: 'ACTIVE' | 'SUSPENDED' | 'PENDING_RESIGNED' | 'READY_TO_RESIGN' | 'RESIGNED_DEBT' | 'RESIGNED' | 'BLOCKED';
   suspended_at?: string | null;
   suspension_reason?: string | null;
 }
@@ -232,6 +232,7 @@ const INACTIVE_SYNCED_MEMBER_STATUSES = new Set([
   'NONAKTIF',
   'INACTIVE',
   'RESIGNED',
+  'RESIGNED_DEBT',
   'KELUAR',
   'SUSPENDED',
   'PENDING_RESIGNED',
@@ -283,6 +284,19 @@ export async function getSyncedMembers(options?: MasterFetchOptions): Promise<An
 export async function getSyncedActiveMembers(options?: MasterFetchOptions): Promise<Anggota[]> {
   const members = await getSyncedMembers(options);
   return members.filter((member) => isActiveSyncedMember(member));
+}
+
+/**
+ * Mengambil daftar anggota yang boleh dilayani di loket Setoran (`/admin/setoran`):
+ * anggota ACTIVE ditambah eks-anggota berstatus RESIGNED_DEBT (khusus pelunasan SISA_KLIRING).
+ */
+export async function getSyncedSetoranEligibleMembers(options?: MasterFetchOptions): Promise<Anggota[]> {
+  const members = await getSyncedMembers(options);
+  return members.filter(
+    (member) =>
+      isActiveSyncedMember(member) ||
+      String(member.membership_status || '').trim().toUpperCase() === 'RESIGNED_DEBT'
+  );
 }
 
 export async function addAnggota(data: Omit<Anggota, 'id' | 'created_at'>): Promise<Anggota> {
