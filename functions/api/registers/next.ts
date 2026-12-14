@@ -1,3 +1,7 @@
+import {
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+} from '../../../src/shared/engines/flexibleCreditEngine';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
@@ -14,20 +18,78 @@ const ALLOWED_PREFIXES = new Set<RegisterPrefix>([
   'RB',
 ]);
 
+type FlexibleCreditJsonScanMode = 'installments' | 'additions' | 'both';
+
 interface RegisterTarget {
   table: string;
   column: string;
+  flexibleJsonMode?: FlexibleCreditJsonScanMode;
+  alsoScanFlexibleCredits?: FlexibleCreditJsonScanMode;
 }
 
 const ALLOWED_REGISTER_TARGETS = new Map<string, RegisterTarget>([
   ['loans.loan_number', { table: 'loans', column: 'loan_number' }],
-  ['loan_repayments.receipt_number', { table: 'loan_repayments', column: 'receipt_number' }],
+  ['loan_repayments.receipt_number', { table: 'loan_repayments', column: 'receipt_number', alsoScanFlexibleCredits: 'both' }],
   ['deposit_transactions.reference_no', { table: 'deposit_transactions', column: 'reference_no' }],
   ['sales.sale_number', { table: 'sales', column: 'sale_number' }],
   ['purchases.invoice_number', { table: 'purchases', column: 'invoice_number' }],
   ['purchase_returns.return_number', { table: 'purchase_returns', column: 'return_number' }],
-  ['store_credit_payments.receipt_number', { table: 'store_credit_payments', column: 'receipt_number' }],
-  ['store_credit_schedules.receipt_number', { table: 'store_credit_schedules', column: 'receipt_number' }],
+  [
+    'store_credit_payments.receipt_number',
+    {
+      table: 'store_credit_payments',
+      column: 'receipt_number',
+      alsoScanFlexibleCredits: 'both',
+    },
+  ],
+  [
+    'store_credit_schedules.receipt_number',
+    {
+      table: 'store_credit_schedules',
+      column: 'receipt_number',
+      alsoScanFlexibleCredits: 'both',
+    },
+  ],
+  [
+    'failed_debit_transactions.receipt_number',
+    {
+      table: 'failed_debit_transactions',
+      column: 'receipt_number',
+      alsoScanFlexibleCredits: 'both',
+    },
+  ],
+  [
+    'flexible_credits.installments_json',
+    {
+      table: 'flexible_credits',
+      column: 'installments_json',
+      flexibleJsonMode: 'installments',
+    },
+  ],
+  [
+    'flexible_credits.additions_json',
+    {
+      table: 'flexible_credits',
+      column: 'additions_json',
+      flexibleJsonMode: 'additions',
+    },
+  ],
+  [
+    'flexible_credits.ref',
+    {
+      table: 'flexible_credits',
+      column: 'installments_json',
+      flexibleJsonMode: 'both',
+    },
+  ],
+  [
+    'flexible_credits.receipt_number',
+    {
+      table: 'flexible_credits',
+      column: 'installments_json',
+      flexibleJsonMode: 'both',
+    },
+  ],
 ]);
 
 function resolvePeriodPrefix(prefix: RegisterPrefix, rawDate: string | null): string {
@@ -51,6 +113,68 @@ function resolvePeriodPrefix(prefix: RegisterPrefix, rawDate: string | null): st
   return `${prefix}${yy}${mm}-`;
 }
 
+async function fetchFlexibleCreditJsonCodes(
+  db: D1Database,
+  periodPrefix: string,
+  mode: FlexibleCreditJsonScanMode
+): Promise<string[]> {
+  const likePattern = `%${periodPrefix}%`;
+  const codes: string[] = [];
+
+  if (mode === 'installments') {
+    const res = await db
+      .prepare(
+        `SELECT installments_json
+         FROM flexible_credits
+         WHERE UPPER(installments_json) LIKE ?`
+      )
+      .bind(likePattern)
+      .all<{ installments_json: string | null }>();
+    for (const row of res.results ?? []) {
+      for (const inst of parseFlexibleCreditInstallmentsJson(row.installments_json)) {
+        if (inst.ref) codes.push(inst.ref);
+      }
+    }
+    return codes;
+  }
+
+  if (mode === 'additions') {
+    const res = await db
+      .prepare(
+        `SELECT additions_json
+         FROM flexible_credits
+         WHERE UPPER(additions_json) LIKE ?`
+      )
+      .bind(likePattern)
+      .all<{ additions_json: string | null }>();
+    for (const row of res.results ?? []) {
+      for (const add of parseFlexibleCreditAdditionsJson(row.additions_json)) {
+        if (add.ref) codes.push(add.ref);
+      }
+    }
+    return codes;
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT additions_json, installments_json
+       FROM flexible_credits
+       WHERE UPPER(additions_json) LIKE ?
+          OR UPPER(installments_json) LIKE ?`
+    )
+    .bind(likePattern, likePattern)
+    .all<{ additions_json: string | null; installments_json: string | null }>();
+  for (const row of res.results ?? []) {
+    for (const add of parseFlexibleCreditAdditionsJson(row.additions_json)) {
+      if (add.ref) codes.push(add.ref);
+    }
+    for (const inst of parseFlexibleCreditInstallmentsJson(row.installments_json)) {
+      if (inst.ref) codes.push(inst.ref);
+    }
+  }
+  return codes;
+}
+
 export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => {
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
@@ -71,7 +195,10 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
 
   if (!ALLOWED_PREFIXES.has(rawPrefix as RegisterPrefix)) {
     return jsonResponse(
-      { error: 'Parameter prefix register harus salah satu dari LN, KW, KS, POS, PB, KB, RB.' },
+      {
+        error:
+          'Parameter prefix register harus salah satu dari LN, KW, KS, POS, PB, KB, RB.',
+      },
       400
     );
   }
@@ -87,11 +214,6 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
     }
   }
 
-  const querySql = `SELECT ${target.column} AS code FROM ${target.table} WHERE UPPER(${target.column}) LIKE ?`;
-  const rowsRes = await env.DB.prepare(querySql)
-    .bind(`${periodPrefix}%`)
-    .all<{ code: string | null }>();
-
   let maxSeq = 0;
   const considerCode = (rawCode: string | null | undefined) => {
     const clean = String(rawCode || '').trim().toUpperCase();
@@ -104,9 +226,38 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
     }
   };
 
-  for (const row of rowsRes.results ?? []) {
-    considerCode(row.code);
+  if (target.flexibleJsonMode) {
+    const flexCodes = await fetchFlexibleCreditJsonCodes(
+      env.DB,
+      periodPrefix,
+      target.flexibleJsonMode
+    );
+    for (const code of flexCodes) {
+      considerCode(code);
+    }
+  } else {
+    const querySql = `SELECT ${target.column} AS code FROM ${target.table} WHERE UPPER(${target.column}) LIKE ?`;
+    const [rowsRes, flexCodes] = await Promise.all([
+      env.DB.prepare(querySql)
+        .bind(`${periodPrefix}%`)
+        .all<{ code: string | null }>(),
+      target.alsoScanFlexibleCredits
+        ? fetchFlexibleCreditJsonCodes(
+            env.DB,
+            periodPrefix,
+            target.alsoScanFlexibleCredits
+          )
+        : Promise.resolve<string[]>([]),
+    ]);
+
+    for (const row of rowsRes.results ?? []) {
+      considerCode(row.code);
+    }
+    for (const code of flexCodes) {
+      considerCode(code);
+    }
   }
+
   for (const extra of extraCodes) {
     considerCode(extra);
   }
