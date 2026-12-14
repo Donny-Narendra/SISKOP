@@ -379,11 +379,10 @@ describe('Phase 111 anggota sync_versions dirty-flag hooks', () => {
       member_nama: 'Budi',
     };
 
-    it('normal pay repayment where UPDATE anggota PENDING_RESIGNED has changes=0 performs zero sync_versions bumps', async () => {
+    it('normal pay repayment performs zero legacy UPDATE anggota mutations and zero sync_versions bumps', async () => {
       const db = makeMockDb({
         loanRow: sampleLoan,
         scheduleRows: [sampleSchedule],
-        batchChangesBySql: [{ match: 'UPDATE anggota', changes: 0 }],
         defaultBatchChanges: 1,
       });
 
@@ -399,18 +398,19 @@ describe('Phase 111 anggota sync_versions dirty-flag hooks', () => {
 
       expect(res.status).toBe(200);
       expect(
-        db.executedQueries.some(
-          (q) => q.method === 'batch' && q.sql.includes('UPDATE anggota')
-        )
-      ).toBe(true);
+        db.executedQueries.some((q) => q.sql.includes('UPDATE anggota'))
+      ).toBe(false);
       expect(countSyncBumps(db.executedQueries, 'anggota')).toBe(0);
     });
 
-    it('pay repayment that transitions PENDING_RESIGNED -> READY_TO_RESIGN (changes=1) bumps anggota exactly once', async () => {
+    it('pay repayment rejects PENDING_RESIGNED / RESIGNED_DEBT members with 403 and zero anggota sync_versions bumps', async () => {
       const db = makeMockDb({
-        loanRow: sampleLoan,
+        loanRow: {
+          ...sampleLoan,
+          member_membership_status: 'PENDING_RESIGNED',
+          member_status_legacy: 'nonaktif',
+        },
         scheduleRows: [sampleSchedule],
-        batchChangesBySql: [{ match: 'UPDATE anggota', changes: 1 }],
         defaultBatchChanges: 1,
       });
 
@@ -424,8 +424,8 @@ describe('Phase 111 anggota sync_versions dirty-flag hooks', () => {
         }, db)
       );
 
-      expect(res.status).toBe(200);
-      expect(countSyncBumps(db.executedQueries, 'anggota')).toBe(1);
+      expect(res.status).toBe(403);
+      expect(countSyncBumps(db.executedQueries, 'anggota')).toBe(0);
     });
   });
 
