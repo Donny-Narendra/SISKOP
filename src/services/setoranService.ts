@@ -36,6 +36,16 @@ import {
   generateCompactRegisterSync,
   generateNextCompactRegister,
 } from '../utils/receiptGenerator';
+import {
+  cancelFlexibleCreditInstallment,
+  getRealtimeMemberFlexibleCredits,
+  isFlexibleCreditOverdue,
+  payFlexibleCreditInstallment,
+  type CancelFlexibleCreditInstallmentPayload,
+  type CancelFlexibleCreditInstallmentResult,
+  type FlexibleCreditRecord,
+  type FlexibleCreditType,
+} from './flexibleCreditService';
 
 export type SetoranPaymentMethod = 'potong_gaji' | 'tunai' | 'transfer_bank';
 export type SetoranPaymentMethodLabel = 'Potong Gaji' | 'Tunai' | 'Transfer Bank';
@@ -77,8 +87,8 @@ export interface UnpaidMonthBreakdown {
 
 export interface MemberBillingItem {
   id: string;
-  category: 'savings' | 'pokok' | 'loan';
-  code: string; // 'WAJIB' | 'BELANJA' | 'LEBARAN' | 'POKOK' | 'PINJAMAN' | custom code
+  category: 'savings' | 'pokok' | 'loan' | 'flexible_credit';
+  code: string; // 'WAJIB' | 'BELANJA' | 'LEBARAN' | 'POKOK' | 'PINJAMAN' | 'BON_TOKO' | 'DANA_TALANGAN' | 'BAYAR_SENDIRI' | 'SISA_KLIRING'
   name: string;
   depositTypeId?: string;
   memberDepositId?: string | null;
@@ -86,6 +96,12 @@ export interface MemberBillingItem {
   loanTypeCode?: string;
   loanTenor?: number;
   loanTotalRemaining?: number;
+  flexibleCreditId?: string;
+  creditType?: FlexibleCreditType;
+  dueDate?: string;
+  isOverdue?: boolean;
+  installmentCount?: number;
+  additionCount?: number;
   totalDue: number;
   arrearsAmount: number;
   currentMonthAmount: number;
@@ -97,7 +113,7 @@ export interface SettledBillingInfo {
   id: string;
   code: string;
   name: string;
-  category: 'savings' | 'pokok' | 'loan';
+  category: 'savings' | 'pokok' | 'loan' | 'flexible_credit';
 }
 
 export interface MemberBillingSummary {
@@ -141,7 +157,7 @@ export interface ProcessMemberPaymentInput {
 
 export interface ReceiptAllocationLine {
   id: string;
-  category: 'savings' | 'pokok' | 'loan';
+  category: 'savings' | 'pokok' | 'loan' | 'flexible_credit';
   itemName: string;
   code: string;
   periodLabel: string;
@@ -182,6 +198,34 @@ export function getLocalIsoDate(date: Date = new Date()): string {
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+function getTodayJakartaIsoDate(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal bila Intl timezone tidak tersedia
+  }
+  return getLocalIsoDate();
+}
+
+const FLEXIBLE_CREDIT_BILLING_LABELS: Record<FlexibleCreditType, string> = {
+  BON_TOKO: 'Bon Toko POS',
+  DANA_TALANGAN: 'Gagal Debet (Dana Talangan)',
+  BAYAR_SENDIRI: 'Pinjaman Bayar Sendiri (Piutang Bergulir)',
+  SISA_KLIRING: 'Sisa Kliring Anggota',
+};
+
+function getFlexibleCreditBillingLabel(creditType: FlexibleCreditType): string {
+  return FLEXIBLE_CREDIT_BILLING_LABELS[creditType] ?? 'Piutang Bergulir Anggota';
 }
 
 export function generateSetoranReceiptNumber(now: Date = new Date()): string {
@@ -466,8 +510,8 @@ export async function calculateMemberCumulativeBills(
     console.warn('ensureMandatoryDepositsAndEnroll warning:', err);
   }
 
-  // 2. Fetch realtime member deposits (?realtime=1), rate tiers, active loans in parallel from D1
-  const [depositsRes, rateTiers, activePokokRate, memberLebaranRates, loansRes] = await Promise.all([
+  // 2. Fetch realtime member deposits (?realtime=1), rate tiers, active loans, and realtime flexible credits in parallel from D1
+  const [depositsRes, rateTiers, activePokokRate, memberLebaranRates, loansRes, flexibleCredits] = await Promise.all([
     apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>(
       `/api/deposits?view=all&member_id=${encodeURIComponent(memberRecord.id)}&realtime=1`,
       { method: 'GET' }
@@ -479,6 +523,16 @@ export async function calculateMemberCumulativeBills(
       `/api/loans?member_id=${encodeURIComponent(memberRecord.id)}&status=ACTIVE`,
       { method: 'GET' }
     ),
+    getRealtimeMemberFlexibleCredits(memberRecord.id).catch((err) => {
+      if (
+        err instanceof TypeError ||
+        (err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number')
+      ) {
+        throw err;
+      }
+      console.warn('getRealtimeMemberFlexibleCredits fallback:', err);
+      return [] as FlexibleCreditRecord[];
+    }),
   ]);
 
   const depositTypes = (depositsRes?.types || []).filter(
@@ -888,6 +942,32 @@ export async function calculateMemberCumulativeBills(
     }
   }
 
+  // 5C. Active Flexible Credits (Mesin 3: BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, SISA_KLIRING)
+  const todayJakartaIso = getTodayJakartaIsoDate();
+  for (const fc of flexibleCredits) {
+    if (!fc || fc.status !== 'ACTIVE' || Number(fc.remaining_balance || 0) <= 0) {
+      continue;
+    }
+    const isOverdue = isFlexibleCreditOverdue(fc, todayJakartaIso);
+    items.push({
+      id: `fc:${fc.id}`,
+      category: 'flexible_credit',
+      code: fc.credit_type,
+      name: getFlexibleCreditBillingLabel(fc.credit_type),
+      flexibleCreditId: fc.id,
+      creditType: fc.credit_type,
+      dueDate: fc.due_date,
+      isOverdue,
+      installmentCount: fc.installment_count,
+      additionCount: fc.addition_count,
+      totalDue: fc.remaining_balance,
+      arrearsAmount: isOverdue ? fc.remaining_balance : 0,
+      currentMonthAmount: isOverdue ? 0 : fc.remaining_balance,
+      unpaidMonths: [],
+      canPayPartial: true,
+    });
+  }
+
   const totalTagihan = items.reduce((s, item) => s + item.totalDue, 0);
   const totalTunggakan = items.reduce((s, item) => s + item.arrearsAmount, 0);
   const totalBulanIni = items.reduce((s, item) => s + item.currentMonthAmount, 0);
@@ -979,7 +1059,17 @@ export async function processMemberPayment(
 
   const depositBatchItems: Array<Record<string, unknown>> = [];
   const loanPaymentPayloads: Array<Record<string, unknown>> = [];
+  const flexibleCreditPaymentQueue: Array<{
+    item: MemberBillingItem;
+    flexibleCreditId: string;
+    payAmount: number;
+    ref: string;
+  }> = [];
   let loanScheduleRowIndex = 0;
+  let flexibleCreditRowIndex = 0;
+  const plannedFlexibleCreditCount = payableItems.filter(
+    (entry) => entry.item.category === 'flexible_credit'
+  ).length;
 
   const buildDepositItemCashFlowDesc = (item: MemberBillingItem): string => {
     const typeSummary = buildMemberDepositTypeSummary([
@@ -1196,6 +1286,25 @@ export async function processMemberPayment(
           remainingAfter: Math.max(0, m.remaining - alloc),
         });
       }
+      continue;
+    }
+
+    if (item.category === 'flexible_credit') {
+      const flexibleCreditId =
+        item.flexibleCreditId || (item.id.startsWith('fc:') ? item.id.slice(3) : '');
+      if (!flexibleCreditId) {
+        throw new Error(`ID piutang bergulir tidak valid untuk item ${item.name}.`);
+      }
+      flexibleCreditRowIndex += 1;
+      const fcRef =
+        plannedFlexibleCreditCount > 1 ? `${receiptNo}-FC${flexibleCreditRowIndex}` : receiptNo;
+      flexibleCreditPaymentQueue.push({
+        item,
+        flexibleCreditId,
+        payAmount,
+        ref: fcRef,
+      });
+      totalPaid += payAmount;
     }
   }
 
@@ -1217,6 +1326,40 @@ export async function processMemberPayment(
   }
   if (loanPaymentPayloads.length > 0) {
     await invalidateMasterCache('active_loans');
+  }
+
+  // 3b. Persist flexible credit installments via Mesin 3 (Angsuran ke-n + cash_flow + sync_versions)
+  for (const fcPayment of flexibleCreditPaymentQueue) {
+    const payRes = await payFlexibleCreditInstallment(fcPayment.flexibleCreditId, {
+      amount: fcPayment.payAmount,
+      transactionDate: defaultPeriodDate,
+      method: paymentMethod,
+      ref: fcPayment.ref,
+      notes: `Metode: ${paymentMethodLabel} | ${fcPayment.item.name} | Kwitansi: ${receiptNo}`,
+    });
+    const nextInstallmentNo =
+      payRes.installmentNumber > 0
+        ? payRes.installmentNumber
+        : (fcPayment.item.installmentCount ?? 0) + 1;
+    const isOverdueItem = Boolean(
+      fcPayment.item.isOverdue || fcPayment.item.arrearsAmount > 0
+    );
+    receiptLines.push({
+      id: `${fcPayment.item.id}-angsuran-${nextInstallmentNo}`,
+      category: 'flexible_credit',
+      itemName: fcPayment.item.name,
+      code: fcPayment.item.code,
+      periodLabel: `Angsuran ke-${nextInstallmentNo}`,
+      isArrears: isOverdueItem,
+      allocationTag: isOverdueItem ? 'Tunggakan' : 'Bulan Ini',
+      year: null,
+      month: null,
+      amount: fcPayment.payAmount,
+      remainingAfter:
+        typeof payRes.credit?.remaining_balance === 'number'
+          ? payRes.credit.remaining_balance
+          : Math.max(0, fcPayment.item.totalDue - fcPayment.payAmount),
+    });
   }
 
   // 4. Load official koperasi profile for receipt header
@@ -1242,4 +1385,15 @@ export async function processMemberPayment(
         ? formatPeriodLabel(selectedYear, selectedMonth, true)
         : undefined,
   };
+}
+
+/**
+ * Membatalkan angsuran ke-n piutang bergulir Mesin 3 dari modul setoran
+ * dengan mendelegasikan penuh ke `cancelFlexibleCreditInstallment`.
+ */
+export async function cancelSetoranFlexibleCreditInstallment(
+  flexibleCreditId: string,
+  payload: CancelFlexibleCreditInstallmentPayload
+): Promise<CancelFlexibleCreditInstallmentResult> {
+  return cancelFlexibleCreditInstallment(flexibleCreditId, payload);
 }
