@@ -192,6 +192,15 @@ function makeStandardLoanTypes(): LoanTypeRow[] {
       default_markup_percent: 0,
       is_active: 1,
     },
+    {
+      id: 'lt-bssipa',
+      code: 'BSSIPA',
+      name: 'Bayar Sendiri (Berjadwal/Markup)',
+      max_duration_months: 100,
+      financing_scheme: 'GOODS_MARKUP',
+      default_markup_percent: 0,
+      is_active: 1,
+    },
   ];
 }
 
@@ -312,6 +321,7 @@ function createStatefulEngine1Db(seed?: {
   const storeCreditPlans: Array<Record<string, unknown>> = [];
   const storeCreditSchedules: Array<Record<string, unknown>> = [];
   const storeCreditPayments: Array<Record<string, unknown>> = [];
+  const flexibleCredits: Array<Record<string, unknown>> = [];
   const syncVersions = new Map<string, number>();
 
   const executedSql: RecordedStatement[] = [];
@@ -499,6 +509,21 @@ function createStatefulEngine1Db(seed?: {
     }
     if (norm.includes('FROM store_credit_installment_plans')) {
       return null;
+    }
+    if (
+      norm.includes('FROM flexible_credits fc') &&
+      norm.includes("WHERE fc.member_id = ? AND fc.credit_type = ? AND fc.status = 'ACTIVE'")
+    ) {
+      const memberId = String(bindings[0] ?? '');
+      const creditType = String(bindings[1] ?? '').toUpperCase();
+      return (
+        flexibleCredits.find(
+          (fc) =>
+            fc.member_id === memberId &&
+            String(fc.credit_type || '').toUpperCase() === creditType &&
+            fc.status === 'ACTIVE'
+        ) ?? null
+      );
     }
     if (norm.includes('COALESCE(SUM(paid_credit), 0) AS total_credit FROM sales')) {
       const memberId = String(bindings[0] ?? '');
@@ -722,6 +747,15 @@ function createStatefulEngine1Db(seed?: {
     }
     if (norm.includes('FROM store_credit_payments') && !norm.includes('WHERE')) {
       return { results: [...storeCreditPayments], success: true };
+    }
+    if (norm.includes('FROM flexible_credits') && !norm.includes('WHERE')) {
+      return { results: [...flexibleCredits], success: true };
+    }
+    if (norm.includes('FROM failed_debits') && !norm.includes('WHERE')) {
+      return { results: [], success: true };
+    }
+    if (norm.includes('FROM failed_debit_transactions') && !norm.includes('WHERE')) {
+      return { results: [], success: true };
     }
 
     // POS checkout products IN (...)
@@ -1075,6 +1109,30 @@ function createStatefulEngine1Db(seed?: {
       storeCreditSchedules.push({ id: bindings[0], plan_id: bindings[1] });
       return { success: true, meta: { changes: 1 } };
     }
+    if (norm.startsWith('INSERT INTO flexible_credits')) {
+      flexibleCredits.push({
+        id: String(bindings[0]),
+        member_id: String(bindings[1]),
+        credit_type: String(bindings[2]),
+        opened_date: String(bindings[3]),
+        last_addition_date: String(bindings[4]),
+        due_date: String(bindings[5]),
+        total_principal_accumulated: Number(bindings[6]),
+        total_paid: Number(bindings[7]),
+        remaining_balance: Number(bindings[8]),
+        addition_count: Number(bindings[9]),
+        installment_count: Number(bindings[10]),
+        status: String(bindings[11]),
+        closed_at: bindings[12] === null ? null : String(bindings[12]),
+        additions_json: String(bindings[13]),
+        installments_json: String(bindings[14]),
+        monthly_summary_json: String(bindings[15]),
+        yearly_summary_json: String(bindings[16]),
+        created_at: String(bindings[17]),
+        updated_at: String(bindings[18]),
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
 
     // 10. sync_versions
     if (norm.startsWith('INSERT INTO sync_versions')) {
@@ -1127,6 +1185,7 @@ function createStatefulEngine1Db(seed?: {
       sales,
       storeCreditPlans,
       storeCreditSchedules,
+      flexibleCredits,
       syncVersions,
     },
     executedSql,
@@ -1352,7 +1411,7 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     assertCleanEngine1Invariants(db, bodies);
   });
 
-  it('allows parallel loans across different loan_type_code (REGULER + PEMBIAYAAN_BARANG + BAYAR_SENDIRI) and blocks duplicate same-type with 409', async () => {
+  it('rejects BAYAR_SENDIRI toward /api/flexible-credits (400), allows parallel loans across different loan_type_code (REGULER + PEMBIAYAAN_BARANG + BSSIPA), and blocks duplicate same-type with 409', async () => {
     const db = createStatefulEngine1Db({
       members: [makeMember('mem-par', '90010002', 'Budi Santoso')],
       loans: [
@@ -1433,8 +1492,8 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     expect(barangApprove.status).toBe(200);
     bodies.push(await barangApprove.json());
 
-    // BAYAR_SENDIRI -> also allowed & repays cleanly
-    const bsCreate = await loansCreatePost(
+    // BAYAR_SENDIRI -> ditolak 400 di Mesin 1 dan diarahkan ke /api/flexible-credits (Mesin 3)
+    const bsRejected = await loansCreatePost(
       makeContext('https://example.com/api/loans', 'POST', db, {
         member_id: 'mem-par',
         loan_type_code: 'BAYAR_SENDIRI',
@@ -1443,43 +1502,69 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
         transaction_date: '2026-02-12',
       })
     );
-    expect(bsCreate.status).toBe(201);
-    const bsBody = (await bsCreate.json()) as { loan: { id: string; loan_type_code: string } };
-    bodies.push(bsBody);
-    expect(bsBody.loan.loan_type_code).toBe('BAYAR_SENDIRI');
+    expect(bsRejected.status).toBe(400);
+    const bsRejectedBody = (await bsRejected.json()) as {
+      code: string;
+      redirect_endpoint: string;
+    };
+    bodies.push(bsRejectedBody);
+    expect(bsRejectedBody.code).toBe('USE_FLEXIBLE_CREDITS_ENGINE');
+    expect(bsRejectedBody.redirect_endpoint).toBe('/api/flexible-credits');
 
-    const bsApprove = await loanApprovePost(
+    // BSSIPA (Bayar Sendiri Berjadwal/Markup) tetap berjalan penuh paralel di Mesin 1!
+    const bssipaCreate = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'mem-par',
+        loan_type_code: 'BSSIPA',
+        item_description: 'Paket Barang Bayar Sendiri',
+        cost_price: 3_000_000,
+        markup_amount: 0,
+        tenor: 3,
+        transaction_date: '2026-02-12',
+      })
+    );
+    expect(bssipaCreate.status).toBe(201);
+    const bssipaBody = (await bssipaCreate.json()) as {
+      loan: { id: string; loan_type_code: string };
+    };
+    bodies.push(bssipaBody);
+    expect(bssipaBody.loan.loan_type_code).toBe('BSSIPA');
+
+    const bssipaApprove = await loanApprovePost(
       makeContext(
-        `https://example.com/api/loans/${bsBody.loan.id}/approve`,
+        `https://example.com/api/loans/${bssipaBody.loan.id}/approve`,
         'POST',
         db,
         { disbursed_date: '2026-02-12', first_due_period: '2026-03' },
-        { id: bsBody.loan.id }
+        { id: bssipaBody.loan.id }
       )
     );
-    expect(bsApprove.status).toBe(200);
-    bodies.push(await bsApprove.json());
+    expect(bssipaApprove.status).toBe(200);
+    bodies.push(await bssipaApprove.json());
 
     const activeParallelLoans = db.state.loans.filter((l) => l.status === 'active');
     expect(activeParallelLoans.map((l) => l.loan_type_code).sort()).toEqual([
-      'BAYAR_SENDIRI',
+      'BSSIPA',
       'PEMBIAYAAN_BARANG',
       'REGULER',
     ]);
 
-    const bsPay = await repaymentsPost(
+    const bssipaPay = await repaymentsPost(
       makeContext('https://example.com/api/loans/repayments', 'POST', db, {
         action: 'pay',
-        loan_id: bsBody.loan.id,
+        loan_id: bssipaBody.loan.id,
         effective_date: '2026-03-10',
         payment_method: 'Transfer Mandiri',
       })
     );
-    expect(bsPay.status).toBe(200);
-    const bsPayBody = (await bsPay.json()) as { remainingPrincipal: number; totalPaid: number };
-    bodies.push(bsPayBody);
-    expect(bsPayBody.totalPaid).toBe(1_000_000);
-    expect(bsPayBody.remainingPrincipal).toBe(2_000_000);
+    expect(bssipaPay.status).toBe(200);
+    const bssipaPayBody = (await bssipaPay.json()) as {
+      remainingPrincipal: number;
+      totalPaid: number;
+    };
+    bodies.push(bssipaPayBody);
+    expect(bssipaPayBody.totalPaid).toBe(1_000_000);
+    expect(bssipaPayBody.remainingPrincipal).toBe(2_000_000);
 
     assertCleanEngine1Invariants(db, bodies);
   });
@@ -2137,13 +2222,15 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     expect(scBody.simpananRutin).toBe(200_000);
     expect(scBody.remainingCreditLimit).toBe(500_000);
 
-    // 3. POS checkout enforces Engine 1 credit limit (600k rejected 400; 400k approved 201)
+    // 3. POS checkout enforces Engine 1 credit limit (600k rejected 400; 400k approved 201 -> Mesin 3 BON_TOKO)
+    const creditDueDate = `${Number(todayIso.slice(0, 4)) + 1}-01-15`;
     const posOverRes = await posCheckoutPost(
       makeContext('https://example.com/api/pos/checkout', 'POST', db, {
         member_id: 'mem-sec',
         transaction_date: todayIso,
         items: [{ product_id: 'prod-1', product_name: 'Minyak Goreng 2L', qty: 15, price: 40_000 }],
         paid_credit: 600_000,
+        credit_due_date: creditDueDate,
       })
     );
     expect(posOverRes.status).toBe(400);
@@ -2155,10 +2242,21 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
         transaction_date: todayIso,
         items: [{ product_id: 'prod-1', product_name: 'Minyak Goreng 2L', qty: 10, price: 40_000 }],
         paid_credit: 400_000,
+        credit_due_date: creditDueDate,
       })
     );
     expect(posOkRes.status).toBe(201);
-    bodies.push(await posOkRes.json());
+    const posOkBody = (await posOkRes.json()) as {
+      flexible_credit?: { credit_type: string; remaining_balance: number; due_date: string };
+    };
+    bodies.push(posOkBody);
+    expect(posOkBody.flexible_credit).toMatchObject({
+      credit_type: 'BON_TOKO',
+      remaining_balance: 400_000,
+      due_date: creditDueDate,
+    });
+    expect(db.state.flexibleCredits).toHaveLength(1);
+    expect(db.state.storeCreditPlans).toHaveLength(0);
 
     // Assert zero queries to loan_schedules / loan_repayments before running audit-orphan/scan.ts
     assertCleanEngine1Invariants(db, bodies);

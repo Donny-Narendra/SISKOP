@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as auditLib from '../../lib/audit';
-import type { FiscalMonthlySummaryRow } from '../../lib/fiscalMonthlySummary';
+import type {
+  FiscalMonthlySummaryRow,
+  FlexibleCreditSummaryQueryRow,
+} from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction, AuthUser, UserRole } from '../../lib/types';
 import { onRequestGet } from './financial';
 import { onRequestPost } from './financial/recalculate';
@@ -165,6 +168,7 @@ interface MockFinancialDataset {
     remaining_balance: number;
     eff_date: string;
   }>;
+  flexibleCredits: FlexibleCreditSummaryQueryRow[];
   fiscalYearClosings: Array<Record<string, unknown>>;
 }
 
@@ -185,6 +189,7 @@ function createEmptyDataset(): MockFinancialDataset {
     purchases: [],
     failedDebitTransactions: [],
     failedDebits: [],
+    flexibleCredits: [],
     fiscalYearClosings: [],
   };
 }
@@ -365,6 +370,10 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
     if (sql.includes('FROM failed_debits')) {
       const end = String(bindings[0]);
       return data.failedDebits.filter((fd) => fd.eff_date <= end);
+    }
+
+    if (sql.includes('FROM flexible_credits')) {
+      return data.flexibleCredits;
     }
 
     return [];
@@ -852,6 +861,151 @@ describe('functions/api/reports/financial', () => {
       )
     );
     expect(badMonthRes.status).toBe(400);
+  });
+
+  it('menghitung saldo flexible_credits (BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, SISA_KLIRING) as-of endDate tanpa double-counting tabel legacy', async () => {
+    const { db } = createMockDb({
+      sales: [
+        {
+          id: 'sale-bon-flex',
+          sale_number: 'POS2603-0001',
+          member_id: 'mem-1',
+          subtotal: 800_000,
+          discount: 0,
+          total_amount: 800_000,
+          paid_cash: 0,
+          paid_deposit: 0,
+          paid_credit: 800_000,
+          payment_scheme: 'store_credit',
+          sale_status: 'completed',
+          transaction_date: '2026-03-05',
+          created_at: '2026-03-05T03:00:00.000Z',
+        },
+      ],
+      flexibleCredits: [
+        {
+          id: 'fc-bon-native-1',
+          member_id: 'mem-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-03-05',
+          closed_at: null,
+          total_principal_accumulated: 800_000,
+          total_paid: 300_000,
+          remaining_balance: 500_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-03-05', period: '2026-03', amount: 800_000, due_date: '2026-04-05', ref: 'sale-bon-flex' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-18', period: '2026-03', amount: 300_000, balance_after: 500_000, ref: 'ANG-BON-01' },
+          ]),
+        },
+        {
+          id: 'fc-fd-leg-1',
+          member_id: 'mem-2',
+          credit_type: 'DANA_TALANGAN',
+          opened_date: '2026-03-08',
+          closed_at: null,
+          total_principal_accumulated: 400_000,
+          total_paid: 150_000,
+          remaining_balance: 250_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-03-08', period: '2026-03', amount: 400_000, due_date: '2026-03-31', ref: 'TAL-01' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-19', period: '2026-03', amount: 150_000, balance_after: 250_000, ref: 'ANG-TAL-01' },
+          ]),
+        },
+        {
+          id: 'fc-bs-1',
+          member_id: 'mem-3',
+          credit_type: 'BAYAR_SENDIRI',
+          opened_date: '2026-03-10',
+          closed_at: null,
+          total_principal_accumulated: 600_000,
+          total_paid: 100_000,
+          remaining_balance: 500_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-03-10', period: '2026-03', amount: 600_000, due_date: '2026-04-30', ref: 'BS-01' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-22', period: '2026-03', amount: 100_000, balance_after: 500_000, ref: 'ANG-BS-01' },
+          ]),
+        },
+        {
+          id: 'fc-sk-1',
+          member_id: 'mem-4',
+          credit_type: 'SISA_KLIRING',
+          opened_date: '2026-03-02',
+          closed_at: null,
+          total_principal_accumulated: 200_000,
+          total_paid: 50_000,
+          remaining_balance: 150_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-03-02', period: '2026-03', amount: 200_000, due_date: '2026-12-31', ref: 'SK-01' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-25', period: '2026-03', amount: 50_000, balance_after: 150_000, ref: 'ANG-SK-01' },
+          ]),
+        },
+      ],
+      failedDebits: [
+        {
+          id: 'leg-1',
+          total_principal: 400_000,
+          total_paid: 150_000,
+          remaining_balance: 250_000,
+          eff_date: '2026-03-08',
+        },
+      ],
+    });
+
+    const req = new Request('https://siskop.test/api/reports/financial?mode=month&year=2026&month=3');
+    const res = await onRequestGet(makeContext(req, db, makeUser('admin')));
+    expect(res.status).toBe(200);
+
+    const payload = (await res.json()) as {
+      storeCreditSummary: {
+        totalOutstandingReceivable: number;
+        activeDebtorsCount: number;
+        totalCreditSales: number;
+        totalRepaid: number;
+      };
+      totalFailedDebitReceivable: number;
+      flexibleCreditSummary: {
+        bonTokoReceivable: number;
+        danaTalanganReceivable: number;
+        bayarSendiriReceivable: number;
+        sisaKliringReceivable: number;
+        totalFlexibleReceivable: number;
+      };
+      balanceSheet: {
+        isBalanced: boolean;
+        totalStoreCreditReceivable: number;
+        totalFailedDebitReceivable: number;
+      };
+    };
+
+    expect(payload.storeCreditSummary).toEqual({
+      totalOutstandingReceivable: 500_000,
+      activeDebtorsCount: 1,
+      totalCreditSales: 800_000,
+      totalRepaid: 300_000,
+    });
+    expect(payload.totalFailedDebitReceivable).toBe(250_000);
+    expect(payload.flexibleCreditSummary).toEqual({
+      bonTokoReceivable: 500_000,
+      danaTalanganReceivable: 250_000,
+      bayarSendiriReceivable: 500_000,
+      sisaKliringReceivable: 150_000,
+      totalFlexibleReceivable: 1_400_000,
+    });
+    expect(payload.balanceSheet.isBalanced).toBe(true);
+    expect(payload.balanceSheet.totalStoreCreditReceivable).toBe(500_000);
+    expect(payload.balanceSheet.totalFailedDebitReceivable).toBe(250_000);
   });
 });
 

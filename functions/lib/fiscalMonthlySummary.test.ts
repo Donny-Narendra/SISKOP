@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  analyzeFlexibleCreditsForPeriod,
   buildMarkAllFiscalMonthsDirtyStmt,
   buildMarkFiscalMonthDirtyStmt,
   ensureFiscalSummariesFresh,
@@ -9,6 +10,7 @@ import {
   pickEarliestDate,
   recalculateFiscalSummariesFrom,
   type FiscalMonthlySummaryRow,
+  type FlexibleCreditSummaryQueryRow,
 } from './fiscalMonthlySummary';
 
 interface RecordedQuery {
@@ -127,6 +129,7 @@ interface MockDataset {
     eff_date: string;
     created_at: string;
   }>;
+  flexibleCredits: FlexibleCreditSummaryQueryRow[];
 }
 
 function createEmptyDataset(): MockDataset {
@@ -143,6 +146,7 @@ function createEmptyDataset(): MockDataset {
     memberDeposits: [],
     storeCreditPayments: [],
     purchases: [],
+    flexibleCredits: [],
   };
 }
 
@@ -290,6 +294,10 @@ function createMockDb(
       return data.purchases.filter(
         (p) => p.payment_status.toLowerCase() !== 'paid' && p.eff_date <= end
       );
+    }
+
+    if (sql.includes('FROM flexible_credits')) {
+      return data.flexibleCredits;
     }
 
     return [];
@@ -840,6 +848,79 @@ describe('functions/lib/fiscalMonthlySummary', () => {
       expect(rows[0].cash_in).toBe(2_500_000);
       expect(rows[0].cash_out).toBe(0);
       expect(rows[0].closing_cash).toBe(102_500_000);
+    });
+
+    it('menghitung closing_bon_receivable lintas bulan dari flexible_credits tanpa double-counting sales/store_credit_payments', async () => {
+      const fcRows: FlexibleCreditSummaryQueryRow[] = [
+        {
+          id: 'fc-bon-m2-1',
+          member_id: 'mem-fc-1',
+          credit_type: 'BON_TOKO',
+          opened_date: '2026-02-10',
+          closed_at: null,
+          total_principal_accumulated: 1_100_000,
+          total_paid: 400_000,
+          remaining_balance: 700_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-02-10', period: '2026-02', amount: 800_000, due_date: '2026-03-10', ref: 'sale-fc-m2' },
+            { seq: 2, date: '2026-03-05', period: '2026-03', amount: 300_000, due_date: '2026-04-05', ref: 'sale-fc-m3' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-20', period: '2026-03', amount: 400_000, balance_after: 700_000, ref: 'ANG-BON-M3' },
+          ]),
+        },
+        {
+          id: 'fc-bs-m2-1',
+          member_id: 'mem-fc-2',
+          credit_type: 'BAYAR_SENDIRI',
+          opened_date: '2026-02-12',
+          closed_at: null,
+          total_principal_accumulated: 1_000_000,
+          total_paid: 250_000,
+          remaining_balance: 750_000,
+          status: 'ACTIVE',
+          additions_json: JSON.stringify([
+            { seq: 1, date: '2026-02-12', period: '2026-02', amount: 1_000_000, due_date: '2026-04-12', ref: 'BS-01' },
+          ]),
+          installments_json: JSON.stringify([
+            { installment_number: 1, date: '2026-03-12', period: '2026-03', amount: 250_000, balance_after: 750_000, ref: 'ANG-BS-01' },
+          ]),
+        },
+      ];
+
+      const { db } = createMockDb({
+        fiscalMonthlySummaries: [
+          makeSummaryRow(2026, 1, { closing_cash: 10_000_000, needs_recalc: 0 }),
+        ],
+        sales: [
+          {
+            id: 'sale-fc-m2',
+            sale_number: 'POS-FC-M2',
+            member_id: 'mem-fc-1',
+            total_amount: 800_000,
+            paid_cash: 0,
+            paid_credit: 800_000,
+            sale_status: 'completed',
+            transaction_date: '2026-02-10',
+            created_at: '2026-02-10T03:00:00.000Z',
+          },
+        ],
+        flexibleCredits: fcRows,
+      });
+
+      const rows = await recalculateFiscalSummariesFrom(db, 2026, 2, 3);
+      expect(rows).toHaveLength(2);
+      // Bulan 2 (per 2026-02-28): baru penambahan 800k
+      expect(rows[0].period_month).toBe(2);
+      expect(rows[0].closing_bon_receivable).toBe(800_000);
+      // Bulan 3 (per 2026-03-31): 800k + 300k - 400k = 700k (tidak terdobel dengan sales.paid_credit)
+      expect(rows[1].period_month).toBe(3);
+      expect(rows[1].closing_bon_receivable).toBe(700_000);
+
+      const m3Analysis = analyzeFlexibleCreditsForPeriod(fcRows, '2026-03-31', '2026-03-01');
+      expect(m3Analysis.byType.BON_TOKO.totalRemainingAsOf).toBe(700_000);
+      expect(m3Analysis.byType.BAYAR_SENDIRI.totalRemainingAsOf).toBe(750_000);
     });
   });
 });
