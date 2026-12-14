@@ -28,6 +28,8 @@ import LaporanKeuangan, {
   computeMemberSavingsLiabilityAsOf,
   computeInventoryAssetSummary,
   computeCompactBalanceSummary,
+  extractReportThreeEngineBalanceFields,
+  buildBalancedNeracaSummary,
   resolveCounterpartAccount,
   getJournalCounterpartInfo,
   getFiscalMonthDateRange,
@@ -5689,5 +5691,160 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
     );
 
     expect(htmlCustomRange).toContain('<option value="" selected="">Pilih Bulan...</option>');
+  });
+
+  it('extracts 3-engine balance fields (shuAccruedPayable & sisaKliringReceivable), reconciles Aktiva = Passiva, and renders Neraca UI/export rows without double-counting SISA_KLIRING', () => {
+    const extracted = extractReportThreeEngineBalanceFields({
+      unpaidSupplierDebt: 250000,
+      flexibleCreditSummary: {
+        bonTokoReceivable: 100000,
+        danaTalanganReceivable: 0,
+        bayarSendiriReceivable: 0,
+        sisaKliringReceivable: 1500000,
+        totalFlexibleReceivable: 1600000,
+      },
+      balanceSheet: {
+        netCashBalance: 10000000,
+        totalLoanReceivable: 10000000,
+        totalStoreCreditReceivable: 100000,
+        totalInventoryAssetValue: 2000000,
+        totalCurrentAssets: 22100000,
+        totalMemberSavings: 15000000,
+        unpaidSupplierDebt: 250000,
+        shuAccruedPayable: 450000,
+        totalLiabilities: 15700000,
+        currentPeriodNetShu: 300000,
+        initialCapitalAndReserves: 6100000,
+        totalEquity: 6400000,
+        totalPassiva: 22100000,
+        isBalanced: true,
+        netAssetVsSavingsDiff: 7100000,
+      },
+    });
+    expect(extracted).toEqual({
+      unpaidSupplierDebt: 250000,
+      shuAccruedPayable: 450000,
+      sisaKliringReceivable: 1500000,
+    });
+    expect(extractReportThreeEngineBalanceFields({})).toEqual({
+      unpaidSupplierDebt: 0,
+      shuAccruedPayable: 0,
+      sisaKliringReceivable: 0,
+    });
+
+    const summary = computeCompactBalanceSummary({
+      netCashBalance: 10000000,
+      totalLoanReceivable: 10000000,
+      totalStoreCreditReceivable: 100000,
+      totalInventoryAssetValue: 2000000,
+      totalMemberSavings: 15000000,
+      unpaidSupplierDebt: 250000,
+      shuAccruedPayable: 450000,
+      currentPeriodNetShu: 300000,
+    });
+    expect(summary.shuAccruedPayable).toBe(450000);
+    expect(summary.totalLiabilities).toBe(15700000);
+    expect(summary.initialCapitalAndReserves).toBe(6100000);
+    expect(summary.totalEquity).toBe(6400000);
+    expect(summary.totalCurrentAssets).toBe(22100000);
+    expect(summary.totalPassiva).toBe(22100000);
+    expect(summary.isBalanced).toBe(true);
+
+    const balancedNeraca = buildBalancedNeracaSummary(summary, 12);
+    expect(balancedNeraca.shuAccruedPayable).toBe(450000);
+    expect(balancedNeraca.totalLiabilities).toBe(15700000);
+    expect(balancedNeraca.totalAktiva).toBe(balancedNeraca.totalPassiva);
+    expect(balancedNeraca.isBalanced).toBe(true);
+
+    const sheetRows = buildCashFlowExportSheetRows({
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      transactions: [],
+      inflowTotal: 10000000,
+      outflowTotal: 0,
+      netCashflow: 10000000,
+      balanceSummary: summary,
+    });
+    expect(sheetRows).toContainEqual(['A. Kewajiban / Hutang', 15700000]);
+    expect(sheetRows).toContainEqual(['  - Titipan SHU Belum Diambil', 450000]);
+    expect(sheetRows).toContainEqual(['TOTAL PASSIVA', 22100000]);
+
+    const htmlWithThreeEngine = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-12-01"
+          initialEndDate="2026-12-31"
+          initialCashFlowData={{
+            openingBalance: 0,
+            inflowTotal: 10000000,
+            outflowTotal: 0,
+            netCashflow: 10000000,
+            closingBalance: 10000000,
+            transactions: [],
+          }}
+          initialLoanReceivableSummary={{
+            totalLoanReceivable: 10000000,
+            activeBorrowersCount: 4,
+            activeLoanCount: 4,
+          }}
+          initialStoreCreditSummary={{
+            totalOutstandingReceivable: 100000,
+            activeDebtorsCount: 1,
+            totalCreditSales: 100000,
+            totalRepaid: 0,
+          }}
+          initialInventoryAssetSummary={{
+            totalInventoryAssetValue: 2000000,
+            activeSkuCount: 12,
+            totalStockUnits: 40,
+          }}
+          initialMemberSavingsSummary={{
+            totalMemberSavings: 15000000,
+            totalDepositsIn: 15000000,
+            totalWithdrawalsOut: 0,
+          }}
+          initialUnpaidSupplierDebt={250000}
+          initialShuAccruedPayable={450000}
+          initialSisaKliringReceivable={1500000}
+          initialShuData={{
+            grossSales: 0,
+            cogs: 0,
+            grossProfit: 0,
+            goodsFinancingMargin: 300000,
+            opex: 0,
+            estimatedShu: 300000,
+            marginPercentage: 0,
+            marginPerKategori: [],
+            shuReferenceRows: [],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(htmlWithThreeEngine).toContain('BALANCE • Aktiva = Passiva');
+    expect(htmlWithThreeEngine).toContain('data-testid="balance-sisa-kliring-subtitle"');
+    expect(htmlWithThreeEngine).toContain('Termasuk Sisa Kliring Eks-Anggota: Rp 1.500.000');
+    expect(htmlWithThreeEngine).toContain('Rp 10.000.000');
+    expect(htmlWithThreeEngine).not.toContain('Rp 11.500.000');
+    expect(htmlWithThreeEngine).toContain('Titipan SHU Belum Diambil (Eks-Anggota / RAT)');
+    expect(htmlWithThreeEngine).toContain('data-testid="balance-shu-accrued-payable"');
+    expect(htmlWithThreeEngine).toContain('Rp 450.000');
+    expect(htmlWithThreeEngine).toContain('Rp 15.700.000');
+    expect(htmlWithThreeEngine).toContain('Rp 22.100.000');
+
+    const htmlZero = renderToStaticMarkup(
+      <MemoryRouter>
+        <LaporanKeuangan
+          initialActiveTab="cashflow"
+          initialStartDate="2026-12-01"
+          initialEndDate="2026-12-31"
+          initialShuAccruedPayable={0}
+          initialSisaKliringReceivable={0}
+        />
+      </MemoryRouter>
+    );
+    expect(htmlZero).not.toContain('data-testid="balance-sisa-kliring-subtitle"');
+    expect(htmlZero).not.toContain('data-testid="balance-shu-accrued-payable"');
   });
 });

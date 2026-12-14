@@ -127,6 +127,7 @@ export interface CompactBalanceSheetSummary {
   totalCurrentAssets: number;
   totalMemberSavings: number;
   unpaidSupplierDebt: number;
+  shuAccruedPayable?: number;
   totalLiabilities: number;
   currentPeriodNetShu: number;
   initialCapitalAndReserves: number;
@@ -812,7 +813,11 @@ export function buildCashFlowExportSheetRows(params: {
       0,
       Math.round(Number(params.balanceSummary.unpaidSupplierDebt) || 0)
     );
-    const totalLiabilities = totalMemberSavings + unpaidSupplierDebt;
+    const shuAccruedPayable = Math.max(
+      0,
+      Math.round(Number(params.balanceSummary.shuAccruedPayable) || 0)
+    );
+    const totalLiabilities = totalMemberSavings + unpaidSupplierDebt + shuAccruedPayable;
     const currentPeriodNetShu = Math.round(
       Number(params.balanceSummary.currentPeriodNetShu) || 0
     );
@@ -838,6 +843,9 @@ export function buildCashFlowExportSheetRows(params: {
     rows.push(['A. Kewajiban / Hutang', totalLiabilities]);
     rows.push(['  - Kewajiban Simpanan Anggota', totalMemberSavings]);
     rows.push(['  - Hutang Dagang Supplier', unpaidSupplierDebt]);
+    if (shuAccruedPayable > 0) {
+      rows.push(['  - Titipan SHU Belum Diambil', shuAccruedPayable]);
+    }
     rows.push(['B. Modal & Ekuitas Koperasi', totalEquity]);
     rows.push(['  - Modal Awal & Cadangan Koperasi (Cut-Off)', initialCapitalAndReserves]);
     rows.push(['  - SHU Tahun Berjalan', currentPeriodNetShu]);
@@ -885,11 +893,20 @@ export interface FinancialReportApiResponse {
   memberSavingsSummary: MemberSavingsLiabilitySummary;
   inventoryAssetSummary: InventoryAssetSummary;
   storeCreditSummary: OutstandingStoreCreditSummary;
+  flexibleCreditSummary?: {
+    bonTokoReceivable: number;
+    danaTalanganReceivable: number;
+    bayarSendiriReceivable: number;
+    sisaKliringReceivable: number;
+    totalFlexibleReceivable: number;
+  };
   unpaidSupplierDebt: number;
+  shuAccruedPayable?: number;
   totalFailedDebitReceivable: number;
   balanceSheet: CompactBalanceSheetSummary & {
     totalFailedDebitReceivable?: number;
     totalAssets?: number;
+    shuAccruedPayable?: number;
   };
   closedFiscalYear: FiscalYearClosingRecord | null;
 }
@@ -1332,6 +1349,7 @@ export function computeCompactBalanceSummary(params: {
   totalInventoryAssetValue?: number;
   totalMemberSavings: number;
   unpaidSupplierDebt?: number;
+  shuAccruedPayable?: number;
   currentPeriodNetShu?: number;
 }): CompactBalanceSheetSummary {
   const netCashBalance = Math.round(Number(params.netCashBalance) || 0);
@@ -1348,7 +1366,8 @@ export function computeCompactBalanceSummary(params: {
     totalInventoryAssetValue;
   const totalMemberSavings = Math.max(0, Math.round(Number(params.totalMemberSavings) || 0));
   const unpaidSupplierDebt = Math.max(0, Math.round(Number(params.unpaidSupplierDebt) || 0));
-  const totalLiabilities = totalMemberSavings + unpaidSupplierDebt;
+  const shuAccruedPayable = Math.max(0, Math.round(Number(params.shuAccruedPayable) || 0));
+  const totalLiabilities = totalMemberSavings + unpaidSupplierDebt + shuAccruedPayable;
   const currentPeriodNetShu = Math.round(Number(params.currentPeriodNetShu) || 0);
   const initialCapitalAndReserves =
     totalCurrentAssets - totalLiabilities - currentPeriodNetShu;
@@ -1365,6 +1384,7 @@ export function computeCompactBalanceSummary(params: {
     totalCurrentAssets,
     totalMemberSavings,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     totalLiabilities,
     currentPeriodNetShu,
     initialCapitalAndReserves,
@@ -1372,6 +1392,59 @@ export function computeCompactBalanceSummary(params: {
     totalPassiva,
     isBalanced,
     netAssetVsSavingsDiff,
+  };
+}
+
+export function extractReportThreeEngineBalanceFields(
+  report: Partial<FinancialReportApiResponse>
+): {
+  unpaidSupplierDebt: number;
+  shuAccruedPayable: number;
+  sisaKliringReceivable: number;
+} {
+  return {
+    unpaidSupplierDebt: Math.max(
+      0,
+      Math.round(
+        Number(report.unpaidSupplierDebt ?? report.balanceSheet?.unpaidSupplierDebt ?? 0) || 0
+      )
+    ),
+    shuAccruedPayable: Math.max(
+      0,
+      Math.round(
+        Number(report.balanceSheet?.shuAccruedPayable ?? report.shuAccruedPayable ?? 0) || 0
+      )
+    ),
+    sisaKliringReceivable: Math.max(
+      0,
+      Math.round(Number(report.flexibleCreditSummary?.sisaKliringReceivable ?? 0) || 0)
+    ),
+  };
+}
+
+export function buildBalancedNeracaSummary(
+  compactBalanceSummary: CompactBalanceSheetSummary,
+  stockedProductCount: number
+): BalancedNeracaSummary & { shuAccruedPayable: number } {
+  return {
+    netCashBalance: compactBalanceSummary.netCashBalance,
+    totalLoanReceivable: compactBalanceSummary.totalLoanReceivable,
+    totalStoreCreditReceivable: compactBalanceSummary.totalStoreCreditReceivable,
+    totalInventoryValue: compactBalanceSummary.totalInventoryAssetValue,
+    stockedProductCount,
+    totalAktiva: compactBalanceSummary.totalCurrentAssets,
+    totalMemberSavings: compactBalanceSummary.totalMemberSavings,
+    unpaidSupplierDebt: compactBalanceSummary.unpaidSupplierDebt,
+    shuAccruedPayable: Math.max(
+      0,
+      Math.round(Number(compactBalanceSummary.shuAccruedPayable) || 0)
+    ),
+    totalLiabilities: compactBalanceSummary.totalLiabilities,
+    initialCapitalAndReserves: compactBalanceSummary.initialCapitalAndReserves,
+    currentPeriodNetShu: compactBalanceSummary.currentPeriodNetShu,
+    totalEquity: compactBalanceSummary.totalEquity,
+    totalPassiva: compactBalanceSummary.totalPassiva,
+    isBalanced: compactBalanceSummary.isBalanced,
   };
 }
 
@@ -1535,6 +1608,8 @@ export interface LaporanKeuanganProps {
   initialMemberSavingsSummary?: MemberSavingsLiabilitySummary | null;
   initialInventoryAssetSummary?: InventoryAssetSummary | null;
   initialUnpaidSupplierDebt?: number;
+  initialShuAccruedPayable?: number;
+  initialSisaKliringReceivable?: number;
   initialActiveTab?: 'cashflow' | 'shu';
   initialCashFlowData?: CashFlowData | null;
   initialCashFlowSearchQuery?: string;
@@ -1570,6 +1645,8 @@ function LaporanKeuanganContent({
   initialMemberSavingsSummary = null,
   initialInventoryAssetSummary = null,
   initialUnpaidSupplierDebt = 0,
+  initialShuAccruedPayable = 0,
+  initialSisaKliringReceivable = 0,
   initialActiveTab = 'cashflow',
   initialCashFlowData = null,
   initialCashFlowSearchQuery = '',
@@ -1650,6 +1727,10 @@ function LaporanKeuanganContent({
       }
     );
   const [unpaidSupplierDebt, setUnpaidSupplierDebt] = useState<number>(initialUnpaidSupplierDebt);
+  const [shuAccruedPayable, setShuAccruedPayable] = useState<number>(initialShuAccruedPayable);
+  const [sisaKliringReceivable, setSisaKliringReceivable] = useState<number>(
+    initialSisaKliringReceivable
+  );
   const [cashFlowSearchQuery, setCashFlowSearchQuery] = useState<string>(
     (urlTab === 'cashflow' || (!urlTab && initialSearchValue)) && initialSearchValue
       ? initialSearchValue
@@ -1807,7 +1888,7 @@ function LaporanKeuanganContent({
       setShuData(report.shu);
       setStoreCreditSummary(
         report.storeCreditSummary ?? {
-          totalOutstandingReceivable: 0,
+          totalOutstandingReceivable: report.balanceSheet?.totalStoreCreditReceivable ?? 0,
           activeDebtorsCount: 0,
           totalCreditSales: 0,
           totalRepaid: 0,
@@ -1815,28 +1896,29 @@ function LaporanKeuanganContent({
       );
       setLoanReceivableSummary(
         report.loanReceivableSummary ?? {
-          totalLoanReceivable: 0,
+          totalLoanReceivable: report.balanceSheet?.totalLoanReceivable ?? 0,
           activeBorrowersCount: 0,
           activeLoanCount: 0,
         }
       );
       setMemberSavingsSummary(
         report.memberSavingsSummary ?? {
-          totalMemberSavings: 0,
+          totalMemberSavings: report.balanceSheet?.totalMemberSavings ?? 0,
           totalDepositsIn: 0,
           totalWithdrawalsOut: 0,
         }
       );
       setInventoryAssetSummary(
         report.inventoryAssetSummary ?? {
-          totalInventoryAssetValue: 0,
+          totalInventoryAssetValue: report.balanceSheet?.totalInventoryAssetValue ?? 0,
           activeSkuCount: 0,
           totalStockUnits: 0,
         }
       );
-      if (typeof report.unpaidSupplierDebt === 'number') {
-        setUnpaidSupplierDebt(report.unpaidSupplierDebt);
-      }
+      const extraBalanceFields = extractReportThreeEngineBalanceFields(report);
+      setUnpaidSupplierDebt(extraBalanceFields.unpaidSupplierDebt);
+      setShuAccruedPayable(extraBalanceFields.shuAccruedPayable);
+      setSisaKliringReceivable(extraBalanceFields.sisaKliringReceivable);
       setClosedFiscalYear(fiscalClosing ?? report.closedFiscalYear ?? null);
     } catch (e) {
       console.error('fetchData error:', e);
@@ -2037,6 +2119,7 @@ function LaporanKeuanganContent({
     totalInventoryAssetValue: inventoryAssetSummary.totalInventoryAssetValue,
     totalMemberSavings: memberSavingsSummary.totalMemberSavings,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     currentPeriodNetShu: shuData?.estimatedShu ?? 0,
   });
   const formattedEndDate = formatDateDdMmYyyy(endDate);
@@ -2214,22 +2297,10 @@ function LaporanKeuanganContent({
     setEndDate(nextEnd);
   };
 
-  const balancedNeraca: BalancedNeracaSummary = {
-    netCashBalance: compactBalanceSummary.netCashBalance,
-    totalLoanReceivable: compactBalanceSummary.totalLoanReceivable,
-    totalStoreCreditReceivable: compactBalanceSummary.totalStoreCreditReceivable,
-    totalInventoryValue: compactBalanceSummary.totalInventoryAssetValue,
-    stockedProductCount: inventoryAssetSummary.activeSkuCount,
-    totalAktiva: compactBalanceSummary.totalCurrentAssets,
-    totalMemberSavings: compactBalanceSummary.totalMemberSavings,
-    unpaidSupplierDebt: compactBalanceSummary.unpaidSupplierDebt,
-    totalLiabilities: compactBalanceSummary.totalLiabilities,
-    initialCapitalAndReserves: compactBalanceSummary.initialCapitalAndReserves,
-    currentPeriodNetShu: compactBalanceSummary.currentPeriodNetShu,
-    totalEquity: compactBalanceSummary.totalEquity,
-    totalPassiva: compactBalanceSummary.totalPassiva,
-    isBalanced: compactBalanceSummary.isBalanced,
-  };
+  const balancedNeraca = buildBalancedNeracaSummary(
+    compactBalanceSummary,
+    inventoryAssetSummary.activeSkuCount
+  );
 
   // ── Export Excel (client-side via exceljs) ───────────────────────────────
   const handleExportExcel = async () => {
@@ -2687,6 +2758,9 @@ function LaporanKeuanganContent({
               <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs gap-2">
                 <span className="text-blue-700 font-medium">
                   {loanReceivableSummary.activeBorrowersCount} anggota berutang aktif
+                  {sisaKliringReceivable > 0
+                    ? ` (termasuk Sisa Kliring ${formatRp(sisaKliringReceivable)})`
+                    : ''}
                 </span>
                 {inRouter ? (
                   <Link
@@ -2807,9 +2881,19 @@ function LaporanKeuanganContent({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-slate-600">Piutang Pinjaman Anggota</span>
-                      <span className="font-semibold text-slate-900">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex flex-col">
+                        <span className="text-slate-600">Piutang Pinjaman Anggota</span>
+                        {sisaKliringReceivable > 0 && (
+                          <span
+                            data-testid="balance-sisa-kliring-subtitle"
+                            className="text-[11px] text-purple-700"
+                          >
+                            Termasuk Sisa Kliring Eks-Anggota: {formatRp(sisaKliringReceivable)}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-semibold text-slate-900 whitespace-nowrap">
                         {formatRp(compactBalanceSummary.totalLoanReceivable)}
                       </span>
                     </div>
@@ -2882,7 +2966,7 @@ function LaporanKeuanganContent({
                     </p>
                     <InfoTooltip
                       title="Keseimbangan Neraca (Aktiva = Passiva)"
-                      content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota & Hutang Supplier (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan yang belum dibagikan."
+                      content="Sisi Passiva menguraikan sumber pendanaan harta koperasi: Kewajiban Simpanan Anggota, Hutang Supplier, & Titipan SHU Belum Diambil (hutang), ditambah Modal Awal/Cadangan Koperasi (saldo cut-off kas & stok awal) serta SHU Tahun Berjalan yang belum dibagikan."
                       align="right"
                       iconClassName="text-emerald-600/80 hover:text-emerald-800"
                       testId="info-tooltip-neraca-ringkas"
@@ -2927,6 +3011,25 @@ function LaporanKeuanganContent({
                           {formatRp(compactBalanceSummary.unpaidSupplierDebt)}
                         </span>
                       </div>
+
+                      {(compactBalanceSummary.shuAccruedPayable ?? 0) > 0 && (
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <p className="text-slate-700 font-medium">
+                              Titipan SHU Belum Diambil (Eks-Anggota / RAT)
+                            </p>
+                            <p className="text-[11px] text-slate-400">
+                              Hak SHU eks-anggota belum dicairkan dari tutup buku RAT
+                            </p>
+                          </div>
+                          <span
+                            data-testid="balance-shu-accrued-payable"
+                            className="font-semibold text-purple-800 whitespace-nowrap"
+                          >
+                            {formatRp(compactBalanceSummary.shuAccruedPayable ?? 0)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
