@@ -2214,7 +2214,7 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 - 161/161 berkas Vitest (2.250 tests) + 5/5 skenario E2E D1 lokal (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/117/E2E-REPORT.md` & rekonsiliasi Rp 0
 
 ### Phase 118 (3-Engine Fase 4): Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`)
-**Status:** ⬜ Planned
+**Status:** 📝 Planned — 16 plans (Waves 1–7) ready for execution
 **Depends on:** Phase 117
 **Objective:** Penyatuan `BON_TOKO`, `DANA_TALANGAN` (Gagal Debet), `BAYAR_SENDIRI`, akumulasi + manual `due_date` + overdue Admin override, Angsuran ke-n, siklus `PAID`, dan cache lokal `flexible_credits`.
 
