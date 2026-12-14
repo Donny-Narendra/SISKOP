@@ -2214,9 +2214,15 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 - 161/161 berkas Vitest (2.250 tests) + 5/5 skenario E2E D1 lokal (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/117/E2E-REPORT.md` & rekonsiliasi Rp 0
 
 ### Phase 118 (3-Engine Fase 4): Cutover Mesin 3 — Piutang Bergulir (`flexible_credits`)
-**Status:** 📝 Planned — 16 plans (Waves 1–7) ready for execution
+**Status:** ✅ Complete
 **Depends on:** Phase 117
 **Objective:** Penyatuan `BON_TOKO`, `DANA_TALANGAN` (Gagal Debet), `BAYAR_SENDIRI`, akumulasi + manual `due_date` + overdue Admin override, Angsuran ke-n, siklus `PAID`, dan cache lokal `flexible_credits`.
+**Deliverables (Waves 1–7, Plans 118-1 s/d 118-16):**
+- Engine 3 & helper D1 (`src/shared/engines/flexibleCreditEngine.ts`, `functions/lib/flexibleCreditEngineD1.ts`) dengan dirty-check `WHERE`, kas konsolidasi `cash_flow`, `verifyOverdueAdminOverride` PBKDF2-SHA256 (menggunakan `email`), 0 baris writes ke `audit_logs`, `store_credit_*`, dan `failed_debits*`
+- Endpoint Mesin 3 (`/api/flexible-credits`, `/api/flexible-credits/[id]`, `/api/flexible-credits/installments`, `/api/flexible-credits/[id]/installments`) + guard `400 SISA_KLIRING` + guard `409` pada pembatalan siklus `PAID` yang telah memiliki siklus `ACTIVE` baru
+- Cutover endpoint `/api/pos/checkout` (`BON_TOKO`, wajib `credit_due_date`, 0 `cash_flow` porsi bon, 0 bump `sync_versions('flexible_credits')`), penolakan `BAYAR_SENDIRI` `400` di `POST /api/loans` (`BSSIPA` tetap Mesin 1 dengan label `"Bayar Sendiri (Berjadwal/Markup)"`), adapter `/api/store-credit/*` & `/api/failed-debits/*`, serta konsumen laporan/audit (`audit-orphan/scan`, `cash-flow/[id]`, `cash-flow/audit`, `reports/financial`, `fiscalMonthlySummary`, `monthly-closing/preview`, `dashboard`, `year-end`, `pos/settings`, `system/reset`, `registers/next`)
+- Cutover frontend & cache lokal `masterSyncCache` (`'flexible_credits'`): `flexibleCreditService`, POS (`SplitPaymentModal`, `POSPage`, `MemberCreditBadge`), `BukuBesarBonToko`, `BayarBonModal`, `StoreCreditScheduleModal`, `GagalDebet`, `FailedDebitDetailModal`, `FailedDebitExportImportModal`, `SetoranPage`, `PengajuanPinjaman`, `CashFlowReferenceModal` tanpa dialog native `alert`/`confirm`/`prompt`
+- Adaptasi `scripts/backfill-three-engines.mjs` untuk konsistensi internal 4 jenis `flexible_credits`, `162/162` berkas Vitest (`2.279` tests), `6/6` skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/118/E2E-REPORT.md` & rekonsiliasi **Rp 0**
 
 ### Phase 119 (3-Engine Fase 5): Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive
 **Status:** ⬜ Planned
