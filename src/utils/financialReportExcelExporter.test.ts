@@ -21,7 +21,9 @@ function makeBalancedNeraca(
 
   const totalMemberSavings = overrides.totalMemberSavings ?? 210_000_000;
   const unpaidSupplierDebt = overrides.unpaidSupplierDebt ?? 5_000_000;
-  const totalLiabilities = overrides.totalLiabilities ?? totalMemberSavings + unpaidSupplierDebt;
+  const shuAccruedPayable = overrides.shuAccruedPayable ?? 0;
+  const totalLiabilities =
+    overrides.totalLiabilities ?? totalMemberSavings + unpaidSupplierDebt + shuAccruedPayable;
 
   const currentPeriodNetShu = overrides.currentPeriodNetShu ?? 18_500_000;
   const initialCapitalAndReserves =
@@ -39,6 +41,7 @@ function makeBalancedNeraca(
     totalAktiva,
     totalMemberSavings,
     unpaidSupplierDebt,
+    ...(overrides.shuAccruedPayable !== undefined ? { shuAccruedPayable } : {}),
     totalLiabilities,
     initialCapitalAndReserves,
     currentPeriodNetShu,
@@ -197,5 +200,41 @@ describe('financialReportExcelExporter', () => {
     const wsShu = wb.getWorksheet(FINANCIAL_REPORT_SHEET_SHU)!;
     expect(wsShu.getCell('A1').value).toBe('LAPORAN ESTIMASI SHU SIMKOP');
     expect(wsShu.getCell('B11').value).toBe(18_500_000);
+  });
+
+  it('renders Titipan SHU Belum Diambil row in Neraca Seimbang Passiva when shuAccruedPayable > 0 and keeps SUM formulas reconciled', async () => {
+    const neraca = makeBalancedNeraca({
+      shuAccruedPayable: 2_500_000,
+    });
+    const wb = await exportFinancialReportExcel({
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      balancedNeraca: neraca,
+      autoSave: false,
+    });
+
+    const ws = wb.getWorksheet(FINANCIAL_REPORT_SHEET_NERACA)!;
+    expect(ws.getCell('D8').value).toBe('  • Titipan SHU Belum Diambil');
+    expect(ws.getCell('E8').value).toBe(2_500_000);
+    expect(ws.getCell('D9').value).toBe('B. Modal & Ekuitas Koperasi');
+    expect(ws.getCell('D10').value).toBe('  • Modal Awal & Cadangan Koperasi');
+    expect(ws.getCell('E10').value).toBe(neraca.initialCapitalAndReserves);
+    expect(ws.getCell('D11').value).toBe('  • SHU Tahun Berjalan');
+    expect(ws.getCell('E11').value).toBe(neraca.currentPeriodNetShu);
+
+    expect(ws.getCell('A12').value).toBe('TOTAL AKTIVA');
+    expect(ws.getCell('B12').value).toEqual({
+      formula: 'SUM(B5:B8)',
+      result: neraca.totalAktiva,
+    });
+    expect(ws.getCell('D12').value).toBe('TOTAL PASSIVA');
+    expect(ws.getCell('E12').value).toEqual({
+      formula: 'SUM(E6:E8,E10:E11)',
+      result: neraca.totalPassiva,
+    });
+    expect(ws.getCell('B14').value).toEqual({
+      formula: 'IF(ROUND(B12,0)=ROUND(E12,0),"BALANCE (AKTIVA = PASSIVA)","SELISIH")',
+      result: 'BALANCE (AKTIVA = PASSIVA)',
+    });
   });
 });

@@ -344,4 +344,38 @@ describe('financialReportPdfExporter', () => {
     expect(summaryTable.options.body[1][1]).toBe('Rp 200.000');
     expect(summaryTable.options.body[2][1]).toBe('Rp 0');
   });
+
+  it('renders Titipan SHU Belum Diambil row in Passiva when shuAccruedPayable > 0 and keeps TOTAL PASSIVA balanced', () => {
+    const neraca = makeBalancedNeraca({
+      shuAccruedPayable: 2_500_000,
+      totalLiabilities: 217_500_000,
+      initialCapitalAndReserves: 34_000_000,
+      totalEquity: 52_500_000,
+      totalPassiva: 270_000_000,
+    });
+
+    exportFinancialReportPdf({
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      unitLabel: 'Semua Unit',
+      balancedNeraca: neraca,
+      autoSave: false,
+    });
+
+    const neracaBody = autoTableCalls[0].options.body as any[];
+    expect(neracaBody).toHaveLength(8);
+    expect(neracaBody[3][0]).toBe('Persediaan Stok Barang (42 SKU)');
+    expect(neracaBody[3][1]).toBe('Rp 47.500.000');
+    expect(neracaBody[3][2]).toBe('• Titipan SHU Belum Diambil');
+    expect(neracaBody[3][3]).toBe('Rp 2.500.000');
+    expect(neracaBody[4][2].content).toBe('B. Modal & Ekuitas Koperasi');
+    expect(neracaBody[5][2]).toBe('• Modal Awal & Cadangan Koperasi');
+    expect(neracaBody[5][3]).toBe('Rp 34.000.000');
+    expect(neracaBody[6][2]).toBe('• SHU Tahun Berjalan');
+    expect(neracaBody[6][3]).toBe('Rp 18.500.000');
+    expect(neracaBody[7][0].content).toBe('TOTAL AKTIVA');
+    expect(neracaBody[7][1].content).toBe('Rp 270.000.000');
+    expect(neracaBody[7][2].content).toBe('TOTAL PASSIVA');
+    expect(neracaBody[7][3].content).toBe('Rp 270.000.000');
+  });
 });

@@ -15,6 +15,7 @@ export interface BalancedNeracaSummary {
   // Sisi Passiva
   totalMemberSavings: number;
   unpaidSupplierDebt: number;
+  shuAccruedPayable?: number;
   totalLiabilities: number;
   initialCapitalAndReserves: number;
   currentPeriodNetShu: number;
@@ -221,61 +222,73 @@ function buildNeracaSeimbangSheet(
 
   const totalMemberSavings = toMoney(balancedNeraca.totalMemberSavings);
   const unpaidSupplierDebt = toMoney(balancedNeraca.unpaidSupplierDebt);
+  const shuAccruedPayable = Math.max(0, toMoney(balancedNeraca.shuAccruedPayable));
   const initialCapitalAndReserves = toMoney(balancedNeraca.initialCapitalAndReserves);
   const currentPeriodNetShu = toMoney(balancedNeraca.currentPeriodNetShu);
   const totalPassiva = toMoney(balancedNeraca.totalPassiva);
 
-  // Row 5
-  const r5 = ws.addRow([
-    'Kas Bersih Brankas',
-    netCashBalance,
-    '',
-    'A. Kewajiban / Hutang',
-    '',
-  ]);
-  // Row 6
-  const r6 = ws.addRow([
-    'Piutang Pinjaman Anggota',
-    totalLoanReceivable,
-    '',
-    '  • Kewajiban Simpanan Anggota',
-    totalMemberSavings,
-  ]);
-  // Row 7
-  const r7 = ws.addRow([
-    'Piutang Bon Toko',
-    totalStoreCreditReceivable,
-    '',
-    '  • Hutang Dagang Supplier',
-    unpaidSupplierDebt,
-  ]);
-  // Row 8
-  const r8 = ws.addRow([
-    `Persediaan Stok Barang (${skuCount} SKU)`,
-    totalInventoryValue,
-    '',
-    'B. Modal & Ekuitas Koperasi',
-    '',
-  ]);
-  // Row 9
-  const r9 = ws.addRow([
-    '',
-    '',
-    '',
-    '  • Modal Awal & Cadangan Koperasi',
-    initialCapitalAndReserves,
-  ]);
-  // Row 10
-  const r10 = ws.addRow([
-    '',
-    '',
-    '',
-    '  • SHU Tahun Berjalan',
-    currentPeriodNetShu,
-  ]);
+  const aktivaItems: Array<{ label: string; amount: number }> = [
+    { label: 'Kas Bersih Brankas', amount: netCashBalance },
+    { label: 'Piutang Pinjaman Anggota', amount: totalLoanReceivable },
+    { label: 'Piutang Bon Toko', amount: totalStoreCreditReceivable },
+    { label: `Persediaan Stok Barang (${skuCount} SKU)`, amount: totalInventoryValue },
+  ];
 
-  const bodyRows = [r5, r6, r7, r8, r9, r10];
-  for (const row of bodyRows) {
+  type PassivaItem =
+    | { kind: 'subheader'; label: string }
+    | { kind: 'item'; group: 'liability' | 'equity'; label: string; amount: number };
+
+  const passivaItems: PassivaItem[] = [
+    { kind: 'subheader', label: 'A. Kewajiban / Hutang' },
+    {
+      kind: 'item',
+      group: 'liability',
+      label: '  • Kewajiban Simpanan Anggota',
+      amount: totalMemberSavings,
+    },
+    {
+      kind: 'item',
+      group: 'liability',
+      label: '  • Hutang Dagang Supplier',
+      amount: unpaidSupplierDebt,
+    },
+    ...(shuAccruedPayable > 0
+      ? [
+          {
+            kind: 'item' as const,
+            group: 'liability' as const,
+            label: '  • Titipan SHU Belum Diambil',
+            amount: shuAccruedPayable,
+          },
+        ]
+      : []),
+    { kind: 'subheader', label: 'B. Modal & Ekuitas Koperasi' },
+    {
+      kind: 'item',
+      group: 'equity',
+      label: '  • Modal Awal & Cadangan Koperasi',
+      amount: initialCapitalAndReserves,
+    },
+    {
+      kind: 'item',
+      group: 'equity',
+      label: '  • SHU Tahun Berjalan',
+      amount: currentPeriodNetShu,
+    },
+  ];
+
+  const firstDataRow = 5;
+  const dataRowCount = Math.max(aktivaItems.length, passivaItems.length);
+  for (let i = 0; i < dataRowCount; i++) {
+    const aktiva = aktivaItems[i];
+    const passiva = passivaItems[i];
+    const row = ws.addRow([
+      aktiva ? aktiva.label : '',
+      aktiva ? aktiva.amount : '',
+      '',
+      passiva ? passiva.label : '',
+      passiva && passiva.kind === 'item' ? passiva.amount : '',
+    ]);
     row.height = 20;
     for (const col of [1, 2, 4, 5]) {
       const cell = row.getCell(col);
@@ -286,31 +299,56 @@ function buildNeracaSeimbangSheet(
       };
       cell.border = DATA_BORDER;
     }
+    if (passiva?.kind === 'subheader') {
+      row.getCell(4).font = {
+        name: 'Calibri',
+        size: 10,
+        bold: true,
+        color: { argb: 'FF0F172A' },
+      };
+      row.getCell(4).fill = SUBHEADER_FILL;
+      row.getCell(5).fill = SUBHEADER_FILL;
+    }
+    if (aktiva) {
+      row.getCell(2).numFmt = CURRENCY_NUM_FMT;
+    }
+    if (passiva?.kind === 'item') {
+      row.getCell(5).numFmt = CURRENCY_NUM_FMT;
+    }
   }
 
-  // Passiva sub-headers styling (D5:E5 and D8:E8)
-  for (const subHeaderRow of [r5, r8]) {
-    subHeaderRow.getCell(4).font = {
-      name: 'Calibri',
-      size: 10,
-      bold: true,
-      color: { argb: 'FF0F172A' },
-    };
-    subHeaderRow.getCell(4).fill = SUBHEADER_FILL;
-    subHeaderRow.getCell(5).fill = SUBHEADER_FILL;
-  }
+  const aktivaEndRow = firstDataRow + aktivaItems.length - 1;
+  const liabilityFirstRow =
+    firstDataRow + passivaItems.findIndex((p) => p.kind === 'item' && p.group === 'liability');
+  const liabilityLastRow =
+    firstDataRow +
+    passivaItems.reduce(
+      (lastIdx, p, idx) => (p.kind === 'item' && p.group === 'liability' ? idx : lastIdx),
+      -1
+    );
+  const equityFirstRow =
+    firstDataRow + passivaItems.findIndex((p) => p.kind === 'item' && p.group === 'equity');
+  const equityLastRow =
+    firstDataRow +
+    passivaItems.reduce(
+      (lastIdx, p, idx) => (p.kind === 'item' && p.group === 'equity' ? idx : lastIdx),
+      -1
+    );
 
-  // Row 11: Totals with Excel formulas
-  const r11 = ws.addRow([
+  // Totals row with dynamic Excel formulas
+  const totalRow = ws.addRow([
     'TOTAL AKTIVA',
-    { formula: 'SUM(B5:B8)', result: totalAktiva },
+    { formula: `SUM(B${firstDataRow}:B${aktivaEndRow})`, result: totalAktiva },
     '',
     'TOTAL PASSIVA',
-    { formula: 'SUM(E6:E7,E9:E10)', result: totalPassiva },
+    {
+      formula: `SUM(E${liabilityFirstRow}:E${liabilityLastRow},E${equityFirstRow}:E${equityLastRow})`,
+      result: totalPassiva,
+    },
   ]);
-  r11.height = 22;
+  totalRow.height = 22;
   for (const col of [1, 2, 4, 5]) {
-    const cell = r11.getCell(col);
+    const cell = totalRow.getCell(col);
     cell.fill = TOTAL_ROW_FILL;
     cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
     cell.alignment = {
@@ -319,35 +357,34 @@ function buildNeracaSeimbangSheet(
     };
     cell.border = TOTAL_BORDER;
   }
+  totalRow.getCell(2).numFmt = CURRENCY_NUM_FMT;
+  totalRow.getCell(5).numFmt = CURRENCY_NUM_FMT;
 
-  // Apply currency format to numeric cells
-  for (const addr of ['B5', 'B6', 'B7', 'B8', 'B11', 'E6', 'E7', 'E9', 'E10', 'E11']) {
-    ws.getCell(addr).numFmt = CURRENCY_NUM_FMT;
-  }
-
-  // Row 12: Blank spacer
+  // Blank spacer
   ws.addRow([]);
 
-  // Row 13: Balance check row
+  // Balance check row
+  const totalRowNum = totalRow.number;
   const isBalanced = Math.round(totalAktiva) === Math.round(totalPassiva);
   const statusResult = isBalanced ? 'BALANCE (AKTIVA = PASSIVA)' : 'SELISIH';
-  const r13 = ws.addRow([
+  const statusRow = ws.addRow([
     'Status Keseimbangan Neraca',
     {
-      formula: 'IF(ROUND(B11,0)=ROUND(E11,0),"BALANCE (AKTIVA = PASSIVA)","SELISIH")',
+      formula: `IF(ROUND(B${totalRowNum},0)=ROUND(E${totalRowNum},0),"BALANCE (AKTIVA = PASSIVA)","SELISIH")`,
       result: statusResult,
     },
   ]);
-  ws.mergeCells('B13:E13');
-  r13.height = 22;
-  r13.getCell(1).font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
-  r13.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
-  r13.getCell(1).border = DATA_BORDER;
+  const statusRowNum = statusRow.number;
+  ws.mergeCells(`B${statusRowNum}:E${statusRowNum}`);
+  statusRow.height = 22;
+  statusRow.getCell(1).font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
+  statusRow.getCell(1).alignment = { horizontal: 'left', vertical: 'middle' };
+  statusRow.getCell(1).border = DATA_BORDER;
 
   const statusFill = isBalanced ? BALANCED_FILL : UNBALANCED_FILL;
   const statusColor = isBalanced ? 'FF065F46' : 'FF9F1239';
   for (let col = 2; col <= 5; col++) {
-    const cell = r13.getCell(col);
+    const cell = statusRow.getCell(col);
     cell.fill = statusFill;
     cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: statusColor } };
     cell.alignment = { horizontal: 'center', vertical: 'middle' };

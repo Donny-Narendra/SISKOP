@@ -135,10 +135,20 @@ export function exportFinancialReportPdf({
   y += 2.5;
 
   const skuCount = Math.max(0, Math.round(Number(balancedNeraca.stockedProductCount) || 0));
-  const neracaBody: any[] = [
+  const shuAccruedPayable = Math.max(
+    0,
+    Math.round(Number(balancedNeraca.shuAccruedPayable) || 0)
+  );
+
+  const aktivaCells: Array<[string, string]> = [
+    ['Kas Bersih Brankas', formatRpSigned(balancedNeraca.netCashBalance)],
+    ['Piutang Pinjaman Anggota', formatRp(balancedNeraca.totalLoanReceivable)],
+    ['Piutang Bon Toko', formatRp(balancedNeraca.totalStoreCreditReceivable)],
+    [`Persediaan Stok Barang (${skuCount} SKU)`, formatRp(balancedNeraca.totalInventoryValue)],
+  ];
+
+  const passivaCells: Array<[any, any]> = [
     [
-      'Kas Bersih Brankas',
-      formatRpSigned(balancedNeraca.netCashBalance),
       {
         content: 'A. Kewajiban / Hutang',
         styles: { fontStyle: 'bold', fillColor: [248, 250, 252] },
@@ -148,21 +158,12 @@ export function exportFinancialReportPdf({
         styles: { fillColor: [248, 250, 252] },
       },
     ],
+    ['• Kewajiban Simpanan Anggota', formatRp(balancedNeraca.totalMemberSavings)],
+    ['• Hutang Dagang Supplier', formatRp(balancedNeraca.unpaidSupplierDebt)],
+    ...(shuAccruedPayable > 0
+      ? ([['• Titipan SHU Belum Diambil', formatRp(shuAccruedPayable)]] as Array<[any, any]>)
+      : []),
     [
-      'Piutang Pinjaman Anggota',
-      formatRp(balancedNeraca.totalLoanReceivable),
-      '• Kewajiban Simpanan Anggota',
-      formatRp(balancedNeraca.totalMemberSavings),
-    ],
-    [
-      'Piutang Bon Toko',
-      formatRp(balancedNeraca.totalStoreCreditReceivable),
-      '• Hutang Dagang Supplier',
-      formatRp(balancedNeraca.unpaidSupplierDebt),
-    ],
-    [
-      `Persediaan Stok Barang (${skuCount} SKU)`,
-      formatRp(balancedNeraca.totalInventoryValue),
       {
         content: 'B. Modal & Ekuitas Koperasi',
         styles: { fontStyle: 'bold', fillColor: [248, 250, 252] },
@@ -173,54 +174,55 @@ export function exportFinancialReportPdf({
       },
     ],
     [
-      '',
-      '',
       '• Modal Awal & Cadangan Koperasi',
       formatRpSigned(balancedNeraca.initialCapitalAndReserves),
     ],
-    [
-      '',
-      '',
-      '• SHU Tahun Berjalan',
-      formatRpSigned(balancedNeraca.currentPeriodNetShu),
-    ],
-    [
-      {
-        content: 'TOTAL AKTIVA',
-        styles: {
-          fillColor: [241, 245, 249],
-          fontStyle: 'bold',
-          textColor: [15, 23, 42],
-        },
-      },
-      {
-        content: formatRpSigned(balancedNeraca.totalAktiva),
-        styles: {
-          fillColor: [241, 245, 249],
-          fontStyle: 'bold',
-          halign: 'right',
-          textColor: [15, 23, 42],
-        },
-      },
-      {
-        content: 'TOTAL PASSIVA',
-        styles: {
-          fillColor: [241, 245, 249],
-          fontStyle: 'bold',
-          textColor: [15, 23, 42],
-        },
-      },
-      {
-        content: formatRpSigned(balancedNeraca.totalPassiva),
-        styles: {
-          fillColor: [241, 245, 249],
-          fontStyle: 'bold',
-          halign: 'right',
-          textColor: [15, 23, 42],
-        },
-      },
-    ],
+    ['• SHU Tahun Berjalan', formatRpSigned(balancedNeraca.currentPeriodNetShu)],
   ];
+
+  const dataRowCount = Math.max(aktivaCells.length, passivaCells.length);
+  const neracaBody: any[] = [];
+  for (let i = 0; i < dataRowCount; i += 1) {
+    const [aktivaLabel, aktivaVal] = aktivaCells[i] ?? ['', ''];
+    const [passivaLabel, passivaVal] = passivaCells[i] ?? ['', ''];
+    neracaBody.push([aktivaLabel, aktivaVal, passivaLabel, passivaVal]);
+  }
+  neracaBody.push([
+    {
+      content: 'TOTAL AKTIVA',
+      styles: {
+        fillColor: [241, 245, 249],
+        fontStyle: 'bold',
+        textColor: [15, 23, 42],
+      },
+    },
+    {
+      content: formatRpSigned(balancedNeraca.totalAktiva),
+      styles: {
+        fillColor: [241, 245, 249],
+        fontStyle: 'bold',
+        halign: 'right',
+        textColor: [15, 23, 42],
+      },
+    },
+    {
+      content: 'TOTAL PASSIVA',
+      styles: {
+        fillColor: [241, 245, 249],
+        fontStyle: 'bold',
+        textColor: [15, 23, 42],
+      },
+    },
+    {
+      content: formatRpSigned(balancedNeraca.totalPassiva),
+      styles: {
+        fillColor: [241, 245, 249],
+        fontStyle: 'bold',
+        halign: 'right',
+        textColor: [15, 23, 42],
+      },
+    },
+  ]);
 
   autoTable(doc, {
     startY: y,
