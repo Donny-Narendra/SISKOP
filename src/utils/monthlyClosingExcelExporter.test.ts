@@ -502,7 +502,7 @@ describe('monthlyClosingExcelExporter', () => {
     const row2 = ws3.getRow(6);
     expect(row2.getCell(4).value).toBe('Joko Susilo');
     expect(row2.getCell(5).value).toBe('NGAWI');
-    expect(row2.getCell(6).value).toBe('Keluar / Kliring');
+    expect(row2.getCell(6).value).toBe('Keluar (Kliring)');
     expect(row2.getCell(7).value).toBe(0);
     expect(row2.getCell(8).value).toBe(250000);
     expect(row2.getCell(9).value).toBe(125000);
@@ -618,5 +618,62 @@ describe('monthlyClosingExcelExporter', () => {
       formula: 'SUM(G5:G6)',
       result: snapshot.totalLoanReceivable,
     });
+  });
+
+  it('exports RESIGNED_DEBT status, Sisa Kliring breakdown in Sheet 3, and Titipan SHU Belum Diambil in Sheet 1 Neraca', async () => {
+    const { snapshot, members, record } = makeFixture();
+    const debtMember = {
+      ...members[3],
+      memberId: 'm-debt-99',
+      memberNrp: '99990001',
+      memberName: 'Hendro Eks Kliring',
+      satker: 'PITU',
+      memberStatus: 'RESIGNED_DEBT' as const,
+      closingSavingsTotal: 0,
+      closingLoan: 650000,
+      closingSisaKliring: 650000,
+      activeLoanTypes: [
+        {
+          typeId: null,
+          typeCode: 'SISA_KLIRING',
+          typeName: 'Sisa Kliring Anggota Keluar',
+          remaining: 650000,
+        },
+      ],
+      closingTotalReceivables: 650000,
+    };
+
+    const updatedMembers = [...members, debtMember];
+    const updatedSnapshot = {
+      ...snapshot,
+      totalLoanReceivable: snapshot.totalLoanReceivable + 650000,
+      totalSisaKliringReceivable: 650000,
+      shuAccruedPayable: 450000,
+      memberSummaries: updatedMembers,
+    };
+
+    const wb = await exportMonthlyClosingExcel({
+      snapshot: updatedSnapshot,
+      record,
+      memberSummaries: updatedMembers,
+      autoSave: false,
+    });
+
+    const ws1 = wb.getWorksheet(MONTHLY_CLOSING_SHEET_SUMMARY)!;
+    const titipanRow = findRowByFirstCell(ws1, 'Titipan SHU Belum Diambil');
+    expect(titipanRow).toBeDefined();
+    expect(titipanRow!.getCell(3).value).toBe(450000);
+
+    const subtotalLiabRow = findRowByFirstCell(ws1, 'Subtotal Kewajiban / Hutang');
+    expect(subtotalLiabRow!.getCell(3).value).toBe(
+      updatedSnapshot.totalSavingsBalance + 450000
+    );
+
+    const ws3 = wb.getWorksheet(MONTHLY_CLOSING_SHEET_RECEIVABLES)!;
+    const debtRow = ws3.getRow(7);
+    expect(debtRow.getCell(4).value).toBe('Hendro Eks Kliring');
+    expect(debtRow.getCell(6).value).toBe('Keluar — Sisa Kliring');
+    expect(debtRow.getCell(7).value).toBe(650000);
+    expect(String(debtRow.getCell(11).value)).toContain('Sisa Kliring: Rp 650.000');
   });
 });

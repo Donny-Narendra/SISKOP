@@ -6,7 +6,10 @@ import {
 } from '../services/settingsService';
 import {
   computeMonthlyBalanceSheet,
+  formatMonthlyMemberStatusLabel,
   getMonthNameId,
+  resolveDisplayLoanTypes,
+  resolveEffectiveClosingLoan,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
   type MonthlyMemberSummaryRow,
@@ -165,7 +168,11 @@ export function exportMonthlyClosingPdf({
     ],
     [
       'Piutang Pinjaman Anggota',
-      `${snapshot.activeLoanCount} berkas pinjaman aktif`,
+      (snapshot.totalSisaKliringReceivable ?? 0) > 0
+        ? `${snapshot.activeLoanCount} berkas aktif (termasuk Sisa Kliring ${formatRp(
+            snapshot.totalSisaKliringReceivable ?? 0
+          )})`
+        : `${snapshot.activeLoanCount} berkas pinjaman aktif`,
       formatRp(balance.totalLoanReceivable),
     ],
     [
@@ -229,9 +236,20 @@ export function exportMonthlyClosingPdf({
       'Pembelian stok tempo / belum lunas',
       formatRp(balance.unpaidSupplierDebt),
     ],
+    ...(balance.shuAccruedPayable > 0
+      ? [
+          [
+            'Titipan SHU Belum Diambil',
+            'Hak SHU eks-anggota belum dicairkan dari tutup buku RAT',
+            formatRp(balance.shuAccruedPayable),
+          ],
+        ]
+      : []),
     [
       { content: 'Subtotal Kewajiban / Hutang', styles: { fontStyle: 'bold' } },
-      'Simpanan Anggota + Hutang Dagang Supplier',
+      balance.shuAccruedPayable > 0
+        ? 'Simpanan Anggota + Hutang Supplier + Titipan SHU'
+        : 'Simpanan Anggota + Hutang Dagang Supplier',
       { content: formatRp(balance.totalLiabilities), styles: { fontStyle: 'bold', halign: 'right' } },
     ],
     [
@@ -473,7 +491,7 @@ export function exportMonthlyClosingPdf({
     (sum, r) => sum + (Number(r.closingSavingsTotal) || 0),
     0
   );
-  const totLoan = rows.reduce((sum, r) => sum + (Number(r.closingLoan) || 0), 0);
+  const totLoan = rows.reduce((sum, r) => sum + resolveEffectiveClosingLoan(r), 0);
   const totStoreCredit = rows.reduce(
     (sum, r) => sum + (Number(r.closingStoreCredit) || 0),
     0
@@ -481,19 +499,27 @@ export function exportMonthlyClosingPdf({
 
   const appendixBody =
     rows.length > 0
-      ? rows.map((row, idx) => [
-          String(idx + 1),
-          row.memberNrp || '-',
-          row.memberName || '-',
-          row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
-          formatRp(row.closingPokok),
-          formatRp(row.closingWajib),
-          formatRp(row.closingBelanja),
-          formatRp(row.closingLebaran),
-          formatRp(row.closingSavingsTotal),
-          formatRp(row.closingLoan),
-          formatRp(row.closingStoreCredit),
-        ])
+      ? rows.map((row, idx) => {
+          const loanVal = resolveEffectiveClosingLoan(row);
+          const displayTypes = resolveDisplayLoanTypes(row);
+          const kliringPart = displayTypes.find((lt) => lt.typeCode === 'SISA_KLIRING');
+          const loanText = `${formatRp(loanVal)}${
+            kliringPart ? `\n(${kliringPart.typeName}: ${formatRp(kliringPart.remaining)})` : ''
+          }`;
+          return [
+            String(idx + 1),
+            row.memberNrp || '-',
+            row.memberName || '-',
+            formatMonthlyMemberStatusLabel(row.memberStatus, 'pdf'),
+            formatRp(row.closingPokok),
+            formatRp(row.closingWajib),
+            formatRp(row.closingBelanja),
+            formatRp(row.closingLebaran),
+            formatRp(row.closingSavingsTotal),
+            loanText,
+            formatRp(row.closingStoreCredit),
+          ];
+        })
       : [
           [
             {
@@ -559,8 +585,8 @@ export function exportMonthlyClosingPdf({
     columnStyles: {
       0: { halign: 'center', cellWidth: 10 },
       1: { cellWidth: 24 },
-      2: { cellWidth: 56 },
-      3: { halign: 'center', cellWidth: 18 },
+      2: { cellWidth: 52 },
+      3: { halign: 'center', cellWidth: 22 },
       4: { halign: 'right', cellWidth: 28 },
       5: { halign: 'right', cellWidth: 28 },
       6: { halign: 'right', cellWidth: 28 },
@@ -665,7 +691,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
   );
   const receivablesRows = sourceRows.filter((r) => {
     const total =
-      (Number(r.closingLoan) || 0) +
+      resolveEffectiveClosingLoan(r) +
       (Number(r.closingStoreCredit) || 0) +
       (Number(r.closingFailedDebit) || 0);
     return total > 0;
@@ -766,7 +792,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
             row.memberNrp || '-',
             row.memberName || '-',
             row.satker || '-',
-            row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
+            formatMonthlyMemberStatusLabel(row.memberStatus, 'pdf'),
             formatRp(row.closingPokok),
             formatRp(row.closingWajib),
             formatRp(row.closingBelanja),
@@ -839,9 +865,9 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
         0: { halign: 'center', cellWidth: 10 },
         1: { cellWidth: 22 },
         2: { cellWidth: 24 },
-        3: { cellWidth: 52 },
+        3: { cellWidth: 48 },
         4: { cellWidth: 30 },
-        5: { halign: 'center', cellWidth: 18 },
+        5: { halign: 'center', cellWidth: 22 },
         6: { halign: 'right', cellWidth: 29 },
         7: { halign: 'right', cellWidth: 30 },
         8: { halign: 'right', cellWidth: 29 },
@@ -863,7 +889,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
     );
 
     const totLoan = receivablesRows.reduce(
-      (sum, r) => sum + (Number(r.closingLoan) || 0),
+      (sum, r) => sum + resolveEffectiveClosingLoan(r),
       0
     );
     const totStoreCredit = receivablesRows.reduce(
@@ -879,13 +905,14 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
     const receivablesBody =
       receivablesRows.length > 0
         ? receivablesRows.map((row, idx) => {
-            const loanVal = Number(row.closingLoan) || 0;
+            const loanVal = resolveEffectiveClosingLoan(row);
             const scVal = Number(row.closingStoreCredit) || 0;
             const fdVal = Number(row.closingFailedDebit) || 0;
             const rowTotal = loanVal + scVal + fdVal;
+            const displayTypes = resolveDisplayLoanTypes(row);
             const loanTypesText =
-              loanVal > 0 && row.activeLoanTypes && row.activeLoanTypes.length > 0
-                ? `\n${row.activeLoanTypes
+              displayTypes.length > 0
+                ? `\n${displayTypes
                     .map((lt) => `${lt.typeName}: ${formatRp(lt.remaining)}`)
                     .join(' | ')}`
                 : '';
@@ -896,7 +923,7 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
               row.memberNrp || '-',
               row.memberName || '-',
               row.satker || '-',
-              row.memberStatus === 'RESIGNED' ? 'Keluar' : 'Aktif',
+              formatMonthlyMemberStatusLabel(row.memberStatus, 'pdf'),
               `${formatRp(loanVal)}${loanTypesText}`,
               formatRp(scVal),
               formatRp(fdVal),
@@ -968,9 +995,9 @@ export function exportMonthlyMemberAttachmentsLandscapePdf({
         0: { halign: 'center', cellWidth: 10 },
         1: { cellWidth: 22 },
         2: { cellWidth: 24 },
-        3: { cellWidth: 50 },
+        3: { cellWidth: 46 },
         4: { cellWidth: 28 },
-        5: { halign: 'center', cellWidth: 18 },
+        5: { halign: 'center', cellWidth: 22 },
         6: { halign: 'right', cellWidth: 54 },
         7: { halign: 'right', cellWidth: 32 },
         8: { halign: 'right', cellWidth: 33 },

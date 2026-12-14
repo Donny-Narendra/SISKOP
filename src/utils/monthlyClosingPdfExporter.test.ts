@@ -608,4 +608,76 @@ describe('monthlyClosingPdfExporter', () => {
     expect(autoTableCalls).toHaveLength(1);
     expect(saveSpyCalls[1]).toBe('Lampiran-Kewajiban-Anggota-2026-06.pdf');
   });
+
+  it('renders RESIGNED_DEBT status, Sisa Kliring breakdown, and Titipan SHU Belum Diambil across Berita Acara and Landscape 3B PDF', () => {
+    const members = buildMemberSummaries(2);
+    const debtMember = {
+      ...members[1],
+      memberId: 'm-debt-pdf',
+      memberNrp: '99990002',
+      memberName: 'Eks Anggota Kliring PDF',
+      memberStatus: 'RESIGNED_DEBT' as const,
+      closingPokok: 0,
+      closingWajib: 0,
+      closingBelanja: 0,
+      closingLebaran: 0,
+      closingSavingsTotal: 0,
+      closingLoan: 850_000,
+      closingSisaKliring: 850_000,
+      activeLoanTypes: [
+        {
+          typeId: null,
+          typeCode: 'SISA_KLIRING',
+          typeName: 'Sisa Kliring Anggota Keluar',
+          remaining: 850_000,
+        },
+      ],
+      closingStoreCredit: 0,
+      closingFailedDebit: 0,
+      closingTotalReceivables: 850_000,
+    };
+
+    const allMembers = [...members, debtMember];
+    const baseSnapshot = buildSnapshot(allMembers);
+    const snapshot = {
+      ...baseSnapshot,
+      totalSisaKliringReceivable: 850_000,
+      shuAccruedPayable: 550_000,
+    };
+
+    exportMonthlyClosingPdf({
+      snapshot,
+      memberSummaries: allMembers,
+      autoSave: false,
+    });
+
+    const neracaBodyText = JSON.stringify(autoTableCalls[0].options.body);
+    expect(neracaBodyText).toContain('Titipan SHU Belum Diambil');
+    expect(neracaBodyText).toContain('Rp 550.000');
+    expect(neracaBodyText).toContain('BALANCE 100%');
+
+    const appendixRows = autoTableCalls[2].options.body as string[][];
+    const debtAppendixRow = appendixRows.find((r) => r[2] === 'Eks Anggota Kliring PDF');
+    expect(debtAppendixRow).toBeDefined();
+    expect(debtAppendixRow![3]).toBe('Keluar — Sisa Kliring');
+    expect(debtAppendixRow![9]).toContain('Sisa Kliring: Rp 850.000');
+
+    autoTableCalls.length = 0;
+    exportMonthlyMemberAttachmentsLandscapePdf({
+      snapshot,
+      memberSummaries: allMembers,
+      mode: 'ALL',
+      autoSave: false,
+    });
+
+    expect(autoTableCalls).toHaveLength(2);
+    const table3ARows = autoTableCalls[0].options.body as string[][];
+    expect(table3ARows.find((r) => r[3] === 'Eks Anggota Kliring PDF')).toBeUndefined();
+
+    const table3BRows = autoTableCalls[1].options.body as string[][];
+    const debt3BRow = table3BRows.find((r) => r[3] === 'Eks Anggota Kliring PDF');
+    expect(debt3BRow).toBeDefined();
+    expect(debt3BRow![5]).toBe('Keluar — Sisa Kliring');
+    expect(debt3BRow![6]).toContain('Sisa Kliring: Rp 850.000');
+  });
 });

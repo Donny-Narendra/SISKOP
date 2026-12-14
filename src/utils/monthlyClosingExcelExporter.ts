@@ -5,10 +5,15 @@ import {
 } from '../services/settingsService';
 import {
   computeMonthlyBalanceSheet,
+  formatMonthlyMemberStatusLabel,
   getMonthNameId,
+  normalizeMemberSummaryStatus,
+  resolveDisplayLoanTypes,
+  resolveEffectiveClosingLoan,
   type MonthlyClosingRecord,
   type MonthlyClosingSnapshot,
   type MonthlyMemberSummaryRow,
+  type MonthlyMemberSummaryStatus,
 } from '../services/monthlyClosingService';
 
 export interface ExportMonthlyClosingExcelParams {
@@ -311,7 +316,12 @@ function buildSummarySheet(
     },
     {
       label: `Sisa Piutang Pinjaman (${activeLoans} berkas)`,
-      note: 'Saldo pokok pinjaman aktif',
+      note:
+        toMoney(snapshot.totalSisaKliringReceivable) > 0
+          ? `Saldo pokok pinjaman aktif (termasuk Sisa Kliring Rp ${toMoney(
+              snapshot.totalSisaKliringReceivable
+            ).toLocaleString('id-ID')})`
+          : 'Saldo pokok pinjaman aktif',
       amount: toMoney(snapshot.totalLoanReceivable),
     },
     {
@@ -345,9 +355,21 @@ function buildSummarySheet(
       note: 'Pembelian stok tempo / belum lunas',
       amount: balance.unpaidSupplierDebt,
     },
+    ...(balance.shuAccruedPayable > 0
+      ? [
+          {
+            label: 'Titipan SHU Belum Diambil',
+            note: 'Hak SHU eks-anggota belum dicairkan dari tutup buku RAT',
+            amount: balance.shuAccruedPayable,
+          },
+        ]
+      : []),
     {
       label: 'Subtotal Kewajiban / Hutang',
-      note: 'Simpanan Anggota + Hutang Dagang Supplier',
+      note:
+        balance.shuAccruedPayable > 0
+          ? 'Simpanan Anggota + Hutang Supplier + Titipan SHU Belum Diambil'
+          : 'Simpanan Anggota + Hutang Dagang Supplier',
       amount: balance.totalLiabilities,
       bold: true,
     },
@@ -565,7 +587,7 @@ function createMemberDetailWorksheet(
 
 function formatCommonMemberColumns(
   row: ExcelJSType.Row,
-  isResigned: boolean
+  memberStatus: MonthlyMemberSummaryStatus
 ): void {
   row.height = 20;
   row.font = { name: 'Calibri', size: 10 };
@@ -579,7 +601,14 @@ function formatCommonMemberColumns(
   row.getCell(4).alignment = { horizontal: 'left', vertical: 'middle' };
   row.getCell(5).alignment = { horizontal: 'left', vertical: 'middle' };
   row.getCell(6).alignment = { horizontal: 'center', vertical: 'middle' };
-  if (isResigned) {
+  if (memberStatus === 'RESIGNED_DEBT') {
+    row.getCell(6).font = {
+      name: 'Calibri',
+      size: 10,
+      bold: true,
+      color: { argb: 'FF6D28D9' },
+    };
+  } else if (memberStatus === 'RESIGNED') {
     row.getCell(6).font = {
       name: 'Calibri',
       size: 10,
@@ -640,8 +669,8 @@ function buildSavingsSheet(
     const nrp = String(member.memberNrp || '');
     const name = String(member.memberName || '');
     const satker = member.satker?.trim() || '-';
-    const isResigned = member.memberStatus === 'RESIGNED';
-    const statusText = isResigned ? 'Keluar / Kliring' : 'Aktif';
+    const status = normalizeMemberSummaryStatus(member.memberStatus);
+    const statusText = formatMonthlyMemberStatusLabel(status, 'ui');
 
     const row = ws.addRow([
       idx + 1,
@@ -657,7 +686,7 @@ function buildSavingsSheet(
       { formula: `SUM(G${rowNum}:J${rowNum})`, result: savingsTotal },
     ]);
 
-    formatCommonMemberColumns(row, isResigned);
+    formatCommonMemberColumns(row, status);
 
     for (let col = 7; col <= colCount; col++) {
       const cell = row.getCell(col);
@@ -714,7 +743,7 @@ function buildReceivablesSheet(
   const { snapshot, memberRows, namaKoperasi, monthName, statusLabel } = params;
   const receivablesRows = memberRows.filter((r) => {
     const total =
-      toMoney(r.closingLoan) +
+      resolveEffectiveClosingLoan(r) +
       toMoney(r.closingStoreCredit) +
       toMoney(r.closingFailedDebit);
     return total > 0;
@@ -739,7 +768,7 @@ function buildReceivablesSheet(
 
   receivablesRows.forEach((member, idx) => {
     const rowNum = firstDataRow + idx;
-    const loan = toMoney(member.closingLoan);
+    const loan = resolveEffectiveClosingLoan(member);
     const storeCredit = toMoney(member.closingStoreCredit);
     const failedDebit = toMoney(member.closingFailedDebit);
     const totalObligation = loan + storeCredit + failedDebit;
@@ -753,11 +782,12 @@ function buildReceivablesSheet(
     const nrp = String(member.memberNrp || '');
     const name = String(member.memberName || '');
     const satker = member.satker?.trim() || '-';
-    const isResigned = member.memberStatus === 'RESIGNED';
-    const statusText = isResigned ? 'Keluar / Kliring' : 'Aktif';
+    const status = normalizeMemberSummaryStatus(member.memberStatus);
+    const statusText = formatMonthlyMemberStatusLabel(status, 'ui');
+    const displayTypes = resolveDisplayLoanTypes(member);
     const loanTypesText =
-      loan > 0 && Array.isArray(member.activeLoanTypes) && member.activeLoanTypes.length > 0
-        ? member.activeLoanTypes
+      displayTypes.length > 0
+        ? displayTypes
             .map((lt) => `${lt.typeName}: Rp ${toMoney(lt.remaining).toLocaleString('id-ID')}`)
             .join(' | ')
         : '-';
@@ -776,7 +806,7 @@ function buildReceivablesSheet(
       loanTypesText,
     ]);
 
-    formatCommonMemberColumns(row, isResigned);
+    formatCommonMemberColumns(row, status);
 
     for (let col = 7; col <= 10; col++) {
       const cell = row.getCell(col);
