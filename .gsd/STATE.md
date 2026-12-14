@@ -1,7 +1,7 @@
 ## Current Position
 - **Phase**: 118 (3-Engine Fase 4) — Cutover Mesin 3: Piutang Bergulir (`flexible_credits`: BON_TOKO, DANA_TALANGAN, BAYAR_SENDIRI, guard SISA_KLIRING, manual due_date, overdue Admin override, Angsuran ke-n, cache lokal)
 - **Task**: 16/16 plans complete (Waves 1–7: `118-1` … `118-16`)
-- **Status**: ✅ Complete (Siap menuju Phase 119 / 3-Engine Fase 5)
+- **Status**: ✅ Complete & Verified (`6/6` must-haves PASS — `.gsd/phases/118/VERIFICATION.md`)
 
 ## Last Session Summary
 Phase 118 (3-Engine Fase 4 — Cutover Mesin 3: Piutang Bergulir) selesai 100% across 16 plans in 7 waves:
@@ -10,6 +10,6 @@ Phase 118 (3-Engine Fase 4 — Cutover Mesin 3: Piutang Bergulir) selesai 100% a
 - **Frontend & Backfill (`118-7`..`118-16`)**: Cutover seluruh service & UI (POS `SplitPaymentModal`/`POSPage`, `BukuBesarBonToko`, `BayarBonModal`, `StoreCreditScheduleModal`, `GagalDebet`, `FailedDebitDetailModal`, `SetoranPage`, `PengajuanPinjaman`, `CashFlowReferenceModal`), adaptasi `scripts/backfill-three-engines.mjs`, 162/162 berkas Vitest (2.279 tests), serta 6/6 skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) di `.gsd/phases/118/E2E-REPORT.md` dengan selisih rekonsiliasi **Rp 0**.
 
 ## Next Steps
-1. Rencanakan & eksekusi **Phase 119 (3-Engine Fase 5)** — Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive.
+1. `/plan 119` — Rencanakan & eksekusi **Phase 119 (3-Engine Fase 5)** (Kliring Atomik, `RESIGNED_DEBT`, SHU Tahun Berjalan, & Archive).
 2. Catatan Audit Fase 5: Perluasan CHECK constraint `anggota.membership_status` & `monthly_member_summaries.member_status` untuk menerima `'RESIGNED_DEBT'` dilakukan dengan table-rebuild aman (`PRAGMA foreign_keys = OFF`) pada migrasi Fase 5.
 3. JANGAN terapkan migrasi `0014`–`0017` ke `--remote` sebelum ada persetujuan eksplisit user.
