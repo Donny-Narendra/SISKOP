@@ -1,7 +1,7 @@
 ## Current Position
 - **Phase**: 119 (3-Engine Fase 5 — Fase Final) — Kliring Atomik 3 Mesin (`ACTIVE` -> `RESIGNED_DEBT` -> `RESIGNED`), `SISA_KLIRING`, Pembekuan SHU Berjalan, Tutup Bulan, Laporan Keuangan, & RAT
 - **Task**: All `14/14` plans executed & verified (`119-1` … `119-14` complete, 5-Phase 3-Engine Roadmap COMPLETE)
-- **Status**: ✅ Complete (`--local` D1 verified; `--remote` migrations `0014`–`0018` awaiting explicit user approval)
+- **Status**: ✅ Complete & Verified (`8/8` must-haves PASS — `.gsd/phases/119/VERIFICATION.md`; `--local` D1 verified, `--remote` migrations `0014`–`0018` awaiting explicit user approval)
 
 ## Last Session Summary
 Phase 119 (3-Engine Fase 5 — Fase Final) selesai penuh across all `14` plans (`6` waves) dan menutup Peta Jalan 5 Fase Arsitektur 3 Mesin "1 Baris + JSON":
@@ -14,4 +14,5 @@ Phase 119 (3-Engine Fase 5 — Fase Final) selesai penuh across all `14` plans (
 
 ## Next Steps
 1. **Review & Persetujuan Migrasi `--remote`**: Migrasi `0014`–`0018` saat ini baru diterapkan pada `siskop-db --local` dan **DILARANG** dijalankan ke `--remote` sebelum ada persetujuan eksplisit user.
-2. Setelah disetujui user, lakukan backup D1 produksi sebelum menerapkan `0014`–`0018` serta backfill terverifikasi ke `--remote`.
+2. **Masa Tenggang Arsip Legacy (*Read-Only*)**: Seluruh tabel legacy (`deposit_transactions`, `loan_schedules`, `loan_repayments`, `loan_installments`, `store_credit_*`, `failed_debits*`) dipertahankan utuh sebagai arsip *read-only* (0 `DROP TABLE`) melewati minimal **1 siklus Tutup Bulan penuh** pasca cutover sebelum pertimbangan pembersihan permanen.
+3. Setelah disetujui user, lakukan backup D1 produksi sebelum menerapkan `0014`–`0018` serta backfill terverifikasi ke `--remote`.
