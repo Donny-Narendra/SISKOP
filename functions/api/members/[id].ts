@@ -1,19 +1,14 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
-import type { MemberRow } from './index';
-
-const VALID_MEMBERSHIP_STATUSES = new Set([
-  'ACTIVE',
-  'SUSPENDED',
-  'PENDING_RESIGNED',
-  'READY_TO_RESIGN',
-  'RESIGNED',
-  'BLOCKED',
-]);
+import {
+  VALID_MEMBERSHIP_STATUSES,
+  normalizeLegacyStatus,
+  type MemberRow,
+} from './index';
 
 function getMemberIdFromParams(params: Record<string, string | string[]>): string {
   const raw = params.id;
@@ -138,25 +133,25 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     bindings.push(val);
   }
 
+  let nextMembershipStatus = existing.membership_status;
   if (body.membership_status !== undefined) {
     const upper =
       typeof body.membership_status === 'string' ? body.membership_status.trim().toUpperCase() : '';
     if (!VALID_MEMBERSHIP_STATUSES.has(upper)) {
       return jsonResponse({ error: `Status keanggotaan '${upper}' tidak valid.` }, 400);
     }
+    nextMembershipStatus = upper;
     setClauses.push('membership_status = ?');
     bindings.push(upper);
     if (body.status === undefined) {
       setClauses.push('status = ?');
-      bindings.push(upper === 'ACTIVE' ? 'aktif' : 'nonaktif');
+      bindings.push(normalizeLegacyStatus(undefined, upper));
     }
   }
 
   if (body.status !== undefined) {
-    const lower = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
-    const resolved = lower === 'aktif' || lower === 'active' ? 'aktif' : 'nonaktif';
     setClauses.push('status = ?');
-    bindings.push(resolved);
+    bindings.push(normalizeLegacyStatus(body.status, nextMembershipStatus));
   }
 
   if (body.tgl_awal_anggota !== undefined) {
@@ -248,18 +243,6 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     .bind(memberId)
     .first<MemberRow>();
 
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user.id,
-    userEmail: context.data.user.email,
-    performerName: context.data.user.full_name,
-    tableName: 'anggota',
-    recordId: memberId,
-    action: 'UPDATE',
-    oldData: existing,
-    newData: updated,
-    notes: `Pembaruan profil anggota ${existing.nama} (NRP: ${existing.nrp})`,
-  });
-
   return jsonResponse({ success: true, member: updated }, 200);
 }
 
@@ -290,17 +273,6 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   await context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId).run();
   await bumpSyncVersion(context.env.DB, 'anggota');
   await safeRecalculateDashboardMetrics(context.env.DB);
-
-  await writeAuditLog(context.env.DB, {
-    userId: context.data.user!.id,
-    userEmail: context.data.user!.email,
-    performerName: context.data.user!.full_name,
-    tableName: 'anggota',
-    recordId: memberId,
-    action: 'DELETE',
-    oldData: existing,
-    notes: `Penghapusan anggota ${existing.nama} (NRP: ${existing.nrp})`,
-  });
 
   return jsonResponse({ success: true }, 200);
 };

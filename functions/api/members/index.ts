@@ -1,4 +1,3 @@
-import { writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
@@ -29,11 +28,12 @@ export interface MemberRow {
   updated_at: string;
 }
 
-const VALID_MEMBERSHIP_STATUSES = new Set([
+export const VALID_MEMBERSHIP_STATUSES = new Set([
   'ACTIVE',
   'SUSPENDED',
   'PENDING_RESIGNED',
   'READY_TO_RESIGN',
+  'RESIGNED_DEBT',
   'RESIGNED',
   'BLOCKED',
 ]);
@@ -44,7 +44,10 @@ function normalizeMembershipStatus(raw: unknown, fallback = 'ACTIVE'): string {
   return VALID_MEMBERSHIP_STATUSES.has(upper) ? upper : fallback;
 }
 
-function normalizeLegacyStatus(raw: unknown, membershipStatus: string): 'aktif' | 'nonaktif' {
+export function normalizeLegacyStatus(raw: unknown, membershipStatus: string): 'aktif' | 'nonaktif' {
+  if (membershipStatus === 'RESIGNED' || membershipStatus === 'RESIGNED_DEBT') {
+    return 'nonaktif';
+  }
   if (typeof raw === 'string') {
     const lower = raw.trim().toLowerCase();
     if (lower === 'aktif' || lower === 'active') return 'aktif';
@@ -263,17 +266,6 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   const created = await env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
     .bind(id)
     .first<MemberRow>();
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'anggota',
-    recordId: id,
-    action: 'INSERT',
-    newData: created,
-    notes: `Penambahan anggota baru ${nama} (NRP: ${nrp})`,
-  });
 
   return jsonResponse({ success: true, member: created }, 201);
 };
