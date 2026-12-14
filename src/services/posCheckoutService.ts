@@ -1,4 +1,4 @@
-import { apiFetch } from '../lib/apiClient';
+import { apiFetch, ApiError } from '../lib/apiClient';
 import { getMemberFinancials } from './posCreditService';
 import { getLocalActiveShift, getActiveShiftId, saveLocalActiveShift } from './cashierShiftService';
 import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
@@ -11,7 +11,14 @@ import {
   type DepositEngineState,
 } from '../shared/engines/depositSummaryEngine';
 import type { MemberDeposit } from './depositManagementService';
-import { CheckoutResult } from '../types/pos';
+import {
+  normalizeFlexibleCreditRecord,
+  patchFlexibleCreditCacheAfterPosCheckout,
+  type FlexibleCreditAdminOverrideAuth,
+  type FlexibleCreditOverdueOverride,
+  type FlexibleCreditRecord,
+} from './flexibleCreditService';
+import type { CheckoutResult } from '../types/pos';
 
 export interface CheckoutPayload {
   memberId: string | null;
@@ -27,8 +34,48 @@ export interface CheckoutPayload {
   paidDeposit: number;
   paidCredit: number;
   paymentScheme: string; // 'cash' | 'split' | 'store_credit'
+  creditDueDate?: string | null;
+  overdueOverride?: FlexibleCreditOverdueOverride | null;
+  adminOverrideAuth?: FlexibleCreditAdminOverrideAuth | null;
+  /** @deprecated Tidak lagi dikirim sebagai penjadwal; gunakan `creditDueDate` */
   storeCreditTenor?: number;
   transactionDate?: string | null;
+}
+
+export interface PosCheckoutOverdueDetails {
+  remainingBalance: number;
+  dueDate: string;
+}
+
+export interface PosCheckoutResult extends CheckoutResult {
+  requiresOverdueOverride?: boolean;
+  errorCode?: string;
+  overdueDetails?: PosCheckoutOverdueDetails;
+  flexibleCredit?: FlexibleCreditRecord;
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+function normalizeValidYmd(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return trimmed;
 }
 
 function getLocalTodayYmd(): string {
@@ -272,7 +319,9 @@ async function patchMemberBelanjaCacheAfterCheckout(params: {
   }
 }
 
-export const processCheckout = async (payload: CheckoutPayload): Promise<CheckoutResult> => {
+export const processCheckout = async (
+  payload: CheckoutPayload
+): Promise<PosCheckoutResult> => {
   try {
     // Non-member cash-only validation
     if (!payload.memberId && (payload.paidDeposit > 0 || payload.paidCredit > 0)) {
@@ -280,6 +329,17 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
         success: false,
         error: 'Non-anggota hanya diperbolehkan menggunakan metode pembayaran tunai.',
       };
+    }
+
+    let normalizedCreditDueDate: string | null = null;
+    if (payload.paidCredit > 0) {
+      normalizedCreditDueDate = normalizeValidYmd(payload.creditDueDate);
+      if (!normalizedCreditDueDate) {
+        return {
+          success: false,
+          error: 'Batas waktu pelunasan (due_date) wajib diisi untuk pembayaran Bon Toko.',
+        };
+      }
     }
 
     // Client-side fast validation for deposit & credit scheme
@@ -310,6 +370,43 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
 
     const { txDate: effectiveTxDate } = resolvePosTransactionDate(payload.transactionDate);
 
+    const requestBody: Record<string, unknown> = {
+      member_id: payload.memberId,
+      cashier_id: payload.cashierId,
+      shift_id: effectiveShiftId,
+      subtotal: payload.subtotal,
+      discount: payload.discount,
+      total_amount: payload.totalAmount,
+      paid_cash: payload.paidCash || 0,
+      paid_deposit: payload.paidDeposit || 0,
+      paid_credit: payload.paidCredit || 0,
+      payment_scheme: payload.paymentScheme,
+      transaction_date: effectiveTxDate,
+      items: (payload.cart || []).map((item) => ({
+        product_id: item.id ?? item.product_id,
+        product_name: item.name || item.product_name || 'Produk',
+        qty: item.qty ?? item.quantity,
+        price: item.price ?? item.unit_price,
+      })),
+    };
+
+    if (payload.paidCredit > 0 && normalizedCreditDueDate) {
+      requestBody.credit_due_date = normalizedCreditDueDate;
+    }
+    if (payload.overdueOverride) {
+      requestBody.overdue_override = {
+        approved: payload.overdueOverride.approved,
+        reason: String(payload.overdueOverride.reason ?? '').trim(),
+      };
+    }
+    if (payload.adminOverrideAuth) {
+      requestBody.admin_override_auth = {
+        email: String(payload.adminOverrideAuth.email ?? '').trim(),
+        password: String(payload.adminOverrideAuth.password ?? ''),
+        reason: String(payload.adminOverrideAuth.reason ?? '').trim(),
+      };
+    }
+
     const res = await apiFetch<{
       success: boolean;
       sale_id?: string;
@@ -318,28 +415,10 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       saleNumber?: string;
       paid_cash?: number;
       shift_id?: string | null;
+      flexible_credit?: Record<string, unknown> | null;
     }>('/api/pos/checkout', {
       method: 'POST',
-      body: JSON.stringify({
-        member_id: payload.memberId,
-        cashier_id: payload.cashierId,
-        shift_id: effectiveShiftId,
-        subtotal: payload.subtotal,
-        discount: payload.discount,
-        total_amount: payload.totalAmount,
-        paid_cash: payload.paidCash || 0,
-        paid_deposit: payload.paidDeposit || 0,
-        paid_credit: payload.paidCredit || 0,
-        payment_scheme: payload.paymentScheme,
-        store_credit_tenor: payload.storeCreditTenor,
-        transaction_date: effectiveTxDate,
-        items: (payload.cart || []).map((item) => ({
-          product_id: item.id ?? item.product_id,
-          product_name: item.name || item.product_name || 'Produk',
-          qty: item.qty ?? item.quantity,
-          price: item.price ?? item.unit_price,
-        })),
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     const resolvedSaleId = res.sale_id || res.saleId || '';
@@ -360,13 +439,100 @@ export const processCheckout = async (payload: CheckoutPayload): Promise<Checkou
       });
     }
 
+    let patchedFlexibleCredit: FlexibleCreditRecord | undefined;
+    if (payload.paidCredit > 0 && res.flexible_credit) {
+      await patchFlexibleCreditCacheAfterPosCheckout(res.flexible_credit);
+      patchedFlexibleCredit = normalizeFlexibleCreditRecord(res.flexible_credit);
+    }
+
     return {
       success: true,
       saleId: resolvedSaleId,
       saleNumber: resolvedSaleNumber,
+      ...(patchedFlexibleCredit ? { flexibleCredit: patchedFlexibleCredit } : {}),
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Checkout error:', error);
-    return { success: false, error: error?.message || 'Gagal memproses transaksi kasir.' };
+    const errRecord = asPlainObject(error);
+    const status =
+      error instanceof ApiError
+        ? error.status
+        : typeof errRecord?.status === 'number'
+          ? errRecord.status
+          : 0;
+    const data = asPlainObject(error instanceof ApiError ? error.data : errRecord?.data);
+    const details = asPlainObject(data?.details) ?? data;
+    const errorCode =
+      (typeof data?.code === 'string' && data.code.trim()) ||
+      (error instanceof ApiError && typeof error.code === 'string' && error.code.trim()) ||
+      (typeof errRecord?.code === 'string' && errRecord.code.trim()) ||
+      '';
+    const message =
+      (error instanceof Error && error.message) ||
+      (typeof data?.error === 'string' && data.error.trim()) ||
+      (typeof data?.message === 'string' && data.message.trim()) ||
+      'Gagal memproses transaksi kasir.';
+
+    if (
+      (status === 409 || status === 403) &&
+      errorCode === 'OVERDUE_ADMIN_APPROVAL_REQUIRED'
+    ) {
+      return {
+        success: false,
+        error: message,
+        requiresOverdueOverride: true,
+        errorCode: 'OVERDUE_ADMIN_APPROVAL_REQUIRED',
+        overdueDetails: {
+          remainingBalance: Math.max(
+            0,
+            Math.round(
+              Number(
+                details?.remaining_balance ??
+                  details?.remainingBalance ??
+                  data?.remaining_balance ??
+                  0
+              ) || 0
+            )
+          ),
+          dueDate: String(details?.due_date ?? details?.dueDate ?? data?.due_date ?? ''),
+        },
+      };
+    }
+
+    if (status === 403 && errorCode === 'INVALID_ADMIN_OVERRIDE_CREDENTIALS') {
+      const hasOverdueDetails =
+        details?.due_date !== undefined ||
+        details?.dueDate !== undefined ||
+        details?.remaining_balance !== undefined ||
+        details?.remainingBalance !== undefined;
+      return {
+        success: false,
+        error: message,
+        requiresOverdueOverride: true,
+        errorCode: 'INVALID_ADMIN_OVERRIDE_CREDENTIALS',
+        ...(hasOverdueDetails
+          ? {
+              overdueDetails: {
+                remainingBalance: Math.max(
+                  0,
+                  Math.round(
+                    Number(
+                      details?.remaining_balance ??
+                        details?.remainingBalance ??
+                        data?.remaining_balance ??
+                        0
+                    ) || 0
+                  )
+                ),
+                dueDate: String(
+                  details?.due_date ?? details?.dueDate ?? data?.due_date ?? ''
+                ),
+              },
+            }
+          : {}),
+      };
+    }
+
+    return { success: false, error: message };
   }
 };
