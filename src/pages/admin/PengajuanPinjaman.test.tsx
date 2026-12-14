@@ -21,6 +21,7 @@ import {
   MIN_REMAINING_THP,
 } from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
+import type { FlexibleCreditRecord } from '../../services/flexibleCreditService';
 import { apiFetch } from '../../lib/apiClient';
 import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
 
@@ -1721,12 +1722,16 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
     });
   });
 
-  describe('Phase 117 Engine 1: Parallel Multi-Type Loans, Top-Up by loan_type_code, & BAYAR_SENDIRI', () => {
-    it('renders parallel-active-loans-panel allowing parallel different loan_type_code without triggering Top-Up settlement', () => {
+  describe('Phase 117/118: Parallel Multi-Type Loans, BSSIPA (Mesin 1) vs BAYAR_SENDIRI (Mesin 3)', () => {
+    it('labels BSSIPA as Bayar Sendiri (Berjadwal/Markup) on Mesin 1 and renders BAYAR_SENDIRI as Mesin 3 Piutang Bergulir without calling /api/loans', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockClear();
+
       const loanTypes: LoanType[] = [
         { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler', max_duration_months: 24, is_active: true },
         { id: 'lt-khusus', code: 'KHUSUS', name: 'Pinjaman Khusus', max_duration_months: 12, is_active: true },
-        { id: 'lt-bs', code: 'BAYAR_SENDIRI', name: 'Bayar Sendiri (Mandiri)', max_duration_months: 12, is_active: true },
+        { id: 'lt-bssipa', code: 'BSSIPA', name: 'Bayar Sendiri', max_duration_months: 100, is_active: true },
+        { id: 'lt-bs', code: 'BAYAR_SENDIRI', name: 'Bayar Sendiri (Legacy)', max_duration_months: 12, is_active: true },
       ];
       const activeRegulerBreakdown = [
         {
@@ -1745,6 +1750,7 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
         },
       ];
 
+      // 1. Parallel Mesin 1 + dropdown label verification (BSSIPA vs BAYAR_SENDIRI)
       const parallelHtml = renderToStaticMarkup(
         <PengajuanPinjaman
           initialSelectedAnggota="m-1"
@@ -1769,19 +1775,151 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(parallelHtml).toContain('Paralel Tetap Berjalan');
       expect(parallelHtml).toContain('REGULER');
       expect(parallelHtml).not.toContain('data-testid="same-type-active-loan-alert"');
+      expect(parallelHtml).toContain('Bayar Sendiri (Berjadwal/Markup) (Maks. 100 Bulan)');
+      expect(parallelHtml).toContain('<option value="BAYAR_SENDIRI">Pinjaman Bayar Sendiri (Piutang Bergulir)</option>');
+      expect(parallelHtml).not.toContain('Bayar Sendiri (Legacy)');
+      expect(parallelHtml).not.toContain('Gagal Debet');
+
+      // 2. BSSIPA tetap berjalan di Mesin 1 (tidak masuk mode Mesin 3)
+      const bssipaHtml = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '1001', nama: 'Budi Paralel' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="lt-bssipa"
+          initialAmount={3000000}
+          initialTenor={6}
+        />
+      );
+      expect(bssipaHtml).toContain('Bayar Sendiri (Berjadwal/Markup)');
+      expect(bssipaHtml).not.toContain('data-testid="bayar-sendiri-mesin3-form"');
+      expect(bssipaHtml).toContain('Tenor (Bulan)');
+      expect(bssipaHtml).toContain('Simulasi &amp; Kelayakan');
+      expect(bssipaHtml).not.toContain('Gagal Debet');
+
+      // 3. BAYAR_SENDIRI berjalan penuh di Mesin 3 (saldo berjalan, manual due_date, simulasi akumulasi, Angsuran ke-n)
+      const existingBayarSendiriCycle: FlexibleCreditRecord = {
+        id: 'fc-bs-001',
+        member_id: 'm-1',
+        credit_type: 'BAYAR_SENDIRI',
+        opened_date: '2026-06-01',
+        last_addition_date: '2026-06-01',
+        due_date: '2026-07-15',
+        total_principal_accumulated: 2000000,
+        total_paid: 500000,
+        remaining_balance: 1500000,
+        addition_count: 1,
+        installment_count: 1,
+        status: 'ACTIVE',
+        closed_at: null,
+        additions: [
+          {
+            seq: 1,
+            date: '2026-06-01',
+            period: '2026-06',
+            amount: 2000000,
+            due_date: '2026-07-15',
+            ref: 'BS-001',
+            notes: 'Pencairan awal Bayar Sendiri',
+          },
+        ],
+        installments: [
+          {
+            installment_number: 1,
+            date: '2026-06-10',
+            period: '2026-06',
+            amount: 500000,
+            balance_after: 1500000,
+            method: 'tunai',
+            ref: 'ANG-BS-001',
+          },
+        ],
+        monthly_summary: {},
+        yearly_summary: {},
+        created_at: '2026-06-01T00:00:00.000Z',
+        updated_at: '2026-06-10T00:00:00.000Z',
+      };
 
       const bayarSendiriHtml = renderToStaticMarkup(
         <PengajuanPinjaman
           initialSelectedAnggota="m-1"
           initialAnggotaList={[{ id: 'm-1', nrp: '1001', nama: 'Budi Paralel' }]}
           initialLoanTypes={loanTypes}
-          initialSelectedLoanTypeId="lt-bs"
-          initialActiveLoanBreakdown={activeRegulerBreakdown}
+          initialSelectedLoanTypeId="BAYAR_SENDIRI"
+          initialAmount={1000000}
+          initialLoanDate="2026-06-20"
+          initialBayarSendiriCredits={[existingBayarSendiriCycle]}
         />
       );
-      expect(bayarSendiriHtml).toContain('Bayar Sendiri (Mandiri)');
+
       expect(bayarSendiriHtml).toContain('data-testid="badge-bayar-sendiri"');
-      expect(bayarSendiriHtml).toContain('BAYAR_SENDIRI (Pembayaran Mandiri)');
+      expect(bayarSendiriHtml).toContain('Pinjaman Bayar Sendiri (Piutang Bergulir — Mesin 3, 0% Bunga)');
+      expect(bayarSendiriHtml).toContain('data-testid="bayar-sendiri-mesin3-form"');
+      expect(bayarSendiriHtml).toContain('Pencairan &amp; Akumulasi Piutang Bergulir (Mesin 3)');
+      expect(bayarSendiriHtml).toContain('data-testid="bayar-sendiri-accumulation-box"');
+      expect(bayarSendiriHtml).toContain('Siklus Aktif Berjalan (Mode Akumulasi)');
+      expect(bayarSendiriHtml).toContain('1.500.000');
+      expect(bayarSendiriHtml).toContain('1.000.000');
+      expect(bayarSendiriHtml).toContain('2.500.000');
+      expect(bayarSendiriHtml).toContain('data-testid="input-bayar-sendiri-due-date"');
+      expect(bayarSendiriHtml).toContain('Wajib diisi manual oleh petugas (tanpa tanggal bawaan).');
+      expect(bayarSendiriHtml).toContain('data-testid="bayar-sendiri-simulation-panel"');
+      expect(bayarSendiriHtml).toContain('Simulasi Piutang Bergulir');
+      expect(bayarSendiriHtml).toContain('Batas Waktu Sebelumnya');
+      expect(bayarSendiriHtml).toContain('2026-07-15');
+      expect(bayarSendiriHtml).toContain('data-testid="bayar-sendiri-manage-panel"');
+      expect(bayarSendiriHtml).toContain('Kelola &amp; Angsuran ke-n Piutang Bayar Sendiri');
+      expect(bayarSendiriHtml).toContain('Bayar Angsuran ke-2 (Nominal Bebas)');
+      expect(bayarSendiriHtml).toContain('Lunasi Penuh');
+      expect(bayarSendiriHtml).toContain('Angsuran ke-1');
+      expect(bayarSendiriHtml).toContain('Batalkan Angsuran');
+      expect(bayarSendiriHtml).toContain('Tambah Akumulasi Bayar Sendiri');
+      // Tidak memakai kontrol tenor terjadwal Mesin 1 dan bebas istilah Gagal Debet
+      expect(bayarSendiriHtml).not.toContain('Tenor (Bulan)');
+      expect(bayarSendiriHtml).not.toContain('Simulasi &amp; Kelayakan');
+      expect(bayarSendiriHtml).not.toContain('data-testid="same-type-active-loan-alert"');
+      expect(bayarSendiriHtml).not.toContain('Gagal Debet');
+
+      // 4. Overdue BAYAR_SENDIRI memunculkan panel persetujuan overdue React (tanpa native dialog)
+      const overdueCycle: FlexibleCreditRecord = {
+        ...existingBayarSendiriCycle,
+        due_date: '2026-06-10',
+      };
+      const overdueBayarSendiriHtml = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-1"
+          initialAnggotaList={[{ id: 'm-1', nrp: '1001', nama: 'Budi Paralel' }]}
+          initialLoanTypes={loanTypes}
+          initialSelectedLoanTypeId="BAYAR_SENDIRI"
+          initialAmount={500000}
+          initialLoanDate="2026-06-20"
+          initialBayarSendiriCredits={[overdueCycle]}
+        />
+      );
+      expect(overdueBayarSendiriHtml).toContain('data-testid="bayar-sendiri-overdue-override-panel"');
+      expect(overdueBayarSendiriHtml).toContain('Persetujuan Overdue Admin Diperlukan');
+      expect(overdueBayarSendiriHtml).toContain('Email Admin');
+      expect(overdueBayarSendiriHtml).toContain('Password Admin');
+      expect(overdueBayarSendiriHtml).toContain('Alasan Persetujuan Overdue');
+      expect(overdueBayarSendiriHtml).not.toContain('Gagal Debet');
+
+      // 5. Guard submitLoanApplication menolak BAYAR_SENDIRI tanpa memanggil POST /api/loans
+      await expect(
+        submitLoanApplication(
+          'm-1',
+          'Bayar Sendiri',
+          2000000,
+          12,
+          'BAYAR_SENDIRI',
+          12,
+          undefined,
+          undefined,
+          undefined,
+          '2026-06-20',
+          'BAYAR_SENDIRI'
+        )
+      ).rejects.toThrow('Mesin 3');
+      expect(mockedApiFetch).not.toHaveBeenCalledWith('/api/loans', expect.anything());
     });
 
     it('loads realtime parallel and same-type loans via getRealtimeMemberLoans without loan_schedules and renders both panels simultaneously', async () => {

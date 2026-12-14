@@ -42,30 +42,26 @@ vi.mock('../../services/storeCreditLedgerService', async (importOriginal) => {
       totalTransactions: 12,
     }),
     getStoreCreditLedger: vi.fn().mockResolvedValue({ items: [], summary: {}, totalItems: 0 }),
+    getAllStoreCreditCycles: vi.fn().mockResolvedValue([]),
     exportStoreCreditToExcel: vi.fn().mockResolvedValue(undefined),
+    exportStoreCreditBillingBySatkerExcel: vi.fn().mockResolvedValue(undefined),
     getMemberActiveDebt: vi.fn().mockResolvedValue(500000),
     getMembersWithDebt: vi.fn().mockResolvedValue([]),
     settleStoreCredit: vi.fn().mockResolvedValue({ id: 'scp-1' }),
+    payStoreCreditInstallment: vi.fn().mockResolvedValue({ success: true, installmentNumber: 2 }),
     syncUnrecordedStoreCreditPaymentsToCashFlow: vi.fn().mockResolvedValue({ syncedCount: 0 }),
-    getActiveStoreCreditPlans: vi.fn().mockResolvedValue([
-      {
-        id: 'plan-1',
-        member_id: 'm-1',
-        previous_unpaid_balance: 300000,
-        new_credit_amount: 300000,
-        total_consolidated_debt: 600000,
-        tenor_months: 3,
-        monthly_installment: 200000,
-        status: 'active',
-        anggota: { id: 'm-1', nama: 'Sertu Budi', nrp: '12345', tanggal_lahir: '1985-05-20' },
-        schedules: [
-          { id: 's-1', plan_id: 'plan-1', member_id: 'm-1', period_number: 1, target_amount: 200000, paid_amount: 200000, status: 'paid', due_date: '2026-12-01' },
-          { id: 's-2', plan_id: 'plan-1', member_id: 'm-1', period_number: 2, target_amount: 200000, paid_amount: 0, status: 'unpaid', due_date: '2027-01-01' },
-          { id: 's-3', plan_id: 'plan-1', member_id: 'm-1', period_number: 3, target_amount: 200000, paid_amount: 0, status: 'unpaid', due_date: '2027-02-01' },
-        ],
-      },
-    ]),
+    getActiveStoreCreditPlans: vi.fn().mockResolvedValue([]),
     payStoreCreditSchedule: vi.fn().mockResolvedValue({ success: true, scheduleId: 's-2' }),
+  };
+});
+
+// Mock flexibleCreditService
+vi.mock('../../services/flexibleCreditService', async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    getSyncedActiveFlexibleCredits: vi.fn().mockResolvedValue([]),
+    getFlexibleCreditDetail: vi.fn().mockResolvedValue(null),
   };
 });
 
@@ -79,15 +75,17 @@ describe('BukuBesarBonToko Page Component', () => {
     vi.clearAllMocks();
   });
 
-  it('renders page layout, header title, and action buttons', () => {
+  it('renders page layout, header title, and Mesin 3 action buttons without Gagal Debet terminology', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
-    expect(html).toContain('Buku Besar Bon Toko');
+    expect(html).toContain('Buku Besar Bon Toko (Piutang Kasir)');
+    expect(html).toContain('Bayar Angsuran Bon');
+    expect(html).toContain('Siklus &amp; Angsuran ke-n');
     expect(html).toContain('Ekspor Excel (.xlsx)');
     expect(html).toContain('Cetak Rekening Bon');
     expect(html).toContain('Segarkan');
-    expect(html).toContain('Jadwal Angsuran (Potong Gaji)');
     expect(html).not.toContain('Catat Pelunasan Bon');
+    expect(html).not.toContain('Gagal Debet');
   });
 
   it('renders 4 Top KPI Cards correctly', () => {
@@ -116,47 +114,50 @@ describe('BukuBesarBonToko Page Component', () => {
     expect(html).toContain('Cari nama, NRP, no. struk, bukti bayar...');
   });
 
-  it('renders table columns for store credit ledger format', () => {
+  it('renders Mesin 3 table columns (Akumulasi Utang, Total Terbayar, Sisa Utang, Progres Angsuran, Batas Waktu)', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
+    expect(html).toContain('Daftar Siklus Piutang Bergulir Bon Toko');
     expect(html).toContain('No');
-    expect(html).toContain('Tanggal &amp; Jam');
     expect(html).toContain('Anggota');
-    expect(html).toContain('Jenis Mutasi');
-    expect(html).toContain('No. Bukti / Struk');
-    expect(html).toContain('Kasir / Petugas');
-    expect(html).toContain('Tambah Utang (+)');
-    expect(html).toContain('Pelunasan (-)');
-    expect(html).toContain('Sisa Utang Anggota');
+    expect(html).toContain('Akumulasi Utang');
+    expect(html).toContain('Total Terbayar');
+    expect(html).toContain('Sisa Utang');
+    expect(html).toContain('Progres Angsuran');
+    expect(html).toContain('Batas Waktu');
     expect(html).toContain('Status');
     expect(html).toContain('Aksi');
+    expect(html).not.toContain('Jadwal Angsuran Bon Toko (Potong Gaji)');
+    expect(html).not.toContain('Gagal Debet');
   });
 
   it('renders loading state on initial render', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
-    expect(html).toContain('Memuat mutasi buku besar bon toko...');
+    expect(html).toContain('Memuat siklus buku besar bon toko...');
   });
 
-  it('renders tab switcher for Mutasi Buku Besar Bon and Jadwal Angsuran Bon Toko (Potong Gaji)', () => {
+  it('renders tab switcher for Siklus & Angsuran Bon Toko and Mutasi Buku Besar Bon', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
+    expect(html).toContain('Siklus &amp; Angsuran Bon Toko');
     expect(html).toContain('Mutasi Buku Besar Bon');
-    expect(html).toContain('Jadwal Angsuran Bon Toko (Potong Gaji)');
   });
 
-  it('renders parent-child view mode toggle buttons (Kelompokkan per Nota vs Semua Baris Datar)', () => {
+  it('renders cycle scope filter toggles (Siklus Aktif, Siklus Lunas, Semua Siklus)', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
-    expect(html).toContain('Kelompokkan per Nota');
-    expect(html).toContain('Semua Baris Datar');
+    expect(html).toContain('Siklus Aktif');
+    expect(html).toContain('Siklus Lunas');
+    expect(html).toContain('Semua Siklus');
   });
 
-  it('maintains complete isolation from loan matrix and loans table', () => {
+  it('maintains complete isolation from loan matrix, loans table, and Gagal Debet terminology', () => {
     const html = renderToStaticMarkup(<BukuBesarBonToko />);
 
     expect(html).not.toContain('/admin/loan-matrix');
     expect(html).not.toContain('Matriks Pinjaman');
+    expect(html).not.toContain('Gagal Debet');
   });
 
   it('renders Filter Satker dropdown and Ekspor Tagihan Bon (.xlsx) button', () => {
