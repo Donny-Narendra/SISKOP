@@ -587,6 +587,31 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     return jsonResponse({ error: 'Format body JSON tidak valid.' }, 400);
   }
 
+  const rawLoanTypeInput =
+    typeof body.loan_type === 'string' ? body.loan_type.trim().toUpperCase() : '';
+  const requestedLoanTypeId =
+    typeof body.loan_type_id === 'string' ? body.loan_type_id.trim() : '';
+  const requestedLoanTypeCode =
+    typeof body.loan_type_code === 'string'
+      ? body.loan_type_code.trim().toUpperCase()
+      : '';
+
+  if (
+    rawLoanTypeInput === 'BAYAR_SENDIRI' ||
+    requestedLoanTypeCode === 'BAYAR_SENDIRI' ||
+    requestedLoanTypeId.toUpperCase() === 'BAYAR_SENDIRI'
+  ) {
+    return jsonResponse(
+      {
+        error:
+          'Pinjaman BAYAR_SENDIRI dikelola oleh Mesin 3 (Piutang Bergulir). Gunakan endpoint /api/flexible-credits.',
+        code: 'USE_FLEXIBLE_CREDITS_ENGINE',
+        redirect_endpoint: '/api/flexible-credits',
+      },
+      400
+    );
+  }
+
   const memberId = typeof body.member_id === 'string' ? body.member_id.trim() : '';
   if (!memberId) {
     return jsonResponse({ error: 'member_id wajib diisi.' }, 400);
@@ -603,12 +628,6 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
 
   let loanType: LoanTypeRow | null = null;
-  const requestedLoanTypeId =
-    typeof body.loan_type_id === 'string' ? body.loan_type_id.trim() : '';
-  const requestedLoanTypeCode =
-    typeof body.loan_type_code === 'string'
-      ? body.loan_type_code.trim().toUpperCase()
-      : '';
 
   if (requestedLoanTypeId) {
     loanType = await env.DB.prepare(
@@ -625,7 +644,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     )
       .bind(requestedLoanTypeCode)
       .first<LoanTypeRow>();
-    if (!loanType && requestedLoanTypeCode !== 'BAYAR_SENDIRI') {
+    if (!loanType) {
       return jsonResponse({ error: 'Jenis pinjaman tidak ditemukan.' }, 404);
     }
   } else {
@@ -635,6 +654,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (!loanType) {
       return jsonResponse({ error: 'Tidak ada jenis pinjaman yang aktif di sistem.' }, 400);
     }
+  }
+
+  if (String(loanType.code || '').trim().toUpperCase() === 'BAYAR_SENDIRI') {
+    return jsonResponse(
+      {
+        error:
+          'Pinjaman BAYAR_SENDIRI dikelola oleh Mesin 3 (Piutang Bergulir). Gunakan endpoint /api/flexible-credits.',
+        code: 'USE_FLEXIBLE_CREDITS_ENGINE',
+        redirect_endpoint: '/api/flexible-credits',
+      },
+      400
+    );
   }
 
   const resolvedLoanTypeCode =
