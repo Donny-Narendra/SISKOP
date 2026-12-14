@@ -6,7 +6,10 @@ import {
 } from '../../lib/d1Helpers';
 import {
   analyzeFlexibleCreditsForPeriod,
-  calculateRepaymentPortions,
+  collectLoanMarginRealizationsForRange,
+  computeMemberSavingsAsOf,
+  computeShuAccruedPayableAsOf,
+  computeSingleLoanRemainingAsOf,
   consolidateTopupRows,
   deduplicateClearanceRows,
   ensureFiscalSummariesFresh,
@@ -14,14 +17,19 @@ import {
   extractValidYmd,
   filterRedundantLegacyRepayments,
   getMonthDateBounds,
+  indexEngine1Loans,
   isOpeningCashFlowCategory,
   isPosCashSaleCategory,
-  isTopupCompensationPaymentMethod,
   isValidYmd,
-  resolveRepaymentEffectiveYmd,
   type CashFlowItemLike,
+  type FiscalDepositTxQueryRow,
+  type FiscalLoanQueryRow,
+  type FiscalMemberDepositQueryRow,
   type FiscalMonthlySummaryRow,
+  type FiscalRepaymentQueryRow,
+  type FiscalYearClosingShuQueryRow,
   type FlexibleCreditSummaryQueryRow,
+  type TitipanShuCashFlowQueryRow,
 } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 
@@ -247,11 +255,10 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     priorSalesRes,
     periodCfRes,
     periodSalesRes,
-    topupLoansRes,
+    allLoansRes,
     periodSaleItemsRes,
     allRepaymentsRes,
     opnameAdjRes,
-    allLoansAsOfRes,
     allDepositTxRes,
     allMemberDepositsRes,
     allActiveProductsRes,
@@ -262,6 +269,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     failedDebitsRes,
     flexibleCreditsRes,
     closedFiscalRow,
+    allClosedYearClosingsRes,
+    titipanShuPayoutsRes,
   ] = await Promise.all([
     skipPrePeriodScan
       ? Promise.resolve({ results: [] as Array<{ id: string; direction: string; amount: number; category: string; reference_id: string | null; description: string | null; created_at: string }> })
@@ -340,21 +349,16 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       }>(),
     db
       .prepare(
-        `SELECT id, loan_number, refinanced_loan_id, topup_settlement_amount,
-                transaction_date, disbursed_at, approved_at, created_at, notes
-         FROM loans`
+        `SELECT l.id, l.loan_number, l.member_id, l.refinanced_loan_id, l.topup_settlement_amount,
+                l.amount, l.principal_amount, l.cost_price, l.markup_amount, l.sisa_pinjaman, l.status,
+                l.transaction_date, l.disbursed_at, l.start_date, l.approved_at, l.created_at, l.notes,
+                l.item_description, l.remaining_principal, l.paid_principal, l.closed_at, l.closed_reason,
+                l.payment_history_json, l.monthly_summary_json, l.yearly_summary_json,
+                a.nrp AS member_nrp, a.nama AS member_nama
+         FROM loans l
+         LEFT JOIN anggota a ON a.id = l.member_id`
       )
-      .all<{
-        id: string;
-        loan_number: string | null;
-        refinanced_loan_id: string | null;
-        topup_settlement_amount: number | null;
-        transaction_date: string | null;
-        disbursed_at: string | null;
-        approved_at: string | null;
-        created_at: string;
-        notes: string | null;
-      }>(),
+      .all<FiscalLoanQueryRow>(),
     db
       .prepare(
         `SELECT
@@ -411,38 +415,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
          LEFT JOIN loans l ON l.id = lr.loan_id
          LEFT JOIN anggota a ON a.id = l.member_id`
       )
-      .all<{
-        id: string;
-        loan_id: string;
-        schedule_id: string | null;
-        amount_paid: number;
-        principal_portion: number;
-        margin_portion: number;
-        period_year: number | null;
-        period_month: number | null;
-        transaction_date: string | null;
-        payment_date: string | null;
-        payment_method: string | null;
-        receipt_number: string | null;
-        notes: string | null;
-        created_at: string;
-        sched_period_number: number | null;
-        sched_target_amount: number | null;
-        sched_principal_portion: number | null;
-        sched_margin_portion: number | null;
-        sched_paid_amount: number | null;
-        sched_status: string | null;
-        loan_number: string | null;
-        member_id: string | null;
-        loan_amount: number | null;
-        loan_principal_amount: number | null;
-        loan_cost_price: number | null;
-        loan_markup_amount: number | null;
-        loan_item_description: string | null;
-        loan_status: string | null;
-        member_nrp: string | null;
-        member_nama: string | null;
-      }>(),
+      .all<FiscalRepaymentQueryRow>(),
     db
       .prepare(
         `SELECT
@@ -468,41 +441,16 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       }>(),
     db
       .prepare(
-        `SELECT id, member_id, amount, principal_amount, sisa_pinjaman, status,
-                transaction_date, disbursed_at, start_date, created_at
-         FROM loans`
-      )
-      .all<{
-        id: string;
-        member_id: string;
-        amount: number;
-        principal_amount: number;
-        sisa_pinjaman: number;
-        status: string;
-        transaction_date: string | null;
-        disbursed_at: string | null;
-        start_date: string | null;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
         `SELECT member_deposit_id, transaction_type, amount, for_year, for_month, transaction_date, created_at
          FROM deposit_transactions`
       )
-      .all<{
-        member_deposit_id: string;
-        transaction_type: string;
-        amount: number;
-        for_year: number | null;
-        for_month: number | null;
-        transaction_date: string | null;
-        created_at: string;
-      }>(),
-    db.prepare('SELECT id, balance, created_at FROM member_deposits').all<{
-      id: string;
-      balance: number;
-      created_at: string;
-    }>(),
+      .all<FiscalDepositTxQueryRow>(),
+    db
+      .prepare(
+        `SELECT id, deposit_type_code, status, balance, monthly_summary_json, yearly_summary_json, created_at
+         FROM member_deposits`
+      )
+      .all<FiscalMemberDepositQueryRow>(),
     db
       .prepare('SELECT id, stock, buy_price, is_active FROM products WHERE is_active = 1 AND stock > 0')
       .all<{ id: string; stock: number; buy_price: number; is_active: number }>(),
@@ -576,6 +524,25 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       )
       .bind(endYearNum)
       .first<Record<string, unknown>>(),
+    db
+      .prepare(
+        `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
+         FROM fiscal_year_closings
+         WHERE UPPER(COALESCE(status, 'CLOSED')) = 'CLOSED'`
+      )
+      .all<FiscalYearClosingShuQueryRow>(),
+    db
+      .prepare(
+        `SELECT id, direction, amount, category,
+                COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) AS eff_date,
+                created_at
+         FROM cash_flow
+         WHERE LOWER(COALESCE(direction, '')) = 'out'
+           AND UPPER(REPLACE(REPLACE(TRIM(COALESCE(category, '')), ' ', '_'), '-', '_')) = 'PEMBAYARAN_TITIPAN_SHU'
+           AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
+      )
+      .bind(endDate)
+      .all<TitipanShuCashFlowQueryRow>(),
   ]);
 
   // ── A. Arus Kas (Opening Balance + Period Rows + Top-Up Consolidation) ──
@@ -648,7 +615,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     }
 
     const rawDesc = String(r.description || '').trim();
-    const catUpper = cat.trim().toUpperCase();
+    const catUpper = cat.trim().toUpperCase().replace(/[\s-]+/g, '_');
     const desc =
       rawDesc !== ''
         ? rawDesc
@@ -656,7 +623,15 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
           ? 'Saldo Awal Simpanan Anggota (Pokok, Wajib, Belanja & Lebaran - Cut-Off)'
           : catUpper === 'MODAL_KASIR_AWAL'
             ? 'Penyerahan Modal Kas Kecil Awal Shift Kasir'
-            : '-';
+            : catUpper === 'KLIRING_ANGGOTA_KELUAR'
+              ? 'Kliring Anggota Keluar'
+              : catUpper === 'PELUNASAN_DEFISIT_KLIRING'
+                ? 'Pelunasan Defisit Kliring Anggota Keluar'
+                : catUpper === 'PEMBAYARAN_ANGSURAN_SISA_KLIRING' || catUpper === 'PELUNASAN_SISA_KLIRING'
+                  ? 'Pembayaran Angsuran Sisa Kliring'
+                  : catUpper === 'PEMBAYARAN_TITIPAN_SHU'
+                    ? 'Pembayaran Titipan SHU Belum Diambil'
+                    : '-';
 
     rawPeriodItems.push({
       id: r.id,
@@ -709,8 +684,23 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     }
   }
 
+  const allLoans = allLoansRes.results ?? [];
+  const { byId: engine1ById, engine1LoanIds } = indexEngine1Loans(allLoans);
+
   rawPeriodItems.sort(compareChronological);
-  const topupRelations = extractTopupRelationsFromLoans(topupLoansRes.results ?? []);
+  const topupRelations = extractTopupRelationsFromLoans(
+    allLoans.map((l) => ({
+      id: l.id,
+      loan_number: l.loan_number ?? null,
+      refinanced_loan_id: l.refinanced_loan_id ?? null,
+      topup_settlement_amount: l.topup_settlement_amount ?? null,
+      transaction_date: l.transaction_date,
+      disbursed_at: l.disbursed_at,
+      approved_at: l.approved_at ?? null,
+      created_at: l.created_at,
+      notes: l.notes ?? null,
+    }))
+  );
   const consolidatedRows = consolidateTopupRows(rawPeriodItems, topupRelations).sort(
     compareChronological
   );
@@ -810,8 +800,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     });
   }
 
-  // Realisasi margin pembiayaan barang
-  const repaymentsByLoan = new Map<string, typeof allRepaymentsRes.results>();
+  // Realisasi margin pembiayaan barang (100% Engine 1 JSON + fallback pra-cutover loan_repayments)
+  const repaymentsByLoan = new Map<string, FiscalRepaymentQueryRow[]>();
   for (const r of allRepaymentsRes.results ?? []) {
     if (!r.loan_id) continue;
     const bucket = repaymentsByLoan.get(r.loan_id) ?? [];
@@ -819,12 +809,24 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     repaymentsByLoan.set(r.loan_id, bucket);
   }
 
-  const cleanedAllRepayments: NonNullable<typeof allRepaymentsRes.results> = [];
-  for (const bucket of repaymentsByLoan.values()) {
-    cleanedAllRepayments.push(...filterRedundantLegacyRepayments(bucket));
+  const cleanedRepaymentsByLoan = new Map<string, FiscalRepaymentQueryRow[]>();
+  const cleanedAllRepayments: FiscalRepaymentQueryRow[] = [];
+  for (const [loanId, bucket] of repaymentsByLoan.entries()) {
+    const cleaned = filterRedundantLegacyRepayments(bucket);
+    cleanedRepaymentsByLoan.set(loanId, cleaned);
+    cleanedAllRepayments.push(...cleaned);
   }
 
-  let goodsFinancingMargin = 0;
+  const loanMarginResult = collectLoanMarginRealizationsForRange({
+    loans: allLoans,
+    engine1ById,
+    engine1LoanIds,
+    cleanedAllRepayments,
+    startDate,
+    endDate,
+  });
+
+  const goodsFinancingMargin = loanMarginResult.totalLoanMargin;
   const groupedLoanMap = new Map<
     string,
     {
@@ -841,99 +843,54 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     }
   >();
 
-  for (const r of cleanedAllRepayments) {
-    const methodUpper = String(r.payment_method || '').trim().toUpperCase();
-    if (methodUpper === 'SALDO_AWAL' || isTopupCompensationPaymentMethod(methodUpper)) continue;
-    const paidAmt = Math.max(0, toIntRupiah(r.amount_paid, 0));
-    if (paidAmt <= 0) continue;
-
-    const pDate = resolveRepaymentEffectiveYmd(r);
-    if (!pDate || pDate < startDate || pDate > endDate) continue;
-
-    if (r.schedule_id && r.sched_status) {
-      const schedSt = String(r.sched_status).trim().toLowerCase();
-      if (toIntRupiah(r.sched_paid_amount, 0) <= 0 || schedSt === 'unpaid') continue;
-    }
-
-    const totalAkad = Math.max(
-      0,
-      toIntRupiah(r.loan_principal_amount, 0) > 0
-        ? toIntRupiah(r.loan_principal_amount, 0)
-        : toIntRupiah(r.loan_amount, 0)
-    );
-    const totalMargin = Math.max(0, toIntRupiah(r.loan_markup_amount, 0));
-    const explicitMargin = Math.max(0, toIntRupiah(r.margin_portion, 0));
-
-    let marginPortion = 0;
-    let principalPortion = 0;
-
-    if (totalAkad > 0 && totalMargin > 0) {
-      marginPortion = Math.min(paidAmt, Math.round((paidAmt / totalAkad) * totalMargin));
-      principalPortion = Math.max(0, paidAmt - marginPortion);
-    } else if (explicitMargin > 0) {
-      marginPortion = explicitMargin;
-      principalPortion = Math.max(0, paidAmt - marginPortion);
-    } else {
-      const portions = calculateRepaymentPortions({
-        amountPaid: paidAmt,
-        targetAmount: toIntRupiah(r.sched_target_amount, paidAmt),
-        scheduleMarginPortion: r.sched_margin_portion,
-        loanCostPrice: r.loan_cost_price,
-        loanMarkupAmount: r.loan_markup_amount,
-        loanTotalAmount: totalAkad,
-      });
-      marginPortion = portions.marginPortion;
-      principalPortion = portions.principalPortion;
-    }
-
-    goodsFinancingMargin += marginPortion;
-
-    const groupKey = r.loan_id || r.loan_number || r.receipt_number || r.id;
-    const receiptNumber = r.receipt_number || `PAY-${r.id.slice(0, 8).toUpperCase()}`;
+  for (const item of loanMarginResult.items) {
+    const groupKey = item.loanId || item.loanNumber || item.receiptNumber;
     const periodNumber =
-      r.sched_period_number !== null && r.sched_period_number !== undefined
-        ? Number(r.sched_period_number)
-        : extractReceiptPeriodNumber(receiptNumber);
+      item.periodNumber !== null && item.periodNumber !== undefined
+        ? item.periodNumber
+        : extractReceiptPeriodNumber(item.receiptNumber);
 
     const lineItem = {
-      productName: r.loan_item_description ? `${receiptNumber} — ${r.loan_item_description}` : receiptNumber,
-      categoryName: marginPortion > 0 ? 'Pembiayaan Barang' : 'Pinjaman Reguler (0% Jasa)',
+      productName: item.loanItemDescription
+        ? `${item.receiptNumber} — ${item.loanItemDescription}`
+        : item.receiptNumber,
+      categoryName: item.marginPortion > 0 ? 'Pembiayaan Barang' : 'Pinjaman Reguler (0% Jasa)',
       qty: 1,
-      sellPrice: marginPortion,
+      sellPrice: item.marginPortion,
       buyPrice: 0,
-      subtotalOmzet: marginPortion,
+      subtotalOmzet: item.marginPortion,
       subtotalHpp: 0,
-      subtotalProfit: marginPortion,
-      receiptNumber,
+      subtotalProfit: item.marginPortion,
+      receiptNumber: item.receiptNumber,
       periodNumber,
-      paymentDate: formatDisplayDateId(pDate),
-      rawPaymentDate: pDate,
-      paidAmt,
-      principalPortion,
-      realizedMargin: marginPortion,
+      paymentDate: formatDisplayDateId(item.effectiveDate),
+      rawPaymentDate: item.effectiveDate,
+      paidAmt: item.paidAmount,
+      principalPortion: item.principalPortion,
+      realizedMargin: item.marginPortion,
     };
 
     const existing = groupedLoanMap.get(groupKey);
     if (existing) {
-      existing.totalRealizedMargin += marginPortion;
-      existing.totalPaidInPeriod += paidAmt;
-      existing.totalPrincipalInPeriod += principalPortion;
+      existing.totalRealizedMargin += item.marginPortion;
+      existing.totalPaidInPeriod += item.paidAmount;
+      existing.totalPrincipalInPeriod += item.principalPortion;
       existing.installmentCount += 1;
-      if (!existing.latestRawDate || pDate > existing.latestRawDate) {
-        existing.latestRawDate = pDate;
+      if (!existing.latestRawDate || item.effectiveDate > existing.latestRawDate) {
+        existing.latestRawDate = item.effectiveDate;
       }
       existing.items.push(lineItem);
     } else {
       groupedLoanMap.set(groupKey, {
-        loanNumber: r.loan_number,
-        loanStatus: r.loan_status,
-        memberName: r.member_nama || 'Pelanggan Umum',
-        memberNrp: r.member_nrp || '',
-        totalRealizedMargin: marginPortion,
-        totalPaidInPeriod: paidAmt,
-        totalPrincipalInPeriod: principalPortion,
+        loanNumber: item.loanNumber,
+        loanStatus: item.loanStatus,
+        memberName: item.memberName,
+        memberNrp: item.memberNrp,
+        totalRealizedMargin: item.marginPortion,
+        totalPaidInPeriod: item.paidAmount,
+        totalPrincipalInPeriod: item.principalPortion,
         installmentCount: 1,
-        latestRawDate: pDate,
+        latestRawDate: item.effectiveDate,
         items: [lineItem],
       });
     }
@@ -1039,42 +996,14 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   let activeLoanCount = 0;
   const activeBorrowerIds = new Set<string>();
 
-  for (const loan of allLoansAsOfRes.results ?? []) {
-    const statusLower = String(loan.status || '').trim().toLowerCase();
-    if (['pending', 'rejected', 'draft', 'ditolak', 'cancelled'].includes(statusLower)) continue;
-    const effDate =
-      extractValidYmd(loan.transaction_date) ||
-      extractValidYmd(loan.disbursed_at) ||
-      extractValidYmd(loan.start_date) ||
-      extractValidYmd(loan.created_at);
-    if (effDate && effDate > endDate) continue;
-
-    const principal = Math.max(
-      0,
-      toIntRupiah(loan.principal_amount, 0) > 0
-        ? toIntRupiah(loan.principal_amount, 0)
-        : toIntRupiah(loan.amount, 0)
+  for (const loan of allLoans) {
+    const info = engine1ById.get(loan.id);
+    if (!info) continue;
+    const remainingAtEnd = computeSingleLoanRemainingAsOf(
+      info,
+      cleanedRepaymentsByLoan.get(loan.id) ?? [],
+      endDate
     );
-    const loanRepays = filterRedundantLegacyRepayments(repaymentsByLoan.get(loan.id) ?? []);
-    let paidUpToEnd = 0;
-    let paidAfterEnd = 0;
-    for (const r of loanRepays) {
-      const amt = Math.max(0, toIntRupiah(r.amount_paid, 0));
-      if (amt <= 0) continue;
-      const repayEff = resolveRepaymentEffectiveYmd(r) || extractValidYmd(r.created_at);
-      if (repayEff && repayEff > endDate) paidAfterEnd += amt;
-      else paidUpToEnd += amt;
-    }
-
-    const isClosedStatus = ['paid_off', 'completed', 'lunas', 'paid'].includes(statusLower);
-    let remainingAtEnd = 0;
-    if (loan.sisa_pinjaman !== null && loan.sisa_pinjaman !== undefined) {
-      const currentRem = isClosedStatus ? 0 : Math.max(0, toIntRupiah(loan.sisa_pinjaman, 0));
-      remainingAtEnd = Math.min(principal || currentRem + paidAfterEnd, currentRem + paidAfterEnd);
-    } else {
-      remainingAtEnd = isClosedStatus && paidAfterEnd === 0 ? 0 : Math.max(0, principal - paidUpToEnd);
-    }
-
     if (remainingAtEnd > 0) {
       totalLoanReceivable += remainingAtEnd;
       activeLoanCount += 1;
@@ -1104,47 +1033,16 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     activeLoanCount,
   };
 
-  // C2. Member savings liability as-of endDate
+  // C2. Member savings liability as-of endDate (100% Engine 2 monthly_summary_json + fallback pra-cutover)
   const endYear = Number(endDate.slice(0, 4));
   const endMonth = Number(endDate.slice(5, 7));
-  const mdIdsWithAnyTx = new Set<string>();
-  let totalDepositsIn = 0;
-  let totalWithdrawalsOut = 0;
-
-  for (const tx of allDepositTxRes.results ?? []) {
-    if (tx.member_deposit_id) mdIdsWithAnyTx.add(tx.member_deposit_id);
-    const txType = String(tx.transaction_type || 'deposit').toLowerCase();
-    if (txType === 'deposit' && tx.for_year !== null && tx.for_month !== null) {
-      const fy = Number(tx.for_year);
-      const fm = Number(tx.for_month);
-      if (Number.isInteger(fy) && Number.isInteger(fm) && (fy > endYear || (fy === endYear && fm > endMonth))) {
-        continue;
-      }
-    } else {
-      const eff = extractValidYmd(tx.transaction_date) || extractValidYmd(tx.created_at);
-      if (eff && eff > endDate) continue;
-    }
-
-    const amt = Math.max(0, toIntRupiah(tx.amount, 0));
-    if (amt <= 0) continue;
-    if (txType === 'withdrawal' || txType === 'termination') totalWithdrawalsOut += amt;
-    else totalDepositsIn += amt;
-  }
-
-  for (const md of allMemberDepositsRes.results ?? []) {
-    if (mdIdsWithAnyTx.has(md.id)) continue;
-    const mdDate = extractValidYmd(md.created_at);
-    if (!mdDate || mdDate <= endDate) {
-      const bal = Math.max(0, toIntRupiah(md.balance, 0));
-      if (bal > 0) totalDepositsIn += bal;
-    }
-  }
-
-  const memberSavingsSummary = {
-    totalMemberSavings: Math.max(0, totalDepositsIn - totalWithdrawalsOut),
-    totalDepositsIn,
-    totalWithdrawalsOut,
-  };
+  const memberSavingsSummary = computeMemberSavingsAsOf({
+    memberDeposits: allMemberDepositsRes.results ?? [],
+    depositTransactions: allDepositTxRes.results ?? [],
+    targetYear: endYear,
+    targetMonth: endMonth,
+    endDate,
+  });
 
   // C3. Inventory asset summary
   let totalInventoryAssetValue = 0;
@@ -1211,10 +1109,19 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     totalRepaid,
   };
 
-  // C5. Unpaid supplier debt & failed debit receivable as-of endDate (Mesin 3 DANA_TALANGAN + fallback arsip)
+  // C5. Unpaid supplier debt, Titipan SHU Belum Diambil, & failed debit receivable as-of endDate
   const unpaidSupplierDebt = currentMonthSummary
     ? currentMonthSummary.closing_supplier_debt
     : Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
+
+  const liveShuAccruedPayable = computeShuAccruedPayableAsOf({
+    closedYearClosings: allClosedYearClosingsRes.results ?? [],
+    titipanShuCashFlows: titipanShuPayoutsRes.results ?? [],
+    endDate,
+  });
+  const shuAccruedPayable = currentMonthSummary
+    ? Math.max(0, toIntRupiah(currentMonthSummary.closing_shu_accrued_payable, 0))
+    : liveShuAccruedPayable;
 
   if (currentMonthSummary) {
     loanReceivableSummary.totalLoanReceivable = currentMonthSummary.closing_loan_receivable;
@@ -1283,7 +1190,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     storeCreditSummary.totalOutstandingReceivable +
     totalFailedDebitReceivable +
     inventoryAssetSummary.totalInventoryAssetValue;
-  const totalLiabilities = memberSavingsSummary.totalMemberSavings + unpaidSupplierDebt;
+  const totalLiabilities =
+    memberSavingsSummary.totalMemberSavings + unpaidSupplierDebt + shuAccruedPayable;
   const initialCapitalAndReserves = totalCurrentAssets - totalLiabilities - estimatedShu;
   const totalEquity = initialCapitalAndReserves + estimatedShu;
   const totalPassiva = totalLiabilities + totalEquity;
@@ -1298,6 +1206,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     totalAssets: totalCurrentAssets,
     totalMemberSavings: memberSavingsSummary.totalMemberSavings,
     unpaidSupplierDebt,
+    shuAccruedPayable,
     totalLiabilities,
     currentPeriodNetShu: estimatedShu,
     initialCapitalAndReserves,
@@ -1378,6 +1287,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       storeCreditSummary,
       flexibleCreditSummary,
       unpaidSupplierDebt,
+      shuAccruedPayable,
       totalFailedDebitReceivable,
       balanceSheet,
       closedFiscalYear: closedFiscalRow ?? null,
