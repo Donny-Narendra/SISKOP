@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   getEffectivePeriodDateIso,
@@ -10,6 +10,10 @@ import {
   markFiscalMonthDirtySafe,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import {
+  FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES,
+  isFlexibleCreditCashFlowCategory,
+} from '../../lib/flexibleCreditEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 interface CashFlowRow {
@@ -48,6 +52,11 @@ const SYSTEM_LINKED_CATEGORIES = new Set<string>([
   'PENCAIRAN_LEBARAN',
   'TALANGAN_GAGAL_DEBET',
   'PELUNASAN_GAGAL_DEBET',
+  'PENCAIRAN_BAYAR_SENDIRI',
+  'ANGSURAN_BAYAR_SENDIRI',
+  'FLEXIBLE_CREDIT_DISBURSEMENT',
+  'FLEXIBLE_CREDIT_REPAYMENT',
+  'PELUNASAN_SISA_KLIRING',
   'KLIRING_ANGGOTA_KELUAR',
   'PEMBELIAN_STOK',
   'RESTOCK_SUPPLIER',
@@ -55,6 +64,10 @@ const SYSTEM_LINKED_CATEGORIES = new Set<string>([
   'PEMBAGIAN_SHU_RAT',
   'KOREKSI_TAHUN_LALU',
   'OPENING_BALANCE_NEW_YEAR',
+  ...Object.values(FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES)
+    .flatMap((pair): Array<string | null> => [pair.in, pair.out])
+    .filter((cat): cat is string => typeof cat === 'string' && cat.trim().length > 0)
+    .map((cat) => cat.trim().toUpperCase().replace(/[-\s]+/g, '_')),
 ]);
 
 function normalizeCategoryKey(category?: string | null): string {
@@ -67,7 +80,11 @@ function normalizeCategoryKey(category?: string | null): string {
 function isSystemLinkedCategory(category?: string | null): boolean {
   const catKey = normalizeCategoryKey(category);
   if (!catKey) return false;
-  return catKey.startsWith('SALDO_AWAL') || SYSTEM_LINKED_CATEGORIES.has(catKey);
+  return (
+    catKey.startsWith('SALDO_AWAL') ||
+    SYSTEM_LINKED_CATEGORIES.has(catKey) ||
+    isFlexibleCreditCashFlowCategory(category)
+  );
 }
 
 function isSystemLinkedCashFlow(
@@ -132,7 +149,7 @@ async function handleUpdate(context: Parameters<AppPagesFunction>[0]): Promise<R
   const denied = requireAdmin(context);
   if (denied) return denied;
 
-  const { request, env, data, params } = context;
+  const { request, env, params } = context;
   const id = String(params.id || '').trim();
   if (!id) {
     return jsonResponse({ error: 'ID entri arus kas wajib diisi.' }, 400);
@@ -275,18 +292,6 @@ async function handleUpdate(context: Parameters<AppPagesFunction>[0]): Promise<R
     transaction_date: nextTransactionDate,
   };
 
-  await writeAuditLog(env.DB, {
-    userId: data.user!.id,
-    userEmail: data.user!.email,
-    performerName: data.user!.full_name,
-    tableName: 'cash_flow',
-    recordId: id,
-    action: 'UPDATE_MANUAL_CASH_FLOW',
-    oldData: existing,
-    newData: updated,
-    notes: `Perbarui entri arus kas manual (${updated.category}: Rp ${updated.amount.toLocaleString('id-ID')})`,
-  });
-
   return jsonResponse({ success: true, entry: updated });
 }
 
@@ -297,7 +302,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   const denied = requireAdmin(context);
   if (denied) return denied;
 
-  const { env, data, params } = context;
+  const { env, params } = context;
   const id = String(params.id || '').trim();
   if (!id) {
     return jsonResponse({ error: 'ID entri arus kas wajib diisi.' }, 400);
@@ -337,17 +342,6 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   const existingEffDate =
     extractValidYmd(existing.transaction_date) || extractValidYmd(existing.created_at);
   await markFiscalMonthDirtySafe(env.DB, existingEffDate);
-
-  await writeAuditLog(env.DB, {
-    userId: data.user!.id,
-    userEmail: data.user!.email,
-    performerName: data.user!.full_name,
-    tableName: 'cash_flow',
-    recordId: id,
-    action: 'DELETE_MANUAL_CASH_FLOW',
-    oldData: existing,
-    notes: `Hapus entri arus kas manual (${existing.category}: Rp ${toIntRupiah(existing.amount, 0).toLocaleString('id-ID')})`,
-  });
 
   return jsonResponse({ success: true, deletedId: id });
 };

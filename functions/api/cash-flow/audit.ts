@@ -1,4 +1,9 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import {
+  parseFlexibleCreditAdditionsJson,
+  parseFlexibleCreditInstallmentsJson,
+  type FlexibleCreditType,
+} from '../../../src/shared/engines/flexibleCreditEngine';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -12,6 +17,10 @@ import {
   extractValidYmd,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import {
+  FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES,
+  isFlexibleCreditCashFlowCategory,
+} from '../../lib/flexibleCreditEngineD1';
 import type { AppPagesFunction } from '../../lib/types';
 
 const DEFAULT_CUTOFF_DATE = '2026-03-01';
@@ -53,6 +62,7 @@ type AuditDatasetTable =
   | 'loan_repayments'
   | 'failed_debits'
   | 'failed_debit_transactions'
+  | 'flexible_credits'
   | 'sales'
   | 'sale_items'
   | 'products'
@@ -79,6 +89,7 @@ const ALL_AUDIT_TABLES: AuditDatasetTable[] = [
   'loan_repayments',
   'failed_debits',
   'failed_debit_transactions',
+  'flexible_credits',
   'sales',
   'sale_items',
   'products',
@@ -103,7 +114,58 @@ const TRACE_BACK_DEFAULT_TABLES: AuditDatasetTable[] = [
   'loan_types',
   'deposit_types',
   'anggota',
+  'flexible_credits',
 ];
+
+const MESIN3_CASH_FLOW_CATEGORIES: ReadonlySet<string> = new Set<string>([
+  'PELUNASAN_BON_TOKO',
+  'TALANGAN_GAGAL_DEBET',
+  'PELUNASAN_GAGAL_DEBET',
+  'PENCAIRAN_BAYAR_SENDIRI',
+  'ANGSURAN_BAYAR_SENDIRI',
+  'FLEXIBLE_CREDIT_DISBURSEMENT',
+  'FLEXIBLE_CREDIT_REPAYMENT',
+  'PELUNASAN_SISA_KLIRING',
+  ...Object.values(FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES)
+    .flatMap((pair): Array<string | null> => [pair.in, pair.out])
+    .filter((cat): cat is string => typeof cat === 'string' && cat.trim().length > 0)
+    .map((cat) => cat.trim().toUpperCase().replace(/[-\s]+/g, '_')),
+]);
+
+function normalizeAuditCategoryKey(category?: string | null): string {
+  return String(category || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[-\s]+/g, '_');
+}
+
+function isMesin3CashFlowAuditCategory(category?: string | null): boolean {
+  const key = normalizeAuditCategoryKey(category);
+  if (!key) return false;
+  return MESIN3_CASH_FLOW_CATEGORIES.has(key) || isFlexibleCreditCashFlowCategory(category);
+}
+
+interface FlexibleCreditAuditRow {
+  id: string;
+  member_id: string;
+  credit_type: FlexibleCreditType | string;
+  opened_date: string;
+  last_addition_date: string;
+  due_date: string;
+  total_principal_accumulated: number;
+  total_paid: number;
+  remaining_balance: number;
+  addition_count: number;
+  installment_count: number;
+  status: string;
+  closed_at: string | null;
+  additions_json: string | null;
+  installments_json: string | null;
+  monthly_summary_json: string | null;
+  yearly_summary_json: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
 
 interface AuditRowRecord {
   [key: string]: unknown;
@@ -893,19 +955,26 @@ async function queryAuditTable(
         .all<AuditRowRecord>();
       return res.results ?? [];
     }
-    case 'audit_logs': {
+    case 'flexible_credits': {
       const res = await db
         .prepare(
-          `SELECT id, user_id, user_email, table_name, record_id, entity_name, entity_id,
-                  action, old_data, new_data, performer_name, notes, created_at
-           FROM audit_logs`
+          `SELECT id, member_id, credit_type, opened_date, last_addition_date, due_date,
+                  total_principal_accumulated, total_paid, remaining_balance,
+                  addition_count, installment_count, status, closed_at,
+                  additions_json, installments_json, monthly_summary_json, yearly_summary_json,
+                  created_at, updated_at
+           FROM flexible_credits`
         )
         .all<AuditRowRecord>();
       return (res.results ?? []).map((row) => ({
         ...row,
-        old_data: tryParseJson(row.old_data),
-        new_data: tryParseJson(row.new_data),
+        additions: parseFlexibleCreditAdditionsJson(row.additions_json),
+        installments: parseFlexibleCreditInstallmentsJson(row.installments_json),
       }));
+    }
+    case 'audit_logs': {
+      // Kebijakan D1 Mesin 1/2/3: 0 pembacaan dan 0 penulisan pada log audit lama.
+      return [];
     }
   }
 }
@@ -1089,8 +1158,6 @@ export const onRequestGet: AppPagesFunction = async (context) => {
 async function handleSyncMatrixDeposits(
   env: { DB: D1Database },
   userId: string,
-  userEmail: string,
-  performerName: string,
   rawCutOffOverride: unknown
 ): Promise<Response> {
   const [settingRow, txRes, cfRes, mdRes, anggotaRes, dtRes] = await Promise.all([
@@ -1244,25 +1311,11 @@ async function handleSyncMatrixDeposits(
 
   await executeChunkedBatch(env.DB, statements, 40);
 
-  await writeAuditLog(env.DB, {
-    userId,
-    userEmail,
-    performerName,
-    tableName: 'cash_flow',
-    recordId: 'SYNC_MATRIX_DEPOSITS',
-    action: 'SYNC_MATRIX_DEPOSITS_CASH_FLOW',
-    newData: { syncedCount, skippedCount },
-    notes: `Sinkronisasi idempoten setoran matriks ke arus kas: ${syncedCount} baris ditambahkan.`,
-  });
-
   return jsonResponse({ syncedCount, skippedCount });
 }
 
 async function handleEnrichMemberDepositDescriptions(
-  env: { DB: D1Database },
-  userId: string,
-  userEmail: string,
-  performerName: string
+  env: { DB: D1Database }
 ): Promise<Response> {
   const cfRes = await env.DB.prepare(
     'SELECT id, created_at, description, category, direction, amount, reference_id FROM cash_flow'
@@ -1490,16 +1543,6 @@ async function handleEnrichMemberDepositDescriptions(
 
   if (updateStatements.length > 0) {
     await executeChunkedBatch(env.DB, updateStatements, 40);
-    await writeAuditLog(env.DB, {
-      userId,
-      userEmail,
-      performerName,
-      tableName: 'cash_flow',
-      recordId: 'ENRICH_SETORAN_ANGGOTA',
-      action: 'ENRICH_MEMBER_DEPOSIT_DESCRIPTIONS',
-      newData: { updatedCount: updateStatements.length, skippedCount },
-      notes: `Memperkaya deskripsi SETORAN_ANGGOTA pada ${updateStatements.length} entri arus kas.`,
-    });
   }
 
   return jsonResponse({
@@ -1511,11 +1554,17 @@ async function handleEnrichMemberDepositDescriptions(
 
 async function handleSyncFailedDebits(
   env: { DB: D1Database },
-  userId: string,
-  userEmail: string,
-  performerName: string
+  userId: string
 ): Promise<Response> {
-  const [fdRes, cfRes, txRes, anggotaRes] = await Promise.all([
+  const [fcRes, fdRes, cfRes, txRes, anggotaRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, member_id, credit_type, opened_date, last_addition_date, due_date,
+              total_principal_accumulated, total_paid, remaining_balance,
+              addition_count, installment_count, status, closed_at,
+              additions_json, installments_json, monthly_summary_json, yearly_summary_json,
+              created_at, updated_at
+       FROM flexible_credits`
+    ).all<FlexibleCreditAuditRow>(),
     env.DB.prepare(
       `SELECT id, member_id, total_principal, total_paid, remaining_balance, status,
               period_year, period_month, transaction_date, notes, created_at, updated_at
@@ -1533,13 +1582,50 @@ async function handleSyncFailedDebits(
     env.DB.prepare('SELECT id, nrp, nama FROM anggota').all<MemberBasicRow>(),
   ]);
 
+  const allFlexibleCredits = fcRes.results ?? [];
+  const flexibleCreditOwnedRefIds = new Set<string>();
+  const migratedLegacyFdIds = new Set<string>();
+  const flexibleTalanganMemberIds = new Set<string>();
+  const flexibleTalanganRows: FlexibleCreditAuditRow[] = [];
+
+  for (const fc of allFlexibleCredits) {
+    const fcId = String(fc.id || '').trim();
+    if (fcId) {
+      flexibleCreditOwnedRefIds.add(fcId);
+      flexibleCreditOwnedRefIds.add(fcId.toUpperCase());
+      if (fcId.startsWith('fc-fd-')) {
+        migratedLegacyFdIds.add(fcId.slice('fc-fd-'.length));
+      }
+    }
+    const creditType = String(fc.credit_type || '').trim().toUpperCase();
+    if (creditType === 'DANA_TALANGAN') {
+      flexibleTalanganRows.push(fc);
+      const mid = String(fc.member_id || '').trim();
+      if (mid) flexibleTalanganMemberIds.add(mid);
+    }
+    for (const add of parseFlexibleCreditAdditionsJson(fc.additions_json)) {
+      const ref = String(add.ref || '').trim();
+      if (ref) {
+        flexibleCreditOwnedRefIds.add(ref);
+        flexibleCreditOwnedRefIds.add(ref.toUpperCase());
+      }
+    }
+    for (const inst of parseFlexibleCreditInstallmentsJson(fc.installments_json)) {
+      const ref = String(inst.ref || '').trim();
+      if (ref) {
+        flexibleCreditOwnedRefIds.add(ref);
+        flexibleCreditOwnedRefIds.add(ref.toUpperCase());
+      }
+    }
+  }
+
   const allFailedDebits = fdRes.results ?? [];
   const candidateFailedDebits = allFailedDebits.filter(
     (fd) =>
       fd.id &&
       (toIntRupiah(fd.total_principal, 0) > 0 || toIntRupiah(fd.total_paid, 0) > 0)
   );
-  if (candidateFailedDebits.length === 0) {
+  if (candidateFailedDebits.length === 0 && flexibleTalanganRows.length === 0) {
     return jsonResponse({ syncedCount: 0, skippedCount: 0 });
   }
 
@@ -1615,15 +1701,37 @@ async function handleSyncFailedDebits(
   for (const list of paymentTxByFdId.values()) list.sort(sortByTxDateAsc);
 
   const cfRows = cfRes.results ?? [];
+  const isOwnedByFlexibleCredit = (row: Pick<CashFlowRow, 'reference_id' | 'category'>): boolean => {
+    const refId = String(row.reference_id || '').trim();
+    if (
+      refId &&
+      (flexibleCreditOwnedRefIds.has(refId) ||
+        flexibleCreditOwnedRefIds.has(refId.toUpperCase()))
+    ) {
+      return true;
+    }
+    const catKey = normalizeAuditCategoryKey(row.category);
+    if (
+      catKey &&
+      isMesin3CashFlowAuditCategory(catKey) &&
+      catKey !== 'TALANGAN_GAGAL_DEBET' &&
+      catKey !== 'PELUNASAN_GAGAL_DEBET'
+    ) {
+      return true;
+    }
+    return false;
+  };
   const talanganRows = cfRows.filter(
     (row) =>
-      String(row.category || '').trim().toUpperCase() === 'TALANGAN_GAGAL_DEBET' &&
-      String(row.direction || 'out').trim().toLowerCase() === 'out'
+      normalizeAuditCategoryKey(row.category) === 'TALANGAN_GAGAL_DEBET' &&
+      String(row.direction || 'out').trim().toLowerCase() === 'out' &&
+      !isOwnedByFlexibleCredit(row)
   );
   const pelunasanRows = cfRows.filter(
     (row) =>
-      String(row.category || '').trim().toUpperCase() === 'PELUNASAN_GAGAL_DEBET' &&
-      String(row.direction || 'in').trim().toLowerCase() === 'in'
+      normalizeAuditCategoryKey(row.category) === 'PELUNASAN_GAGAL_DEBET' &&
+      String(row.direction || 'in').trim().toLowerCase() === 'in' &&
+      !isOwnedByFlexibleCredit(row)
   );
 
   const memberMap = new Map<string, MemberBasicRow>();
@@ -1649,10 +1757,16 @@ async function handleSyncFailedDebits(
   const txDateUpdates: Array<{ id: string; transaction_date: string }> = [];
   let minAffectedDate: string | null = null;
   let deletedOnlySyncs = 0;
-  let skippedCount = 0;
+  let skippedCount = flexibleTalanganRows.length;
 
   for (const fd of candidateFailedDebits) {
     const fdId = String(fd.id);
+    const fdMemberId = String(fd.member_id || '').trim();
+    if (migratedLegacyFdIds.has(fdId) || (fdMemberId && flexibleTalanganMemberIds.has(fdMemberId))) {
+      // Baris arsip ini sudah dikelola oleh Mesin 3 (`flexible_credits`), jangan disinkronkan ganda.
+      skippedCount += 1;
+      continue;
+    }
     const totalPrincipal = toIntRupiah(fd.total_principal, 0);
     const expectedPaid = Math.max(0, toIntRupiah(fd.total_paid, 0));
     const member = fd.member_id ? memberMap.get(String(fd.member_id)) : undefined;
@@ -1855,25 +1969,6 @@ async function handleSyncFailedDebits(
     await executeChunkedBatch(env.DB, insStmts, 40);
   }
 
-  if (syncedCount > 0) {
-    await writeAuditLog(env.DB, {
-      userId,
-      userEmail,
-      performerName,
-      tableName: 'cash_flow',
-      recordId: 'SYNC_FAILED_DEBITS',
-      action: 'SYNC_FAILED_DEBITS_CASH_FLOW',
-      newData: {
-        syncedCount,
-        skippedCount,
-        updates: txDateUpdates.length,
-        deletes: deleteIds.length,
-        inserts: inserts.length,
-      },
-      notes: `Sinkronisasi & rekonsiliasi dana talangan gagal debet ke arus kas (${syncedCount} perubahan).`,
-    });
-  }
-
   return jsonResponse({ syncedCount, skippedCount });
 }
 
@@ -2039,10 +2134,6 @@ async function handleApplyCashFlowRepairs(
 
   const { env, data } = context;
   const actor = data.user!;
-  const source =
-    typeof body.source === 'string' && body.source.trim()
-      ? body.source.trim()
-      : 'cash_flow_audit_repair';
 
   const groupsRaw = Array.isArray(body.groups)
     ? (body.groups as RepairGroupInput[])
@@ -2128,19 +2219,6 @@ async function handleApplyCashFlowRepairs(
       updatedIds.push(...grp.updatedIds);
       deletedIds.push(...grp.deletedIds);
       insertedIds.push(...grp.insertedIds);
-    }
-
-    if (updatedCount + deletedCount + insertedCount > 0) {
-      await writeAuditLog(env.DB, {
-        userId: actor.id,
-        userEmail: actor.email,
-        performerName: actor.full_name,
-        tableName: 'cash_flow',
-        recordId: source,
-        action: 'APPLY_CASH_FLOW_REPAIRS',
-        newData: { source, insertedCount, updatedCount, deletedCount },
-        notes: `Rekonsiliasi batch arus kas (${source}): +${insertedCount} / ~${updatedCount} / -${deletedCount}.`,
-      });
     }
 
     return jsonResponse({
@@ -2229,24 +2307,6 @@ async function handleApplyCashFlowRepairs(
     await executeChunkedBatch(env.DB, insertStmts, 40);
   }
 
-  if (insertedCount + updatedCount + deletedCount > 0) {
-    await writeAuditLog(env.DB, {
-      userId: actor.id,
-      userEmail: actor.email,
-      performerName: actor.full_name,
-      tableName: 'cash_flow',
-      recordId: source,
-      action: 'APPLY_CASH_FLOW_REPAIRS',
-      newData: {
-        source,
-        insertedCount,
-        updatedCount,
-        deletedCount,
-      },
-      notes: `Rekonsiliasi arus kas (${source}): +${insertedCount} / ~${updatedCount} / -${deletedCount}.`,
-    });
-  }
-
   return jsonResponse({
     success: true,
     insertedCount,
@@ -2276,28 +2336,16 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     return handleSyncMatrixDeposits(
       env,
       data.user.id,
-      data.user.email,
-      data.user.full_name,
       body.cutOffDateStr ?? body.cut_off_date
     );
   }
 
   if (action === 'enrich_member_deposit_descriptions') {
-    return handleEnrichMemberDepositDescriptions(
-      env,
-      data.user.id,
-      data.user.email,
-      data.user.full_name
-    );
+    return handleEnrichMemberDepositDescriptions(env);
   }
 
   if (action === 'sync_failed_debits') {
-    return handleSyncFailedDebits(
-      env,
-      data.user.id,
-      data.user.email,
-      data.user.full_name
-    );
+    return handleSyncFailedDebits(env, data.user.id);
   }
 
   if (action === 'apply_cash_flow_repairs') {
