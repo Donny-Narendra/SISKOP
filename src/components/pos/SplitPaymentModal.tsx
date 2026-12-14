@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { UserCheck, User } from 'lucide-react';
+import { UserCheck, User, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { formatCurrency } from '../../utils/formatCurrency';
-import { DEFAULT_MAX_LOAN_AGE_YEARS, validateMaxLoanAge } from '../../utils/loanEligibility';
 import MemberCreditBadge from './MemberCreditBadge';
-import {
-  getMemberUnpaidStoreCreditSummary,
-  type StoreCreditInstallmentPlan,
-} from '../../services/storeCreditLedgerService';
+import type { StoreCreditInstallmentPlan } from '../../services/storeCreditLedgerService';
+import type { MemberFinancials } from '../../services/posCreditService';
+import type {
+  FlexibleCreditAdminOverrideAuth,
+  FlexibleCreditOverdueOverride,
+} from '../../services/flexibleCreditService';
 
 export type PrimaryPaymentMode = 'cash' | 'deposit' | 'store_credit' | 'split';
 
@@ -23,6 +24,24 @@ export interface MemberInfo {
   nrp?: string;
   member_number?: string;
   tanggal_lahir?: string | null;
+}
+
+export interface SplitPaymentOverdueServerError {
+  code?: string;
+  message?: string;
+  remainingBalance?: number;
+  dueDate?: string;
+}
+
+export interface SplitPaymentConfirmPayload {
+  paidCash: number;
+  paidDeposit: number;
+  paidCredit: number;
+  scheme: string;
+  creditDueDate?: string;
+  overdueOverride?: FlexibleCreditOverdueOverride;
+  adminOverrideAuth?: FlexibleCreditAdminOverrideAuth;
+  transactionDate?: string;
 }
 
 export function resolvePrimaryPaymentMode(
@@ -205,36 +224,108 @@ export function clampDepositInput(
   return clamped > 0 ? clamped.toString() : '';
 }
 
-export interface StoreCreditSimulationResult {
+export interface FlexibleCreditAccumulationPreview {
+  previousDebt: number;
+  newCredit: number;
   consolidatedTotal: number;
+}
+
+export function calculateFlexibleCreditAccumulationPreview(
+  previousUnpaidBalance: number,
+  newBonAmount: number
+): FlexibleCreditAccumulationPreview {
+  const previousDebt = Math.round(Math.max(0, previousUnpaidBalance || 0));
+  const newCredit = Math.round(Math.max(0, newBonAmount || 0));
+  return {
+    previousDebt,
+    newCredit,
+    consolidatedTotal: previousDebt + newCredit,
+  };
+}
+
+export interface StoreCreditSimulationResult extends FlexibleCreditAccumulationPreview {
+  /** @deprecated Mesin 3 tidak lagi menjadwalkan tenor bulanan */
   safeTenor: number;
+  /** @deprecated Mesin 3 tidak lagi menjadwalkan angsuran bulanan */
   monthlyInstallment: number;
 }
 
 export function calculateStoreCreditSimulation(
   previousUnpaidBalance: number,
   newBonAmount: number,
-  tenorMonths: number
+  tenorMonths: number = 1
 ): StoreCreditSimulationResult {
-  const consolidatedTotal = Math.round(
-    Math.max(0, previousUnpaidBalance || 0) + Math.max(0, newBonAmount || 0)
-  );
+  const preview = calculateFlexibleCreditAccumulationPreview(previousUnpaidBalance, newBonAmount);
   const safeTenor = Math.max(1, Math.round(tenorMonths || 1));
-  const monthlyInstallment = Math.round(consolidatedTotal / safeTenor);
+  const monthlyInstallment = Math.round(preview.consolidatedTotal / safeTenor);
 
   return {
-    consolidatedTotal,
+    ...preview,
     safeTenor,
     monthlyInstallment,
   };
 }
 
+function isValidYmd(value: string): boolean {
+  if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function normalizeValidYmd(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, 10);
+  return isValidYmd(trimmed) ? trimmed : null;
+}
+
+function computeDiffDays(fromYmd: string, toYmd: string): number | null {
+  if (!isValidYmd(fromYmd) || !isValidYmd(toYmd)) return null;
+  const [fy, fm, fd] = fromYmd.split('-').map(Number);
+  const [ty, tm, td] = toYmd.split('-').map(Number);
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86_400_000);
+}
+
 function getLocalTodayIso(): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (isValidYmd(formatted)) {
+      return formatted;
+    }
+  } catch {
+    // Fallback ke tanggal lokal
+  }
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+export type SplitPaymentFinancials = Omit<MemberFinancials, 'thpSafetyThreshold'> & {
+  thpSafetyThreshold?: number;
+};
+
+function normalizeFinancialsInput(
+  raw?: SplitPaymentFinancials | null
+): MemberFinancials | null {
+  if (!raw) return null;
+  return {
+    ...raw,
+    thpSafetyThreshold: raw.thpSafetyThreshold ?? 1500000,
+  };
 }
 
 export interface SplitPaymentModalProps {
@@ -247,28 +338,29 @@ export interface SplitPaymentModalProps {
   isNonMember?: boolean;
   initialMethod?: string;
   primaryMode?: PrimaryPaymentMode;
-  initialFinancials?: any;
+  initialFinancials?: SplitPaymentFinancials | null;
   initialStoreCreditSummary?: {
     unpaidBalance?: number;
+    due_date?: string | null;
+    is_overdue?: boolean;
     activePlan?: StoreCreditInstallmentPlan | null;
   } | null;
+  /** @deprecated Mesin 3 tidak lagi memakai pilihan tenor bulanan */
   initialStoreCreditTenor?: number;
   initialTransactionDate?: string;
+  /** @deprecated Mesin 3 memakai batas waktu pelunasan manual (due_date) */
   maxLoanAgeYears?: number;
-  onConfirm: (payload: {
-    paidCash: number;
-    paidDeposit: number;
-    paidCredit: number;
-    scheme: string;
-    storeCreditTenor?: number;
-    transactionDate?: string;
-  }) => void;
+  currentUserRole?: string | null;
+  overdueServerError?: SplitPaymentOverdueServerError | null;
+  isSubmitting?: boolean;
+  onClearOverdueServerError?: () => void;
+  onConfirm: (payload: SplitPaymentConfirmPayload) => void;
 }
 
 export default function SplitPaymentModal({
   isOpen,
   onClose,
-  cart,
+  cart: _cart,
   total,
   memberId,
   selectedMember,
@@ -277,10 +369,12 @@ export default function SplitPaymentModal({
   primaryMode,
   initialFinancials = null,
   initialStoreCreditSummary = null,
-  initialStoreCreditTenor,
   initialTransactionDate,
-  maxLoanAgeYears = DEFAULT_MAX_LOAN_AGE_YEARS,
-  onConfirm
+  currentUserRole = 'operator',
+  overdueServerError = null,
+  isSubmitting = false,
+  onClearOverdueServerError,
+  onConfirm,
 }: SplitPaymentModalProps) {
   const effectiveMemberId = selectedMember?.id || memberId || null;
   const isNonMember = propIsNonMember ?? !effectiveMemberId;
@@ -307,21 +401,17 @@ export default function SplitPaymentModal({
   const [activeCreditMode, setActiveCreditMode] = useState<boolean>(
     effectivePrimaryMode === 'store_credit'
   );
-  
-  const [financials, setFinancials] = useState<any>(isNonMember ? null : initialFinancials);
 
-  // Bon Toko Tenor & Simulation State
-  const initialTenor = initialStoreCreditTenor ?? initialStoreCreditSummary?.activePlan?.tenor_months ?? 1;
-  const [previousUnpaidStoreCredit, setPreviousUnpaidStoreCredit] = useState<number>(
-    initialStoreCreditSummary?.unpaidBalance || 0
+  const [financials, setFinancials] = useState<MemberFinancials | null>(
+    isNonMember ? null : normalizeFinancialsInput(initialFinancials)
   );
-  const [activeStoreCreditPlan, setActiveStoreCreditPlan] = useState<StoreCreditInstallmentPlan | null>(
-    initialStoreCreditSummary?.activePlan || null
-  );
-  const [storeCreditTenor, setStoreCreditTenor] = useState<number>(initialTenor);
-  const [isCustomTenor, setIsCustomTenor] = useState<boolean>(
-    ![1, 2, 3, 6, 12].includes(initialTenor)
-  );
+
+  // Mesin 3 Bon Toko: manual due_date WAJIB tanpa nilai default otomatis
+  const [creditDueDate, setCreditDueDate] = useState<string>('');
+  const [adminOverrideEmail, setAdminOverrideEmail] = useState<string>('');
+  const [adminOverridePassword, setAdminOverridePassword] = useState<string>('');
+  const [overrideReason, setOverrideReason] = useState<string>('');
+
   const todayIso = getLocalTodayIso();
   const [transactionDate, setTransactionDate] = useState<string>(
     initialTransactionDate || todayIso
@@ -331,7 +421,7 @@ export default function SplitPaymentModal({
   const hasUserEditedRef = useRef<boolean>(false);
 
   const applyInitialAmounts = useCallback(
-    (loadedFinancials: any) => {
+    (loadedFinancials: MemberFinancials | null) => {
       const initial = getInitialSplitAmounts({
         totalTagihan: total,
         isNonMember,
@@ -346,7 +436,7 @@ export default function SplitPaymentModal({
   );
 
   const handleFinancialsLoaded = useCallback(
-    (loadedFinancials: any) => {
+    (loadedFinancials: MemberFinancials) => {
       setFinancials(loadedFinancials);
       if (!hasUserEditedRef.current) {
         applyInitialAmounts(loadedFinancials);
@@ -357,54 +447,17 @@ export default function SplitPaymentModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    let cancelled = false;
     hasUserEditedRef.current = false;
     setActiveCreditMode(effectivePrimaryMode === 'store_credit');
     setTransactionDate(initialTransactionDate || getLocalTodayIso());
+    setCreditDueDate('');
+    setAdminOverrideEmail('');
+    setAdminOverridePassword('');
+    setOverrideReason('');
 
-    const startingFinancials = isNonMember ? null : initialFinancials;
+    const startingFinancials = isNonMember ? null : normalizeFinancialsInput(initialFinancials);
     setFinancials(startingFinancials);
     applyInitialAmounts(startingFinancials);
-
-    if (!isNonMember && !initialFinancials && effectiveMemberId) {
-      import('../../services/posCreditService').then(s => {
-        s.getMemberFinancials(effectiveMemberId).then(data => {
-          if (!cancelled) {
-            handleFinancialsLoaded(data);
-          }
-        });
-      });
-    }
-
-    // Load store credit summary and active installment plan
-    if (!isNonMember && effectiveMemberId) {
-      if (initialStoreCreditSummary !== undefined && initialStoreCreditSummary !== null) {
-        setPreviousUnpaidStoreCredit(initialStoreCreditSummary.unpaidBalance || 0);
-        setActiveStoreCreditPlan(initialStoreCreditSummary.activePlan || null);
-        const defTenor = initialStoreCreditTenor ?? initialStoreCreditSummary.activePlan?.tenor_months ?? 1;
-        setStoreCreditTenor(defTenor);
-        setIsCustomTenor(![1, 2, 3, 6, 12].includes(defTenor));
-      } else {
-        getMemberUnpaidStoreCreditSummary(effectiveMemberId)
-          .then(summary => {
-            if (!cancelled) {
-              setPreviousUnpaidStoreCredit(summary.unpaidBalance || 0);
-              setActiveStoreCreditPlan(summary.activePlan || null);
-              const defTenor = summary.activePlan?.tenor_months || 1;
-              setStoreCreditTenor(defTenor);
-              setIsCustomTenor(![1, 2, 3, 6, 12].includes(defTenor));
-            }
-          })
-          .catch(err => {
-            console.warn('Error loading member store credit summary:', err);
-          });
-      }
-    } else {
-      setPreviousUnpaidStoreCredit(0);
-      setActiveStoreCreditPlan(null);
-      setStoreCreditTenor(1);
-      setIsCustomTenor(false);
-    }
 
     // Auto-focus and select cash input
     const timer = setTimeout(() => {
@@ -415,7 +468,6 @@ export default function SplitPaymentModal({
     }, 50);
 
     return () => {
-      cancelled = true;
       clearTimeout(timer);
     };
   }, [
@@ -424,16 +476,16 @@ export default function SplitPaymentModal({
     isNonMember,
     total,
     effectivePrimaryMode,
-    initialStoreCreditSummary,
-    initialStoreCreditTenor,
+    initialTransactionDate,
     applyInitialAmounts,
-    handleFinancialsLoaded,
-    initialFinancials
   ]);
 
   useEffect(() => {
     if (isOpen && !isNonMember && initialFinancials) {
-      handleFinancialsLoaded(initialFinancials);
+      const normalized = normalizeFinancialsInput(initialFinancials);
+      if (normalized) {
+        handleFinancialsLoaded(normalized);
+      }
     }
   }, [isOpen, isNonMember, initialFinancials, handleFinancialsLoaded]);
 
@@ -455,9 +507,59 @@ export default function SplitPaymentModal({
   const totalPaid = cashAmount + depositAmount + creditAmount;
   const remaining = Math.max(0, total - totalPaid);
   const change = Math.max(0, totalPaid - total);
-  const bonAgeEligibility = !isNonMember && creditAmount > 0
-    ? validateMaxLoanAge(selectedMember?.tanggal_lahir, storeCreditTenor, maxLoanAgeYears)
+
+  const effectiveTxDate = normalizeValidYmd(transactionDate) || todayIso;
+  const resolvedPreviousBon = Math.max(
+    0,
+    Math.round(
+      Number(
+        overdueServerError?.remainingBalance ??
+          financials?.bonBerjalan ??
+          financials?.activeFlexibleCredit?.remaining_balance ??
+          initialStoreCreditSummary?.unpaidBalance ??
+          0
+      ) || 0
+    )
+  );
+  const resolvedPreviousDueDate = normalizeValidYmd(
+    overdueServerError?.dueDate ||
+      financials?.bonDueDate ||
+      financials?.activeFlexibleCredit?.due_date ||
+      initialStoreCreditSummary?.due_date ||
+      initialStoreCreditSummary?.activePlan?.due_date ||
+      null
+  );
+  const previousDueDaysRemaining = resolvedPreviousDueDate
+    ? computeDiffDays(effectiveTxDate, resolvedPreviousDueDate)
     : null;
+  const isExistingBonOverdue =
+    resolvedPreviousBon > 0 &&
+    (resolvedPreviousDueDate
+      ? effectiveTxDate > resolvedPreviousDueDate
+      : Boolean(
+          financials?.isBonOverdue ??
+            initialStoreCreditSummary?.is_overdue ??
+            initialStoreCreditSummary?.activePlan?.is_overdue ??
+            false
+        ));
+  const isPreviousBonDueSoon =
+    resolvedPreviousBon > 0 &&
+    !isExistingBonOverdue &&
+    previousDueDaysRemaining !== null &&
+    previousDueDaysRemaining >= 0 &&
+    previousDueDaysRemaining <= 7;
+
+  const hasOverdueServerError = Boolean(overdueServerError);
+  const needsOverdueOverride =
+    !isNonMember && creditAmount > 0 && (isExistingBonOverdue || hasOverdueServerError);
+  const isCallerAdmin = String(currentUserRole || '').trim().toLowerCase() === 'admin';
+  const normalizedCreditDueDate = normalizeValidYmd(creditDueDate);
+  const isCreditDueDateValid = Boolean(normalizedCreditDueDate);
+
+  const accumulation = calculateFlexibleCreditAccumulationPreview(
+    resolvedPreviousBon,
+    creditAmount
+  );
 
   // Validations
   let error = '';
@@ -475,8 +577,21 @@ export default function SplitPaymentModal({
     error = 'Pilih anggota terlebih dahulu untuk menggunakan Simpanan / Bon.';
   }
 
-  if (!error && bonAgeEligibility && !bonAgeEligibility.eligible) {
-    error = bonAgeEligibility.errorMessage || `Tenor Bon Toko melebihi batas usia maksimal ${maxLoanAgeYears} tahun.`;
+  if (!error && !isNonMember && creditAmount > 0) {
+    if (!isCreditDueDateValid) {
+      error = creditDueDate.trim()
+        ? 'Format batas waktu pelunasan (due_date) harus YYYY-MM-DD yang valid.'
+        : 'Batas waktu pelunasan (due_date) wajib diisi secara manual untuk Bon Toko.';
+    } else if (needsOverdueOverride) {
+      if (isCallerAdmin && !overrideReason.trim()) {
+        error = 'Bon Toko anggota melewati batas waktu. Isi alasan persetujuan overdue terlebih dahulu.';
+      } else if (
+        !isCallerAdmin &&
+        (!adminOverrideEmail.trim() || !adminOverridePassword || !overrideReason.trim())
+      ) {
+        error = 'Bon Toko anggota melewati batas waktu. Lengkapi Email Admin, Password Admin, dan Alasan Persetujuan.';
+      }
+    }
   }
 
   const syncAmounts = (next: SplitAmounts) => {
@@ -536,11 +651,12 @@ export default function SplitPaymentModal({
   };
 
   const handleConfirm = () => {
+    if (isSubmitting) return;
     if (isNonMember && (depositAmount > 0 || creditAmount > 0 || Number(paidDeposit) > 0 || Number(paidCredit) > 0)) {
       return;
     }
     if (error || remaining > 0) return;
-    
+
     let scheme = 'cash';
     if (isNonMember) {
       scheme = 'cash';
@@ -556,21 +672,38 @@ export default function SplitPaymentModal({
       scheme = 'cash';
     }
 
-    const safeTenor = Math.max(1, Math.round(storeCreditTenor || 1));
-
     onConfirm({
       paidCash: cashAmount,
       paidDeposit: isNonMember ? 0 : depositAmount,
       paidCredit: isNonMember ? 0 : creditAmount,
       scheme,
-      storeCreditTenor: creditAmount > 0 ? safeTenor : undefined,
-      transactionDate: transactionDate || getLocalTodayIso(),
+      ...(!isNonMember && creditAmount > 0 && normalizedCreditDueDate
+        ? { creditDueDate: normalizedCreditDueDate }
+        : {}),
+      ...(!isNonMember && creditAmount > 0 && needsOverdueOverride && isCallerAdmin
+        ? {
+            overdueOverride: {
+              approved: true as const,
+              reason: overrideReason.trim(),
+            },
+          }
+        : {}),
+      ...(!isNonMember && creditAmount > 0 && needsOverdueOverride && !isCallerAdmin
+        ? {
+            adminOverrideAuth: {
+              email: adminOverrideEmail.trim(),
+              password: adminOverridePassword,
+              reason: overrideReason.trim(),
+            },
+          }
+        : {}),
+      transactionDate: effectiveTxDate,
     });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
-      if (!error && remaining === 0) {
+      if (!error && remaining === 0 && !isSubmitting) {
         handleConfirm();
       }
     }
@@ -584,11 +717,15 @@ export default function SplitPaymentModal({
             <span className="material-symbols-outlined text-secondary-fixed text-[20px]">payments</span>
             <span className="font-title-md text-title-md">Pembayaran (Split Payment)</span>
           </div>
-          <button className="text-surface-container-lowest/80 hover:text-surface-container-lowest" onClick={onClose}>
+          <button
+            type="button"
+            className="text-surface-container-lowest/80 hover:text-surface-container-lowest"
+            onClick={onClose}
+          >
             <span className="material-symbols-outlined">close</span>
           </button>
         </div>
-        
+
         <div className="p-5 flex-1 overflow-y-auto" onKeyDown={handleKeyDown}>
           <div className="text-center mb-4">
             <p className="text-label-lg text-on-surface-variant">Total Tagihan</p>
@@ -674,8 +811,13 @@ export default function SplitPaymentModal({
             </div>
           ) : null}
 
-          {effectiveMemberId ? (
-            <MemberCreditBadge memberId={effectiveMemberId} onFinancialsLoaded={handleFinancialsLoaded} />
+          {!isNonMember && effectiveMemberId ? (
+            <MemberCreditBadge
+              memberId={effectiveMemberId}
+              initialFinancials={financials}
+              referenceDate={effectiveTxDate}
+              onFinancialsLoaded={handleFinancialsLoaded}
+            />
           ) : (
             <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3.5 flex items-start gap-3 mt-2">
               <span className="material-symbols-outlined text-amber-500 text-[22px] shrink-0 mt-0.5">info</span>
@@ -695,7 +837,7 @@ export default function SplitPaymentModal({
 
           <div className="space-y-4 mt-6">
             {/* Input Simpanan */}
-            <div className={isNonMember ? "opacity-60" : ""}>
+            <div className={isNonMember ? 'opacity-60' : ''}>
               <div className="flex justify-between items-center text-sm font-semibold text-on-surface mb-1.5">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span>Potong Simpanan Belanja</span>
@@ -711,7 +853,7 @@ export default function SplitPaymentModal({
                   )}
                 </div>
                 {!isNonMember && financials && financials.belanjaBalance > 0 && (
-                  <button 
+                  <button
                     type="button"
                     onClick={() => handleDepositChange(Math.min(availableShoppingBalance, total))}
                     className="text-primary hover:underline text-xs"
@@ -720,19 +862,19 @@ export default function SplitPaymentModal({
                   </button>
                 )}
               </div>
-              <input 
-                type="number" 
+              <input
+                type="number"
                 disabled={isNonMember || !financials || financials.belanjaBalance <= 0}
                 readOnly={isNonMember}
                 value={isNonMember ? 0 : paidDeposit}
-                onChange={e => {
+                onChange={(e) => {
                   if (isNonMember) return;
                   handleDepositChange(Number(e.target.value));
                 }}
                 placeholder="Rp 0"
                 className={`w-full border rounded-lg p-2.5 text-lg font-mono focus:ring-2 focus:ring-primary ${
-                  (isNonMember || !financials || financials.belanjaBalance <= 0)
-                    ? 'bg-surface-container-high/50 border-outline-variant/40 text-on-surface-variant/60 cursor-not-allowed select-none' 
+                  isNonMember || !financials || financials.belanjaBalance <= 0
+                    ? 'bg-surface-container-high/50 border-outline-variant/40 text-on-surface-variant/60 cursor-not-allowed select-none'
                     : 'border-outline-variant bg-surface'
                 }`}
               />
@@ -740,7 +882,7 @@ export default function SplitPaymentModal({
                 <p className="text-[11px] text-on-surface-variant/70 mt-1 italic">
                   * Tidak tersedia untuk Non-Anggota
                 </p>
-              ) : (!financials || financials.belanjaBalance <= 0) ? (
+              ) : !financials || financials.belanjaBalance <= 0 ? (
                 <p className="text-[11px] text-on-surface-variant/70 mt-1 italic">
                   * Saldo simpanan belanja Rp 0 atau belum tersedia
                 </p>
@@ -748,7 +890,7 @@ export default function SplitPaymentModal({
             </div>
 
             {/* Input Bon */}
-            <div className={isNonMember ? "opacity-60" : ""}>
+            <div className={isNonMember ? 'opacity-60' : ''}>
               <div className="flex justify-between items-center text-sm font-semibold text-on-surface mb-1.5">
                 <div className="flex items-center gap-1.5">
                   <span>Catat Bon Toko (Potong Gaji)</span>
@@ -759,18 +901,18 @@ export default function SplitPaymentModal({
                   )}
                 </div>
               </div>
-              <input 
-                type="number" 
+              <input
+                type="number"
                 disabled={isNonMember}
                 readOnly={isNonMember}
                 value={isNonMember ? 0 : paidCredit}
-                onChange={e => !isNonMember && handleBonChange(Number(e.target.value))}
+                onChange={(e) => !isNonMember && handleBonChange(Number(e.target.value))}
                 placeholder="Rp 0"
                 className={`w-full border rounded-lg p-2.5 text-lg font-mono focus:ring-2 focus:ring-primary ${
-                  isNonMember 
-                    ? 'bg-surface-container-high/50 border-outline-variant/40 text-on-surface-variant/60 cursor-not-allowed select-none' 
-                    : financials && creditAmount > financials.remainingCreditLimit 
-                      ? 'border-error text-error bg-error/10' 
+                  isNonMember
+                    ? 'bg-surface-container-high/50 border-outline-variant/40 text-on-surface-variant/60 cursor-not-allowed select-none'
+                    : financials && creditAmount > financials.remainingCreditLimit
+                      ? 'border-error text-error bg-error/10'
                       : 'border-outline-variant bg-surface'
                 }`}
               />
@@ -780,125 +922,230 @@ export default function SplitPaymentModal({
                 </p>
               )}
 
-              {/* Kartu Simulasi Tenor Bon Toko */}
-              {!isNonMember && creditAmount > 0 && (() => {
-                const sim = calculateStoreCreditSimulation(
-                  previousUnpaidStoreCredit,
-                  creditAmount,
-                  storeCreditTenor
-                );
-                const presetTenors = [1, 2, 3, 6, 12];
+              {/* Kartu Ringkasan Piutang Bon Toko (Mesin 3) + Input Manual due_date */}
+              {!isNonMember && creditAmount > 0 && (
+                <div className="mt-3 p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wide text-amber-950">
+                      Ringkasan Piutang Bon Toko (Mesin 3)
+                    </span>
+                    {isExistingBonOverdue ? (
+                      <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white uppercase tracking-wider">
+                        TERLAMBAT / OVERDUE
+                      </span>
+                    ) : isPreviousBonDueSoon ? (
+                      <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-500 text-white uppercase tracking-wider">
+                        {previousDueDaysRemaining === 0
+                          ? 'Jatuh Tempo Hari Ini'
+                          : `Jatuh Tempo ${previousDueDaysRemaining} Hari`}
+                      </span>
+                    ) : null}
+                  </div>
 
-                return (
-                  <div className="mt-3 p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl space-y-3">
-                    <div className="flex justify-between items-center text-xs text-amber-900">
-                      <span className="font-medium">Total Bon Toko Sebelumnya (Belum Lunas):</span>
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex justify-between items-center text-amber-900">
+                      <span>Sisa Bon Sebelumnya:</span>
                       <span className="font-bold font-mono text-amber-950">
-                        {formatCurrency(previousUnpaidStoreCredit)}
+                        {formatCurrency(accumulation.previousDebt)}
                       </span>
                     </div>
 
-                    <div>
-                      <label className="block text-xs font-semibold text-amber-950 mb-1.5">
-                        Pilihan Tenor Angsuran:
-                      </label>
-                      <div className="flex flex-wrap gap-1.5">
-                        {presetTenors.map((t) => {
-                          const isSelected = !isCustomTenor && storeCreditTenor === t;
-                          return (
-                            <button
-                              key={t}
-                              type="button"
-                              onClick={() => {
-                                setIsCustomTenor(false);
-                                setStoreCreditTenor(t);
-                              }}
-                              className={`px-3 py-1 text-xs font-semibold rounded-lg border transition-all ${
-                                isSelected
-                                  ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                                  : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100/70'
-                              }`}
-                            >
-                              {t} Bln
-                            </button>
-                          );
-                        })}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsCustomTenor(true);
-                          }}
-                          className={`px-3 py-1 text-xs font-semibold rounded-lg border transition-all ${
-                            isCustomTenor
-                              ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                              : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100/70'
+                    {(accumulation.previousDebt > 0 || resolvedPreviousDueDate) && (
+                      <div className="flex justify-between items-center text-amber-900">
+                        <span>Batas Waktu Sebelumnya:</span>
+                        <span
+                          className={`font-bold font-mono ${
+                            isExistingBonOverdue ? 'text-rose-700' : 'text-amber-950'
                           }`}
                         >
-                          Custom
-                        </button>
+                          {resolvedPreviousDueDate || '-'}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex justify-between items-center text-amber-900">
+                      <span>Tambahan Bon Nota Ini:</span>
+                      <span className="font-bold font-mono text-amber-950">
+                        {formatCurrency(accumulation.newCredit)}
+                      </span>
+                    </div>
+
+                    <div className="pt-1.5 border-t border-amber-300/70 flex justify-between items-center text-amber-950 font-bold">
+                      <span>Total Akumulasi Bon Baru:</span>
+                      <span className="font-mono text-sm">
+                        {formatCurrency(accumulation.consolidatedTotal)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
+                    <label
+                      htmlFor="pos-credit-due-date"
+                      className="block text-xs font-semibold text-amber-950"
+                    >
+                      Batas Waktu Pelunasan (due_date) <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      id="pos-credit-due-date"
+                      type="date"
+                      required
+                      value={creditDueDate}
+                      onChange={(e) => {
+                        setCreditDueDate(e.target.value);
+                        onClearOverdueServerError?.();
+                      }}
+                      className={`w-full px-2.5 py-1.5 text-sm font-mono rounded-lg border bg-white text-slate-900 focus:ring-2 ${
+                        isCreditDueDateValid
+                          ? 'border-amber-300 focus:ring-amber-500'
+                          : 'border-rose-400 focus:ring-rose-500'
+                      }`}
+                    />
+                    {!isCreditDueDateValid ? (
+                      <p className="text-[11px] font-medium text-rose-700">
+                        {creditDueDate.trim()
+                          ? 'Format batas waktu pelunasan tidak valid (gunakan YYYY-MM-DD).'
+                          : 'Wajib diisi manual oleh kasir (tidak ada tanggal bawaan otomatis).'}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-amber-800">
+                        Janji pelunasan baru akan memperbarui batas waktu siklus Bon Toko aktif.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Banner Merah Overdue & Form Persetujuan Admin (React Murni) */}
+                  {needsOverdueOverride && (
+                    <div className="mt-2 p-3.5 bg-rose-50 border-2 border-rose-400 rounded-xl space-y-3 text-rose-950">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <div className="text-xs font-extrabold uppercase tracking-wide text-rose-800">
+                            Peringatan Overdue — Diperlukan Persetujuan Admin
+                          </div>
+                          <p className="text-xs text-rose-900 leading-relaxed">
+                            Bon Toko aktif sebesar{' '}
+                            <strong className="font-mono">
+                              {formatCurrency(accumulation.previousDebt)}
+                            </strong>{' '}
+                            telah melewati batas waktu{' '}
+                            <strong className="font-mono">
+                              {resolvedPreviousDueDate || '-'}
+                            </strong>
+                            . Penambahan bon baru wajib disertai alasan dan otorisasi Admin.
+                          </p>
+                        </div>
                       </div>
 
-                      {isCustomTenor && (
-                        <div className="flex items-center gap-2 mt-2">
-                          <span className="text-xs text-amber-900 font-medium">Bulan Tenor:</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={60}
-                            value={storeCreditTenor}
-                            onChange={(e) => {
-                              const val = parseInt(e.target.value, 10);
-                              setStoreCreditTenor(isNaN(val) ? 1 : Math.max(1, Math.min(60, val)));
-                            }}
-                            className="w-20 px-2 py-1 text-sm font-mono border border-amber-300 rounded-md bg-white focus:ring-2 focus:ring-amber-500 text-amber-950"
-                            placeholder="Bulan"
-                          />
-                          <span className="text-xs text-amber-800">Bulan (1 - 60)</span>
+                      {overdueServerError?.message && (
+                        <div className="p-2.5 rounded-lg bg-rose-100 border border-rose-300 text-xs font-semibold text-rose-900">
+                          {overdueServerError.message}
+                        </div>
+                      )}
+
+                      {isCallerAdmin ? (
+                        <div className="space-y-2 pt-1 border-t border-rose-200">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                            <ShieldCheck className="w-4 h-4 text-rose-600" />
+                            <span>Persetujuan Admin Aktif (tanpa ganti sesi)</span>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="pos-overdue-reason"
+                              className="block text-xs font-semibold text-rose-950 mb-1"
+                            >
+                              Alasan Persetujuan Overdue (wajib){' '}
+                              <span className="text-rose-600">*</span>
+                            </label>
+                            <input
+                              id="pos-overdue-reason"
+                              type="text"
+                              required
+                              value={overrideReason}
+                              onChange={(e) => {
+                                setOverrideReason(e.target.value);
+                                onClearOverdueServerError?.();
+                              }}
+                              placeholder="Contoh: Disetujui Admin, dipotong gaji periode berikutnya"
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-rose-300 bg-white text-slate-900 focus:ring-2 focus:ring-rose-500"
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5 pt-1 border-t border-rose-200">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-800">
+                            <ShieldCheck className="w-4 h-4 text-rose-600" />
+                            <span>
+                              Otorisasi Admin di Tempat (sesi kasir tetap aktif)
+                            </span>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="pos-admin-override-email"
+                              className="block text-xs font-semibold text-rose-950 mb-1"
+                            >
+                              Email Admin <span className="text-rose-600">*</span>
+                            </label>
+                            <input
+                              id="pos-admin-override-email"
+                              type="email"
+                              required
+                              autoComplete="off"
+                              value={adminOverrideEmail}
+                              onChange={(e) => {
+                                setAdminOverrideEmail(e.target.value);
+                                onClearOverdueServerError?.();
+                              }}
+                              placeholder="admin@koperasi.id"
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-rose-300 bg-white text-slate-900 focus:ring-2 focus:ring-rose-500"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="pos-admin-override-password"
+                              className="block text-xs font-semibold text-rose-950 mb-1"
+                            >
+                              Password Admin <span className="text-rose-600">*</span>
+                            </label>
+                            <input
+                              id="pos-admin-override-password"
+                              type="password"
+                              required
+                              autoComplete="new-password"
+                              value={adminOverridePassword}
+                              onChange={(e) => {
+                                setAdminOverridePassword(e.target.value);
+                                onClearOverdueServerError?.();
+                              }}
+                              placeholder="Masukkan password Admin"
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-rose-300 bg-white text-slate-900 focus:ring-2 focus:ring-rose-500"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="pos-overdue-reason"
+                              className="block text-xs font-semibold text-rose-950 mb-1"
+                            >
+                              Alasan Persetujuan Overdue <span className="text-rose-600">*</span>
+                            </label>
+                            <input
+                              id="pos-overdue-reason"
+                              type="text"
+                              required
+                              value={overrideReason}
+                              onChange={(e) => {
+                                setOverrideReason(e.target.value);
+                                onClearOverdueServerError?.();
+                              }}
+                              placeholder="Contoh: Disetujui Admin karena kebutuhan mendesak"
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-rose-300 bg-white text-slate-900 focus:ring-2 focus:ring-rose-500"
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
-
-                    <div className="pt-2 border-t border-amber-200/80 space-y-1.5 text-xs">
-                      <div className="flex justify-between items-center text-amber-900">
-                        <span>Akumulasi Bon (Sisa Lama + Nota Baru):</span>
-                        <span className="font-bold font-mono text-amber-950">
-                          {formatCurrency(sim.consolidatedTotal)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between items-center text-amber-950 font-bold bg-amber-100/80 px-2.5 py-1.5 rounded-lg border border-amber-300/60">
-                        <span>Simulasi Potong Gaji ({sim.safeTenor}x Angsuran):</span>
-                        <span className="font-mono text-sm text-amber-950">
-                          {formatCurrency(sim.monthlyInstallment)} / bln
-                        </span>
-                      </div>
-                      {bonAgeEligibility && bonAgeEligibility.hasBirthDate && bonAgeEligibility.projectedEndAgeYears !== null && (
-                        <>
-                          <div
-                            className={`flex justify-between items-center px-2.5 py-1.5 rounded-lg border text-xs ${
-                              bonAgeEligibility.eligible
-                                ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
-                                : 'bg-rose-50 text-rose-800 border-rose-300 font-semibold'
-                            }`}
-                          >
-                            <span>Proyeksi Usia Lunas:</span>
-                            <span className="font-mono font-bold">
-                              {bonAgeEligibility.projectedEndAgeYears.toFixed(1).replace('.', ',')} Thn (Batas Maks: {maxLoanAgeYears} Thn)
-                            </span>
-                          </div>
-                          <p className={`text-[11px] ${bonAgeEligibility.eligible ? 'text-amber-800' : 'text-rose-700 font-medium'}`}>
-                            {bonAgeEligibility.formattedSummary}
-                          </p>
-                        </>
-                      )}
-                      {activeStoreCreditPlan && (
-                        <p className="text-[11px] text-amber-800 italic mt-1">
-                          * Menggantikan rencana tenor bon toko sebelumnya ({activeStoreCreditPlan.tenor_months} Bln).
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                );
-              })()}
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Input Tunai */}
@@ -911,29 +1158,31 @@ export default function SplitPaymentModal({
                   </span>
                 )}
               </div>
-              <input 
+              <input
                 ref={cashInputRef}
-                type="number" 
+                type="number"
                 value={paidCash}
-                onChange={e => handleCashChange(Number(e.target.value))}
+                onChange={(e) => handleCashChange(Number(e.target.value))}
                 placeholder="Rp 0"
                 className="w-full border border-outline-variant rounded-lg p-2.5 text-lg font-mono focus:ring-2 focus:ring-primary bg-surface"
               />
               <div className="flex gap-2 mt-2 overflow-x-auto pb-1 custom-scrollbar">
-                {[total, 50000, 100000, 200000].filter((amt, idx, arr) => arr.indexOf(amt) === idx).map((amt, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => handleQuickCash(amt)}
-                    className={`whitespace-nowrap px-3 py-1.5 rounded text-sm font-medium transition-colors border ${
-                      amt === total
-                        ? 'bg-primary/10 text-primary border-primary/30 font-bold hover:bg-primary/20'
-                        : 'bg-surface-container border-outline-variant/30 text-on-surface hover:bg-surface-container-high'
-                    }`}
-                  >
-                    {amt === total ? `Uang Pas (${formatCurrency(amt)})` : formatCurrency(amt)}
-                  </button>
-                ))}
+                {[total, 50000, 100000, 200000]
+                  .filter((amt, idx, arr) => arr.indexOf(amt) === idx)
+                  .map((amt, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleQuickCash(amt)}
+                      className={`whitespace-nowrap px-3 py-1.5 rounded text-sm font-medium transition-colors border ${
+                        amt === total
+                          ? 'bg-primary/10 text-primary border-primary/30 font-bold hover:bg-primary/20'
+                          : 'bg-surface-container border-outline-variant/30 text-on-surface hover:bg-surface-container-high'
+                      }`}
+                    >
+                      {amt === total ? `Uang Pas (${formatCurrency(amt)})` : formatCurrency(amt)}
+                    </button>
+                  ))}
               </div>
             </div>
           </div>
@@ -955,7 +1204,7 @@ export default function SplitPaymentModal({
               </div>
             )}
           </div>
-          
+
           {error && (
             <div className="mt-4 p-3 bg-error-container text-on-error-container rounded-lg text-sm flex items-start gap-2">
               <span className="material-symbols-outlined text-[18px]">error</span>
@@ -965,21 +1214,21 @@ export default function SplitPaymentModal({
         </div>
 
         <div className="p-4 bg-surface border-t border-outline-variant/30 flex gap-3 shrink-0">
-          <button 
+          <button
             type="button"
-            className="flex-1 py-3 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-xl font-label-lg transition-colors border border-outline-variant/50" 
+            className="flex-1 py-3 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-xl font-label-lg transition-colors border border-outline-variant/50"
             onClick={onClose}
           >
             Batal
           </button>
-          <button 
+          <button
             type="button"
-            disabled={!!error || remaining > 0}
-            className="flex-[2] py-3 bg-primary text-on-primary rounded-xl font-label-lg flex items-center justify-center gap-2 hover:bg-primary/90 transition-colors disabled:opacity-50 shadow-sm" 
+            disabled={!!error || remaining > 0 || isSubmitting}
+            className="flex-[2] py-3 bg-primary text-on-primary rounded-xl font-label-lg flex items-center justify-center gap-2 hover:bg-primary/90 transition-colors disabled:opacity-50 shadow-sm"
             onClick={handleConfirm}
           >
             <span className="material-symbols-outlined text-[20px]">check_circle</span>
-            <span>Konfirmasi & Cetak Struk</span>
+            <span>{isSubmitting ? 'Memproses...' : 'Konfirmasi & Cetak Struk'}</span>
           </button>
         </div>
       </div>
