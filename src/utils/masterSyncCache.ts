@@ -14,9 +14,11 @@ export type SyncMasterTable =
   | 'products'
   | 'savings_rate_tiers'
   | 'active_loans'
-  | 'member_deposits';
+  | 'member_deposits'
+  | 'flexible_credits';
 
 export const ACTIVE_LOANS_SYNC_ENDPOINT = '/api/loans?scope=active';
+export const ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT = '/api/flexible-credits?scope=active';
 
 export interface MasterSyncTableConfig<T = unknown> {
   tableName: SyncMasterTable;
@@ -47,6 +49,10 @@ export function extractArrayPayload<T = unknown>(
 
 export function extractActiveLoansPayload<T = unknown>(payload: unknown): T[] {
   return extractArrayPayload<T>(payload, ['loans']);
+}
+
+export function extractFlexibleCreditsPayload<T = unknown>(payload: unknown): T[] {
+  return extractArrayPayload<T>(payload, ['credits', 'flexible_credits']);
 }
 
 export const MASTER_SYNC_TABLE_CONFIGS: Record<SyncMasterTable, MasterSyncTableConfig> = {
@@ -84,6 +90,11 @@ export const MASTER_SYNC_TABLE_CONFIGS: Record<SyncMasterTable, MasterSyncTableC
     tableName: 'member_deposits',
     endpoint: '/api/deposits?view=accounts&scope=active',
     extractArray: (payload) => extractArrayPayload(payload, ['accounts']),
+  },
+  flexible_credits: {
+    tableName: 'flexible_credits',
+    endpoint: ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT,
+    extractArray: extractFlexibleCreditsPayload,
   },
 };
 

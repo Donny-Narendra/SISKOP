@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient';
 import {
+  ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT,
   ACTIVE_LOANS_SYNC_ENDPOINT,
   clearAllMasterSyncCache,
   extractActiveLoansPayload,
+  extractFlexibleCreditsPayload,
   getCachedMasterIfFresh,
   getCachedMasterWithinCooldown,
   getServerSyncVersions,
@@ -1376,6 +1378,190 @@ describe('masterSyncCache', () => {
         source: 'network',
       });
       expect(fetcher).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  describe("'flexible_credits' table sync, in-place patching, and cache clearing", () => {
+    it("registers 'flexible_credits' as a valid SyncMasterTable with '/api/flexible-credits?scope=active' and extracts credit arrays", () => {
+      const tableKey: SyncMasterTable = 'flexible_credits';
+      expect(ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT).toBe('/api/flexible-credits?scope=active');
+      expect(MASTER_SYNC_TABLE_CONFIGS[tableKey]).toMatchObject({
+        tableName: 'flexible_credits',
+        endpoint: '/api/flexible-credits?scope=active',
+      });
+      expect(
+        MASTER_SYNC_TABLE_CONFIGS.flexible_credits.extractArray({
+          credits: [{ id: 'fc-1', credit_type: 'BON_TOKO', remaining_balance: 150000 }],
+        })
+      ).toEqual([{ id: 'fc-1', credit_type: 'BON_TOKO', remaining_balance: 150000 }]);
+      expect(
+        extractFlexibleCreditsPayload({
+          flexible_credits: [{ id: 'fc-2', credit_type: 'DANA_TALANGAN', remaining_balance: 500000 }],
+        })
+      ).toEqual([{ id: 'fc-2', credit_type: 'DANA_TALANGAN', remaining_balance: 500000 }]);
+      expect(
+        extractFlexibleCreditsPayload({
+          data: [{ id: 'fc-3', credit_type: 'BAYAR_SENDIRI', remaining_balance: 2000000 }],
+        })
+      ).toEqual([{ id: 'fc-3', credit_type: 'BAYAR_SENDIRI', remaining_balance: 2000000 }]);
+    });
+
+    it("loads '/api/flexible-credits?scope=active', hits cache on matching version, patches in-place without fetch, and clears via clearAllMasterSyncCache()", async () => {
+      let nowMs = 1_700_006_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore, spies } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      let serverVersion = 1;
+      const v1Credits = [
+        {
+          id: 'fc-bon-1',
+          member_id: 'm-1',
+          credit_type: 'BON_TOKO',
+          remaining_balance: 150000,
+          due_date: '2026-12-20',
+          status: 'ACTIVE',
+        },
+      ];
+      const v2Credits = [
+        {
+          id: 'fc-bon-1',
+          member_id: 'm-1',
+          credit_type: 'BON_TOKO',
+          remaining_balance: 275000,
+          due_date: '2026-12-28',
+          status: 'ACTIVE',
+        },
+      ];
+
+      let activeCreditsPayload = v1Credits;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/sync/versions')) {
+          return makeJsonResponse({
+            versions: { flexible_credits: serverVersion },
+            updatedAt: { flexible_credits: '2026-12-14T00:00:00Z' },
+          });
+        }
+        if (url === ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT) {
+          return makeJsonResponse({ credits: activeCreditsPayload });
+        }
+        return makeJsonResponse({ error: 'Unexpected URL' }, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fetcher = vi.fn(async () => {
+        const res = await fetch(MASTER_SYNC_TABLE_CONFIGS.flexible_credits.endpoint, {
+          method: 'GET',
+        });
+        const body = await res.json();
+        return MASTER_SYNC_TABLE_CONFIGS.flexible_credits.extractArray(body);
+      });
+
+      // 1. Cold load -> checks sync_versions('flexible_credits') & fetches /api/flexible-credits?scope=active
+      const cold = await loadSyncedMasterData({ tableName: 'flexible_credits', fetcher });
+      expect(cold).toMatchObject({
+        data: v1Credits,
+        version: 1,
+        source: 'network',
+      });
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        '/api/sync/versions?tables=flexible_credits',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        '/api/flexible-credits?scope=active',
+        expect.objectContaining({ method: 'GET' })
+      );
+      expect(backingStore.get('flexible_credits')).toMatchObject({
+        tableName: 'flexible_credits',
+        version: 1,
+        data: v1Credits,
+      });
+
+      // 2. Warm cache hit when sync_versions.flexible_credits matches -> 0 extra network/fetcher calls
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      fetchMock.mockClear();
+      const warm = await loadSyncedMasterData({ tableName: 'flexible_credits', fetcher });
+      expect(warm).toMatchObject({
+        data: v1Credits,
+        version: 1,
+        source: 'cache',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // 3. In-place POS patch via patchCachedMasterData('flexible_credits', ...) -> 0 fetch & 0 fetcher calls
+      fetchMock.mockClear();
+      fetcher.mockClear();
+      const patched = await patchCachedMasterData<typeof v1Credits>(
+        'flexible_credits',
+        (items) =>
+          items.map((item) =>
+            item.id === 'fc-bon-1'
+              ? { ...item, remaining_balance: 200000, due_date: '2026-12-25' }
+              : item
+          )
+      );
+      expect(patched).toMatchObject({
+        data: [
+          {
+            id: 'fc-bon-1',
+            member_id: 'm-1',
+            credit_type: 'BON_TOKO',
+            remaining_balance: 200000,
+            due_date: '2026-12-25',
+            status: 'ACTIVE',
+          },
+        ],
+        version: 1,
+        source: 'cache',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(backingStore.get('flexible_credits')).toMatchObject({
+        tableName: 'flexible_credits',
+        version: 1,
+        data: [
+          {
+            id: 'fc-bon-1',
+            remaining_balance: 200000,
+            due_date: '2026-12-25',
+          },
+        ],
+      });
+
+      // 4. Subsequent load within cooldown serves patched cache with 0 network calls
+      nowMs += 2_000;
+      const afterPatchHit = await loadSyncedMasterData({ tableName: 'flexible_credits', fetcher });
+      expect(afterPatchHit).toMatchObject({
+        data: [{ id: 'fc-bon-1', remaining_balance: 200000, due_date: '2026-12-25' }],
+        version: 1,
+        source: 'cache',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+
+      // 5. Server version bump refreshes from network
+      serverVersion = 2;
+      activeCreditsPayload = v2Credits;
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const afterBump = await loadSyncedMasterData({ tableName: 'flexible_credits', fetcher });
+      expect(afterBump).toMatchObject({
+        data: v2Credits,
+        version: 2,
+        source: 'network',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // 6. clearAllMasterSyncCache() purges 'flexible_credits' from IDB and cooldown
+      await clearAllMasterSyncCache();
+      expect(spies.clear).toHaveBeenCalled();
+      expect(backingStore.has('flexible_credits')).toBe(false);
+      expect(await getCachedMasterIfFresh('flexible_credits', 2)).toBeNull();
     });
   });
 });
