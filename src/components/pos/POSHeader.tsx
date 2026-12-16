@@ -4,6 +4,7 @@ import { ClipboardCheck, LayoutDashboard, Printer } from 'lucide-react';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { CashierShift } from '../../services/cashierShiftService';
 import type { PosPrinterConfig } from '../../services/posPrinterService';
+import { DataOriginLegend } from '../common/DataOriginScope';
 
 interface POSHeaderProps {
   onOpenQty?: () => void;
@@ -240,6 +241,8 @@ export default function POSHeader({
                 refresh
               </span>
             </button>
+
+            <DataOriginLegend compact className="hidden xl:inline-flex" />
 
             {/* Tombol Conditional: Hanya Tampil jika user memiliki role admin */}
             {!loadingRole && isAdmin && (

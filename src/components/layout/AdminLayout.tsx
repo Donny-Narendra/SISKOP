@@ -4,6 +4,7 @@ import { PanelLeftClose, PanelLeftOpen, X, LogOut, Menu } from 'lucide-react';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { useBranding } from '../../contexts/BrandingContext';
 import AdminProfileModal from '../admin/AdminProfileModal';
+import { DataOriginLegend } from '../common/DataOriginScope';
 import Sidebar, {
   saveSidebarScrollTop,
   restoreSidebarScroll,
@@ -234,6 +235,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           </div>
 
           <div className="flex items-center gap-3">
+            <DataOriginLegend className="hidden md:inline-flex" compact />
             <button 
               onClick={() => setProfileModalOpen(true)}
               className="flex items-center gap-3 pl-2 pr-3 py-1.5 rounded-lg border border-secondary/30 bg-surface-container-low hover:bg-surface-container-high transition-colors text-left ring-2 ring-secondary/20"
