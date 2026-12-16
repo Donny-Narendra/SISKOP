@@ -2,12 +2,14 @@ import React from 'react';
 import { getDataOrigin, type DataOrigin } from '../../utils/dataOrigin';
 
 type ScopeElement = 'div' | 'span' | 'tbody' | 'tr' | 'td' | 'section';
+type ValueElement = 'span' | 'div' | 'p' | 'strong' | 'dd';
 
 export interface DataOriginScopeProps extends React.HTMLAttributes<HTMLElement> {
   source?: unknown;
   origin?: DataOrigin;
   fallback?: DataOrigin;
   as?: ScopeElement;
+  valueOnly?: boolean;
   children: React.ReactNode;
 }
 
@@ -16,15 +18,57 @@ export function DataOriginScope({
   origin,
   fallback = 'D1_LIVE',
   as = 'div',
+  valueOnly = false,
   className,
   children,
   ...rest
 }: DataOriginScopeProps) {
   const resolvedOrigin: DataOrigin = origin ?? getDataOrigin(source, fallback);
   const Component = as as React.ElementType;
+  const isValueElement = as === 'span' || valueOnly;
 
   return (
-    <Component data-origin={resolvedOrigin} className={className} {...rest}>
+    <Component
+      data-origin={resolvedOrigin}
+      {...(isValueElement ? { 'data-origin-value': 'true' } : {})}
+      className={className}
+      {...rest}
+    >
+      {children}
+    </Component>
+  );
+}
+
+export interface DataOriginValueProps extends React.HTMLAttributes<HTMLElement> {
+  source?: unknown;
+  origin?: DataOrigin;
+  fallback?: DataOrigin;
+  as?: ValueElement;
+  children: React.ReactNode;
+}
+
+export function DataOriginValue({
+  source,
+  origin,
+  fallback = 'D1_LIVE',
+  as = 'span',
+  className,
+  children,
+  ...rest
+}: DataOriginValueProps) {
+  const hasLocalOrigin = origin !== undefined || source !== undefined;
+  const resolvedOrigin: DataOrigin | undefined = hasLocalOrigin
+    ? (origin ?? getDataOrigin(source, fallback))
+    : undefined;
+  const Component = as as React.ElementType;
+
+  return (
+    <Component
+      data-origin-value="true"
+      {...(resolvedOrigin ? { 'data-origin': resolvedOrigin } : {})}
+      className={className}
+      {...rest}
+    >
       {children}
     </Component>
   );

@@ -167,37 +167,53 @@
 }
 
 /* ============================================================================
- * Permanent 3-Layer Data Origin Coloring (Option B)
+ * Permanent 3-Layer Data Origin Coloring (Option B — Value-Only Opt-In)
  * D1_LIVE = Green (#047857)
  * INDEXEDDB_CACHE = Black (#000000)
  * VIRTUAL_COMPUTED = Dark Violet (#6d28d9)
  * ============================================================================ */
 [data-origin="D1_LIVE"] {
   --data-origin-color: #047857;
-  color: var(--data-origin-color);
 }
 
 [data-origin="INDEXEDDB_CACHE"] {
   --data-origin-color: #000000;
-  color: var(--data-origin-color);
 }
 
 [data-origin="VIRTUAL_COMPUTED"] {
   --data-origin-color: #6d28d9;
+}
+
+/* Keep table headers inside data-origin scopes crisp black */
+[data-origin] thead th:not([data-origin-value="true"]):not([data-origin-ignore="true"]) {
+  color: #000000;
+}
+
+/* 1. Explicit dynamic values (<DataOriginValue> / [data-origin-value="true"]) */
+[data-origin-value="true"]:not([data-origin-ignore="true"]):not([data-origin-static="true"]),
+[data-origin-value="true"] :is(span, div, p, strong, b, small, dd):not([data-origin-ignore="true"]):not([data-origin-ignore="true"] *):not([data-origin-static="true"]):not([data-origin-static="true"] *):not(button):not(button *):not([role="button"]):not([role="button"] *):not(.text-white):not(.text-white *) {
   color: var(--data-origin-color);
 }
 
-[data-origin] :is(td, th, p, span, div, dd, dt, strong, b, small, li, h1, h2, h3, h4, h5, h6, a):not([data-origin-ignore="true"]):not([data-origin-ignore="true"] *):not(button):not(button *):not([role="button"]):not([role="button"] *):not(.text-white):not(.text-white *):not([class*="text-red-"]):not([class*="text-rose-"]):not([class*="text-amber-"]):not([class*="text-yellow-"]):not([class*="text-orange-"]):not([class*="text-blue-"]):not([class*="text-sky-"]):not([class*="text-indigo-"]):not([class*="text-green-"]):not([class*="text-emerald-"]):not([class*="text-teal-"]):not([class*="text-purple-"]):not([class*="text-violet-"]):not([class*="text-cyan-"]):not([class*="text-pink-"]):not([class*="text-fuchsia-"]):not([class*="text-error"]):not([class*="text-secondary"]):not([class*="text-on-primary"]):not([class*="text-on-error"]) {
+/* 2. Table body & footer data cells (excluding static labels, buttons, white text, and explicit semantic colors) */
+[data-origin] tbody td:not([data-origin-static="true"]):not([data-origin-ignore="true"]):not(.text-white),
+[data-origin] tfoot td:not([data-origin-static="true"]):not([data-origin-ignore="true"]):not(.text-white) {
   color: var(--data-origin-color);
 }
 
-[data-origin] :is(.text-slate-950, .text-slate-900, .text-slate-800, .text-slate-700, .text-slate-600, .text-slate-500, .text-gray-950, .text-gray-900, .text-gray-800, .text-gray-700, .text-gray-600, .text-gray-500, .text-zinc-950, .text-zinc-900, .text-zinc-800, .text-zinc-700, .text-zinc-600, .text-zinc-500, .text-neutral-950, .text-neutral-900, .text-neutral-800, .text-neutral-700, .text-neutral-600, .text-neutral-500, .text-stone-900, .text-stone-800, .text-stone-700, .text-stone-600, .text-black, .text-on-surface, .text-on-surface-variant, .text-on-background):not([data-origin-ignore="true"]):not([data-origin-ignore="true"] *):not(button):not(button *):not([role="button"]):not([role="button"] *):not(.text-white):not(.text-white *) {
+[data-origin] tbody td:not([data-origin-static="true"]):not([data-origin-ignore="true"]) :is(span, div, p, strong, b, small, a):not([data-origin-static="true"]):not([data-origin-static="true"] *):not([data-origin-ignore="true"]):not([data-origin-ignore="true"] *):not(button):not(button *):not([role="button"]):not([role="button"] *):not(.text-white):not(.text-white *):not([class*="text-red-"]):not([class*="text-rose-"]):not([class*="text-amber-"]):not([class*="text-yellow-"]):not([class*="text-orange-"]):not([class*="text-blue-"]):not([class*="text-sky-"]):not([class*="text-indigo-"]):not([class*="text-green-"]):not([class*="text-emerald-"]):not([class*="text-teal-"]):not([class*="text-purple-"]):not([class*="text-violet-"]):not([class*="text-cyan-"]):not([class*="text-pink-"]):not([class*="text-fuchsia-"]):not([class*="text-error"]):not([class*="text-secondary"]):not([class*="text-on-primary"]):not([class*="text-on-error"]),
+[data-origin] tfoot td:not([data-origin-static="true"]):not([data-origin-ignore="true"]) :is(span, div, p, strong, b, small, a):not([data-origin-static="true"]):not([data-origin-static="true"] *):not([data-origin-ignore="true"]):not([data-origin-ignore="true"] *):not(button):not(button *):not([role="button"]):not([role="button"] *):not(.text-white):not(.text-white *):not([class*="text-red-"]):not([class*="text-rose-"]):not([class*="text-amber-"]):not([class*="text-yellow-"]):not([class*="text-orange-"]):not([class*="text-blue-"]):not([class*="text-sky-"]):not([class*="text-indigo-"]):not([class*="text-green-"]):not([class*="text-emerald-"]):not([class*="text-teal-"]):not([class*="text-purple-"]):not([class*="text-violet-"]):not([class*="text-cyan-"]):not([class*="text-pink-"]):not([class*="text-fuchsia-"]):not([class*="text-error"]):not([class*="text-secondary"]):not([class*="text-on-primary"]):not([class*="text-on-error"]) {
   color: var(--data-origin-color);
+}
+
+[data-origin] [data-origin-static="true"] {
+  color: #000000;
 }
 
 @media print {
   [data-origin],
-  [data-origin] * {
+  [data-origin] *,
+  [data-origin-value="true"] {
     --data-origin-color: #000000 !important;
   }
 }

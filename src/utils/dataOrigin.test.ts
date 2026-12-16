@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   clearSourceOrigin,
   getDataOrigin,
@@ -7,6 +11,7 @@ import {
   markDataOrigin,
   setSourceOrigin,
 } from './dataOrigin';
+import { DataOriginScope, DataOriginValue } from '../components/common/DataOriginScope';
 import {
   createLoanEngineState,
   generateVirtualLoanSchedule,
@@ -169,5 +174,44 @@ describe('dataOrigin WeakMap registry & Option B color mapping', () => {
     expect(patched).not.toBeNull();
     expect(getDataOrigin(patched?.data)).toBe('INDEXEDDB_CACHE');
     expect(getSourceOrigin('anggota')).toBe('INDEXEDDB_CACHE');
+  });
+
+  it('keeps DataOriginScope container free of value coloring while DataOriginValue opts in with data-origin-value', () => {
+    const scopeHtml = renderToStaticMarkup(
+      React.createElement(
+        DataOriginScope,
+        { origin: 'D1_LIVE' },
+        React.createElement('h1', { className: 'text-black' }, 'Dashboard Operasional'),
+        React.createElement(DataOriginValue, null, 'Rp 1.459.651')
+      )
+    );
+
+    expect(scopeHtml).toContain('data-origin="D1_LIVE"');
+    expect(scopeHtml).not.toContain('text-emerald-700');
+    expect(scopeHtml).not.toContain('text-violet-700');
+    expect(scopeHtml).toContain('<div data-origin="D1_LIVE">');
+    expect(scopeHtml).toContain('<span data-origin-value="true">Rp 1.459.651</span>');
+
+    const localValueHtml = renderToStaticMarkup(
+      React.createElement(DataOriginValue, { origin: 'VIRTUAL_COMPUTED', as: 'strong' }, 'Rp 500.000')
+    );
+    expect(localValueHtml).toContain('<strong data-origin-value="true" data-origin="VIRTUAL_COMPUTED">Rp 500.000</strong>');
+
+    const spanScopeHtml = renderToStaticMarkup(
+      React.createElement(DataOriginScope, { origin: 'INDEXEDDB_CACHE', as: 'span' }, 'Cached')
+    );
+    expect(spanScopeHtml).toContain('<span data-origin="INDEXEDDB_CACHE" data-origin-value="true">Cached</span>');
+  });
+
+  it('enforces value-only CSS in src/index.css without cascading color to headings, labels, or links', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+
+    expect(css).toMatch(/\[data-origin="D1_LIVE"\]\s*\{\s*--data-origin-color:\s*#047857;\s*\}/);
+    expect(css).toMatch(/\[data-origin="INDEXEDDB_CACHE"\]\s*\{\s*--data-origin-color:\s*#000000;\s*\}/);
+    expect(css).toMatch(/\[data-origin="VIRTUAL_COMPUTED"\]\s*\{\s*--data-origin-color:\s*#6d28d9;\s*\}/);
+    expect(css).not.toContain('h1, h2, h3, h4, h5, h6');
+    expect(css).toContain('[data-origin-value="true"]');
+    expect(css).toContain('[data-origin] tbody td:not([data-origin-static="true"])');
+    expect(css).toContain('[data-origin] thead th:not([data-origin-value="true"])');
   });
 });
