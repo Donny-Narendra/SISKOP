@@ -1,20 +1,21 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { CheckCheck, ClipboardCheck, Edit3, Eye, FileDown, Loader2, Printer, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCheck, ClipboardCheck, Edit3, Eye, FileDown, Loader2, Printer, RefreshCw, X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { DataOriginScope } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete from '../../components/common/ProductSearchAutocomplete';
+import { type Produk } from '../../services/koperasiService';
+import { loadSyncedProductsCatalog } from '../../services/productService';
 import {
-  getFakturPembelian,
-  catatRestockFaktur,
-  FakturPembelian,
-  getProduk,
-  Produk,
+  loadSyncedPurchaseHistory,
+  catatRestockFakturWithDetails,
   generateNextPurchaseInvoiceNumber,
-  isPurchaseInvoiceNumberExists
-} from '../../services/koperasiService';
-import { updatePurchaseInvoice, getPurchaseAuditLogs, PurchaseAuditLog, isValidUUID } from '../../services/purchaseService';
+  isPurchaseInvoiceNumberExists,
+  type FakturPembelian,
+} from '../../services/purchaseInvoiceService';
+import { updatePurchaseInvoice, getMockAuditLogs, PurchaseAuditLog, isValidUUID } from '../../services/purchaseService';
 import {
   getKoperasiProfile,
+  getStoredLocalProfile,
   DEFAULT_KOPERASI_PROFILE,
   type KoperasiProfile
 } from '../../services/settingsService';
@@ -23,7 +24,13 @@ import {
   type PurchaseChecklistData,
   type PurchaseInvoicePdfMode
 } from '../../utils/purchaseInvoicePdf';
-import { apiFetch } from '../../lib/apiClient';
+import { markDataOrigin } from '../../utils/dataOrigin';
+import {
+  getCachedMasterWithinCooldown,
+  getServerSyncVersions,
+  type SyncMetadata,
+  type SyncedMasterLoadResult,
+} from '../../utils/masterSyncCache';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -84,18 +91,272 @@ const getTodayDateString = (): string => {
   return `${year}-${month}-${day}`;
 };
 
-export default function ManajemenPembelian() {
-  const { showToast } = useFeedback();
-  const [fakturList, setFakturList] = useState<FakturPembelian[]>([]);
-  const [products, setProducts] = useState<Produk[]>([]);
-  const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
-  const [loading, setLoading] = useState(true);
+export interface PurchaseKpiSummary {
+  totalInvoicesCount: number;
+  totalPurchaseValue: number;
+  filteredInvoicesCount: number;
+  filteredPurchaseValue: number;
+  totalItemsQty: number;
+}
 
-  // User state for role check
-  const [currentUser, setCurrentUser] = useState<{ id: string; name: string; role: string } | null>(null);
+export interface PurchaseFilterCriteria {
+  searchQuery: string;
+  startDate: string;
+  endDate: string;
+}
+
+export interface PurchaseCartItemInput {
+  id: string;
+  produkId: string;
+  qty: number;
+  hargaBeli: number;
+}
+
+export interface ManajemenPembelianProps {
+  initialFakturList?: FakturPembelian[];
+  initialProducts?: Produk[];
+  initialSyncMeta?: SyncMetadata | null;
+  initialLoading?: boolean;
+  initialIsFormOpen?: boolean;
+  initialCartItems?: PurchaseCartItemInput[];
+  initialSearchQuery?: string;
+  initialStartDate?: string;
+  initialEndDate?: string;
+  initialPage?: number;
+  initialItemsPerPage?: number;
+}
+
+export function computePurchaseKpis(
+  allFaktur: ReadonlyArray<FakturPembelian>,
+  filteredFaktur: ReadonlyArray<FakturPembelian>
+): PurchaseKpiSummary {
+  let totalPurchaseValue = 0;
+  let totalItemsQty = 0;
+  for (const faktur of allFaktur) {
+    totalPurchaseValue += Number(faktur.totalNilai || 0);
+    if (Array.isArray(faktur.items)) {
+      for (const item of faktur.items) {
+        totalItemsQty += Number(item.qty || 0);
+      }
+    }
+  }
+
+  let filteredPurchaseValue = 0;
+  for (const faktur of filteredFaktur) {
+    filteredPurchaseValue += Number(faktur.totalNilai || 0);
+  }
+
+  return {
+    totalInvoicesCount: allFaktur.length,
+    totalPurchaseValue,
+    filteredInvoicesCount: filteredFaktur.length,
+    filteredPurchaseValue,
+    totalItemsQty,
+  };
+}
+
+export function filterAndSortPurchases(
+  list: ReadonlyArray<FakturPembelian>,
+  products: ReadonlyArray<Produk>,
+  criteria: PurchaseFilterCriteria
+): FakturPembelian[] {
+  const q = criteria.searchQuery.trim().toLowerCase();
+  const startDate = criteria.startDate.trim();
+  const endDate = criteria.endDate.trim();
+
+  const productById = new Map<string, Produk>();
+  if (q) {
+    for (const p of products) {
+      if (p?.id) {
+        productById.set(p.id, p);
+      }
+    }
+  }
+
+  const filtered = list.filter((faktur) => {
+    const invoiceDate = String(faktur.tanggal || '').slice(0, 10);
+    if (startDate && invoiceDate < startDate) {
+      return false;
+    }
+    if (endDate && invoiceDate > endDate) {
+      return false;
+    }
+
+    if (q) {
+      const noFakturMatch = String(faktur.noFaktur || '').toLowerCase().includes(q);
+      const supplierMatch = String(faktur.supplierName || '').toLowerCase().includes(q);
+      const notesMatch = String(faktur.notes || '').toLowerCase().includes(q);
+      const itemMatch =
+        Array.isArray(faktur.items) &&
+        faktur.items.some((item) => {
+          const prod = productById.get(item.produkId);
+          const itemName = String(prod?.name || item.productName || '').toLowerCase();
+          const itemSku = String(prod?.sku || item.productSku || '').toLowerCase();
+          return itemName.includes(q) || itemSku.includes(q);
+        });
+      if (!noFakturMatch && !supplierMatch && !notesMatch && !itemMatch) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  return [...filtered].sort((a, b) => {
+    const aDate = String(a.tanggal || '').slice(0, 10);
+    const bDate = String(b.tanggal || '').slice(0, 10);
+    if (aDate !== bDate) {
+      return bDate.localeCompare(aDate);
+    }
+
+    const aPrimaryTs = String(a.createdAt || a.updated_at || '');
+    const bPrimaryTs = String(b.createdAt || b.updated_at || '');
+    if (aPrimaryTs !== bPrimaryTs) {
+      return bPrimaryTs.localeCompare(aPrimaryTs);
+    }
+
+    const aUpdatedTs = String(a.updated_at || '');
+    const bUpdatedTs = String(b.updated_at || '');
+    if (aUpdatedTs !== bUpdatedTs) {
+      return bUpdatedTs.localeCompare(aUpdatedTs);
+    }
+
+    return 0;
+  });
+}
+
+export function paginatePurchases(
+  list: ReadonlyArray<FakturPembelian>,
+  currentPage: number,
+  itemsPerPage: number
+): {
+  paginatedFakturList: FakturPembelian[];
+  totalFaktur: number;
+  totalPages: number;
+  safePage: number;
+} {
+  const safeLimit = Math.max(1, Math.floor(itemsPerPage || 10));
+  const totalFaktur = list.length;
+  const totalPages = Math.ceil(totalFaktur / safeLimit);
+  const safePage = totalPages === 0 ? 1 : Math.min(Math.max(1, currentPage), totalPages);
+  const start = (safePage - 1) * safeLimit;
+  return {
+    paginatedFakturList: list.slice(start, start + safeLimit),
+    totalFaktur,
+    totalPages,
+    safePage,
+  };
+}
+
+export function applyPurchaseCreateInPlace(
+  list: ReadonlyArray<FakturPembelian>,
+  created: FakturPembelian
+): FakturPembelian[] {
+  markDataOrigin(created, 'D1_LIVE', { deep: true });
+  return [created, ...list.filter((f) => f.id !== created.id)];
+}
+
+export function applyPurchaseUpdateInPlace(
+  list: ReadonlyArray<FakturPembelian>,
+  updated: FakturPembelian
+): FakturPembelian[] {
+  markDataOrigin(updated, 'D1_LIVE', { deep: true });
+  return list.map((f) => (f.id === updated.id ? updated : f));
+}
+
+export function applyProductPatchesInPlace(
+  products: ReadonlyArray<Produk>,
+  updatedProducts: ReadonlyArray<Partial<Produk> & { id: string }>
+): Produk[] {
+  if (!Array.isArray(updatedProducts) || updatedProducts.length === 0) {
+    return [...products];
+  }
+  const patchById = new Map<string, Partial<Produk> & { id: string }>();
+  for (const patch of updatedProducts) {
+    if (patch && patch.id) {
+      patchById.set(patch.id, patch);
+    }
+  }
+  if (patchById.size === 0) {
+    return [...products];
+  }
+
+  const seenIds = new Set<string>();
+  const next = products.map((p) => {
+    const patch = patchById.get(p.id);
+    if (!patch) {
+      return p;
+    }
+    seenIds.add(p.id);
+    const merged = { ...p, ...patch } as Produk;
+    markDataOrigin(merged, 'D1_LIVE', { deep: true });
+    return merged;
+  });
+
+  for (const [id, patch] of patchById.entries()) {
+    if (!seenIds.has(id) && 'name' in patch && 'sku' in patch) {
+      const inserted = { ...patch } as Produk;
+      markDataOrigin(inserted, 'D1_LIVE', { deep: true });
+      next.unshift(inserted);
+    }
+  }
+
+  return next;
+}
+
+export function formatPurchaseSyncDeltaToast(
+  res: SyncedMasterLoadResult<FakturPembelian[]>,
+  isFullRefresh?: boolean
+): { message: string; type: 'success' | 'info' } {
+  if (isFullRefresh) {
+    return {
+      message: `Riwayat pembelian dimuat ulang penuh (${res.data.length.toLocaleString('id-ID')} faktur).`,
+      type: 'success',
+    };
+  }
+  if ((res.deltaCount ?? 0) > 0) {
+    return {
+      message: `${res.deltaCount} faktur pembelian diperbarui`,
+      type: 'success',
+    };
+  }
+  if (res.syncMode === 'full') {
+    return {
+      message: `Riwayat pembelian disinkronkan penuh (${res.data.length.toLocaleString('id-ID')} faktur).`,
+      type: 'success',
+    };
+  }
+  return {
+    message: 'Data pembelian sudah terbaru',
+    type: 'info',
+  };
+}
+
+export default function ManajemenPembelian({
+  initialFakturList,
+  initialProducts,
+  initialSyncMeta = null,
+  initialLoading,
+  initialIsFormOpen = false,
+  initialCartItems,
+  initialSearchQuery = '',
+  initialStartDate = '',
+  initialEndDate = '',
+  initialPage = 1,
+  initialItemsPerPage = 10,
+}: ManajemenPembelianProps = {}) {
+  const { showToast } = useFeedback();
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const [fakturList, setFakturList] = useState<FakturPembelian[]>(initialFakturList ?? []);
+  const [products, setProducts] = useState<Produk[]>(initialProducts ?? []);
+  const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
+  const [syncMeta, setSyncMeta] = useState<SyncMetadata | null>(initialSyncMeta ?? null);
+  const [loading, setLoading] = useState(initialLoading ?? initialFakturList === undefined);
+  const [isSyncing, setIsSyncing] = useState(false);
 
   // Form Mode (New Invoice)
-  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [isFormOpen, setIsFormOpen] = useState(initialIsFormOpen);
   const [noFaktur, setNoFaktur] = useState('');
   const [tanggal, setTanggal] = useState(getTodayDateString);
   const [isManualNoFaktur, setIsManualNoFaktur] = useState(false);
@@ -104,7 +365,7 @@ export default function ManajemenPembelian() {
   const invoiceGenRequestRef = useRef(0);
 
   // Cart items
-  const [items, setItems] = useState<{ id: string; produkId: string; qty: number; hargaBeli: number }[]>([]);
+  const [items, setItems] = useState<PurchaseCartItemInput[]>(initialCartItems ?? []);
 
   // Item Form Modal
   const [isItemModalOpen, setIsItemModalOpen] = useState(false);
@@ -128,68 +389,135 @@ export default function ManajemenPembelian() {
   const [changeReason, setChangeReason] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  // Client-side search, date filter, & pagination states (0 D1 reads)
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
+  const [startDate, setStartDate] = useState(initialStartDate);
+  const [endDate, setEndDate] = useState(initialEndDate);
+  const [currentPage, setCurrentPage] = useState(initialPage);
+  const [itemsPerPage, setItemsPerPage] = useState(initialItemsPerPage);
+
   const auth = useOptionalAuth();
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const currentUser = useMemo(() => {
+    const user = auth?.user as any;
+    if (user) {
+      return {
+        id: String(user.id || 'dev-admin-id'),
+        name: String(user.full_name || user.nama || user.email || 'Pengelola'),
+        role: String(user.role || 'admin'),
+      };
+    }
+    return {
+      id: 'dev-admin-id',
+      name: 'Admin SIMKOP',
+      role: 'admin',
+    };
+  }, [auth?.user]);
+
+  const skipInitialLoad = initialFakturList !== undefined || initialLoading === false;
+
+  const loadPembelianData = useCallback(
+    async (options?: {
+      forceDeltaCheck?: boolean;
+      forceFullRefresh?: boolean;
+      showFeedback?: boolean;
+    }) => {
+      const isManualSync = Boolean(options?.forceDeltaCheck || options?.forceFullRefresh);
+      try {
+        if (isManualSync) {
+          setIsSyncing(true);
+        } else {
+          setLoading(true);
+        }
+
+        if (!options?.forceDeltaCheck && !options?.forceFullRefresh) {
+          const [cachedPurchases, cachedProducts] = await Promise.all([
+            getCachedMasterWithinCooldown<FakturPembelian[]>('purchases'),
+            getCachedMasterWithinCooldown<Produk[]>('products'),
+          ]);
+
+          if (cachedPurchases && cachedProducts) {
+            setFakturList(cachedPurchases.data);
+            setProducts(cachedProducts.data);
+            setSyncMeta({
+              version: cachedPurchases.version,
+              source: cachedPurchases.source,
+              syncedAt: cachedPurchases.syncedAt,
+              lastSyncedAt: cachedPurchases.lastSyncedAt,
+              syncMode: cachedPurchases.syncMode ?? 'cache',
+              deltaCount: cachedPurchases.deltaCount ?? 0,
+            });
+            const localProfile = getStoredLocalProfile();
+            if (localProfile) {
+              setKoperasiProfile(localProfile);
+            }
+            return cachedPurchases;
+          }
+        }
+
+        const prefetchedVersions = await getServerSyncVersions(['purchases', 'products']);
+
+        const [purchaseRes, productRes, profileRes] = await Promise.all([
+          loadSyncedPurchaseHistory({
+            forceDeltaCheck: options?.forceDeltaCheck,
+            forceFullRefresh: options?.forceFullRefresh,
+            prefetchedVersions,
+            onSyncMeta: (meta) => setSyncMeta(meta),
+          }),
+          loadSyncedProductsCatalog({
+            forceDeltaCheck: options?.forceDeltaCheck,
+            forceFullRefresh: options?.forceFullRefresh,
+            prefetchedVersions,
+          }),
+          getKoperasiProfile().catch(() => DEFAULT_KOPERASI_PROFILE),
+        ]);
+
+        setFakturList(purchaseRes.data);
+        setProducts(productRes.data);
+        setKoperasiProfile(profileRes);
+        setSyncMeta({
+          version: purchaseRes.version,
+          source: purchaseRes.source,
+          syncedAt: purchaseRes.syncedAt,
+          lastSyncedAt: purchaseRes.lastSyncedAt,
+          syncMode: purchaseRes.syncMode,
+          deltaCount: purchaseRes.deltaCount,
+        });
+
+        if (options?.showFeedback) {
+          const toast = formatPurchaseSyncDeltaToast(purchaseRes, options?.forceFullRefresh);
+          showToastRef.current(toast.message, toast.type);
+        }
+        return purchaseRes;
+      } catch (error: any) {
+        console.error('Failed to fetch purchase data', error);
+        showToastRef.current(error?.message || 'Gagal memuat data pembelian', 'error');
+        return null;
+      } finally {
+        if (isManualSync) {
+          setIsSyncing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    fetchData();
-    fetchCurrentUser();
-  }, []);
-
-  const fetchCurrentUser = async () => {
-    try {
-      const user =
-        auth?.user ??
-        (await apiFetch<{ user?: any }>('/api/auth/me', { method: 'GET' }))?.user;
-      if (user) {
-        setCurrentUser({
-          id: user.id,
-          name: user.full_name || user.nama || user.email || 'Pengelola',
-          role: user.role || 'admin'
-        });
-      } else {
-        setCurrentUser({
-          id: 'dev-admin-id',
-          name: 'Admin SIMKOP',
-          role: 'admin'
-        });
-      }
-    } catch (e) {
-      console.warn('Gagal memuat pengguna aktif:', e);
-      setCurrentUser({
-        id: 'dev-admin-id',
-        name: 'Admin SIMKOP',
-        role: 'admin'
-      });
+    if (skipInitialLoad) {
+      return;
     }
-  };
+    void loadPembelianData();
+  }, [skipInitialLoad, loadPembelianData]);
 
-  const fetchData = async () => {
-    try {
-      setLoading(true);
-      const [fakturData, produkData, profileData] = await Promise.all([
-        getFakturPembelian(),
-        getProduk(),
-        getKoperasiProfile().catch(() => DEFAULT_KOPERASI_PROFILE)
-      ]);
-      setFakturList(fakturData);
-      setProducts(produkData);
-      setKoperasiProfile(profileData);
-    } catch (error) {
-      console.error('Failed to fetch data', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const getProductName = (id: string) => products.find(p => p.id === id)?.name || 'Produk Unknown';
+  const getProductName = (id: string, fallbackName?: string | null) =>
+    products.find((p) => p.id === id)?.name || fallbackName || 'Produk Unknown';
 
   const loadAutoInvoiceNumber = async (targetDate: string, resetManual = false) => {
     const requestId = ++invoiceGenRequestRef.current;
     setIsGeneratingNoFaktur(true);
     try {
-      const generated = await generateNextPurchaseInvoiceNumber(targetDate);
+      const generated = await generateNextPurchaseInvoiceNumber(targetDate, fakturList);
       if (invoiceGenRequestRef.current === requestId) {
         setNoFaktur(generated);
         if (resetManual) {
@@ -233,8 +561,11 @@ export default function ManajemenPembelian() {
     const existingIndex = items.findIndex(i => i.produkId === selectedProductId);
     if (existingIndex > -1) {
       const newItems = [...items];
-      newItems[existingIndex].qty += qty;
-      newItems[existingIndex].hargaBeli = hargaBeli; // update to latest typed price
+      newItems[existingIndex] = {
+        ...newItems[existingIndex],
+        qty: newItems[existingIndex].qty + qty,
+        hargaBeli,
+      };
       setItems(newItems);
     } else {
       setItems([...items, {
@@ -267,10 +598,10 @@ export default function ManajemenPembelian() {
     setIsSubmittingFaktur(true);
     try {
       let finalNoFaktur = trimmedNoFaktur;
-      const exists = await isPurchaseInvoiceNumberExists(finalNoFaktur);
+      const exists = await isPurchaseInvoiceNumberExists(finalNoFaktur, fakturList);
       if (exists) {
         if (!isManualNoFaktur) {
-          finalNoFaktur = await generateNextPurchaseInvoiceNumber(tanggal);
+          finalNoFaktur = await generateNextPurchaseInvoiceNumber(tanggal, fakturList);
           setNoFaktur(finalNoFaktur);
           showToast(`Nomor faktur sudah terpakai, otomatis diperbarui ke ${finalNoFaktur}`, 'info');
         } else {
@@ -279,14 +610,18 @@ export default function ManajemenPembelian() {
         }
       }
 
-      await catatRestockFaktur({
+      const { faktur: savedFaktur, updatedProducts } = await catatRestockFakturWithDetails({
         noFaktur: finalNoFaktur,
         tanggal,
         items
       });
+      setFakturList((prev) => applyPurchaseCreateInPlace(prev, savedFaktur));
+      if (updatedProducts.length > 0) {
+        setProducts((prev) => applyProductPatchesInPlace(prev, updatedProducts));
+      }
       showToast('Faktur pembelian berhasil dicatat', 'success');
       setIsFormOpen(false);
-      fetchData();
+      setCurrentPage(1);
     } catch (error: any) {
       showToast(error.message || 'Terjadi kesalahan saat menyimpan faktur', 'error');
     } finally {
@@ -296,19 +631,14 @@ export default function ManajemenPembelian() {
 
   const cartTotal = items.reduce((sum, item) => sum + (item.qty * item.hargaBeli), 0);
 
-  const handleOpenDetailModal = async (faktur: FakturPembelian) => {
+  const handleOpenDetailModal = (faktur: FakturPembelian) => {
     setSelectedFaktur(faktur);
     setChecklistData(createInitialChecklistData(faktur));
-    setIsLoadingAudit(true);
-    try {
-      const logs = await getPurchaseAuditLogs(faktur.id);
-      setAuditLogs(logs);
-    } catch (e) {
-      console.error('Failed to load audit logs:', e);
-      setAuditLogs([]);
-    } finally {
-      setIsLoadingAudit(false);
-    }
+    setIsLoadingAudit(false);
+    const localLogs = getMockAuditLogs().filter(
+      (log) => log.entity_id === faktur.id || log.record_id === faktur.id
+    );
+    setAuditLogs(localLogs);
   };
 
   const handleCloseDetailModal = () => {
@@ -503,7 +833,7 @@ export default function ManajemenPembelian() {
       // Sanitasi userId: hanya gunakan jika merupakan UUID valid, jika tidak kirim empty string agar diproses null
       const validUserId = isValidUUID(currentUser?.id) ? currentUser!.id : '';
 
-      await updatePurchaseInvoice(
+      const editResult = await updatePurchaseInvoice(
         editingFaktur.id,
         {
           noFaktur: editNoFaktur.trim(),
@@ -517,10 +847,49 @@ export default function ManajemenPembelian() {
         }
       );
 
+      const updatedFaktur: FakturPembelian = markDataOrigin(
+        {
+          ...editingFaktur,
+          id: editResult.purchase_id || editingFaktur.id,
+          noFaktur: editResult.invoice_number || editNoFaktur.trim(),
+          tanggal: editTanggal,
+          totalNilai: Number(
+            editResult.total_amount ??
+              sanitizedItems.reduce((sum, item) => sum + item.qty * item.hargaBeli, 0)
+          ),
+          updated_at: editResult.updated_at || new Date().toISOString(),
+          items: sanitizedItems.map((item) => {
+            const matchedProd = products.find((p) => p.id === item.produkId);
+            return {
+              ...(item.id !== undefined ? { id: item.id } : {}),
+              produkId: item.produkId,
+              qty: item.qty,
+              hargaBeli: item.hargaBeli,
+              ...(matchedProd?.sku ? { productSku: matchedProd.sku } : {}),
+              ...(matchedProd?.name ? { productName: matchedProd.name } : {}),
+              ...(matchedProd?.unit ? { productUnit: matchedProd.unit } : {}),
+              subtotal: item.qty * item.hargaBeli,
+            };
+          }),
+        },
+        'D1_LIVE',
+        { deep: true }
+      );
+
+      setFakturList((prev) => applyPurchaseUpdateInPlace(prev, updatedFaktur));
+
+      const rawUpdatedProducts = Array.isArray(editResult.updated_products)
+        ? editResult.updated_products
+        : Array.isArray(editResult.products)
+          ? editResult.products
+          : [];
+      if (rawUpdatedProducts.length > 0) {
+        setProducts((prev) => applyProductPatchesInPlace(prev, rawUpdatedProducts));
+      }
+
       showToast('Faktur pembelian dan stok berhasil diperbarui', 'success');
       setIsEditModalOpen(false);
       setEditingFaktur(null);
-      await fetchData();
     } catch (error: any) {
       showToast(error.message || 'Gagal memperbarui faktur pembelian', 'error');
     } finally {
@@ -530,8 +899,28 @@ export default function ManajemenPembelian() {
 
   const editCartTotal = editItems.reduce((sum, item) => sum + ((item.qty || 0) * (item.hargaBeli || 0)), 0);
 
+  const filteredFakturList = useMemo(
+    () =>
+      filterAndSortPurchases(fakturList, products, {
+        searchQuery,
+        startDate,
+        endDate,
+      }),
+    [fakturList, products, searchQuery, startDate, endDate]
+  );
+
+  const kpis = useMemo(
+    () => computePurchaseKpis(fakturList, filteredFakturList),
+    [fakturList, filteredFakturList]
+  );
+
+  const { paginatedFakturList, totalFaktur, totalPages, safePage } = useMemo(
+    () => paginatePurchases(filteredFakturList, currentPage, itemsPerPage),
+    [filteredFakturList, currentPage, itemsPerPage]
+  );
+
   const handleExportExcel = () => {
-    const data = fakturList.map(f => ({
+    const data = filteredFakturList.map(f => ({
       'Tanggal': f.tanggal,
       'No. Faktur': f.noFaktur,
       'Jml Item (Macam)': f.items.length,
@@ -542,7 +931,7 @@ export default function ManajemenPembelian() {
 
   const handleExportPDF = () => {
     const headers = ['Tanggal', 'No. Faktur', 'Jml Item', 'Total Nilai'];
-    const data = fakturList.map(f => [
+    const data = filteredFakturList.map(f => [
       f.tanggal,
       f.noFaktur,
       `${f.items.length} Macam`,
@@ -559,7 +948,7 @@ export default function ManajemenPembelian() {
     try {
       const mappedItems = faktur.items.map((item, idx) => ({
         id: getChecklistItemKey(item, idx),
-        productName: getProductName(item.produkId),
+        productName: getProductName(item.produkId, item.productName),
         qty: item.qty,
         buyPrice: item.hargaBeli,
         subtotal: item.qty * item.hargaBeli
@@ -585,8 +974,7 @@ export default function ManajemenPembelian() {
     }
   };
 
-  const totalPages = Math.ceil(fakturList.length / itemsPerPage);
-  const paginatedFakturList = fakturList.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const hasActiveFilter = Boolean(searchQuery.trim() || startDate || endDate);
 
   if (isFormOpen) {
     return (
@@ -821,12 +1209,64 @@ export default function ManajemenPembelian() {
     <AdminLayout>
       <DataOriginScope origin="D1_LIVE">
       <div className="flex flex-col gap-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-display-sm font-display-sm text-primary">Manajemen Pembelian</h1>
-            <p className="text-body-lg text-on-surface-variant mt-2">Riwayat faktur pembelian / barang masuk</p>
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div>
+              <h1 className="text-display-sm font-display-sm text-primary">Manajemen Pembelian</h1>
+              <p className="text-body-lg text-on-surface-variant mt-2">Riwayat faktur pembelian / barang masuk</p>
+            </div>
+            {syncMeta && (
+              <span
+                data-origin-ignore="true"
+                data-testid="purchases-sync-badge"
+                title={`Terakhir sinkron: ${syncMeta.syncedAt}${syncMeta.lastSyncedAt ? ` (cursor: ${syncMeta.lastSyncedAt})` : ''}`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${
+                  syncMeta.source === 'cache'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-sky-50 text-sky-700 border-sky-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    syncMeta.source === 'cache' ? 'bg-emerald-500' : 'bg-sky-500'
+                  }`}
+                />
+                {syncMeta.source === 'cache'
+                  ? `Cache Lokal (v${syncMeta.version})`
+                  : `Tersinkron (v${syncMeta.version})`}
+              </span>
+            )}
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1.5" data-origin-ignore="true">
+              <button
+                type="button"
+                data-testid="sync-purchases-button"
+                onClick={(e) => {
+                  if (e.shiftKey) {
+                    void loadPembelianData({ forceFullRefresh: true, showFeedback: true });
+                  } else {
+                    void loadPembelianData({ forceDeltaCheck: true, showFeedback: true });
+                  }
+                }}
+                disabled={loading || isSyncing}
+                title="Klik untuk sinkron delta terbaru • Shift+Klik untuk muat ulang penuh"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-outline bg-surface-container-lowest hover:bg-surface-container-low text-primary font-label-lg shadow-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{isSyncing ? 'Menyinkronkan...' : 'Sinkronkan'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="force-full-sync-purchases-button"
+                onClick={() => void loadPembelianData({ forceFullRefresh: true, showFeedback: true })}
+                disabled={loading || isSyncing}
+                title="Muat Ulang Penuh dari server (abaikan cache lokal)"
+                className="inline-flex items-center justify-center px-3 py-2 rounded-lg border border-outline-variant bg-surface hover:bg-surface-container-low text-on-surface-variant text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                Muat Ulang Penuh
+              </button>
+            </div>
             <button
               onClick={handleExportExcel}
               className="flex items-center gap-2 bg-[#217346] text-white px-4 py-2 rounded-lg font-label-lg shadow hover:bg-[#1e6b41] transition-colors"
@@ -851,6 +1291,111 @@ export default function ManajemenPembelian() {
           </div>
         </div>
 
+        {/* KPI Summary Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Total Faktur</span>
+            <p
+              data-testid="kpi-total-invoices"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.totalInvoicesCount.toLocaleString('id-ID')}
+            </p>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Total Nilai Pembelian</span>
+            <p
+              data-testid="kpi-total-purchase-value"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              Rp {kpis.totalPurchaseValue.toLocaleString('id-ID')}
+            </p>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Nilai Terfilter</span>
+            <p
+              data-testid="kpi-filtered-purchase-value"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              Rp {kpis.filteredPurchaseValue.toLocaleString('id-ID')}
+            </p>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Total Item Masuk</span>
+            <p
+              data-testid="kpi-total-items-qty"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.totalItemsQty.toLocaleString('id-ID')}
+            </p>
+          </div>
+        </div>
+
+        {/* Search & Date Filter Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 bg-surface px-4 py-2 rounded-xl border border-outline-variant max-w-md flex-1 min-w-[240px]">
+            <span className="material-symbols-outlined text-on-surface-variant">search</span>
+            <input
+              type="text"
+              data-testid="purchase-search-input"
+              placeholder="Cari no. faktur, produk, SKU, supplier, atau catatan..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="bg-transparent border-none outline-none flex-1 text-body-md text-on-surface"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 bg-surface px-3 py-1.5 rounded-xl border border-outline-variant">
+              <label htmlFor="purchase-start-date" className="text-label-sm text-on-surface-variant">Dari</label>
+              <input
+                id="purchase-start-date"
+                data-testid="purchase-start-date-input"
+                type="date"
+                value={startDate}
+                onChange={(e) => {
+                  setStartDate(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="bg-transparent border-none outline-none text-body-sm text-on-surface"
+              />
+            </div>
+            <div className="flex items-center gap-2 bg-surface px-3 py-1.5 rounded-xl border border-outline-variant">
+              <label htmlFor="purchase-end-date" className="text-label-sm text-on-surface-variant">Sampai</label>
+              <input
+                id="purchase-end-date"
+                data-testid="purchase-end-date-input"
+                type="date"
+                value={endDate}
+                onChange={(e) => {
+                  setEndDate(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="bg-transparent border-none outline-none text-body-sm text-on-surface"
+              />
+            </div>
+            {hasActiveFilter && (
+              <button
+                type="button"
+                data-testid="purchase-reset-filter-button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setStartDate('');
+                  setEndDate('');
+                  setCurrentPage(1);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-outline-variant bg-surface hover:bg-surface-container-low text-label-md font-medium text-on-surface transition-colors"
+              >
+                <X className="w-4 h-4" />
+                <span>Reset Filter</span>
+              </button>
+            )}
+          </div>
+        </div>
+
         <div className="bg-surface rounded-2xl shadow-sm border border-outline-variant overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -871,6 +1416,14 @@ export default function ManajemenPembelian() {
                 ) : fakturList.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="p-8 text-center text-on-surface-variant">Belum ada riwayat pembelian.</td>
+                  </tr>
+                ) : paginatedFakturList.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-8 text-center text-on-surface-variant">
+                      {searchQuery
+                        ? `Faktur tidak ditemukan untuk pencarian "${searchQuery}".`
+                        : 'Tidak ada faktur pembelian yang sesuai dengan filter saat ini.'}
+                    </td>
                   </tr>
                 ) : (
                   paginatedFakturList.map((faktur) => (
@@ -917,10 +1470,10 @@ export default function ManajemenPembelian() {
 
           {/* Pagination Footer */}
           <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-outline-variant">
-            <div className="flex items-center gap-2 text-on-surface-variant">
+            <div className="flex flex-wrap items-center gap-2 text-on-surface-variant">
               <span>
-                Menampilkan {fakturList.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
-                {Math.min(currentPage * itemsPerPage, fakturList.length)} dari {fakturList.length} faktur
+                Menampilkan {totalFaktur === 0 ? 0 : (safePage - 1) * itemsPerPage + 1}-
+                {Math.min(safePage * itemsPerPage, totalFaktur)} dari {totalFaktur} faktur
               </span>
               <select
                 value={itemsPerPage}
@@ -935,22 +1488,28 @@ export default function ManajemenPembelian() {
                 <option value={50}>50 / halaman</option>
                 <option value={100}>100 / halaman</option>
               </select>
+              <span className="ml-2 pl-2 border-l border-outline-variant/60">
+                Total Nilai Terfilter:{' '}
+                <strong data-testid="filtered-total-value" className="tabular-nums">
+                  Rp {kpis.filteredPurchaseValue.toLocaleString('id-ID')}
+                </strong>
+              </span>
             </div>
 
             <div className="flex items-center gap-1">
               <button
                 onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                disabled={currentPage === 1}
+                disabled={safePage === 1}
                 className="px-3 py-1 text-sm bg-surface-container hover:bg-surface-container-high text-on-surface rounded-md disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 Prev
               </button>
               <span className="text-sm font-medium px-2 text-on-surface">
-                {currentPage} / {totalPages || 1}
+                {safePage} / {totalPages || 1}
               </span>
               <button
                 onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                disabled={currentPage === totalPages || totalPages === 0}
+                disabled={safePage === totalPages || totalPages === 0}
                 className="px-3 py-1 text-sm bg-surface-container hover:bg-surface-container-high text-on-surface rounded-md disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 Next
@@ -1014,7 +1573,7 @@ export default function ManajemenPembelian() {
 
                         return (
                           <tr key={itemKey} className="border-b border-outline-variant/30 hover:bg-surface-container-lowest/30">
-                            <td className="py-3 px-4 text-body-md text-on-surface">{getProductName(item.produkId)}</td>
+                            <td className="py-3 px-4 text-body-md text-on-surface">{getProductName(item.produkId, item.productName)}</td>
                             <td className="py-3 px-3 text-body-md text-on-surface text-right">{item.qty}</td>
                             <td className="py-3 px-3 text-body-md text-on-surface text-right">Rp {item.hargaBeli.toLocaleString('id-ID')}</td>
                             <td className="py-3 px-3 text-body-md font-medium text-on-surface text-right">
@@ -1025,7 +1584,7 @@ export default function ManajemenPembelian() {
                                 type="checkbox"
                                 checked={itemCheck.qtyMatch}
                                 onChange={() => handleToggleItemCheck(itemKey, 'qtyMatch')}
-                                aria-label={`Qty Sesuai untuk ${getProductName(item.produkId)}`}
+                                aria-label={`Qty Sesuai untuk ${getProductName(item.produkId, item.productName)}`}
                                 className="w-4 h-4 rounded border-outline text-primary focus:ring-primary cursor-pointer"
                               />
                             </td>
@@ -1034,7 +1593,7 @@ export default function ManajemenPembelian() {
                                 type="checkbox"
                                 checked={itemCheck.conditionGood}
                                 onChange={() => handleToggleItemCheck(itemKey, 'conditionGood')}
-                                aria-label={`Kondisi Baik untuk ${getProductName(item.produkId)}`}
+                                aria-label={`Kondisi Baik untuk ${getProductName(item.produkId, item.productName)}`}
                                 className="w-4 h-4 rounded border-outline text-primary focus:ring-primary cursor-pointer"
                               />
                             </td>
@@ -1043,7 +1602,7 @@ export default function ManajemenPembelian() {
                                 type="checkbox"
                                 checked={itemCheck.priceMatch}
                                 onChange={() => handleToggleItemCheck(itemKey, 'priceMatch')}
-                                aria-label={`Harga Sesuai untuk ${getProductName(item.produkId)}`}
+                                aria-label={`Harga Sesuai untuk ${getProductName(item.produkId, item.productName)}`}
                                 className="w-4 h-4 rounded border-outline text-primary focus:ring-primary cursor-pointer"
                               />
                             </td>
