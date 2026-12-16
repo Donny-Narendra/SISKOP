@@ -25,10 +25,32 @@ export {
 } from './depositManagementService';
 export * from './setoranService';
 export * from './savingsBillingService';
-export {
+import {
+  adjustStock,
   bulkSetAllProductStock,
+  createProduct,
+  createStockMovement,
+  deleteProduct,
+  loadSyncedProductsCatalog,
+  updateProduct,
   updateProductSellPriceFromPos,
+  type CreateStockMovementPayload,
+  type ProductDeltaSyncOptions,
+  type StockMovementResult,
 } from './productService';
+export {
+  adjustStock,
+  bulkSetAllProductStock,
+  createProduct,
+  createStockMovement,
+  deleteProduct,
+  loadSyncedProductsCatalog,
+  updateProduct,
+  updateProductSellPriceFromPos,
+  type CreateStockMovementPayload,
+  type ProductDeltaSyncOptions,
+  type StockMovementResult,
+};
 export {
   syncInitialLoanBalances,
   bulkImportLoanTypes,
@@ -389,28 +411,17 @@ export async function getProduk(): Promise<Produk[]> {
 }
 
 export async function addProduk(produk: Omit<Produk, 'id' | 'created_at' | 'updated_at'>): Promise<Produk> {
-  const res = await apiFetch<{ product: Produk }>('/api/products', {
-    method: 'POST',
-    body: JSON.stringify(produk),
-  });
-  await invalidateMasterCache('products');
-  return res.product;
+  const { product } = await createProduct(produk);
+  return product;
 }
 
 export async function updateProduk(id: string, updates: Partial<Omit<Produk, 'id' | 'created_at' | 'updated_at'>>): Promise<Produk> {
-  const res = await apiFetch<{ product: Produk }>(`/api/products/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(updates),
-  });
-  await invalidateMasterCache('products');
-  return res.product;
+  const { product } = await updateProduct(id, updates);
+  return product;
 }
 
 export async function deleteProduk(id: string): Promise<void> {
-  await apiFetch(`/api/products/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  await invalidateMasterCache('products');
+  await deleteProduct(id);
 }
 
 // ==========================================

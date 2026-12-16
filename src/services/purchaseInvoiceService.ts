@@ -2,7 +2,8 @@
 // Domain service untuk pengelolaan Faktur Pembelian (Restock) dan Riwayat Pergerakan Stok Barang Masuk
 
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { invalidateMasterCache, patchCachedProductRows } from '../utils/masterSyncCache';
+import type { Produk } from './koperasiService';
 import {
   formatCompactRegister,
   getNextCompactRegister,
@@ -117,6 +118,7 @@ export async function catatRestockFaktur(
     purchase_id?: string | null;
     invoice_number?: string;
     total_cost?: number;
+    products?: Produk[];
   }>('/api/products/stock-movements', {
     method: 'POST',
     body: JSON.stringify({
@@ -135,7 +137,19 @@ export async function catatRestockFaktur(
     }),
   });
 
-  await invalidateMasterCache('products');
+  if (Array.isArray(res.products) && res.products.length > 0) {
+    const normalizedProducts = res.products.map((p) => ({
+      ...p,
+      buy_price: Number(p.buy_price ?? 0),
+      sell_price: Number(p.sell_price ?? 0),
+      stock: Number(p.stock ?? 0),
+      min_stock_alert: Number(p.min_stock_alert ?? 5),
+      is_active: Boolean(p.is_active),
+    }));
+    await patchCachedProductRows<Produk>(normalizedProducts);
+  } else {
+    await invalidateMasterCache('products');
+  }
 
   return {
     ...faktur,

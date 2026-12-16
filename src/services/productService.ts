@@ -1,8 +1,11 @@
 import { apiFetch } from '../lib/apiClient';
 import { generateDeterministicAutoSku } from '../utils/autoSku';
+import { markDataOrigin, peekDataOrigin } from '../utils/dataOrigin';
 import {
   invalidateMasterCache,
-  loadSyncedMasterData,
+  loadOrDeltaSyncMasterData,
+  patchCachedProductRows,
+  removeCachedProductRows,
   type SyncedMasterLoadResult,
   type SyncMetadata,
   type SyncVersionsResponse,
@@ -66,8 +69,9 @@ export interface PagedProductsResult {
   missingBuyPriceCount: number;
 }
 
-function normalizeProductRow(p: Produk): Produk {
-  return {
+export function normalizeProductRow(p: Produk): Produk {
+  const origin = peekDataOrigin(p);
+  const normalized: Produk = {
     ...p,
     buy_price: Number(p.buy_price ?? 0),
     sell_price: Number(p.sell_price ?? 0),
@@ -75,6 +79,10 @@ function normalizeProductRow(p: Produk): Produk {
     min_stock_alert: Number(p.min_stock_alert ?? 5),
     is_active: Boolean(p.is_active),
   };
+  if (origin) {
+    markDataOrigin(normalized, origin, { deep: true });
+  }
+  return normalized;
 }
 
 /**
@@ -122,10 +130,105 @@ export async function fetchProductsPage(params: {
   };
 }
 
-export interface ProductSyncOptions {
+export interface ProductDeltaSyncOptions {
+  forceFullRefresh?: boolean;
+  forceDeltaCheck?: boolean;
   forceRefresh?: boolean;
+  activeOnly?: boolean;
+  inStockOnly?: boolean;
   prefetchedVersions?: SyncVersionsResponse | null;
   onSyncMeta?: (meta: SyncMetadata) => void;
+}
+
+export type ProductSyncOptions = ProductDeltaSyncOptions;
+
+export interface CreateStockMovementPayload {
+  movement_type: 'restock' | 'purchase' | 'adjustment' | 'opname' | 'return';
+  product_id?: string;
+  actual_stock?: number;
+  qty_delta?: number;
+  qty_in?: number;
+  qty_out?: number;
+  qty?: number;
+  unit_cost?: number;
+  buy_price?: number;
+  notes?: string;
+  transaction_date?: string;
+  reference_no?: string;
+  supplier_invoice_number?: string;
+  items?: Array<{
+    product_id: string;
+    qty: number;
+    unit_cost?: number;
+    buy_price?: number;
+  }>;
+  create_purchase?: boolean;
+  invoice_number?: string;
+  purchase_date?: string;
+}
+
+export interface StockMovementResult {
+  success: boolean;
+  movement?: Record<string, unknown>;
+  movements?: Array<Record<string, unknown>>;
+  previous_stock?: number;
+  new_stock?: number;
+  product?: Produk | null;
+  products?: Produk[];
+  syncVersion?: number;
+}
+
+/**
+ * Mengambil seluruh baris produk beserta metadata sync (`sync_version` & `server_max_updated_at`).
+ */
+export async function fetchFullProductsCatalogMeta(): Promise<{
+  items: Produk[];
+  syncVersion: number | null;
+  serverMaxUpdatedAt: string | null;
+}> {
+  const res = await apiFetch<{
+    products?: Produk[];
+    sync_version?: number | null;
+    server_max_updated_at?: string | null;
+  }>('/api/products', {
+    method: 'GET',
+  });
+  return {
+    items: (res.products ?? []).map(normalizeProductRow),
+    syncVersion: res.sync_version ?? null,
+    serverMaxUpdatedAt: res.server_max_updated_at ?? null,
+  };
+}
+
+/**
+ * Mengambil delta perubahan baris produk sejak `updatedAfter` (`GET /api/products?updated_after=...`).
+ */
+export async function fetchProductsDelta(updatedAfter: string): Promise<{
+  items: Produk[];
+  delta: true;
+  sync_version: number | null;
+  server_max_updated_at: string | null;
+}> {
+  const res = await apiFetch<{
+    items?: Produk[];
+    products?: Produk[];
+    delta?: boolean;
+    sync_version?: number | null;
+    server_max_updated_at?: string | null;
+  }>(`/api/products?updated_after=${encodeURIComponent(updatedAfter)}`, {
+    method: 'GET',
+  });
+  const rawItems = Array.isArray(res?.items)
+    ? res.items
+    : Array.isArray(res?.products)
+      ? res.products
+      : [];
+  return {
+    items: rawItems.map(normalizeProductRow),
+    delta: true,
+    sync_version: res?.sync_version ?? null,
+    server_max_updated_at: res?.server_max_updated_at ?? null,
+  };
 }
 
 /**
@@ -139,33 +242,61 @@ export async function fetchAllProductsPaged(): Promise<Produk[]> {
 }
 
 /**
- * Mengambil seluruh daftar produk dari cache `'products'` terpadu (`masterSyncCache.ts`)
- * berbasis dirty-flag `sync_versions` dengan normalisasi tipe numerik/boolean.
+ * Memuat katalog produk dari cache `'products'` IndexedDB terpadu menggunakan
+ * delta sync (`updated_after`) dan mempertahankan tag WeakMap `DataOrigin` per baris.
  */
-export async function getSyncedProducts(
-  options?: ProductSyncOptions
+export async function loadSyncedProductsCatalog(
+  options?: ProductDeltaSyncOptions
 ): Promise<SyncedMasterLoadResult<Produk[]>> {
-  const result = await loadSyncedMasterData<Produk[]>({
+  const result = await loadOrDeltaSyncMasterData<Produk>({
     tableName: 'products',
-    forceRefresh: options?.forceRefresh,
+    fullFetcher: fetchFullProductsCatalogMeta,
+    deltaFetcher: fetchProductsDelta,
+    forceFullRefresh: options?.forceFullRefresh ?? options?.forceRefresh,
+    forceDeltaCheck: options?.forceDeltaCheck,
     prefetchedVersions: options?.prefetchedVersions,
-    fetcher: fetchAllProductsPaged,
   });
 
-  const normalizedData = Array.isArray(result.data)
+  const outerOrigin =
+    peekDataOrigin(result.data) ??
+    (result.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE');
+
+  let finalData = Array.isArray(result.data)
     ? result.data.map(normalizeProductRow)
     : [];
+
+  if (options?.activeOnly) {
+    finalData = finalData.filter((p) => p.is_active);
+  }
+  if (options?.inStockOnly) {
+    finalData = finalData.filter((p) => p.stock > 0);
+  }
+
+  markDataOrigin(finalData, outerOrigin, { deep: false });
 
   options?.onSyncMeta?.({
     version: result.version,
     source: result.source,
     syncedAt: result.syncedAt,
+    lastSyncedAt: result.lastSyncedAt,
+    syncMode: result.syncMode,
+    deltaCount: result.deltaCount,
   });
 
   return {
     ...result,
-    data: normalizedData,
+    data: finalData,
   };
+}
+
+/**
+ * Mengambil seluruh daftar produk dari cache `'products'` terpadu (`masterSyncCache.ts`)
+ * berbasis delta row sync dengan normalisasi tipe numerik/boolean.
+ */
+export async function getSyncedProducts(
+  options?: ProductSyncOptions
+): Promise<SyncedMasterLoadResult<Produk[]>> {
+  return loadSyncedProductsCatalog(options);
 }
 
 /**
@@ -175,11 +306,180 @@ export async function getSyncedProducts(
 export async function getSyncedPosCatalog(
   options?: ProductSyncOptions
 ): Promise<SyncedMasterLoadResult<Produk[]>> {
-  const result = await getSyncedProducts(options);
+  return loadSyncedProductsCatalog({
+    ...options,
+    activeOnly: true,
+    inStockOnly: true,
+  });
+}
+
+/**
+ * Membuat produk baru di D1 dan melakukan patching baris ke IndexedDB tanpa menghapus cache.
+ */
+export async function createProduct(
+  produk: Omit<Produk, 'id' | 'created_at' | 'updated_at'>
+): Promise<{ product: Produk; syncVersion?: number }> {
+  const res = await apiFetch<{ product: Produk; sync_version?: number | null }>(
+    '/api/products',
+    {
+      method: 'POST',
+      body: JSON.stringify(produk),
+    }
+  );
+  const normalized = normalizeProductRow(res.product);
+  markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+  await patchCachedProductRows<Produk>([normalized], { prependNew: true });
+  const syncVersion =
+    typeof res?.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
   return {
-    ...result,
-    data: result.data.filter((p) => p.is_active && p.stock > 0),
+    product: normalized,
+    ...(syncVersion !== undefined ? { syncVersion } : {}),
   };
+}
+
+/**
+ * Memperbarui satu produk di D1 dan melakukan patching baris ke IndexedDB tanpa menghapus cache.
+ */
+export async function updateProduct(
+  id: string,
+  updates: Partial<Omit<Produk, 'id' | 'created_at' | 'updated_at'>>
+): Promise<{ product: Produk; syncVersion?: number }> {
+  const res = await apiFetch<{ product: Produk; sync_version?: number | null }>(
+    `/api/products/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    }
+  );
+  const normalized = normalizeProductRow(res.product);
+  markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+  await patchCachedProductRows<Produk>([normalized]);
+  const syncVersion =
+    typeof res?.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
+  return {
+    product: normalized,
+    ...(syncVersion !== undefined ? { syncVersion } : {}),
+  };
+}
+
+/**
+ * Menghapus (hard delete) atau menonaktifkan (soft delete) produk di D1 dan menyinkronkan cache IndexedDB secara lokal.
+ */
+export async function deleteProduct(
+  id: string,
+  options?: { soft?: boolean }
+): Promise<{
+  deleted?: boolean;
+  deactivated?: boolean;
+  product?: Produk;
+  syncVersion?: number;
+}> {
+  const res = await apiFetch<{
+    success?: boolean;
+    id?: string;
+    deleted?: boolean;
+    deactivated?: boolean;
+    product?: Produk;
+    sync_version?: number | null;
+  }>(`/api/products/${encodeURIComponent(id)}${options?.soft ? '?soft=true' : ''}`, {
+    method: 'DELETE',
+  });
+
+  const syncVersion =
+    typeof res?.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
+
+  if (res?.deactivated && res.product) {
+    const normalized = normalizeProductRow(res.product);
+    markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+    await patchCachedProductRows<Produk>([normalized]);
+    return {
+      deactivated: true,
+      product: normalized,
+      ...(syncVersion !== undefined ? { syncVersion } : {}),
+    };
+  }
+
+  await removeCachedProductRows<Produk>([id], {
+    overrideVersion: syncVersion,
+  });
+
+  return {
+    deleted: res?.deleted ?? true,
+    ...(syncVersion !== undefined ? { syncVersion } : {}),
+  };
+}
+
+/**
+ * Mencatat mutasi stok (opname/adjustment/restock/return) di D1 dan mem-patch baris produk terkait di IndexedDB.
+ */
+export async function createStockMovement(
+  payload: CreateStockMovementPayload
+): Promise<StockMovementResult> {
+  const res = await apiFetch<{
+    success?: boolean;
+    movement?: Record<string, unknown>;
+    movements?: Array<Record<string, unknown>>;
+    previous_stock?: number;
+    new_stock?: number;
+    product?: Produk | null;
+    products?: Produk[];
+    sync_version?: number | null;
+  }>('/api/products/stock-movements', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  const normalizedProducts = Array.isArray(res?.products)
+    ? res.products.map((p) => {
+        const normalized = normalizeProductRow(p);
+        markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+        return normalized;
+      })
+    : [];
+
+  const normalizedProduct = res?.product
+    ? (() => {
+        const normalized = normalizeProductRow(res.product);
+        markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+        return normalized;
+      })()
+    : null;
+
+  if (normalizedProducts.length > 0) {
+    await patchCachedProductRows<Produk>(normalizedProducts);
+  } else if (normalizedProduct) {
+    await patchCachedProductRows<Produk>([normalizedProduct]);
+  } else {
+    await invalidateMasterCache('products');
+  }
+
+  const syncVersion =
+    typeof res?.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
+
+  return {
+    success: res?.success ?? true,
+    ...(res?.movement !== undefined ? { movement: res.movement } : {}),
+    ...(res?.movements !== undefined ? { movements: res.movements } : {}),
+    ...(res?.previous_stock !== undefined ? { previous_stock: res.previous_stock } : {}),
+    ...(res?.new_stock !== undefined ? { new_stock: res.new_stock } : {}),
+    ...(normalizedProduct !== null ? { product: normalizedProduct } : {}),
+    ...(normalizedProducts.length > 0 ? { products: normalizedProducts } : {}),
+    ...(syncVersion !== undefined ? { syncVersion } : {}),
+  };
+}
+
+export async function adjustStock(
+  payload: CreateStockMovementPayload
+): Promise<StockMovementResult> {
+  return createStockMovement(payload);
 }
 
 /**
@@ -304,6 +604,13 @@ export async function importProductsFromExcel(
   };
 }
 
+export async function importProductsChunked(
+  rows: ImportExcelProductRow[],
+  onProgress?: (progress: ImportProgress) => void
+): Promise<ImportProductsResult> {
+  return importProductsFromExcel(rows, onProgress);
+}
+
 /**
  * Mereset stok seluruh produk di tabel products menjadi 0.
  */
@@ -336,6 +643,10 @@ export async function bulkSetAllProductStock(targetStock: number = 100): Promise
     }),
   });
   await invalidateMasterCache('products');
+}
+
+export async function bulkSetStock(targetStock: number = 100): Promise<void> {
+  return bulkSetAllProductStock(targetStock);
 }
 
 /**
