@@ -2264,13 +2264,15 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 ---
 
 ### Phase 122: Period-Scoped `IndexedDB` Cache + Delta Sync (`created_after`) & Lazy Receipt Cache pada Halaman Laporan Retail (`/admin/laporan-retail`)
-**Status:** ⬜ Planned (Ready for Execution)
+**Status:** ✅ Complete
 **Depends on:** Phase 121
 **Objective:** Mengoptimalkan halaman Laporan Retail (`/admin/laporan-retail` — `src/pages/admin/laporan-retail/` & `src/services/retail-report.service.ts`) agar menggunakan cache `IndexedDB` per periode (`startDate..endDate`) dengan retensi LRU (maks 12 periode), delta sync berindeks (`created_after` untuk `sales`, shift `OPEN`/berubah untuk `pos_shifts`), lazy load + cache permanen per `sale_id` (LRU maks 100 struk) untuk `SaleReceiptModal`, sinkronisasi in-place pasca Checkout POS & invalidasi tertarget pasca Impor Penjualan Historis (.xlsx), shared catalog `loadSyncedProductsCatalog()` untuk valuasi stok (0 D1 reads), serta pewarnaan 3 lapisan Opsi B (`DataOriginScope` per baris `tr`, `DataOriginValue` Ungu Gelap untuk KPI terhitung memori, label/header statis tetap Hitam) dengan 0 `audit_logs` writes dan migrasi indeks `--local` only jika diperlukan.
 **Plans:**
-- [ ] Plan 122.1: (Wave 1) Audit Endpoint Laporan Retail & Implementasi Backend Indexed Delta Sync (`created_after` / `updated_after`) dengan Agregat HPP per Nota (`total_cogs` / `gross_profit`)
-- [ ] Plan 122.2: (Wave 2) Period-Scoped `IndexedDB` Cache (LRU 12 Periode), Lazy Receipt Cache (LRU 100 Struk), Delta Merge, In-Place POS Patch & Targeted Import Invalidation + Unit Tests
-- [ ] Plan 122.3: (Wave 3) Integrasi UI `/admin/laporan-retail` & `SaleReceiptModal` dengan Pewarnaan 3 Lapisan Opsi B (`DataOriginScope` / `DataOriginValue`), Kontrol Sinkronisasi & Verifikasi Empiris Penuh
+- [x] Plan 122.1: (Wave 1) Audit Endpoint Laporan Retail & Implementasi Backend Indexed Delta Sync (`created_after` / `updated_after`) dengan Agregat HPP per Nota (`total_cogs` / `gross_profit`)
+- [x] Plan 122.2: (Wave 2) Period-Scoped `IndexedDB` Cache (LRU 12 Periode), Lazy Receipt Cache (LRU 100 Struk), Delta Merge, In-Place POS Patch & Targeted Import Invalidation + Unit Tests
+- [x] Plan 122.3: (Wave 3) Integrasi UI `/admin/laporan-retail` & `SaleReceiptModal` dengan Pewarnaan 3 Lapisan Opsi B (`DataOriginScope` / `DataOriginValue`), Kontrol Sinkronisasi & Verifikasi Empiris Penuh
+**Verification:**
+- `16/16` must-haves PASS (`.gsd/phases/122/VERIFICATION.md`): `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run`, `npm run build`, dan `.\scripts\validate-all.ps1` lulus 100%, 0 `audit_logs` writes, `--local` D1 only.
 
 
 
