@@ -15,6 +15,8 @@ vi.mock('../utils/masterSyncCache', async () => {
   return {
     ...actual,
     invalidateMasterCache: vi.fn(actual.invalidateMasterCache),
+    patchCachedProductRows: vi.fn(actual.patchCachedProductRows),
+    removeCachedProductRows: vi.fn(actual.removeCachedProductRows),
   };
 });
 
@@ -45,6 +47,8 @@ import { cleanupExpiredParkedSales } from './posSettingsService';
 
 const mockedApiFetch = vi.mocked(apiFetch);
 const invalidateSpy = vi.mocked(masterSyncCache.invalidateMasterCache);
+const patchProductRowsSpy = vi.mocked(masterSyncCache.patchCachedProductRows);
+const removeProductRowsSpy = vi.mocked(masterSyncCache.removeCachedProductRows);
 
 describe('productInvalidationHooks - frontend products master cache invalidation', () => {
   beforeEach(async () => {
@@ -54,14 +58,16 @@ describe('productInvalidationHooks - frontend products master cache invalidation
     resetPurchaseReturnMockState();
     await masterSyncCache.clearAllMasterSyncCache();
     invalidateSpy.mockClear();
+    patchProductRowsSpy.mockClear();
+    removeProductRowsSpy.mockClear();
   });
 
   describe('koperasiService product & category CRUD hooks', () => {
-    it("invalidates 'products' on addProduk, updateProduk, deleteProduk, and clears cached products entry", async () => {
+    it("patches 'products' cache in place on addProduk, updateProduk, and deleteProduk without calling invalidateMasterCache", async () => {
       await masterSyncCache.loadSyncedMasterData({
         tableName: 'products',
         prefetchedVersions: { versions: { products: 5 }, updatedAt: { products: '2026-12-12T00:00:00Z' } },
-        fetcher: async () => [{ id: 'p-0', name: 'Existing' }],
+        fetcher: async () => [{ id: 'p-0', name: 'Existing', sell_price: 1000, stock: 5 }],
       });
       expect(await masterSyncCache.getCachedMasterIfFresh('products', 5)).not.toBeNull();
 
@@ -77,6 +83,7 @@ describe('productInvalidationHooks - frontend products master cache invalidation
           min_stock_alert: 3,
           is_active: true,
         },
+        sync_version: 5,
       });
 
       const created = await addProduk({
@@ -91,23 +98,28 @@ describe('productInvalidationHooks - frontend products master cache invalidation
       });
 
       expect(created.id).toBe('p-1');
-      expect(invalidateSpy).toHaveBeenCalledTimes(1);
-      expect(invalidateSpy).toHaveBeenCalledWith('products');
-      expect(await masterSyncCache.getCachedMasterIfFresh('products', 5)).toBeNull();
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(patchProductRowsSpy).toHaveBeenCalledTimes(1);
+      let cachedV5 = await masterSyncCache.getCachedMasterIfFresh<Array<{ id: string; sell_price?: number }>>('products', 5);
+      expect(cachedV5?.data.map((p) => p.id)).toEqual(['p-1', 'p-0']);
 
-      invalidateSpy.mockClear();
+      patchProductRowsSpy.mockClear();
       mockedApiFetch.mockResolvedValueOnce({
         product: { ...created, sell_price: 6000 },
+        sync_version: 5,
       });
       await updateProduk('p-1', { sell_price: 6000 });
-      expect(invalidateSpy).toHaveBeenCalledTimes(1);
-      expect(invalidateSpy).toHaveBeenCalledWith('products');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(patchProductRowsSpy).toHaveBeenCalledTimes(1);
+      cachedV5 = await masterSyncCache.getCachedMasterIfFresh<Array<{ id: string; sell_price?: number }>>('products', 5);
+      expect(cachedV5?.data.find((p) => p.id === 'p-1')?.sell_price).toBe(6000);
 
-      invalidateSpy.mockClear();
-      mockedApiFetch.mockResolvedValueOnce({ success: true });
+      mockedApiFetch.mockResolvedValueOnce({ success: true, deleted: true, sync_version: 6 });
       await deleteProduk('p-1');
-      expect(invalidateSpy).toHaveBeenCalledTimes(1);
-      expect(invalidateSpy).toHaveBeenCalledWith('products');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(removeProductRowsSpy).toHaveBeenCalledTimes(1);
+      const cachedV6 = await masterSyncCache.getCachedMasterIfFresh<Array<{ id: string }>>('products', 6);
+      expect(cachedV6?.data.map((p) => p.id)).toEqual(['p-0']);
     });
 
     it("invalidates 'products' on addProductCategory, updateProductCategory, and deleteProductCategory", async () => {

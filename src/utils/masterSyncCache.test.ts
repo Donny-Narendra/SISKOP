@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient';
+import { getDataOrigin } from './dataOrigin';
 import {
   ACTIVE_FLEXIBLE_CREDITS_SYNC_ENDPOINT,
   ACTIVE_LOANS_SYNC_ENDPOINT,
@@ -12,6 +13,7 @@ import {
   invalidateMasterCache,
   LEGACY_POS_CATALOG_CACHE_KEY,
   LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY,
+  loadOrDeltaSyncMasterData,
   loadSyncedMasterData,
   markMasterVersionChecked,
   MASTER_SYNC_DB_NAME,
@@ -19,6 +21,10 @@ import {
   MASTER_SYNC_STORE_NAME,
   MASTER_SYNC_TABLE_CONFIGS,
   patchCachedMasterData,
+  patchCachedProductRows,
+  patchCachedProductStocks,
+  removeCachedProductRows,
+  syncProductsDeltaCache,
   VERSION_CHECK_COOLDOWN_MS,
   type SyncMasterTable,
 } from './masterSyncCache';
@@ -1562,6 +1568,375 @@ describe('masterSyncCache', () => {
       expect(spies.clear).toHaveBeenCalled();
       expect(backingStore.has('flexible_credits')).toBe(false);
       expect(await getCachedMasterIfFresh('flexible_credits', 2)).toBeNull();
+    });
+  });
+
+  describe('delta sync engine (loadOrDeltaSyncMasterData & patchCachedProductRows)', () => {
+    interface TestProductRow {
+      id: string;
+      sku: string;
+      name: string;
+      stock: number;
+      updated_at?: string | null;
+    }
+
+    function make100Products(baseUpdatedAt = '2026-12-10T00:00:00.000Z'): TestProductRow[] {
+      return Array.from({ length: 100 }, (_, idx) => {
+        const num = idx + 1;
+        return {
+          id: `prod-${num}`,
+          sku: `SKU-${String(num).padStart(3, '0')}`,
+          name: `Produk ${num}`,
+          stock: 10 + num,
+          updated_at: baseUpdatedAt,
+        };
+      });
+    }
+
+    it('cold load sets lastSyncedAt = serverMaxUpdatedAt and tags all rows D1_LIVE; warm cooldown returns 0 network calls and INDEXEDDB_CACHE', async () => {
+      let nowMs = 1_700_010_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { products: 7 },
+          updatedAt: { products: '2099-12-31 23:59:59' },
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fullItems = make100Products('2026-12-10T08:00:00.000Z');
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: fullItems,
+        syncVersion: 7,
+        serverMaxUpdatedAt: '2026-12-10T08:15:30.123Z',
+      });
+      const deltaFetcher = vi.fn();
+
+      // 1. Cold load -> fullFetcher
+      const cold = await loadOrDeltaSyncMasterData<TestProductRow>({
+        tableName: 'products',
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(cold).toMatchObject({
+        version: 7,
+        source: 'network',
+        syncMode: 'full',
+        deltaCount: 100,
+        lastSyncedAt: '2026-12-10T08:15:30.123Z',
+      });
+      expect(cold.data).toHaveLength(100);
+      expect(getDataOrigin(cold.data)).toBe('D1_LIVE');
+      for (const row of cold.data) {
+        expect(getDataOrigin(row)).toBe('D1_LIVE');
+      }
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+      expect(deltaFetcher).not.toHaveBeenCalled();
+      expect(backingStore.get('products')).toMatchObject({
+        tableName: 'products',
+        version: 7,
+        lastSyncedAt: '2026-12-10T08:15:30.123Z',
+      });
+
+      // 2. Warm cache within 15s cooldown -> 0 version checks, 0 delta calls, all rows INDEXEDDB_CACHE
+      nowMs += 5_000;
+      fetchMock.mockClear();
+      fullFetcher.mockClear();
+
+      const warm = await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(warm).toMatchObject({
+        version: 7,
+        source: 'cache',
+        syncMode: 'cache',
+        deltaCount: 0,
+        lastSyncedAt: '2026-12-10T08:15:30.123Z',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fullFetcher).not.toHaveBeenCalled();
+      expect(deltaFetcher).not.toHaveBeenCalled();
+      expect(getDataOrigin(warm.data)).toBe('INDEXEDDB_CACHE');
+      for (const row of warm.data) {
+        expect(getDataOrigin(row)).toBe('INDEXEDDB_CACHE');
+      }
+    });
+
+    it('delta sync with 0 changed rows returns cache + INDEXEDDB_CACHE; delta sync with 2 of 100 changed rows merges cleanly with per-row DataOrigin tags', async () => {
+      let nowMs = 1_700_020_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { products: 5 },
+          updatedAt: {},
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const initial100 = make100Products('2026-12-11T01:00:00.000Z');
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: initial100,
+        syncVersion: 5,
+        serverMaxUpdatedAt: '2026-12-11T01:00:00.000Z',
+      });
+      const deltaFetcher = vi.fn();
+
+      await syncProductsDeltaCache<TestProductRow>({ fullFetcher, deltaFetcher });
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+
+      // Zero changed rows on forceDeltaCheck -> returns cache, all rows INDEXEDDB_CACHE
+      deltaFetcher.mockResolvedValueOnce({
+        items: [],
+        delta: true,
+        sync_version: 5,
+        server_max_updated_at: '2026-12-11T01:00:00.000Z',
+      });
+      const zeroDelta = await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher,
+        forceDeltaCheck: true,
+      });
+
+      expect(zeroDelta).toMatchObject({
+        version: 5,
+        source: 'cache',
+        syncMode: 'delta',
+        deltaCount: 0,
+        lastSyncedAt: '2026-12-11T01:00:00.000Z',
+      });
+      expect(deltaFetcher).toHaveBeenCalledWith('2026-12-11T01:00:00.000Z');
+      expect(getDataOrigin(zeroDelta.data)).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(zeroDelta.data[0])).toBe('INDEXEDDB_CACHE');
+
+      // Advance past cooldown & return 2 changed rows (1 update + 1 insert) out of 100
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const updatedProd5: TestProductRow = {
+        id: 'prod-5',
+        sku: 'SKU-005',
+        name: 'Produk 5 Edited',
+        stock: 99,
+        updated_at: '2026-12-11T02:15:00.000Z',
+      };
+      const newProd101: TestProductRow = {
+        id: 'prod-101',
+        sku: 'SKU-101',
+        name: 'Produk 101 Baru',
+        stock: 25,
+        updated_at: '2026-12-11T02:16:00.500Z',
+      };
+
+      deltaFetcher.mockResolvedValueOnce({
+        items: [updatedProd5, newProd101],
+        delta: true,
+        sync_version: 5,
+        server_max_updated_at: '2026-12-11T02:16:00.500Z',
+      });
+
+      const deltaMerged = await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+      expect(deltaMerged).toMatchObject({
+        version: 5,
+        source: 'network',
+        syncMode: 'delta',
+        deltaCount: 2,
+        lastSyncedAt: '2026-12-11T02:16:00.500Z',
+      });
+      expect(deltaMerged.data).toHaveLength(101);
+      expect(deltaMerged.data.find((r) => r.id === 'prod-5')).toEqual(updatedProd5);
+      expect(deltaMerged.data.find((r) => r.id === 'prod-101')).toEqual(newProd101);
+
+      // Exactly 99 untouched rows -> INDEXEDDB_CACHE; ONLY the 2 delta rows -> D1_LIVE
+      let cacheTaggedCount = 0;
+      let liveTaggedCount = 0;
+      for (const row of deltaMerged.data) {
+        const origin = getDataOrigin(row);
+        if (row.id === 'prod-5' || row.id === 'prod-101') {
+          expect(origin).toBe('D1_LIVE');
+          liveTaggedCount += 1;
+        } else {
+          expect(origin).toBe('INDEXEDDB_CACHE');
+          cacheTaggedCount += 1;
+        }
+      }
+      expect(liveTaggedCount).toBe(2);
+      expect(cacheTaggedCount).toBe(99);
+      expect(backingStore.get('products')).toMatchObject({
+        version: 5,
+        lastSyncedAt: '2026-12-11T02:16:00.500Z',
+      });
+    });
+
+    it('bypasses delta and performs full resync on structural version bump (serverVersion > cached.version or delta sync_version mismatch)', async () => {
+      let nowMs = 1_700_030_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      let serverVersion = 1;
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { products: serverVersion },
+          updatedAt: {},
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const v1Items = [
+        { id: 'p1', sku: 'SKU-1', name: 'A', stock: 5, updated_at: '2026-12-11T00:00:00.000Z' },
+        { id: 'p2', sku: 'SKU-2', name: 'B', stock: 8, updated_at: '2026-12-11T00:00:00.000Z' },
+      ];
+      const v2Items = [
+        { id: 'p1', sku: 'SKU-1', name: 'A', stock: 5, updated_at: '2026-12-11T00:00:00.000Z' },
+      ];
+      const v3Items = [
+        { id: 'p1', sku: 'SKU-1', name: 'A Renamed', stock: 5, updated_at: '2026-12-11T03:00:00.000Z' },
+      ];
+
+      const fullFetcher = vi
+        .fn()
+        .mockResolvedValueOnce({
+          items: v1Items,
+          syncVersion: 1,
+          serverMaxUpdatedAt: '2026-12-11T00:00:00.000Z',
+        })
+        .mockResolvedValueOnce({
+          items: v2Items,
+          syncVersion: 2,
+          serverMaxUpdatedAt: '2026-12-11T01:00:00.000Z',
+        })
+        .mockResolvedValueOnce({
+          items: v3Items,
+          syncVersion: 3,
+          serverMaxUpdatedAt: '2026-12-11T03:00:00.000Z',
+        });
+      const deltaFetcher = vi.fn().mockResolvedValueOnce({
+        items: [],
+        delta: true,
+        sync_version: 3, // Concurrent structural bump detected mid-delta
+        server_max_updated_at: '2026-12-11T03:00:00.000Z',
+      });
+
+      await syncProductsDeltaCache<TestProductRow>({ fullFetcher, deltaFetcher });
+
+      // Structural version bump 1 -> 2 bypasses deltaFetcher completely
+      serverVersion = 2;
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const resynced = await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(resynced).toMatchObject({
+        version: 2,
+        source: 'network',
+        syncMode: 'full',
+        lastSyncedAt: '2026-12-11T01:00:00.000Z',
+      });
+      expect(resynced.data).toEqual(v2Items);
+      expect(getDataOrigin(resynced.data[0])).toBe('D1_LIVE');
+      expect(deltaFetcher).not.toHaveBeenCalled();
+
+      // Concurrent structural bump returned inside deltaRes.sync_version triggers full fallback
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const concurrentResync = await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+      expect(deltaFetcher).toHaveBeenCalledTimes(1);
+      expect(fullFetcher).toHaveBeenCalledTimes(3);
+      expect(concurrentResync).toMatchObject({
+        version: 3,
+        source: 'network',
+        syncMode: 'full',
+        data: v3Items,
+      });
+    });
+
+    it('patchCachedProductRows, patchCachedProductStocks, removeCachedProductRows, and patchCachedMasterData preserve lastSyncedAt strictly', async () => {
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const initialAnchor = '2026-12-12T05:00:00.000Z';
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: [
+          { id: 'p1', sku: 'SKU-1', name: 'Item 1', stock: 20, updated_at: '2026-12-12T04:00:00.000Z' },
+          { id: 'p2', sku: 'SKU-2', name: 'Item 2', stock: 15, updated_at: initialAnchor },
+        ],
+        syncVersion: 4,
+        serverMaxUpdatedAt: initialAnchor,
+      });
+
+      await syncProductsDeltaCache<TestProductRow>({
+        fullFetcher,
+        deltaFetcher: vi.fn(),
+        prefetchedVersions: { versions: { products: 4 }, updatedAt: {} },
+      });
+
+      // 1. patchCachedProductRows updates 1 row -> D1_LIVE on patched, INDEXEDDB_CACHE on untouched, lastSyncedAt unchanged
+      const patchedRowRes = await patchCachedProductRows<TestProductRow>([
+        { id: 'p1', stock: 30, updated_at: '2026-12-12T09:00:00.000Z' },
+      ]);
+      expect(patchedRowRes).not.toBeNull();
+      expect(patchedRowRes?.lastSyncedAt).toBe(initialAnchor);
+      expect(patchedRowRes?.version).toBe(4);
+      expect(getDataOrigin(patchedRowRes?.data)).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(patchedRowRes?.data.find((p) => p.id === 'p1'))).toBe('D1_LIVE');
+      expect(getDataOrigin(patchedRowRes?.data.find((p) => p.id === 'p2'))).toBe('INDEXEDDB_CACHE');
+      expect(backingStore.get('products')).toMatchObject({
+        version: 4,
+        lastSyncedAt: initialAnchor,
+      });
+
+      // 2. patchCachedProductStocks deducts p2 by SKU -> D1_LIVE on p2, INDEXEDDB_CACHE on p1, lastSyncedAt unchanged
+      const stockPatched = await patchCachedProductStocks<TestProductRow>([
+        { barcode: 'SKU-2', qty: 4 },
+      ]);
+      expect(stockPatched?.data.find((p) => p.id === 'p2')?.stock).toBe(11);
+      expect(stockPatched?.lastSyncedAt).toBe(initialAnchor);
+      expect(getDataOrigin(stockPatched?.data.find((p) => p.id === 'p2'))).toBe('D1_LIVE');
+      expect(getDataOrigin(stockPatched?.data.find((p) => p.id === 'p1'))).toBe('INDEXEDDB_CACHE');
+      expect(backingStore.get('products')).toMatchObject({
+        lastSyncedAt: initialAnchor,
+      });
+
+      // 3. patchCachedMasterData preserves existing lastSyncedAt
+      const masterPatched = await patchCachedMasterData<TestProductRow[]>(
+        'products',
+        (items) => items.map((item) => (item.id === 'p1' ? { ...item, name: 'Item 1 Updated' } : item))
+      );
+      expect(masterPatched?.lastSyncedAt).toBe(initialAnchor);
+      expect(backingStore.get('products')).toMatchObject({
+        lastSyncedAt: initialAnchor,
+      });
+
+      // 4. removeCachedProductRows removes p1, updates version when overrideVersion provided, preserves lastSyncedAt
+      const removed = await removeCachedProductRows<TestProductRow>(['p1'], {
+        overrideVersion: 5,
+      });
+      expect(removed?.data.map((r) => r.id)).toEqual(['p2']);
+      expect(removed?.version).toBe(5);
+      expect(removed?.lastSyncedAt).toBe(initialAnchor);
+      expect(getDataOrigin(removed?.data[0])).toBe('INDEXEDDB_CACHE');
+      expect(backingStore.get('products')).toMatchObject({
+        version: 5,
+        lastSyncedAt: initialAnchor,
+      });
     });
   });
 });

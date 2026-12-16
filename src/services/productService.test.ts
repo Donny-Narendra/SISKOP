@@ -9,6 +9,7 @@ vi.mock('../lib/apiClient', async () => {
 });
 
 import { apiFetch } from '../lib/apiClient';
+import { getDataOrigin, peekDataOrigin } from '../utils/dataOrigin';
 import * as masterSyncCache from '../utils/masterSyncCache';
 import {
   clearAllMasterSyncCache,
@@ -19,15 +20,24 @@ import {
 } from '../utils/masterSyncCache';
 import type { Produk } from './koperasiService';
 import {
+  adjustStock,
   bulkSetAllProductStock,
+  bulkSetStock,
+  createProduct,
+  createStockMovement,
   deleteAllProductsInventory,
+  deleteProduct,
   fetchAllProductsPaged,
   getSyncedPosCatalog,
   getSyncedProducts,
+  importProductsChunked,
   importProductsFromExcel,
+  loadSyncedProductsCatalog,
   resetAllProductStockToZero,
+  updateProduct,
   updateProductSellPriceFromPos,
 } from './productService';
+import { catatRestockFaktur } from './purchaseInvoiceService';
 
 const mockedApiFetch = vi.mocked(apiFetch);
 
@@ -167,37 +177,62 @@ describe('productService - synced POS catalog & bulk invalidations', () => {
       expect(allSynced.data.find((p) => p.id === 'p-inactive')?.is_active).toBe(false);
     });
 
-    it('hits warm cache with prefetchedVersions (0 GET /api/products & 0 version calls) and re-fetches on forceRefresh: true', async () => {
+    it('hits cooldown cache with 0 calls, runs ?updated_after delta check past cooldown, and re-fetches full catalog on forceRefresh: true', async () => {
       let nowMs = 1_700_100_000_000;
       vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
 
+      const anchorIso = '2026-12-12T04:00:00.000Z';
       const v3Products = [
-        makeProduct({ id: 'p-1', sku: 'SKU-1', name: 'Minyak Goreng', stock: 8, is_active: true }),
-        makeProduct({ id: 'p-2', sku: 'SKU-2', name: 'Gula Pasir', stock: 0, is_active: true }),
+        makeProduct({ id: 'p-1', sku: 'SKU-1', name: 'Minyak Goreng', stock: 8, is_active: true, updated_at: anchorIso }),
+        makeProduct({ id: 'p-2', sku: 'SKU-2', name: 'Gula Pasir', stock: 0, is_active: true, updated_at: anchorIso }),
       ];
       const refreshedProducts = [
-        makeProduct({ id: 'p-1', sku: 'SKU-1', name: 'Minyak Goreng', stock: 10, is_active: true }),
-        makeProduct({ id: 'p-2', sku: 'SKU-2', name: 'Gula Pasir', stock: 5, is_active: true }),
+        makeProduct({ id: 'p-1', sku: 'SKU-1', name: 'Minyak Goreng', stock: 10, is_active: true, updated_at: '2026-12-12T05:00:00.000Z' }),
+        makeProduct({ id: 'p-2', sku: 'SKU-2', name: 'Gula Pasir', stock: 5, is_active: true, updated_at: '2026-12-12T05:00:00.000Z' }),
       ];
 
       serverVersions = { products: 3 };
       mockedApiFetch
-        .mockResolvedValueOnce({ products: v3Products })
-        .mockResolvedValueOnce({ products: refreshedProducts });
+        .mockResolvedValueOnce({
+          products: v3Products,
+          sync_version: 3,
+          server_max_updated_at: anchorIso,
+        })
+        .mockResolvedValueOnce({
+          items: [],
+          delta: true,
+          sync_version: 3,
+          server_max_updated_at: anchorIso,
+        })
+        .mockResolvedValueOnce({
+          products: refreshedProducts,
+          sync_version: 3,
+          server_max_updated_at: '2026-12-12T05:00:00.000Z',
+        });
 
       const prefetchedV3: SyncVersionsResponse = {
         versions: { anggota: 2, products: 3 },
-        updatedAt: { products: '2026-12-12T04:00:00.000Z' },
+        updatedAt: { products: anchorIso },
       };
 
       const cold = await getSyncedPosCatalog({ prefetchedVersions: prefetchedV3 });
       expect(cold.source).toBe('network');
+      expect(cold.syncMode).toBe('full');
       expect(cold.version).toBe(3);
       expect(cold.data.map((p) => p.id)).toEqual(['p-1']);
       expect(mockedApiFetch).toHaveBeenCalledTimes(1);
       expect(fetchSpy).not.toHaveBeenCalled();
 
-      // Advance past 15s cooldown -> prefetchedVersions v3 still hits cache with 0 network calls
+      // Within 15s cooldown -> 0 GET /api/products & 0 version calls
+      nowMs += 5_000;
+      const withinCooldown = await getSyncedPosCatalog({ prefetchedVersions: prefetchedV3 });
+      expect(withinCooldown.source).toBe('cache');
+      expect(withinCooldown.syncMode).toBe('cache');
+      expect(withinCooldown.data.map((p) => p.id)).toEqual(['p-1']);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Advance past 15s cooldown -> runs delta check (?updated_after=...) with 0 /api/sync/versions calls
       nowMs += VERSION_CHECK_COOLDOWN_MS + 5_000;
       const warmMeta: SyncMetadata[] = [];
       const warm = await getSyncedPosCatalog({
@@ -205,18 +240,27 @@ describe('productService - synced POS catalog & bulk invalidations', () => {
         onSyncMeta: (meta) => warmMeta.push(meta),
       });
       expect(warm.source).toBe('cache');
+      expect(warm.syncMode).toBe('delta');
+      expect(warm.deltaCount).toBe(0);
       expect(warm.version).toBe(3);
       expect(warm.data.map((p) => p.id)).toEqual(['p-1']);
-      expect(mockedApiFetch).toHaveBeenCalledTimes(1);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(2);
+      expect(mockedApiFetch).toHaveBeenNthCalledWith(
+        2,
+        `/api/products?updated_after=${encodeURIComponent(anchorIso)}`,
+        { method: 'GET' }
+      );
       expect(fetchSpy).not.toHaveBeenCalled();
-      expect(warmMeta[0]).toMatchObject({ version: 3, source: 'cache' });
+      expect(warmMeta[0]).toMatchObject({ version: 3, source: 'cache', syncMode: 'delta' });
 
       // forceRefresh: true bypasses cache and fetches fresh GET /api/products
       const forced = await getSyncedPosCatalog({ forceRefresh: true });
       expect(forced.source).toBe('network');
+      expect(forced.syncMode).toBe('full');
       expect(forced.version).toBe(3);
       expect(forced.data.map((p) => p.id)).toEqual(['p-1', 'p-2']);
-      expect(mockedApiFetch).toHaveBeenCalledTimes(2);
+      expect(mockedApiFetch).toHaveBeenCalledTimes(3);
+      expect(mockedApiFetch).toHaveBeenNthCalledWith(3, '/api/products', { method: 'GET' });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -315,6 +359,295 @@ describe('productService - synced POS catalog & bulk invalidations', () => {
       });
       expect(invalidateSpy).not.toHaveBeenCalled();
       expect(await getCachedMasterIfFresh<Produk[]>('products', 1)).not.toBeNull();
+    });
+  });
+
+  describe('Phase 120 loadSyncedProductsCatalog, WeakMap DataOrigin preservation, & in-place mutations', () => {
+    it('preserves per-row WeakMap DataOrigin tags through normalizeProductRow and activeOnly/inStockOnly filtering during delta sync', async () => {
+      let nowMs = 1_700_200_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const anchorIso = '2026-12-13T01:00:00.000Z';
+      const deltaIso = '2026-12-13T02:00:00.500Z';
+
+      mockedApiFetch
+        .mockResolvedValueOnce({
+          products: [
+            makeProduct({
+              id: 'p-1',
+              sku: 'SKU-1',
+              stock: '10' as unknown as number,
+              is_active: 1 as unknown as boolean,
+              updated_at: anchorIso,
+            }),
+            makeProduct({
+              id: 'p-2',
+              sku: 'SKU-2',
+              stock: '0' as unknown as number,
+              is_active: 1 as unknown as boolean,
+              updated_at: anchorIso,
+            }),
+            makeProduct({
+              id: 'p-3',
+              sku: 'SKU-3',
+              stock: '5' as unknown as number,
+              is_active: 0 as unknown as boolean,
+              updated_at: anchorIso,
+            }),
+          ],
+          sync_version: 1,
+          server_max_updated_at: anchorIso,
+        })
+        .mockResolvedValueOnce({
+          items: [
+            makeProduct({
+              id: 'p-2',
+              sku: 'SKU-2',
+              name: 'Gula Restocked',
+              stock: '25' as unknown as number,
+              buy_price: '12000' as unknown as number,
+              sell_price: '15000' as unknown as number,
+              is_active: 1 as unknown as boolean,
+              updated_at: deltaIso,
+            }),
+          ],
+          delta: true,
+          sync_version: 1,
+          server_max_updated_at: deltaIso,
+        });
+
+      const cold = await loadSyncedProductsCatalog();
+      expect(cold.syncMode).toBe('full');
+      expect(getDataOrigin(cold.data)).toBe('D1_LIVE');
+      expect(peekDataOrigin(cold.data[0])).toBe('D1_LIVE');
+
+      // Advance past cooldown -> delta returns only p-2 changed
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1_000;
+      const filteredDelta = await loadSyncedProductsCatalog({
+        activeOnly: true,
+        inStockOnly: true,
+      });
+
+      expect(filteredDelta.syncMode).toBe('delta');
+      expect(filteredDelta.deltaCount).toBe(1);
+      expect(filteredDelta.lastSyncedAt).toBe(deltaIso);
+      expect(filteredDelta.data.map((p) => p.id)).toEqual(['p-1', 'p-2']);
+
+      // Verify normalized primitive types AND per-row WeakMap DataOrigin preservation
+      const p1 = filteredDelta.data.find((p) => p.id === 'p-1')!;
+      const p2 = filteredDelta.data.find((p) => p.id === 'p-2')!;
+      expect(p1.stock).toBe(10);
+      expect(p1.is_active).toBe(true);
+      expect(p2.stock).toBe(25);
+      expect(p2.buy_price).toBe(12000);
+      expect(peekDataOrigin(p1)).toBe('INDEXEDDB_CACHE');
+      expect(peekDataOrigin(p2)).toBe('D1_LIVE');
+    });
+
+    it('patches IndexedDB in place without wiping cache or advancing lastSyncedAt on createProduct, updateProduct, deleteProduct, adjustStock, and catatRestockFaktur', async () => {
+      const anchorIso = '2026-12-14T00:00:00.000Z';
+      serverVersions = { products: 2 };
+
+      mockedApiFetch.mockResolvedValueOnce({
+        products: [
+          makeProduct({
+            id: 'p-base',
+            sku: 'SKU-BASE',
+            name: 'Produk Awal',
+            stock: 10,
+            updated_at: anchorIso,
+          }),
+        ],
+        sync_version: 2,
+        server_max_updated_at: anchorIso,
+      });
+
+      const initial = await loadSyncedProductsCatalog();
+      expect(initial.lastSyncedAt).toBe(anchorIso);
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedProductRows');
+
+      // 1. createProduct patches in place without advancing lastSyncedAt
+      mockedApiFetch.mockResolvedValueOnce({
+        product: makeProduct({
+          id: 'p-new',
+          sku: 'SKU-NEW',
+          name: 'Produk Baru',
+          stock: '8' as unknown as number,
+          is_active: 1 as unknown as boolean,
+          updated_at: '2026-12-14T01:00:00.000Z',
+        }),
+        sync_version: 2,
+      });
+
+      const created = await createProduct({
+        sku: 'SKU-NEW',
+        name: 'Produk Baru',
+        unit: 'pcs',
+        buy_price: 4000,
+        sell_price: 6000,
+        stock: 8,
+        min_stock_alert: 5,
+        is_active: true,
+      });
+      expect(created.product.id).toBe('p-new');
+      expect(created.product.stock).toBe(8);
+      expect(peekDataOrigin(created.product)).toBe('D1_LIVE');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      const patch1Result = await patchSpy.mock.results[0].value;
+      expect(patch1Result?.lastSyncedAt).toBe(anchorIso);
+      expect(peekDataOrigin(patch1Result?.data.find((p) => p.id === 'p-new'))).toBe('D1_LIVE');
+      expect(peekDataOrigin(patch1Result?.data.find((p) => p.id === 'p-base'))).toBe('INDEXEDDB_CACHE');
+
+      let cached = await getCachedMasterIfFresh<Produk[]>('products', 2);
+      expect(cached?.lastSyncedAt).toBe(anchorIso);
+      expect(cached?.data.map((p) => p.id)).toEqual(['p-new', 'p-base']);
+
+      // 2. updateProduct patches in place without advancing lastSyncedAt
+      mockedApiFetch.mockResolvedValueOnce({
+        product: makeProduct({
+          id: 'p-base',
+          sku: 'SKU-BASE',
+          name: 'Produk Awal Edited',
+          sell_price: 7500,
+          stock: 10,
+          updated_at: '2026-12-14T02:00:00.000Z',
+        }),
+        sync_version: 2,
+      });
+
+      const updated = await updateProduct('p-base', { name: 'Produk Awal Edited', sell_price: 7500 });
+      expect(updated.product.name).toBe('Produk Awal Edited');
+      expect(peekDataOrigin(updated.product)).toBe('D1_LIVE');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      const patch2Result = await patchSpy.mock.results[1].value;
+      expect(patch2Result?.lastSyncedAt).toBe(anchorIso);
+      expect(peekDataOrigin(patch2Result?.data.find((p) => p.id === 'p-base'))).toBe('D1_LIVE');
+      expect(peekDataOrigin(patch2Result?.data.find((p) => p.id === 'p-new'))).toBe('INDEXEDDB_CACHE');
+
+      cached = await getCachedMasterIfFresh<Produk[]>('products', 2);
+      expect(cached?.lastSyncedAt).toBe(anchorIso);
+      expect(cached?.data.find((p) => p.id === 'p-base')?.sell_price).toBe(7500);
+
+      // 3. adjustStock / createStockMovement (opname) patches single product in place
+      mockedApiFetch.mockResolvedValueOnce({
+        success: true,
+        previous_stock: 10,
+        new_stock: 14,
+        product: makeProduct({
+          id: 'p-base',
+          sku: 'SKU-BASE',
+          name: 'Produk Awal Edited',
+          stock: 14,
+          updated_at: '2026-12-14T03:00:00.000Z',
+        }),
+        sync_version: 2,
+      });
+
+      const adjusted = await adjustStock({
+        movement_type: 'opname',
+        product_id: 'p-base',
+        actual_stock: 14,
+      });
+      expect(adjusted.new_stock).toBe(14);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      cached = await getCachedMasterIfFresh<Produk[]>('products', 2);
+      expect(cached?.lastSyncedAt).toBe(anchorIso);
+      expect(cached?.data.find((p) => p.id === 'p-base')?.stock).toBe(14);
+
+      // 4. catatRestockFaktur with res.products patches in place without invalidating
+      mockedApiFetch.mockResolvedValueOnce({
+        success: true,
+        purchase_id: 'pur-1',
+        invoice_number: 'PB2612-0001',
+        total_cost: 40000,
+        products: [
+          makeProduct({
+            id: 'p-new',
+            sku: 'SKU-NEW',
+            name: 'Produk Baru',
+            stock: 18,
+            updated_at: '2026-12-14T04:00:00.000Z',
+          }),
+        ],
+      });
+      await catatRestockFaktur({
+        noFaktur: 'PB2612-0001',
+        tanggal: '2026-12-14',
+        items: [{ produkId: 'p-new', qty: 10, hargaBeli: 4000 }],
+      });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      cached = await getCachedMasterIfFresh<Produk[]>('products', 2);
+      expect(cached?.lastSyncedAt).toBe(anchorIso);
+      expect(cached?.data.find((p) => p.id === 'p-new')?.stock).toBe(18);
+
+      // 5. createStockMovement fallback when product payload omitted invalidates safely
+      mockedApiFetch.mockResolvedValueOnce({ success: true, new_stock: 15 });
+      await createStockMovement({ movement_type: 'adjustment', product_id: 'p-base', qty_in: 1 });
+      expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+      // Re-seed for soft & hard delete assertions
+      invalidateSpy.mockClear();
+      mockedApiFetch.mockResolvedValueOnce({
+        products: [
+          makeProduct({ id: 'p-base', stock: 14, updated_at: anchorIso }),
+          makeProduct({ id: 'p-new', stock: 18, updated_at: anchorIso }),
+        ],
+        sync_version: 2,
+        server_max_updated_at: anchorIso,
+      });
+      await loadSyncedProductsCatalog({ forceFullRefresh: true });
+
+      // 6. Soft delete (?soft=true) patches is_active: false in place without advancing lastSyncedAt
+      mockedApiFetch.mockResolvedValueOnce({
+        success: true,
+        id: 'p-new',
+        deactivated: true,
+        product: makeProduct({
+          id: 'p-new',
+          is_active: false,
+          stock: 18,
+          updated_at: '2026-12-14T05:00:00.000Z',
+        }),
+        sync_version: 2,
+      });
+      const softDel = await deleteProduct('p-new', { soft: true });
+      expect(softDel.deactivated).toBe(true);
+      expect(mockedApiFetch).toHaveBeenLastCalledWith('/api/products/p-new?soft=true', {
+        method: 'DELETE',
+      });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      cached = await getCachedMasterIfFresh<Produk[]>('products', 2);
+      expect(cached?.lastSyncedAt).toBe(anchorIso);
+      expect(cached?.data.find((p) => p.id === 'p-new')?.is_active).toBe(false);
+
+      // 7. Hard delete removes row in place & updates version to server sync_version without advancing lastSyncedAt
+      mockedApiFetch.mockResolvedValueOnce({
+        success: true,
+        id: 'p-new',
+        deleted: true,
+        sync_version: 3,
+      });
+      const hardDel = await deleteProduct('p-new');
+      expect(hardDel.deleted).toBe(true);
+      expect(hardDel.syncVersion).toBe(3);
+      expect(mockedApiFetch).toHaveBeenLastCalledWith('/api/products/p-new', {
+        method: 'DELETE',
+      });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      const cachedV3 = await getCachedMasterIfFresh<Produk[]>('products', 3);
+      expect(cachedV3?.lastSyncedAt).toBe(anchorIso);
+      expect(cachedV3?.data.map((p) => p.id)).toEqual(['p-base']);
+
+      // 8. Verify importProductsChunked & bulkSetStock wrappers exist and delegate cleanly
+      mockedApiFetch.mockResolvedValueOnce({ success: true });
+      await bulkSetStock(50);
+      expect(invalidateSpy).toHaveBeenCalledWith('products');
+
+      const emptyImport = await importProductsChunked([]);
+      expect(emptyImport.totalCount).toBe(0);
     });
   });
 });
