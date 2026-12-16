@@ -9,7 +9,7 @@ import {
 import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
-interface ProductJoinedRow {
+export interface ProductJoinedRow {
   id: string;
   sku: string;
   name: string;
@@ -25,7 +25,7 @@ interface ProductJoinedRow {
   updated_at: string;
 }
 
-function serializeProduct(row: ProductJoinedRow) {
+export function serializeProduct(row: ProductJoinedRow) {
   return {
     id: row.id,
     sku: row.sku,
@@ -44,6 +44,32 @@ function serializeProduct(row: ProductJoinedRow) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+}
+
+export async function readProductsSyncVersion(db: D1Database): Promise<number | null> {
+  try {
+    const verRow = await db
+      .prepare('SELECT version FROM sync_versions WHERE table_name = ? LIMIT 1')
+      .bind('products')
+      .first<{ version: number }>();
+    const parsed = Number(verRow?.version);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeMaxProductUpdatedAt(
+  rows: ReadonlyArray<{ updated_at?: string | null }>
+): string | null {
+  let maxTs: string | null = null;
+  for (const row of rows) {
+    const ts = typeof row?.updated_at === 'string' ? row.updated_at.trim() : '';
+    if (ts && (!maxTs || ts > maxTs)) {
+      maxTs = ts;
+    }
+  }
+  return maxTs;
 }
 
 export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
@@ -108,8 +134,21 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     whereClauses.push('COALESCE(p.buy_price, 0) <= 0');
   }
 
-  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const updatedAfter = (url.searchParams.get('updated_after') || '').trim();
   const hasPagination = Number.isFinite(limitParam) && limitParam > 0;
+
+  if (!hasPagination && updatedAfter) {
+    if (Number.isNaN(Date.parse(updatedAfter)) || /^\d+$/.test(updatedAfter)) {
+      return jsonResponse(
+        { error: 'Parameter updated_after harus berupa ISO timestamp yang valid.' },
+        400
+      );
+    }
+    whereClauses.unshift('p.updated_at > ?');
+    bindings.unshift(updatedAfter);
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
   const limit = hasPagination ? Math.min(500, Math.max(1, Math.floor(limitParam))) : 0;
   const offset = hasPagination
     ? offsetParam !== null
@@ -166,31 +205,83 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     );
   }
 
-  const res = await env.DB.prepare(
-    `SELECT
-       p.id,
-       p.sku,
-       p.name,
-       p.category_id,
-       pc.name AS category_name,
-       p.unit,
-       p.buy_price,
-       p.sell_price,
-       p.stock,
-       p.min_stock_alert,
-       p.is_active,
-       p.created_at,
-       p.updated_at
-     FROM products p
-     LEFT JOIN product_categories pc ON pc.id = p.category_id
-     ${whereSql}
-     ORDER BY ${orderBySql}`
-  )
-    .bind(...bindings)
-    .all<ProductJoinedRow>();
+  if (updatedAfter) {
+    const [res, syncVersion] = await Promise.all([
+      env.DB.prepare(
+        `SELECT
+           p.id,
+           p.sku,
+           p.name,
+           p.category_id,
+           pc.name AS category_name,
+           p.unit,
+           p.buy_price,
+           p.sell_price,
+           p.stock,
+           p.min_stock_alert,
+           p.is_active,
+           p.created_at,
+           p.updated_at
+         FROM products p
+         LEFT JOIN product_categories pc ON pc.id = p.category_id
+         ${whereSql}
+         ORDER BY p.updated_at ASC, p.id ASC`
+      )
+        .bind(...bindings)
+        .all<ProductJoinedRow>(),
+      readProductsSyncVersion(env.DB),
+    ]);
+
+    const items = (res.results ?? []).map(serializeProduct);
+    const serverMaxUpdatedAt = computeMaxProductUpdatedAt(items) ?? updatedAfter;
+    return jsonResponse(
+      {
+        items,
+        delta: true,
+        sync_version: syncVersion,
+        server_max_updated_at: serverMaxUpdatedAt,
+      },
+      200
+    );
+  }
+
+  const [res, syncVersion] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+         p.id,
+         p.sku,
+         p.name,
+         p.category_id,
+         pc.name AS category_name,
+         p.unit,
+         p.buy_price,
+         p.sell_price,
+         p.stock,
+         p.min_stock_alert,
+         p.is_active,
+         p.created_at,
+         p.updated_at
+       FROM products p
+       LEFT JOIN product_categories pc ON pc.id = p.category_id
+       ${whereSql}
+       ORDER BY ${orderBySql}`
+    )
+      .bind(...bindings)
+      .all<ProductJoinedRow>(),
+    readProductsSyncVersion(env.DB),
+  ]);
 
   const products = (res.results ?? []).map(serializeProduct);
-  return jsonResponse({ products, total: products.length }, 200);
+  const serverMaxUpdatedAt = computeMaxProductUpdatedAt(products);
+  return jsonResponse(
+    {
+      products,
+      total: products.length,
+      sync_version: syncVersion,
+      server_max_updated_at: serverMaxUpdatedAt,
+    },
+    200
+  );
 };
 
 interface NormalizedProductInput {
@@ -620,22 +711,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     await insertStmt.run();
   }
 
-  await bumpSyncVersion(env.DB, 'products');
-
-  let syncVersion: number | null = null;
-  try {
-    const verRow = await env.DB.prepare(
-      'SELECT version FROM sync_versions WHERE table_name = ? LIMIT 1'
-    )
-      .bind('products')
-      .first<{ version: number }>();
-    const parsed = Number(verRow?.version);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      syncVersion = parsed;
-    }
-  } catch {
-    // Fail open if sync_versions table is absent in legacy test mocks
-  }
+  const syncVersion = await readProductsSyncVersion(env.DB);
 
   const product = serializeProduct({
     id,

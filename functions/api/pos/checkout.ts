@@ -1008,6 +1008,15 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       })
     : null;
 
+  const updatedProducts = Array.from(qtyByProduct.entries()).map(([productId, neededQty]) => {
+    const prevStock = Number(productMap.get(productId)?.stock ?? 0);
+    return {
+      id: productId,
+      stock: prevStock - neededQty,
+      updated_at: nowIso,
+    };
+  });
+
   return jsonResponse(
     {
       success: true,
@@ -1027,6 +1036,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       change,
       payment_scheme: paymentScheme,
       shift_id: activeShiftId,
+      updated_products: updatedProducts,
       ...(serializedFlexibleCredit
         ? {
             flexible_credit: serializedFlexibleCredit,

@@ -8,43 +8,11 @@ import {
 } from '../../lib/dashboardMetrics';
 import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
-
-interface ProductJoinedRow {
-  id: string;
-  sku: string;
-  name: string;
-  category_id: string | null;
-  category_name: string | null;
-  unit: string;
-  buy_price: number;
-  sell_price: number;
-  stock: number;
-  min_stock_alert: number;
-  is_active: number;
-  created_at: string;
-  updated_at: string;
-}
-
-function serializeProduct(row: ProductJoinedRow) {
-  return {
-    id: row.id,
-    sku: row.sku,
-    name: row.name,
-    category_id: row.category_id ?? null,
-    category_name: row.category_name ?? null,
-    product_categories: row.category_id
-      ? { id: row.category_id, name: row.category_name ?? null }
-      : null,
-    unit: row.unit || 'pcs',
-    buy_price: Number(row.buy_price ?? 0),
-    sell_price: Number(row.sell_price ?? 0),
-    stock: Number(row.stock ?? 0),
-    min_stock_alert: Number(row.min_stock_alert ?? 5),
-    is_active: Number(row.is_active) === 1,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
+import {
+  readProductsSyncVersion,
+  serializeProduct,
+  type ProductJoinedRow,
+} from './index';
 
 async function fetchProductById(db: D1Database, id: string): Promise<ProductJoinedRow | null> {
   return db
@@ -227,9 +195,10 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     await updateStmt.run();
   }
 
-  await bumpSyncVersion(env.DB, 'products');
-
-  const updated = await fetchProductById(env.DB, id);
+  const [updated, syncVersion] = await Promise.all([
+    fetchProductById(env.DB, id),
+    readProductsSyncVersion(env.DB),
+  ]);
   const serialized = updated ? serializeProduct(updated) : null;
 
   await writeAuditLog(env.DB, {
@@ -244,7 +213,7 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     notes: `Perbarui produk: ${sku} - ${name}`,
   });
 
-  return jsonResponse({ product: serialized }, 200);
+  return jsonResponse({ product: serialized, sync_version: syncVersion }, 200);
 };
 
 export const onRequestPatch = onRequestPut;
@@ -291,7 +260,13 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       await deactivateStmt.run();
     }
 
-    await bumpSyncVersion(env.DB, 'products');
+    const [updated, syncVersion] = await Promise.all([
+      fetchProductById(env.DB, id),
+      readProductsSyncVersion(env.DB),
+    ]);
+    const serialized = updated
+      ? { ...serializeProduct(updated), is_active: false, updated_at: nowIso }
+      : { ...serializeProduct(existing), is_active: false, updated_at: nowIso };
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -301,11 +276,20 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       recordId: id,
       action: 'DEACTIVATE',
       oldData: serializeProduct(existing),
-      newData: { ...serializeProduct(existing), is_active: false },
+      newData: serialized,
       notes: `Nonaktifkan produk: ${existing.sku} - ${existing.name}`,
     });
 
-    return jsonResponse({ success: true, id, deactivated: true }, 200);
+    return jsonResponse(
+      {
+        success: true,
+        id,
+        deactivated: true,
+        product: serialized,
+        sync_version: syncVersion,
+      },
+      200
+    );
   }
 
   const fkRefs = await env.DB.prepare(
@@ -354,6 +338,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
 
   await bumpSyncVersion(env.DB, 'products');
+  const syncVersion = await readProductsSyncVersion(env.DB);
 
   await writeAuditLog(env.DB, {
     userId: data.user.id,
@@ -366,5 +351,5 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     notes: `Hapus produk: ${existing.sku} - ${existing.name}`,
   });
 
-  return jsonResponse({ success: true, id, deleted: true }, 200);
+  return jsonResponse({ success: true, id, deleted: true, sync_version: syncVersion }, 200);
 };

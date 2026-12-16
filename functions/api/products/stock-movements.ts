@@ -8,8 +8,12 @@ import {
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
-import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
+import {
+  readProductsSyncVersion,
+  serializeProduct,
+  type ProductJoinedRow,
+} from './index';
 
 interface StockMovementRow {
   id: string;
@@ -594,7 +598,44 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     await executeChunkedBatch(env.DB, statements);
     await safeRecalculateDashboardMetrics(env.DB);
-    await bumpSyncVersion(env.DB, 'products');
+
+    const fetchUpdatedProducts = async () => {
+      const updatedProducts: Array<ReturnType<typeof serializeProduct>> = [];
+      for (let i = 0; i < uniqueProductIds.length; i += CHUNK) {
+        const slice = uniqueProductIds.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(', ');
+        const prodRes = await env.DB.prepare(
+          `SELECT
+             p.id,
+             p.sku,
+             p.name,
+             p.category_id,
+             pc.name AS category_name,
+             p.unit,
+             p.buy_price,
+             p.sell_price,
+             p.stock,
+             p.min_stock_alert,
+             p.is_active,
+             p.created_at,
+             p.updated_at
+           FROM products p
+           LEFT JOIN product_categories pc ON pc.id = p.category_id
+           WHERE p.id IN (${placeholders})`
+        )
+          .bind(...slice)
+          .all<ProductJoinedRow>();
+        for (const row of prodRes.results ?? []) {
+          updatedProducts.push(serializeProduct(row));
+        }
+      }
+      return updatedProducts;
+    };
+
+    const [updatedProducts, syncVersion] = await Promise.all([
+      fetchUpdatedProducts(),
+      readProductsSyncVersion(env.DB),
+    ]);
 
     await writeAuditLog(env.DB, {
       userId: data.user.id,
@@ -621,6 +662,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         total_cost: totalCost,
         cash_flow_id: cashFlowId,
         movements: createdMovements,
+        products: updatedProducts,
+        sync_version: syncVersion,
       },
       201
     );
@@ -740,9 +783,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (dirtyStmt) {
     case2Statements.push(dirtyStmt);
   }
-  if (qtyIn > 0 || qtyOut > 0) {
-    case2Statements.push(bumpSyncVersionStmt(env.DB, 'products'));
-  }
 
   try {
     const batchResults = await env.DB.batch(case2Statements);
@@ -761,6 +801,33 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   await safeRecalculateDashboardMetrics(env.DB);
+
+  const [updatedRow, syncVersion] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+         p.id,
+         p.sku,
+         p.name,
+         p.category_id,
+         pc.name AS category_name,
+         p.unit,
+         p.buy_price,
+         p.sell_price,
+         p.stock,
+         p.min_stock_alert,
+         p.is_active,
+         p.created_at,
+         p.updated_at
+       FROM products p
+       LEFT JOIN product_categories pc ON pc.id = p.category_id
+       WHERE p.id = ?
+       LIMIT 1`
+    )
+      .bind(productId)
+      .first<ProductJoinedRow>(),
+    readProductsSyncVersion(env.DB),
+  ]);
+  const serializedProduct = updatedRow ? serializeProduct(updatedRow) : null;
 
   const newStock = currentStock + qtyIn - qtyOut;
 
@@ -795,6 +862,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       },
       previous_stock: currentStock,
       new_stock: newStock,
+      product: serializedProduct,
+      sync_version: syncVersion,
     },
     201
   );
