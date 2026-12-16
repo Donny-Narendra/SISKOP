@@ -1,33 +1,327 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
-import { Produk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
+import {
+  Produk,
+  RiwayatStok,
+  getRiwayatStok,
+  ProductCategory,
+  getProductCategories,
+} from '../../services/koperasiService';
 import {
   bulkSetAllProductStock,
+  createProduct,
+  createStockMovement,
   deleteAllProductsInventory,
-  fetchAllProductsPaged,
-  fetchProductsPage,
+  deleteProduct,
   ImportProgress,
+  loadSyncedProductsCatalog,
   resetAllProductStockToZero,
+  updateProduct,
+  type CreateStockMovementPayload,
+  type StockMovementResult,
 } from '../../services/productService';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { exportProductTemplate, parseProductUpload, batchUpsertProducts, ProductParseResult } from '../../services/productExcelService';
 import { exportMarkedImportAnalysisExcel } from '../../utils/markedExcelAnalysisExporter';
-import { invalidateMasterCache } from '../../utils/masterSyncCache';
+import {
+  invalidateMasterCache,
+  type SyncMetadata,
+  type SyncedMasterLoadResult,
+} from '../../utils/masterSyncCache';
 import { useFeedback } from '../../context/FeedbackContext';
 
-export default function ManajemenProduk() {
+export type ProductSortField = 'name' | 'sku' | 'buy_price' | 'sell_price' | 'stock' | '';
+export type ProductStockStatusFilter = 'all' | 'low' | 'out';
+export type StockAdjustMode = 'adjustment' | 'opname' | 'restock';
+
+export interface ProductKpiSummary {
+  totalCatalogCount: number;
+  lowStockCount: number;
+  outOfStockCount: number;
+  missingBuyPriceCount: number;
+}
+
+export interface ProductFilterSortCriteria {
+  searchQuery: string;
+  categoryId: string;
+  stockStatus: ProductStockStatusFilter;
+  missingBuyPriceOnly: boolean;
+  sortField: ProductSortField;
+  sortDirection: 'asc' | 'desc';
+}
+
+export interface ManajemenProdukProps {
+  initialProducts?: Produk[];
+  initialCategories?: ProductCategory[];
+  initialSyncMeta?: SyncMetadata | null;
+  initialLoading?: boolean;
+  initialSearchQuery?: string;
+  initialStockStatusFilter?: ProductStockStatusFilter;
+  initialMissingBuyPriceOnly?: boolean;
+  initialSortField?: ProductSortField;
+  initialSortDirection?: 'asc' | 'desc';
+  initialPage?: number;
+  initialItemsPerPage?: number;
+  initialAdjustProduct?: Produk | null;
+}
+
+export function computeProductKpis(products: ReadonlyArray<Produk>): ProductKpiSummary {
+  let lowStockCount = 0;
+  let outOfStockCount = 0;
+  let missingBuyPriceCount = 0;
+
+  for (const p of products) {
+    const stock = Number(p.stock ?? 0);
+    const minAlert = Number(p.min_stock_alert ?? 0);
+    if (stock <= minAlert) {
+      lowStockCount += 1;
+    }
+    if (stock <= 0) {
+      outOfStockCount += 1;
+    }
+    if (p.is_active && Number(p.buy_price || 0) <= 0) {
+      missingBuyPriceCount += 1;
+    }
+  }
+
+  return {
+    totalCatalogCount: products.length,
+    lowStockCount,
+    outOfStockCount,
+    missingBuyPriceCount,
+  };
+}
+
+export function filterAndSortProducts(
+  products: ReadonlyArray<Produk>,
+  criteria: ProductFilterSortCriteria
+): Produk[] {
+  const q = criteria.searchQuery.trim().toLowerCase();
+  const catId = criteria.categoryId.trim();
+
+  const filtered = products.filter((p) => {
+    if (catId && catId !== 'all' && (p.category_id || '') !== catId) {
+      return false;
+    }
+
+    if (criteria.stockStatus === 'low' && Number(p.stock ?? 0) > Number(p.min_stock_alert ?? 0)) {
+      return false;
+    }
+    if (criteria.stockStatus === 'out' && Number(p.stock ?? 0) > 0) {
+      return false;
+    }
+
+    if (criteria.missingBuyPriceOnly && (!p.is_active || Number(p.buy_price || 0) > 0)) {
+      return false;
+    }
+
+    if (q) {
+      const skuMatch = String(p.sku || '').toLowerCase().includes(q);
+      const nameMatch = String(p.name || '').toLowerCase().includes(q);
+      const catMatch = String(p.category_name || '').toLowerCase().includes(q);
+      if (!skuMatch && !nameMatch && !catMatch) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  if (!criteria.sortField) {
+    return filtered;
+  }
+
+  const dir = criteria.sortDirection === 'desc' ? -1 : 1;
+  const field = criteria.sortField;
+
+  return [...filtered].sort((a, b) => {
+    if (field === 'name' || field === 'sku') {
+      const aVal = String(a[field] || '');
+      const bVal = String(b[field] || '');
+      return aVal.localeCompare(bVal, 'id', { sensitivity: 'base' }) * dir;
+    }
+    const aNum = Number(a[field] ?? 0);
+    const bNum = Number(b[field] ?? 0);
+    return (aNum - bNum) * dir;
+  });
+}
+
+export function paginateProducts(
+  products: ReadonlyArray<Produk>,
+  currentPage: number,
+  itemsPerPage: number
+): {
+  paginatedProducts: Produk[];
+  totalProducts: number;
+  totalPages: number;
+  safePage: number;
+} {
+  const safeLimit = Math.max(1, Math.floor(itemsPerPage || 10));
+  const totalProducts = products.length;
+  const totalPages = Math.ceil(totalProducts / safeLimit);
+  const safePage = totalPages === 0 ? 1 : Math.min(Math.max(1, currentPage), totalPages);
+  const start = (safePage - 1) * safeLimit;
+  return {
+    paginatedProducts: products.slice(start, start + safeLimit),
+    totalProducts,
+    totalPages,
+    safePage,
+  };
+}
+
+export function applyProductCreateInPlace(
+  products: ReadonlyArray<Produk>,
+  created: Produk
+): Produk[] {
+  return [created, ...products.filter((p) => p.id !== created.id)];
+}
+
+export function applyProductUpdateInPlace(
+  products: ReadonlyArray<Produk>,
+  updated: Produk
+): Produk[] {
+  return products.map((p) => (p.id === updated.id ? updated : p));
+}
+
+export function applyProductDeleteInPlace(
+  products: ReadonlyArray<Produk>,
+  deletedId: string,
+  result?: { deactivated?: boolean; product?: Produk }
+): Produk[] {
+  if (result?.deactivated && result.product) {
+    const updated = result.product;
+    return products.map((p) => (p.id === deletedId ? updated : p));
+  }
+  return products.filter((p) => p.id !== deletedId);
+}
+
+export function applyStockMovementInPlace(
+  products: ReadonlyArray<Produk>,
+  productId: string,
+  result: StockMovementResult
+): Produk[] {
+  const updatedRow =
+    result.product ??
+    result.products?.find((item) => item.id === productId) ??
+    result.products?.[0] ??
+    null;
+  if (!updatedRow) {
+    return [...products];
+  }
+  return products.map((p) => (p.id === productId ? updatedRow : p));
+}
+
+export function buildStockMovementPayload(params: {
+  productId: string;
+  mode: StockAdjustMode;
+  qtyDelta: number;
+  actualStock: number;
+  restockQty: number;
+  restockUnitCost: number;
+  supplierInvoiceNumber?: string;
+  notes?: string;
+}): CreateStockMovementPayload {
+  const trimmedNotes = params.notes?.trim() || undefined;
+  if (params.mode === 'opname') {
+    return {
+      movement_type: 'opname',
+      product_id: params.productId,
+      actual_stock: Math.max(0, Math.round(params.actualStock)),
+      ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+    };
+  }
+  if (params.mode === 'restock') {
+    const trimmedInvoice = params.supplierInvoiceNumber?.trim() || undefined;
+    return {
+      movement_type: 'restock',
+      product_id: params.productId,
+      qty: Math.max(1, Math.round(params.restockQty)),
+      unit_cost: Math.max(0, Math.round(params.restockUnitCost)),
+      ...(trimmedInvoice ? { supplier_invoice_number: trimmedInvoice } : {}),
+      ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+    };
+  }
+  return {
+    movement_type: 'adjustment',
+    product_id: params.productId,
+    qty_delta: Math.round(params.qtyDelta),
+    ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+  };
+}
+
+export function formatSyncDeltaToast(
+  res: SyncedMasterLoadResult<Produk[]>,
+  isFullRefresh?: boolean
+): { message: string; type: 'success' | 'info' } {
+  if (isFullRefresh) {
+    return {
+      message: `Katalog dimuat ulang penuh (${res.data.length.toLocaleString('id-ID')} produk).`,
+      type: 'success',
+    };
+  }
+  if ((res.deltaCount ?? 0) > 0) {
+    return {
+      message: `${res.deltaCount} produk diperbarui`,
+      type: 'success',
+    };
+  }
+  if (res.syncMode === 'full') {
+    return {
+      message: `Katalog disinkronkan penuh (${res.data.length.toLocaleString('id-ID')} produk).`,
+      type: 'success',
+    };
+  }
+  return {
+    message: 'Data produk sudah terbaru',
+    type: 'info',
+  };
+}
+
+export default function ManajemenProduk({
+  initialProducts,
+  initialCategories,
+  initialSyncMeta = null,
+  initialLoading,
+  initialSearchQuery = '',
+  initialStockStatusFilter = 'all',
+  initialMissingBuyPriceOnly = false,
+  initialSortField = '',
+  initialSortDirection = 'asc',
+  initialPage = 1,
+  initialItemsPerPage = 10,
+  initialAdjustProduct = null,
+}: ManajemenProdukProps = {}) {
   const { showToast, showConfirm } = useFeedback();
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
   const [searchParams, setSearchParams] = useSearchParams();
   const activeCategoryFilter = (searchParams.get('category_id') || '').trim();
   const activeCategoryNameParam = (searchParams.get('category_name') || '').trim();
-  const [products, setProducts] = useState<Produk[]>([]);
-  const [categories, setCategories] = useState<ProductCategory[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [allProducts, setAllProducts] = useState<Produk[]>(initialProducts ?? []);
+  const [categories, setCategories] = useState<ProductCategory[]>(initialCategories ?? []);
+  const [syncMeta, setSyncMeta] = useState<SyncMetadata | null>(initialSyncMeta ?? null);
+  const [loading, setLoading] = useState(initialLoading ?? initialProducts === undefined);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Produk | null>(null);
+
+  // Stock Adjust / Opname / Restock modal states
+  const [adjustProduct, setAdjustProduct] = useState<Produk | null>(initialAdjustProduct ?? null);
+  const [adjustMode, setAdjustMode] = useState<StockAdjustMode>('adjustment');
+  const [adjustQtyDelta, setAdjustQtyDelta] = useState<string>('0');
+  const [adjustActualStock, setAdjustActualStock] = useState<string>(
+    initialAdjustProduct ? String(initialAdjustProduct.stock) : '0'
+  );
+  const [adjustRestockQty, setAdjustRestockQty] = useState<string>('1');
+  const [adjustUnitCost, setAdjustUnitCost] = useState<string>(
+    initialAdjustProduct ? String(initialAdjustProduct.buy_price || 0) : '0'
+  );
+  const [adjustSupplierInvoice, setAdjustSupplierInvoice] = useState<string>('');
+  const [adjustNotes, setAdjustNotes] = useState<string>('');
+  const [isSubmittingAdjust, setIsSubmittingAdjust] = useState(false);
 
   // Riwayat Stok state
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
@@ -64,27 +358,16 @@ export default function ManajemenProduk() {
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [isResettingInventory, setIsResettingInventory] = useState(false);
 
-  // Sorting & Server-Side Pagination states
-  type SortField = 'name' | 'buy_price' | 'sell_price' | 'stock' | '';
-  const [sortField, setSortField] = useState<SortField>('');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(10);
-  const [totalProducts, setTotalProducts] = useState(0);
-  const [lowStockCount, setLowStockCount] = useState(0);
-  const [missingBuyPriceOnly, setMissingBuyPriceOnly] = useState(false);
-  const [missingBuyPriceCount, setMissingBuyPriceCount] = useState(0);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedSearchQuery(searchQuery);
-      setCurrentPage(1);
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
+  // Client-side Filtering, Sorting & Pagination states (0 D1 reads)
+  const [sortField, setSortField] = useState<ProductSortField>(initialSortField);
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(initialSortDirection);
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
+  const [stockStatusFilter, setStockStatusFilter] = useState<ProductStockStatusFilter>(
+    initialStockStatusFilter
+  );
+  const [missingBuyPriceOnly, setMissingBuyPriceOnly] = useState(initialMissingBuyPriceOnly);
+  const [currentPage, setCurrentPage] = useState(initialPage);
+  const [itemsPerPage, setItemsPerPage] = useState(initialItemsPerPage);
 
   const activeCategoryLabel = useMemo(() => {
     if (!activeCategoryFilter) return '';
@@ -92,17 +375,42 @@ export default function ManajemenProduk() {
     return matched?.name || activeCategoryNameParam || activeCategoryFilter;
   }, [activeCategoryFilter, activeCategoryNameParam, categories]);
 
+  const setCategoryFilterParam = useCallback(
+    (nextCategoryId: string) => {
+      const next = new URLSearchParams(searchParams);
+      if (nextCategoryId) {
+        next.set('category_id', nextCategoryId);
+        const matched = categories.find((c) => c.id === nextCategoryId);
+        if (matched?.name) {
+          next.set('category_name', matched.name);
+        } else {
+          next.delete('category_name');
+        }
+      } else {
+        next.delete('category_id');
+        next.delete('category_name');
+      }
+      setSearchParams(next, { replace: true });
+      setCurrentPage(1);
+    },
+    [categories, searchParams, setSearchParams]
+  );
+
   const clearCategoryFilter = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete('category_id');
-    next.delete('category_name');
-    setSearchParams(next, { replace: true });
-    setCurrentPage(1);
+    setCategoryFilterParam('');
   };
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [sortField, sortDirection, activeCategoryFilter]);
+  }, [
+    searchQuery,
+    sortField,
+    sortDirection,
+    activeCategoryFilter,
+    stockStatusFilter,
+    missingBuyPriceOnly,
+    itemsPerPage,
+  ]);
 
   useEffect(() => {
     getProductCategories()
@@ -110,32 +418,176 @@ export default function ManajemenProduk() {
       .catch((error) => console.error('Failed to fetch product categories', error));
   }, []);
 
-  const fetchProducts = useCallback(async () => {
-    try {
-      setLoading(true);
-      const res = await fetchProductsPage({
-        page: currentPage,
-        limit: itemsPerPage,
-        search: debouncedSearchQuery,
-        categoryId: activeCategoryFilter || undefined,
-        sortField,
-        sortDirection,
-        missingBuyPrice: missingBuyPriceOnly,
-      });
-      setProducts(res.products);
-      setTotalProducts(res.total);
-      setLowStockCount(res.lowStockCount);
-      setMissingBuyPriceCount(res.missingBuyPriceCount);
-    } catch (error) {
-      console.error('Failed to fetch products', error);
-    } finally {
-      setLoading(false);
-    }
-  }, [currentPage, itemsPerPage, debouncedSearchQuery, activeCategoryFilter, sortField, sortDirection, missingBuyPriceOnly]);
+  const loadCatalog = useCallback(
+    async (options?: {
+      forceDeltaCheck?: boolean;
+      forceFullRefresh?: boolean;
+      showFeedback?: boolean;
+    }) => {
+      const isManualSync = Boolean(options?.forceDeltaCheck || options?.forceFullRefresh);
+      try {
+        if (isManualSync) {
+          setIsSyncing(true);
+        } else {
+          setLoading(true);
+        }
+
+        const res = await loadSyncedProductsCatalog({
+          forceDeltaCheck: options?.forceDeltaCheck,
+          forceFullRefresh: options?.forceFullRefresh,
+          onSyncMeta: (meta) => setSyncMeta(meta),
+        });
+
+        setAllProducts(res.data);
+        setSyncMeta({
+          version: res.version,
+          source: res.source,
+          syncedAt: res.syncedAt,
+          lastSyncedAt: res.lastSyncedAt,
+          syncMode: res.syncMode,
+          deltaCount: res.deltaCount,
+        });
+
+        if (options?.showFeedback) {
+          const toast = formatSyncDeltaToast(res, options?.forceFullRefresh);
+          showToastRef.current(toast.message, toast.type);
+        }
+        return res;
+      } catch (error: any) {
+        console.error('Failed to load products catalog', error);
+        showToastRef.current(error?.message || 'Gagal memuat katalog produk', 'error');
+        return null;
+      } finally {
+        if (isManualSync) {
+          setIsSyncing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    void fetchProducts();
-  }, [fetchProducts]);
+    void loadCatalog();
+  }, [loadCatalog]);
+
+  const kpis = useMemo(() => computeProductKpis(allProducts), [allProducts]);
+
+  const filteredAndSortedProducts = useMemo(
+    () =>
+      filterAndSortProducts(allProducts, {
+        searchQuery,
+        categoryId: activeCategoryFilter,
+        stockStatus: stockStatusFilter,
+        missingBuyPriceOnly,
+        sortField,
+        sortDirection,
+      }),
+    [
+      allProducts,
+      searchQuery,
+      activeCategoryFilter,
+      stockStatusFilter,
+      missingBuyPriceOnly,
+      sortField,
+      sortDirection,
+    ]
+  );
+
+  const { paginatedProducts, totalProducts, totalPages, safePage } = useMemo(
+    () => paginateProducts(filteredAndSortedProducts, currentPage, itemsPerPage),
+    [filteredAndSortedProducts, currentPage, itemsPerPage]
+  );
+
+  const openAdjustModal = (product: Produk) => {
+    setAdjustProduct(product);
+    setAdjustMode('adjustment');
+    setAdjustQtyDelta('0');
+    setAdjustActualStock(String(product.stock));
+    setAdjustRestockQty('1');
+    setAdjustUnitCost(String(product.buy_price || 0));
+    setAdjustSupplierInvoice('');
+    setAdjustNotes('');
+  };
+
+  const closeAdjustModal = () => {
+    if (isSubmittingAdjust) return;
+    setAdjustProduct(null);
+  };
+
+  const handleAdjustSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustProduct || isSubmittingAdjust) return;
+
+    const currentStock = Number(adjustProduct.stock ?? 0);
+    const parsedDelta = Math.round(Number(adjustQtyDelta || 0));
+    const parsedActual = Math.round(Number(adjustActualStock || 0));
+    const parsedRestockQty = Math.round(Number(adjustRestockQty || 0));
+    const parsedUnitCost = Math.round(Number(adjustUnitCost || 0));
+
+    if (adjustMode === 'adjustment') {
+      if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
+        showToast('Selisih penyesuaian stok tidak boleh nol.', 'error');
+        return;
+      }
+      if (currentStock + parsedDelta < 0) {
+        showToast(
+          `Stok tidak mencukupi. Stok saat ini ${currentStock}, tidak bisa dikurangi ${Math.abs(parsedDelta)}.`,
+          'error'
+        );
+        return;
+      }
+    } else if (adjustMode === 'opname') {
+      if (!Number.isFinite(parsedActual) || parsedActual < 0) {
+        showToast('Stok fisik opname tidak boleh bernilai negatif.', 'error');
+        return;
+      }
+    } else if (adjustMode === 'restock') {
+      if (!Number.isFinite(parsedRestockQty) || parsedRestockQty <= 0) {
+        showToast('Jumlah restock harus lebih besar dari 0.', 'error');
+        return;
+      }
+      if (!Number.isFinite(parsedUnitCost) || parsedUnitCost < 0) {
+        showToast('Harga modal per unit tidak boleh bernilai negatif.', 'error');
+        return;
+      }
+    }
+
+    setIsSubmittingAdjust(true);
+    try {
+      const payload = buildStockMovementPayload({
+        productId: adjustProduct.id,
+        mode: adjustMode,
+        qtyDelta: parsedDelta,
+        actualStock: parsedActual,
+        restockQty: parsedRestockQty,
+        restockUnitCost: parsedUnitCost,
+        supplierInvoiceNumber: adjustSupplierInvoice,
+        notes: adjustNotes,
+      });
+      const res = await createStockMovement(payload);
+      setAllProducts((prev) => applyStockMovementInPlace(prev, adjustProduct.id, res));
+      if (res.syncVersion) {
+        setSyncMeta((prev) => (prev ? { ...prev, version: res.syncVersion! } : prev));
+      }
+      const nextStockLabel =
+        res.new_stock ??
+        res.product?.stock ??
+        res.products?.[0]?.stock ??
+        adjustProduct.stock;
+      showToast(
+        `Stok ${adjustProduct.name} diperbarui (${currentStock} → ${nextStockLabel} ${adjustProduct.unit || 'pcs'}).`,
+        'success'
+      );
+      setAdjustProduct(null);
+    } catch (error: any) {
+      console.error('Error adjusting product stock', error);
+      showToast(error?.message || 'Gagal memperbarui stok produk', 'error');
+    } finally {
+      setIsSubmittingAdjust(false);
+    }
+  };
 
   const openAddModal = () => {
     setEditingProduct(null);
@@ -243,18 +695,25 @@ export default function ManajemenProduk() {
         stock,
         min_stock_alert: minStockAlert,
         unit,
-        is_active: true
+        is_active: editingProduct ? editingProduct.is_active : true,
       };
 
       if (editingProduct) {
-        await updateProduk(editingProduct.id, productData);
+        const res = await updateProduct(editingProduct.id, productData);
+        setAllProducts((prev) => applyProductUpdateInPlace(prev, res.product));
+        if (res.syncVersion) {
+          setSyncMeta((prev) => (prev ? { ...prev, version: res.syncVersion! } : prev));
+        }
         showToast('Produk berhasil diperbarui', 'success');
       } else {
-        await addProduk(productData);
+        const res = await createProduct(productData);
+        setAllProducts((prev) => applyProductCreateInPlace(prev, res.product));
+        if (res.syncVersion) {
+          setSyncMeta((prev) => (prev ? { ...prev, version: res.syncVersion! } : prev));
+        }
         showToast('Produk baru berhasil ditambahkan', 'success');
       }
       setIsModalOpen(false);
-      fetchProducts();
     } catch (error: any) {
       console.error('Error saving product', error);
       showToast(error.message || 'Gagal menyimpan produk', 'error');
@@ -340,7 +799,7 @@ export default function ManajemenProduk() {
       await invalidateMasterCache('products');
       setIsTemplateModalOpen(false);
       resetImportModalState();
-      await fetchProducts();
+      await loadCatalog({ forceFullRefresh: true });
       showToast(
         `Berhasil memproses ${result.totalCount.toLocaleString('id-ID')} produk dalam ${result.totalBatches} batch (SKU lama diperbarui & SKU baru ditambahkan).`,
         'success'
@@ -362,9 +821,15 @@ export default function ManajemenProduk() {
     });
     if (confirmed) {
       try {
-        await deleteProduk(id);
-        showToast('Produk berhasil dihapus', 'success');
-        fetchProducts();
+        const res = await deleteProduct(id);
+        setAllProducts((prev) => applyProductDeleteInPlace(prev, id, res));
+        if (res.syncVersion) {
+          setSyncMeta((prev) => (prev ? { ...prev, version: res.syncVersion! } : prev));
+        }
+        showToast(
+          res.deactivated ? 'Produk dinonaktifkan karena memiliki riwayat transaksi' : 'Produk berhasil dihapus',
+          'success'
+        );
       } catch (error: any) {
         console.error('Error deleting product', error);
         showToast(error.message || 'Gagal menghapus produk', 'error');
@@ -372,20 +837,28 @@ export default function ManajemenProduk() {
     }
   };
 
-  const handleExportExcel = async () => {
+  const handleExportExcel = () => {
+    const exportList = filteredAndSortedProducts.length > 0 ? filteredAndSortedProducts : allProducts;
+    if (exportList.length === 0) {
+      showToast('Belum ada data produk untuk diekspor', 'warning');
+      return;
+    }
     try {
-      const allProducts = await fetchAllProductsPaged();
-      exportToExcel(allProducts, 'Data_Produk');
+      exportToExcel(exportList, 'Data_Produk');
     } catch (error: any) {
       showToast(error?.message || 'Gagal mengekspor data produk', 'error');
     }
   };
 
-  const handleExportPDF = async () => {
+  const handleExportPDF = () => {
+    const exportList = filteredAndSortedProducts.length > 0 ? filteredAndSortedProducts : allProducts;
+    if (exportList.length === 0) {
+      showToast('Belum ada data produk untuk diekspor', 'warning');
+      return;
+    }
     try {
-      const allProducts = await fetchAllProductsPaged();
       const headers = ['SKU/Barcode', 'Nama Produk', 'Harga Beli', 'Harga Jual', 'Stok', 'Min. Stok', 'Satuan'];
-      const data = allProducts.map(p => [
+      const data = exportList.map(p => [
         p.sku,
         p.name,
         `Rp ${p.buy_price?.toLocaleString('id-ID') || 0}`,
@@ -419,7 +892,7 @@ export default function ManajemenProduk() {
     try {
       await bulkSetAllProductStock(100);
       showToast('Stok seluruh produk berhasil diperbarui menjadi 100.', 'success');
-      await fetchProducts();
+      await loadCatalog({ forceFullRefresh: true });
     } catch (error: any) {
       console.error('Error setting bulk product stock', error);
       showToast(error?.message || 'Gagal memperbarui stok produk secara massal', 'error');
@@ -445,7 +918,7 @@ export default function ManajemenProduk() {
       }
       setIsResetModalOpen(false);
       setResetConfirmText('');
-      await fetchProducts();
+      await loadCatalog({ forceFullRefresh: true });
     } catch (error: any) {
       console.error('Error resetting inventory', error);
       showToast(error?.message || 'Gagal mereset barang inventory', 'error');
@@ -454,7 +927,7 @@ export default function ManajemenProduk() {
     }
   };
 
-  const handleSort = (field: SortField) => {
+  const handleSort = (field: Exclude<ProductSortField, ''>) => {
     if (sortField === field) {
       setSortDirection(sortDirection === 'asc' ? 'desc' : 'asc');
     } else {
@@ -463,19 +936,68 @@ export default function ManajemenProduk() {
     }
   };
 
-  const totalPages = Math.ceil(totalProducts / itemsPerPage);
-  const paginatedProducts = products;
-
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin="INDEXEDDB_CACHE">
       <div className="flex flex-col gap-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-display-sm font-display-sm text-primary">Katalog Produk</h1>
-            <p className="text-body-lg text-on-surface-variant mt-2">Kelola master data produk dan inventory</p>
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div>
+              <h1 className="text-display-sm font-display-sm text-primary">Katalog Produk</h1>
+              <p className="text-body-lg text-on-surface-variant mt-1">Kelola master data produk dan inventory</p>
+            </div>
+            {syncMeta && (
+              <span
+                data-origin-ignore="true"
+                data-testid="products-sync-badge"
+                title={`Terakhir sinkron: ${syncMeta.syncedAt}${syncMeta.lastSyncedAt ? ` (cursor: ${syncMeta.lastSyncedAt})` : ''}`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${
+                  syncMeta.source === 'cache'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-sky-50 text-sky-700 border-sky-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    syncMeta.source === 'cache' ? 'bg-emerald-500' : 'bg-sky-500'
+                  }`}
+                />
+                {syncMeta.source === 'cache'
+                  ? `Cache Lokal (v${syncMeta.version})`
+                  : `Tersinkron (v${syncMeta.version})`}
+              </span>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1.5" data-origin-ignore="true">
+              <button
+                type="button"
+                data-testid="sync-products-button"
+                onClick={(e) => {
+                  if (e.shiftKey) {
+                    void loadCatalog({ forceFullRefresh: true, showFeedback: true });
+                  } else {
+                    void loadCatalog({ forceDeltaCheck: true, showFeedback: true });
+                  }
+                }}
+                disabled={loading || isSyncing}
+                title="Klik untuk sinkron delta terbaru • Shift+Klik untuk muat ulang penuh"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-outline bg-surface-container-lowest hover:bg-surface-container-low text-primary font-label-lg shadow-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <RefreshCw className={`w-4 h-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{isSyncing ? 'Menyinkronkan...' : 'Sinkronkan'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="force-full-sync-products-button"
+                onClick={() => void loadCatalog({ forceFullRefresh: true, showFeedback: true })}
+                disabled={loading || isSyncing}
+                title="Muat Ulang Penuh dari server (abaikan cache lokal)"
+                className="inline-flex items-center justify-center px-3 py-2 rounded-lg border border-outline-variant bg-surface hover:bg-surface-container-low text-on-surface-variant text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                Muat Ulang Penuh
+              </button>
+            </div>
             <button
               type="button"
               onClick={openTemplateImportModal}
@@ -500,7 +1022,7 @@ export default function ManajemenProduk() {
                 setResetConfirmText('');
                 setIsResetModalOpen(true);
               }}
-              disabled={loading || products.length === 0}
+              disabled={loading || allProducts.length === 0}
               className="flex items-center gap-2 bg-error/10 border border-error/30 text-error px-4 py-2 rounded-lg font-label-lg shadow-sm hover:bg-error/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <span className="material-symbols-outlined text-[20px]">restart_alt</span>
@@ -531,12 +1053,60 @@ export default function ManajemenProduk() {
           </div>
         </div>
 
-        {lowStockCount > 0 && !loading && (
+        {/* KPI Summary Strip (Virtual Computed) */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Total Produk Katalog</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
+              data-testid="kpi-total-catalog"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.totalCatalogCount.toLocaleString('id-ID')}
+            </DataOriginValue>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Stok Kritis</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
+              data-testid="kpi-low-stock"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.lowStockCount.toLocaleString('id-ID')}
+            </DataOriginValue>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Stok Habis</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
+              data-testid="kpi-out-of-stock"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.outOfStockCount.toLocaleString('id-ID')}
+            </DataOriginValue>
+          </div>
+          <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
+            <span className="text-label-sm font-semibold text-on-surface-variant">Perlu Cek Modal</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
+              data-testid="kpi-missing-buy-price"
+              className="text-2xl font-bold mt-1 tabular-nums"
+            >
+              {kpis.missingBuyPriceCount.toLocaleString('id-ID')}
+            </DataOriginValue>
+          </div>
+        </div>
+
+        {kpis.lowStockCount > 0 && !loading && (
           <div className="bg-error/10 border border-error/20 rounded-xl p-4 flex items-center gap-3 text-error">
             <span className="material-symbols-outlined">warning</span>
             <div className="flex-1">
               <p className="font-medium text-body-lg">
-                {lowStockCount} produk perlu restock!
+                {kpis.lowStockCount} produk perlu restock!
               </p>
               <p className="text-body-md text-error/80">
                 Stok berada di bawah atau sama dengan batas minimum. Buka Manajemen Pembelian untuk restock.
@@ -550,14 +1120,63 @@ export default function ManajemenProduk() {
             <span className="material-symbols-outlined text-on-surface-variant">search</span>
             <input
               type="text"
-              placeholder="Cari nama produk atau SKU..."
+              placeholder="Cari nama produk, SKU, atau kategori..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
               className="bg-transparent border-none outline-none flex-1 text-body-md text-on-surface"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter kategori produk"
+              data-testid="category-filter-select"
+              value={activeCategoryFilter}
+              onChange={(e) => setCategoryFilterParam(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-surface border border-outline-variant text-label-md font-medium text-on-surface outline-none cursor-pointer"
+            >
+              <option value="">Semua Kategori</option>
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+
+            <div
+              className="inline-flex rounded-xl border border-outline-variant bg-surface overflow-hidden"
+              role="group"
+              aria-label="Filter status stok"
+            >
+              {(
+                [
+                  { id: 'all', label: 'Semua' },
+                  { id: 'low', label: 'Stok Kritis' },
+                  { id: 'out', label: 'Stok Habis' },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  data-testid={`stock-status-pill-${option.id}`}
+                  onClick={() => {
+                    setStockStatusFilter(option.id);
+                    setCurrentPage(1);
+                  }}
+                  className={`px-3 py-2 text-label-md font-semibold transition-colors cursor-pointer ${
+                    stockStatusFilter === option.id
+                      ? 'bg-primary text-on-primary'
+                      : 'text-on-surface-variant hover:bg-surface-container-low'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+
             {activeCategoryFilter && (
               <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-label-md font-semibold">
                 <span>Kategori: {activeCategoryLabel}</span>
@@ -573,7 +1192,7 @@ export default function ManajemenProduk() {
               </div>
             )}
 
-            {(missingBuyPriceCount > 0 || missingBuyPriceOnly) && (
+            {(kpis.missingBuyPriceCount > 0 || missingBuyPriceOnly) && (
             <button
               type="button"
               onClick={() => {
@@ -588,7 +1207,7 @@ export default function ManajemenProduk() {
               title="Filter produk dengan Harga Beli = Rp 0 (input cepat kasir)"
             >
               <span className="material-symbols-outlined text-[18px]">price_check</span>
-              Perlu Cek Modal ({missingBuyPriceCount.toLocaleString('id-ID')})
+              Perlu Cek Modal ({kpis.missingBuyPriceCount.toLocaleString('id-ID')})
             </button>
             )}
           </div>
@@ -599,7 +1218,19 @@ export default function ManajemenProduk() {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-surface-container-lowest border-b border-outline-variant text-label-md text-on-surface-variant">
-                  <th className="p-4 font-label-md">SKU/Barcode</th>
+                  <th
+                    className="p-4 font-label-md cursor-pointer hover:bg-surface-container-low transition-colors select-none"
+                    onClick={() => handleSort('sku')}
+                  >
+                    <div className="flex items-center gap-1">
+                      SKU/Barcode
+                      {sortField === 'sku' && (
+                        <span className="material-symbols-outlined text-[16px]">
+                          {sortDirection === 'asc' ? 'arrow_upward' : 'arrow_downward'}
+                        </span>
+                      )}
+                    </div>
+                  </th>
                   <th
                     className="p-4 font-label-md cursor-pointer hover:bg-surface-container-low transition-colors select-none"
                     onClick={() => handleSort('name')}
@@ -661,19 +1292,36 @@ export default function ManajemenProduk() {
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-on-surface-variant">Memuat data produk...</td>
                   </tr>
-                ) : products.length === 0 ? (
+                ) : allProducts.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-on-surface-variant">Belum ada produk yang terdaftar.</td>
                   </tr>
                 ) : paginatedProducts.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-8 text-center text-on-surface-variant">Produk tidak ditemukan untuk pencarian "{searchQuery}".</td>
+                    <td colSpan={7} className="p-8 text-center text-on-surface-variant">
+                      {searchQuery
+                        ? `Produk tidak ditemukan untuk pencarian "${searchQuery}".`
+                        : 'Tidak ada produk yang sesuai dengan filter saat ini.'}
+                    </td>
                   </tr>
                 ) : (
                   paginatedProducts.map((p) => (
-                    <tr key={p.id} className="border-b border-outline-variant/50 hover:bg-surface-container-lowest/50 transition-colors">
+                    <DataOriginScope
+                      as="tr"
+                      key={p.id}
+                      source={p}
+                      fallback="INDEXEDDB_CACHE"
+                      className="border-b border-outline-variant/50 hover:bg-surface-container-lowest/50 transition-colors"
+                    >
                       <td className="p-4 text-body-md text-on-surface font-mono text-sm">{p.sku}</td>
-                      <td className="p-4 text-title-sm font-medium text-on-surface">{p.name}</td>
+                      <td className="p-4 text-title-sm font-medium text-on-surface">
+                        <div>{p.name}</div>
+                        {p.category_name && (
+                          <span className="block text-xs font-normal text-on-surface-variant mt-0.5">
+                            {p.category_name}
+                          </span>
+                        )}
+                      </td>
                       <td className="p-4 text-body-md text-on-surface text-right">
                         <div className="inline-flex flex-col items-end gap-0.5">
                           <span>Rp {p.buy_price?.toLocaleString('id-ID') || 0}</span>
@@ -704,8 +1352,18 @@ export default function ManajemenProduk() {
                       <td className="p-4 text-body-md text-on-surface-variant text-right">
                         {p.min_stock_alert}
                       </td>
-                      <td className="p-4 flex items-center justify-center gap-2">
+                      <td className="p-4 flex items-center justify-center gap-1.5">
                         <button
+                          type="button"
+                          onClick={() => openAdjustModal(p)}
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-emerald-700 hover:bg-emerald-50 transition-colors"
+                          title="Penyesuaian Stok"
+                          aria-label={`Penyesuaian Stok ${p.name}`}
+                        >
+                          <span className="material-symbols-outlined text-[18px]">tune</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => openHistoryModal(p)}
                           className="w-8 h-8 rounded-full flex items-center justify-center text-tertiary hover:bg-tertiary/10 transition-colors"
                           title="Kartu Stok (Riwayat)"
@@ -713,6 +1371,7 @@ export default function ManajemenProduk() {
                           <span className="material-symbols-outlined text-[18px]">history</span>
                         </button>
                         <button
+                          type="button"
                           onClick={() => openEditModal(p)}
                           className="w-8 h-8 rounded-full flex items-center justify-center text-primary hover:bg-primary/10 transition-colors"
                           title="Edit Produk"
@@ -720,6 +1379,7 @@ export default function ManajemenProduk() {
                           <span className="material-symbols-outlined text-[18px]">edit</span>
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDelete(p.id)}
                           className="w-8 h-8 rounded-full flex items-center justify-center text-error hover:bg-error/10 transition-colors"
                           title="Hapus Produk"
@@ -727,7 +1387,7 @@ export default function ManajemenProduk() {
                           <span className="material-symbols-outlined text-[18px]">delete</span>
                         </button>
                       </td>
-                    </tr>
+                    </DataOriginScope>
                   ))
                 )}
               </tbody>
@@ -738,8 +1398,8 @@ export default function ManajemenProduk() {
           <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-outline-variant">
             <div className="flex items-center gap-2 text-on-surface-variant">
               <span>
-                Menampilkan {totalProducts === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
-                {Math.min(currentPage * itemsPerPage, totalProducts)} dari {totalProducts} produk
+                Menampilkan {totalProducts === 0 ? 0 : (safePage - 1) * itemsPerPage + 1}-
+                {Math.min(safePage * itemsPerPage, totalProducts)} dari {totalProducts} produk
               </span>
               <select
                 value={itemsPerPage}
@@ -758,18 +1418,20 @@ export default function ManajemenProduk() {
 
             <div className="flex items-center gap-1">
               <button
+                type="button"
                 onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                disabled={currentPage === 1}
+                disabled={safePage === 1}
                 className="px-3 py-1 text-sm bg-surface-container hover:bg-surface-container-high text-on-surface rounded-md disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 Prev
               </button>
               <span className="text-sm font-medium px-2 text-on-surface">
-                {currentPage} / {totalPages || 1}
+                {safePage} / {totalPages || 1}
               </span>
               <button
+                type="button"
                 onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                disabled={currentPage === totalPages || totalPages === 0}
+                disabled={safePage === totalPages || totalPages === 0}
                 className="px-3 py-1 text-sm bg-surface-container hover:bg-surface-container-high text-on-surface rounded-md disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 Next
@@ -1410,7 +2072,7 @@ export default function ManajemenProduk() {
               <span className="material-symbols-outlined text-error text-[28px]">restart_alt</span>
               <div>
                 <h2 className="text-title-lg font-title-lg text-on-surface">Reset Barang Inventory</h2>
-                <p className="text-label-sm text-on-surface-variant mt-0.5">Pilih jenis reset untuk {products.length} produk</p>
+                <p className="text-label-sm text-on-surface-variant mt-0.5">Pilih jenis reset untuk {allProducts.length} produk</p>
               </div>
             </div>
 
@@ -1502,6 +2164,182 @@ export default function ManajemenProduk() {
                 {isResettingInventory ? 'Memproses...' : resetMode === 'delete_all' ? 'Hapus Semua Barang' : 'Reset Stok ke 0'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Penyesuaian Stok / Opname / Restock Cepat */}
+      {adjustProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="stock-adjust-modal-title"
+            className="bg-surface rounded-2xl w-full max-w-md overflow-hidden shadow-lg border border-outline-variant/30 flex flex-col"
+          >
+            <div className="p-5 border-b border-outline-variant/30 flex items-center justify-between bg-surface-container-lowest">
+              <div>
+                <h2 id="stock-adjust-modal-title" className="text-title-lg font-title-lg text-on-surface">
+                  Penyesuaian Stok Produk
+                </h2>
+                <p className="text-label-sm text-on-surface-variant mt-0.5">
+                  {adjustProduct.sku} • {adjustProduct.name} (Stok saat ini: <strong>{adjustProduct.stock} {adjustProduct.unit || 'pcs'}</strong>)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeAdjustModal}
+                disabled={isSubmittingAdjust}
+                aria-label="Tutup modal penyesuaian stok"
+                className="text-on-surface-variant hover:text-on-surface disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined">close</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleAdjustSubmit} className="p-5 flex flex-col gap-4">
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'adjustment', label: 'Selisih (+/-)' },
+                    { id: 'opname', label: 'Stok Opname' },
+                    { id: 'restock', label: 'Restock (+)' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`adjust-mode-${tab.id}`}
+                    onClick={() => setAdjustMode(tab.id)}
+                    className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                      adjustMode === tab.id
+                        ? 'bg-primary text-on-primary border-primary'
+                        : 'bg-surface-container-lowest text-on-surface-variant border-outline-variant hover:bg-surface-container-low'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {adjustMode === 'adjustment' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-label-md font-label-md text-on-surface-variant">
+                    Selisih Kuantitas (Contoh: +5 atau -2)
+                  </label>
+                  <input
+                    type="number"
+                    data-testid="adjust-qty-delta-input"
+                    value={adjustQtyDelta}
+                    onChange={(e) => setAdjustQtyDelta(e.target.value)}
+                    className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                    required
+                  />
+                  <span className="text-xs text-on-surface-variant">
+                    Estimasi stok akhir: <strong>{adjustProduct.stock + Math.round(Number(adjustQtyDelta || 0))} {adjustProduct.unit || 'pcs'}</strong>
+                  </span>
+                </div>
+              )}
+
+              {adjustMode === 'opname' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-label-md font-label-md text-on-surface-variant">
+                    Jumlah Stok Fisik Aktual
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    data-testid="adjust-actual-stock-input"
+                    value={adjustActualStock}
+                    onChange={(e) => setAdjustActualStock(e.target.value)}
+                    className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                    required
+                  />
+                  <span className="text-xs text-on-surface-variant">
+                    Selisih opname: <strong>{Math.round(Number(adjustActualStock || 0)) - adjustProduct.stock}</strong>
+                  </span>
+                </div>
+              )}
+
+              {adjustMode === 'restock' && (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-label-md font-label-md text-on-surface-variant">
+                        Qty Masuk
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        data-testid="adjust-restock-qty-input"
+                        value={adjustRestockQty}
+                        onChange={(e) => setAdjustRestockQty(e.target.value)}
+                        className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                        required
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-label-md font-label-md text-on-surface-variant">
+                        Harga Modal / Unit (Rp)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        data-testid="adjust-unit-cost-input"
+                        value={adjustUnitCost}
+                        onChange={(e) => setAdjustUnitCost(e.target.value)}
+                        className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                        required
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-label-md font-label-md text-on-surface-variant">
+                      No. Faktur Supplier (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      value={adjustSupplierInvoice}
+                      onChange={(e) => setAdjustSupplierInvoice(e.target.value)}
+                      placeholder="Kosongkan jika restock internal"
+                      className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-label-md font-label-md text-on-surface-variant">
+                  Catatan Mutasi Stok
+                </label>
+                <input
+                  type="text"
+                  data-testid="adjust-notes-input"
+                  value={adjustNotes}
+                  onChange={(e) => setAdjustNotes(e.target.value)}
+                  placeholder="Contoh: Koreksi opname rak, barang rusak, atau restock"
+                  className="px-4 py-2 bg-surface-container-lowest border border-outline rounded-lg text-body-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-outline-variant/30">
+                <button
+                  type="button"
+                  onClick={closeAdjustModal}
+                  disabled={isSubmittingAdjust}
+                  className="px-4 py-2 rounded-lg text-primary font-label-lg hover:bg-primary/5 transition-colors disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingAdjust}
+                  className="bg-primary text-on-primary px-5 py-2 rounded-lg font-label-lg shadow hover:bg-primary/90 transition-colors disabled:opacity-50"
+                >
+                  {isSubmittingAdjust ? 'Menyimpan...' : 'Simpan Mutasi Stok'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
