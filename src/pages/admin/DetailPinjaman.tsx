@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import { loanService } from '../../services/loanService';
 import {
   type LoanPaymentHistoryEntry,
@@ -269,7 +270,7 @@ export function BulkAuditSettlementModal({
                     <th className="px-3 py-2 font-medium text-right">Nominal</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-100">
+                <DataOriginScope as="tbody" source={sortedInstallments} fallback="VIRTUAL_COMPUTED" className="divide-y divide-gray-100">
                   {sortedInstallments.map((item) => (
                     <tr key={item.id} className="bg-white">
                       <td className="px-3 py-2 font-medium text-gray-900">
@@ -286,7 +287,7 @@ export function BulkAuditSettlementModal({
                       </td>
                     </tr>
                   ))}
-                </tbody>
+                </DataOriginScope>
               </table>
             </div>
           </div>
@@ -844,7 +845,7 @@ export default function DetailPinjaman({
 
   return (
     <AdminLayout>
-      <div className="space-y-6">
+      <DataOriginScope source={pinjaman} className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             <button
@@ -1090,7 +1091,7 @@ export default function DetailPinjaman({
                   <th className="px-6 py-4 font-medium text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100">
+              <DataOriginScope as="tbody" source={schedule} fallback="VIRTUAL_COMPUTED" className="divide-y divide-gray-100">
                 {schedule.map((item) => {
                   const rowUnpaid = isScheduleUnpaid(item);
                   const isChecked = rowUnpaid && selectedIdSet.has(String(item.id));
@@ -1186,11 +1187,11 @@ export default function DetailPinjaman({
                     </td>
                   </tr>
                 )}
-              </tbody>
+              </DataOriginScope>
             </table>
           </div>
         </div>
-      </div>
+      </DataOriginScope>
 
       <PaymentModal
         isOpen={activePayment !== null}

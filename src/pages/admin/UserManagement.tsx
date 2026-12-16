@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import {
   createSystemUser,
   deactivateSystemUser,
@@ -353,6 +354,7 @@ export default function UserManagement() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
         <div>
           <h1 className="text-headline-md font-headline-md text-primary tracking-tight">Manajemen User Sistem</h1>
@@ -990,6 +992,7 @@ export default function UserManagement() {
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

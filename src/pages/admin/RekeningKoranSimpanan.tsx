@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import VoluntaryWithdrawalModal from '../../components/members/VoluntaryWithdrawalModal';
 import { useFeedback } from '../../context/FeedbackContext';
 import { formatCurrency } from '../../utils/formatCurrency';
@@ -427,6 +428,7 @@ export default function RekeningKoranSimpanan() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -914,6 +916,7 @@ export default function RekeningKoranSimpanan() {
           availableBalance={currentProductBalance}
         />
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

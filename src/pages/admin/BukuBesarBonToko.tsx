@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import {
   CreditCard,
   Receipt,
@@ -898,7 +900,10 @@ export default function BukuBesarBonToko() {
 
   return (
     <AdminLayout>
-      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0">
+      <DataOriginScope
+        origin={getSourceOrigin('flexible_credits', 'INDEXEDDB_CACHE')}
+        className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0"
+      >
         {/* ========================================================
             HEADER HALAMAN
         ======================================================== */}
@@ -2322,7 +2327,7 @@ export default function BukuBesarBonToko() {
                               <th className="px-3 py-2 text-right">Subtotal</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-gray-100">
+                          <DataOriginScope as="tbody" source={selectedSaleDetail} fallback="D1_LIVE" className="divide-y divide-gray-100">
                             {selectedSaleDetail.items.map((item, idx) => (
                               <tr key={idx} className="hover:bg-gray-50">
                                 <td className="px-3 py-2 font-medium text-gray-900">
@@ -2339,7 +2344,7 @@ export default function BukuBesarBonToko() {
                                 </td>
                               </tr>
                             ))}
-                          </tbody>
+                          </DataOriginScope>
                         </table>
                       </div>
                     </div>
@@ -2421,7 +2426,7 @@ export default function BukuBesarBonToko() {
               : undefined
           }
         />
-      </div>
+      </DataOriginScope>
     </AdminLayout>
   );
 }

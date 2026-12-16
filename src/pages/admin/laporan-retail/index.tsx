@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../../components/common/DataOriginScope';
 import {
   FileSpreadsheet,
   Printer,
@@ -629,6 +630,7 @@ export default function LaporanRetail() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="p-6 max-w-7xl mx-auto space-y-6 text-[#0F2942] print:p-0">
 
         {/* ── Page Header ── */}
@@ -1993,6 +1995,7 @@ export default function LaporanRetail() {
         />
 
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

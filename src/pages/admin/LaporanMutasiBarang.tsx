@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete, { type ProductAutocompleteItem } from '../../components/common/ProductSearchAutocomplete';
 import {
   FileSpreadsheet,
@@ -374,6 +375,7 @@ export default function LaporanMutasiBarang() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* ── Header Bar ── */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
@@ -961,6 +963,7 @@ export default function LaporanMutasiBarang() {
           )}
         </div>
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

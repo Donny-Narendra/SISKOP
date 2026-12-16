@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom';
 import { X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import { Produk, addProduk, updateProduk, deleteProduk, RiwayatStok, getRiwayatStok, ProductCategory, getProductCategories } from '../../services/koperasiService';
 import {
   bulkSetAllProductStock,
@@ -467,6 +468,7 @@ export default function ManajemenProduk() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="flex flex-col gap-6">
         <div className="flex items-center justify-between">
           <div>
@@ -1504,6 +1506,7 @@ export default function ManajemenProduk() {
         </div>
       )}
 
+          </DataOriginScope>
     </AdminLayout>
   );
 }

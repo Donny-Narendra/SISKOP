@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useContext } from 'react';
+import { DataOriginScope } from '../common/DataOriginScope';
 import {
   X,
   CheckCircle2,
@@ -1412,7 +1413,7 @@ export default function SavingsLedgerMatrixModal({
                       })}
                     </tr>
                   </thead>
-                  <tbody>
+                  <DataOriginScope as="tbody" origin="VIRTUAL_COMPUTED">
                     <tr className="hover:bg-slate-50/60 transition-colors">
                       <td className="sticky left-0 bg-white z-10 py-4 px-3 text-left font-semibold text-slate-800 border-r border-b border-slate-200 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.05)]">
                         <div>
@@ -1540,7 +1541,7 @@ export default function SavingsLedgerMatrixModal({
                         );
                       })}
                     </tr>
-                  </tbody>
+                  </DataOriginScope>
                 </table>
               </div>
             </div>

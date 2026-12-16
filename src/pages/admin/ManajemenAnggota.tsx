@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import { getAnggota, fetchAllAnggotaPaged, updateAnggota, Anggota, LoanType } from '../../services/koperasiService';
 import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown, MapPin, RefreshCw } from 'lucide-react';
 import { getServerSyncVersions, type SyncMetadata } from '../../utils/masterSyncCache';
@@ -1199,6 +1201,7 @@ export default function ManajemenAnggota({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('anggota', 'INDEXEDDB_CACHE')}>
       <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-[var(--color-text)]">Manajemen Anggota</h1>
@@ -3057,6 +3060,7 @@ export default function ManajemenAnggota({
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

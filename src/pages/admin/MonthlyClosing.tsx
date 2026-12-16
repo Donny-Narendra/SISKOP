@@ -24,6 +24,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getKoperasiProfile } from '../../services/settingsService';
@@ -759,6 +760,7 @@ function MonthlyClosingContent({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6 pb-12">
         {/* Header & Period Selectors */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
@@ -2183,6 +2185,7 @@ function MonthlyClosingContent({
           </>
         )}
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

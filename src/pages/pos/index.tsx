@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import POSHeader from '../../components/pos/POSHeader';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import ProductSearchInput from '../../components/pos/ProductSearchInput';
 import CartTable from '../../components/pos/CartTable';
 import SummaryPanel from '../../components/pos/SummaryPanel';
@@ -964,31 +965,33 @@ export default function POSPage() {
       <main className="w-full max-w-[1720px] mx-auto p-3 lg:p-4 flex-1 flex flex-col gap-3">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start flex-1">
           <section className="lg:col-span-8 flex flex-col gap-3 h-full">
-            <ProductSearchInput 
-              products={products}
-              searchRef={searchInputRef}
-              disabled={!activeShift}
-              onSelectProduct={handleSelectProduct}
-              onQuickAdd={(q) => {
-                if (!activeShift) {
-                  showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
-                  setModals(m => ({ ...m, bukaKasir: true }));
-                  return;
-                }
-                setQuickAddInitialQuery(q);
-                setModals(m => ({ ...m, quickAdd: true }));
-              }}
-              onRefreshCatalog={() => void loadProductCatalog({ forceRefresh: true, showFeedback: true })}
-              isRefreshingCatalog={isRefreshingCatalog}
-              onOpenCamera={() => {
-                if (!activeShift) {
-                  showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
-                  setModals(m => ({ ...m, bukaKasir: true }));
-                  return;
-                }
-                setModals(m => ({...m, camera: true}));
-              }}
-            />
+            <DataOriginScope source={products}>
+              <ProductSearchInput 
+                products={products}
+                searchRef={searchInputRef}
+                disabled={!activeShift}
+                onSelectProduct={handleSelectProduct}
+                onQuickAdd={(q) => {
+                  if (!activeShift) {
+                    showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
+                    setModals(m => ({ ...m, bukaKasir: true }));
+                    return;
+                  }
+                  setQuickAddInitialQuery(q);
+                  setModals(m => ({ ...m, quickAdd: true }));
+                }}
+                onRefreshCatalog={() => void loadProductCatalog({ forceRefresh: true, showFeedback: true })}
+                isRefreshingCatalog={isRefreshingCatalog}
+                onOpenCamera={() => {
+                  if (!activeShift) {
+                    showToast('Harap buka shift kasir terlebih dahulu.', 'warning');
+                    setModals(m => ({ ...m, bukaKasir: true }));
+                    return;
+                  }
+                  setModals(m => ({...m, camera: true}));
+                }}
+              />
+            </DataOriginScope>
             <CartTable 
               cart={cart}
               onUpdateQty={(idx: number, q: number) => {

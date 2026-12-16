@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import {
   loanService,
   getRealtimeMemberLoans,
@@ -1672,6 +1673,7 @@ export default function PengajuanPinjaman({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="mb-6">
         <h1 className="text-2xl font-bold text-gray-900">Pengajuan Pinjaman Baru</h1>
         <p className="text-gray-500">Ajukan pinjaman dengan validasi sisa THP otomatis.</p>
@@ -2995,6 +2997,7 @@ export default function PengajuanPinjaman({
           )}
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

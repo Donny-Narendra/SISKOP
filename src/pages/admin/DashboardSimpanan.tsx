@@ -1,5 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import {
   getAggregateSavingsBills,
   paySavingsBillArrears,
@@ -451,6 +453,7 @@ export default function DashboardSimpanan({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('member_deposits', 'INDEXEDDB_CACHE')}>
       <div className="mb-6 flex flex-col md:flex-row justify-between items-start md:items-end gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[var(--color-text)]">
@@ -1086,6 +1089,7 @@ export default function DashboardSimpanan({
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

@@ -42,6 +42,8 @@ import {
   type ParsedLoanTypesResult,
 } from '../../utils/loanTypesExcelHelper';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
   inferDepositUsageMode,
@@ -588,6 +590,7 @@ export default function ManajemenProdukSimpanPinjam({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('deposit_types', 'INDEXEDDB_CACHE')}>
       <div className="space-y-6 max-w-6xl mx-auto">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex flex-col gap-1">
@@ -1509,6 +1512,7 @@ export default function ManajemenProdukSimpanPinjam({
         </div>
       )}
     </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

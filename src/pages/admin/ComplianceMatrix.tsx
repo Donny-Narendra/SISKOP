@@ -14,6 +14,8 @@ import {
 } from '../../utils/satkerHelper';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   Search,
@@ -1889,6 +1891,7 @@ function ComplianceMatrixContent({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('member_deposits', 'INDEXEDDB_CACHE')}>
       <div className="mb-6 flex flex-col md:flex-row justify-between items-start md:items-end gap-4">
         <div>
           <div className="flex items-center gap-2 text-sm text-slate-500 mb-2">
@@ -2355,7 +2358,7 @@ function ComplianceMatrixContent({
                 </th>
               </tr>
             </thead>
-            <tbody>
+            <DataOriginScope as="tbody" origin="VIRTUAL_COMPUTED">
               {loading ? (
                 <tr>
                   <td colSpan={visibleMonths.length + 3} className="text-center py-8 text-slate-500">
@@ -2556,7 +2559,7 @@ function ComplianceMatrixContent({
                   </td>
                 </tr>
               ))}
-            </tbody>
+            </DataOriginScope>
           </table>
         </div>
       </div>
@@ -2989,6 +2992,7 @@ function ComplianceMatrixContent({
           await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers);
         }}
       />
+      </DataOriginScope>
     </AdminLayout>
   );
 }

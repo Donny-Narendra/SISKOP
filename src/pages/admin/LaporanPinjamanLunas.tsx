@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useContext, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   FileSpreadsheet,
@@ -344,6 +345,7 @@ export default function LaporanPinjamanLunas({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* Header Halaman */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-5">
@@ -1057,6 +1059,7 @@ export default function LaporanPinjamanLunas({
           </div>
         )}
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

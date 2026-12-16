@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import {
   ShoppingBag,
   Receipt,
@@ -292,6 +293,7 @@ export default function BukuBesarBelanja() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0">
         {/* ========================================================
             HEADER HALAMAN
@@ -1027,6 +1029,7 @@ export default function BukuBesarBelanja() {
           </div>
         )}
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

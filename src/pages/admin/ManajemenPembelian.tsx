@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { CheckCheck, ClipboardCheck, Edit3, Eye, FileDown, Loader2, Printer, RefreshCw } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete from '../../components/common/ProductSearchAutocomplete';
 import {
   getFakturPembelian,
@@ -590,6 +591,7 @@ export default function ManajemenPembelian() {
   if (isFormOpen) {
     return (
       <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
         <div className="flex flex-col gap-6">
           <div className="flex items-center justify-between">
             <div>
@@ -810,12 +812,14 @@ export default function ManajemenPembelian() {
             </div>
           </div>
         )}
-      </AdminLayout>
+            </DataOriginScope>
+    </AdminLayout>
     );
   }
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="flex flex-col gap-6">
         <div className="flex items-center justify-between">
           <div>
@@ -1348,6 +1352,7 @@ export default function ManajemenPembelian() {
         </div>
       )}
 
+          </DataOriginScope>
     </AdminLayout>
   );
 }

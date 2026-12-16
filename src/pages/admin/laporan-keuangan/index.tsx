@@ -2,6 +2,7 @@ import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'rea
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import AdminLayout from '../../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../../components/common/DataOriginScope';
 import InfoTooltip from '../../../components/ui/InfoTooltip';
 import CashFlowReferenceModal from '../../../components/finance/CashFlowReferenceModal';
 import ShuReferenceDetailModal, {
@@ -2416,6 +2417,7 @@ function LaporanKeuanganContent({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       {/* Print-only style */}
       <style>{`@media print { .no-print { display: none !important; } }`}</style>
 
@@ -4475,6 +4477,7 @@ function LaporanKeuanganContent({
         referenceItem={selectedShuRef}
         onClose={() => setSelectedShuRef(null)}
       />
+          </DataOriginScope>
     </AdminLayout>
   );
 }

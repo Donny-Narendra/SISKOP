@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
   getKoperasiProfile,
@@ -1029,6 +1031,7 @@ export default function PengaturanKoperasi({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('savings_rate_tiers', 'INDEXEDDB_CACHE')}>
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Page Title & Breadcrumb */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-5">
@@ -3103,7 +3106,8 @@ export default function PengaturanKoperasi({
         }}
       />
     </div>
-  </AdminLayout>
+        </DataOriginScope>
+    </AdminLayout>
   );
 }
 

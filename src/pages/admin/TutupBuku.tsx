@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getAnggota } from '../../services/memberService';
@@ -1178,6 +1179,7 @@ export default function TutupBuku({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* ── PAGE HEADER & YEAR PICKER ── */}
         <div className="flex flex-col gap-2 pb-4 border-b border-outline-variant/30">
@@ -3732,6 +3734,7 @@ export default function TutupBuku({
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

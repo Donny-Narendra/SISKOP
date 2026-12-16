@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useAuth } from '../../contexts/AuthContext';
 import {
@@ -432,6 +433,7 @@ export default function StockOpnameAudit() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* Header */}
         <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1773,6 +1775,7 @@ export default function StockOpnameAudit() {
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

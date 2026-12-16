@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../../components/common/DataOriginScope';
 import { useAuth } from '../../../contexts/AuthContext';
 import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X, RefreshCw } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
@@ -432,7 +433,11 @@ export default function PenarikanSimpanan() {
               </div>
 
               {isDropdownOpen && !isLoadingMembers && (
-                <div className="absolute top-full left-0 w-full mt-2 bg-white border border-slate-200 rounded-xl shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100">
+                <DataOriginScope
+                  source={members}
+                  fallback="INDEXEDDB_CACHE"
+                  className="absolute top-full left-0 w-full mt-2 bg-white border border-slate-200 rounded-xl shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100"
+                >
                   {searchResults.length === 0 ? (
                     <div className="px-4 py-3 text-sm text-slate-500 text-center">
                       {searchQuery.trim()
@@ -480,7 +485,7 @@ export default function PenarikanSimpanan() {
                       );
                     })
                   )}
-                </div>
+                </DataOriginScope>
               )}
             </div>
 
@@ -529,7 +534,7 @@ export default function PenarikanSimpanan() {
                 </div>
 
                 {/* Savings Grid */}
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <DataOriginScope source={withdrawableSavings} fallback="D1_LIVE" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                   {isLoadingSavings ? (
                     <div className="col-span-full py-12 flex justify-center">
                       <div className="w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin" />
@@ -587,7 +592,7 @@ export default function PenarikanSimpanan() {
                       ))}
                     </>
                   )}
-                </div>
+                </DataOriginScope>
               </div>
             )}
           </div>

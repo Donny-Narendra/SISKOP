@@ -51,6 +51,8 @@ import {
 } from '../../utils/satkerHelper';
 import * as ExcelJS from 'exceljs';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des'];
 const FULL_MONTH_NAMES = [
@@ -1471,7 +1473,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
 
   return (
     <AdminLayout>
-    <div className="space-y-6">
+    <DataOriginScope origin={getSourceOrigin('active_loans', 'INDEXEDDB_CACHE')} className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-800">Matriks Proyeksi & Kepatuhan Pinjaman</h1>
@@ -1888,7 +1890,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                 <th className="px-4 py-3 text-center sticky right-0 bg-slate-50 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.1)] z-30">Aksi</th>
               </tr>
             </thead>
-            <tbody>
+            <DataOriginScope as="tbody" origin="VIRTUAL_COMPUTED">
               {loading ? (
                 <tr>
                   <td colSpan={visibleMonths.length === 12 ? 15 : visibleMonths.length + 4} className="text-center py-8 text-slate-500">Memuat data matriks...</td>
@@ -2369,7 +2371,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
                   );
                 })
               )}
-            </tbody>
+            </DataOriginScope>
           </table>
         </div>
       </div>
@@ -3210,7 +3212,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
           </div>
         </div>
       )}
-    </div>
+    </DataOriginScope>
     </AdminLayout>
   );
 };

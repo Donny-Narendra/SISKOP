@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import {
   FileSpreadsheet,
   Printer,
@@ -321,6 +322,7 @@ export default function LaporanPenarikanSimpanan({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6 print:space-y-4">
         {/* Style khusus cetak */}
         <style dangerouslySetInnerHTML={{ __html: `
@@ -827,6 +829,7 @@ export default function LaporanPenarikanSimpanan({
           />
         )}
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

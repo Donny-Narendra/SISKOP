@@ -17,6 +17,8 @@ import {
   WalletCards,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useOptionalAuth } from '../../contexts/AuthContext';
@@ -486,6 +488,7 @@ export const SetoranPage: React.FC = () => {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('member_deposits', 'INDEXEDDB_CACHE')}>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {/* Page Header */}
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
@@ -1304,6 +1307,7 @@ export const SetoranPage: React.FC = () => {
         isOpen={Boolean(activeReceipt)}
         onClose={() => setActiveReceipt(null)}
       />
+          </DataOriginScope>
     </AdminLayout>
   );
 };

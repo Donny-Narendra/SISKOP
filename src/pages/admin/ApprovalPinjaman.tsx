@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
 import {
   loanService,
   getRealtimeMemberLoans,
@@ -591,6 +592,7 @@ function ApprovalPinjamanContent({
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="D1_LIVE">
       <div className="mb-6 flex justify-between items-end">
         <div>
           <h1 className="text-2xl font-bold text-[var(--color-text)]">Persetujuan Pinjaman</h1>
@@ -1410,6 +1412,7 @@ function ApprovalPinjamanContent({
           </div>
         </div>
       )}
+          </DataOriginScope>
     </AdminLayout>
   );
 }

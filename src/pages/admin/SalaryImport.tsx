@@ -20,6 +20,8 @@ import {
 } from '../../utils/satkerHelper';
 import { MemberSearchAutocomplete } from '../../components/common/MemberSearchAutocomplete';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { getSourceOrigin } from '../../utils/dataOrigin';
 import { useFeedback } from '../../context/FeedbackContext';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import { exportMarkedImportAnalysisExcel, type MarkedImportRowStatus } from '../../utils/markedExcelAnalysisExporter';
@@ -421,6 +423,7 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin={getSourceOrigin('anggota', 'INDEXEDDB_CACHE')}>
       <div className="max-w-6xl mx-auto space-y-6">
         <div>
           <h1 className="text-title-lg font-title-lg text-primary">Import Gaji &amp; Rekening</h1>
@@ -975,6 +978,7 @@ export function SalaryImport({ initialMembers }: SalaryImportProps = {}) {
           )}
         </div>
       </div>
+          </DataOriginScope>
     </AdminLayout>
   );
 }

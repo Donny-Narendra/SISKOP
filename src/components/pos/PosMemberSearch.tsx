@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, X, MapPin } from 'lucide-react';
 import type { MemberFinancials } from '../../services/posCreditService';
+import { DataOriginScope } from '../common/DataOriginScope';
 import { filterAndRankMembers } from '../../utils/memberSearchHelper';
 
 export interface PosMember {
@@ -237,7 +238,7 @@ export default function PosMemberSearch({
               Memuat saldo Simpanan Belanja &amp; limit Bon Toko...
             </div>
           ) : memberFinancials ? (
-            <div className="grid grid-cols-2 gap-2">
+            <DataOriginScope source={memberFinancials} fallback="D1_LIVE" className="grid grid-cols-2 gap-2">
               <div className="bg-surface rounded-md px-2.5 py-1.5 border border-outline-variant/40">
                 <div className="text-[10px] text-on-surface-variant font-medium">
                   Simpanan Belanja
@@ -260,7 +261,7 @@ export default function PosMemberSearch({
                   Rp {memberFinancials.remainingCreditLimit.toLocaleString('id-ID')}
                 </div>
               </div>
-            </div>
+            </DataOriginScope>
           ) : (
             <div className="text-[11px] text-outline">
               Anggota aktif terpilih — saldo &amp; limit siap digunakan.
