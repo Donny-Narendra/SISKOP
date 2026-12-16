@@ -1,5 +1,12 @@
-import React from 'react';
-import { getDataOrigin, type DataOrigin } from '../../utils/dataOrigin';
+import React, { useSyncExternalStore } from 'react';
+import { Cloud, HardDrive } from 'lucide-react';
+import {
+  getDataOrigin,
+  getDbEnvironment,
+  subscribeDbEnvironment,
+  type DataOrigin,
+  type DbEnvironment,
+} from '../../utils/dataOrigin';
 
 type ScopeElement = 'div' | 'span' | 'tbody' | 'tr' | 'td' | 'section';
 type ValueElement = 'span' | 'div' | 'p' | 'strong' | 'dd';
@@ -74,6 +81,46 @@ export function DataOriginValue({
   );
 }
 
+export interface DbEnvironmentBadgeProps {
+  env?: DbEnvironment;
+  className?: string;
+}
+
+export function DbEnvironmentBadge({ env, className = '' }: DbEnvironmentBadgeProps) {
+  const detectedEnv = useSyncExternalStore(
+    subscribeDbEnvironment,
+    getDbEnvironment,
+    getDbEnvironment
+  );
+  const resolvedEnv = env ?? detectedEnv;
+
+  if (resolvedEnv === 'D1_REMOTE') {
+    return (
+      <span
+        data-origin-ignore="true"
+        data-db-env="D1_REMOTE"
+        title="Database Produksi Cloudflare D1 (Remote) — Perubahan berdampak langsung"
+        className={`inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-rose-700 whitespace-nowrap print:hidden ${className}`}
+      >
+        <Cloud className="w-3 h-3 shrink-0" />
+        <span>D1 REMOTE</span>
+      </span>
+    );
+  }
+
+  return (
+    <span
+      data-origin-ignore="true"
+      data-db-env="D1_LOCAL"
+      title="Database Lokal (127.0.0.1 / .wrangler) — Aman untuk uji coba"
+      className={`inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-amber-800 whitespace-nowrap print:hidden ${className}`}
+    >
+      <HardDrive className="w-3 h-3 shrink-0" />
+      <span>D1 LOCAL</span>
+    </span>
+  );
+}
+
 export interface DataOriginLegendProps {
   className?: string;
   compact?: boolean;
@@ -108,6 +155,8 @@ export function DataOriginLegend({ className = '', compact = false }: DataOrigin
         />
         <span style={{ color: '#6d28d9' }}>Virtual</span>
       </span>
+      <span aria-hidden="true" className="h-3.5 w-px bg-slate-200 shrink-0" />
+      <DbEnvironmentBadge />
     </div>
   );
 }

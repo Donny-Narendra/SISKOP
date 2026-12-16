@@ -15,7 +15,12 @@ import {
   setSourceOrigin,
   subscribeDbEnvironment,
 } from './dataOrigin';
-import { DataOriginScope, DataOriginValue } from '../components/common/DataOriginScope';
+import {
+  DataOriginLegend,
+  DataOriginScope,
+  DataOriginValue,
+  DbEnvironmentBadge,
+} from '../components/common/DataOriginScope';
 import {
   createLoanEngineState,
   generateVirtualLoanSchedule,
@@ -273,5 +278,22 @@ describe('DbEnvironment detection & reactive store (D1_LOCAL vs D1_REMOTE)', () 
     unsubscribe();
     setDbEnvironment('D1_LOCAL');
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders DbEnvironmentBadge inside DataOriginLegend with print:hidden and data-origin-ignore', () => {
+    resetDbEnvironmentForTest('D1_LOCAL');
+    const localHtml = renderToStaticMarkup(React.createElement(DataOriginLegend));
+    expect(localHtml).toContain('D1 LOCAL');
+    expect(localHtml).toContain('data-origin-ignore="true"');
+    expect(localHtml).toContain('print:hidden');
+    expect(localHtml).toContain('bg-amber-50');
+
+    const remoteHtml = renderToStaticMarkup(
+      React.createElement(DbEnvironmentBadge, { env: 'D1_REMOTE' })
+    );
+    expect(remoteHtml).toContain('D1 REMOTE');
+    expect(remoteHtml).toContain('data-origin-ignore="true"');
+    expect(remoteHtml).toContain('print:hidden');
+    expect(remoteHtml).toContain('bg-rose-50');
   });
 });
