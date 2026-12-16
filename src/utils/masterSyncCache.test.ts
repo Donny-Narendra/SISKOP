@@ -8,6 +8,7 @@ import {
   extractActiveLoansPayload,
   extractFlexibleCreditsPayload,
   getCachedMasterIfFresh,
+  getCachedMasterSnapshot,
   getCachedMasterWithinCooldown,
   getServerSyncVersions,
   invalidateMasterCache,
@@ -23,8 +24,10 @@ import {
   patchCachedMasterData,
   patchCachedProductRows,
   patchCachedProductStocks,
+  patchCachedPurchaseRows,
   removeCachedProductRows,
   syncProductsDeltaCache,
+  syncPurchasesDeltaCache,
   VERSION_CHECK_COOLDOWN_MS,
   type SyncMasterTable,
 } from './masterSyncCache';
@@ -1936,6 +1939,313 @@ describe('masterSyncCache', () => {
       expect(backingStore.get('products')).toMatchObject({
         version: 5,
         lastSyncedAt: initialAnchor,
+      });
+    });
+  });
+
+  describe("'purchases' delta sync & in-place row patching", () => {
+    interface TestPurchaseRow {
+      id: string;
+      invoice_number: string;
+      purchase_date: string;
+      total_amount: number;
+      updated_at?: string | null;
+    }
+
+    it("registers 'purchases' in MASTER_SYNC_TABLE_CONFIGS, performs cold load with D1_LIVE & lastSyncedAt, and serves 15s cooldown hit with 0 network calls & INDEXEDDB_CACHE", async () => {
+      const tableKey: SyncMasterTable = 'purchases';
+      expect(MASTER_SYNC_TABLE_CONFIGS[tableKey]).toMatchObject({
+        tableName: 'purchases',
+        endpoint: '/api/products/stock-movements?mode=purchases',
+      });
+      expect(
+        MASTER_SYNC_TABLE_CONFIGS.purchases.extractArray({
+          purchases: [{ id: 'pur-1', invoice_number: 'PB2612-0001' }],
+        })
+      ).toEqual([{ id: 'pur-1', invoice_number: 'PB2612-0001' }]);
+      expect(
+        MASTER_SYNC_TABLE_CONFIGS.purchases.extractArray({
+          items: [{ id: 'pur-2', invoice_number: 'PB2612-0002' }],
+        })
+      ).toEqual([{ id: 'pur-2', invoice_number: 'PB2612-0002' }]);
+
+      let nowMs = 1_700_040_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { purchases: 2 },
+          updatedAt: { purchases: '2026-12-15T08:00:00.000Z' },
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const initialRows: TestPurchaseRow[] = [
+        {
+          id: 'pur-1',
+          invoice_number: 'PB2612-0001',
+          purchase_date: '2026-12-15',
+          total_amount: 150000,
+          updated_at: '2026-12-15T07:50:00.000Z',
+        },
+        {
+          id: 'pur-2',
+          invoice_number: 'PB2612-0002',
+          purchase_date: '2026-12-15',
+          total_amount: 250000,
+          updated_at: '2026-12-15T08:00:00.000Z',
+        },
+      ];
+
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: initialRows,
+        syncVersion: 2,
+        serverMaxUpdatedAt: '2026-12-15T08:00:00.000Z',
+      });
+      const deltaFetcher = vi.fn();
+
+      const cold = await syncPurchasesDeltaCache<TestPurchaseRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(cold).toMatchObject({
+        version: 2,
+        source: 'network',
+        syncMode: 'full',
+        deltaCount: 2,
+        lastSyncedAt: '2026-12-15T08:00:00.000Z',
+      });
+      expect(getDataOrigin(cold.data)).toBe('D1_LIVE');
+      for (const row of cold.data) {
+        expect(getDataOrigin(row)).toBe('D1_LIVE');
+      }
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+      expect(deltaFetcher).not.toHaveBeenCalled();
+
+      const snapshot = await getCachedMasterSnapshot<TestPurchaseRow[]>('purchases');
+      expect(snapshot).toMatchObject({
+        tableName: 'purchases',
+        version: 2,
+        lastSyncedAt: '2026-12-15T08:00:00.000Z',
+      });
+      expect(backingStore.get('purchases')).toMatchObject({
+        tableName: 'purchases',
+        version: 2,
+        lastSyncedAt: '2026-12-15T08:00:00.000Z',
+      });
+
+      // Within 15s cooldown -> 0 network calls, all rows INDEXEDDB_CACHE
+      nowMs += 5_000;
+      fetchMock.mockClear();
+      fullFetcher.mockClear();
+
+      const warm = await syncPurchasesDeltaCache<TestPurchaseRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(warm).toMatchObject({
+        version: 2,
+        source: 'cache',
+        syncMode: 'cache',
+        deltaCount: 0,
+        lastSyncedAt: '2026-12-15T08:00:00.000Z',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fullFetcher).not.toHaveBeenCalled();
+      expect(deltaFetcher).not.toHaveBeenCalled();
+      expect(getDataOrigin(warm.data)).toBe('INDEXEDDB_CACHE');
+      for (const row of warm.data) {
+        expect(getDataOrigin(row)).toBe('INDEXEDDB_CACHE');
+      }
+    });
+
+    it('handles 0-row delta as cache/INDEXEDDB_CACHE and merges changed/new purchase rows with D1_LIVE only on delta rows while advancing lastSyncedAt', async () => {
+      let nowMs = 1_700_050_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({
+          versions: { purchases: 3 },
+          updatedAt: {},
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: [
+          {
+            id: 'pur-1',
+            invoice_number: 'PB2612-0001',
+            purchase_date: '2026-12-14',
+            total_amount: 100000,
+            updated_at: '2026-12-14T08:00:00.000Z',
+          },
+          {
+            id: 'pur-2',
+            invoice_number: 'PB2612-0002',
+            purchase_date: '2026-12-14',
+            total_amount: 200000,
+            updated_at: '2026-12-14T09:00:00.000Z',
+          },
+          {
+            id: 'pur-3',
+            invoice_number: 'PB2612-0003',
+            purchase_date: '2026-12-14',
+            total_amount: 300000,
+            updated_at: '2026-12-14T09:00:00.000Z',
+          },
+        ] as TestPurchaseRow[],
+        syncVersion: 3,
+        serverMaxUpdatedAt: '2026-12-14T09:00:00.000Z',
+      });
+      const deltaFetcher = vi.fn();
+
+      await syncPurchasesDeltaCache<TestPurchaseRow>({ fullFetcher, deltaFetcher });
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+
+      // 0 changed rows -> cache, all INDEXEDDB_CACHE
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      deltaFetcher.mockResolvedValueOnce({
+        items: [],
+        delta: true,
+        sync_version: 3,
+        server_max_updated_at: '2026-12-14T09:00:00.000Z',
+      });
+
+      const zeroDelta = await syncPurchasesDeltaCache<TestPurchaseRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(zeroDelta).toMatchObject({
+        version: 3,
+        source: 'cache',
+        syncMode: 'delta',
+        deltaCount: 0,
+        lastSyncedAt: '2026-12-14T09:00:00.000Z',
+      });
+      expect(deltaFetcher).toHaveBeenCalledWith('2026-12-14T09:00:00.000Z');
+      expect(getDataOrigin(zeroDelta.data)).toBe('INDEXEDDB_CACHE');
+      for (const row of zeroDelta.data) {
+        expect(getDataOrigin(row)).toBe('INDEXEDDB_CACHE');
+      }
+
+      // 1 updated + 1 new purchase row -> merges by id, D1_LIVE only on delta rows, updates lastSyncedAt
+      nowMs += VERSION_CHECK_COOLDOWN_MS + 1;
+      const updatedPur2: TestPurchaseRow = {
+        id: 'pur-2',
+        invoice_number: 'PB2612-0002-REV',
+        purchase_date: '2026-12-14',
+        total_amount: 225000,
+        updated_at: '2026-12-15T10:00:00.000Z',
+      };
+      const newPur4: TestPurchaseRow = {
+        id: 'pur-4',
+        invoice_number: 'PB2612-0004',
+        purchase_date: '2026-12-15',
+        total_amount: 450000,
+        updated_at: '2026-12-15T10:15:00.000Z',
+      };
+
+      deltaFetcher.mockResolvedValueOnce({
+        items: [updatedPur2, newPur4],
+        delta: true,
+        sync_version: 3,
+        server_max_updated_at: '2026-12-15T10:15:00.000Z',
+      });
+
+      const mergedDelta = await syncPurchasesDeltaCache<TestPurchaseRow>({
+        fullFetcher,
+        deltaFetcher,
+      });
+
+      expect(fullFetcher).toHaveBeenCalledTimes(1);
+      expect(mergedDelta).toMatchObject({
+        version: 3,
+        source: 'network',
+        syncMode: 'delta',
+        deltaCount: 2,
+        lastSyncedAt: '2026-12-15T10:15:00.000Z',
+      });
+      expect(mergedDelta.data).toHaveLength(4);
+      expect(getDataOrigin(mergedDelta.data.find((r) => r.id === 'pur-1'))).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(mergedDelta.data.find((r) => r.id === 'pur-3'))).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(mergedDelta.data.find((r) => r.id === 'pur-2'))).toBe('D1_LIVE');
+      expect(getDataOrigin(mergedDelta.data.find((r) => r.id === 'pur-4'))).toBe('D1_LIVE');
+      expect(mergedDelta.data.find((r) => r.id === 'pur-2')?.total_amount).toBe(225000);
+      expect(backingStore.get('purchases')).toMatchObject({
+        version: 3,
+        lastSyncedAt: '2026-12-15T10:15:00.000Z',
+      });
+    });
+
+    it('patchCachedPurchaseRows prepends new purchase (D1_LIVE), updates existing row (D1_LIVE), keeps untouched rows INDEXEDDB_CACHE, and preserves lastSyncedAt verbatim', async () => {
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const anchorIso = '2026-12-15T06:00:00.000Z';
+      const fullFetcher = vi.fn().mockResolvedValue({
+        items: [
+          {
+            id: 'pur-1',
+            invoice_number: 'PB2612-0001',
+            purchase_date: '2026-12-15',
+            total_amount: 100000,
+            updated_at: '2026-12-15T05:00:00.000Z',
+          },
+          {
+            id: 'pur-2',
+            invoice_number: 'PB2612-0002',
+            purchase_date: '2026-12-15',
+            total_amount: 200000,
+            updated_at: anchorIso,
+          },
+        ] as TestPurchaseRow[],
+        syncVersion: 4,
+        serverMaxUpdatedAt: anchorIso,
+      });
+
+      await syncPurchasesDeltaCache<TestPurchaseRow>({
+        fullFetcher,
+        deltaFetcher: vi.fn(),
+        prefetchedVersions: { versions: { purchases: 4 }, updatedAt: {} },
+      });
+
+      const patched = await patchCachedPurchaseRows<TestPurchaseRow>([
+        {
+          id: 'pur-3',
+          invoice_number: 'PB2612-0003',
+          purchase_date: '2026-12-15',
+          total_amount: 350000,
+          updated_at: '2026-12-15T11:30:00.000Z',
+        },
+        {
+          id: 'pur-1',
+          total_amount: 125000,
+          updated_at: '2026-12-15T11:31:00.000Z',
+        },
+      ]);
+
+      expect(patched).not.toBeNull();
+      expect(patched?.version).toBe(4);
+      expect(patched?.lastSyncedAt).toBe(anchorIso);
+      expect(patched?.data.map((r) => r.id)).toEqual(['pur-3', 'pur-1', 'pur-2']);
+      expect(patched?.data.find((r) => r.id === 'pur-1')?.total_amount).toBe(125000);
+      expect(getDataOrigin(patched?.data)).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(patched?.data.find((r) => r.id === 'pur-3'))).toBe('D1_LIVE');
+      expect(getDataOrigin(patched?.data.find((r) => r.id === 'pur-1'))).toBe('D1_LIVE');
+      expect(getDataOrigin(patched?.data.find((r) => r.id === 'pur-2'))).toBe('INDEXEDDB_CACHE');
+      expect(backingStore.get('purchases')).toMatchObject({
+        version: 4,
+        lastSyncedAt: anchorIso,
       });
     });
   });

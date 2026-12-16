@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   updatePurchaseInvoice,
   getPurchaseAuditLogs,
@@ -14,15 +14,118 @@ import {
   UpdatePurchasePayload
 } from './purchaseService';
 import { apiFetch } from '../lib/apiClient';
+import { peekDataOrigin } from '../utils/dataOrigin';
+import {
+  clearAllMasterSyncCache,
+  getCachedMasterSnapshot,
+  MASTER_SYNC_STORE_NAME,
+  syncPurchasesDeltaCache,
+} from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
 }));
 
+function createMockIndexedDB() {
+  const backingStore = new Map<string, unknown>();
+  const storeNames = new Set<string>();
+
+  const makeRequest = <T>(executor: () => T): IDBRequest<T> => {
+    const req = {
+      result: undefined as unknown as T,
+      error: null,
+      onsuccess: null as ((ev: Event) => void) | null,
+      onerror: null as ((ev: Event) => void) | null,
+    } as unknown as IDBRequest<T>;
+
+    queueMicrotask(() => {
+      try {
+        (req as unknown as { result: T }).result = executor();
+        req.onsuccess?.({} as Event);
+      } catch (err) {
+        (req as unknown as { error: unknown }).error = err;
+        req.onerror?.({} as Event);
+      }
+    });
+
+    return req;
+  };
+
+  const db = {
+    objectStoreNames: {
+      contains: (name: string) => storeNames.has(name),
+    },
+    createObjectStore: (name: string) => {
+      storeNames.add(name);
+      return {};
+    },
+    transaction: () => {
+      const store = {
+        get: (key: string) => makeRequest(() => backingStore.get(key)),
+        put: (value: { tableName: string }) =>
+          makeRequest(() => {
+            backingStore.set(value.tableName, value);
+            return value.tableName;
+          }),
+        delete: (key: string) =>
+          makeRequest(() => {
+            backingStore.delete(key);
+            return undefined;
+          }),
+        clear: () =>
+          makeRequest(() => {
+            backingStore.clear();
+            return undefined;
+          }),
+      };
+      return {
+        objectStore: () => store,
+        onerror: null,
+        onabort: null,
+      };
+    },
+    close: vi.fn(),
+    onversionchange: null,
+    onclose: null,
+  };
+
+  const idbFactory = {
+    open: () => {
+      const req = {
+        result: db,
+        error: null,
+        onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((ev: Event) => void) | null,
+        onerror: null as ((ev: Event) => void) | null,
+        onblocked: null as ((ev: Event) => void) | null,
+      } as unknown as IDBOpenDBRequest;
+
+      queueMicrotask(() => {
+        if (!storeNames.has(MASTER_SYNC_STORE_NAME)) {
+          req.onupgradeneeded?.({} as IDBVersionChangeEvent);
+        }
+        req.onsuccess?.({} as Event);
+      });
+
+      return req;
+    },
+  } as unknown as IDBFactory;
+
+  return { idbFactory, backingStore };
+}
+
 describe('purchaseService', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
     resetPurchaseServiceMockState();
+    await clearAllMasterSyncCache();
+  });
+
+  afterEach(async () => {
+    await clearAllMasterSyncCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('updatePurchaseInvoice - Validation Checks', () => {
@@ -532,6 +635,95 @@ describe('purchaseService', () => {
         entity_name: 'purchases',
         entity_id: '4779'
       });
+    });
+  });
+
+  describe("updatePurchaseInvoice - IndexedDB 'purchases' in-place cache patching", () => {
+    it("patches warm 'purchases' cache in IndexedDB in-place without advancing lastSyncedAt and tags updated row D1_LIVE", async () => {
+      const { idbFactory, backingStore } = createMockIndexedDB();
+      vi.stubGlobal('indexedDB', idbFactory);
+
+      const anchorIso = '2026-12-14T06:00:00.000Z';
+      await syncPurchasesDeltaCache<{
+        id: string;
+        noFaktur: string;
+        tanggal: string;
+        totalNilai: number;
+        updated_at?: string;
+        items: Array<{ id?: string; produkId: string; qty: number; hargaBeli: number }>;
+      }>({
+        fullFetcher: async () => ({
+          items: [
+            {
+              id: 'faktur-1',
+              noFaktur: 'INV-2026-001',
+              tanggal: '2026-10-25',
+              totalNilai: 700000,
+              updated_at: '2026-12-14T05:00:00.000Z',
+              items: [{ id: 'item-1', produkId: 'prod-1', qty: 10, hargaBeli: 70000 }],
+            },
+            {
+              id: 'faktur-2',
+              noFaktur: 'INV-2026-002',
+              tanggal: '2026-10-26',
+              totalNilai: 300000,
+              updated_at: anchorIso,
+              items: [{ id: 'item-2', produkId: 'prod-2', qty: 10, hargaBeli: 30000 }],
+            },
+          ],
+          syncVersion: 2,
+          serverMaxUpdatedAt: anchorIso,
+        }),
+        deltaFetcher: vi.fn(),
+        prefetchedVersions: { versions: { purchases: 2 }, updatedAt: {} },
+      });
+
+      const result = await updatePurchaseInvoice(
+        'faktur-1',
+        {
+          noFaktur: 'INV-2026-001-REV',
+          tanggal: '2026-10-28',
+          items: [{ id: 'item-1', produkId: 'prod-1', qty: 12, hargaBeli: 75000 }],
+        },
+        'Koreksi harga beli dan kuantitas sesuai nota fisik',
+        { id: 'c56a4180-65aa-42ec-a945-5fd21dec0538', name: 'Budi Santoso' }
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.total_amount).toBe(900000);
+
+      const snapshot = await getCachedMasterSnapshot<
+        Array<{
+          id: string;
+          noFaktur: string;
+          tanggal: string;
+          totalNilai: number;
+          updated_at?: string;
+          items: Array<{ id?: string; produkId: string; qty: number; hargaBeli: number }>;
+        }>
+      >('purchases');
+
+      expect(snapshot?.version).toBe(2);
+      expect(snapshot?.lastSyncedAt).toBe(anchorIso);
+      expect(backingStore.get('purchases')).toMatchObject({
+        version: 2,
+        lastSyncedAt: anchorIso,
+      });
+
+      const updatedRow = snapshot?.data.find((f) => f.id === 'faktur-1');
+      const untouchedRow = snapshot?.data.find((f) => f.id === 'faktur-2');
+
+      expect(updatedRow).toMatchObject({
+        id: 'faktur-1',
+        noFaktur: 'INV-2026-001-REV',
+        tanggal: '2026-10-28',
+        totalNilai: 900000,
+        updated_at: result.updated_at,
+        items: [{ id: 'item-1', produkId: 'prod-1', qty: 12, hargaBeli: 75000 }],
+      });
+      expect(untouchedRow?.noFaktur).toBe('INV-2026-002');
+      expect(peekDataOrigin(updatedRow)).toBe('D1_LIVE');
+      expect(peekDataOrigin(untouchedRow)).toBe('INDEXEDDB_CACHE');
     });
   });
 });
