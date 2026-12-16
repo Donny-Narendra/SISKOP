@@ -32,12 +32,15 @@ import {
   printPosReceipt,
   type PosPrintableReceipt,
 } from '../../utils/posReceiptPrinter';
+import { DataOriginScope, DataOriginValue } from '../common/DataOriginScope';
+import { getDataOrigin } from '../../utils/dataOrigin';
 
 interface SaleReceiptModalProps {
   isOpen: boolean;
   saleId: string | null;
   onClose: () => void;
   profile?: KoperasiProfile | null;
+  initialDetail?: SaleReceiptDetail | null;
 }
 
 const formatRp = (n: number) => 'Rp ' + Math.round(n || 0).toLocaleString('id-ID');
@@ -110,7 +113,7 @@ function ThermalReceiptPaper({
       }`}
     >
       {/* Header Koperasi */}
-      <div className="text-center pb-3 border-b border-dashed border-slate-400 space-y-1">
+      <div data-origin-static="true" className="text-center pb-3 border-b border-dashed border-slate-400 space-y-1">
         <div
           className={`font-bold leading-tight break-words ${
             is58 ? 'text-[12px]' : 'text-[14px]'
@@ -121,7 +124,7 @@ function ThermalReceiptPaper({
         <div
           className={`${
             is58 ? 'text-[9.5px]' : 'text-[11px]'
-          } text-slate-600 leading-normal break-words whitespace-pre-line`}
+          } leading-normal break-words whitespace-pre-line`}
         >
           {koperasiProfile.alamat}
         </div>
@@ -129,7 +132,7 @@ function ThermalReceiptPaper({
           <div
             className={`${
               is58 ? 'text-[9px]' : 'text-[10px]'
-            } text-slate-500 pt-0.5 flex flex-wrap items-center justify-center gap-x-2`}
+            } pt-0.5 flex flex-wrap items-center justify-center gap-x-2`}
           >
             {koperasiProfile.telepon && <span>Telp: {koperasiProfile.telepon}</span>}
             {koperasiProfile.telepon && koperasiProfile.terminal_name && <span>|</span>}
@@ -142,32 +145,32 @@ function ThermalReceiptPaper({
       <div
         className={`py-2 border-b border-dashed border-slate-400 ${
           is58 ? 'text-[9.5px]' : 'text-[11px]'
-        } text-slate-700 space-y-1`}
+        } space-y-1`}
       >
         <div className="flex justify-between gap-2">
-          <span>No. Nota:</span>
-          <span className="font-mono text-slate-900 font-bold">{detail.sale_number}</span>
+          <span data-origin-static="true">No. Nota:</span>
+          <DataOriginValue className="font-mono font-bold">{detail.sale_number}</DataOriginValue>
         </div>
         <div className="flex justify-between gap-2">
-          <span>Tgl Transaksi:</span>
-          <span>{txDateLabel}</span>
+          <span data-origin-static="true">Tgl Transaksi:</span>
+          <DataOriginValue>{txDateLabel}</DataOriginValue>
         </div>
         <div className="flex justify-between gap-2">
-          <span>Waktu Input:</span>
-          <span className="text-right">{waktuLabel}</span>
+          <span data-origin-static="true">Waktu Input:</span>
+          <DataOriginValue className="text-right">{waktuLabel}</DataOriginValue>
         </div>
         <div className="flex justify-between gap-2">
-          <span>Kasir:</span>
-          <span className="text-right">{detail.cashier_name}</span>
+          <span data-origin-static="true">Kasir:</span>
+          <DataOriginValue className="text-right">{detail.cashier_name}</DataOriginValue>
         </div>
         <div className="flex justify-between gap-2">
-          <span>Pembeli:</span>
-          <span className="text-slate-900 font-medium text-right">{memberLabel}</span>
+          <span data-origin-static="true">Pembeli:</span>
+          <DataOriginValue className="font-medium text-right">{memberLabel}</DataOriginValue>
         </div>
         {detail.member?.satker && (
           <div className="flex justify-between gap-2">
-            <span>Satker:</span>
-            <span className="text-slate-900 font-medium text-right">{detail.member.satker}</span>
+            <span data-origin-static="true">Satker:</span>
+            <DataOriginValue className="font-medium text-right">{detail.member.satker}</DataOriginValue>
           </div>
         )}
       </div>
@@ -175,30 +178,36 @@ function ThermalReceiptPaper({
       {/* Daftar Item */}
       <div className="py-2.5 border-b border-dashed border-slate-400 space-y-2">
         {detail.items.length === 0 ? (
-          <div className="text-center text-slate-500 py-2 italic">
+          <div data-origin-static="true" className="text-center py-2 italic">
             Tidak ada rincian item.
           </div>
         ) : (
           detail.items.map((item) => (
-            <div key={item.id} className="space-y-0.5">
-              <div
+            <DataOriginScope
+              key={item.id}
+              source={detail}
+              fallback="INDEXEDDB_CACHE"
+              className="space-y-0.5"
+            >
+              <DataOriginValue
+                as="div"
                 className={`font-bold leading-tight break-words ${
                   is58 ? 'text-[10px]' : 'text-[12px]'
                 }`}
               >
                 {item.product_name}
-              </div>
+              </DataOriginValue>
               <div
-                className={`flex justify-between items-center text-slate-600 ${
+                className={`flex justify-between items-center ${
                   is58 ? 'text-[9.5px]' : 'text-[11px]'
                 }`}
               >
-                <span>
+                <DataOriginValue>
                   {item.qty} {item.unit || ''} x {formatRp(item.unit_price)}
-                </span>
-                <span className="font-bold text-slate-900">{formatRp(item.subtotal)}</span>
+                </DataOriginValue>
+                <DataOriginValue className="font-bold">{formatRp(item.subtotal)}</DataOriginValue>
               </div>
-            </div>
+            </DataOriginScope>
           ))
         )}
       </div>
@@ -206,22 +215,22 @@ function ThermalReceiptPaper({
       {/* Totals */}
       <div className={`py-2.5 space-y-1 ${is58 ? 'text-[10px]' : 'text-[11px]'}`}>
         <div className="flex justify-between">
-          <span>Subtotal Kotor:</span>
-          <span>{formatRp(detail.subtotal)}</span>
+          <span data-origin-static="true">Subtotal Kotor:</span>
+          <DataOriginValue>{formatRp(detail.subtotal)}</DataOriginValue>
         </div>
         {detail.discount > 0 && (
-          <div className="flex justify-between text-emerald-700">
-            <span>Diskon Anggota ({effectiveDiscountPct}%):</span>
-            <span>- {formatRp(detail.discount)}</span>
+          <div className="flex justify-between">
+            <span data-origin-static="true">Diskon Anggota ({effectiveDiscountPct}%):</span>
+            <DataOriginValue>- {formatRp(detail.discount)}</DataOriginValue>
           </div>
         )}
         <div
           className={`flex justify-between font-extrabold ${
             is58 ? 'text-[11.5px]' : 'text-[13px]'
-          } pt-1 border-t border-slate-300 text-slate-900`}
+          } pt-1 border-t border-slate-300`}
         >
-          <span>TOTAL AKHIR:</span>
-          <span>{formatRp(detail.total_amount)}</span>
+          <span data-origin-static="true">TOTAL AKHIR:</span>
+          <DataOriginValue>{formatRp(detail.total_amount)}</DataOriginValue>
         </div>
       </div>
 
@@ -232,29 +241,29 @@ function ThermalReceiptPaper({
             is58 ? 'text-[9.5px]' : 'text-[11px]'
           } border-t border-dashed border-slate-400`}
         >
-          <div className="font-bold mb-1">Metode Pembayaran</div>
+          <div data-origin-static="true" className="font-bold mb-1">Metode Pembayaran</div>
           {detail.paid_cash > 0 && (
             <div className="flex justify-between">
-              <span>Tunai:</span>
-              <span>{formatRp(detail.cash_received > detail.paid_cash ? detail.cash_received : detail.paid_cash)}</span>
+              <span data-origin-static="true">Tunai:</span>
+              <DataOriginValue>{formatRp(detail.cash_received > detail.paid_cash ? detail.cash_received : detail.paid_cash)}</DataOriginValue>
             </div>
           )}
           {detail.paid_deposit > 0 && (
             <div className="flex justify-between">
-              <span>Simpanan Belanja:</span>
-              <span>{formatRp(detail.paid_deposit)}</span>
+              <span data-origin-static="true">Simpanan Belanja:</span>
+              <DataOriginValue>{formatRp(detail.paid_deposit)}</DataOriginValue>
             </div>
           )}
           {detail.paid_credit > 0 && (
             <div className="flex justify-between">
-              <span>Bon Toko (Gaji):</span>
-              <span>{formatRp(detail.paid_credit)}</span>
+              <span data-origin-static="true">Bon Toko (Gaji):</span>
+              <DataOriginValue>{formatRp(detail.paid_credit)}</DataOriginValue>
             </div>
           )}
           {(detail.change_amount > 0 || detail.paid_cash > 0) && (
             <div className="flex justify-between font-bold pt-1 border-t border-slate-300 mt-1">
-              <span>Kembalian:</span>
-              <span>{formatRp(detail.change_amount)}</span>
+              <span data-origin-static="true">Kembalian:</span>
+              <DataOriginValue>{formatRp(detail.change_amount)}</DataOriginValue>
             </div>
           )}
         </div>
@@ -263,9 +272,10 @@ function ThermalReceiptPaper({
       {/* Footer Notes */}
       {koperasiProfile.footer_notes && (
         <div
+          data-origin-static="true"
           className={`text-center pt-2.5 border-t border-dashed border-slate-400 ${
             is58 ? 'text-[9px]' : 'text-[10px]'
-          } text-slate-600 italic break-words whitespace-pre-line`}
+          } italic break-words whitespace-pre-line`}
         >
           {koperasiProfile.footer_notes}
         </div>
@@ -273,11 +283,12 @@ function ThermalReceiptPaper({
 
       {/* Reprint Marker */}
       <div
+        data-origin-static="true"
         className={`text-center pt-2.5 mt-2 border-t border-dashed border-slate-400 ${
           is58 ? 'text-[8.5px]' : 'text-[9.5px]'
-        } text-slate-600 space-y-0.5`}
+        } space-y-0.5`}
       >
-        <div className="font-bold tracking-wide text-slate-800">
+        <div className="font-bold tracking-wide">
           *** SALINAN / CETAK ULANG STRUK ***
         </div>
         <div>Dicetak ulang: {new Date().toLocaleString('id-ID')}</div>
@@ -291,10 +302,11 @@ export default function SaleReceiptModal({
   saleId,
   onClose,
   profile,
+  initialDetail,
 }: SaleReceiptModalProps) {
   const auth = useOptionalAuth();
   const feedback = useContext(FeedbackContext);
-  const [detail, setDetail] = useState<SaleReceiptDetail | null>(null);
+  const [detail, setDetail] = useState<SaleReceiptDetail | null>(initialDetail ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'detail' | 'preview'>('detail');
@@ -327,12 +339,16 @@ export default function SaleReceiptModal({
   useEffect(() => {
     if (!isOpen) return;
     setViewMode('detail');
+    if (initialDetail !== undefined) {
+      setDetail(initialDetail);
+      return;
+    }
     if (saleId) {
       loadDetail();
     } else {
       setDetail(null);
     }
-  }, [isOpen, saleId, loadDetail]);
+  }, [isOpen, saleId, initialDetail, loadDetail]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -538,22 +554,46 @@ export default function SaleReceiptModal({
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-slate-500 font-medium">Kertas:</span>
-              {(['58mm', '80mm'] as const).map((size) => (
-                <button
-                  key={size}
-                  type="button"
-                  onClick={() => setPaperSize(size)}
-                  className={`px-2.5 py-1 rounded-md border font-mono font-semibold transition cursor-pointer ${
-                    paperSize === size
-                      ? 'bg-[#0D9488] text-white border-[#0D9488]'
-                      : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  {size}
-                </button>
-              ))}
+            <div className="flex items-center gap-2 flex-wrap">
+              {(() => {
+                const detailOrigin = getDataOrigin(detail, 'D1_LIVE');
+                const isCachedOrigin = detailOrigin === 'INDEXEDDB_CACHE';
+                return (
+                  <span
+                    data-origin-ignore="true"
+                    data-testid="receipt-cache-badge"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border whitespace-nowrap ${
+                      isCachedOrigin
+                        ? 'bg-slate-100 text-slate-800 border-slate-300'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isCachedOrigin ? 'bg-slate-800' : 'bg-emerald-600'
+                      }`}
+                    />
+                    <span>{isCachedOrigin ? 'Cache Lokal' : 'D1 Live'}</span>
+                  </span>
+                );
+              })()}
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="text-slate-500 font-medium">Kertas:</span>
+                {(['58mm', '80mm'] as const).map((size) => (
+                  <button
+                    key={size}
+                    type="button"
+                    onClick={() => setPaperSize(size)}
+                    className={`px-2.5 py-1 rounded-md border font-mono font-semibold transition cursor-pointer ${
+                      paperSize === size
+                        ? 'bg-[#0D9488] text-white border-[#0D9488]'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    {size}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -588,32 +628,32 @@ export default function SaleReceiptModal({
           )}
 
           {!loading && !error && detail && viewMode === 'detail' && (
-            <>
+            <DataOriginScope source={detail} fallback="INDEXEDDB_CACHE" className="space-y-5">
               {/* Metadata Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-3.5 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <div data-origin-static="true" className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider">
                     <Calendar className="w-3.5 h-3.5 text-[#0D9488]" />
                     <span>Informasi Transaksi</span>
                   </div>
-                  <div className="text-sm font-semibold text-[#0F2942] flex items-center gap-2">
-                    <span className="font-mono">{detail.sale_number}</span>
+                  <div className="text-sm font-semibold flex items-center gap-2">
+                    <DataOriginValue className="font-mono">{detail.sale_number}</DataOriginValue>
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                       {detail.sale_status === 'completed' ? 'Selesai' : detail.sale_status}
                     </span>
                   </div>
-                  <div className="text-xs text-slate-600 space-y-0.5">
+                  <div className="text-xs space-y-0.5">
                     <div>
-                      Tgl Pembukuan:{' '}
-                      <span className="font-medium text-slate-800">
+                      <span data-origin-static="true">Tgl Pembukuan:</span>{' '}
+                      <DataOriginValue className="font-medium">
                         {formatDateOnly(detail.transaction_date || waktuSource)}
-                      </span>
+                      </DataOriginValue>
                     </div>
                     <div>
-                      Waktu Input:{' '}
-                      <span className="font-medium text-slate-800">
+                      <span data-origin-static="true">Waktu Input:</span>{' '}
+                      <DataOriginValue className="font-medium">
                         {formatDateTimeFull(waktuSource)}
-                      </span>
+                      </DataOriginValue>
                       {isBackdated && (
                         <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
                           Backdated
@@ -621,23 +661,23 @@ export default function SaleReceiptModal({
                       )}
                     </div>
                     <div>
-                      Kasir:{' '}
-                      <span className="font-medium text-slate-800">{detail.cashier_name}</span>
+                      <span data-origin-static="true">Kasir:</span>{' '}
+                      <DataOriginValue className="font-medium">{detail.cashier_name}</DataOriginValue>
                     </div>
                   </div>
                 </div>
 
                 <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-3.5 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <div data-origin-static="true" className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider">
                     <User className="w-3.5 h-3.5 text-[#0D9488]" />
                     <span>Identitas Pembeli</span>
                   </div>
                   {detail.member ? (
                     <div className="space-y-1.5">
-                      <div className="text-sm font-semibold text-[#0F2942]">
+                      <DataOriginValue as="div" className="text-sm font-semibold">
                         {detail.member.nrp ? `${detail.member.nrp} - ` : ''}
                         {detail.member.nama}
-                      </div>
+                      </DataOriginValue>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {detail.member.satker && (
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
@@ -645,14 +685,14 @@ export default function SaleReceiptModal({
                           </span>
                         )}
                         {detail.member.nomor_referensi && (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono bg-slate-100 text-slate-700 border border-slate-200">
+                          <DataOriginValue className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono bg-slate-100 border border-slate-200">
                             Ref: {detail.member.nomor_referensi}
-                          </span>
+                          </DataOriginValue>
                         )}
                       </div>
                     </div>
                   ) : (
-                    <div className="text-sm font-semibold text-slate-700">Non-Anggota (Umum)</div>
+                    <DataOriginValue as="div" className="text-sm font-semibold">Non-Anggota (Umum)</DataOriginValue>
                   )}
                 </div>
               </div>
@@ -660,16 +700,16 @@ export default function SaleReceiptModal({
               {/* Items Table */}
               <div className="rounded-xl border border-slate-200 overflow-hidden">
                 <div className="px-4 py-2.5 bg-[#F8FAFC] border-b border-slate-200 flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                  <span data-origin-static="true" className="text-xs font-semibold uppercase tracking-wider">
                     Daftar Barang Dibeli
                   </span>
-                  <span className="text-xs text-slate-500 font-medium">
+                  <DataOriginValue className="text-xs font-medium">
                     {detail.items.length} item
-                  </span>
+                  </DataOriginValue>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left">
-                    <thead className="bg-slate-50 text-slate-500 text-xs uppercase font-semibold border-b border-slate-200">
+                    <thead className="bg-slate-50 text-xs uppercase font-semibold border-b border-slate-200">
                       <tr>
                         <th className="px-3 py-2.5 w-10 text-center">No</th>
                         <th className="px-3 py-2.5">Produk</th>
@@ -681,34 +721,40 @@ export default function SaleReceiptModal({
                     <tbody className="divide-y divide-slate-100">
                       {detail.items.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="px-4 py-8 text-center text-slate-400 text-xs">
+                          <td data-origin-static="true" colSpan={5} className="px-4 py-8 text-center text-xs">
                             Tidak ada item barang tercatat pada transaksi ini.
                           </td>
                         </tr>
                       ) : (
                         detail.items.map((item, idx) => (
-                          <tr key={item.id} className="hover:bg-slate-50/70">
-                            <td className="px-3 py-2.5 text-center text-xs text-slate-400 font-medium">
+                          <DataOriginScope
+                            as="tr"
+                            key={item.id}
+                            source={detail}
+                            fallback="INDEXEDDB_CACHE"
+                            className="hover:bg-slate-50/70"
+                          >
+                            <td className="px-3 py-2.5 text-center text-xs font-medium">
                               {idx + 1}
                             </td>
                             <td className="px-3 py-2.5">
-                              <div className="font-medium text-[#0F2942]">{item.product_name}</div>
+                              <div className="font-medium">{item.product_name}</div>
                               {item.barcode && (
-                                <div className="text-[11px] font-mono text-slate-400">
+                                <div className="text-[11px] font-mono">
                                   SKU: {item.barcode}
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-center whitespace-nowrap font-medium text-slate-700">
+                            <td className="px-3 py-2.5 text-center whitespace-nowrap font-medium">
                               {item.qty} {item.unit || ''}
                             </td>
-                            <td className="px-3 py-2.5 text-right whitespace-nowrap text-slate-600">
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap">
                               {formatRp(item.unit_price)}
                             </td>
-                            <td className="px-3 py-2.5 text-right whitespace-nowrap font-semibold text-[#0F2942]">
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap font-semibold">
                               {formatRp(item.subtotal)}
                             </td>
-                          </tr>
+                          </DataOriginScope>
                         ))
                       )}
                     </tbody>
@@ -720,71 +766,77 @@ export default function SaleReceiptModal({
               <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-2 text-sm">
                 {detail.discount > 0 && (
                   <>
-                    <div className="flex justify-between text-slate-600 text-xs">
-                      <span>Subtotal</span>
-                      <span>{formatRp(detail.subtotal)}</span>
+                    <div className="flex justify-between text-xs">
+                      <span data-origin-static="true">Subtotal</span>
+                      <DataOriginValue>{formatRp(detail.subtotal)}</DataOriginValue>
                     </div>
-                    <div className="flex justify-between text-emerald-700 text-xs">
-                      <span>Diskon Anggota</span>
-                      <span>- {formatRp(detail.discount)}</span>
+                    <div className="flex justify-between text-xs">
+                      <span data-origin-static="true">Diskon Anggota</span>
+                      <DataOriginValue>- {formatRp(detail.discount)}</DataOriginValue>
                     </div>
                   </>
                 )}
-                <div className="flex justify-between items-center font-bold text-base text-[#0F2942] pb-2 border-b border-slate-200">
-                  <span>Total Belanja</span>
-                  <span>{formatRp(detail.total_amount)}</span>
+                <div className="flex justify-between items-center font-bold text-base pb-2 border-b border-slate-200">
+                  <span data-origin-static="true">Total Belanja</span>
+                  <DataOriginValue>{formatRp(detail.total_amount)}</DataOriginValue>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-xs">
                   <div className="bg-white rounded-lg border border-slate-200 px-3 py-2 flex justify-between sm:block">
-                    <div className="text-slate-500">Tunai</div>
-                    <div className="font-semibold text-[#0D9488] sm:mt-0.5">
+                    <div data-origin-static="true">Tunai</div>
+                    <DataOriginValue as="div" className="font-semibold sm:mt-0.5">
                       {detail.paid_cash > 0 ? formatRp(detail.paid_cash) : '-'}
-                    </div>
+                    </DataOriginValue>
                   </div>
                   <div className="bg-white rounded-lg border border-slate-200 px-3 py-2 flex justify-between sm:block">
-                    <div className="text-slate-500">Potong Simpanan</div>
-                    <div className="font-semibold text-[#10B981] sm:mt-0.5">
+                    <div data-origin-static="true">Potong Simpanan</div>
+                    <DataOriginValue as="div" className="font-semibold sm:mt-0.5">
                       {detail.paid_deposit > 0 ? formatRp(detail.paid_deposit) : '-'}
-                    </div>
+                    </DataOriginValue>
                   </div>
                   <div className="bg-white rounded-lg border border-slate-200 px-3 py-2 flex justify-between sm:block">
-                    <div className="text-slate-500">Bon Toko</div>
-                    <div className="font-semibold text-[#F59E0B] sm:mt-0.5">
+                    <div data-origin-static="true">Bon Toko</div>
+                    <DataOriginValue as="div" className="font-semibold sm:mt-0.5">
                       {detail.paid_credit > 0 ? formatRp(detail.paid_credit) : '-'}
-                    </div>
+                    </DataOriginValue>
                   </div>
                 </div>
                 {(detail.change_amount > 0 || detail.paid_cash > 0) && (
-                  <div className="flex justify-between text-xs pt-1 text-slate-600">
-                    <span>Kembalian</span>
-                    <span className="font-semibold text-slate-800">
+                  <div className="flex justify-between text-xs pt-1">
+                    <span data-origin-static="true">Kembalian</span>
+                    <DataOriginValue className="font-semibold">
                       {formatRp(detail.change_amount)}
-                    </span>
+                    </DataOriginValue>
                   </div>
                 )}
               </div>
-            </>
+            </DataOriginScope>
           )}
 
           {!loading && !error && detail && viewMode === 'preview' && (
-            <div className="py-2 bg-slate-100 rounded-xl border border-slate-200 p-4 flex justify-center">
+            <DataOriginScope
+              source={detail}
+              fallback="INDEXEDDB_CACHE"
+              className="py-2 bg-slate-100 rounded-xl border border-slate-200 p-4 flex justify-center"
+            >
               <ThermalReceiptPaper
                 detail={detail}
                 koperasiProfile={koperasiProfile}
                 paperSize={paperSize}
               />
-            </div>
+            </DataOriginScope>
           )}
         </div>
 
         {/* Dedicated Print Target (hidden on screen, shown on @media print) */}
         {detail && (
           <div id="printable-sale-receipt-modal" className="hidden print:block">
-            <ThermalReceiptPaper
-              detail={detail}
-              koperasiProfile={koperasiProfile}
-              paperSize={paperSize}
-            />
+            <DataOriginScope source={detail} fallback="INDEXEDDB_CACHE">
+              <ThermalReceiptPaper
+                detail={detail}
+                koperasiProfile={koperasiProfile}
+                paperSize={paperSize}
+              />
+            </DataOriginScope>
           </div>
         )}
 
@@ -843,6 +895,13 @@ export default function SaleReceiptModal({
                 padding: ${paperSize === '58mm' ? '2mm 3mm' : '3mm 4mm'} !important;
                 background: #fff !important;
                 color: #000 !important;
+              }
+              #printable-sale-receipt-modal,
+              #printable-sale-receipt-modal [data-origin],
+              #printable-sale-receipt-modal [data-origin] *,
+              #printable-sale-receipt-modal [data-origin-value="true"] {
+                --data-origin-color: #000000 !important;
+                color: #000000 !important;
               }
             }
           `,
