@@ -13,6 +13,7 @@ export type SyncMasterTable =
   | 'deposit_types'
   | 'loan_types'
   | 'products'
+  | 'purchases'
   | 'savings_rate_tiers'
   | 'active_loans'
   | 'member_deposits'
@@ -76,6 +77,11 @@ export const MASTER_SYNC_TABLE_CONFIGS: Record<SyncMasterTable, MasterSyncTableC
     tableName: 'products',
     endpoint: '/api/products',
     extractArray: (payload) => extractArrayPayload(payload, ['products']),
+  },
+  purchases: {
+    tableName: 'purchases',
+    endpoint: '/api/products/stock-movements?mode=purchases',
+    extractArray: (payload) => extractArrayPayload(payload, ['purchases', 'items']),
   },
   savings_rate_tiers: {
     tableName: 'savings_rate_tiers',
@@ -146,7 +152,7 @@ export interface LoadOrDeltaSyncMasterOptions<TItem> {
   prefetchedVersions?: SyncVersionsResponse | null;
 }
 
-interface MasterCacheEntry<T> {
+export interface MasterCacheEntry<T> {
   tableName: SyncMasterTable;
   version: number;
   data: T;
@@ -555,6 +561,15 @@ export async function getCachedMasterWithinCooldown<T>(
 }
 
 /**
+ * Reads the raw cached master entry (IndexedDB or memory fallback) without network calls.
+ */
+export async function getCachedMasterSnapshot<T>(
+  tableName: SyncMasterTable
+): Promise<MasterCacheEntry<T> | null> {
+  return readCacheEntry<T>(tableName);
+}
+
+/**
  * Returns a cached master entry only if its stored version strictly matches `serverVersion`.
  * Useful for filtered read-only consumers (e.g., active loan types) to reuse full-table cache.
  */
@@ -914,7 +929,22 @@ export async function syncProductsDeltaCache<
   });
 }
 
-async function writePatchedProductsEntry<TItem>(
+/**
+ * Typed convenience wrapper around `loadOrDeltaSyncMasterData` for the shared `'purchases'` cache.
+ */
+export async function syncPurchasesDeltaCache<
+  TItem extends { id: string; updated_at?: string | null },
+>(
+  options: Omit<LoadOrDeltaSyncMasterOptions<TItem>, 'tableName'>
+): Promise<SyncedMasterLoadResult<TItem[]>> {
+  return loadOrDeltaSyncMasterData<TItem>({
+    ...options,
+    tableName: 'purchases',
+  });
+}
+
+async function writePatchedDeltaEntry<TItem>(
+  tableName: SyncMasterTable,
   existing: MasterCacheEntry<TItem[]>,
   nextData: TItem[],
   nextVersion: number,
@@ -923,7 +953,7 @@ async function writePatchedProductsEntry<TItem>(
 ): Promise<SyncedMasterLoadResult<TItem[]>> {
   const syncedAt = new Date().toISOString();
   await writeCacheEntry({
-    tableName: 'products',
+    tableName,
     version: nextVersion,
     data: nextData,
     syncedAt,
@@ -931,10 +961,10 @@ async function writePatchedProductsEntry<TItem>(
   });
 
   if (refreshCooldown) {
-    markMasterVersionChecked('products');
+    markMasterVersionChecked(tableName);
   }
 
-  setSourceOrigin('products', 'INDEXEDDB_CACHE');
+  setSourceOrigin(tableName, 'INDEXEDDB_CACHE');
 
   return {
     data: nextData,
@@ -947,11 +977,8 @@ async function writePatchedProductsEntry<TItem>(
   };
 }
 
-/**
- * Patches or inserts specific product rows in the cached `'products'` entry in place
- * WITHOUT advancing `lastSyncedAt`. Marks untouched rows `INDEXEDDB_CACHE` and patched rows `D1_LIVE`.
- */
-export async function patchCachedProductRows<TItem extends { id: string }>(
+async function patchCachedDeltaRows<TItem extends { id: string }>(
+  tableName: SyncMasterTable,
   updatedRows: Array<Partial<TItem> & { id: string }>,
   options?: { overrideVersion?: number; prependNew?: boolean }
 ): Promise<SyncedMasterLoadResult<TItem[]> | null> {
@@ -959,7 +986,7 @@ export async function patchCachedProductRows<TItem extends { id: string }>(
     return null;
   }
 
-  const existing = await readCacheEntry<TItem[]>('products');
+  const existing = await readCacheEntry<TItem[]>(tableName);
   if (!existing || !Array.isArray(existing.data)) {
     return null;
   }
@@ -1011,7 +1038,39 @@ export async function patchCachedProductRows<TItem extends { id: string }>(
   const hasOverride = isValidSyncVersion(overrideVersion) && overrideVersion > 0;
   const nextVersion = hasOverride ? overrideVersion : existing.version;
 
-  return writePatchedProductsEntry(existing, nextData, nextVersion, patchById.size, hasOverride);
+  return writePatchedDeltaEntry(
+    tableName,
+    existing,
+    nextData,
+    nextVersion,
+    patchById.size,
+    hasOverride
+  );
+}
+
+/**
+ * Patches or inserts specific product rows in the cached `'products'` entry in place
+ * WITHOUT advancing `lastSyncedAt`. Marks untouched rows `INDEXEDDB_CACHE` and patched rows `D1_LIVE`.
+ */
+export async function patchCachedProductRows<TItem extends { id: string }>(
+  updatedRows: Array<Partial<TItem> & { id: string }>,
+  options?: { overrideVersion?: number; prependNew?: boolean }
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  return patchCachedDeltaRows('products', updatedRows, options);
+}
+
+/**
+ * Patches or inserts specific purchase rows in the cached `'purchases'` entry in place
+ * WITHOUT advancing `lastSyncedAt`. Marks untouched rows `INDEXEDDB_CACHE` and patched rows `D1_LIVE`.
+ */
+export async function patchCachedPurchaseRows<TItem extends { id: string }>(
+  updatedRows: Array<Partial<TItem> & { id: string }>,
+  options?: { overrideVersion?: number; prependNew?: boolean }
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  return patchCachedDeltaRows('purchases', updatedRows, {
+    ...options,
+    prependNew: options?.prependNew ?? true,
+  });
 }
 
 /**
@@ -1057,7 +1116,7 @@ export async function patchCachedProductStocks<
 
   markDataOrigin(nextData, 'INDEXEDDB_CACHE', { deep: false });
 
-  return writePatchedProductsEntry(existing, nextData, existing.version, patchedCount, false);
+  return writePatchedDeltaEntry('products', existing, nextData, existing.version, patchedCount, false);
 }
 
 /**
@@ -1093,7 +1152,7 @@ export async function removeCachedProductRows<TItem extends { id: string }>(
   const nextVersion = hasOverride ? overrideVersion : existing.version;
   const removedCount = existing.data.length - nextData.length;
 
-  return writePatchedProductsEntry(existing, nextData, nextVersion, removedCount, hasOverride);
+  return writePatchedDeltaEntry('products', existing, nextData, nextVersion, removedCount, hasOverride);
 }
 
 /**
