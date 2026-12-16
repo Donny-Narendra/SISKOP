@@ -2251,13 +2251,15 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 ---
 
 ### Phase 121: Shared `IndexedDB` Cache + Delta Sync & In-Place Row Patching pada Halaman Manajemen Pembelian (`/admin/pembelian`)
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 120
 **Objective:** Mengoptimalkan halaman Manajemen Pembelian (`/admin/pembelian` — `src/pages/admin/ManajemenPembelian.tsx`) agar pencarian produk restock menggunakan cache `IndexedDB` bersama (`masterSyncCache('products')` via `loadSyncedProductsCatalog()`, 0 D1 reads), menerapkan cache `IndexedDB` + incremental delta sync (`updated_after`) pada riwayat pembelian, in-place row patching pada kedua cache (produk & riwayat pembelian) pasca simpan/edit pembelian dengan `updated_products` + `purchase` dari backend dan 0 `audit_logs` writes, serta konsistensi pewarnaan 3 lapisan Opsi B (`DataOriginScope` per baris `tr` + `DataOriginValue` Ungu Gelap untuk nilai terhitung memori, label statis tetap Hitam).
 **Plans:**
-- [ ] Plan 121.1: (Wave 1) Migrasi Lokal `0020_idx_purchases_updated_at.sql` (`--local` only) + Delta Sync `GET ?mode=purchases&updated_after=` + Chunked `purchase_items` Lookup + `POST` `updated_products`/`purchase` Payload
-- [ ] Plan 121.2: (Wave 2) Engine `'purchases'` Delta Sync & In-Place `patchCachedPurchaseRows` di `masterSyncCache.ts`, Integrasi `purchaseService.ts` & `purchaseInvoiceService.ts` (Dual-Store Patching + Zero-D1 Invoice Checks) + Unit Tests
-- [ ] Plan 121.3: (Wave 3) Migrasi `ManajemenPembelian.tsx` ke Shared `'products'` & `'purchases'` IndexedDB Delta Cache, Pewarnaan 3 Lapisan Opsi B (`DataOriginScope`/`DataOriginValue`), `ManajemenPembelian.test.tsx`, & Gerbang Verifikasi Empiris Penuh
+- [x] Plan 121.1: (Wave 1) Migrasi Lokal `0020_idx_purchases_updated_at.sql` (`--local` only) + Delta Sync `GET ?mode=purchases&updated_after=` + Chunked `purchase_items` Lookup + `POST` `updated_products`/`purchase` Payload
+- [x] Plan 121.2: (Wave 2) Engine `'purchases'` Delta Sync & In-Place `patchCachedPurchaseRows` di `masterSyncCache.ts`, Integrasi `purchaseService.ts` & `purchaseInvoiceService.ts` (Dual-Store Patching + Zero-D1 Invoice Checks) + Unit Tests
+- [x] Plan 121.3: (Wave 3) Migrasi `ManajemenPembelian.tsx` ke Shared `'products'` & `'purchases'` IndexedDB Delta Cache, Pewarnaan 3 Lapisan Opsi B (`DataOriginScope`/`DataOriginValue`), `ManajemenPembelian.test.tsx`, & Gerbang Verifikasi Empiris Penuh
+**Verification:**
+- `17/17` must-haves PASS (`.gsd/phases/121/VERIFICATION.md`): migrasi `0020_idx_purchases_updated_at.sql` terpasang di `--local` only, `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run`, `npm run build`, dan `.\scripts\validate-all.ps1` lulus 100%.
 
 
 
