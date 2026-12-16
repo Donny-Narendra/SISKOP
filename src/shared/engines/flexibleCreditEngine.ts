@@ -1,3 +1,5 @@
+import { markDataOrigin } from '../../utils/dataOrigin';
+
 /**
  * Mesin 3 — Pure Calculation Engine untuk Piutang Bergulir (`flexible_credits`).
  *
@@ -462,7 +464,7 @@ export function parseFlexibleCreditMonthlySummaryJson(
   raw: unknown
 ): Record<string, FlexibleCreditMonthlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, FlexibleCreditMonthlySummaryBucket> = {};
   for (const [periodKey, value] of Object.entries(parsed)) {
@@ -477,7 +479,7 @@ export function parseFlexibleCreditMonthlySummaryJson(
       end_bal: Math.max(0, toIntFlexibleRupiah(rawBucket.end_bal, 0)),
     };
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 /**
@@ -487,7 +489,7 @@ export function parseFlexibleCreditYearlySummaryJson(
   raw: unknown
 ): Record<string, FlexibleCreditYearlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, FlexibleCreditYearlySummaryBucket> = {};
   for (const [yearKey, value] of Object.entries(parsed)) {
@@ -502,7 +504,7 @@ export function parseFlexibleCreditYearlySummaryJson(
       end_bal: Math.max(0, toIntFlexibleRupiah(rawBucket.end_bal, 0)),
     };
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 export interface HydrateFlexibleCreditRowInput {
@@ -751,23 +753,27 @@ export function rebuildFlexibleCreditSummaries(
   const latestInstallment = normalizedInstallments[normalizedInstallments.length - 1];
   const status: 'ACTIVE' | 'PAID' = remainingBalance === 0 ? 'PAID' : 'ACTIVE';
 
-  return {
-    ...credit,
-    opened_date: normalizedAdditions[0]?.date ?? credit.opened_date,
-    last_addition_date: latestAddition?.date ?? credit.last_addition_date,
-    due_date: latestAddition?.due_date ?? credit.due_date,
-    total_principal_accumulated: totalPrincipal,
-    total_paid: totalPaid,
-    remaining_balance: remainingBalance,
-    addition_count: normalizedAdditions.length,
-    installment_count: normalizedInstallments.length,
-    status,
-    closed_at: status === 'PAID' ? (credit.closed_at ?? latestInstallment?.date ?? null) : null,
-    additions: normalizedAdditions,
-    installments: normalizedInstallments,
-    monthly_summary: monthlySummary,
-    yearly_summary: yearlySummary,
-  };
+  return markDataOrigin(
+    {
+      ...credit,
+      opened_date: normalizedAdditions[0]?.date ?? credit.opened_date,
+      last_addition_date: latestAddition?.date ?? credit.last_addition_date,
+      due_date: latestAddition?.due_date ?? credit.due_date,
+      total_principal_accumulated: totalPrincipal,
+      total_paid: totalPaid,
+      remaining_balance: remainingBalance,
+      addition_count: normalizedAdditions.length,
+      installment_count: normalizedInstallments.length,
+      status,
+      closed_at: status === 'PAID' ? (credit.closed_at ?? latestInstallment?.date ?? null) : null,
+      additions: normalizedAdditions,
+      installments: normalizedInstallments,
+      monthly_summary: monthlySummary,
+      yearly_summary: yearlySummary,
+    },
+    'VIRTUAL_COMPUTED',
+    { deep: true }
+  );
 }
 
 /**

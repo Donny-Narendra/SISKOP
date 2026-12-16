@@ -1,3 +1,5 @@
+import { markDataOrigin } from '../../utils/dataOrigin';
+
 /**
  * Mesin 2 — Pure Calculation Engine untuk Simpanan Anggota ("1 Baris + JSON").
  *
@@ -88,7 +90,7 @@ export function parseDepositSummaryJson(
   raw: unknown
 ): Record<string, DepositMonthlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, DepositMonthlySummaryBucket> = {};
   for (const [periodKey, value] of Object.entries(parsed)) {
@@ -120,7 +122,7 @@ export function parseDepositSummaryJson(
 
     result[trimmedKey] = bucket;
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 /**
@@ -130,7 +132,7 @@ export function parseDepositYearlySummaryJson(
   raw: unknown
 ): Record<string, DepositYearlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, DepositYearlySummaryBucket> = {};
   for (const [yearKey, value] of Object.entries(parsed)) {
@@ -146,7 +148,7 @@ export function parseDepositYearlySummaryJson(
       paid_months: Math.max(0, Math.trunc(Number(rawBucket.paid_months ?? 0)) || 0),
     };
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 export interface DepositMonthlySummaryBucket {
@@ -279,15 +281,19 @@ export function rebuildDepositSummaries(
     nextYearly[yearKey] = yBucket;
   }
 
-  return {
-    ...deposit,
-    balance: runningBalance,
-    total_in_all_time: totalIn,
-    total_out_all_time: totalOut,
-    last_paid_period: lastPaidPeriod,
-    monthly_summary: nextMonthly,
-    yearly_summary: nextYearly,
-  };
+  return markDataOrigin(
+    {
+      ...deposit,
+      balance: runningBalance,
+      total_in_all_time: totalIn,
+      total_out_all_time: totalOut,
+      last_paid_period: lastPaidPeriod,
+      monthly_summary: nextMonthly,
+      yearly_summary: nextYearly,
+    },
+    'VIRTUAL_COMPUTED',
+    { deep: true }
+  );
 }
 
 /**

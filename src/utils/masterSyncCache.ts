@@ -1,4 +1,5 @@
 import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient';
+import { markDataOrigin, setSourceOrigin } from './dataOrigin';
 
 export const MASTER_SYNC_DB_NAME = 'siskop_master_cache_v1';
 export const MASTER_SYNC_DB_VERSION = 1;
@@ -513,6 +514,8 @@ export async function getCachedMasterWithinCooldown<T>(
 
   const cached = await readCacheEntry<T>(tableName);
   if (cached && cached.data !== undefined && isValidSyncVersion(cached.version)) {
+    markDataOrigin(cached.data, 'INDEXEDDB_CACHE', { deep: true });
+    setSourceOrigin(tableName, 'INDEXEDDB_CACHE');
     return {
       data: cached.data,
       version: cached.version,
@@ -538,6 +541,8 @@ export async function getCachedMasterIfFresh<T>(
 
   const cached = await readCacheEntry<T>(tableName);
   if (cached && cached.version === serverVersion && cached.data !== undefined) {
+    markDataOrigin(cached.data, 'INDEXEDDB_CACHE', { deep: true });
+    setSourceOrigin(tableName, 'INDEXEDDB_CACHE');
     return {
       data: cached.data,
       version: cached.version,
@@ -580,6 +585,8 @@ export async function loadSyncedMasterData<T>(
 
   if (!isValidSyncVersion(serverVersion)) {
     const data = await options.fetcher();
+    markDataOrigin(data, 'D1_LIVE', { deep: true });
+    setSourceOrigin(options.tableName, 'D1_LIVE');
     return {
       data,
       version: 0,
@@ -592,6 +599,8 @@ export async function loadSyncedMasterData<T>(
     const cached = await readCacheEntry<T>(options.tableName);
     if (cached && cached.version === serverVersion && cached.data !== undefined) {
       markMasterVersionChecked(options.tableName);
+      markDataOrigin(cached.data, 'INDEXEDDB_CACHE', { deep: true });
+      setSourceOrigin(options.tableName, 'INDEXEDDB_CACHE');
       return {
         data: cached.data,
         version: cached.version,
@@ -610,6 +619,8 @@ export async function loadSyncedMasterData<T>(
     syncedAt,
   });
   markMasterVersionChecked(options.tableName);
+  markDataOrigin(data, 'D1_LIVE', { deep: true });
+  setSourceOrigin(options.tableName, 'D1_LIVE');
 
   return {
     data,
@@ -650,6 +661,9 @@ export async function patchCachedMasterData<T>(
   if (isValidSyncVersion(overrideVersion) && overrideVersion > 0) {
     markMasterVersionChecked(tableName);
   }
+
+  markDataOrigin(nextData, 'INDEXEDDB_CACHE', { deep: true });
+  setSourceOrigin(tableName, 'INDEXEDDB_CACHE');
 
   return {
     data: nextData,

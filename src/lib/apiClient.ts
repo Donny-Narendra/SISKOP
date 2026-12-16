@@ -1,3 +1,5 @@
+import { markDataOrigin } from '../utils/dataOrigin';
+
 export const SESSION_REPLACED_EVENT = 'siskop:session-replaced';
 export const SESSION_REPLACED_CODE = 'SESSION_REPLACED';
 
@@ -80,6 +82,16 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     }
 
     throw new ApiError(response.status, message, parsedBody, errorCode);
+  }
+
+  const method = (options.method || 'GET').toUpperCase();
+  if (
+    method === 'GET' &&
+    !url.includes('/api/sync/versions') &&
+    parsedBody &&
+    typeof parsedBody === 'object'
+  ) {
+    markDataOrigin(parsedBody, 'D1_LIVE', { deep: true });
   }
 
   return parsedBody as T;

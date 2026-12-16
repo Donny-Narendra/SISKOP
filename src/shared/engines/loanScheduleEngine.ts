@@ -1,3 +1,5 @@
+import { markDataOrigin } from '../../utils/dataOrigin';
+
 /**
  * Mesin 1 — Pure Calculation Engine untuk Pinjaman Berjadwal ("1 Baris + JSON").
  *
@@ -198,7 +200,7 @@ export function generateVirtualLoanSchedule(loan: LoanEngineState): VirtualLoanS
     });
   }
 
-  return rows;
+  return markDataOrigin(rows, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 /**
@@ -657,7 +659,7 @@ export function parseLoanMonthlySummaryJson(
   raw?: unknown
 ): Record<string, LoanMonthlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, LoanMonthlySummaryBucket> = {};
   for (const [periodKey, value] of Object.entries(parsed)) {
@@ -672,7 +674,7 @@ export function parseLoanMonthlySummaryJson(
       terms_paid: Math.max(0, Math.trunc(Number(rawBucket.terms_paid ?? 0)) || 0),
     };
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 /**
@@ -682,7 +684,7 @@ export function parseLoanYearlySummaryJson(
   raw?: unknown
 ): Record<string, LoanYearlySummaryBucket> {
   const parsed = parseJsonObjectSafe(raw);
-  if (!parsed) return {};
+  if (!parsed) return markDataOrigin({}, 'VIRTUAL_COMPUTED');
 
   const result: Record<string, LoanYearlySummaryBucket> = {};
   for (const [yearKey, value] of Object.entries(parsed)) {
@@ -698,7 +700,7 @@ export function parseLoanYearlySummaryJson(
       terms_paid: Math.max(0, Math.trunc(Number(rawBucket.terms_paid ?? 0)) || 0),
     };
   }
-  return result;
+  return markDataOrigin(result, 'VIRTUAL_COMPUTED', { deep: true });
 }
 
 /**
