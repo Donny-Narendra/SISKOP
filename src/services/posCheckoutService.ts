@@ -3,6 +3,7 @@ import { getMemberFinancials } from './posCreditService';
 import { getLocalActiveShift, getActiveShiftId, saveLocalActiveShift } from './cashierShiftService';
 import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
 import { patchCachedMasterData } from '../utils/masterSyncCache';
+import { patchRetailCacheAfterCheckout } from '../utils/retailReportCache';
 import {
   applyPosBelanjaSpend,
   inferDepositUsageMode,
@@ -25,6 +26,7 @@ export interface CheckoutPayload {
   memberNrp?: string | null;
   memberName?: string | null;
   cashierId: string | null;
+  cashierName?: string | null;
   shiftId?: string | null;
   cart: any[];
   subtotal: number;
@@ -415,6 +417,7 @@ export const processCheckout = async (
       saleNumber?: string;
       paid_cash?: number;
       shift_id?: string | null;
+      created_at?: string | null;
       flexible_credit?: Record<string, unknown> | null;
     }>('/api/pos/checkout', {
       method: 'POST',
@@ -443,6 +446,43 @@ export const processCheckout = async (
     if (payload.paidCredit > 0 && res.flexible_credit) {
       await patchFlexibleCreditCacheAfterPosCheckout(res.flexible_credit);
       patchedFlexibleCredit = normalizeFlexibleCreditRecord(res.flexible_credit);
+    }
+
+    if (resolvedSaleId) {
+      const computedTotalCogs = (payload.cart || []).reduce((sum, item) => {
+        const qty = Math.max(0, Number(item?.qty ?? item?.quantity ?? 0) || 0);
+        const buyPrice = Math.max(0, Number(item?.buy_price ?? item?.buyPrice ?? 0) || 0);
+        return sum + qty * buyPrice;
+      }, 0);
+
+      try {
+        await patchRetailCacheAfterCheckout({
+          saleId: resolvedSaleId,
+          saleNumber: resolvedSaleNumber || resolvedSaleId,
+          transactionDate: effectiveTxDate,
+          cashierId: payload.cashierId,
+          cashierName:
+            payload.cashierName ??
+            getLocalActiveShift()?.cashier_name ??
+            'Kasir POS',
+          memberId: payload.memberId,
+          memberName: payload.memberName,
+          memberNrp: payload.memberNrp,
+          shiftId: settledShiftId,
+          subtotal: payload.subtotal,
+          discount: payload.discount,
+          totalAmount: payload.totalAmount,
+          paidCash: settledCash,
+          paidDeposit: payload.paidDeposit || 0,
+          paidCredit: payload.paidCredit || 0,
+          paymentScheme: payload.paymentScheme,
+          createdAt: res.created_at ?? new Date().toISOString(),
+          totalCogs: computedTotalCogs,
+          grossProfit: payload.totalAmount - computedTotalCogs,
+        });
+      } catch {
+        // Non-throwing local retail report cache patch after confirmed checkout
+      }
     }
 
     return {
