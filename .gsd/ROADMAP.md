@@ -2238,13 +2238,15 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 ---
 
 ### Phase 120: Migrasi `/admin/produk` ke Cache `IndexedDB` Bersama (`masterSyncCache('products')`) + Delta Row Sync (`updated_after`) & In-Place Row Patching
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 119
 **Objective:** Memindahkan halaman Manajemen Produk (`/admin/produk`) dari query langsung D1 (`fetchProductsPage`) ke cache `IndexedDB` bersama (`masterSyncCache.ts` tabel `'products'`) yang berbagi store tunggal dengan `/admin/kasir`, dilengkapi indeks D1 `idx_products_updated_at` (`0019_idx_products_updated_at.sql`, `--local` ONLY), endpoint delta sync `GET /api/products?updated_after=...`, merge baris berbasis `lastSyncedAt`, in-place row patching pasca mutasi produk/stok/checkout POS, serta pewarnaan asal data per baris (`INDEXEDDB_CACHE` Hitam vs `D1_LIVE` Hijau vs `VIRTUAL_COMPUTED` Ungu Gelap).
 **Plans:**
-- [ ] Plan 120.1: (Wave 1) Indeks D1 `0019_idx_products_updated_at.sql` & Dukungan Delta Sync (`?updated_after=`) + Konsistensi `updated_at` pada Backend API Produk & POS
-- [ ] Plan 120.2: (Wave 2) Engine `lastSyncedAt` Delta Merge, In-Place Row Patching & Per-Row `DataOrigin` Tagging di `masterSyncCache.ts` & `productService.ts` + Unit Tests
-- [ ] Plan 120.3: (Wave 3) Integrasi Cache Bersama Delta-Synced di `/admin/produk` (`ManajemenProduk.tsx`) & `/admin/kasir` (`src/pages/pos/index.tsx`) + Verifikasi Empiris Penuh
+- [x] Plan 120.1: (Wave 1) Indeks D1 `0019_idx_products_updated_at.sql` & Dukungan Delta Sync (`?updated_after=`) + Konsistensi `updated_at` pada Backend API Produk & POS
+- [x] Plan 120.2: (Wave 2) Engine `lastSyncedAt` Delta Merge, In-Place Row Patching & Per-Row `DataOrigin` Tagging di `masterSyncCache.ts` & `productService.ts` + Unit Tests
+- [x] Plan 120.3: (Wave 3) Integrasi Cache Bersama Delta-Synced di `/admin/produk` (`ManajemenProduk.tsx`) & `/admin/kasir` (`src/pages/pos/index.tsx`) + Verifikasi Empiris Penuh
+**Verification:**
+- `17/17` must-haves PASS (`.gsd/phases/120/VERIFICATION.md`): migrasi `0019_idx_products_updated_at.sql` terpasang di `--local` only, `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run`, `npm run build`, dan `.\scripts\validate-all.ps1` lulus 100%.
 
 
 
