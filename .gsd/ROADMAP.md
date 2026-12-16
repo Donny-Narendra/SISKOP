@@ -2235,6 +2235,18 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 - Cutover frontend & exporters (`/admin/clearance` & `/admin/kliring`, `/admin/tutup-bulan`, `/admin/laporan-keuangan`, `/admin/tutup-buku`, `/admin/anggota`, `/admin/setoran`) dengan 0 `audit_logs` writes dan 0 dialog native browser
 - Rekonsiliasi `scripts/backfill-three-engines.mjs` **Rp 0**, `7/7` skenario live local D1 E2E (`wrangler pages dev dist --local --port 8788` + `siskop-db --local`) tercatat di `.gsd/phases/119/E2E-REPORT.md`, `170/170` berkas Vitest (`2.328` tests), `tsc` (frontend & `functions/tsconfig.json`), `npm run build`, dan `validate-all.ps1` lulus 100%
 
+---
+
+### Phase 120: Migrasi `/admin/produk` ke Cache `IndexedDB` Bersama (`masterSyncCache('products')`) + Delta Row Sync (`updated_after`) & In-Place Row Patching
+**Status:** 📋 Planned
+**Depends on:** Phase 119
+**Objective:** Memindahkan halaman Manajemen Produk (`/admin/produk`) dari query langsung D1 (`fetchProductsPage`) ke cache `IndexedDB` bersama (`masterSyncCache.ts` tabel `'products'`) yang berbagi store tunggal dengan `/admin/kasir`, dilengkapi indeks D1 `idx_products_updated_at` (`0019_idx_products_updated_at.sql`, `--local` ONLY), endpoint delta sync `GET /api/products?updated_after=...`, merge baris berbasis `lastSyncedAt`, in-place row patching pasca mutasi produk/stok/checkout POS, serta pewarnaan asal data per baris (`INDEXEDDB_CACHE` Hitam vs `D1_LIVE` Hijau vs `VIRTUAL_COMPUTED` Ungu Gelap).
+**Plans:**
+- [ ] Plan 120.1: (Wave 1) Indeks D1 `0019_idx_products_updated_at.sql` & Dukungan Delta Sync (`?updated_after=`) + Konsistensi `updated_at` pada Backend API Produk & POS
+- [ ] Plan 120.2: (Wave 2) Engine `lastSyncedAt` Delta Merge, In-Place Row Patching & Per-Row `DataOrigin` Tagging di `masterSyncCache.ts` & `productService.ts` + Unit Tests
+- [ ] Plan 120.3: (Wave 3) Integrasi Cache Bersama Delta-Synced di `/admin/produk` (`ManajemenProduk.tsx`) & `/admin/kasir` (`src/pages/pos/index.tsx`) + Verifikasi Empiris Penuh
+
+
 
 
 
