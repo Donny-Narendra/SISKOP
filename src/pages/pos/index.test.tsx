@@ -107,12 +107,16 @@ import POSPage, {
 } from './index';
 import { submitQuickAddProduct } from '../../components/pos/QuickAddProductModal';
 import { getMemberFinancials } from '../../services/posCreditService';
+import { loadSyncedProductsCatalog } from '../../services/productService';
 import type { Produk } from '../../services/koperasiService';
+import { getDataOrigin } from '../../utils/dataOrigin';
 import {
   LEGACY_POS_CATALOG_CACHE_KEY,
   clearAllMasterSyncCache,
   getCachedMasterIfFresh,
   patchCachedMasterData,
+  patchCachedProductRows,
+  patchCachedProductStocks,
 } from '../../utils/masterSyncCache';
 
 function makeVersionsResponse(versions: Record<string, number>): Response {
@@ -869,5 +873,86 @@ describe('POSPage (/admin/kasir) - Synced Active Members, Products Cache & Live 
       expect.stringContaining('/api/flexible-credits'),
       expect.anything()
     );
+  });
+
+  it('patchCachedProductStocks & patchCachedProductRows share products cache with /admin/produk without advancing lastSyncedAt (0 D1 reads on navigation)', async () => {
+    let nowMs = 1_700_200_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+    const anchorIso = '2026-12-12T04:00:00.000Z';
+    const fetchSpy = vi.fn(async () => makeVersionsResponse({ products: 7 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const p1 = makeProduct({
+      id: 'p-1',
+      sku: 'SKU-1',
+      name: 'Beras 5kg',
+      stock: 5,
+      sell_price: 65000,
+      updated_at: anchorIso,
+    });
+    const p2 = makeProduct({
+      id: 'p-2',
+      sku: 'SKU-2',
+      name: 'Minyak 1L',
+      stock: 10,
+      sell_price: 18000,
+      updated_at: anchorIso,
+    });
+
+    mockApiFetch
+      .mockResolvedValueOnce({
+        products: [p1, p2],
+        sync_version: 7,
+        server_max_updated_at: anchorIso,
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        delta: true,
+        sync_version: 7,
+        server_max_updated_at: anchorIso,
+      });
+
+    // 1. POS mounts and loads catalog via loadSyncedProductsCatalog
+    const posInitial = await fetchSyncedPosCatalogData();
+    expect(posInitial.source).toBe('network');
+    expect(posInitial.lastSyncedAt).toBe(anchorIso);
+    expect(posInitial.data.map((p) => p.id)).toEqual(['p-1', 'p-2']);
+
+    // 2. POS checkout deducts all 5 units of p-1 (to 0) via patchCachedProductStocks
+    const stockPatchRes = await patchCachedProductStocks<Produk>([
+      { product_id: 'p-1', barcode: 'SKU-1', qty: 5 },
+    ]);
+    expect(stockPatchRes).not.toBeNull();
+    expect(stockPatchRes?.lastSyncedAt).toBe(anchorIso); // MUST NOT advance lastSyncedAt
+    expect(getDataOrigin(stockPatchRes?.data.find((p) => p.id === 'p-1'))).toBe('D1_LIVE');
+    expect(getDataOrigin(stockPatchRes?.data.find((p) => p.id === 'p-2'))).toBe('INDEXEDDB_CACHE');
+
+    // 3. Inline price edit & quick-add patch via patchCachedProductRows preserve lastSyncedAt
+    const pricePatchRes = await patchCachedProductRows<Produk>([
+      { id: 'p-2', sell_price: 19500 },
+    ]);
+    expect(pricePatchRes?.lastSyncedAt).toBe(anchorIso);
+
+    // 4. Immediately navigate /admin/kasir -> /admin/produk within cooldown (0 D1 reads)
+    nowMs += 2_000;
+    const adminProductsLoad = await loadSyncedProductsCatalog();
+    expect(adminProductsLoad.source).toBe('cache');
+    expect(adminProductsLoad.syncMode).toBe('cache');
+    expect(adminProductsLoad.lastSyncedAt).toBe(anchorIso);
+    expect(adminProductsLoad.data.find((p) => p.id === 'p-1')?.stock).toBe(0); // 0-stock preserved!
+    expect(adminProductsLoad.data.find((p) => p.id === 'p-2')?.sell_price).toBe(19500);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1); // Only initial mount fetch!
+
+    // 5. Parked modal close / reload uses forceDeltaCheck -> lightweight ?updated_after= query
+    const deltaSyncRes = await fetchSyncedPosCatalogData({ forceDeltaCheck: true });
+    expect(deltaSyncRes.syncMode).toBe('delta');
+    expect(mockApiFetch).toHaveBeenNthCalledWith(
+      2,
+      `/api/products?updated_after=${encodeURIComponent(anchorIso)}`,
+      { method: 'GET' }
+    );
+    // Active in-stock POS catalog hides 0-stock p-1 while full admin catalog kept it
+    expect(deltaSyncRes.data.map((p) => p.id)).toEqual(['p-2']);
   });
 });
