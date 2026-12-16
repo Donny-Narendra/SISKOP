@@ -48,10 +48,11 @@ import {
 import { apiFetch } from '../../lib/apiClient';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import { getSyncedActiveMembers, Produk, type Anggota } from '../../services/koperasiService';
-import { getSyncedPosCatalog } from '../../services/productService';
+import { loadSyncedProductsCatalog } from '../../services/productService';
 import {
   getServerSyncVersions,
-  patchCachedMasterData,
+  patchCachedProductRows,
+  patchCachedProductStocks,
   type SyncedMasterLoadResult,
   type SyncVersionsResponse,
 } from '../../utils/masterSyncCache';
@@ -85,6 +86,7 @@ export interface CatalogStockDeductionItem {
 
 export interface LoadProductCatalogOptions {
   forceRefresh?: boolean;
+  forceDeltaCheck?: boolean;
   prefetchedVersions?: SyncVersionsResponse | null;
   showFeedback?: boolean;
   background?: boolean;
@@ -210,19 +212,29 @@ export async function fetchSyncedActivePosMembers(options?: {
 
 export async function fetchSyncedPosCatalogData(options?: {
   forceRefresh?: boolean;
+  forceDeltaCheck?: boolean;
   prefetchedVersions?: SyncVersionsResponse | null;
 }): Promise<SyncedMasterLoadResult<Produk[]>> {
   const nextOptions: {
-    forceRefresh?: boolean;
+    activeOnly: boolean;
+    inStockOnly: boolean;
+    forceFullRefresh?: boolean;
+    forceDeltaCheck?: boolean;
     prefetchedVersions?: SyncVersionsResponse | null;
-  } = {};
+  } = {
+    activeOnly: true,
+    inStockOnly: true,
+  };
   if (options?.forceRefresh !== undefined) {
-    nextOptions.forceRefresh = options.forceRefresh;
+    nextOptions.forceFullRefresh = options.forceRefresh;
+  }
+  if (options?.forceDeltaCheck !== undefined) {
+    nextOptions.forceDeltaCheck = options.forceDeltaCheck;
   }
   if (options?.prefetchedVersions !== undefined) {
     nextOptions.prefetchedVersions = options.prefetchedVersions;
   }
-  return getSyncedPosCatalog(nextOptions);
+  return loadSyncedProductsCatalog(nextOptions);
 }
 
 export async function loadPosInitialMasterSync(deps?: {
@@ -280,6 +292,7 @@ export async function executePosCatalogSync(params: {
   try {
     const syncRes = await fetchSyncedPosCatalogData({
       forceRefresh: options?.forceRefresh,
+      forceDeltaCheck: options?.forceDeltaCheck,
       prefetchedVersions: options?.prefetchedVersions,
     });
     onProducts(syncRes.data);
@@ -419,9 +432,7 @@ export default function POSPage() {
   const syncLocalCatalogStock = useCallback((deductItems: CatalogStockDeductionItem[]) => {
     if (!deductItems || deductItems.length === 0) return;
     setProducts((prev) => applyCatalogStockDeduction(prev, deductItems, { activeInStockOnly: true }));
-    void patchCachedMasterData<Produk[]>('products', (cached) =>
-      applyCatalogStockDeduction(cached, deductItems)
-    );
+    void patchCachedProductStocks<Produk>(deductItems);
   }, []);
 
   const refreshParkedCount = useCallback(async () => {
@@ -899,7 +910,7 @@ export default function POSPage() {
       setInitialPaymentMethod('Tunai');
     }
     refreshParkedCount();
-    void loadProductCatalog({ forceRefresh: true });
+    void loadProductCatalog({ forceDeltaCheck: true });
     setTimeout(() => searchInputRef.current?.focus(), 100);
   };
 
@@ -1166,7 +1177,7 @@ export default function POSPage() {
         onClose={() => {
           setModals(m => ({...m, parked: false}));
           refreshParkedCount();
-          void loadProductCatalog({ forceRefresh: true });
+          void loadProductCatalog({ forceDeltaCheck: true });
           setTimeout(() => searchInputRef.current?.focus(), 100);
         }}
         onReload={handleReloadParked}
@@ -1214,6 +1225,10 @@ export default function POSPage() {
         }}
         onSuccess={(productId, newPrice) => {
           const targetBarcode = editingPriceItem?.barcode;
+          const resolvedId =
+            products.find(
+              (p) => p.id === productId || (targetBarcode && p.sku === targetBarcode)
+            )?.id || productId;
           setCart((prev) =>
             prev.map((cartItem) =>
               cartItem.id === productId ||
@@ -1224,9 +1239,7 @@ export default function POSPage() {
             )
           );
           setProducts((prev) => applyCatalogPriceUpdate(prev, productId, newPrice, targetBarcode));
-          void patchCachedMasterData<Produk[]>('products', (cached) =>
-            applyCatalogPriceUpdate(cached, productId, newPrice, targetBarcode)
-          );
+          void patchCachedProductRows<Produk>([{ id: resolvedId, sell_price: newPrice }]);
         }}
       />
       {/* Modal Tambah Barang Cepat dari Kasir (0 extra D1 read) */}
@@ -1241,11 +1254,10 @@ export default function POSPage() {
           setProducts((prev) =>
             applyQuickAddProductToCatalog(prev, createdProduct, { activeInStockOnly: true })
           );
-          void patchCachedMasterData<Produk[]>(
-            'products',
-            (cached) => applyQuickAddProductToCatalog(cached, createdProduct),
-            syncVersion
-          );
+          void patchCachedProductRows<Produk>([createdProduct], {
+            prependNew: true,
+            overrideVersion: syncVersion,
+          });
 
           setCart((prev) => {
             const existingIdx = prev.findIndex(
