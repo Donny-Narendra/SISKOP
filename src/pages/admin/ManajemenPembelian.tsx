@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCheck, ClipboardCheck, Edit3, Eye, FileDown, Loader2, Printer, RefreshCw, X } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete from '../../components/common/ProductSearchAutocomplete';
 import { type Produk } from '../../services/koperasiService';
 import { loadSyncedProductsCatalog } from '../../services/productService';
@@ -979,12 +979,12 @@ export default function ManajemenPembelian({
   if (isFormOpen) {
     return (
       <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin="INDEXEDDB_CACHE">
         <div className="flex flex-col gap-6">
           <div className="flex items-center justify-between">
             <div>
-              <h1 className="text-display-sm font-display-sm text-primary">Input Faktur Pembelian</h1>
-              <p className="text-body-lg text-on-surface-variant mt-2">Catat barang masuk dari supplier</p>
+              <h1 data-origin-static="true" className="text-display-sm font-display-sm text-primary">Input Faktur Pembelian</h1>
+              <p data-origin-static="true" className="text-body-lg text-on-surface-variant mt-2">Catat barang masuk dari supplier</p>
             </div>
             <button
               onClick={() => setIsFormOpen(false)}
@@ -996,11 +996,11 @@ export default function ManajemenPembelian({
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="md:col-span-1 flex flex-col gap-4 bg-surface p-6 rounded-2xl shadow-sm border border-outline-variant">
-              <h2 className="text-title-md font-medium text-on-surface border-b border-outline-variant/30 pb-3">Informasi Faktur</h2>
+              <h2 data-origin-static="true" className="text-title-md font-medium text-on-surface border-b border-outline-variant/30 pb-3">Informasi Faktur</h2>
 
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-label-md font-label-md text-on-surface-variant">No. Faktur</label>
+                  <label data-origin-static="true" className="text-label-md font-label-md text-on-surface-variant">No. Faktur</label>
                   {!isManualNoFaktur ? (
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-700 border border-emerald-500/20">
                       Otomatis • Unik
@@ -1039,7 +1039,7 @@ export default function ManajemenPembelian({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-label-md font-label-md text-on-surface-variant">Tanggal</label>
+                <label data-origin-static="true" className="text-label-md font-label-md text-on-surface-variant">Tanggal</label>
                 <input
                   type="date"
                   value={tanggal}
@@ -1058,7 +1058,7 @@ export default function ManajemenPembelian({
 
             <div className="md:col-span-2 flex flex-col gap-4 bg-surface p-6 rounded-2xl shadow-sm border border-outline-variant">
               <div className="flex justify-between items-center border-b border-outline-variant/30 pb-3">
-                <h2 className="text-title-md font-medium text-on-surface">Daftar Barang</h2>
+                <h2 data-origin-static="true" className="text-title-md font-medium text-on-surface">Daftar Barang</h2>
                 <button
                   onClick={handleOpenItemModal}
                   className="flex items-center gap-1 bg-secondary/10 text-secondary px-3 py-1.5 rounded text-sm font-medium hover:bg-secondary/20 transition-colors"
@@ -1069,7 +1069,7 @@ export default function ManajemenPembelian({
               </div>
 
               {items.length === 0 ? (
-                <div className="py-8 text-center text-on-surface-variant">
+                <div data-origin-static="true" className="py-8 text-center text-on-surface-variant">
                   <p>Belum ada barang di faktur ini.</p>
                   <p className="text-sm">Klik "Tambah Barang" untuk mulai memasukkan produk.</p>
                 </div>
@@ -1091,8 +1091,10 @@ export default function ManajemenPembelian({
                           <td className="py-3 text-body-md text-on-surface">{getProductName(item.produkId)}</td>
                           <td className="py-3 text-body-md text-on-surface text-right">{item.qty}</td>
                           <td className="py-3 text-body-md text-on-surface text-right">Rp {item.hargaBeli.toLocaleString('id-ID')}</td>
-                          <td className="py-3 text-body-md font-medium text-on-surface text-right">
-                            Rp {(item.qty * item.hargaBeli).toLocaleString('id-ID')}
+                          <td className="py-3 text-body-md font-medium text-right">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              Rp {(item.qty * item.hargaBeli).toLocaleString('id-ID')}
+                            </DataOriginValue>
                           </td>
                           <td className="py-3 text-right">
                             <button
@@ -1107,9 +1109,11 @@ export default function ManajemenPembelian({
                     </tbody>
                     <tfoot>
                       <tr>
-                        <td colSpan={3} className="py-4 text-right font-medium text-on-surface">Total Faktur:</td>
-                        <td className="py-4 text-right font-bold text-primary text-title-md">
-                          Rp {cartTotal.toLocaleString('id-ID')}
+                        <td colSpan={3} data-origin-static="true" className="py-4 text-right font-medium text-on-surface">Total Faktur:</td>
+                        <td className="py-4 text-right font-bold text-title-md">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="cart-total-value">
+                            Rp {cartTotal.toLocaleString('id-ID')}
+                          </DataOriginValue>
                         </td>
                         <td></td>
                       </tr>
@@ -1136,14 +1140,14 @@ export default function ManajemenPembelian({
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
             <div className="bg-surface rounded-2xl w-full max-w-md overflow-visible shadow-lg border border-outline-variant/30">
               <div className="p-4 border-b border-outline-variant/30 flex justify-between items-center">
-                <h3 className="font-medium text-on-surface">Tambah Barang Masuk</h3>
+                <h3 data-origin-static="true" className="font-medium text-on-surface">Tambah Barang Masuk</h3>
                 <button onClick={() => setIsItemModalOpen(false)} className="text-on-surface-variant">
                   <span className="material-symbols-outlined">close</span>
                 </button>
               </div>
               <form onSubmit={handleAddItem} className="p-4 flex flex-col gap-4">
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-label-md text-on-surface-variant">Produk</label>
+                  <label data-origin-static="true" className="text-label-md text-on-surface-variant">Produk</label>
                   <ProductSearchAutocomplete
                     products={products}
                     selectedProductId={selectedProductId}
@@ -1165,7 +1169,7 @@ export default function ManajemenPembelian({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-label-md text-on-surface-variant">Qty</label>
+                    <label data-origin-static="true" className="text-label-md text-on-surface-variant">Qty</label>
                     <input
                       ref={qtyInputRef}
                       type="number"
@@ -1177,7 +1181,7 @@ export default function ManajemenPembelian({
                     />
                   </div>
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-label-md text-on-surface-variant">Harga Beli Satuan</label>
+                    <label data-origin-static="true" className="text-label-md text-on-surface-variant">Harga Beli Satuan</label>
                     <input
                       type="number"
                       value={hargaBeli}
@@ -1207,13 +1211,13 @@ export default function ManajemenPembelian({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin="INDEXEDDB_CACHE">
       <div className="flex flex-col gap-6">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
             <div>
-              <h1 className="text-display-sm font-display-sm text-primary">Manajemen Pembelian</h1>
-              <p className="text-body-lg text-on-surface-variant mt-2">Riwayat faktur pembelian / barang masuk</p>
+              <h1 data-origin-static="true" className="text-display-sm font-display-sm text-primary">Manajemen Pembelian</h1>
+              <p data-origin-static="true" className="text-body-lg text-on-surface-variant mt-2">Riwayat faktur pembelian / barang masuk</p>
             </div>
             {syncMeta && (
               <span
@@ -1294,40 +1298,48 @@ export default function ManajemenPembelian({
         {/* KPI Summary Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
-            <span className="text-label-sm font-semibold text-on-surface-variant">Total Faktur</span>
-            <p
+            <span data-origin-static="true" className="text-label-sm font-semibold text-on-surface-variant">Total Faktur</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
               data-testid="kpi-total-invoices"
               className="text-2xl font-bold mt-1 tabular-nums"
             >
               {kpis.totalInvoicesCount.toLocaleString('id-ID')}
-            </p>
+            </DataOriginValue>
           </div>
           <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
-            <span className="text-label-sm font-semibold text-on-surface-variant">Total Nilai Pembelian</span>
-            <p
+            <span data-origin-static="true" className="text-label-sm font-semibold text-on-surface-variant">Total Nilai Pembelian</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
               data-testid="kpi-total-purchase-value"
               className="text-2xl font-bold mt-1 tabular-nums"
             >
               Rp {kpis.totalPurchaseValue.toLocaleString('id-ID')}
-            </p>
+            </DataOriginValue>
           </div>
           <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
-            <span className="text-label-sm font-semibold text-on-surface-variant">Nilai Terfilter</span>
-            <p
+            <span data-origin-static="true" className="text-label-sm font-semibold text-on-surface-variant">Nilai Terfilter</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
               data-testid="kpi-filtered-purchase-value"
               className="text-2xl font-bold mt-1 tabular-nums"
             >
               Rp {kpis.filteredPurchaseValue.toLocaleString('id-ID')}
-            </p>
+            </DataOriginValue>
           </div>
           <div className="bg-surface rounded-xl border border-outline-variant p-4 shadow-2xs">
-            <span className="text-label-sm font-semibold text-on-surface-variant">Total Item Masuk</span>
-            <p
+            <span data-origin-static="true" className="text-label-sm font-semibold text-on-surface-variant">Total Item Masuk</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              as="p"
               data-testid="kpi-total-items-qty"
               className="text-2xl font-bold mt-1 tabular-nums"
             >
               {kpis.totalItemsQty.toLocaleString('id-ID')}
-            </p>
+            </DataOriginValue>
           </div>
         </div>
 
@@ -1350,7 +1362,7 @@ export default function ManajemenPembelian({
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2 bg-surface px-3 py-1.5 rounded-xl border border-outline-variant">
-              <label htmlFor="purchase-start-date" className="text-label-sm text-on-surface-variant">Dari</label>
+              <label data-origin-static="true" htmlFor="purchase-start-date" className="text-label-sm text-on-surface-variant">Dari</label>
               <input
                 id="purchase-start-date"
                 data-testid="purchase-start-date-input"
@@ -1364,7 +1376,7 @@ export default function ManajemenPembelian({
               />
             </div>
             <div className="flex items-center gap-2 bg-surface px-3 py-1.5 rounded-xl border border-outline-variant">
-              <label htmlFor="purchase-end-date" className="text-label-sm text-on-surface-variant">Sampai</label>
+              <label data-origin-static="true" htmlFor="purchase-end-date" className="text-label-sm text-on-surface-variant">Sampai</label>
               <input
                 id="purchase-end-date"
                 data-testid="purchase-end-date-input"
@@ -1411,15 +1423,15 @@ export default function ManajemenPembelian({
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={5} className="p-8 text-center text-on-surface-variant">Memuat data faktur...</td>
+                    <td colSpan={5} data-origin-static="true" className="p-8 text-center text-on-surface-variant">Memuat data faktur...</td>
                   </tr>
                 ) : fakturList.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="p-8 text-center text-on-surface-variant">Belum ada riwayat pembelian.</td>
+                    <td colSpan={5} data-origin-static="true" className="p-8 text-center text-on-surface-variant">Belum ada riwayat pembelian.</td>
                   </tr>
                 ) : paginatedFakturList.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="p-8 text-center text-on-surface-variant">
+                    <td colSpan={5} data-origin-static="true" className="p-8 text-center text-on-surface-variant">
                       {searchQuery
                         ? `Faktur tidak ditemukan untuk pencarian "${searchQuery}".`
                         : 'Tidak ada faktur pembelian yang sesuai dengan filter saat ini.'}
@@ -1427,7 +1439,13 @@ export default function ManajemenPembelian({
                   </tr>
                 ) : (
                   paginatedFakturList.map((faktur) => (
-                    <tr key={faktur.id} className="border-b border-outline-variant/50 hover:bg-surface-container-lowest/50 transition-colors">
+                    <DataOriginScope
+                      as="tr"
+                      key={faktur.id}
+                      source={faktur}
+                      fallback="INDEXEDDB_CACHE"
+                      className="border-b border-outline-variant/50 hover:bg-surface-container-lowest/50 transition-colors"
+                    >
                       <td className="p-4 text-body-md text-on-surface">{faktur.tanggal}</td>
                       <td className="p-4 text-title-sm font-medium text-on-surface">{faktur.noFaktur}</td>
                       <td className="p-4 text-body-md text-on-surface text-right">{faktur.items.length} Macam</td>
@@ -1461,7 +1479,7 @@ export default function ManajemenPembelian({
                           </button>
                         )}
                       </td>
-                    </tr>
+                    </DataOriginScope>
                   ))
                 )}
               </tbody>
@@ -1471,7 +1489,7 @@ export default function ManajemenPembelian({
           {/* Pagination Footer */}
           <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-outline-variant">
             <div className="flex flex-wrap items-center gap-2 text-on-surface-variant">
-              <span>
+              <span data-origin-static="true">
                 Menampilkan {totalFaktur === 0 ? 0 : (safePage - 1) * itemsPerPage + 1}-
                 {Math.min(safePage * itemsPerPage, totalFaktur)} dari {totalFaktur} faktur
               </span>
@@ -1489,10 +1507,15 @@ export default function ManajemenPembelian({
                 <option value={100}>100 / halaman</option>
               </select>
               <span className="ml-2 pl-2 border-l border-outline-variant/60">
-                Total Nilai Terfilter:{' '}
-                <strong data-testid="filtered-total-value" className="tabular-nums">
+                <span data-origin-static="true">Total Nilai Terfilter:</span>{' '}
+                <DataOriginValue
+                  origin="VIRTUAL_COMPUTED"
+                  as="strong"
+                  data-testid="filtered-total-value"
+                  className="tabular-nums"
+                >
                   Rp {kpis.filteredPurchaseValue.toLocaleString('id-ID')}
-                </strong>
+                </DataOriginValue>
               </span>
             </div>
 
@@ -1525,7 +1548,7 @@ export default function ManajemenPembelian({
           <div className="bg-surface rounded-2xl w-full max-w-4xl overflow-hidden shadow-lg border border-outline-variant/30 flex flex-col max-h-[90vh]">
             <div className="p-6 border-b border-outline-variant/30 flex justify-between items-center bg-surface-container-lowest">
               <div>
-                <h2 className="text-title-lg font-title-lg text-on-surface">Detail & Verifikasi Faktur</h2>
+                <h2 data-origin-static="true" className="text-title-lg font-title-lg text-on-surface">Detail & Verifikasi Faktur</h2>
                 <p className="text-body-md text-on-surface-variant mt-1 font-mono">{selectedFaktur.noFaktur} - {selectedFaktur.tanggal}</p>
               </div>
               <button onClick={handleCloseDetailModal} className="text-on-surface-variant hover:text-on-surface">
@@ -1537,7 +1560,7 @@ export default function ManajemenPembelian({
               {/* Daftar Barang & Checklist Kecocokan */}
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                  <h3 className="text-title-sm font-medium text-on-surface">Daftar Barang & Checklist Kecocokan</h3>
+                  <h3 data-origin-static="true" className="text-title-sm font-medium text-on-surface">Daftar Barang & Checklist Kecocokan</h3>
                   <button
                     type="button"
                     onClick={handleCheckAllMatch}
@@ -1572,12 +1595,20 @@ export default function ManajemenPembelian({
                         };
 
                         return (
-                          <tr key={itemKey} className="border-b border-outline-variant/30 hover:bg-surface-container-lowest/30">
+                          <DataOriginScope
+                            as="tr"
+                            key={itemKey}
+                            source={selectedFaktur}
+                            fallback="INDEXEDDB_CACHE"
+                            className="border-b border-outline-variant/30 hover:bg-surface-container-lowest/30"
+                          >
                             <td className="py-3 px-4 text-body-md text-on-surface">{getProductName(item.produkId, item.productName)}</td>
                             <td className="py-3 px-3 text-body-md text-on-surface text-right">{item.qty}</td>
                             <td className="py-3 px-3 text-body-md text-on-surface text-right">Rp {item.hargaBeli.toLocaleString('id-ID')}</td>
-                            <td className="py-3 px-3 text-body-md font-medium text-on-surface text-right">
-                              Rp {(item.qty * item.hargaBeli).toLocaleString('id-ID')}
+                            <td className="py-3 px-3 text-body-md font-medium text-right">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                Rp {(item.qty * item.hargaBeli).toLocaleString('id-ID')}
+                              </DataOriginValue>
                             </td>
                             <td className="py-3 px-2.5 text-center">
                               <input
@@ -1615,15 +1646,17 @@ export default function ManajemenPembelian({
                                 className="w-full min-w-[120px] px-2.5 py-1 text-body-sm bg-surface-container-lowest border border-outline-variant rounded-md focus:border-primary focus:ring-1 focus:ring-primary outline-none"
                               />
                             </td>
-                          </tr>
+                          </DataOriginScope>
                         );
                       })}
                     </tbody>
                     <tfoot>
                       <tr className="bg-surface-container-lowest/50">
-                        <td colSpan={3} className="py-3 px-4 text-right font-medium text-on-surface">Total:</td>
-                        <td className="py-3 px-3 text-right font-bold text-primary text-title-md">
-                          Rp {selectedFaktur.totalNilai.toLocaleString('id-ID')}
+                        <td colSpan={3} data-origin-static="true" className="py-3 px-4 text-right font-medium text-on-surface">Total:</td>
+                        <td className="py-3 px-3 text-right font-bold text-title-md">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="detail-total-value">
+                            Rp {selectedFaktur.totalNilai.toLocaleString('id-ID')}
+                          </DataOriginValue>
                         </td>
                         <td colSpan={4} />
                       </tr>
@@ -1634,7 +1667,7 @@ export default function ManajemenPembelian({
 
               {/* Formulir Checklist Kecocokan Barang & Faktur */}
               <div className="p-4 bg-surface-container-lowest rounded-xl border border-outline-variant/40 flex flex-col gap-3">
-                <h3 className="text-title-sm font-medium text-on-surface flex items-center gap-2">
+                <h3 data-origin-static="true" className="text-title-sm font-medium text-on-surface flex items-center gap-2">
                   <ClipboardCheck className="w-4 h-4 text-primary" />
                   Formulir Checklist Kecocokan Barang &amp; Faktur
                 </h3>
@@ -1650,12 +1683,12 @@ export default function ManajemenPembelian({
                         onChange={() => handleToggleGeneralCheck(key)}
                         className="mt-0.5 w-4 h-4 rounded border-outline text-primary focus:ring-primary cursor-pointer shrink-0"
                       />
-                      <span className="text-body-sm text-on-surface leading-snug">{label}</span>
+                      <span data-origin-static="true" className="text-body-sm text-on-surface leading-snug">{label}</span>
                     </label>
                   ))}
                 </div>
                 <div className="flex flex-col gap-1.5 mt-1">
-                  <label className="text-label-md font-label-md text-on-surface-variant">
+                  <label data-origin-static="true" className="text-label-md font-label-md text-on-surface-variant">
                     Catatan Pemeriksa Gudang
                   </label>
                   <textarea
@@ -1674,18 +1707,18 @@ export default function ManajemenPembelian({
 
               {/* Riwayat Perubahan (Audit Trail) */}
               <div className="flex flex-col gap-3 pt-4 border-t border-outline-variant/30">
-                <h3 className="text-title-sm font-medium text-on-surface flex items-center gap-2">
+                <h3 data-origin-static="true" className="text-title-sm font-medium text-on-surface flex items-center gap-2">
                   <span className="material-symbols-outlined text-[20px] text-primary">history</span>
                   Riwayat Perubahan (Audit Trail)
                 </h3>
 
                 {isLoadingAudit ? (
-                  <div className="p-4 bg-surface-container-lowest rounded-xl border border-outline-variant/30 text-center text-on-surface-variant text-body-sm flex items-center justify-center gap-2">
+                  <div data-origin-static="true" className="p-4 bg-surface-container-lowest rounded-xl border border-outline-variant/30 text-center text-on-surface-variant text-body-sm flex items-center justify-center gap-2">
                     <Loader2 className="w-4 h-4 animate-spin text-primary" />
                     Memuat riwayat perubahan...
                   </div>
                 ) : auditLogs.length === 0 ? (
-                  <div className="p-4 bg-surface-container-lowest rounded-xl border border-outline-variant/30 text-center text-on-surface-variant text-body-sm">
+                  <div data-origin-static="true" className="p-4 bg-surface-container-lowest rounded-xl border border-outline-variant/30 text-center text-on-surface-variant text-body-sm">
                     Belum ada riwayat koreksi pada faktur ini.
                   </div>
                 ) : (
@@ -1752,8 +1785,8 @@ export default function ManajemenPembelian({
           <div className="bg-surface rounded-2xl w-full max-w-3xl overflow-hidden shadow-lg border border-outline-variant/30 flex flex-col max-h-[90vh]">
             <div className="p-6 border-b border-outline-variant/30 flex justify-between items-center bg-surface-container-lowest">
               <div>
-                <h2 className="text-title-lg font-title-lg text-on-surface">Edit Faktur Pembelian: {editingFaktur.noFaktur}</h2>
-                <p className="text-body-md text-on-surface-variant mt-0.5">
+                <h2 data-origin-static="true" className="text-title-lg font-title-lg text-on-surface">Edit Faktur Pembelian: {editingFaktur.noFaktur}</h2>
+                <p data-origin-static="true" className="text-body-md text-on-surface-variant mt-0.5">
                   Sesuaikan nomor faktur, tanggal, kuantitas, atau harga beli barang
                 </p>
               </div>
@@ -1776,7 +1809,7 @@ export default function ManajemenPembelian({
                 {/* Header Inputs: No. Faktur & Tanggal */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-surface-container-lowest p-4 rounded-xl border border-outline-variant/30">
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-label-md font-label-md text-on-surface-variant">No. Faktur</label>
+                    <label data-origin-static="true" className="text-label-md font-label-md text-on-surface-variant">No. Faktur</label>
                     <input
                       type="text"
                       value={editNoFaktur}
@@ -1787,7 +1820,7 @@ export default function ManajemenPembelian({
                     />
                   </div>
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-label-md font-label-md text-on-surface-variant">Tanggal</label>
+                    <label data-origin-static="true" className="text-label-md font-label-md text-on-surface-variant">Tanggal</label>
                     <input
                       type="date"
                       value={editTanggal}
@@ -1800,7 +1833,7 @@ export default function ManajemenPembelian({
 
                 {/* Items Table */}
                 <div className="flex flex-col gap-2">
-                  <h3 className="text-title-sm font-medium text-on-surface">Rincian Barang & Penyesuaian</h3>
+                  <h3 data-origin-static="true" className="text-title-sm font-medium text-on-surface">Rincian Barang & Penyesuaian</h3>
                   <div className="border border-outline-variant/40 rounded-xl overflow-hidden">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -1837,19 +1870,23 @@ export default function ManajemenPembelian({
                                 required
                               />
                             </td>
-                            <td className="py-2.5 px-4 text-right text-body-sm font-medium text-on-surface">
-                              Rp {((item.qty || 0) * (item.hargaBeli || 0)).toLocaleString('id-ID')}
+                            <td className="py-2.5 px-4 text-right text-body-sm font-medium">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                Rp {((item.qty || 0) * (item.hargaBeli || 0)).toLocaleString('id-ID')}
+                              </DataOriginValue>
                             </td>
                           </tr>
                         ))}
                       </tbody>
                       <tfoot>
                         <tr className="bg-surface-container-lowest/50">
-                          <td colSpan={3} className="py-3 px-4 text-right font-medium text-on-surface text-body-sm">
+                          <td colSpan={3} data-origin-static="true" className="py-3 px-4 text-right font-medium text-on-surface text-body-sm">
                             Total Faktur Baru:
                           </td>
-                          <td className="py-3 px-4 text-right font-bold text-primary text-title-sm">
-                            Rp {editCartTotal.toLocaleString('id-ID')}
+                          <td className="py-3 px-4 text-right font-bold text-title-sm">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="edit-cart-total-value">
+                              Rp {editCartTotal.toLocaleString('id-ID')}
+                            </DataOriginValue>
                           </td>
                         </tr>
                       </tfoot>
@@ -1860,10 +1897,10 @@ export default function ManajemenPembelian({
                 {/* Reason Textarea (Required, >= 10 chars) */}
                 <div className="flex flex-col gap-1.5 bg-surface-container-lowest p-4 rounded-xl border border-outline-variant/30">
                   <div className="flex items-center justify-between">
-                    <label className="text-label-md font-label-md text-on-surface">
+                    <label data-origin-static="true" className="text-label-md font-label-md text-on-surface">
                       Alasan Perubahan / Koreksi <span className="text-error font-bold">*</span>
                     </label>
-                    <span className="text-xs text-on-surface-variant">Wajib diisi</span>
+                    <span data-origin-static="true" className="text-xs text-on-surface-variant">Wajib diisi</span>
                   </div>
                   <textarea
                     value={changeReason}
