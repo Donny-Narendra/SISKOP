@@ -115,6 +115,18 @@ export function getDataOrigin(
   return fallback;
 }
 
+export function peekDataOrigin(input: unknown): DataOrigin | undefined {
+  if (isDataOrigin(input)) {
+    return input;
+  }
+
+  if (isTaggableObject(input)) {
+    return originWeakMap.get(input);
+  }
+
+  return undefined;
+}
+
 export function setSourceOrigin(key: string, origin: DataOrigin): void {
   if (key) {
     sourceOriginMap.set(key, origin);

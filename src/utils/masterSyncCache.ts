@@ -108,6 +108,9 @@ export interface SyncMetadata {
   version: number;
   source: 'cache' | 'network';
   syncedAt: string;
+  lastSyncedAt?: string;
+  syncMode?: 'full' | 'delta' | 'cache';
+  deltaCount?: number;
 }
 
 export interface SyncedMasterLoadResult<T> extends SyncMetadata {
@@ -121,11 +124,34 @@ export interface LoadSyncedMasterOptions<T> {
   prefetchedVersions?: SyncVersionsResponse | null;
 }
 
+export interface DeltaSyncFullFetchResult<TItem> {
+  items: TItem[];
+  syncVersion?: number | null;
+  serverMaxUpdatedAt?: string | null;
+}
+
+export interface DeltaSyncDeltaFetchResult<TItem> {
+  items: TItem[];
+  delta: true;
+  sync_version?: number | null;
+  server_max_updated_at?: string | null;
+}
+
+export interface LoadOrDeltaSyncMasterOptions<TItem> {
+  tableName: SyncMasterTable;
+  fullFetcher: () => Promise<DeltaSyncFullFetchResult<TItem>>;
+  deltaFetcher: (updatedAfter: string) => Promise<DeltaSyncDeltaFetchResult<TItem>>;
+  forceFullRefresh?: boolean;
+  forceDeltaCheck?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+}
+
 interface MasterCacheEntry<T> {
   tableName: SyncMasterTable;
   version: number;
   data: T;
   syncedAt: string;
+  lastSyncedAt?: string;
 }
 
 interface InFlightVersionEntry {
@@ -521,6 +547,7 @@ export async function getCachedMasterWithinCooldown<T>(
       version: cached.version,
       source: 'cache',
       syncedAt: cached.syncedAt,
+      ...(cached.lastSyncedAt !== undefined ? { lastSyncedAt: cached.lastSyncedAt } : {}),
     };
   }
 
@@ -548,6 +575,7 @@ export async function getCachedMasterIfFresh<T>(
       version: cached.version,
       source: 'cache',
       syncedAt: cached.syncedAt,
+      ...(cached.lastSyncedAt !== undefined ? { lastSyncedAt: cached.lastSyncedAt } : {}),
     };
   }
 
@@ -656,6 +684,7 @@ export async function patchCachedMasterData<T>(
     version: nextVersion,
     data: nextData,
     syncedAt,
+    ...(existing.lastSyncedAt !== undefined ? { lastSyncedAt: existing.lastSyncedAt } : {}),
   });
 
   if (isValidSyncVersion(overrideVersion) && overrideVersion > 0) {
@@ -670,7 +699,401 @@ export async function patchCachedMasterData<T>(
     version: nextVersion,
     source: 'cache',
     syncedAt,
+    ...(existing.lastSyncedAt !== undefined ? { lastSyncedAt: existing.lastSyncedAt } : {}),
   };
+}
+
+function computeMaxUpdatedAt(rows: ReadonlyArray<{ updated_at?: string | null }>): string | null {
+  let maxTs: string | null = null;
+  for (const row of rows) {
+    const ts = typeof row?.updated_at === 'string' ? row.updated_at.trim() : '';
+    if (ts && (!maxTs || ts > maxTs)) {
+      maxTs = ts;
+    }
+  }
+  return maxTs;
+}
+
+/**
+ * Loads master rows using versioned IndexedDB cache + delta row synchronization (`updated_after`).
+ * Preserves per-row WeakMap DataOrigin tags (`INDEXEDDB_CACHE` for untouched rows, `D1_LIVE` for changed rows).
+ */
+export async function loadOrDeltaSyncMasterData<
+  TItem extends { id: string; updated_at?: string | null },
+>(options: LoadOrDeltaSyncMasterOptions<TItem>): Promise<SyncedMasterLoadResult<TItem[]>> {
+  cleanupLegacyTableStorage(options.tableName);
+
+  const cached = await readCacheEntry<TItem[]>(options.tableName);
+  const prefetchedVersion = options.prefetchedVersions?.versions?.[options.tableName];
+  const hasPrefetchedVersion = isValidSyncVersion(prefetchedVersion);
+
+  const lastChecked = lastVersionCheckedAt.get(options.tableName);
+  const elapsed = lastChecked === undefined ? -1 : Date.now() - lastChecked;
+
+  if (
+    !options.forceFullRefresh &&
+    !options.forceDeltaCheck &&
+    lastChecked !== undefined &&
+    elapsed >= 0 &&
+    elapsed < VERSION_CHECK_COOLDOWN_MS &&
+    cached &&
+    Array.isArray(cached.data) &&
+    isValidSyncVersion(cached.version) &&
+    (!hasPrefetchedVersion || prefetchedVersion === cached.version)
+  ) {
+    markDataOrigin(cached.data, 'INDEXEDDB_CACHE', { deep: true });
+    setSourceOrigin(options.tableName, 'INDEXEDDB_CACHE');
+    return {
+      data: cached.data,
+      version: cached.version,
+      source: 'cache',
+      syncMode: 'cache',
+      deltaCount: 0,
+      lastSyncedAt: cached.lastSyncedAt,
+      syncedAt: cached.syncedAt,
+    };
+  }
+
+  let serverVersion: number | undefined = hasPrefetchedVersion ? prefetchedVersion : undefined;
+  if (serverVersion === undefined) {
+    const response = await getServerSyncVersions([options.tableName]);
+    const fetchedVersion = response?.versions?.[options.tableName];
+    if (isValidSyncVersion(fetchedVersion)) {
+      serverVersion = fetchedVersion;
+    }
+  }
+
+  const runFullSync = async (
+    overrideServerVersion?: number
+  ): Promise<SyncedMasterLoadResult<TItem[]>> => {
+    const effectiveServerVersion = isValidSyncVersion(overrideServerVersion)
+      ? overrideServerVersion
+      : serverVersion;
+    const fullRes = await options.fullFetcher();
+    const items = Array.isArray(fullRes.items) ? fullRes.items : [];
+    const syncedAt = new Date().toISOString();
+    const resolvedVersion = isValidSyncVersion(effectiveServerVersion)
+      ? effectiveServerVersion
+      : isValidSyncVersion(fullRes.syncVersion)
+        ? fullRes.syncVersion
+        : 0;
+    const lastSyncedAt =
+      (typeof fullRes.serverMaxUpdatedAt === 'string' && fullRes.serverMaxUpdatedAt.trim()
+        ? fullRes.serverMaxUpdatedAt.trim()
+        : null) ||
+      computeMaxUpdatedAt(items) ||
+      syncedAt;
+
+    if (resolvedVersion > 0) {
+      await writeCacheEntry({
+        tableName: options.tableName,
+        version: resolvedVersion,
+        data: items,
+        lastSyncedAt,
+        syncedAt,
+      });
+      markMasterVersionChecked(options.tableName);
+    }
+
+    markDataOrigin(items, 'D1_LIVE', { deep: true });
+    setSourceOrigin(options.tableName, 'D1_LIVE');
+
+    return {
+      data: items,
+      version: resolvedVersion,
+      source: 'network',
+      syncMode: 'full',
+      deltaCount: items.length,
+      lastSyncedAt,
+      syncedAt,
+    };
+  };
+
+  if (
+    options.forceFullRefresh ||
+    !cached ||
+    !Array.isArray(cached.data) ||
+    !cached.lastSyncedAt ||
+    !isValidSyncVersion(serverVersion) ||
+    serverVersion !== cached.version
+  ) {
+    return runFullSync();
+  }
+
+  const deltaRes = await options.deltaFetcher(cached.lastSyncedAt);
+  if (isValidSyncVersion(deltaRes.sync_version) && deltaRes.sync_version !== cached.version) {
+    return runFullSync(deltaRes.sync_version);
+  }
+
+  markMasterVersionChecked(options.tableName);
+
+  const deltaItems = Array.isArray(deltaRes.items) ? deltaRes.items : [];
+  if (deltaItems.length === 0) {
+    markDataOrigin(cached.data, 'INDEXEDDB_CACHE', { deep: true });
+    setSourceOrigin(options.tableName, 'INDEXEDDB_CACHE');
+    return {
+      data: cached.data,
+      version: cached.version,
+      source: 'cache',
+      syncMode: 'delta',
+      deltaCount: 0,
+      lastSyncedAt: cached.lastSyncedAt,
+      syncedAt: cached.syncedAt,
+    };
+  }
+
+  const deltaById = new Map<string, TItem>();
+  for (const item of deltaItems) {
+    if (item && typeof item.id === 'string') {
+      deltaById.set(item.id, item);
+    }
+  }
+
+  const merged: TItem[] = [];
+  const seenIds = new Set<string>();
+  for (const existingItem of cached.data) {
+    const deltaItem = deltaById.get(existingItem.id);
+    if (deltaItem) {
+      markDataOrigin(deltaItem, 'D1_LIVE', { deep: true });
+      merged.push(deltaItem);
+      seenIds.add(existingItem.id);
+    } else {
+      markDataOrigin(existingItem, 'INDEXEDDB_CACHE', { deep: true });
+      merged.push(existingItem);
+      seenIds.add(existingItem.id);
+    }
+  }
+  for (const deltaItem of deltaById.values()) {
+    if (!seenIds.has(deltaItem.id)) {
+      markDataOrigin(deltaItem, 'D1_LIVE', { deep: true });
+      merged.push(deltaItem);
+      seenIds.add(deltaItem.id);
+    }
+  }
+
+  markDataOrigin(merged, 'D1_LIVE', { deep: false });
+  const syncedAt = new Date().toISOString();
+  const nextLastSyncedAt =
+    (typeof deltaRes.server_max_updated_at === 'string' && deltaRes.server_max_updated_at.trim()
+      ? deltaRes.server_max_updated_at.trim()
+      : null) ||
+    computeMaxUpdatedAt(deltaItems) ||
+    cached.lastSyncedAt;
+
+  await writeCacheEntry({
+    tableName: options.tableName,
+    version: cached.version,
+    data: merged,
+    lastSyncedAt: nextLastSyncedAt,
+    syncedAt,
+  });
+  setSourceOrigin(options.tableName, 'D1_LIVE');
+
+  return {
+    data: merged,
+    version: cached.version,
+    source: 'network',
+    syncMode: 'delta',
+    deltaCount: deltaItems.length,
+    lastSyncedAt: nextLastSyncedAt,
+    syncedAt,
+  };
+}
+
+/**
+ * Typed convenience wrapper around `loadOrDeltaSyncMasterData` for the shared `'products'` cache.
+ */
+export async function syncProductsDeltaCache<
+  TItem extends { id: string; updated_at?: string | null },
+>(
+  options: Omit<LoadOrDeltaSyncMasterOptions<TItem>, 'tableName'>
+): Promise<SyncedMasterLoadResult<TItem[]>> {
+  return loadOrDeltaSyncMasterData<TItem>({
+    ...options,
+    tableName: 'products',
+  });
+}
+
+async function writePatchedProductsEntry<TItem>(
+  existing: MasterCacheEntry<TItem[]>,
+  nextData: TItem[],
+  nextVersion: number,
+  deltaCount: number,
+  refreshCooldown: boolean
+): Promise<SyncedMasterLoadResult<TItem[]>> {
+  const syncedAt = new Date().toISOString();
+  await writeCacheEntry({
+    tableName: 'products',
+    version: nextVersion,
+    data: nextData,
+    syncedAt,
+    ...(existing.lastSyncedAt !== undefined ? { lastSyncedAt: existing.lastSyncedAt } : {}),
+  });
+
+  if (refreshCooldown) {
+    markMasterVersionChecked('products');
+  }
+
+  setSourceOrigin('products', 'INDEXEDDB_CACHE');
+
+  return {
+    data: nextData,
+    version: nextVersion,
+    source: 'cache',
+    syncMode: 'cache',
+    deltaCount,
+    syncedAt,
+    ...(existing.lastSyncedAt !== undefined ? { lastSyncedAt: existing.lastSyncedAt } : {}),
+  };
+}
+
+/**
+ * Patches or inserts specific product rows in the cached `'products'` entry in place
+ * WITHOUT advancing `lastSyncedAt`. Marks untouched rows `INDEXEDDB_CACHE` and patched rows `D1_LIVE`.
+ */
+export async function patchCachedProductRows<TItem extends { id: string }>(
+  updatedRows: Array<Partial<TItem> & { id: string }>,
+  options?: { overrideVersion?: number; prependNew?: boolean }
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+    return null;
+  }
+
+  const existing = await readCacheEntry<TItem[]>('products');
+  if (!existing || !Array.isArray(existing.data)) {
+    return null;
+  }
+
+  const patchById = new Map<string, Partial<TItem> & { id: string }>();
+  for (const row of updatedRows) {
+    if (row && typeof row.id === 'string' && row.id) {
+      const prev = patchById.get(row.id);
+      patchById.set(row.id, prev ? { ...prev, ...row } : row);
+    }
+  }
+  if (patchById.size === 0) {
+    return null;
+  }
+
+  const seenIds = new Set<string>();
+  const mergedExisting: TItem[] = [];
+  for (const item of existing.data) {
+    const patch = patchById.get(item.id);
+    if (patch) {
+      const nextItem = { ...item, ...patch } as TItem;
+      markDataOrigin(nextItem, 'D1_LIVE', { deep: true });
+      mergedExisting.push(nextItem);
+      seenIds.add(item.id);
+    } else {
+      markDataOrigin(item, 'INDEXEDDB_CACHE', { deep: true });
+      mergedExisting.push(item);
+      seenIds.add(item.id);
+    }
+  }
+
+  const insertedNew: TItem[] = [];
+  for (const [id, patch] of patchById.entries()) {
+    if (!seenIds.has(id)) {
+      const newItem = { ...patch } as TItem;
+      markDataOrigin(newItem, 'D1_LIVE', { deep: true });
+      insertedNew.push(newItem);
+      seenIds.add(id);
+    }
+  }
+
+  const nextData = options?.prependNew
+    ? [...insertedNew, ...mergedExisting]
+    : [...mergedExisting, ...insertedNew];
+
+  markDataOrigin(nextData, 'INDEXEDDB_CACHE', { deep: false });
+
+  const overrideVersion = options?.overrideVersion;
+  const hasOverride = isValidSyncVersion(overrideVersion) && overrideVersion > 0;
+  const nextVersion = hasOverride ? overrideVersion : existing.version;
+
+  return writePatchedProductsEntry(existing, nextData, nextVersion, patchById.size, hasOverride);
+}
+
+/**
+ * Applies POS checkout / parked-hold stock deductions directly in IndexedDB without advancing `lastSyncedAt`.
+ */
+export async function patchCachedProductStocks<
+  TItem extends { id: string; sku?: string; stock: number },
+>(
+  deductItems: Array<{ id?: string; product_id?: string; barcode?: string; qty: number }>
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  if (!Array.isArray(deductItems) || deductItems.length === 0) {
+    return null;
+  }
+
+  const existing = await readCacheEntry<TItem[]>('products');
+  if (!existing || !Array.isArray(existing.data)) {
+    return null;
+  }
+
+  let patchedCount = 0;
+  const nextData = existing.data.map((prod) => {
+    const matchedQty = deductItems.reduce((sum, item) => {
+      const isMatch =
+        item.product_id === prod.id ||
+        item.id === prod.id ||
+        (Boolean(item.barcode) && prod.sku === item.barcode);
+      return isMatch ? sum + Number(item.qty || 0) : sum;
+    }, 0);
+
+    if (matchedQty <= 0) {
+      markDataOrigin(prod, 'INDEXEDDB_CACHE', { deep: true });
+      return prod;
+    }
+
+    patchedCount += 1;
+    const updatedProd = {
+      ...prod,
+      stock: Math.max(0, Number(prod.stock ?? 0) - matchedQty),
+    };
+    markDataOrigin(updatedProd, 'D1_LIVE', { deep: true });
+    return updatedProd;
+  });
+
+  markDataOrigin(nextData, 'INDEXEDDB_CACHE', { deep: false });
+
+  return writePatchedProductsEntry(existing, nextData, existing.version, patchedCount, false);
+}
+
+/**
+ * Removes hard-deleted product IDs from cached `'products'` in place without advancing `lastSyncedAt`.
+ * Updates stored version when `overrideVersion > 0` so the deleting client avoids unnecessary full resync.
+ */
+export async function removeCachedProductRows<TItem extends { id: string }>(
+  ids: string[],
+  options?: { overrideVersion?: number }
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return null;
+  }
+
+  const removeSet = new Set(ids.filter((id) => typeof id === 'string' && id.trim() !== ''));
+  if (removeSet.size === 0) {
+    return null;
+  }
+
+  const existing = await readCacheEntry<TItem[]>('products');
+  if (!existing || !Array.isArray(existing.data)) {
+    return null;
+  }
+
+  const nextData = existing.data.filter((item) => !removeSet.has(item.id));
+  for (const item of nextData) {
+    markDataOrigin(item, 'INDEXEDDB_CACHE', { deep: true });
+  }
+  markDataOrigin(nextData, 'INDEXEDDB_CACHE', { deep: false });
+
+  const overrideVersion = options?.overrideVersion;
+  const hasOverride = isValidSyncVersion(overrideVersion) && overrideVersion > 0;
+  const nextVersion = hasOverride ? overrideVersion : existing.version;
+  const removedCount = existing.data.length - nextData.length;
+
+  return writePatchedProductsEntry(existing, nextData, nextVersion, removedCount, hasOverride);
 }
 
 /**
