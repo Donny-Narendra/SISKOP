@@ -4,6 +4,8 @@ import { apiFetch, ApiError } from '../lib/apiClient';
 import * as cashierShiftService from './cashierShiftService';
 import * as posCreditService from './posCreditService';
 import * as masterSyncCache from '../utils/masterSyncCache';
+import * as retailReportCache from '../utils/retailReportCache';
+import { getDataOrigin } from '../utils/dataOrigin';
 import type { MemberDeposit } from './depositManagementService';
 import type { FlexibleCreditRecord } from './flexibleCreditService';
 
@@ -1186,6 +1188,174 @@ describe('posCheckoutService (Cloudflare D1 /api/pos/checkout)', () => {
       expect(res.success).toBe(true);
       expect(res.saleId).toBe('sale-bon-empty-cache');
       expect(res.flexibleCredit?.id).toBe('fc-bon-new');
+    });
+  });
+
+  describe('In-place retailReportCache patching on checkout (preserving lastSalesCreatedAt)', () => {
+    it('patches matching cached period and open shift in place with D1_LIVE while strictly preserving lastSalesCreatedAt for concurrent terminal delta sync', async () => {
+      const txDate = '2026-12-16';
+      const anchorCursor = '2026-12-16T03:00:00.000Z';
+      const periodKey = retailReportCache.buildRetailPeriodKey(txDate, txDate);
+
+      await retailReportCache.writeCachedRetailPeriod({
+        periodKey,
+        startDate: txDate,
+        endDate: txDate,
+        cashierId: 'all',
+        transactions: [
+          {
+            id: 'sale-earlier-1',
+            sale_number: 'POS2612-0010',
+            shift_id: 'shift-pos-open',
+            transaction_date: txDate,
+            created_at: anchorCursor,
+            total_amount: 40000,
+            paid_cash: 40000,
+            paid_deposit: 0,
+            paid_credit: 0,
+            payment_scheme: 'cash',
+            sale_status: 'completed',
+          },
+        ],
+        shifts: [
+          {
+            id: 'shift-pos-open',
+            cashier_id: 'cashier-1',
+            shift_number: 'SHF-POS-1',
+            opened_at: '2026-12-16T01:00:00.000Z',
+            closed_at: null,
+            initial_cash: 100000,
+            cash_sales: 40000,
+            deposit_sales: 0,
+            credit_sales: 0,
+            non_cash_sales: 0,
+            total_sales: 40000,
+            transaction_count: 1,
+            expected_cash: 140000,
+            actual_cash: 0,
+            difference: 0,
+            status: 'open',
+          },
+        ],
+        lastSalesCreatedAt: anchorCursor,
+        syncedAt: '2026-12-16T03:05:00.000Z',
+        lastCheckedAt: Date.now(),
+        fastMoving: [{ sku: 'SKU-1', qty: 1 }],
+        fastMovingSyncedAt: '2026-12-16T03:05:00.000Z',
+      });
+
+      vi.spyOn(cashierShiftService, 'getLocalActiveShift').mockReturnValue({
+        id: 'shift-pos-open',
+        cashier_id: 'cashier-1',
+        cashier_name: 'Kasir Budi',
+        shift_number: 'SHF-POS-1',
+        opened_at: '2026-12-16T01:00:00.000Z',
+        initial_cash: 100000,
+        cash_sales: 40000,
+        expected_cash: 140000,
+        actual_cash: 0,
+        difference: 0,
+        status: 'open',
+      });
+      vi.spyOn(cashierShiftService, 'saveLocalActiveShift').mockImplementation(() => {});
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-pos-new-99',
+        sale_number: 'POS2612-0011',
+        paid_cash: 60000,
+        shift_id: 'shift-pos-open',
+        created_at: '2026-12-16T05:30:00.000Z',
+      });
+
+      const checkoutRes = await processCheckout({
+        memberId: null,
+        cashierId: 'cashier-1',
+        cashierName: 'Kasir Budi',
+        shiftId: 'shift-pos-open',
+        transactionDate: txDate,
+        cart: [
+          {
+            id: 'prod-1',
+            name: 'Beras 5kg',
+            qty: 1,
+            price: 60000,
+            buyPrice: 48000,
+          },
+        ],
+        subtotal: 60000,
+        discount: 0,
+        totalAmount: 60000,
+        paidCash: 100000,
+        paidDeposit: 0,
+        paidCredit: 0,
+        paymentScheme: 'cash',
+      });
+
+      expect(checkoutRes.success).toBe(true);
+      expect(checkoutRes.saleId).toBe('sale-pos-new-99');
+
+      const cachedAfter = await retailReportCache.readCachedRetailPeriod(periodKey);
+      expect(cachedAfter).not.toBeNull();
+      // Cursor MUST NOT advance past anchorCursor (other terminals may have earlier un-synced sales)
+      expect(cachedAfter?.lastSalesCreatedAt).toBe(anchorCursor);
+      expect(cachedAfter?.fastMoving).toBeNull();
+
+      expect(cachedAfter?.transactions.map((t) => t.id)).toEqual([
+        'sale-pos-new-99',
+        'sale-earlier-1',
+      ]);
+      const patchedTx = cachedAfter?.transactions.find((t) => t.id === 'sale-pos-new-99');
+      const untouchedTx = cachedAfter?.transactions.find((t) => t.id === 'sale-earlier-1');
+      expect(patchedTx).toMatchObject({
+        id: 'sale-pos-new-99',
+        sale_number: 'POS2612-0011',
+        paid_cash: 60000,
+        total_amount: 60000,
+        total_cogs: 48000,
+        gross_profit: 12000,
+        cashier_name: 'Kasir Budi',
+      });
+      expect(getDataOrigin(patchedTx)).toBe('D1_LIVE');
+      expect(getDataOrigin(untouchedTx)).toBe('INDEXEDDB_CACHE');
+
+      const patchedShift = cachedAfter?.shifts.find((s) => s.id === 'shift-pos-open');
+      expect(patchedShift).toMatchObject({
+        id: 'shift-pos-open',
+        cash_sales: 100000,
+        expected_cash: 200000,
+        transaction_count: 2,
+      });
+      expect(getDataOrigin(patchedShift)).toBe('D1_LIVE');
+    });
+
+    it('keeps checkout successful even if patchRetailCacheAfterCheckout throws', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        sale_id: 'sale-patch-err',
+        sale_number: 'POS2612-0012',
+        paid_cash: 20000,
+      });
+      vi.spyOn(retailReportCache, 'patchRetailCacheAfterCheckout').mockRejectedValueOnce(
+        new Error('Retail IDB error')
+      );
+
+      const res = await processCheckout({
+        memberId: null,
+        cashierId: 'cashier-1',
+        cart: [{ id: 'prod-1', name: 'Gula', qty: 1, price: 20000 }],
+        subtotal: 20000,
+        discount: 0,
+        totalAmount: 20000,
+        paidCash: 20000,
+        paidDeposit: 0,
+        paidCredit: 0,
+        paymentScheme: 'cash',
+        transactionDate: '2026-12-16',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.saleId).toBe('sale-patch-err');
     });
   });
 });

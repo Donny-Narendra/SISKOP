@@ -6,11 +6,32 @@ import {
   getShiftReconciliationReport,
   enrichShiftsWithLiveCashSales,
   getSaleReceiptDetail,
+  loadSyncedRetailEod,
+  loadSyncedFastMovingProducts,
+  getSyncedStockValuation,
+  computeStockValuationFromProducts,
+  computeEodTotalsFromTransactions,
+  filterRetailTransactions,
+  paginateRetailTransactions,
+  importHistoricalSalesBatch,
   sanitizeNumber,
   MAX_SINGLE_ITEM_VALUATION,
+  MAX_REASONABLE_STOCK,
+  MAX_REASONABLE_UNIT_PRICE,
 } from './retail-report.service';
 import { apiFetch, ApiError } from '../lib/apiClient';
 import * as cashierShiftService from './cashierShiftService';
+import { getDataOrigin, markDataOrigin } from '../utils/dataOrigin';
+import * as masterSyncCache from '../utils/masterSyncCache';
+import {
+  buildRetailPeriodKey,
+  getTodayJakartaYmd,
+  readCachedReceiptDetail,
+  readCachedRetailPeriod,
+  RETAIL_REPORT_COOLDOWN_MS,
+  writeCachedRetailPeriod,
+} from '../utils/retailReportCache';
+import { loadSyncedProductsCatalog } from './productService';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -27,12 +48,16 @@ vi.mock('../lib/apiClient', () => ({
 }));
 
 describe('Retail Report Service (Cloudflare D1 /api/reports/retail)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(apiFetch).mockReset();
+    await masterSyncCache.clearAllMasterSyncCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await masterSyncCache.clearAllMasterSyncCache();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('getEndOfDayReport', () => {
@@ -520,6 +545,634 @@ describe('Retail Report Service (Cloudflare D1 /api/reports/retail)', () => {
       const receipt = await getSaleReceiptDetail('sale-99');
       expect(apiFetch).toHaveBeenCalledWith('/api/pos/sales/sale-99', { method: 'GET' });
       expect(receipt).toEqual(mockReceipt);
+    });
+
+    it('caches receipt lazily in sale_receipt:${saleId} with 0 D1 reads on repeat open and supports forceRefresh', async () => {
+      const mockReceipt = {
+        id: 'sale-lazy-1',
+        sale_number: 'POS2612-0101',
+        invoice_number: 'POS2612-0101',
+        transaction_date: '2026-12-10',
+        created_at: '2026-12-10T08:00:00.000Z',
+        completed_at: '2026-12-10T08:00:00.000Z',
+        cashier_name: 'Kasir Ani',
+        member: {
+          id: 'm-1',
+          nomor_referensi: 'REF-1',
+          nrp: '880011',
+          nama: 'Siti',
+          satker: 'Logistik',
+        },
+        subtotal: 75000,
+        discount: 0,
+        total_amount: 75000,
+        paid_cash: 75000,
+        paid_deposit: 0,
+        paid_credit: 0,
+        cash_received: 100000,
+        change_amount: 25000,
+        payment_scheme: 'cash',
+        sale_status: 'completed',
+        items: [
+          {
+            id: 'item-1',
+            product_id: 'prod-1',
+            product_name: 'Beras 5kg',
+            barcode: '899001',
+            unit: 'zak',
+            qty: 1,
+            unit_price: 75000,
+            subtotal: 75000,
+          },
+        ],
+      };
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({ receipt: mockReceipt });
+
+      const first = await getSaleReceiptDetail('sale-lazy-1');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(getDataOrigin(first)).toBe('D1_LIVE');
+      expect(first).toEqual(mockReceipt);
+
+      const second = await getSaleReceiptDetail('sale-lazy-1');
+      expect(apiFetch).toHaveBeenCalledTimes(1); // 0 extra D1 calls!
+      expect(getDataOrigin(second)).toBe('INDEXEDDB_CACHE');
+      expect(second).toEqual(mockReceipt);
+
+      const cachedRaw = await readCachedReceiptDetail('sale-lazy-1');
+      expect(cachedRaw?.id).toBe('sale-lazy-1');
+
+      // forceRefresh bypasses cache
+      vi.mocked(apiFetch).mockResolvedValueOnce({ receipt: { ...mockReceipt, cashier_name: 'Kasir Ani (Sync)' } });
+      const refreshed = await getSaleReceiptDetail('sale-lazy-1', { forceRefresh: true });
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+      expect(getDataOrigin(refreshed)).toBe('D1_LIVE');
+      expect(refreshed.cashier_name).toBe('Kasir Ani (Sync)');
+    });
+  });
+
+  describe('Phase 122 Period-Scoped Cache, Delta Sync, Stock Valuation, & Targeted Invalidation', () => {
+    it('loadSyncedRetailEod serves historical periods from cache with 0 D1 reads across loads', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        sync_mode: 'full',
+        server_max_created_at: '2025-11-15T12:00:00.000Z',
+        transactions: [
+          {
+            id: 'hist-1',
+            sale_number: 'POS2511-001',
+            transaction_date: '2025-11-15',
+            created_at: '2025-11-15T12:00:00.000Z',
+            total_amount: 120000,
+            discount: 10000,
+            subtotal: 130000,
+            paid_cash: 70000,
+            paid_deposit: 30000,
+            paid_credit: 20000,
+            payment_scheme: 'split',
+            total_cogs: 90000,
+            gross_profit: 30000,
+          },
+        ],
+        shifts: [
+          {
+            id: 'shift-hist-1',
+            cashier_id: 'c-1',
+            shift_number: 'SHF-HIST',
+            opened_at: '2025-11-15T01:00:00.000Z',
+            closed_at: '2025-11-15T13:00:00.000Z',
+            initial_cash: 100000,
+            cash_sales: 70000,
+            expected_cash: 170000,
+            actual_cash: 170000,
+            difference: 0,
+            status: 'closed',
+          },
+        ],
+      });
+
+      const first = await loadSyncedRetailEod('2025-11-15', '2025-11-15');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(first.syncMeta.isHistorical).toBe(true);
+      expect(first.syncMeta.source).toBe('network');
+      expect(first.syncMeta.syncMode).toBe('full');
+      expect(getDataOrigin(first.report.transactions[0])).toBe('D1_LIVE');
+      expect(first.report.totalOmzet).toBe(120000);
+      expect(first.report.totalHpp).toBe(90000);
+      expect(first.report.labaKotor).toBe(30000);
+
+      const second = await loadSyncedRetailEod('2025-11-15', '2025-11-15');
+      expect(apiFetch).toHaveBeenCalledTimes(1); // 0 D1 reads!
+      expect(second.syncMeta.source).toBe('cache');
+      expect(second.syncMeta.syncMode).toBe('cache');
+      expect(second.syncMeta.deltaCount).toBe(0);
+      expect(getDataOrigin(second.report.transactions[0])).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(second.shifts[0])).toBe('INDEXEDDB_CACHE');
+      expect(second.report.totalOmzet).toBe(120000);
+    });
+
+    it('loadSyncedRetailEod honors 15s cooldown on active periods and delta-syncs via created_after when expired', async () => {
+      let nowMs = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+      const today = getTodayJakartaYmd(new Date(nowMs));
+      const initialCursor = `${today}T03:00:00.000Z`;
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        sync_mode: 'full',
+        server_max_created_at: initialCursor,
+        transactions: [
+          {
+            id: 'tx-active-1',
+            sale_number: 'POS-TODAY-1',
+            shift_id: 'shift-active-1',
+            transaction_date: today,
+            created_at: initialCursor,
+            subtotal: 50000,
+            discount: 0,
+            total_amount: 50000,
+            paid_cash: 50000,
+            paid_deposit: 0,
+            paid_credit: 0,
+            payment_scheme: 'cash',
+            total_cogs: 35000,
+            gross_profit: 15000,
+          },
+        ],
+        shifts: [
+          {
+            id: 'shift-active-1',
+            cashier_id: 'c-1',
+            shift_number: 'SHF-TODAY-1',
+            opened_at: `${today}T01:00:00.000Z`,
+            closed_at: null,
+            initial_cash: 100000,
+            cash_sales: 50000,
+            deposit_sales: 0,
+            credit_sales: 0,
+            non_cash_sales: 0,
+            total_sales: 50000,
+            transaction_count: 1,
+            expected_cash: 150000,
+            actual_cash: 0,
+            difference: 0,
+            status: 'open',
+          },
+        ],
+      });
+
+      const first = await loadSyncedRetailEod(today, today);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(first.syncMeta.isHistorical).toBe(false);
+      expect(first.syncMeta.source).toBe('network');
+
+      // Within 15s cooldown -> 0 D1 reads
+      nowMs += 5_000;
+      const cooldownHit = await loadSyncedRetailEod(today, today);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(cooldownHit.syncMeta.source).toBe('cache');
+      expect(getDataOrigin(cooldownHit.report.transactions[0])).toBe('INDEXEDDB_CACHE');
+
+      // After 15s cooldown -> delta sync via ?created_after=
+      nowMs += RETAIL_REPORT_COOLDOWN_MS + 1_000;
+      const nextCursor = `${today}T06:00:00.000Z`;
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        sync_mode: 'delta',
+        delta: true,
+        server_max_created_at: nextCursor,
+        transactions: [
+          {
+            id: 'tx-active-2',
+            sale_number: 'POS-TODAY-2',
+            shift_id: 'shift-active-1',
+            transaction_date: today,
+            created_at: nextCursor,
+            subtotal: 30000,
+            discount: 0,
+            total_amount: 30000,
+            paid_cash: 20000,
+            paid_deposit: 10000,
+            paid_credit: 0,
+            payment_scheme: 'split',
+            total_cogs: 21000,
+            gross_profit: 9000,
+          },
+        ],
+        shifts: [],
+      });
+
+      const deltaRes = await loadSyncedRetailEod(today, today);
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+      const secondUrl = String(vi.mocked(apiFetch).mock.calls[1]?.[0]);
+      expect(secondUrl).toContain(`created_after=${encodeURIComponent(initialCursor)}`);
+      expect(deltaRes.syncMeta.syncMode).toBe('delta');
+      expect(deltaRes.syncMeta.source).toBe('network');
+      expect(deltaRes.report.transactions.map((t) => t.id)).toEqual([
+        'tx-active-2',
+        'tx-active-1',
+      ]);
+      expect(getDataOrigin(deltaRes.report.transactions.find((t) => t.id === 'tx-active-2'))).toBe(
+        'D1_LIVE'
+      );
+      expect(getDataOrigin(deltaRes.report.transactions.find((t) => t.id === 'tx-active-1'))).toBe(
+        'INDEXEDDB_CACHE'
+      );
+      // KPI totals recomputed in memory
+      expect(deltaRes.report.totalOmzet).toBe(80000);
+      expect(deltaRes.report.paidCash).toBe(70000);
+      expect(deltaRes.report.paidDeposit).toBe(10000);
+      expect(deltaRes.report.totalHpp).toBe(56000);
+      expect(deltaRes.report.labaKotor).toBe(24000);
+      // Open shift recomputed in memory
+      expect(deltaRes.shifts[0].cash_sales).toBe(70000);
+      expect(deltaRes.shifts[0].expected_cash).toBe(170000);
+      expect(deltaRes.shifts[0].transaction_count).toBe(2);
+      expect(getDataOrigin(deltaRes.shifts[0])).toBe('D1_LIVE');
+    });
+
+    it('loadSyncedFastMovingProducts caches per period and invalidates after EOD delta sales arrive', async () => {
+      let nowMs = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      const today = getTodayJakartaYmd(new Date(nowMs));
+
+      // Seed EOD first
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        server_max_created_at: `${today}T02:00:00.000Z`,
+        transactions: [],
+        shifts: [],
+      });
+      await loadSyncedRetailEod(today, today);
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        fast_moving: [
+          {
+            rank: 1,
+            sku: 'BRS-1',
+            name: 'Beras',
+            category: 'Sembako',
+            qty: 4,
+            omzet: 260000,
+            hpp: 220000,
+            labaKotor: 40000,
+            margin: 15.38,
+          },
+        ],
+      });
+
+      const first = await loadSyncedFastMovingProducts(today, today);
+      expect(first.source).toBe('network');
+      expect(getDataOrigin(first.items[0])).toBe('D1_LIVE');
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+
+      // Repeat view within cooldown hits cache (0 D1 reads)
+      nowMs += 3_000;
+      const second = await loadSyncedFastMovingProducts(today, today);
+      expect(second.source).toBe('cache');
+      expect(getDataOrigin(second.items[0])).toBe('INDEXEDDB_CACHE');
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+
+      // EOD delta brings 1 new transaction -> fastMoving cache invalidated
+      nowMs += RETAIL_REPORT_COOLDOWN_MS + 1_000;
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        server_max_created_at: `${today}T05:00:00.000Z`,
+        transactions: [
+          {
+            id: 'tx-fm-delta',
+            transaction_date: today,
+            created_at: `${today}T05:00:00.000Z`,
+            total_amount: 65000,
+            paid_cash: 65000,
+            payment_scheme: 'cash',
+          },
+        ],
+        shifts: [],
+      });
+      await loadSyncedRetailEod(today, today);
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        fast_moving: [
+          {
+            rank: 1,
+            sku: 'BRS-1',
+            name: 'Beras',
+            category: 'Sembako',
+            qty: 5,
+            omzet: 325000,
+            hpp: 275000,
+            labaKotor: 50000,
+            margin: 15.38,
+          },
+        ],
+      });
+      const third = await loadSyncedFastMovingProducts(today, today);
+      expect(third.source).toBe('network');
+      expect(third.items[0].qty).toBe(5);
+      expect(apiFetch).toHaveBeenCalledTimes(4);
+    });
+
+    it('getSyncedStockValuation computes StockValuation in-memory from warm products catalog with 0 stock_valuation D1 calls and preserves per-row DataOrigin', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              versions: { products: 3 },
+              updatedAt: { products: '2026-12-16T01:00:00.000Z' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      );
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        sync_version: 3,
+        server_max_updated_at: '2026-12-16T01:00:00.000Z',
+        products: [
+          {
+            id: 'prod-aman',
+            sku: 'SKU-A',
+            name: 'Gula Pasir',
+            category_id: 'cat-1',
+            category_name: 'Sembako',
+            unit: 'kg',
+            buy_price: 15000,
+            sell_price: 18000,
+            stock: 20,
+            min_stock_alert: 5,
+            is_active: true,
+            updated_at: '2026-12-16T01:00:00.000Z',
+          },
+          {
+            id: 'prod-kritis',
+            sku: 'SKU-B',
+            name: 'Minyak',
+            category_id: 'cat-1',
+            category_name: 'Sembako',
+            unit: 'ltr',
+            buy_price: 14000,
+            sell_price: 17000,
+            stock: 3,
+            min_stock_alert: 5,
+            is_active: true,
+            updated_at: '2026-12-16T01:00:00.000Z',
+          },
+          {
+            id: 'prod-habis',
+            sku: 'SKU-C',
+            name: 'Teh',
+            category_id: 'cat-2',
+            category_name: 'Minuman',
+            unit: 'box',
+            buy_price: 5000,
+            sell_price: 7000,
+            stock: 0,
+            min_stock_alert: 2,
+            is_active: true,
+            updated_at: '2026-12-16T01:00:00.000Z',
+          },
+          {
+            id: 'prod-inactive',
+            sku: 'SKU-OFF',
+            name: 'Nonaktif',
+            category_id: 'cat-1',
+            unit: 'pcs',
+            buy_price: 10000,
+            sell_price: 12000,
+            stock: 50,
+            min_stock_alert: 5,
+            is_active: false,
+            updated_at: '2026-12-16T01:00:00.000Z',
+          },
+        ],
+      });
+
+      // Warm 'products' cache
+      await loadSyncedProductsCatalog({ activeOnly: true });
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      // 1. Warm cache hit -> 0 D1 calls, computes accurate StockValuation in-memory
+      const { valuation: warmVal, syncMeta: warmMeta } = await getSyncedStockValuation();
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(warmMeta.source).toBe('cache');
+      expect(warmVal.items).toHaveLength(3); // inactive excluded
+      expect(warmVal.kritisCount).toBe(2); // prod-kritis + prod-habis
+      expect(warmVal.totalValuasiAset).toBe(342000); // 20*15000 + 3*14000
+      expect(warmVal.potensiPenjualan).toBe(411000); // 20*18000 + 3*17000
+      expect(warmVal.labaBruto).toBe(69000);
+
+      // 2. Delta sync on products (version unchanged -> ?updated_after= returns 1 updated product)
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        delta: true,
+        sync_version: 3,
+        server_max_updated_at: '2026-12-16T02:00:00.000Z',
+        items: [
+          {
+            id: 'prod-aman',
+            sku: 'SKU-A',
+            name: 'Gula Pasir',
+            category_id: 'cat-1',
+            category_name: 'Sembako',
+            unit: 'kg',
+            buy_price: 15000,
+            sell_price: 18000,
+            stock: 25,
+            min_stock_alert: 5,
+            is_active: true,
+            updated_at: '2026-12-16T02:00:00.000Z',
+          },
+        ],
+      });
+
+      const { valuation, syncMeta } = await getSyncedStockValuation({ forceDeltaCheck: true });
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+      expect(String(vi.mocked(apiFetch).mock.calls[1]?.[0])).toContain('/api/products?updated_after=');
+      expect(vi.mocked(apiFetch).mock.calls.every((c) => !String(c[0]).includes('stock_valuation'))).toBe(true);
+      expect(syncMeta.syncMode).toBe('delta');
+      expect(valuation.items).toHaveLength(3);
+      expect(valuation.kritisCount).toBe(2);
+      // 25*15000 + 3*14000 + 0 = 375000 + 42000 = 417000
+      expect(valuation.totalValuasiAset).toBe(417000);
+      expect(valuation.totalValuasiHpp).toBe(417000);
+      // 25*18000 + 3*17000 + 0 = 450000 + 51000 = 501000
+      expect(valuation.potensiPenjualan).toBe(501000);
+      expect(valuation.labaBruto).toBe(84000);
+
+      const amanItem = valuation.items.find((i) => i.id === 'prod-aman');
+      const kritisItem = valuation.items.find((i) => i.id === 'prod-kritis');
+      const habisItem = valuation.items.find((i) => i.id === 'prod-habis');
+      expect(amanItem.status).toBe('aman');
+      expect(kritisItem.status).toBe('kritis');
+      expect(habisItem.status).toBe('habis');
+      expect(getDataOrigin(amanItem)).toBe('D1_LIVE');
+      expect(getDataOrigin(kritisItem)).toBe('INDEXEDDB_CACHE');
+
+      // Filter by stockStatus='out' & guardrail bounds check
+      const outOnly = computeStockValuationFromProducts(
+        [
+          {
+            id: 'extreme',
+            sku: 'EXT',
+            name: 'Extreme',
+            unit: 'pcs',
+            buy_price: MAX_REASONABLE_UNIT_PRICE * 2,
+            sell_price: MAX_REASONABLE_UNIT_PRICE * 2,
+            stock: MAX_REASONABLE_STOCK * 2,
+            min_stock_alert: 1,
+            is_active: true,
+          },
+          {
+            id: 'out-1',
+            sku: 'OUT',
+            name: 'Habis',
+            unit: 'pcs',
+            buy_price: 1000,
+            sell_price: 2000,
+            stock: 0,
+            min_stock_alert: 1,
+            is_active: true,
+          },
+        ],
+        { stockStatus: 'out' }
+      );
+      expect(outOnly.items.map((i) => i.id)).toEqual(['out-1']);
+      const fullGuard = computeStockValuationFromProducts([
+        {
+          id: 'extreme',
+          sku: 'EXT',
+          name: 'Extreme',
+          unit: 'pcs',
+          buy_price: MAX_REASONABLE_UNIT_PRICE * 2,
+          sell_price: MAX_REASONABLE_UNIT_PRICE * 2,
+          stock: MAX_REASONABLE_STOCK * 2,
+          min_stock_alert: 1,
+          is_active: true,
+        },
+      ]);
+      expect(fullGuard.items[0].valuasiAset).toBe(MAX_SINGLE_ITEM_VALUATION);
+    });
+
+    it('importHistoricalSalesBatch invalidates only overlapping retail periods without touching anggota or products when createdProducts === 0', async () => {
+      await writeCachedRetailPeriod({
+        periodKey: buildRetailPeriodKey('2026-08-01', '2026-08-31'),
+        startDate: '2026-08-01',
+        endDate: '2026-08-31',
+        cashierId: 'all',
+        transactions: [{ id: 'aug-tx' }],
+        shifts: [],
+        lastSalesCreatedAt: '2026-08-31T10:00:00.000Z',
+        syncedAt: '2026-08-31T10:00:00.000Z',
+        lastCheckedAt: 1000,
+      });
+      await writeCachedRetailPeriod({
+        periodKey: buildRetailPeriodKey('2026-09-01', '2026-09-30'),
+        startDate: '2026-09-01',
+        endDate: '2026-09-30',
+        cashierId: 'all',
+        transactions: [{ id: 'sep-tx' }],
+        shifts: [],
+        lastSalesCreatedAt: '2026-09-30T10:00:00.000Z',
+        syncedAt: '2026-09-30T10:00:00.000Z',
+        lastCheckedAt: 1000,
+      });
+
+      const invalidateMasterSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        importedInvoices: 1,
+        skippedExistingInvoices: 0,
+        importedItems: 1,
+        createdProducts: 0,
+        replacedInvoices: 0,
+        syncedCashFlowCount: 0,
+      });
+
+      await importHistoricalSalesBatch([
+        {
+          notaNo: 'HIST-0815',
+          saleDate: '2026-08-15',
+          totalAmount: 50000,
+          totalQty: 1,
+          items: [
+            {
+              sku: 'SKU-1',
+              name: 'Beras',
+              quantity: 1,
+              salePrice: 50000,
+              buyPrice: 40000,
+              subtotal: 50000,
+            },
+          ],
+        },
+      ]);
+
+      expect(invalidateMasterSpy).not.toHaveBeenCalledWith('products');
+      expect(invalidateMasterSpy).not.toHaveBeenCalledWith('anggota');
+      expect(await readCachedRetailPeriod(buildRetailPeriodKey('2026-08-01', '2026-08-31'))).toBeNull();
+      expect(
+        await readCachedRetailPeriod(buildRetailPeriodKey('2026-09-01', '2026-09-30'))
+      ).not.toBeNull();
+    });
+
+    it('pure helpers filterRetailTransactions, paginateRetailTransactions, and computeEodTotalsFromTransactions preserve DataOrigin and aggregate accurately', () => {
+      const tx1 = markDataOrigin(
+        {
+          id: 't1',
+          sale_number: 'POS-001',
+          cashier_name: 'Andi',
+          anggota: { nama: 'Siti Aminah', nrp: '112233', satker: 'Koperasi' },
+          total_amount: 100000,
+          discount: 5000,
+          subtotal: 105000,
+          paid_cash: 60000,
+          paid_deposit: 25000,
+          paid_credit: 15000,
+          payment_scheme: 'split',
+          total_cogs: 75000,
+        },
+        'INDEXEDDB_CACHE'
+      );
+      const tx2 = markDataOrigin(
+        {
+          id: 't2',
+          sale_number: 'POS-002',
+          cashier_name: 'Budi',
+          anggota: null,
+          total_amount: 40000,
+          discount: 0,
+          subtotal: 40000,
+          paid_cash: 40000,
+          paid_deposit: 0,
+          paid_credit: 0,
+          payment_scheme: 'cash',
+          total_cogs: 30000,
+        },
+        'D1_LIVE'
+      );
+
+      const filtered = filterRetailTransactions([tx1, tx2], 'siti');
+      expect(filtered.map((t) => t.id)).toEqual(['t1']);
+      expect(getDataOrigin(filtered[0])).toBe('INDEXEDDB_CACHE');
+
+      const paged = paginateRetailTransactions([tx1, tx2], 2, 1);
+      expect(paged).toMatchObject({
+        totalItems: 2,
+        totalPages: 2,
+        safePage: 2,
+        startIndex: 1,
+        endIndex: 2,
+      });
+      expect(paged.items.map((t) => t.id)).toEqual(['t2']);
+      expect(getDataOrigin(paged.items[0])).toBe('D1_LIVE');
+
+      expect(computeEodTotalsFromTransactions([tx1, tx2])).toEqual({
+        totalOmzet: 140000,
+        totalDiscount: 5000,
+        totalSubtotal: 145000,
+        paidCash: 100000,
+        paidDeposit: 25000,
+        paidCredit: 15000,
+        totalHpp: 105000,
+        labaKotor: 35000,
+      });
     });
   });
 });
