@@ -1,8 +1,14 @@
 import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
-import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ExternalLink, Filter, HandCoins, Receipt, RefreshCw, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import AdminLayout from '../../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../../components/common/DataOriginScope';
+import type { DataOrigin } from '../../../utils/dataOrigin';
+import {
+  loadFinancialReportWithCache,
+  type FinancialStampsApiResponse,
+} from '../../../utils/financialReportCache';
+import { loadSyncedProductsCatalog } from '../../../services/productService';
 import InfoTooltip from '../../../components/ui/InfoTooltip';
 import CashFlowReferenceModal from '../../../components/finance/CashFlowReferenceModal';
 import ShuReferenceDetailModal, {
@@ -893,6 +899,13 @@ export interface FinancialReportApiResponse {
   loanReceivableSummary: OutstandingLoanReceivableSummary;
   memberSavingsSummary: MemberSavingsLiabilitySummary;
   inventoryAssetSummary: InventoryAssetSummary;
+  inventorySkipped?: boolean;
+  monthlySummaries?: Array<{
+    fiscal_year: number;
+    period_month: number;
+    needs_recalc?: number;
+    updated_at?: string | null;
+  }>;
   storeCreditSummary: OutstandingStoreCreditSummary;
   flexibleCreditSummary?: {
     bonTokoReceivable: number;
@@ -915,14 +928,26 @@ export interface FinancialReportApiResponse {
 export async function fetchFinancialReport(
   startDate: string,
   endDate: string,
-  unit = 'all'
+  unit = 'all',
+  options?: { skipInventory?: boolean }
 ): Promise<FinancialReportApiResponse> {
   const params = new URLSearchParams({
     startDate,
     endDate,
     unit: unit || 'all',
   });
+  if (options?.skipInventory) {
+    params.set('skip_inventory', '1');
+  }
   return apiFetch<FinancialReportApiResponse>(`/api/reports/financial?${params.toString()}`);
+}
+
+export async function fetchFinancialReportStamps(
+  year: number
+): Promise<FinancialStampsApiResponse> {
+  return apiFetch<FinancialStampsApiResponse>(
+    `/api/reports/financial?action=stamps&year=${encodeURIComponent(String(year))}`
+  );
 }
 
 export interface PriorMonthlyClosingArchive {
@@ -1790,6 +1815,10 @@ function LaporanKeuanganContent({
   const [activeHighlightDate, setActiveHighlightDate] = useState<string>(urlDate);
 
   const [orphanCount, setOrphanCount] = useState<number>(initialOrphanCount ?? 0);
+  const [checkingOrphan, setCheckingOrphan] = useState<boolean>(false);
+  const [orphanChecked, setOrphanChecked] = useState<boolean>(initialOrphanCount !== undefined);
+  const [reportDataOrigin, setReportDataOrigin] = useState<DataOrigin>('D1_LIVE');
+  const [inventoryFromLocalCache, setInventoryFromLocalCache] = useState<boolean>(false);
 
   const urlDeepLinkKey = `${urlTab ?? ''}|${urlRef}|${urlReceipt}|${urlDate}|${urlOpenRef}`;
   const appliedUrlKeyRef = useRef<string>(urlDeepLinkKey);
@@ -1864,14 +1893,37 @@ function LaporanKeuanganContent({
     };
   }, [isCategoryDropdownOpen, isCounterpartDropdownOpen]);
 
-  // Fetch data via unified D1 report endpoint
-  const fetchData = useCallback(async () => {
+  // Fetch data via stamp-validated IndexedDB cache + unified D1 report endpoint + shared products cache
+  const fetchData = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const [report, fiscalClosing] = await Promise.all([
-        fetchFinancialReport(startDate, endDate, unit),
-        getFiscalYearClosing(filteredFiscalYear).catch(() => null),
-      ]);
+      let usedLocalProducts = false;
+      const result = await loadFinancialReportWithCache<FinancialReportApiResponse>({
+        startDate,
+        endDate,
+        unit,
+        forceRefresh,
+        fetchStamps: (year) => fetchFinancialReportStamps(year),
+        fetchFullReport: (s, e, u, skipInventory) =>
+          fetchFinancialReport(s, e, u, { skipInventory }),
+        fetchYearClosing: (year) => getFiscalYearClosing(year).catch(() => null),
+        loadProducts: async () => {
+          try {
+            const res = await loadSyncedProductsCatalog({ forceDeltaCheck: forceRefresh });
+            if (Array.isArray(res.data)) {
+              usedLocalProducts = true;
+              return res.data;
+            }
+            return null;
+          } catch {
+            return null;
+          }
+        },
+      });
+
+      const report = result.payload;
+      setReportDataOrigin(result.origin);
+      setInventoryFromLocalCache(usedLocalProducts);
       setCashFlowData(
         report.cashFlow
           ? {
@@ -1920,40 +1972,44 @@ function LaporanKeuanganContent({
       setUnpaidSupplierDebt(extraBalanceFields.unpaidSupplierDebt);
       setShuAccruedPayable(extraBalanceFields.shuAccruedPayable);
       setSisaKliringReceivable(extraBalanceFields.sisaKliringReceivable);
-      setClosedFiscalYear(fiscalClosing ?? report.closedFiscalYear ?? null);
+      setClosedFiscalYear(result.yearClosing ?? report.closedFiscalYear ?? null);
     } catch (e) {
       console.error('fetchData error:', e);
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, unit, filteredFiscalYear]);
+  }, [startDate, endDate, unit]);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => { fetchData(false); }, [fetchData]);
+
+  // On-demand orphan scan (0 automatic /api/audit-orphan/scan calls on page mount)
+  const handleCheckOrphanOnDemand = useCallback(async () => {
+    setCheckingOrphan(true);
+    try {
+      const res = await scanAllOrphanRecords();
+      setOrphanCount(res.summary.totalCount);
+      setOrphanChecked(true);
+    } catch {
+      // Ignore scan errors silently
+    } finally {
+      setCheckingOrphan(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (initialOrphanCount !== undefined) return;
-    let cancelled = false;
-    const loadOrphanStatus = () => {
-      scanAllOrphanRecords()
-        .then((res) => {
-          if (!cancelled) {
-            setOrphanCount(res.summary.totalCount);
-          }
-        })
-        .catch(() => { });
+    const handleUpdated = () => {
+      void handleCheckOrphanOnDemand();
     };
-    loadOrphanStatus();
-    const handleUpdated = () => loadOrphanStatus();
     if (typeof window !== 'undefined') {
       window.addEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleUpdated);
     }
     return () => {
-      cancelled = true;
       if (typeof window !== 'undefined') {
         window.removeEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleUpdated);
       }
     };
-  }, [initialOrphanCount]);
+  }, [initialOrphanCount, handleCheckOrphanOnDemand]);
 
   useEffect(() => {
     setCashFlowPage(1);
@@ -2417,7 +2473,7 @@ function LaporanKeuanganContent({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin={reportDataOrigin}>
       {/* Print-only style */}
       <style>{`@media print { .no-print { display: none !important; } }`}</style>
 
@@ -2566,17 +2622,32 @@ function LaporanKeuanganContent({
           </div>
 
           {/* Action Buttons */}
-          <div className="flex items-center gap-2 pb-0.5">
+          <div className="flex flex-wrap items-center gap-2 pb-0.5">
             <button
               onClick={() => {
                 setCashFlowPage(1);
                 setShuCurrentPage(1);
-                fetchData();
+                void fetchData(false);
               }}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-white text-sm font-semibold hover:bg-primary/90 transition-colors shadow-sm"
             >
               <span className="material-symbols-outlined text-[18px]">filter_alt</span>
               Terapkan
+            </button>
+            <button
+              type="button"
+              data-testid="financial-sync-btn"
+              disabled={loading}
+              onClick={() => {
+                setCashFlowPage(1);
+                setShuCurrentPage(1);
+                void fetchData(true);
+              }}
+              title="Tarik ulang data terbaru langsung dari Cloudflare D1 (lewati cache)"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-secondary/40 bg-secondary/5 text-secondary text-sm font-semibold hover:bg-secondary/15 transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              Sinkronkan
             </button>
             <button
               onClick={handleExportExcel}
@@ -2935,9 +3006,12 @@ function LaporanKeuanganContent({
                           )}
                         </div>
                       </div>
-                      <span className="font-semibold text-slate-900 whitespace-nowrap">
+                      <DataOriginValue
+                        origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : reportDataOrigin}
+                        className="font-semibold text-slate-900 whitespace-nowrap"
+                      >
                         {formatRp(compactBalanceSummary.totalInventoryAssetValue)}
-                      </span>
+                      </DataOriginValue>
                     </div>
                   </div>
                 </div>
@@ -2946,13 +3020,14 @@ function LaporanKeuanganContent({
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
                     TOTAL AKTIVA
                   </span>
-                  <span
+                  <DataOriginValue
+                    origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : reportDataOrigin}
                     data-testid="balance-total-current-assets"
                     className="text-lg sm:text-xl font-extrabold text-slate-900 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRpSigned(compactBalanceSummary.totalCurrentAssets)}
-                  </span>
+                  </DataOriginValue>
                 </div>
               </div>
 
@@ -3093,13 +3168,14 @@ function LaporanKeuanganContent({
                   <span className="text-xs font-bold uppercase tracking-wider text-emerald-900">
                     TOTAL PASSIVA
                   </span>
-                  <span
+                  <DataOriginValue
+                    origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : reportDataOrigin}
                     data-testid="balance-total-passiva"
                     className="text-lg sm:text-xl font-extrabold text-emerald-800 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRpSigned(compactBalanceSummary.totalPassiva)}
-                  </span>
+                  </DataOriginValue>
                 </div>
               </div>
             </div>
@@ -3367,6 +3443,16 @@ function LaporanKeuanganContent({
                 {hasActiveUrlRef && (
                   <ResetRefFilterButton onReset={handleResetReferenceFilter} />
                 )}
+                <button
+                  type="button"
+                  data-testid="cashflow-check-orphan-btn"
+                  disabled={checkingOrphan}
+                  onClick={() => void handleCheckOrphanOnDemand()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${checkingOrphan ? 'animate-spin' : ''}`} />
+                  <span>{checkingOrphan ? 'Memeriksa...' : orphanChecked ? `Cek Ulang Orphan (${orphanCount})` : 'Cek Data Orphan'}</span>
+                </button>
                 {inRouter ? (
                   <Link
                     to="/admin/audit-orphan"
