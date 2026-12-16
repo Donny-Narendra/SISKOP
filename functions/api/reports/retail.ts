@@ -44,6 +44,28 @@ interface EodSaleItemRow {
   master_buy_price: number | null;
 }
 
+interface EodSaleCogsRow {
+  sale_id: string;
+  total_cogs: number | null;
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  if (!value || /^\d+$/.test(value)) return false;
+  return !Number.isNaN(Date.parse(value));
+}
+
+function computeMaxCreatedAt(rows: ReadonlyArray<{ created_at?: string | null }>): string | null {
+  let maxVal: string | null = null;
+  for (const row of rows) {
+    const ts = typeof row.created_at === 'string' ? row.created_at.trim() : '';
+    if (!ts) continue;
+    if (maxVal === null || ts > maxVal) {
+      maxVal = ts;
+    }
+  }
+  return maxVal;
+}
+
 interface ShiftRow {
   id: string;
   cashier_id: string;
@@ -136,10 +158,12 @@ async function fetchShiftsWithLiveSales(
   db: D1Database,
   startDate: string,
   endDate: string,
-  cashierId?: string
+  cashierId?: string,
+  options?: { createdAfter?: string }
 ) {
   const startIso = new Date(`${startDate}T00:00:00+07:00`).toISOString();
   const endIso = new Date(`${endDate}T23:59:59.999+07:00`).toISOString();
+  const createdAfter = options?.createdAfter?.trim() || '';
 
   const whereClauses = [
     `((cs.opened_at >= ? AND cs.opened_at <= ?)
@@ -153,10 +177,19 @@ async function fetchShiftsWithLiveSales(
   ];
   const bindings: unknown[] = [startIso, endIso, startIso, endIso, startDate, endDate];
 
+  if (createdAfter) {
+    whereClauses.unshift(
+      `(cs.status = 'open' OR cs.opened_at > ? OR (cs.closed_at IS NOT NULL AND cs.closed_at > ?))`
+    );
+    bindings.unshift(createdAfter, createdAfter);
+  }
+
   if (cashierId && cashierId !== 'all') {
     whereClauses.push('cs.cashier_id = ?');
     bindings.push(cashierId);
   }
+
+  const orderByClause = createdAfter ? 'ORDER BY +cs.opened_at DESC' : 'ORDER BY cs.opened_at DESC';
 
   const shiftsRes = await db
     .prepare(
@@ -164,7 +197,7 @@ async function fetchShiftsWithLiveSales(
        FROM cashier_shifts cs
        LEFT JOIN users u ON u.id = cs.cashier_id
        WHERE ${whereClauses.join(' AND ')}
-       ORDER BY cs.opened_at DESC`
+       ${orderByClause}`
     )
     .bind(...bindings)
     .all<ShiftRow>();
@@ -265,13 +298,25 @@ async function fetchEodReport(
   db: D1Database,
   startDate: string,
   endDate: string,
-  cashierId?: string
+  cashierId?: string,
+  options?: { createdAfter?: string; includeItems?: boolean }
 ) {
-  const whereClauses = [
-    's.transaction_date BETWEEN ? AND ?',
-    "LOWER(COALESCE(s.sale_status, 'completed')) NOT IN ('cancelled', 'parked')",
-  ];
-  const bindings: unknown[] = [startDate, endDate];
+  const createdAfter = options?.createdAfter?.trim() || '';
+  const includeItems = Boolean(options?.includeItems);
+
+  const whereClauses = createdAfter
+    ? [
+        's.created_at > ?',
+        '+s.transaction_date BETWEEN ? AND ?',
+        "LOWER(COALESCE(s.sale_status, 'completed')) NOT IN ('cancelled', 'parked')",
+      ]
+    : [
+        's.transaction_date BETWEEN ? AND ?',
+        "LOWER(COALESCE(s.sale_status, 'completed')) NOT IN ('cancelled', 'parked')",
+      ];
+  const bindings: unknown[] = createdAfter
+    ? [createdAfter, startDate, endDate]
+    : [startDate, endDate];
 
   if (cashierId && cashierId !== 'all') {
     whereClauses.push('s.cashier_id = ?');
@@ -279,8 +324,11 @@ async function fetchEodReport(
   }
 
   const whereSql = whereClauses.join(' AND ');
+  const salesOrderBy = createdAfter
+    ? 'ORDER BY s.created_at ASC'
+    : 'ORDER BY s.transaction_date DESC, s.created_at DESC';
 
-  const [salesRes, itemsRes, shifts] = await Promise.all([
+  const [salesRes, shifts] = await Promise.all([
     db
       .prepare(
         `SELECT
@@ -294,32 +342,109 @@ async function fetchEodReport(
          LEFT JOIN anggota a ON a.id = s.member_id
          LEFT JOIN users u ON u.id = s.cashier_id
          WHERE ${whereSql}
-         ORDER BY s.transaction_date DESC, s.created_at DESC`
+         ${salesOrderBy}`
       )
       .bind(...bindings)
       .all<EodSaleRow>(),
-    db
-      .prepare(
-        `SELECT
-           si.id, si.sale_id, si.product_id, si.product_name,
-           si.qty, si.price, si.buy_price, si.subtotal,
-           p.buy_price AS master_buy_price
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         LEFT JOIN products p ON p.id = si.product_id
-         WHERE ${whereSql}
-         ORDER BY si.created_at ASC`
-      )
-      .bind(...bindings)
-      .all<EodSaleItemRow>(),
-    fetchShiftsWithLiveSales(db, startDate, endDate, cashierId),
+    fetchShiftsWithLiveSales(db, startDate, endDate, cashierId, {
+      createdAfter: createdAfter || undefined,
+    }),
   ]);
 
-  const itemsBySaleId = new Map<string, EodSaleItemRow[]>();
-  for (const item of itemsRes.results ?? []) {
-    const arr = itemsBySaleId.get(item.sale_id) || [];
-    arr.push(item);
-    itemsBySaleId.set(item.sale_id, arr);
+  const salesRows = salesRes.results ?? [];
+  const serverNow = new Date(Date.now() - 2000).toISOString();
+
+  const cogsBySaleId = new Map<string, number>();
+  const itemsBySaleId = new Map<
+    string,
+    Array<{
+      id: string;
+      sale_id: string;
+      product_id: string | null;
+      product_name: string;
+      qty: number;
+      quantity: number;
+      price: number;
+      unit_price: number;
+      buy_price: number;
+      subtotal: number;
+    }>
+  >();
+
+  if (salesRows.length > 0) {
+    const saleIds = Array.from(new Set(salesRows.map((s) => s.id)));
+    const CHUNK = 80;
+
+    if (!includeItems) {
+      for (let i = 0; i < saleIds.length; i += CHUNK) {
+        const slice = saleIds.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(', ');
+        const cogsRes = await db
+          .prepare(
+            `SELECT
+               si.sale_id,
+               SUM(
+                 (CASE WHEN COALESCE(si.qty, 0) > 0 THEN si.qty ELSE 0 END) *
+                 (CASE WHEN COALESCE(si.buy_price, 0) > 0 THEN si.buy_price ELSE (CASE WHEN COALESCE(p.buy_price, 0) > 0 THEN p.buy_price ELSE 0 END) END)
+               ) AS total_cogs
+             FROM sale_items si
+             LEFT JOIN products p ON p.id = si.product_id
+             WHERE si.sale_id IN (${placeholders})
+             GROUP BY si.sale_id`
+          )
+          .bind(...slice)
+          .all<EodSaleCogsRow>();
+
+        for (const row of cogsRes.results ?? []) {
+          if (!row.sale_id) continue;
+          const prev = cogsBySaleId.get(row.sale_id) ?? 0;
+          cogsBySaleId.set(row.sale_id, prev + Math.max(0, Number(row.total_cogs ?? 0)));
+        }
+      }
+    } else {
+      for (let i = 0; i < saleIds.length; i += CHUNK) {
+        const slice = saleIds.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(', ');
+        const itemsRes = await db
+          .prepare(
+            `SELECT
+               si.id, si.sale_id, si.product_id, si.product_name,
+               si.qty, si.price, si.buy_price, si.subtotal,
+               p.buy_price AS master_buy_price
+             FROM sale_items si
+             LEFT JOIN products p ON p.id = si.product_id
+             WHERE si.sale_id IN (${placeholders})
+             ORDER BY si.created_at ASC`
+          )
+          .bind(...slice)
+          .all<EodSaleItemRow>();
+
+        for (const it of itemsRes.results ?? []) {
+          const qty = Math.max(0, Number(it.qty ?? 0));
+          const unitBuy =
+            Number(it.buy_price ?? 0) > 0
+              ? Number(it.buy_price)
+              : Math.max(0, Number(it.master_buy_price ?? 0));
+          const prevCogs = cogsBySaleId.get(it.sale_id) ?? 0;
+          cogsBySaleId.set(it.sale_id, prevCogs + qty * unitBuy);
+
+          const arr = itemsBySaleId.get(it.sale_id) || [];
+          arr.push({
+            id: it.id,
+            sale_id: it.sale_id,
+            product_id: it.product_id,
+            product_name: it.product_name,
+            qty,
+            quantity: qty,
+            price: Number(it.price ?? 0),
+            unit_price: Number(it.price ?? 0),
+            buy_price: unitBuy,
+            subtotal: Number(it.subtotal ?? qty * Number(it.price ?? 0)),
+          });
+          itemsBySaleId.set(it.sale_id, arr);
+        }
+      }
+    }
   }
 
   let totalOmzet = 0;
@@ -330,7 +455,7 @@ async function fetchEodReport(
   let paidCredit = 0;
   let totalHpp = 0;
 
-  const transactions = (salesRes.results ?? []).map((sale) => {
+  const transactions = salesRows.map((sale) => {
     const totalAmount = Math.max(0, Number(sale.total_amount ?? 0));
     const discountVal = Math.max(0, Number(sale.discount ?? 0));
     const subtotalVal = Math.max(0, Number(sale.subtotal ?? 0));
@@ -338,26 +463,8 @@ async function fetchEodReport(
     const creditVal = Math.max(0, Number(sale.paid_credit ?? 0));
     const cashVal = computeSaleCashPortion(sale);
 
-    const saleItems = (itemsBySaleId.get(sale.id) || []).map((it) => {
-      const qty = Math.max(0, Number(it.qty ?? 0));
-      const unitBuy =
-        Number(it.buy_price ?? 0) > 0
-          ? Number(it.buy_price)
-          : Math.max(0, Number(it.master_buy_price ?? 0));
-      totalHpp += qty * unitBuy;
-      return {
-        id: it.id,
-        sale_id: it.sale_id,
-        product_id: it.product_id,
-        product_name: it.product_name,
-        qty,
-        quantity: qty,
-        price: Number(it.price ?? 0),
-        unit_price: Number(it.price ?? 0),
-        buy_price: unitBuy,
-        subtotal: Number(it.subtotal ?? qty * Number(it.price ?? 0)),
-      };
-    });
+    const saleCogs = Math.max(0, Number(cogsBySaleId.get(sale.id) ?? 0));
+    const grossProfit = totalAmount - saleCogs;
 
     totalOmzet += totalAmount;
     totalDiscount += discountVal;
@@ -365,6 +472,7 @@ async function fetchEodReport(
     paidCash += cashVal;
     paidDeposit += depositVal;
     paidCredit += creditVal;
+    totalHpp += saleCogs;
 
     return {
       id: sale.id,
@@ -399,13 +507,20 @@ async function fetchEodReport(
             satker: sale.member_satker ?? null,
           }
         : null,
-      sale_items: saleItems,
+      total_cogs: saleCogs,
+      gross_profit: grossProfit,
+      ...(includeItems ? { sale_items: itemsBySaleId.get(sale.id) || [] } : {}),
     };
   });
 
   const labaKotor = totalOmzet - totalHpp;
+  const serverMaxCreatedAt = computeMaxCreatedAt(salesRows) ?? (createdAfter || null);
 
   return {
+    sync_mode: (createdAfter ? 'delta' : 'full') as 'delta' | 'full',
+    delta: Boolean(createdAfter),
+    server_max_created_at: serverMaxCreatedAt,
+    server_now: serverNow,
     totalOmzet,
     totalDiscount,
     totalSubtotal,
@@ -593,9 +708,21 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const cashierId = (url.searchParams.get('cashier_id') || '').trim();
   const categoryId = (url.searchParams.get('category_id') || '').trim();
   const stockStatus = (url.searchParams.get('stock_status') || 'all').trim().toLowerCase();
+  const createdAfter = (url.searchParams.get('created_after') || '').trim();
+  const includeItems = url.searchParams.get('include_items') === '1';
+
+  if (createdAfter && !isValidIsoTimestamp(createdAfter)) {
+    return jsonResponse(
+      { error: 'Parameter created_after harus berupa ISO timestamp yang valid.' },
+      400
+    );
+  }
 
   if (section === 'eod') {
-    const eod = await fetchEodReport(env.DB, startDate, endDate, cashierId);
+    const eod = await fetchEodReport(env.DB, startDate, endDate, cashierId, {
+      createdAfter: createdAfter || undefined,
+      includeItems,
+    });
     return jsonResponse({ start_date: startDate, end_date: endDate, ...eod }, 200);
   }
 
@@ -628,7 +755,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const [eod, fastMoving, stockValuation] = await Promise.all([
-    fetchEodReport(env.DB, startDate, endDate, cashierId),
+    fetchEodReport(env.DB, startDate, endDate, cashierId, { includeItems }),
     fetchFastMovingProducts(env.DB, startDate, endDate, categoryId),
     fetchStockValuation(env.DB, categoryId, stockStatus),
   ]);
