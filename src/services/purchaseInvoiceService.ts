@@ -2,8 +2,19 @@
 // Domain service untuk pengelolaan Faktur Pembelian (Restock) dan Riwayat Pergerakan Stok Barang Masuk
 
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache, patchCachedProductRows } from '../utils/masterSyncCache';
+import { markDataOrigin, peekDataOrigin } from '../utils/dataOrigin';
+import {
+  getCachedMasterSnapshot,
+  invalidateMasterCache,
+  patchCachedProductRows,
+  patchCachedPurchaseRows,
+  syncPurchasesDeltaCache,
+  type SyncedMasterLoadResult,
+  type SyncMetadata,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import type { Produk } from './koperasiService';
+import { normalizeProductRow } from './productService';
 import {
   formatCompactRegister,
   getNextCompactRegister,
@@ -39,6 +50,10 @@ export interface RestockItem {
   produkId: string;
   qty: number;
   hargaBeli: number;
+  productSku?: string | null;
+  productName?: string | null;
+  productUnit?: string | null;
+  subtotal?: number;
 }
 
 export interface FakturPembelian {
@@ -47,6 +62,20 @@ export interface FakturPembelian {
   tanggal: string;
   totalNilai: number;
   items: RestockItem[];
+  supplierId?: string | null;
+  supplierName?: string | null;
+  paymentStatus?: string;
+  notes?: string | null;
+  createdAt?: string;
+  updated_at?: string;
+}
+
+export interface PurchaseDeltaSyncOptions {
+  forceFullRefresh?: boolean;
+  forceDeltaCheck?: boolean;
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+  onSyncMeta?: (meta: SyncMetadata) => void;
 }
 
 export interface RiwayatStok {
@@ -68,27 +97,157 @@ export function setMockFakturList(list: FakturPembelian[]): void {
   mockFakturList = list;
 }
 
-export async function getFakturPembelian(): Promise<FakturPembelian[]> {
+export function normalizePurchaseRow(raw: any): FakturPembelian {
+  const origin = peekDataOrigin(raw);
+  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const normalizedItems: RestockItem[] = rawItems.map((pi: any) => {
+    const qty = Number(pi?.qty ?? 0);
+    const hargaBeli = Number(pi?.buy_price ?? pi?.hargaBeli ?? 0);
+    const item: RestockItem = {
+      ...(pi?.id !== undefined ? { id: pi.id } : {}),
+      produkId: String(pi?.product_id ?? pi?.produkId ?? ''),
+      qty,
+      hargaBeli,
+    };
+    if (pi?.product_sku !== undefined || pi?.productSku !== undefined) {
+      item.productSku = (pi?.product_sku ?? pi?.productSku) ?? null;
+    }
+    if (pi?.product_name !== undefined || pi?.productName !== undefined) {
+      item.productName = (pi?.product_name ?? pi?.productName) ?? null;
+    }
+    if (pi?.product_unit !== undefined || pi?.productUnit !== undefined) {
+      item.productUnit = (pi?.product_unit ?? pi?.productUnit) ?? null;
+    }
+    if (pi?.subtotal !== undefined) {
+      item.subtotal = Number(pi.subtotal ?? qty * hargaBeli);
+    }
+    return item;
+  });
+
+  const normalized: FakturPembelian = {
+    id: String(raw?.id ?? ''),
+    noFaktur: String(raw?.invoice_number ?? raw?.noFaktur ?? ''),
+    tanggal: String(raw?.purchase_date ?? raw?.tanggal ?? ''),
+    totalNilai: Number(raw?.total_amount ?? raw?.totalNilai ?? 0),
+    items: normalizedItems,
+  };
+
+  if (raw?.supplier_id !== undefined || raw?.supplierId !== undefined) {
+    normalized.supplierId = (raw?.supplier_id ?? raw?.supplierId) ?? null;
+  }
+  if (raw?.supplier_name !== undefined || raw?.supplierName !== undefined) {
+    normalized.supplierName = (raw?.supplier_name ?? raw?.supplierName) ?? null;
+  }
+  if (raw?.payment_status !== undefined || raw?.paymentStatus !== undefined) {
+    normalized.paymentStatus = String(raw?.payment_status ?? raw?.paymentStatus);
+  }
+  if (raw?.notes !== undefined) {
+    normalized.notes = raw.notes ?? null;
+  }
+  if (raw?.created_at !== undefined || raw?.createdAt !== undefined) {
+    normalized.createdAt = String(raw?.created_at ?? raw?.createdAt);
+  }
+  if (raw?.updated_at !== undefined) {
+    normalized.updated_at = String(raw.updated_at);
+  }
+
+  if (origin) {
+    markDataOrigin(normalized, origin, { deep: true });
+  }
+  return normalized;
+}
+
+export async function fetchFullPurchasesMeta(): Promise<{
+  items: FakturPembelian[];
+  syncVersion: number | null;
+  serverMaxUpdatedAt: string | null;
+}> {
+  const res = await apiFetch<{
+    purchases?: any[];
+    sync_version?: number | null;
+    server_max_updated_at?: string | null;
+  }>('/api/products/stock-movements?mode=purchases', { method: 'GET' });
+
+  return {
+    items: (res?.purchases ?? []).map(normalizePurchaseRow),
+    syncVersion: res?.sync_version ?? null,
+    serverMaxUpdatedAt: res?.server_max_updated_at ?? null,
+  };
+}
+
+export async function fetchPurchasesDelta(updatedAfter: string): Promise<{
+  items: FakturPembelian[];
+  delta: true;
+  sync_version: number | null;
+  server_max_updated_at: string | null;
+}> {
+  const res = await apiFetch<{
+    items?: any[];
+    purchases?: any[];
+    delta?: boolean;
+    sync_version?: number | null;
+    server_max_updated_at?: string | null;
+  }>(
+    `/api/products/stock-movements?mode=purchases&updated_after=${encodeURIComponent(updatedAfter)}`,
+    { method: 'GET' }
+  );
+
+  const rawItems = Array.isArray(res?.items)
+    ? res.items
+    : Array.isArray(res?.purchases)
+      ? res.purchases
+      : [];
+
+  return {
+    items: rawItems.map(normalizePurchaseRow),
+    delta: true,
+    sync_version: res?.sync_version ?? null,
+    server_max_updated_at: res?.server_max_updated_at ?? null,
+  };
+}
+
+export async function loadSyncedPurchaseHistory(
+  options?: PurchaseDeltaSyncOptions
+): Promise<SyncedMasterLoadResult<FakturPembelian[]>> {
+  const result = await syncPurchasesDeltaCache<FakturPembelian>({
+    fullFetcher: fetchFullPurchasesMeta,
+    deltaFetcher: fetchPurchasesDelta,
+    forceFullRefresh: options?.forceFullRefresh ?? options?.forceRefresh,
+    forceDeltaCheck: options?.forceDeltaCheck,
+    prefetchedVersions: options?.prefetchedVersions,
+  });
+
+  const outerOrigin =
+    peekDataOrigin(result.data) ??
+    (result.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE');
+
+  const finalData = Array.isArray(result.data)
+    ? result.data.map(normalizePurchaseRow)
+    : [];
+
+  markDataOrigin(finalData, outerOrigin, { deep: false });
+
+  options?.onSyncMeta?.({
+    version: result.version,
+    source: result.source,
+    syncedAt: result.syncedAt,
+    lastSyncedAt: result.lastSyncedAt,
+    syncMode: result.syncMode,
+    deltaCount: result.deltaCount,
+  });
+
+  return {
+    ...result,
+    data: finalData,
+  };
+}
+
+export async function getFakturPembelian(
+  options?: PurchaseDeltaSyncOptions
+): Promise<FakturPembelian[]> {
   try {
-    const res = await apiFetch<{ purchases?: any[] }>(
-      '/api/products/stock-movements?mode=purchases',
-      { method: 'GET' }
-    );
-
-    const result: FakturPembelian[] = (res.purchases ?? []).map((p: any) => ({
-      id: String(p.id),
-      noFaktur: String(p.invoice_number || ''),
-      tanggal: String(p.purchase_date || ''),
-      totalNilai: Number(p.total_amount || 0),
-      items: (p.items || []).map((pi: any) => ({
-        id: pi.id,
-        produkId: String(pi.product_id || ''),
-        qty: Number(pi.qty || 0),
-        hargaBeli: Number(pi.buy_price || 0),
-      })),
-    }));
-
-    return result;
+    const result = await loadSyncedPurchaseHistory(options);
+    return result.data;
   } catch (err: any) {
     if (mockFakturList.length > 0) {
       return [...mockFakturList].sort(
@@ -99,9 +258,9 @@ export async function getFakturPembelian(): Promise<FakturPembelian[]> {
   }
 }
 
-export async function catatRestockFaktur(
+export async function catatRestockFakturWithDetails(
   faktur: Omit<FakturPembelian, 'id' | 'totalNilai'>
-): Promise<FakturPembelian> {
+): Promise<{ faktur: FakturPembelian; updatedProducts: Produk[] }> {
   if (!faktur.noFaktur || faktur.noFaktur.trim() === '') {
     throw new Error('Nomor Faktur (noFaktur) harus diisi');
   }
@@ -119,6 +278,8 @@ export async function catatRestockFaktur(
     invoice_number?: string;
     total_cost?: number;
     products?: Produk[];
+    updated_products?: Produk[];
+    purchase?: Record<string, unknown> | null;
   }>('/api/products/stock-movements', {
     method: 'POST',
     body: JSON.stringify({
@@ -137,27 +298,51 @@ export async function catatRestockFaktur(
     }),
   });
 
-  if (Array.isArray(res.products) && res.products.length > 0) {
-    const normalizedProducts = res.products.map((p) => ({
-      ...p,
-      buy_price: Number(p.buy_price ?? 0),
-      sell_price: Number(p.sell_price ?? 0),
-      stock: Number(p.stock ?? 0),
-      min_stock_alert: Number(p.min_stock_alert ?? 5),
-      is_active: Boolean(p.is_active),
-    }));
-    await patchCachedProductRows<Produk>(normalizedProducts);
+  const rawProducts =
+    Array.isArray(res?.updated_products) && res.updated_products.length > 0
+      ? res.updated_products
+      : Array.isArray(res?.products) && res.products.length > 0
+        ? res.products
+        : [];
+
+  let updatedProducts: Produk[] = [];
+  if (rawProducts.length > 0) {
+    updatedProducts = rawProducts.map((p) => {
+      const normalized = normalizeProductRow(p);
+      markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+      return normalized;
+    });
+    await patchCachedProductRows<Produk>(updatedProducts);
   } else {
     await invalidateMasterCache('products');
   }
 
+  const nowIso = new Date().toISOString();
+  const savedFaktur: FakturPembelian = res?.purchase
+    ? normalizePurchaseRow(res.purchase)
+    : {
+        ...faktur,
+        id: res?.purchase_id || `faktur-${Date.now()}`,
+        noFaktur: res?.invoice_number || faktur.noFaktur.trim(),
+        tanggal: purchaseDate,
+        totalNilai: Number(res?.total_cost ?? totalNilai),
+        updated_at: nowIso,
+      };
+
+  markDataOrigin(savedFaktur, 'D1_LIVE', { deep: true });
+  await patchCachedPurchaseRows<FakturPembelian>([savedFaktur], { prependNew: true });
+
   return {
-    ...faktur,
-    noFaktur: res.invoice_number || faktur.noFaktur.trim(),
-    tanggal: purchaseDate,
-    id: res.purchase_id || `faktur-${Date.now()}`,
-    totalNilai: Number(res.total_cost ?? totalNilai),
+    faktur: savedFaktur,
+    updatedProducts,
   };
+}
+
+export async function catatRestockFaktur(
+  faktur: Omit<FakturPembelian, 'id' | 'totalNilai'>
+): Promise<FakturPembelian> {
+  const res = await catatRestockFakturWithDetails(faktur);
+  return res.faktur;
 }
 
 export async function getRiwayatStok(produkId: string): Promise<RiwayatStok[]> {
@@ -201,39 +386,52 @@ export async function getRiwayatStok(produkId: string): Promise<RiwayatStok[]> {
   }
 }
 
-export async function generateNextPurchaseInvoiceNumber(invoiceDate: string): Promise<string> {
-  const normalizedDate = normalizeInvoiceDate(invoiceDate);
-  const targetDate = resolveValidDate(normalizedDate);
+async function resolvePurchaseInvoiceCandidates(
+  knownPurchases?: ReadonlyArray<Pick<FakturPembelian, 'noFaktur'>>
+): Promise<ReadonlyArray<Pick<FakturPembelian, 'noFaktur'>>> {
+  if (Array.isArray(knownPurchases)) {
+    return knownPurchases;
+  }
+
+  const cached = await getCachedMasterSnapshot<FakturPembelian[]>('purchases');
+  if (cached && Array.isArray(cached.data)) {
+    return cached.data;
+  }
 
   try {
-    const purchases = await getFakturPembelian();
-    return getNextCompactRegister(
-      'PB',
-      purchases.map((p) => p.noFaktur),
-      targetDate
-    );
+    return await getFakturPembelian();
   } catch {
-    return getNextCompactRegister(
-      'PB',
-      mockFakturList.map((f) => f.noFaktur),
-      targetDate
-    );
+    return mockFakturList;
   }
 }
 
-export async function isPurchaseInvoiceNumberExists(invoiceNumber: string): Promise<boolean> {
+export async function generateNextPurchaseInvoiceNumber(
+  invoiceDate: string,
+  knownPurchases?: ReadonlyArray<Pick<FakturPembelian, 'noFaktur'>>
+): Promise<string> {
+  const normalizedDate = normalizeInvoiceDate(invoiceDate);
+  const targetDate = resolveValidDate(normalizedDate);
+  const purchases = await resolvePurchaseInvoiceCandidates(knownPurchases);
+
+  return getNextCompactRegister(
+    'PB',
+    purchases.map((p) => p.noFaktur),
+    targetDate
+  );
+}
+
+export async function isPurchaseInvoiceNumberExists(
+  invoiceNumber: string,
+  knownPurchases?: ReadonlyArray<Pick<FakturPembelian, 'noFaktur'>>
+): Promise<boolean> {
   const trimmed = invoiceNumber.trim();
   if (!trimmed) {
     return false;
   }
 
-  try {
-    const purchases = await getFakturPembelian();
-    return purchases.some((p) => p.noFaktur.trim().toLowerCase() === trimmed.toLowerCase());
-  } catch {
-    return mockFakturList.some(
-      (f) => f.noFaktur.trim().toLowerCase() === trimmed.toLowerCase()
-    );
-  }
+  const purchases = await resolvePurchaseInvoiceCandidates(knownPurchases);
+  return purchases.some(
+    (p) => (p.noFaktur ?? '').trim().toLowerCase() === trimmed.toLowerCase()
+  );
 }
 

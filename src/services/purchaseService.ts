@@ -1,4 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
+import { markDataOrigin } from '../utils/dataOrigin';
+import { patchCachedProductRows, patchCachedPurchaseRows } from '../utils/masterSyncCache';
 
 export const isValidUUID = (str: unknown): str is string =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
@@ -325,7 +327,51 @@ export async function updatePurchaseInvoice(
 
   // Eksekusi melalui store lokal jika ID ada pada state mock; jika ID berasal dari D1,
   // koreksi faktur membutuhkan endpoint PUT /api/products/stock-movements atau returs/penyesuaian.
-  return await fallbackUpdatePurchaseInvoice(purchaseId, payload, changeReason, user);
+  const result = await fallbackUpdatePurchaseInvoice(purchaseId, payload, changeReason, user);
+
+  const updatedRecord =
+    mockPurchases.find((p) => p.id === result.purchase_id) ??
+    mockPurchases.find((p) => p.noFaktur === result.invoice_number);
+
+  const patchedPurchase = markDataOrigin(
+    {
+      id: result.purchase_id,
+      noFaktur: result.invoice_number,
+      tanggal: payload.tanggal,
+      totalNilai: result.total_amount,
+      updated_at: result.updated_at,
+      items: (updatedRecord?.items ?? payload.items).map((it) => ({
+        ...(it.id !== undefined ? { id: it.id } : {}),
+        produkId: it.produkId,
+        qty: it.qty,
+        hargaBeli: it.hargaBeli,
+      })),
+    },
+    'D1_LIVE',
+    { deep: true }
+  );
+
+  await patchCachedPurchaseRows([patchedPurchase]);
+
+  const rawProducts = Array.isArray(result.updated_products)
+    ? result.updated_products
+    : Array.isArray(result.products)
+      ? result.products
+      : [];
+
+  if (rawProducts.length > 0) {
+    const patchedProducts = rawProducts
+      .filter(
+        (p): p is Record<string, unknown> & { id: string } =>
+          Boolean(p && typeof p.id === 'string' && p.id)
+      )
+      .map((p) => markDataOrigin({ ...p }, 'D1_LIVE', { deep: true }));
+    if (patchedProducts.length > 0) {
+      await patchCachedProductRows(patchedProducts);
+    }
+  }
+
+  return result;
 }
 
 function parseJsonSafe(raw: unknown): any {
