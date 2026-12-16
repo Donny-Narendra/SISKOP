@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../../components/common/DataOriginScope';
 import {
   FileSpreadsheet,
   Printer,
@@ -23,22 +23,27 @@ import {
   X,
   Upload,
   Download,
-  ChevronLeft
+  ChevronLeft,
+  Search
 } from 'lucide-react';
 import SaleReceiptModal from '../../../components/admin/SaleReceiptModal';
 import {
-  getEndOfDayReport,
-  getFastMovingProducts,
-  getStockValuation,
-  getShiftReconciliationReport,
+  loadSyncedRetailEod,
+  loadSyncedFastMovingProducts,
+  getSyncedStockValuation,
+  computeEodTotalsFromTransactions,
+  filterRetailTransactions,
+  paginateRetailTransactions,
   checkDuplicateHistoricalSalesInvoices,
   importHistoricalSalesBatch,
+  type RetailSyncMetadata,
   type EndOfDayReport,
   type FastMovingProduct,
   type StockValuation,
   type CashierShift,
   type HistoricalSalesImportProgress
 } from '../../../services/retail-report.service';
+import { getTodayJakartaYmd } from '../../../utils/retailReportCache';
 import { exportRetailToExcel, exportRetailReportToPdf, exportSalesLogToExcel } from '../../../utils/retailExporter';
 import {
   parseHistoricalSalesExcel,
@@ -56,19 +61,38 @@ import { useFeedback } from '../../../context/FeedbackContext';
 import { ZReportSlip } from '../../../components/pos/ZReportSlip';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-const getLocalDateString = (d = new Date()) => {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
-};
-
 const formatRp = (n: number) => 'Rp ' + Math.round(n).toLocaleString('id-ID');
-const today = getLocalDateString();
-const startOfMonth = getLocalDateString(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+const today = getTodayJakartaYmd();
+const startOfMonth = `${today.slice(0, 8)}01`;
 const DETAIL_PAGE_SIZE = 50;
 
 type TabKey = 'tutup-kasir' | 'terlaris' | 'stok';
+
+export type RetailPeriodSyncMeta = RetailSyncMetadata;
+
+export interface LaporanRetailProps {
+  initialEodData?: EndOfDayReport | null;
+  initialShifts?: CashierShift[];
+  initialFastMoving?: FastMovingProduct[];
+  initialStockData?: StockValuation | null;
+  initialSyncMeta?: RetailSyncMetadata | null;
+  initialActiveTab?: TabKey;
+  initialLoading?: boolean;
+  initialSearchQuery?: string;
+  initialSalesPage?: number;
+  initialSalesPageSize?: number;
+  initialStartDate?: string;
+  initialEndDate?: string;
+}
+
+export function formatRetailSyncBadgeLabel(syncMeta: RetailSyncMetadata): string {
+  const parsed = syncMeta?.syncedAt ? new Date(syncMeta.syncedAt) : null;
+  const hhmm =
+    parsed && !Number.isNaN(parsed.getTime())
+      ? `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`
+      : '--:--';
+  return `Cache Periode • Sinkron ${hhmm}`;
+}
 
 const navLinkClass = (isActive: boolean) =>
   `whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors ${
@@ -81,15 +105,23 @@ const metricCard = (
   label: string,
   value: string,
   sub: string,
-  accentColor = '#0D9488'
+  accentColor = '#0D9488',
+  testId?: string
 ) => (
   <div
     className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm flex flex-col justify-between"
     style={{ borderLeftColor: accentColor, borderLeftWidth: 4 }}
   >
-    <div className="text-slate-500 text-sm font-medium mb-2">{label}</div>
-    <div className="text-2xl font-semibold text-[#0F2942]">{value}</div>
-    <div className="text-xs text-slate-500 mt-2">{sub}</div>
+    <div data-origin-static="true" className="text-sm font-medium mb-2">{label}</div>
+    <DataOriginValue
+      origin="VIRTUAL_COMPUTED"
+      as="div"
+      {...(testId ? { 'data-testid': testId } : {})}
+      className="text-2xl font-semibold"
+    >
+      {value}
+    </DataOriginValue>
+    <div data-origin-static="true" className="text-xs mt-2">{sub}</div>
   </div>
 );
 
@@ -167,27 +199,66 @@ function ShiftStatusBadge({ status }: { status: 'open' | 'closed' }) {
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
-export default function LaporanRetail() {
+export default function LaporanRetail(props: LaporanRetailProps = {}) {
+  const {
+    initialEodData,
+    initialShifts,
+    initialFastMoving,
+    initialStockData,
+    initialSyncMeta = null,
+    initialActiveTab = 'tutup-kasir',
+    initialLoading,
+    initialSearchQuery = '',
+    initialSalesPage = 1,
+    initialSalesPageSize = 25,
+    initialStartDate = today,
+    initialEndDate = today,
+  } = props;
+
   const { showToast } = useFeedback();
-  const [activeTab, setActiveTab] = useState<TabKey>('tutup-kasir');
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const [activeTab, setActiveTab] = useState<TabKey>(initialActiveTab);
+  const activeTabRef = useRef<TabKey>(activeTab);
+  activeTabRef.current = activeTab;
 
   // Filters
-  const [startDate, setStartDate] = useState(today);
-  const [endDate, setEndDate] = useState(today);
+  const [startDate, setStartDate] = useState(initialStartDate);
+  const [endDate, setEndDate] = useState(initialEndDate);
+  const currentPeriodKey = `${startDate}__${endDate}`;
 
   // Data state
-  const [eodData, setEodData] = useState<EndOfDayReport | null>(null);
-  const [fastMoving, setFastMoving] = useState<FastMovingProduct[]>([]);
-  const [stockData, setStockData] = useState<StockValuation | null>(null);
-  const [shiftHistory, setShiftHistory] = useState<CashierShift[]>([]);
+  const [eodData, setEodData] = useState<EndOfDayReport | null>(initialEodData ?? null);
+  const [fastMoving, setFastMoving] = useState<FastMovingProduct[]>(initialFastMoving ?? []);
+  const [fastMovingLoadedKey, setFastMovingLoadedKey] = useState<string | null>(
+    initialFastMoving !== undefined ? `${initialStartDate}__${initialEndDate}` : null
+  );
+  const [stockData, setStockData] = useState<StockValuation | null>(initialStockData ?? null);
+  const stockDataRef = useRef<StockValuation | null>(stockData);
+  stockDataRef.current = stockData;
+  const [shiftHistory, setShiftHistory] = useState<CashierShift[]>(
+    initialShifts ?? initialEodData?.shifts ?? []
+  );
+  const [syncMeta, setSyncMeta] = useState<RetailSyncMetadata | null>(initialSyncMeta ?? null);
   const [selectedShiftForZReport, setSelectedShiftForZReport] = useState<CashierShift | null>(null);
   const [selectedSaleId, setSelectedSaleId] = useState<string | null>(null);
   const [koperasiProfile, setKoperasiProfile] = useState<KoperasiProfile>(DEFAULT_KOPERASI_PROFILE);
 
+  // In-memory search & pagination for Log Transaksi Penjualan
+  const [salesSearchQuery, setSalesSearchQuery] = useState(initialSearchQuery);
+  const [salesPage, setSalesPage] = useState<number>(initialSalesPage);
+  const [salesPageSize, setSalesPageSize] = useState<number>(initialSalesPageSize);
+
   // Loading / error
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(initialLoading ?? false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [fastMovingLoading, setFastMovingLoading] = useState(false);
+  const [stockLoading, setStockLoading] = useState(false);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isExportingSalesExcel, setIsExportingSalesExcel] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const skipInitialLoad = initialEodData !== undefined || initialLoading === false;
 
   // Import Excel Riwayat Penjualan state
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -232,75 +303,232 @@ export default function LaporanRetail() {
     [outOfStockProducts, outOfStockStartIndex, outOfStockEndIndex]
   );
 
+  const computedEodTotals = useMemo(() => {
+    const txs = eodData?.transactions ?? [];
+    if (txs.length > 0) {
+      return computeEodTotalsFromTransactions(txs);
+    }
+    return {
+      totalOmzet: eodData?.totalOmzet ?? 0,
+      totalDiscount: eodData?.totalDiscount ?? 0,
+      totalSubtotal: eodData?.totalSubtotal ?? 0,
+      paidCash: eodData?.paidCash ?? 0,
+      paidDeposit: eodData?.paidDeposit ?? 0,
+      paidCredit: eodData?.paidCredit ?? 0,
+      totalHpp: eodData?.totalHpp ?? 0,
+      labaKotor: eodData?.labaKotor ?? 0,
+    };
+  }, [eodData]);
+
+  const filteredTransactions = useMemo(
+    () => filterRetailTransactions(eodData?.transactions ?? [], salesSearchQuery),
+    [eodData?.transactions, salesSearchQuery]
+  );
+
+  const paginatedSales = useMemo(
+    () => paginateRetailTransactions(filteredTransactions, salesPage, salesPageSize),
+    [filteredTransactions, salesPage, salesPageSize]
+  );
+
   // Fetch Koperasi Profile on mount for Z-Report branding
   useEffect(() => {
+    if (skipInitialLoad) return;
     getKoperasiProfile()
       .then(p => {
         if (p) setKoperasiProfile(p);
       })
       .catch(() => {});
-  }, []);
+  }, [skipInitialLoad]);
 
-  const loadRetailReport = useCallback(async (isManualSync = false) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [eod, fast, stock, shifts] = await Promise.all([
-        getEndOfDayReport(startDate, endDate),
-        getFastMovingProducts(startDate, endDate),
-        getStockValuation(),
-        getShiftReconciliationReport(startDate, endDate),
-      ]);
-      const resolvedShifts = shifts && shifts.length > 0 ? shifts : (eod?.shifts || []);
-      setEodData(eod);
-      setFastMoving(fast);
-      setStockData(stock);
-      setShiftHistory(resolvedShifts);
-      setOutOfStockPage(1);
-
+  const loadEodSection = useCallback(
+    async (options?: {
+      forceDeltaCheck?: boolean;
+      forceFullRefresh?: boolean;
+      showFeedback?: boolean;
+    }) => {
+      const isManualSync = Boolean(options?.forceDeltaCheck || options?.forceFullRefresh);
       if (isManualSync) {
-        const txCount = eod?.transactions?.length ?? 0;
-        const shiftCount = resolvedShifts.length;
-        showToast(
-          `Sinkronisasi POS berhasil: ${txCount} transaksi dan ${shiftCount} sesi shift dimuat.`,
-          'success'
-        );
+        setIsSyncing(true);
+      } else {
+        setLoading(true);
       }
-    } catch (e: any) {
-      const errMsg = e?.message || 'Gagal memuat data laporan retail. Periksa koneksi server.';
-      console.error('Error loading retail report:', e);
-      setError(errMsg);
-      showToast(errMsg, 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [startDate, endDate, showToast]);
+      setError(null);
+      try {
+        const res = await loadSyncedRetailEod(startDate, endDate, {
+          forceDeltaCheck: options?.forceDeltaCheck,
+          forceFullRefresh: options?.forceFullRefresh,
+        });
+        setEodData(res.report);
+        setShiftHistory(res.shifts);
+        setSyncMeta(res.syncMeta);
+        setSalesPage(1);
 
-  // Auto-load on mount and when dates change
+        if (options?.forceFullRefresh || res.syncMeta.deltaCount > 0) {
+          setFastMovingLoadedKey(null);
+        }
+
+        if (options?.showFeedback) {
+          if (res.syncMeta.deltaCount > 0) {
+            showToastRef.current(
+              `Sinkronisasi POS berhasil: ${res.syncMeta.deltaCount} transaksi baru/diperbarui.`,
+              'success'
+            );
+          } else {
+            showToastRef.current('Data periode sudah terbaru (0 perubahan).', 'info');
+          }
+        }
+        return res;
+      } catch (e: any) {
+        const errMsg = e?.message || 'Gagal memuat data laporan retail. Periksa koneksi server.';
+        console.error('Error loading retail report:', e);
+        setError(errMsg);
+        showToastRef.current(errMsg, 'error');
+        return null;
+      } finally {
+        if (isManualSync) {
+          setIsSyncing(false);
+        } else {
+          setLoading(false);
+        }
+      }
+    },
+    [startDate, endDate]
+  );
+
+  const loadFastMovingSection = useCallback(
+    async (options?: { forceRefresh?: boolean }) => {
+      setFastMovingLoading(true);
+      try {
+        const res = await loadSyncedFastMovingProducts(startDate, endDate, {
+          forceRefresh: options?.forceRefresh,
+        });
+        setFastMoving(res.items);
+        setFastMovingLoadedKey(`${startDate}__${endDate}`);
+        return res.items;
+      } catch (e: any) {
+        const errMsg = e?.message || 'Gagal memuat daftar produk terlaris.';
+        console.error('Error loading fast moving products:', e);
+        showToastRef.current(errMsg, 'error');
+        return null;
+      } finally {
+        setFastMovingLoading(false);
+      }
+    },
+    [startDate, endDate]
+  );
+
+  const loadStockSection = useCallback(
+    async (options?: { forceDeltaCheck?: boolean; forceFullRefresh?: boolean }) => {
+      setStockLoading(true);
+      try {
+        const res = await getSyncedStockValuation({
+          forceDeltaCheck: options?.forceDeltaCheck,
+          forceFullRefresh: options?.forceFullRefresh,
+        });
+        setStockData(res.valuation);
+        setOutOfStockPage(1);
+        return res.valuation;
+      } catch (e: any) {
+        const errMsg = e?.message || 'Gagal memuat valuasi stok produk.';
+        console.error('Error loading stock valuation:', e);
+        showToastRef.current(errMsg, 'error');
+        return null;
+      } finally {
+        setStockLoading(false);
+      }
+    },
+    []
+  );
+
+  // Auto-load EOD on mount and when dates change (lazy-loading Tab 2/Tab 3 only if currently active)
   useEffect(() => {
-    loadRetailReport(false);
-  }, [loadRetailReport]);
+    if (skipInitialLoad) return;
+    setFastMovingLoadedKey(null);
+    void loadEodSection();
+    if (activeTabRef.current === 'terlaris') {
+      void loadFastMovingSection();
+    } else if (activeTabRef.current === 'stok' && !stockDataRef.current) {
+      void loadStockSection();
+    }
+  }, [skipInitialLoad, startDate, endDate, loadEodSection, loadFastMovingSection, loadStockSection]);
 
-  // Preset buttons
-  const applyPreset = (preset: 'today' | 'yesterday' | 'month') => {
-    const d = new Date();
-    if (preset === 'today') {
-      setStartDate(today);
-      setEndDate(today);
-    } else if (preset === 'yesterday') {
-      const y = new Date(d);
-      y.setDate(d.getDate() - 1);
-      const ys = getLocalDateString(y);
-      setStartDate(ys);
-      setEndDate(ys);
-    } else {
-      setStartDate(startOfMonth);
-      setEndDate(today);
+  const handleTabChange = (nextTab: TabKey) => {
+    setActiveTab(nextTab);
+    if (nextTab === 'terlaris' && fastMovingLoadedKey !== currentPeriodKey) {
+      void loadFastMovingSection();
+    } else if (nextTab === 'stok') {
+      void loadStockSection();
     }
   };
 
-  const handleExportExcel = () =>
-    exportRetailToExcel({ startDate, endDate }, eodData, fastMoving, stockData, shiftHistory);
+  const handleSyncRetail = async (options: {
+    forceDeltaCheck?: boolean;
+    forceFullRefresh?: boolean;
+  }) => {
+    const eodRes = await loadEodSection({
+      forceDeltaCheck: options.forceDeltaCheck,
+      forceFullRefresh: options.forceFullRefresh,
+      showFeedback: true,
+    });
+
+    if (activeTabRef.current === 'terlaris') {
+      await loadFastMovingSection({
+        forceRefresh: Boolean(options.forceFullRefresh || (eodRes && eodRes.syncMeta.deltaCount > 0)),
+      });
+    } else if (activeTabRef.current === 'stok') {
+      await loadStockSection({
+        forceDeltaCheck: options.forceDeltaCheck,
+        forceFullRefresh: options.forceFullRefresh,
+      });
+    }
+  };
+
+  // Preset buttons
+  const applyPreset = (preset: 'today' | 'yesterday' | 'month') => {
+    const latestToday = getTodayJakartaYmd();
+    const currentMonthStart = `${latestToday.slice(0, 8)}01`;
+    setSalesPage(1);
+    if (preset === 'today') {
+      setStartDate(latestToday);
+      setEndDate(latestToday);
+    } else if (preset === 'yesterday') {
+      const noonUtc = new Date(`${latestToday}T12:00:00Z`);
+      const yesterdayYmd = new Date(noonUtc.getTime() - 86_400_000).toISOString().slice(0, 10);
+      setStartDate(yesterdayYmd);
+      setEndDate(yesterdayYmd);
+    } else {
+      setStartDate(currentMonthStart);
+      setEndDate(latestToday);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    setIsExportingExcel(true);
+    try {
+      let resolvedFast = fastMoving;
+      if (fastMovingLoadedKey !== currentPeriodKey) {
+        const fastRes = await loadSyncedFastMovingProducts(startDate, endDate);
+        resolvedFast = fastRes.items;
+        setFastMoving(fastRes.items);
+        setFastMovingLoadedKey(currentPeriodKey);
+      }
+
+      let resolvedStock = stockData;
+      if (!resolvedStock) {
+        const stockRes = await getSyncedStockValuation();
+        resolvedStock = stockRes.valuation;
+        setStockData(stockRes.valuation);
+      }
+
+      await exportRetailToExcel({ startDate, endDate }, eodData, resolvedFast, resolvedStock, shiftHistory);
+      showToastRef.current('Laporan retail berhasil diekspor ke Excel.', 'success');
+    } catch (err: any) {
+      console.error('Error exporting retail Excel:', err);
+      showToastRef.current(err?.message || 'Gagal mengekspor laporan retail ke Excel.', 'error');
+    } finally {
+      setIsExportingExcel(false);
+    }
+  };
 
   const handleExportSalesLogExcel = async () => {
     const salesLog = eodData?.transactions ?? [];
@@ -603,7 +831,16 @@ export default function LaporanRetail() {
       setParsedImportData(null);
       setDuplicateCheckResult(null);
       setIsDetailViewerOpen(false);
-      await loadRetailReport(false);
+      setFastMovingLoadedKey(null);
+      await loadEodSection({ forceFullRefresh: true });
+      if (activeTabRef.current === 'terlaris') {
+        await loadFastMovingSection({ forceRefresh: true });
+      }
+      if (result.createdProducts > 0) {
+        await loadStockSection({ forceDeltaCheck: true });
+      } else if (activeTabRef.current === 'stok') {
+        await loadStockSection();
+      }
     } catch (err: any) {
       console.error('Error importing historical sales:', err);
       const msg = err?.message || 'Gagal mengimpor riwayat penjualan.';
@@ -630,41 +867,76 @@ export default function LaporanRetail() {
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
-      <div className="p-6 max-w-7xl mx-auto space-y-6 text-[#0F2942] print:p-0">
+      <DataOriginScope origin="INDEXEDDB_CACHE">
+      <div className="p-6 max-w-7xl mx-auto space-y-6 print:p-0">
 
         {/* ── Page Header ── */}
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <div>
-            <div className="text-sm text-slate-500 mb-1 flex items-center gap-1">
+            <div data-origin-static="true" className="text-sm mb-1 flex items-center gap-1">
               <span>SIMKOP</span>
               <ChevronRight className="w-3 h-3" />
               <span>Laporan</span>
               <ChevronRight className="w-3 h-3" />
-              <span className="font-semibold text-slate-800">Laporan Retail &amp; Inventori</span>
+              <span className="font-semibold">Laporan Retail &amp; Inventori</span>
             </div>
-            <h1 className="text-3xl font-semibold text-[#0F2942] flex items-center gap-2">
+            <h1 data-origin-static="true" className="text-3xl font-semibold flex items-center gap-2">
               <Store className="w-8 h-8 text-[#0D9488]" />
               Laporan Retail &amp; Inventori Toko
             </h1>
-            <p className="text-slate-600 mt-1 max-w-3xl text-sm">
+            <p data-origin-static="true" className="mt-1 max-w-3xl text-sm">
               Konsolidasi omzet penjualan kasir, rekonsiliasi kas/simpanan anggota,
               analisis margin laba kotor, serta valuasi aset gudang.
             </p>
           </div>
-          <div className="flex items-center gap-3 print:hidden">
-            <span className="px-3 py-1 bg-[#F8FAFC] border border-[#CBD5E1] rounded-full text-sm font-medium">
-              {new Date().toLocaleString('id-ID', { month: 'long', year: 'numeric' })}
-            </span>
+          <div className="flex flex-wrap items-center gap-2 print:hidden" data-origin-ignore="true">
+            {syncMeta && (
+              <span
+                data-origin-ignore="true"
+                data-testid="retail-cache-status"
+                title={`Periode: ${syncMeta.periodKey} • Mode: ${syncMeta.syncMode} • Terakhir sinkron: ${syncMeta.syncedAt}`}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${
+                  syncMeta.source === 'cache'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-sky-50 text-sky-700 border-sky-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    syncMeta.source === 'cache' ? 'bg-emerald-500' : 'bg-sky-500'
+                  }`}
+                />
+                <span>{formatRetailSyncBadgeLabel(syncMeta)}</span>
+              </span>
+            )}
             <button
-              onClick={() => loadRetailReport(true)}
-              disabled={loading}
-              className="flex items-center gap-2 px-4 py-2 bg-[#0D9488] text-white rounded-lg hover:bg-[#0B7A70] transition shadow-sm font-medium disabled:opacity-60"
+              type="button"
+              data-testid="sync-retail-button"
+              onClick={(e) => {
+                if (e?.shiftKey) {
+                  void handleSyncRetail({ forceFullRefresh: true });
+                } else {
+                  void handleSyncRetail({ forceDeltaCheck: true });
+                }
+              }}
+              disabled={loading || isSyncing}
+              title="Klik untuk sinkron delta terbaru • Shift+Klik untuk muat ulang penuh"
+              className="flex items-center gap-2 px-4 py-2 bg-[#0D9488] text-white rounded-lg hover:bg-[#0B7A70] transition shadow-sm font-medium text-sm cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              {loading
+              {isSyncing
                 ? <Loader2 className="w-4 h-4 animate-spin" />
                 : <RefreshCcw className="w-4 h-4" />}
-              Sinkronisasi POS
+              <span>{isSyncing ? 'Menyinkronkan...' : 'Sinkronkan'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="force-full-sync-retail-button"
+              onClick={() => void handleSyncRetail({ forceFullRefresh: true })}
+              disabled={loading || isSyncing}
+              title="Muat Ulang Penuh dari server (abaikan cache lokal)"
+              className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-slate-50 text-[#0F2942] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              Muat Ulang Penuh
             </button>
           </div>
         </div>
@@ -681,7 +953,7 @@ export default function LaporanRetail() {
         <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 flex flex-wrap gap-4 items-end shadow-sm print:hidden">
           {/* Date range */}
           <div>
-            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">
+            <label data-origin-static="true" className="block text-xs font-semibold uppercase tracking-wider mb-1">
               Dari Tanggal
             </label>
             <div className="relative">
@@ -689,13 +961,16 @@ export default function LaporanRetail() {
               <input
                 type="date"
                 value={startDate}
-                onChange={e => setStartDate(e.target.value)}
+                onChange={e => {
+                  setStartDate(e.target.value);
+                  setSalesPage(1);
+                }}
                 className="pl-10 pr-3 py-2 border border-[#CBD5E1] rounded-lg text-sm bg-[#F8FAFC] focus:outline-none focus:border-[#0D9488]"
               />
             </div>
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">
+            <label data-origin-static="true" className="block text-xs font-semibold uppercase tracking-wider mb-1">
               Sampai Tanggal
             </label>
             <div className="relative">
@@ -703,7 +978,10 @@ export default function LaporanRetail() {
               <input
                 type="date"
                 value={endDate}
-                onChange={e => setEndDate(e.target.value)}
+                onChange={e => {
+                  setEndDate(e.target.value);
+                  setSalesPage(1);
+                }}
                 className="pl-10 pr-3 py-2 border border-[#CBD5E1] rounded-lg text-sm bg-[#F8FAFC] focus:outline-none focus:border-[#0D9488]"
               />
             </div>
@@ -714,6 +992,7 @@ export default function LaporanRetail() {
             {(['today', 'yesterday', 'month'] as const).map(p => (
               <button
                 key={p}
+                type="button"
                 onClick={() => applyPreset(p)}
                 className="px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] text-[#0F2942] bg-white hover:bg-slate-50 font-medium"
               >
@@ -725,13 +1004,16 @@ export default function LaporanRetail() {
           {/* Actions */}
           <div className="flex gap-2 ml-auto">
             <button
+              type="button"
               onClick={handleExportExcel}
-              className="flex items-center gap-2 px-4 py-2 bg-[#10B981] text-white rounded-lg hover:bg-[#059669] transition font-medium shadow-sm"
+              disabled={isExportingExcel}
+              className="flex items-center gap-2 px-4 py-2 bg-[#10B981] text-white rounded-lg hover:bg-[#059669] transition font-medium shadow-sm disabled:opacity-60"
             >
-              <FileSpreadsheet className="w-4 h-4" />
-              Export Excel
+              {isExportingExcel ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileSpreadsheet className="w-4 h-4" />}
+              {isExportingExcel ? 'Mengekspor...' : 'Export Excel'}
             </button>
             <button
+              type="button"
               onClick={handlePrintPDF}
               className="flex items-center gap-2 px-4 py-2 bg-white border border-[#CBD5E1] text-[#0F2942] rounded-lg hover:bg-slate-50 transition font-medium"
             >
@@ -744,13 +1026,13 @@ export default function LaporanRetail() {
         {/* ── Tab Switcher ── */}
         <div className="border-b border-[#CBD5E1] print:hidden">
           <nav className="-mb-px flex gap-8">
-            <button onClick={() => setActiveTab('tutup-kasir')} className={navLinkClass(activeTab === 'tutup-kasir')}>
+            <button type="button" data-testid="tab-tutup-kasir" onClick={() => handleTabChange('tutup-kasir')} className={navLinkClass(activeTab === 'tutup-kasir')}>
               <Wallet className="w-4 h-4" /> Tutup Kasir Harian &amp; Rekonsiliasi
             </button>
-            <button onClick={() => setActiveTab('terlaris')} className={navLinkClass(activeTab === 'terlaris')}>
+            <button type="button" data-testid="tab-terlaris" onClick={() => handleTabChange('terlaris')} className={navLinkClass(activeTab === 'terlaris')}>
               <TrendingUp className="w-4 h-4" /> Produk Terlaris &amp; Margin Laba
             </button>
-            <button onClick={() => setActiveTab('stok')} className={navLinkClass(activeTab === 'stok')}>
+            <button type="button" data-testid="tab-stok" onClick={() => handleTabChange('stok')} className={navLinkClass(activeTab === 'stok')}>
               <Package className="w-4 h-4" /> Status Stok &amp; Valuasi Gudang
             </button>
           </nav>
@@ -760,7 +1042,7 @@ export default function LaporanRetail() {
         {loading && (
           <div className="flex items-center justify-center py-20">
             <Loader2 className="w-8 h-8 text-[#0D9488] animate-spin" />
-            <span className="ml-3 text-slate-500">Memuat data laporan...</span>
+            <span data-origin-static="true" className="ml-3">Memuat data laporan...</span>
           </div>
         )}
 
@@ -777,33 +1059,46 @@ export default function LaporanRetail() {
                 {/* Metric Cards */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   <div className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm">
-                    <div className="flex items-center gap-2 text-slate-500 text-sm font-medium mb-2">
+                    <div data-origin-static="true" className="flex items-center gap-2 text-sm font-medium mb-2">
                       <BarChart2 className="w-4 h-4" /> Total Omzet
                     </div>
-                    <div className="text-3xl font-semibold text-[#0F2942]">
-                      {formatRp(eodData?.totalOmzet ?? 0)}
-                    </div>
-                    <div className="text-xs text-slate-400 mt-1">
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-total-omzet"
+                      className="text-3xl font-semibold"
+                    >
+                      {formatRp(computedEodTotals.totalOmzet)}
+                    </DataOriginValue>
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-total-tx-count"
+                      className="text-xs mt-1"
+                    >
                       {eodData?.transactions.length ?? 0} transaksi
-                    </div>
+                    </DataOriginValue>
                   </div>
                   {metricCard(
                     'Uang Tunai Kasir',
-                    formatRp(eodData?.paidCash ?? 0),
+                    formatRp(computedEodTotals.paidCash),
                     'Fisik laci kasir siap setoran',
-                    '#0D9488'
+                    '#0D9488',
+                    'kpi-paid-cash'
                   )}
                   {metricCard(
                     'Potong Simpanan',
-                    formatRp(eodData?.paidDeposit ?? 0),
+                    formatRp(computedEodTotals.paidDeposit),
                     'Terdebit otomatis rekening anggota',
-                    '#10B981'
+                    '#10B981',
+                    'kpi-paid-deposit'
                   )}
                   {metricCard(
                     'Bon Toko / Piutang',
-                    formatRp(eodData?.paidCredit ?? 0),
+                    formatRp(computedEodTotals.paidCredit),
                     'Jatuh tempo potong gaji bulan depan',
-                    '#F59E0B'
+                    '#F59E0B',
+                    'kpi-paid-credit'
                   )}
                 </div>
 
@@ -811,36 +1106,36 @@ export default function LaporanRetail() {
                 <div className="bg-white rounded-xl border border-[#E2E8F0] overflow-hidden shadow-sm">
                   <div className="p-4 border-b border-[#E2E8F0] bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 className="font-semibold text-[#0F2942] flex items-center gap-2">
+                      <h3 data-origin-static="true" className="font-semibold flex items-center gap-2">
                         <Receipt className="w-4 h-4 text-[#0D9488]" />
                         Riwayat Sesi Shift &amp; Rekonsiliasi Kasir
                       </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
+                      <p data-origin-static="true" className="text-xs mt-0.5">
                         Audit modal kas kecil awal, penjualan tunai, dan rekonsiliasi selisih kas fisik per kasir.
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className="text-xs bg-slate-100 text-slate-600 px-2.5 py-1 rounded-full font-medium">
+                      <span data-origin-static="true" className="text-xs bg-slate-100 px-2.5 py-1 rounded-full font-medium">
                         {shiftHistory.length} sesi shift
                       </span>
                     </div>
                   </div>
 
                   {shiftHistory.length === 0 ? (
-                    <div className="py-12 text-center text-slate-400">
+                    <div data-origin-static="true" className="py-12 text-center">
                       <Wallet className="w-10 h-10 mx-auto text-slate-300 mb-2" />
                       <p>Tidak ada riwayat sesi shift kasir pada rentang tanggal ini.</p>
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
                       <table className="w-full text-sm text-left">
-                        <thead className="bg-[#F8FAFC] text-slate-500 text-xs uppercase font-semibold border-b border-[#CBD5E1]">
+                        <thead className="bg-[#F8FAFC] text-xs uppercase font-semibold border-b border-[#CBD5E1]">
                           <tr>
                             <th className="px-4 py-3">No. Shift</th>
                             <th className="px-4 py-3">Waktu Buka / Tutup</th>
                             <th className="px-4 py-3">Kasir</th>
                             <th className="px-4 py-3 text-right">Modal Awal</th>
-                            <th className="px-4 py-3 text-right text-[#0D9488]">Penjualan Tunai</th>
+                            <th className="px-4 py-3 text-right">Penjualan Tunai</th>
                             <th className="px-4 py-3 text-right">Uang Fisik (Actual)</th>
                             <th className="px-4 py-3 text-center">Selisih Kas</th>
                             <th className="px-4 py-3 text-center">Status</th>
@@ -850,23 +1145,29 @@ export default function LaporanRetail() {
                         </thead>
                         <tbody className="divide-y divide-[#E2E8F0]">
                           {shiftHistory.map((s) => (
-                            <tr key={s.id} className="hover:bg-slate-50 transition">
-                              <td className="px-4 py-3 font-mono text-xs font-semibold text-[#0F2942]">
+                            <DataOriginScope
+                              as="tr"
+                              key={s.id}
+                              source={s}
+                              fallback="INDEXEDDB_CACHE"
+                              className="hover:bg-slate-50 transition"
+                            >
+                              <td className="px-4 py-3 font-mono text-xs font-semibold">
                                 {s.shift_number}
                               </td>
-                              <td className="px-4 py-3 text-xs text-slate-600">
-                                <div className="font-medium text-slate-700">{formatDateTime(s.opened_at)}</div>
-                                <div className="text-[11px] text-slate-400">
+                              <td className="px-4 py-3 text-xs">
+                                <div className="font-medium">{formatDateTime(s.opened_at)}</div>
+                                <div className="text-[11px]">
                                   {s.closed_at ? `Tutup: ${formatDateTime(s.closed_at)}` : '(Masih Berjalan)'}
                                 </div>
                               </td>
-                              <td className="px-4 py-3 text-slate-800 font-medium">
+                              <td className="px-4 py-3 font-medium">
                                 {s.cashier_name || 'Kasir POS'}
                               </td>
-                              <td className="px-4 py-3 text-right font-medium text-slate-700">
+                              <td className="px-4 py-3 text-right font-medium">
                                 {formatRp(s.initial_cash)}
                               </td>
-                              <td className="px-4 py-3 text-right font-semibold text-[#0D9488]">
+                              <td className="px-4 py-3 text-right font-semibold">
                                 <div>{formatRp(s.cash_sales)}</div>
                                 {(s.status === 'open' || !s.closed_at) && (
                                   <div className="text-[10px] font-medium text-emerald-600">
@@ -874,20 +1175,20 @@ export default function LaporanRetail() {
                                   </div>
                                 )}
                               </td>
-                              <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                {s.status === 'closed' ? formatRp(s.actual_cash) : <span className="text-slate-400 italic">Belum Tutup</span>}
+                              <td className="px-4 py-3 text-right font-semibold">
+                                {s.status === 'closed' ? formatRp(s.actual_cash) : <span data-origin-static="true" className="italic">Belum Tutup</span>}
                               </td>
                               <td className="px-4 py-3 text-center">
                                 {s.status === 'closed' ? (
                                   <ShiftDifferenceBadge diff={s.difference} />
                                 ) : (
-                                  <span className="text-xs text-slate-400">-</span>
+                                  <span className="text-xs">-</span>
                                 )}
                               </td>
                               <td className="px-4 py-3 text-center">
                                 <ShiftStatusBadge status={s.status} />
                               </td>
-                              <td className="px-4 py-3 text-xs text-slate-500 max-w-[150px] truncate" title={s.notes || ''}>
+                              <td className="px-4 py-3 text-xs max-w-[150px] truncate" title={s.notes || ''}>
                                 {s.notes || '-'}
                               </td>
                               <td className="px-4 py-3 text-center">
@@ -904,7 +1205,7 @@ export default function LaporanRetail() {
                                   <span>Z-Report</span>
                                 </button>
                               </td>
-                            </tr>
+                            </DataOriginScope>
                           ))}
                         </tbody>
                       </table>
@@ -915,13 +1216,27 @@ export default function LaporanRetail() {
                 {/* Transactions table */}
                 <div className="bg-white rounded-xl border border-[#E2E8F0] overflow-hidden shadow-sm">
                   <div className="p-4 border-b border-[#E2E8F0] bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-3">
-                    <h3 className="font-semibold text-[#0F2942] flex items-center gap-2">
+                    <h3 data-origin-static="true" className="font-semibold flex items-center gap-2">
                       <ShoppingCart className="w-4 h-4 text-[#0D9488]" />
                       Log Transaksi Penjualan
                     </h3>
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <span className="text-xs text-slate-500 mr-1">
-                        {eodData?.transactions.length ?? 0} record ditemukan
+                    <div className="flex flex-wrap items-center gap-2.5 flex-1 justify-end">
+                      <div className="relative min-w-[220px] max-w-xs flex-1" data-origin-ignore="true">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          data-testid="retail-sales-search-input"
+                          value={salesSearchQuery}
+                          onChange={(e) => {
+                            setSalesSearchQuery(e.target.value);
+                            setSalesPage(1);
+                          }}
+                          placeholder="Cari no. nota, kasir, pembeli, NRP..."
+                          className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-lg focus:outline-none focus:border-[#0D9488]"
+                        />
+                      </div>
+                      <span data-origin-static="true" className="text-xs mr-1 whitespace-nowrap">
+                        {paginatedSales.totalItems} record ditemukan
                       </span>
                       <button
                         type="button"
@@ -942,28 +1257,33 @@ export default function LaporanRetail() {
                       </button>
                     </div>
                   </div>
-                  {eodData && eodData.transactions.length === 0 ? (
-                    <div className="py-16 text-center text-slate-400">
+                  {(eodData?.transactions?.length ?? 0) === 0 ? (
+                    <div data-origin-static="true" className="py-16 text-center">
                       Tidak ada transaksi pada periode ini.
                     </div>
+                  ) : paginatedSales.totalItems === 0 ? (
+                    <div data-origin-static="true" className="py-16 text-center">
+                      Tidak ada transaksi yang cocok dengan pencarian &ldquo;{salesSearchQuery}&rdquo;.
+                    </div>
                   ) : (
+                    <>
                     <div className="overflow-x-auto">
                       <table className="w-full text-sm text-left">
-                        <thead className="bg-white text-slate-500 text-xs uppercase font-semibold border-b border-[#CBD5E1]">
+                        <thead className="bg-white text-xs uppercase font-semibold border-b border-[#CBD5E1]">
                           <tr>
                             <th className="px-4 py-3">Tgl Pembukuan / Waktu</th>
                             <th className="px-4 py-3">No. Nota</th>
                             <th className="px-4 py-3">Kasir</th>
                             <th className="px-4 py-3">Pembeli</th>
                             <th className="px-4 py-3 text-right">Total</th>
-                            <th className="px-4 py-3 text-right text-[#0D9488]">Tunai</th>
-                            <th className="px-4 py-3 text-right text-[#10B981]">Simpanan</th>
-                            <th className="px-4 py-3 text-right text-[#F59E0B]">Bon Toko</th>
+                            <th className="px-4 py-3 text-right">Tunai</th>
+                            <th className="px-4 py-3 text-right">Simpanan</th>
+                            <th className="px-4 py-3 text-right">Bon Toko</th>
                             <th className="px-4 py-3 text-center">Aksi</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#E2E8F0]">
-                          {(eodData?.transactions ?? []).map((t: any) => {
+                          {paginatedSales.items.map((t: any) => {
                             const waktuSource = t.completed_at || t.created_at;
                             const waktu = waktuSource
                               ? new Date(waktuSource).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
@@ -994,10 +1314,16 @@ export default function LaporanRetail() {
                                 : '-';
                             const isBackdated = Boolean(txDateYmd && createdLocalYmd && txDateYmd !== createdLocalYmd);
                             return (
-                              <tr key={t.id} className="hover:bg-slate-50">
-                                <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
-                                  <div className="font-medium text-slate-800">{formattedTxDate}</div>
-                                  <div className="text-[11px] text-slate-400">
+                              <DataOriginScope
+                                as="tr"
+                                key={t.id}
+                                source={t}
+                                fallback="INDEXEDDB_CACHE"
+                                className="hover:bg-slate-50"
+                              >
+                                <td className="px-4 py-3 whitespace-nowrap">
+                                  <div className="font-medium">{formattedTxDate}</div>
+                                  <div className="text-[11px]">
                                     {isBackdated ? `Diinput: ${formatDateTime(waktuSource)}` : `${waktu} WIB`}
                                   </div>
                                 </td>
@@ -1008,25 +1334,25 @@ export default function LaporanRetail() {
                                       setSelectedShiftForZReport(null);
                                       setSelectedSaleId(t.id);
                                     }}
-                                    className="text-indigo-600 hover:text-indigo-800 hover:underline font-mono text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer group"
+                                    className="hover:underline font-mono text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer group"
                                     title="Lihat rincian item & cetak ulang struk"
                                   >
-                                    <Receipt className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                                    <span>{t.sale_number}</span>
+                                    <Receipt className="w-3.5 h-3.5 shrink-0" />
+                                    <DataOriginValue as="span">{t.sale_number}</DataOriginValue>
                                     <Eye className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
                                   </button>
                                 </td>
-                                <td className="px-4 py-3">{t.pengelola?.nama ?? '-'}</td>
+                                <td className="px-4 py-3">{t.pengelola?.nama ?? t.cashier_name ?? '-'}</td>
                                 <td className="px-4 py-3">{t.anggota?.nama ?? 'Non-Anggota'}</td>
                                 <td className="px-4 py-3 text-right font-medium">{formatRp(t.total_amount)}</td>
-                                <td className="px-4 py-3 text-right text-[#0D9488]">
-                                  {t.paid_cash > 0 ? formatRp(t.paid_cash) : <span className="text-slate-300">-</span>}
+                                <td className="px-4 py-3 text-right">
+                                  {t.paid_cash > 0 ? formatRp(t.paid_cash) : <span>-</span>}
                                 </td>
-                                <td className="px-4 py-3 text-right text-[#10B981]">
-                                  {t.paid_deposit > 0 ? formatRp(t.paid_deposit) : <span className="text-slate-300">-</span>}
+                                <td className="px-4 py-3 text-right">
+                                  {t.paid_deposit > 0 ? formatRp(t.paid_deposit) : <span>-</span>}
                                 </td>
-                                <td className="px-4 py-3 text-right text-[#F59E0B]">
-                                  {t.paid_credit > 0 ? formatRp(t.paid_credit) : <span className="text-slate-300">-</span>}
+                                <td className="px-4 py-3 text-right">
+                                  {t.paid_credit > 0 ? formatRp(t.paid_credit) : <span>-</span>}
                                 </td>
                                 <td className="px-4 py-3 text-center">
                                   <button
@@ -1042,24 +1368,84 @@ export default function LaporanRetail() {
                                     <span>Detail / Struk</span>
                                   </button>
                                 </td>
-                              </tr>
+                              </DataOriginScope>
                             );
                           })}
                         </tbody>
                         {eodData && eodData.transactions.length > 0 && (
                           <tfoot className="bg-[#F8FAFC] border-t-2 border-[#CBD5E1] font-semibold text-sm">
                             <tr>
-                              <td data-origin-static="true" colSpan={4} className="px-4 py-3 text-right text-black">TOTAL REKONSILIASI</td>
-                              <td className="px-4 py-3 text-right">{formatRp(eodData.totalOmzet)}</td>
-                              <td className="px-4 py-3 text-right text-[#0D9488]">{formatRp(eodData.paidCash)}</td>
-                              <td className="px-4 py-3 text-right text-[#10B981]">{formatRp(eodData.paidDeposit)}</td>
-                              <td className="px-4 py-3 text-right text-[#F59E0B]">{formatRp(eodData.paidCredit)}</td>
+                              <td data-origin-static="true" colSpan={4} className="px-4 py-3 text-right">TOTAL REKONSILIASI</td>
+                              <td className="px-4 py-3 text-right">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(computedEodTotals.totalOmzet)}
+                                </DataOriginValue>
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(computedEodTotals.paidCash)}
+                                </DataOriginValue>
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(computedEodTotals.paidDeposit)}
+                                </DataOriginValue>
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(computedEodTotals.paidCredit)}
+                                </DataOriginValue>
+                              </td>
                               <td />
                             </tr>
                           </tfoot>
                         )}
                       </table>
                     </div>
+                    <div className="flex flex-col sm:flex-row items-center justify-between gap-4 px-6 py-4 border-t border-slate-100 bg-white rounded-b-xl text-xs sm:text-sm print:hidden">
+                      <div className="flex items-center gap-3">
+                        <span data-origin-static="true">
+                          Menampilkan{' '}
+                          {paginatedSales.totalItems === 0 ? 0 : paginatedSales.startIndex + 1}-
+                          {paginatedSales.endIndex} dari {paginatedSales.totalItems} transaksi
+                        </span>
+                        <select
+                          value={salesPageSize}
+                          onChange={(e) => {
+                            setSalesPageSize(Number(e.target.value));
+                            setSalesPage(1);
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                        >
+                          <option value={10}>10 / halaman</option>
+                          <option value={25}>25 / halaman</option>
+                          <option value={50}>50 / halaman</option>
+                          <option value={100}>100 / halaman</option>
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSalesPage((prev) => Math.max(prev - 1, 1))}
+                          disabled={paginatedSales.safePage <= 1}
+                          className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-medium hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        >
+                          Prev
+                        </button>
+                        <span data-origin-static="true" className="px-3 py-1.5 text-xs font-semibold">
+                          {paginatedSales.safePage} / {paginatedSales.totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSalesPage((prev) => Math.min(prev + 1, paginatedSales.totalPages))}
+                          disabled={paginatedSales.safePage >= paginatedSales.totalPages}
+                          className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs font-medium hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                    </>
                   )}
                 </div>
               </div>
@@ -1070,10 +1456,23 @@ export default function LaporanRetail() {
             ═══════════════════════════════════════ */}
             {activeTab === 'terlaris' && (
               <div className="space-y-6">
+                {fastMovingLoading && (
+                  <div className="flex items-center justify-center py-12 bg-white rounded-xl border border-[#E2E8F0]">
+                    <Loader2 className="w-6 h-6 text-[#0D9488] animate-spin" />
+                    <span data-origin-static="true" className="ml-2 text-sm">Memuat produk terlaris...</span>
+                  </div>
+                )}
+                {!fastMovingLoading && (
+                <>
                 {/* Top 3 fast-mover showcase */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   {fastMoving.slice(0, 3).map(item => (
-                    <div key={item.sku} className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm relative overflow-hidden">
+                    <DataOriginScope
+                      key={item.sku}
+                      source={item}
+                      fallback="INDEXEDDB_CACHE"
+                      className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm relative overflow-hidden"
+                    >
                       <div className="absolute top-0 right-0 bg-[#0D9488] text-white text-xs font-bold px-3 py-1 rounded-bl-lg">
                         #{item.rank}
                       </div>
@@ -1082,28 +1481,30 @@ export default function LaporanRetail() {
                           <BadgeDollarSign className="w-5 h-5 text-[#0D9488]" />
                         </div>
                         <div className="flex-1 pr-8">
-                          <h4 className="font-semibold text-[#0F2942] leading-tight">{item.name}</h4>
-                          <p className="text-xs text-slate-400 mt-0.5">{item.category}</p>
+                          <h4 className="font-semibold leading-tight">
+                            <DataOriginValue>{item.name}</DataOriginValue>
+                          </h4>
+                          <DataOriginValue as="p" className="text-xs mt-0.5">{item.category}</DataOriginValue>
                         </div>
                       </div>
                       <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-3 gap-2 text-center">
                         <div>
-                          <div className="text-xs text-slate-400 uppercase font-semibold">Qty</div>
-                          <div className="font-bold text-[#0F2942]">{item.qty.toLocaleString('id-ID')}</div>
+                          <div data-origin-static="true" className="text-xs uppercase font-semibold">Qty</div>
+                          <DataOriginValue as="div" className="font-bold">{item.qty.toLocaleString('id-ID')}</DataOriginValue>
                         </div>
                         <div>
-                          <div className="text-xs text-slate-400 uppercase font-semibold">Omzet</div>
-                          <div className="font-semibold text-[#0F2942] text-xs">{formatRp(item.omzet)}</div>
+                          <div data-origin-static="true" className="text-xs uppercase font-semibold">Omzet</div>
+                          <DataOriginValue as="div" className="font-semibold text-xs">{formatRp(item.omzet)}</DataOriginValue>
                         </div>
                         <div>
-                          <div className="text-xs text-[#10B981] uppercase font-semibold">Margin</div>
-                          <div className="font-bold text-[#10B981]">{item.margin.toFixed(1)}%</div>
+                          <div data-origin-static="true" className="text-xs uppercase font-semibold">Margin</div>
+                          <DataOriginValue as="div" className="font-bold">{item.margin.toFixed(1)}%</DataOriginValue>
                         </div>
                       </div>
-                    </div>
+                    </DataOriginScope>
                   ))}
                   {fastMoving.length === 0 && (
-                    <div className="col-span-3 py-12 text-center text-slate-400 bg-white rounded-xl border border-[#E2E8F0]">
+                    <div data-origin-static="true" className="col-span-3 py-12 text-center bg-white rounded-xl border border-[#E2E8F0]">
                       Tidak ada data penjualan pada periode ini.
                     </div>
                   )}
@@ -1112,11 +1513,11 @@ export default function LaporanRetail() {
                 {/* Ranking table */}
                 <div className="bg-white rounded-xl border border-[#E2E8F0] overflow-hidden shadow-sm">
                   <div className="p-4 border-b border-[#E2E8F0] bg-[#F8FAFC]">
-                    <h3 className="font-semibold text-[#0F2942]">Peringkat Produk Terlaris &amp; Margin Laba</h3>
+                    <h3 data-origin-static="true" className="font-semibold">Peringkat Produk Terlaris &amp; Margin Laba</h3>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left">
-                      <thead className="bg-white text-slate-500 text-xs uppercase font-semibold border-b border-[#CBD5E1]">
+                      <thead className="bg-white text-xs uppercase font-semibold border-b border-[#CBD5E1]">
                         <tr>
                           <th className="px-4 py-3">#</th>
                           <th className="px-4 py-3">SKU</th>
@@ -1125,21 +1526,27 @@ export default function LaporanRetail() {
                           <th className="px-4 py-3 text-right">Qty</th>
                           <th className="px-4 py-3 text-right">Omzet</th>
                           <th className="px-4 py-3 text-right">HPP Modal</th>
-                          <th className="px-4 py-3 text-right text-[#0D9488]">Laba Kotor</th>
+                          <th className="px-4 py-3 text-right">Laba Kotor</th>
                           <th className="px-4 py-3 min-w-[140px]">Margin %</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E2E8F0]">
                         {fastMoving.map(p => (
-                          <tr key={p.sku} className="hover:bg-slate-50">
-                            <td className="px-4 py-3 font-bold text-[#0D9488]">{p.rank}</td>
-                            <td className="px-4 py-3 font-mono text-xs text-slate-500">{p.sku}</td>
+                          <DataOriginScope
+                            as="tr"
+                            key={p.sku}
+                            source={p}
+                            fallback="INDEXEDDB_CACHE"
+                            className="hover:bg-slate-50"
+                          >
+                            <td className="px-4 py-3 font-bold">{p.rank}</td>
+                            <td className="px-4 py-3 font-mono text-xs">{p.sku}</td>
                             <td className="px-4 py-3 font-medium">{p.name}</td>
-                            <td className="px-4 py-3 text-slate-500">{p.category}</td>
+                            <td className="px-4 py-3">{p.category}</td>
                             <td className="px-4 py-3 text-right">{p.qty.toLocaleString('id-ID')}</td>
                             <td className="px-4 py-3 text-right">{formatRp(p.omzet)}</td>
-                            <td className="px-4 py-3 text-right text-slate-500">{formatRp(p.hpp)}</td>
-                            <td className="px-4 py-3 text-right font-medium text-[#0D9488]">{formatRp(p.labaKotor)}</td>
+                            <td className="px-4 py-3 text-right">{formatRp(p.hpp)}</td>
+                            <td className="px-4 py-3 text-right font-medium">{formatRp(p.labaKotor)}</td>
                             <td className="px-4 py-3">
                               <div className="flex items-center gap-2">
                                 <div className="flex-1 bg-slate-200 rounded-full h-2">
@@ -1148,16 +1555,16 @@ export default function LaporanRetail() {
                                     style={{ width: `${Math.min(p.margin, 100)}%` }}
                                   />
                                 </div>
-                                <span className="text-xs font-semibold text-[#10B981] w-12 text-right">
+                                <span className="text-xs font-semibold w-12 text-right">
                                   {p.margin.toFixed(1)}%
                                 </span>
                               </div>
                             </td>
-                          </tr>
+                          </DataOriginScope>
                         ))}
                         {fastMoving.length === 0 && (
                           <tr>
-                            <td colSpan={9} className="px-4 py-16 text-center text-slate-400">
+                            <td data-origin-static="true" colSpan={9} className="px-4 py-16 text-center">
                               Tidak ada data penjualan pada periode ini.
                             </td>
                           </tr>
@@ -1166,6 +1573,8 @@ export default function LaporanRetail() {
                     </table>
                   </div>
                 </div>
+                </>
+                )}
               </div>
             )}
 
@@ -1174,24 +1583,48 @@ export default function LaporanRetail() {
             ═══════════════════════════════════════ */}
             {activeTab === 'stok' && (
               <div className="space-y-6">
+                {stockLoading && !stockData && (
+                  <div className="flex items-center justify-center py-12 bg-white rounded-xl border border-[#E2E8F0]">
+                    <Loader2 className="w-6 h-6 text-[#0D9488] animate-spin" />
+                    <span data-origin-static="true" className="ml-2 text-sm">Menghitung valuasi stok...</span>
+                  </div>
+                )}
                 {/* Metric Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm">
-                    <div className="text-slate-500 text-sm font-medium mb-2">Valuasi Aset Toko (HPP)</div>
-                    <div className="text-3xl font-semibold text-[#0F2942]">
+                    <div data-origin-static="true" className="text-sm font-medium mb-2">Valuasi Aset Toko (HPP)</div>
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-stock-valuasi"
+                      className="text-3xl font-semibold"
+                    >
                       {formatRp(stockData?.totalValuasiAset ?? 0)}
-                    </div>
-                    <div className="text-xs text-slate-400 mt-1">
+                    </DataOriginValue>
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-stock-sku-count"
+                      className="text-xs mt-1"
+                    >
                       {stockData?.items.length ?? 0} SKU aktif
-                    </div>
+                    </DataOriginValue>
                   </div>
                   <div className="bg-white p-5 rounded-xl border border-[#E2E8F0] shadow-sm border-l-4 border-l-[#0D9488]">
-                    <div className="text-slate-500 text-sm font-medium mb-2">Potensi Penjualan (Retail)</div>
-                    <div className="text-3xl font-semibold text-[#0D9488]">
+                    <div data-origin-static="true" className="text-sm font-medium mb-2">Potensi Penjualan (Retail)</div>
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-stock-potensi"
+                      className="text-3xl font-semibold"
+                    >
                       {formatRp(stockData?.potensiPenjualan ?? 0)}
-                    </div>
-                    <div className="text-xs text-slate-400 mt-1">
-                      Laba bruto: {formatRp(stockData?.labaBruto ?? ((stockData?.potensiPenjualan ?? 0) - (stockData?.totalValuasiAset ?? 0)))}
+                    </DataOriginValue>
+                    <div className="text-xs mt-1">
+                      <span data-origin-static="true">Laba bruto: </span>
+                      <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="kpi-stock-laba-bruto">
+                        {formatRp(stockData?.labaBruto ?? ((stockData?.potensiPenjualan ?? 0) - (stockData?.totalValuasiAset ?? 0)))}
+                      </DataOriginValue>
                     </div>
                   </div>
                   <div className={`p-5 rounded-xl border shadow-sm ${
@@ -1199,19 +1632,18 @@ export default function LaporanRetail() {
                       ? 'bg-[#FEF2F2] border-[#FECACA]'
                       : 'bg-[#ECFDF5] border-[#BBF7D0]'
                   }`}>
-                    <div className={`text-sm font-medium mb-2 flex items-center gap-2 ${
-                      (stockData?.kritisCount ?? 0) > 0 ? 'text-[#991B1B]' : 'text-[#047857]'
-                    }`}>
+                    <div data-origin-static="true" className="text-sm font-medium mb-2 flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4" /> Stok Kritis Butuh Restock
                     </div>
-                    <div className={`text-3xl font-semibold ${
-                      (stockData?.kritisCount ?? 0) > 0 ? 'text-[#991B1B]' : 'text-[#047857]'
-                    }`}>
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      as="div"
+                      data-testid="kpi-stock-kritis"
+                      className="text-3xl font-semibold"
+                    >
                       {stockData?.kritisCount ?? 0} Item
-                    </div>
-                    <div className={`text-xs mt-1 ${
-                      (stockData?.kritisCount ?? 0) > 0 ? 'text-[#991B1B]' : 'text-[#047857]'
-                    }`}>
+                    </DataOriginValue>
+                    <div data-origin-static="true" className="text-xs mt-1">
                       {(stockData?.kritisCount ?? 0) > 0 ? 'Segera terbitkan Purchase Order' : 'Stok dalam kondisi aman'}
                     </div>
                   </div>
@@ -1220,14 +1652,14 @@ export default function LaporanRetail() {
                 {/* Inventory table */}
                 <div className="bg-white rounded-xl border border-[#E2E8F0] overflow-hidden shadow-sm">
                   <div className="p-4 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between">
-                    <h3 className="font-semibold text-[#0F2942]">Inventori Produk &amp; Peringatan Stok Buffer</h3>
-                    <span className="text-xs text-slate-500">
+                    <h3 data-origin-static="true" className="font-semibold">Inventori Produk &amp; Peringatan Stok Buffer</h3>
+                    <span data-origin-static="true" className="text-xs">
                       {totalOutOfStock} produk habis
                     </span>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left">
-                      <thead className="bg-white text-slate-500 text-xs uppercase font-semibold border-b border-[#CBD5E1]">
+                      <thead className="bg-white text-xs uppercase font-semibold border-b border-[#CBD5E1]">
                         <tr>
                           <th className="px-4 py-3">SKU</th>
                           <th className="px-4 py-3">Nama Produk</th>
@@ -1240,28 +1672,31 @@ export default function LaporanRetail() {
                       </thead>
                       <tbody className="divide-y divide-[#E2E8F0]">
                         {paginatedOutOfStockProducts.map((item: any) => (
-                          <tr
+                          <DataOriginScope
+                            as="tr"
                             key={item.id}
+                            source={item}
+                            fallback="INDEXEDDB_CACHE"
                             className="hover:bg-slate-50 bg-[#FEF2F2]/40"
                           >
-                            <td className="px-4 py-3 font-mono text-xs text-slate-500">{item.sku || '-'}</td>
+                            <td className="px-4 py-3 font-mono text-xs">{item.sku || '-'}</td>
                             <td className="px-4 py-3 font-medium">{item.name}</td>
-                            <td className="px-4 py-3 text-right text-rose-600 font-bold">
-                              0 {item.unit || 'pcs'}
+                            <td className="px-4 py-3 text-right font-bold">
+                              <span className="text-rose-600">0 {item.unit || 'pcs'}</span>
                             </td>
                             <td className="px-4 py-3">
                               <span className="bg-rose-100 text-rose-700 border border-rose-200 px-2.5 py-0.5 rounded-full text-xs font-semibold">
                                 Habis
                               </span>
                             </td>
-                            <td className="px-4 py-3 text-right text-slate-600">{formatRp(item.buy_price)}</td>
+                            <td className="px-4 py-3 text-right">{formatRp(item.buy_price)}</td>
                             <td className="px-4 py-3 text-right">{formatRp(item.sell_price)}</td>
                             <td className="px-4 py-3 text-right font-medium">{formatRp(0)}</td>
-                          </tr>
+                          </DataOriginScope>
                         ))}
                         {totalOutOfStock === 0 && (
                           <tr>
-                            <td colSpan={7} className="px-4 py-16 text-center text-slate-400">
+                            <td data-origin-static="true" colSpan={7} className="px-4 py-16 text-center">
                               Tidak ada produk yang habis saat ini. Seluruh stok barang tersedia di gudang.
                             </td>
                           </tr>
@@ -1270,10 +1705,10 @@ export default function LaporanRetail() {
                     </table>
                   </div>
                   {totalOutOfStock > 0 && (
-                    <div className="flex flex-col sm:flex-row items-center justify-between gap-4 px-6 py-4 border-t border-slate-100 bg-white rounded-b-xl text-xs sm:text-sm text-slate-600">
+                    <div className="flex flex-col sm:flex-row items-center justify-between gap-4 px-6 py-4 border-t border-slate-100 bg-white rounded-b-xl text-xs sm:text-sm">
                       <div className="flex items-center gap-3">
-                        <span>
-                          Menampilkan <strong className="font-semibold text-slate-800">{outOfStockStartIndex + 1}-{outOfStockEndIndex}</strong> dari <strong className="font-semibold text-slate-800">{totalOutOfStock}</strong> produk habis
+                        <span data-origin-static="true">
+                          Menampilkan <strong>{outOfStockStartIndex + 1}-{outOfStockEndIndex}</strong> dari <strong>{totalOutOfStock}</strong> produk habis
                         </span>
                         <select
                           value={outOfStockPageSize}
@@ -1299,7 +1734,7 @@ export default function LaporanRetail() {
                         >
                           Prev
                         </button>
-                        <span className="px-3 py-1.5 text-xs font-semibold text-slate-800">
+                        <span data-origin-static="true" className="px-3 py-1.5 text-xs font-semibold">
                           {outOfStockPage} / {totalOutOfStockPages}
                         </span>
                         <button
@@ -1322,7 +1757,7 @@ export default function LaporanRetail() {
 
         {/* ── Modal Cetak Ulang Z-Report ── */}
         {selectedShiftForZReport && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto print:p-0 print:bg-white">
+          <div data-origin-ignore="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto print:p-0 print:bg-white">
             <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 my-8 flex flex-col max-h-[90vh] print:max-w-none print:shadow-none print:border-none print:my-0">
               
               {/* Modal Header */}
@@ -1437,7 +1872,7 @@ export default function LaporanRetail() {
             MODAL: IMPORT RIWAYAT PENJUALAN (.XLSX)
         ═══════════════════════════════════════ */}
         {isImportModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 print:hidden">
+          <div data-origin-ignore="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 print:hidden">
             <div
               className={`bg-white rounded-2xl shadow-2xl border border-slate-200 w-full ${
                 isDetailViewerOpen ? 'max-w-5xl' : 'max-w-2xl'
