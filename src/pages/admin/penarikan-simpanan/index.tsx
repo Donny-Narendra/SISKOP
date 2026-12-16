@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import AdminLayout from '../../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../../components/common/DataOriginScope';
 import { useAuth } from '../../../contexts/AuthContext';
 import { Search, Wallet, Lock, AlertCircle, ArrowRight, CheckCircle2, Banknote, Landmark, Users, Calendar, X, RefreshCw } from 'lucide-react';
 import { getWithdrawableSavings, getLockedSavings, withdrawSavings, WithdrawableDeposit, LockedDeposit } from '../../../services/withdrawal.service';
@@ -553,10 +553,10 @@ export default function PenarikanSimpanan() {
                                 Bisa Ditarik
                               </span>
                             </div>
-                            <p className="text-sm text-slate-500 mb-1">Saldo Tersedia</p>
-                            <p className="text-2xl font-black text-slate-800">
+                            <p className="text-sm text-black mb-1">Saldo Tersedia</p>
+                            <DataOriginValue as="p" className="text-2xl font-black">
                               Rp {deposit.saldo.toLocaleString('id-ID')}
-                            </p>
+                            </DataOriginValue>
                           </div>
                           <div className="p-3 bg-emerald-50/50 border-t border-emerald-100 grid grid-cols-2 gap-2">
                             <button 

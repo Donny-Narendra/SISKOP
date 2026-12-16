@@ -147,11 +147,13 @@ describe('AdminDashboard (/admin)', () => {
       );
 
       const expectedUpdatedLabel = formatDashboardUpdatedAt(sampleSummary.updated_at);
+      const plainText = html.replace(/<[^>]+>/g, '');
 
-      expect(html).toContain('Tahun Buku 2026');
+      expect(plainText).toContain('Tahun Buku 2026');
       expect(html).toContain('Sinkronkan Ringkasan');
       expect(html).toContain('Backup Database');
-      expect(html).toContain(`Terakhir diperbarui: ${expectedUpdatedLabel}`);
+      expect(plainText).toContain(`Terakhir diperbarui: ${expectedUpdatedLabel}`);
+      expect(html).toContain(`<span data-origin-value="true">${expectedUpdatedLabel}</span>`);
 
       // Kartu 1: Omset POS Hari Ini
       expect(html).toContain('Omset POS Hari Ini');
@@ -161,7 +163,7 @@ describe('AdminDashboard (/admin)', () => {
       expect(html).toContain('Pinjaman Aktif');
       expect(html).toContain('22');
       expect(html).toContain('145.000.000');
-      expect(html).toContain('8 Kontrak Lunas Penuh (2026)');
+      expect(plainText).toContain('8 Kontrak Lunas Penuh (2026)');
 
       // Kartu 3: Stok Kritis
       expect(html).toContain('Stok Kritis');
@@ -172,7 +174,8 @@ describe('AdminDashboard (/admin)', () => {
       expect(html).toContain('>7<');
 
       // Komitmen Simpanan Wajib & 4 rincian saldo simpanan
-      expect(html).toContain('Status Komitmen Bulan Ini (12/2026)');
+      expect(plainText).toContain('Status Komitmen Bulan Ini (12/2026)');
+      expect(html).toContain('<h1 class="text-headline-md font-headline-md text-black tracking-tight">Dashboard Operasional</h1>');
       expect(html).toContain('>135<');
       expect(html).toContain('>15<');
       expect(html).toContain('185.000.000');

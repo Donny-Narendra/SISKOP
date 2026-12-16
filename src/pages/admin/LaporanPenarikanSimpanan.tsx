@@ -754,7 +754,7 @@ export default function LaporanPenarikanSimpanan({
               {!isLoading && items.length > 0 && (
                 <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-bold text-slate-800">
                   <tr>
-                    <td colSpan={5} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider">
+                    <td data-origin-static="true" colSpan={5} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider text-black">
                       TOTAL PENCAIRAN ({items.length} TRANSAKSI):
                     </td>
                     <td className="py-3 px-3 text-right text-sm text-rose-700 font-black whitespace-nowrap">

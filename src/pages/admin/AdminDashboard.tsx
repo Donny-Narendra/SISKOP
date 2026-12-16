@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import {
   getDashboardSummary,
   syncDashboardSummary,
@@ -202,16 +202,16 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="px-2 py-0.5 rounded text-label-sm font-label-sm bg-surface-container text-on-surface-variant">
-              Tahun Buku {viewModel.currentYear}
+            <span className="px-2 py-0.5 rounded text-label-sm font-label-sm bg-surface-container text-black">
+              Tahun Buku <DataOriginValue>{viewModel.currentYear}</DataOriginValue>
             </span>
-            <span className="text-label-sm font-label-sm text-outline">• Harian Operasional</span>
+            <span className="text-label-sm font-label-sm text-black">• Harian Operasional</span>
           </div>
-          <h1 className="text-headline-md font-headline-md text-primary tracking-tight">Dashboard Operasional</h1>
-          <p className="text-body-md font-body-md text-on-surface-variant">Ringkasan aktivitas unit Simpan Pinjam dan unit Retail (POS)</p>
+          <h1 className="text-headline-md font-headline-md text-black tracking-tight">Dashboard Operasional</h1>
+          <p className="text-body-md font-body-md text-black">Ringkasan aktivitas unit Simpan Pinjam dan unit Retail (POS)</p>
           {!loading && (
-            <p className="text-label-sm font-label-sm text-outline mt-1">
-              Terakhir diperbarui: {viewModel.updatedAtLabel}
+            <p className="text-label-sm font-label-sm text-black mt-1">
+              Terakhir diperbarui: <DataOriginValue>{viewModel.updatedAtLabel}</DataOriginValue>
             </p>
           )}
         </div>
@@ -254,19 +254,19 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
           <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm relative overflow-hidden flex flex-col justify-between">
             <div className="absolute top-0 left-0 right-0 h-1 bg-[#10B981]"></div>
             <div>
-              <div className="flex items-center justify-between text-on-surface-variant mb-2">
-                <span className="text-label-md font-label-md">Omset POS Hari Ini</span>
+              <div className="flex items-center justify-between text-black mb-2">
+                <span className="text-label-md font-label-md text-black">Omset POS Hari Ini</span>
                 <span className="p-2 rounded-lg bg-[#ECFDF5] text-[#047857]">
                   <span className="material-symbols-outlined text-[20px]">shopping_cart_checkout</span>
                 </span>
               </div>
-              <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
+              <DataOriginValue as="div" className="text-headline-md font-headline-md font-semibold tracking-tight">
                 Rp {viewModel.todayPosRevenue.toLocaleString('id-ID')}
-              </div>
-              <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Penjualan retail berjalan</div>
+              </DataOriginValue>
+              <div className="text-label-sm font-label-sm text-black mt-0.5">Penjualan retail berjalan</div>
             </div>
             <div className="mt-4 pt-3 border-t border-outline-variant/30 flex items-center justify-between text-label-sm">
-              <Link to="/admin/laporan-retail" className="text-primary hover:underline flex items-center gap-1 font-medium">
+              <Link to="/admin/laporan-retail" className="text-black hover:underline flex items-center gap-1 font-medium">
                 Lihat Laporan <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
               </Link>
             </div>
@@ -276,32 +276,34 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
           <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm relative overflow-hidden flex flex-col justify-between">
             <div className="absolute top-0 left-0 right-0 h-1 bg-primary"></div>
             <div>
-              <div className="flex items-center justify-between text-on-surface-variant mb-2">
-                <span className="text-label-md font-label-md">Pinjaman Aktif</span>
+              <div className="flex items-center justify-between text-black mb-2">
+                <span className="text-label-md font-label-md text-black">Pinjaman Aktif</span>
                 <span className="p-2 rounded-lg bg-surface-container-low text-primary">
                   <span className="material-symbols-outlined text-[20px]">request_quote</span>
                 </span>
               </div>
-              <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
+              <DataOriginValue as="div" className="text-headline-md font-headline-md font-semibold tracking-tight">
                 {viewModel.activeLoansCount}
-              </div>
-              <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Berkas pinjaman berjalan</div>
+              </DataOriginValue>
+              <div className="text-label-sm font-label-sm text-black mt-0.5">Berkas pinjaman berjalan</div>
               <div className="mt-2 pt-2 border-t border-slate-100">
-                <div className="text-[11px] font-medium text-slate-500">Sisa Piutang Aktif</div>
-                <div className="text-sm font-bold text-slate-900 tabular-nums">
+                <div className="text-[11px] font-medium text-black">Sisa Piutang Aktif</div>
+                <DataOriginValue as="div" className="text-sm font-bold tabular-nums">
                   Rp {viewModel.activeLoansBalance.toLocaleString('id-ID')}
-                </div>
+                </DataOriginValue>
               </div>
             </div>
             <div className="mt-4 pt-3 border-t border-outline-variant/30 flex flex-col gap-1.5 text-label-sm">
-              <Link to="/admin/approval" className="text-primary hover:underline flex items-center gap-1 font-medium">
+              <Link to="/admin/approval" className="text-black hover:underline flex items-center gap-1 font-medium">
                 Kelola Pinjaman <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
               </Link>
               <Link
-                className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-black hover:underline"
                 to="/admin/laporan-pinjaman-lunas"
               >
-                <span>{viewModel.paidOffLoansYearCount} Kontrak Lunas Penuh ({viewModel.currentYear})</span>
+                <span>
+                  <DataOriginValue>{viewModel.paidOffLoansYearCount}</DataOriginValue> Kontrak Lunas Penuh (<DataOriginValue>{viewModel.currentYear}</DataOriginValue>)
+                </span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </Link>
             </div>
@@ -311,19 +313,19 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
           <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm relative overflow-hidden flex flex-col justify-between">
             <div className="absolute top-0 left-0 right-0 h-1 bg-error"></div>
             <div>
-              <div className="flex items-center justify-between text-on-surface-variant mb-2">
-                <span className="text-label-md font-label-md">Stok Kritis</span>
+              <div className="flex items-center justify-between text-black mb-2">
+                <span className="text-label-md font-label-md text-black">Stok Kritis</span>
                 <span className="p-2 rounded-lg bg-error/10 text-error">
                   <span className="material-symbols-outlined text-[20px]">inventory_2</span>
                 </span>
               </div>
-              <div className="text-headline-md font-headline-md text-error font-semibold tracking-tight">
+              <DataOriginValue as="div" className="text-headline-md font-headline-md font-semibold tracking-tight">
                 {viewModel.criticalStockCount}
-              </div>
-              <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Produk butuh restock</div>
+              </DataOriginValue>
+              <div className="text-label-sm font-label-sm text-black mt-0.5">Produk butuh restock</div>
             </div>
             <div className="mt-4 pt-3 border-t border-outline-variant/30 flex items-center justify-between text-label-sm">
-              <Link to="/admin/produk" className="text-primary hover:underline flex items-center gap-1 font-medium">
+              <Link to="/admin/produk" className="text-black hover:underline flex items-center gap-1 font-medium">
                 Cek Inventori <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
               </Link>
             </div>
@@ -333,19 +335,19 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
           <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm relative overflow-hidden flex flex-col justify-between">
             <div className="absolute top-0 left-0 right-0 h-1 bg-secondary"></div>
             <div>
-              <div className="flex items-center justify-between text-on-surface-variant mb-2">
-                <span className="text-label-md font-label-md">Transaksi Tersimpan</span>
+              <div className="flex items-center justify-between text-black mb-2">
+                <span className="text-label-md font-label-md text-black">Transaksi Tersimpan</span>
                 <span className="p-2 rounded-lg bg-secondary-container/30 text-secondary">
                   <span className="material-symbols-outlined text-[20px]">pause_circle</span>
                 </span>
               </div>
-              <div className="text-headline-md font-headline-md text-primary font-semibold tracking-tight">
+              <DataOriginValue as="div" className="text-headline-md font-headline-md font-semibold tracking-tight">
                 {viewModel.parkedNotesCount}
-              </div>
-              <div className="text-label-sm font-label-sm text-on-surface-variant mt-0.5">Catatan kasir diparkir</div>
+              </DataOriginValue>
+              <div className="text-label-sm font-label-sm text-black mt-0.5">Catatan kasir diparkir</div>
             </div>
             <div className="mt-4 pt-3 border-t border-outline-variant/30 flex items-center justify-between text-label-sm">
-              <Link to="/admin/kasir?view=parked" className="text-primary hover:underline flex items-center gap-1 font-medium">
+              <Link to="/admin/kasir?view=parked" className="text-black hover:underline flex items-center gap-1 font-medium">
                 Lihat Belanja Ditahan <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
               </Link>
             </div>
@@ -356,38 +358,42 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
       {/* COMMITMENT STATS (PHASE 8 Analytics) */}
       {!loading && (
         <section className="mt-8">
-          <h2 className="text-title-lg font-title-lg text-primary mb-4">
-            Status Komitmen Bulan Ini ({viewModel.currentMonth}/{viewModel.currentYear})
+          <h2 className="text-title-lg font-title-lg text-black mb-4">
+            Status Komitmen Bulan Ini <DataOriginValue>({viewModel.currentMonth}/{viewModel.currentYear})</DataOriginValue>
           </h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* Deposit Commitments */}
             <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm">
-              <h3 className="text-title-md font-title-md text-on-surface mb-3 flex items-center gap-2">
+              <h3 className="text-title-md font-title-md text-black mb-3 flex items-center gap-2">
                 <span className="material-symbols-outlined text-primary">savings</span>
                 Simpanan Wajib
               </h3>
               <div className="flex gap-4 items-center">
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-[#10B981]">{viewModel.wajibPaidCount}</div>
-                  <div className="text-label-sm text-on-surface-variant">Sudah Lunas</div>
+                  <DataOriginValue as="div" className="text-headline-sm font-semibold">
+                    {viewModel.wajibPaidCount}
+                  </DataOriginValue>
+                  <div className="text-label-sm text-black">Sudah Lunas</div>
                 </div>
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-error">{viewModel.wajibUnpaidCount}</div>
-                  <div className="text-label-sm text-on-surface-variant">Belum Lunas</div>
+                  <DataOriginValue as="div" className="text-headline-sm font-semibold">
+                    {viewModel.wajibUnpaidCount}
+                  </DataOriginValue>
+                  <div className="text-label-sm text-black">Belum Lunas</div>
                 </div>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-100 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-[11px] font-medium text-slate-500">
+                    <div className="text-[11px] font-medium text-black">
                       Total Saldo Bersih Simpanan Anggota
                     </div>
-                    <div className="text-sm font-bold text-emerald-700 tabular-nums">
+                    <DataOriginValue as="div" className="text-sm font-bold tabular-nums">
                       Rp {viewModel.savingsBreakdown.totalAll.toLocaleString('id-ID')}
-                    </div>
+                    </DataOriginValue>
                   </div>
                   <Link
-                    className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-black hover:underline"
                     to="/admin/compliance-matrix"
                   >
                     <span>Matriks Simpanan</span>
@@ -402,52 +408,52 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
                     title="Buka Matriks Simpanan (Status Simpanan Pokok)"
                     to="/admin/compliance-matrix"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-black">
                       <span>Pokok</span>
-                      <ArrowRight className="w-3 h-3 text-slate-500 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
+                      <ArrowRight className="w-3 h-3 text-black opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
-                    <div className="text-xs font-bold text-slate-800 tabular-nums mt-0.5">
+                    <DataOriginValue as="div" className="text-xs font-bold tabular-nums mt-0.5">
                       Rp {viewModel.savingsBreakdown.pokok.toLocaleString('id-ID')}
-                    </div>
+                    </DataOriginValue>
                   </Link>
                   <Link
                     className="group block rounded-lg bg-emerald-50/60 hover:bg-emerald-100/80 border border-emerald-200/70 hover:border-emerald-400 px-2.5 py-1.5 transition-all cursor-pointer"
                     title="Buka Matriks Simpanan Wajib"
                     to="/admin/compliance-matrix"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-black">
                       <span>Wajib</span>
-                      <ArrowRight className="w-3 h-3 text-emerald-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
+                      <ArrowRight className="w-3 h-3 text-black opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
-                    <div className="text-xs font-bold text-emerald-900 tabular-nums mt-0.5">
+                    <DataOriginValue as="div" className="text-xs font-bold tabular-nums mt-0.5">
                       Rp {viewModel.savingsBreakdown.wajib.toLocaleString('id-ID')}
-                    </div>
+                    </DataOriginValue>
                   </Link>
                   <Link
                     className="group block rounded-lg bg-teal-50/60 hover:bg-teal-100/80 border border-teal-200/70 hover:border-teal-400 px-2.5 py-1.5 transition-all cursor-pointer"
                     title="Buka Buku Besar Simpanan Belanja"
                     to="/admin/buku-besar-belanja"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-teal-700">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-black">
                       <span>Belanja</span>
-                      <ArrowRight className="w-3 h-3 text-teal-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
+                      <ArrowRight className="w-3 h-3 text-black opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
-                    <div className="text-xs font-bold text-teal-900 tabular-nums mt-0.5">
+                    <DataOriginValue as="div" className="text-xs font-bold tabular-nums mt-0.5">
                       Rp {viewModel.savingsBreakdown.belanja.toLocaleString('id-ID')}
-                    </div>
+                    </DataOriginValue>
                   </Link>
                   <Link
                     className="group block rounded-lg bg-amber-50/60 hover:bg-amber-100/80 border border-amber-200/70 hover:border-amber-400 px-2.5 py-1.5 transition-all cursor-pointer"
                     title="Buka Matriks Simpanan Lebaran"
                     to="/admin/compliance-matrix"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-black">
                       <span>Lebaran</span>
-                      <ArrowRight className="w-3 h-3 text-amber-600 opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
+                      <ArrowRight className="w-3 h-3 text-black opacity-75 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all" />
                     </div>
-                    <div className="text-xs font-bold text-amber-900 tabular-nums mt-0.5">
+                    <DataOriginValue as="div" className="text-xs font-bold tabular-nums mt-0.5">
                       Rp {viewModel.savingsBreakdown.lebaran.toLocaleString('id-ID')}
-                    </div>
+                    </DataOriginValue>
                   </Link>
                 </div>
               </div>
@@ -455,25 +461,29 @@ export default function AdminDashboard({ initialSummary }: AdminDashboardProps =
 
             {/* Loan Commitments */}
             <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/40 p-5 shadow-sm">
-              <h3 className="text-title-md font-title-md text-on-surface mb-3 flex items-center gap-2">
+              <h3 className="text-title-md font-title-md text-black mb-3 flex items-center gap-2">
                 <span className="material-symbols-outlined text-primary">account_balance_wallet</span>
                 Cicilan Pinjaman
               </h3>
               <div className="flex gap-4 items-center">
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-[#10B981]">{viewModel.installmentPaidCount}</div>
-                  <div className="text-label-sm text-on-surface-variant">Terbayar (Bln Ini)</div>
+                  <DataOriginValue as="div" className="text-headline-sm font-semibold">
+                    {viewModel.installmentPaidCount}
+                  </DataOriginValue>
+                  <div className="text-label-sm text-black">Terbayar (Bln Ini)</div>
                 </div>
                 <div className="flex-1 bg-surface-container-low rounded-lg p-4 text-center">
-                  <div className="text-headline-sm font-semibold text-error">{viewModel.installmentUnpaidCount}</div>
-                  <div className="text-label-sm text-on-surface-variant">Belum Terbayar</div>
+                  <DataOriginValue as="div" className="text-headline-sm font-semibold">
+                    {viewModel.installmentUnpaidCount}
+                  </DataOriginValue>
+                  <div className="text-label-sm text-black">Belum Terbayar</div>
                 </div>
               </div>
               {viewModel.showNoDueInstallmentNotice && (
-                <p className="mt-3 text-label-sm text-on-surface-variant flex items-center gap-1.5 bg-surface-container-low/70 rounded-lg px-3 py-2">
+                <p className="mt-3 text-label-sm text-black flex items-center gap-1.5 bg-surface-container-low/70 rounded-lg px-3 py-2">
                   <span className="material-symbols-outlined text-[16px] text-primary shrink-0">info</span>
                   <span>
-                    Tidak ada tagihan jatuh tempo bulan ini ({viewModel.activeLoansCount} kontrak berjalan mulai tagihan bulan berikutnya)
+                    Tidak ada tagihan jatuh tempo bulan ini (<DataOriginValue>{viewModel.activeLoansCount}</DataOriginValue> kontrak berjalan mulai tagihan bulan berikutnya)
                   </span>
                 </p>
               )}

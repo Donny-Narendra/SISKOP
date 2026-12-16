@@ -10,7 +10,7 @@ export interface DataOriginScopeProps extends React.HTMLAttributes<HTMLElement> 
   fallback?: DataOrigin;
   as?: ScopeElement;
   valueOnly?: boolean;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }
 
 export function DataOriginScope({
@@ -44,7 +44,7 @@ export interface DataOriginValueProps extends React.HTMLAttributes<HTMLElement> 
   origin?: DataOrigin;
   fallback?: DataOrigin;
   as?: ValueElement;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }
 
 export function DataOriginValue({

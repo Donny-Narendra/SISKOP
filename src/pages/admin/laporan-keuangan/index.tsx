@@ -3912,7 +3912,7 @@ function LaporanKeuanganContent({
                 {totalCashFlowItems > 0 && (
                   <tfoot className="bg-primary/5 border-t-2 border-primary/20">
                     <tr>
-                      <td colSpan={5} className="px-4 py-3 font-bold text-primary text-sm">
+                      <td data-origin-static="true" colSpan={5} className="px-4 py-3 font-bold text-black text-sm">
                         TOTAL
                         {hasActiveCashFlowFilter && (
                           <span className="ml-2 text-xs font-medium text-on-surface-variant">
@@ -4308,7 +4308,7 @@ function LaporanKeuanganContent({
                 {totalShuItems > 0 && (
                   <tfoot className="bg-primary/5 border-t-2 border-primary/20">
                     <tr>
-                      <td colSpan={4} className="px-4 py-3 font-bold text-primary text-sm">
+                      <td data-origin-static="true" colSpan={4} className="px-4 py-3 font-bold text-black text-sm">
                         TOTAL
                       </td>
                       <td className="px-4 py-3 text-right font-bold text-blue-800 tabular-nums whitespace-nowrap">

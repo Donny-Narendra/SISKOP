@@ -2296,7 +2296,7 @@ function ComplianceMatrixContent({
                 </tbody>
                 <tfoot className="bg-emerald-50/70 border-t border-emerald-200 font-bold text-slate-900">
                   <tr>
-                    <td colSpan={5} className="px-3 py-2 text-xs uppercase tracking-wider text-emerald-900">
+                    <td data-origin-static="true" colSpan={5} className="px-3 py-2 text-xs uppercase tracking-wider text-black">
                       TOTAL MUTASI TRACE-BACK ({traceRows.length} komponen)
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-emerald-700 whitespace-nowrap">

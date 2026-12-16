@@ -1654,7 +1654,7 @@ function MonthlyClosingContent({
                     <tfoot>
                       {filteredSavingsRows.length !== allSavingsRows.length && (
                         <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
-                          <td colSpan={3} className="px-3 py-2 text-right">
+                          <td data-origin-static="true" colSpan={3} className="px-3 py-2 text-right text-black">
                             SUBTOTAL HASIL FILTER
                           </td>
                           <td className="px-3 py-2 text-center whitespace-nowrap">
@@ -1902,7 +1902,7 @@ function MonthlyClosingContent({
                     <tfoot>
                       {filteredReceivablesRows.length !== allReceivablesRows.length && (
                         <tr className="bg-slate-50 text-xs font-semibold text-slate-700 border-t border-slate-200">
-                          <td colSpan={3} className="px-3 py-2 text-right">
+                          <td data-origin-static="true" colSpan={3} className="px-3 py-2 text-right text-black">
                             SUBTOTAL HASIL FILTER
                           </td>
                           <td className="px-3 py-2 text-center whitespace-nowrap">

@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import {
   clearSourceOrigin,
   getDataOrigin,
@@ -203,8 +201,12 @@ describe('dataOrigin WeakMap registry & Option B color mapping', () => {
     expect(spanScopeHtml).toContain('<span data-origin="INDEXEDDB_CACHE" data-origin-value="true">Cached</span>');
   });
 
-  it('enforces value-only CSS in src/index.css without cascading color to headings, labels, or links', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+  it('enforces value-only CSS in src/index.css without cascading color to headings, labels, or links', async () => {
+    const fsSpecifier = 'node:fs';
+    const fsModule = (await import(/* @vite-ignore */ fsSpecifier)) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const css = fsModule.readFileSync(new URL('../index.css', import.meta.url), 'utf8');
 
     expect(css).toMatch(/\[data-origin="D1_LIVE"\]\s*\{\s*--data-origin-color:\s*#047857;\s*\}/);
     expect(css).toMatch(/\[data-origin="INDEXEDDB_CACHE"\]\s*\{\s*--data-origin-color:\s*#000000;\s*\}/);

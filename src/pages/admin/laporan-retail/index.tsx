@@ -1049,7 +1049,7 @@ export default function LaporanRetail() {
                         {eodData && eodData.transactions.length > 0 && (
                           <tfoot className="bg-[#F8FAFC] border-t-2 border-[#CBD5E1] font-semibold text-sm">
                             <tr>
-                              <td colSpan={4} className="px-4 py-3 text-right text-slate-500">TOTAL REKONSILIASI</td>
+                              <td data-origin-static="true" colSpan={4} className="px-4 py-3 text-right text-black">TOTAL REKONSILIASI</td>
                               <td className="px-4 py-3 text-right">{formatRp(eodData.totalOmzet)}</td>
                               <td className="px-4 py-3 text-right text-[#0D9488]">{formatRp(eodData.paidCash)}</td>
                               <td className="px-4 py-3 text-right text-[#10B981]">{formatRp(eodData.paidDeposit)}</td>

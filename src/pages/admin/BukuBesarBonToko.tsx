@@ -2177,8 +2177,9 @@ export default function BukuBesarBonToko() {
                   <tfoot className="bg-gray-100 font-semibold text-gray-900 border-t-2 border-gray-300">
                     <tr>
                       <td
+                        data-origin-static="true"
                         colSpan={6}
-                        className="px-4 py-3 text-right uppercase text-xs tracking-wider"
+                        className="px-4 py-3 text-right uppercase text-xs tracking-wider text-black"
                       >
                         Total Periode Ini:
                       </td>

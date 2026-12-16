@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, X, MapPin } from 'lucide-react';
 import type { MemberFinancials } from '../../services/posCreditService';
-import { DataOriginScope } from '../common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../common/DataOriginScope';
 import { filterAndRankMembers } from '../../utils/memberSearchHelper';
 
 export interface PosMember {
@@ -240,26 +240,20 @@ export default function PosMemberSearch({
           ) : memberFinancials ? (
             <DataOriginScope source={memberFinancials} fallback="D1_LIVE" className="grid grid-cols-2 gap-2">
               <div className="bg-surface rounded-md px-2.5 py-1.5 border border-outline-variant/40">
-                <div className="text-[10px] text-on-surface-variant font-medium">
+                <div className="text-[10px] text-black font-medium">
                   Simpanan Belanja
                 </div>
-                <div className="font-mono text-xs font-bold text-primary">
+                <DataOriginValue as="div" className="font-mono text-xs font-bold">
                   Rp {memberFinancials.belanjaBalance.toLocaleString('id-ID')}
-                </div>
+                </DataOriginValue>
               </div>
               <div className="bg-surface rounded-md px-2.5 py-1.5 border border-outline-variant/40">
-                <div className="text-[10px] text-on-surface-variant font-medium">
+                <div className="text-[10px] text-black font-medium">
                   Limit Bon Toko
                 </div>
-                <div
-                  className={`font-mono text-xs font-bold ${
-                    memberFinancials.remainingCreditLimit > 0
-                      ? 'text-emerald-600'
-                      : 'text-error'
-                  }`}
-                >
+                <DataOriginValue as="div" className="font-mono text-xs font-bold">
                   Rp {memberFinancials.remainingCreditLimit.toLocaleString('id-ID')}
-                </div>
+                </DataOriginValue>
               </div>
             </DataOriginScope>
           ) : (

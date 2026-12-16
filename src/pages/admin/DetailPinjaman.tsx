@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import { loanService } from '../../services/loanService';
 import {
   type LoanPaymentHistoryEntry,
@@ -857,15 +857,15 @@ export default function DetailPinjaman({
             </button>
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="text-2xl font-bold text-gray-900">Detail Pinjaman</h1>
+                <h1 className="text-2xl font-bold text-black">Detail Pinjaman</h1>
                 {pinjaman.loan_number && (
-                  <span className="px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-mono text-xs font-semibold">
+                  <DataOriginValue className="px-2.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-xs font-semibold">
                     {pinjaman.loan_number}
-                  </span>
+                  </DataOriginValue>
                 )}
               </div>
-              <p className="text-gray-500">
-                {pinjaman.anggota?.nama} ({pinjaman.anggota?.no_anggota || pinjaman.anggota?.nrp})
+              <p className="text-black">
+                <DataOriginValue>{pinjaman.anggota?.nama}</DataOriginValue> (<DataOriginValue>{pinjaman.anggota?.no_anggota || pinjaman.anggota?.nrp}</DataOriginValue>)
               </p>
             </div>
           </div>
@@ -892,7 +892,7 @@ export default function DetailPinjaman({
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
           <div className="grid grid-cols-1 md:grid-cols-5 gap-6">
             <div>
-              <p className="text-sm text-gray-500 mb-1">Status Pinjaman</p>
+              <p className="text-sm text-black mb-1">Status Pinjaman</p>
               <div className="flex flex-wrap items-center gap-1.5">
                 <StatusBadge status={pinjaman.status} />
                 {paidBadgeInfo && (
@@ -903,31 +903,31 @@ export default function DetailPinjaman({
               </div>
             </div>
             <div>
-              <p className="text-sm text-gray-500 mb-1">Jenis Pinjaman</p>
-              <p className="text-base font-medium text-gray-900">
+              <p className="text-sm text-black mb-1">Jenis Pinjaman</p>
+              <DataOriginValue as="p" className="text-base font-medium">
                 {pinjaman.loan_types?.name || 'Reguler'}
-              </p>
+              </DataOriginValue>
             </div>
             <div>
-              <p className="text-sm text-gray-500 mb-1">Total Pinjaman</p>
-              <p className="text-xl font-bold text-gray-900">
+              <p className="text-sm text-black mb-1">Total Pinjaman</p>
+              <DataOriginValue as="p" className="text-xl font-bold">
                 Rp {principalAmount.toLocaleString('id-ID')}
-              </p>
+              </DataOriginValue>
             </div>
             <div>
-              <p className="text-sm text-gray-500 mb-1">Tenor</p>
-              <p className="text-xl font-bold text-gray-900">
+              <p className="text-sm text-black mb-1">Tenor</p>
+              <DataOriginValue as="p" className="text-xl font-bold">
                 {pinjaman.tenor} Bulan
-              </p>
+              </DataOriginValue>
             </div>
             <div>
-              <p className="text-sm text-gray-500 mb-1">Sisa Cicilan</p>
-              <p className="text-xl font-bold text-gray-900">
+              <p className="text-sm text-black mb-1">Sisa Cicilan</p>
+              <DataOriginValue as="p" className="text-xl font-bold">
                 Rp {sisaPinjaman.toLocaleString('id-ID')}
-              </p>
-              <p className="text-xs text-gray-500 mt-0.5">
+              </DataOriginValue>
+              <DataOriginValue as="p" className="text-xs mt-0.5">
                 {sisaCicilan} Bulan tersisa
-              </p>
+              </DataOriginValue>
             </div>
           </div>
         </div>

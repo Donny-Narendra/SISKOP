@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import { getSourceOrigin } from '../../utils/dataOrigin';
 import {
   getAggregateSavingsBills,
@@ -490,43 +490,43 @@ export default function DashboardSimpanan({
             </span>
             <AlertCircle className="w-4 h-4 text-rose-500" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-600">
+          <DataOriginValue as="div" className="mt-2 text-2xl font-bold">
             {formatCurrency(summary.totalRemainingArrears)}
-          </div>
-          <p className="mt-1 text-xs text-gray-500">
-            Bulan ini: {formatCurrency(summary.totalCurrentMonthRemaining)} • Tunggakan lalu:{' '}
-            {formatCurrency(summary.totalPreviousArrears)}
+          </DataOriginValue>
+          <p className="mt-1 text-xs text-black">
+            Bulan ini: <DataOriginValue>{formatCurrency(summary.totalCurrentMonthRemaining)}</DataOriginValue> • Tunggakan lalu:{' '}
+            <DataOriginValue>{formatCurrency(summary.totalPreviousArrears)}</DataOriginValue>
           </p>
         </div>
 
         <div className="bg-white rounded-lg shadow-sm border border-amber-200 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+            <span className="text-xs font-semibold uppercase tracking-wide text-black">
               Anggota Memiliki Tunggakan
             </span>
             <Users className="w-4 h-4 text-amber-500" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-amber-600">
-            {summary.delinquentMembersCount} Anggota
+          <div className="mt-2 text-2xl font-bold text-black">
+            <DataOriginValue>{summary.delinquentMembersCount}</DataOriginValue> Anggota
           </div>
-          <p className="mt-1 text-xs text-gray-500">
-            Dari {dataset?.totalActiveMembersCount ?? 0} anggota aktif ({summary.unpaidItemsCount}{' '}
+          <p className="mt-1 text-xs text-black">
+            Dari <DataOriginValue>{dataset?.totalActiveMembersCount ?? 0}</DataOriginValue> anggota aktif (<DataOriginValue>{summary.unpaidItemsCount}</DataOriginValue>{' '}
             item tagihan aktif)
           </p>
         </div>
 
         <div className="bg-white rounded-lg shadow-sm border border-emerald-200 p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+            <span className="text-xs font-semibold uppercase tracking-wide text-black">
               Terkumpul Periode Terpilih
             </span>
             <Wallet className="w-4 h-4 text-emerald-500" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-600">
+          <DataOriginValue as="div" className="mt-2 text-2xl font-bold">
             {formatCurrency(summary.collectedCurrentPeriod)}
-          </div>
-          <p className="mt-1 text-xs text-gray-500">
-            Periode {periodTitle} ({summary.paidItemsCount} item lunas)
+          </DataOriginValue>
+          <p className="mt-1 text-xs text-black">
+            Periode <DataOriginValue>{periodTitle}</DataOriginValue> (<DataOriginValue>{summary.paidItemsCount}</DataOriginValue> item lunas)
           </p>
         </div>
       </div>

@@ -3038,7 +3038,7 @@ export default function TutupBuku({
                   {filteredMemberRows.length > 0 && (
                     <tfoot className="bg-primary/5 border-t-2 border-primary/20">
                       <tr>
-                        <td className="px-4 py-3 font-bold text-primary text-xs sm:text-sm">
+                        <td data-origin-static="true" className="px-4 py-3 font-bold text-black text-xs sm:text-sm">
                           {filteredMemberRows.length !== preview.memberRows.length
                             ? `TOTAL (SELURUH HASIL FILTER • ${filteredMemberRows.length} Anggota)`
                             : `TOTAL (${filteredMemberRows.length} Anggota)`}
