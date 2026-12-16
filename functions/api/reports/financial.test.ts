@@ -1193,3 +1193,126 @@ describe('functions/api/reports/financial/recalculate', () => {
     expect(payload.summaries).toHaveLength(payload.toMonth);
   });
 });
+
+describe('functions/api/reports/financial D1 Read Optimization (stamps, skip_inventory, 0 legacy, 0 double-read)', () => {
+  it('action=stamps&year=2026 hanya menjalankan 2 query ringan (fiscal_monthly_summaries & fiscal_year_closings)', async () => {
+    const { db, queries } = createMockDb({
+      fiscalMonthlySummaries: [
+        makeSummaryRow(2026, 10, { needs_recalc: 0, updated_at: '2026-11-01T00:00:00.000Z' }),
+        makeSummaryRow(2026, 11, { needs_recalc: 0, updated_at: '2026-12-01T00:00:00.000Z' }),
+      ],
+      fiscalYearClosings: [
+        {
+          fiscal_year: 2026,
+          status: 'CLOSED',
+          closing_date: '2026-12-31',
+          executed_at: '2026-12-31T15:00:00.000Z',
+        },
+      ],
+    });
+
+    const req = new Request('https://siskop.test/api/reports/financial?action=stamps&year=2026');
+    const res = await onRequestGet(makeContext(req, db, makeUser('admin')));
+    expect(res.status).toBe(200);
+
+    const payload = (await res.json()) as {
+      year: number;
+      months: Array<{ period_month: number; needs_recalc: number; updated_at: string }>;
+      yearClosing: { fiscal_year: number; status: string; updated_at: string } | null;
+    };
+
+    expect(payload.year).toBe(2026);
+    expect(payload.months).toHaveLength(2);
+    expect(payload.yearClosing?.status).toBe('CLOSED');
+    expect(payload.yearClosing?.updated_at).toBe('2026-12-31T15:00:00.000Z');
+    expect(queries).toHaveLength(2);
+    expect(queries.every((q) => !q.sql.includes('FROM cash_flow') && !q.sql.includes('FROM sales'))).toBe(true);
+  });
+
+  it('skip_inventory=1 melewati scan tabel products dan 0 scan ke 5 tabel legacy', async () => {
+    const { db, queries } = createMockDb({
+      fiscalMonthlySummaries: Array.from({ length: 11 }, (_, i) =>
+        makeSummaryRow(2026, i + 1, { needs_recalc: 0 })
+      ),
+      products: [{ id: 'p-1', stock: 10, buy_price: 50_000, is_active: 1 }],
+    });
+
+    const req = new Request(
+      'https://siskop.test/api/reports/financial?startDate=2026-11-01&endDate=2026-11-30&skip_inventory=1'
+    );
+    const res = await onRequestGet(makeContext(req, db, makeUser('admin')));
+    expect(res.status).toBe(200);
+
+    const payload = (await res.json()) as {
+      inventorySkipped: boolean;
+      inventoryAssetSummary: { totalInventoryAssetValue: number };
+    };
+    expect(payload.inventorySkipped).toBe(true);
+    expect(payload.inventoryAssetSummary.totalInventoryAssetValue).toBe(0);
+    expect(queries.some((q) => q.sql.includes('FROM products'))).toBe(false);
+
+    const legacyTables = [
+      'loan_repayments',
+      'deposit_transactions',
+      'store_credit_payments',
+      'failed_debits',
+      'failed_debit_transactions',
+    ];
+    for (const tbl of legacyTables) {
+      expect(queries.some((q) => q.sql.includes(tbl))).toBe(false);
+    }
+  });
+
+  it('Skenario B (needs_recalc = 1) menghilangkan double-read cash_flow, sales, sale_items, loans, dan flexible_credits', async () => {
+    const { db, queries } = createMockDb({
+      fiscalMonthlySummaries: [
+        makeSummaryRow(2026, 1, { needs_recalc: 0, closing_cash: 10_000_000 }),
+        makeSummaryRow(2026, 2, { needs_recalc: 1 }),
+      ],
+      cashFlow: [
+        {
+          id: 'cf-feb-1',
+          direction: 'in',
+          amount: 500_000,
+          category: 'simpanan_wajib',
+          reference_id: null,
+          description: 'Setoran Feb',
+          transaction_date: '2026-02-10',
+          created_at: '2026-02-10T08:00:00.000Z',
+        },
+      ],
+    });
+
+    const req = new Request(
+      'https://siskop.test/api/reports/financial?startDate=2026-02-01&endDate=2026-02-28&skip_inventory=1'
+    );
+    const res = await onRequestGet(makeContext(req, db, makeUser('admin')));
+    expect(res.status).toBe(200);
+
+    const payload = (await res.json()) as {
+      recalculatedFromMonth: number | null;
+      inflowTotal: number;
+      closingBalance: number;
+    };
+    expect(payload.recalculatedFromMonth).toBe(2);
+    expect(payload.inflowTotal).toBe(500_000);
+    expect(payload.closingBalance).toBe(10_500_000);
+
+    // Each transactional table must be read AT MOST ONCE (0 double-read!)
+    const cfRangeQueries = queries.filter(
+      (q) => q.sql.includes('FROM cash_flow') && q.sql.includes('transaction_date >= ?')
+    );
+    const salesRangeQueries = queries.filter(
+      (q) => q.sql.includes('FROM sales s') && !q.sql.includes('JOIN sale_items')
+    );
+    const saleItemsQueries = queries.filter((q) => q.sql.includes('JOIN sale_items si'));
+    const loansQueries = queries.filter((q) => q.sql.includes('FROM loans'));
+    const flexQueries = queries.filter((q) => q.sql.includes('FROM flexible_credits'));
+
+    expect(cfRangeQueries).toHaveLength(1);
+    expect(salesRangeQueries).toHaveLength(1);
+    expect(saleItemsQueries).toHaveLength(1);
+    expect(loansQueries).toHaveLength(1);
+    expect(flexQueries).toHaveLength(1);
+  });
+});
