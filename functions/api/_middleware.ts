@@ -20,8 +20,69 @@ function normalizePath(pathname: string): string {
   return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
 }
 
+function isLocalHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  if (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]' ||
+    normalized === '0.0.0.0' ||
+    normalized.endsWith('.local')
+  ) {
+    return true;
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveServerDbEnv(
+  request: Request,
+  env?: Record<string, unknown>
+): 'local' | 'remote' {
+  const explicit = typeof env?.DB_ENV === 'string' ? env.DB_ENV.trim().toLowerCase() : '';
+  if (explicit === 'local' || explicit === 'remote') {
+    return explicit;
+  }
+
+  let hostname = '';
+  try {
+    hostname = new URL(request.url).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+
+  const hasCfRay = Boolean(request.headers.get('cf-ray'));
+  const isCfPages = String(env?.CF_PAGES ?? '') === '1';
+
+  if (hostname && isLocalHostname(hostname) && !hasCfRay && !isCfPages) {
+    return 'local';
+  }
+
+  return 'remote';
+}
+
+function withDbEnvHeader(response: Response, dbEnv: 'local' | 'remote'): Response {
+  const headers = new Headers(response.headers);
+  headers.set('X-Siskop-Db-Env', dbEnv);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export const onRequest: AppPagesFunction = async (context) => {
   const { request, env } = context;
+  const dbEnv = resolveServerDbEnv(request, env as unknown as Record<string, unknown>);
 
   try {
     if (request.method === 'OPTIONS') {
@@ -29,6 +90,7 @@ export const onRequest: AppPagesFunction = async (context) => {
       const headers = new Headers({
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'X-Siskop-Db-Env': dbEnv,
       });
       if (origin) {
         headers.set('Access-Control-Allow-Origin', origin);
@@ -43,7 +105,8 @@ export const onRequest: AppPagesFunction = async (context) => {
       PUBLIC_API_PATHS.has(pathname) ||
       (pathname === '/api/settings' && request.method === 'GET')
     ) {
-      return await context.next();
+      const response = await context.next();
+      return withDbEnvHeader(response, dbEnv);
     }
 
     if (!env.JWT_SECRET) {
@@ -113,9 +176,13 @@ export const onRequest: AppPagesFunction = async (context) => {
       restrictions,
     };
 
-    return await context.next();
+    const response = await context.next();
+    return withDbEnvHeader(response, dbEnv);
   } catch (err) {
     console.error('[API Middleware Error]', err);
-    return jsonResponse({ error: 'Terjadi kesalahan internal pada server.' }, 500);
+    return withDbEnvHeader(
+      jsonResponse({ error: 'Terjadi kesalahan internal pada server.' }, 500),
+      dbEnv
+    );
   }
 };

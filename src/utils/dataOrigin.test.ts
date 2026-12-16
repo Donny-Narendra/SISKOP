@@ -3,11 +3,17 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   clearSourceOrigin,
+  detectDbEnvironmentFromHostname,
   getDataOrigin,
   getDataOriginClass,
+  getDbEnvironment,
   getSourceOrigin,
   markDataOrigin,
+  parseDbEnvironmentHeader,
+  resetDbEnvironmentForTest,
+  setDbEnvironment,
   setSourceOrigin,
+  subscribeDbEnvironment,
 } from './dataOrigin';
 import { DataOriginScope, DataOriginValue } from '../components/common/DataOriginScope';
 import {
@@ -215,5 +221,57 @@ describe('dataOrigin WeakMap registry & Option B color mapping', () => {
     expect(css).toContain('[data-origin-value="true"]');
     expect(css).toContain('[data-origin] tbody td:not([data-origin-static="true"])');
     expect(css).toContain('[data-origin] thead th:not([data-origin-value="true"])');
+  });
+});
+
+describe('DbEnvironment detection & reactive store (D1_LOCAL vs D1_REMOTE)', () => {
+  afterEach(() => {
+    resetDbEnvironmentForTest('D1_LOCAL');
+  });
+
+  it('detects D1_LOCAL for localhost, loopback, and private LAN hostnames', () => {
+    expect(detectDbEnvironmentFromHostname('127.0.0.1')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('localhost')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('[::1]')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('::1')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('192.168.1.10')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('10.0.0.5')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('172.16.0.1')).toBe('D1_LOCAL');
+    expect(detectDbEnvironmentFromHostname('devbox.local')).toBe('D1_LOCAL');
+  });
+
+  it('detects D1_REMOTE for Cloudflare Pages and public production domains', () => {
+    expect(detectDbEnvironmentFromHostname('siskop.pages.dev')).toBe('D1_REMOTE');
+    expect(detectDbEnvironmentFromHostname('koperasi.contoh.id')).toBe('D1_REMOTE');
+    expect(detectDbEnvironmentFromHostname('172.32.0.1')).toBe('D1_REMOTE');
+  });
+
+  it('parses X-Siskop-Db-Env header values safely', () => {
+    expect(parseDbEnvironmentHeader('local')).toBe('D1_LOCAL');
+    expect(parseDbEnvironmentHeader('LOCAL')).toBe('D1_LOCAL');
+    expect(parseDbEnvironmentHeader('remote')).toBe('D1_REMOTE');
+    expect(parseDbEnvironmentHeader('REMOTE')).toBe('D1_REMOTE');
+    expect(parseDbEnvironmentHeader('invalid')).toBeNull();
+    expect(parseDbEnvironmentHeader(null)).toBeNull();
+    expect(parseDbEnvironmentHeader(undefined)).toBeNull();
+  });
+
+  it('notifies subscribers when DbEnvironment changes and skips redundant updates', () => {
+    resetDbEnvironmentForTest('D1_LOCAL');
+    const listener = vi.fn();
+    const unsubscribe = subscribeDbEnvironment(listener);
+
+    expect(getDbEnvironment()).toBe('D1_LOCAL');
+
+    setDbEnvironment('D1_LOCAL');
+    expect(listener).not.toHaveBeenCalled();
+
+    setDbEnvironment('D1_REMOTE');
+    expect(getDbEnvironment()).toBe('D1_REMOTE');
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    setDbEnvironment('D1_LOCAL');
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 });

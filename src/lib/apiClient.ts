@@ -1,4 +1,8 @@
-import { markDataOrigin } from '../utils/dataOrigin';
+import {
+  markDataOrigin,
+  parseDbEnvironmentHeader,
+  setDbEnvironment,
+} from '../utils/dataOrigin';
 
 export const SESSION_REPLACED_EVENT = 'siskop:session-replaced';
 export const SESSION_REPLACED_CODE = 'SESSION_REPLACED';
@@ -29,6 +33,11 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     credentials: 'include',
     headers,
   });
+
+  const serverDbEnv = parseDbEnvironmentHeader(response.headers.get('X-Siskop-Db-Env'));
+  if (serverDbEnv) {
+    setDbEnvironment(serverDbEnv);
+  }
 
   const contentType = response.headers.get('content-type') || '';
   let parsedBody: unknown = null;

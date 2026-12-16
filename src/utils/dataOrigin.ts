@@ -149,3 +149,98 @@ export function getDataOriginClass(
   }
   return 'text-emerald-700';
 }
+
+export type DbEnvironment = 'D1_LOCAL' | 'D1_REMOTE';
+
+export function detectDbEnvironmentFromHostname(hostname?: string): DbEnvironment {
+  const normalized = (hostname ?? '').trim().toLowerCase();
+  if (!normalized) {
+    return 'D1_LOCAL';
+  }
+  if (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]' ||
+    normalized === '0.0.0.0' ||
+    normalized.endsWith('.local')
+  ) {
+    return 'D1_LOCAL';
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return 'D1_LOCAL';
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return 'D1_LOCAL';
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(normalized)) {
+    return 'D1_LOCAL';
+  }
+  return 'D1_REMOTE';
+}
+
+export function parseDbEnvironmentHeader(
+  headerValue: string | null | undefined
+): DbEnvironment | null {
+  if (!headerValue) {
+    return null;
+  }
+  const normalized = headerValue.trim().toLowerCase();
+  if (normalized === 'local' || normalized === 'd1_local') {
+    return 'D1_LOCAL';
+  }
+  if (normalized === 'remote' || normalized === 'd1_remote') {
+    return 'D1_REMOTE';
+  }
+  return null;
+}
+
+function resolveInitialDbEnvironment(): DbEnvironment {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> })?.env;
+    const override = parseDbEnvironmentHeader(
+      typeof metaEnv?.VITE_DB_ENV === 'string' ? metaEnv.VITE_DB_ENV : undefined
+    );
+    if (override) {
+      return override;
+    }
+  } catch {
+    // Ignore when import.meta.env is unavailable
+  }
+
+  const globalWithLocation = globalThis as { location?: { hostname?: string } };
+  if (globalWithLocation.location?.hostname) {
+    return detectDbEnvironmentFromHostname(globalWithLocation.location.hostname);
+  }
+
+  return 'D1_LOCAL';
+}
+
+let currentDbEnvironment: DbEnvironment = resolveInitialDbEnvironment();
+const dbEnvListeners = new Set<() => void>();
+
+export function getDbEnvironment(): DbEnvironment {
+  return currentDbEnvironment;
+}
+
+export function setDbEnvironment(env: DbEnvironment): void {
+  if (currentDbEnvironment === env) {
+    return;
+  }
+  currentDbEnvironment = env;
+  dbEnvListeners.forEach((listener) => {
+    listener();
+  });
+}
+
+export function subscribeDbEnvironment(listener: () => void): () => void {
+  dbEnvListeners.add(listener);
+  return () => {
+    dbEnvListeners.delete(listener);
+  };
+}
+
+export function resetDbEnvironmentForTest(initialEnv?: DbEnvironment): void {
+  currentDbEnvironment = initialEnv ?? resolveInitialDbEnvironment();
+  dbEnvListeners.clear();
+}
