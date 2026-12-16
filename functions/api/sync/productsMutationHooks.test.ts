@@ -3,6 +3,7 @@ import type { AppPagesFunction, AuthUser } from '../../lib/types';
 import { onRequestPost as productsPost } from '../products/index';
 import {
   onRequestPut as productPut,
+  onRequestPatch as productPatch,
   onRequestDelete as productDelete,
 } from '../products/[id]';
 import {
@@ -104,6 +105,7 @@ function makeMockDb(options: MockDbOptions = {}) {
   const batchCalls: RecordedStatement[][] = [];
   let currentProductsSyncVersion = options.initialProductsSyncVersion ?? 4;
   let skuLookupIdx = 0;
+  const productOverrides = new Map<string, Partial<MockProductRow>>();
 
   const defaultProduct: MockProductRow = {
     id: 'prod-1',
@@ -121,9 +123,76 @@ function makeMockDb(options: MockDbOptions = {}) {
     updated_at: '2026-01-01T00:00:00.000Z',
   };
 
+  const getProductWithOverrides = (base: MockProductRow): MockProductRow => {
+    const patch = productOverrides.get(base.id);
+    return patch ? { ...base, ...patch } : base;
+  };
+
   const applySyncBumpSideEffect = (sql: string, bindings: unknown[]) => {
     if (sql.includes('INSERT INTO sync_versions') && bindings[0] === 'products') {
       currentProductsSyncVersion += 1;
+    }
+  };
+
+  const applyProductMutationSideEffect = (sql: string, bindings: unknown[]) => {
+    const norm = sql.replace(/\s+/g, ' ').trim();
+    if (norm.startsWith('UPDATE products SET sku = ?, name = ?')) {
+      const [sku, name, categoryId, unit, buyPrice, sellPrice, stock, minStockAlert, isActive, updatedAt, id] =
+        bindings as [string, string, string | null, string, number, number, number, number, number, string, string];
+      productOverrides.set(id, {
+        ...(productOverrides.get(id) ?? {}),
+        sku,
+        name,
+        category_id: categoryId,
+        unit,
+        buy_price: buyPrice,
+        sell_price: sellPrice,
+        stock,
+        min_stock_alert: minStockAlert,
+        is_active: isActive,
+        updated_at: updatedAt,
+      });
+    } else if (norm.startsWith('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?')) {
+      const [updatedAt, id] = bindings as [string, string];
+      productOverrides.set(id, {
+        ...(productOverrides.get(id) ?? {}),
+        is_active: 0,
+        updated_at: updatedAt,
+      });
+    } else if (norm.includes('UPDATE products SET stock = stock + ?, buy_price = CASE')) {
+      const [qty, unitCost, _u2, updatedAt, id] = bindings as [number, number, number, string, string];
+      const base = (options.productsList ?? [defaultProduct]).find((p) => p.id === id) ?? defaultProduct;
+      const cur = getProductWithOverrides(base);
+      productOverrides.set(id, {
+        ...(productOverrides.get(id) ?? {}),
+        stock: cur.stock + qty,
+        buy_price: unitCost > 0 ? unitCost : cur.buy_price,
+        updated_at: updatedAt,
+      });
+    } else if (norm.includes('UPDATE products SET stock = CASE WHEN stock >= ? THEN stock + ? - ?')) {
+      const [_c, qtyIn, qtyOut, updatedAt, id] = bindings as [number, number, number, string, string];
+      const base =
+        options.productByIdRow !== undefined && options.productByIdRow
+          ? options.productByIdRow
+          : (options.productsList ?? [defaultProduct]).find((p) => p.id === id) ?? defaultProduct;
+      const cur = getProductWithOverrides(base);
+      productOverrides.set(id, {
+        ...(productOverrides.get(id) ?? {}),
+        stock: cur.stock + qtyIn - qtyOut,
+        updated_at: updatedAt,
+      });
+    } else if (norm.includes('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?')) {
+      const [qtyIn, updatedAt, id] = bindings as [number, string, string];
+      const base =
+        options.productByIdRow !== undefined && options.productByIdRow
+          ? options.productByIdRow
+          : (options.productsList ?? [defaultProduct]).find((p) => p.id === id) ?? defaultProduct;
+      const cur = getProductWithOverrides(base);
+      productOverrides.set(id, {
+        ...(productOverrides.get(id) ?? {}),
+        stock: cur.stock + qtyIn,
+        updated_at: updatedAt,
+      });
     }
   };
 
@@ -163,10 +232,15 @@ function makeMockDb(options: MockDbOptions = {}) {
           }));
           return { results: rows as unknown as T[], success: true };
         }
-        if (sql.includes('FROM products') && sql.includes('WHERE id IN')) {
+        if (
+          sql.includes('FROM products') &&
+          (sql.includes('WHERE id IN') || sql.includes('WHERE p.id IN'))
+        ) {
           const requestedIds = new Set(bindings.map((b) => String(b)));
           const allProducts = options.productsList ?? [defaultProduct];
-          const matched = allProducts.filter((p) => requestedIds.has(p.id));
+          const matched = allProducts
+            .filter((p) => requestedIds.has(p.id))
+            .map(getProductWithOverrides);
           return { results: matched as unknown as T[], success: true };
         }
         if (sql.includes('FROM product_categories')) {
@@ -217,14 +291,14 @@ function makeMockDb(options: MockDbOptions = {}) {
           return (options.duplicateProductRow ?? null) as T;
         }
         if (sql.includes('FROM products p') && sql.includes('WHERE p.id = ?')) {
-          return (options.productByIdRow !== undefined
-            ? options.productByIdRow
-            : defaultProduct) as T;
+          const row =
+            options.productByIdRow !== undefined ? options.productByIdRow : defaultProduct;
+          return (row ? getProductWithOverrides(row) : null) as T;
         }
         if (sql.includes('FROM products WHERE id = ?')) {
-          return (options.productByIdRow !== undefined
-            ? options.productByIdRow
-            : defaultProduct) as T;
+          const row =
+            options.productByIdRow !== undefined ? options.productByIdRow : defaultProduct;
+          return (row ? getProductWithOverrides(row) : null) as T;
         }
         if (sql.includes('AS purchase_item_count') && sql.includes('AS return_item_count')) {
           return (options.deleteAllFkCounts ?? {
@@ -277,6 +351,7 @@ function makeMockDb(options: MockDbOptions = {}) {
       async run() {
         executedSql.push({ sql, bindings });
         applySyncBumpSideEffect(sql, bindings);
+        applyProductMutationSideEffect(sql, bindings);
         if (sql.includes('UPDATE products SET stock = ?, updated_at = ? WHERE COALESCE(stock, 0) != ?')) {
           return {
             success: true,
@@ -305,6 +380,7 @@ function makeMockDb(options: MockDbOptions = {}) {
       return statements.map((s) => {
         executedSql.push({ sql: s.sql, bindings: s.bindings });
         applySyncBumpSideEffect(s.sql, s.bindings);
+        applyProductMutationSideEffect(s.sql, s.bindings);
         if (s.sql.includes('ON CONFLICT(sku) DO UPDATE SET')) {
           return {
             success: true,
@@ -382,13 +458,15 @@ function makeContext(
   };
 }
 
-describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () => {
+describe('Phase 120 structural-vs-routine products sync_versions hooks & delta payloads', () => {
+  const ISO_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   describe('POST /api/products (single-create, bulk Excel import, bulk_set_stock, delete_all)', () => {
-    it('single-create bumps products once and returns { product, sync_version } with numeric sync_version', async () => {
+    it('single-create emits 0 sync_versions bumps, 0 audit_logs writes, and returns { product, sync_version } with ISO updated_at', async () => {
       const db = makeMockDb({ initialProductsSyncVersion: 7 });
       const res = await productsPost(
         makeContext('https://example.com/api/products', 'POST', db, {
@@ -403,19 +481,20 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as {
-        product: { sku: string; name: string };
+        product: { sku: string; name: string; stock: number; updated_at: string };
         sync_version: number;
       };
       expect(body.product.sku).toBe('SKU-NEW-1');
+      expect(body.product.stock).toBe(20);
+      expect(body.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
       expect(typeof body.sync_version).toBe('number');
-      expect(body.sync_version).toBe(8);
+      expect(body.sync_version).toBe(7);
 
-      const bumps = db.getSyncBumps();
-      expect(bumps).toHaveLength(1);
-      expect(bumps[0]?.bindings).toEqual(['products']);
+      expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
     });
 
-    it('bulk Excel import (>50 rows spanning 2 chunks) bumps products once when writtenCount > 0 and 0 times when writtenCount === 0', async () => {
+    it('bulk Excel import (>50 rows spanning 2 chunks) bumps products once when writtenCount > 0 and 0 times when writtenCount === 0, with 0 audit_logs writes', async () => {
       const rows = Array.from({ length: 65 }, (_, i) => ({
         sku: `BULK-${i + 1}`,
         name: `Produk Bulk ${i + 1}`,
@@ -434,6 +513,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(changedDb.batchCalls).toHaveLength(2);
       expect(changedDb.getSyncBumps()).toHaveLength(1);
       expect(changedDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(changedDb.getAuditLogWrites()).toHaveLength(0);
 
       const unchangedDb = makeMockDb({ upsertProductChanges: 0 });
       const unchangedRes = await productsPost(
@@ -444,9 +524,10 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(unchangedBody.writtenCount).toBe(0);
       expect(unchangedDb.batchCalls).toHaveLength(2);
       expect(unchangedDb.getSyncBumps()).toHaveLength(0);
+      expect(unchangedDb.getAuditLogWrites()).toHaveLength(0);
     });
 
-    it('bulk_set_stock and delete_all bump products only when updatedCount > 0 / deletedCount > 0', async () => {
+    it('bulk_set_stock and delete_all bump products only when updatedCount > 0 / deletedCount > 0, with 0 audit_logs writes', async () => {
       const bulkChangedDb = makeMockDb({ bulkStockChanges: 4 });
       const bulkChangedRes = await productsPost(
         makeContext('https://example.com/api/products', 'POST', bulkChangedDb, {
@@ -457,6 +538,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(bulkChangedRes.status).toBe(200);
       expect(bulkChangedDb.getSyncBumps()).toHaveLength(1);
       expect(bulkChangedDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(bulkChangedDb.getAuditLogWrites()).toHaveLength(0);
 
       const bulkNoopDb = makeMockDb({ bulkStockChanges: 0 });
       const bulkNoopRes = await productsPost(
@@ -467,6 +549,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
       expect(bulkNoopRes.status).toBe(200);
       expect(bulkNoopDb.getSyncBumps()).toHaveLength(0);
+      expect(bulkNoopDb.getAuditLogWrites()).toHaveLength(0);
 
       const deleteChangedDb = makeMockDb({ deleteAllChanges: 5 });
       const deleteChangedRes = await productsPost(
@@ -477,6 +560,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(deleteChangedRes.status).toBe(200);
       expect(deleteChangedDb.getSyncBumps()).toHaveLength(1);
       expect(deleteChangedDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(deleteChangedDb.getAuditLogWrites()).toHaveLength(0);
 
       const deleteEmptyDb = makeMockDb({ deleteAllChanges: 0 });
       const deleteEmptyRes = await productsPost(
@@ -486,6 +570,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
       expect(deleteEmptyRes.status).toBe(200);
       expect(deleteEmptyDb.getSyncBumps()).toHaveLength(0);
+      expect(deleteEmptyDb.getAuditLogWrites()).toHaveLength(0);
 
       const deleteBlockedDb = makeMockDb({
         deleteAllFkCounts: { purchase_item_count: 2, return_item_count: 0 },
@@ -497,12 +582,13 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
       expect(deleteBlockedRes.status).toBe(409);
       expect(deleteBlockedDb.getSyncBumps()).toHaveLength(0);
+      expect(deleteBlockedDb.getAuditLogWrites()).toHaveLength(0);
     });
   });
 
-  describe('PUT & DELETE /api/products/:id', () => {
-    it('PUT bumps products once on success and skips on 404/409', async () => {
-      const okDb = makeMockDb();
+  describe('PUT, PATCH & DELETE /api/products/:id', () => {
+    it('PUT and PATCH emit 0 sync_versions bumps, 0 audit_logs writes, and return { product, sync_version } with ISO updated_at', async () => {
+      const okDb = makeMockDb({ initialProductsSyncVersion: 6 });
       const okRes = await productPut(
         makeContext(
           'https://example.com/api/products/prod-1',
@@ -513,8 +599,35 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
         )
       );
       expect(okRes.status).toBe(200);
-      expect(okDb.getSyncBumps()).toHaveLength(1);
-      expect(okDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      const okBody = (await okRes.json()) as {
+        product: { name: string; sell_price: number; category_name: string | null; updated_at: string };
+        sync_version: number;
+      };
+      expect(okBody.product.name).toBe('Kopi Tubruk Premium');
+      expect(okBody.product.sell_price).toBe(6000);
+      expect(okBody.product.category_name).toBe('Minuman');
+      expect(okBody.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(okBody.sync_version).toBe(6);
+
+      const patchRes = await productPatch(
+        makeContext(
+          'https://example.com/api/products/prod-1',
+          'PATCH',
+          okDb,
+          { sell_price: 6500 },
+          { id: 'prod-1' }
+        )
+      );
+      expect(patchRes.status).toBe(200);
+      const patchBody = (await patchRes.json()) as {
+        product: { sell_price: number; updated_at: string };
+        sync_version: number;
+      };
+      expect(patchBody.product.sell_price).toBe(6500);
+      expect(patchBody.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(patchBody.sync_version).toBe(6);
+      expect(okDb.getSyncBumps()).toHaveLength(0);
+      expect(okDb.getAuditLogWrites()).toHaveLength(0);
 
       const missingDb = makeMockDb({ productByIdRow: null });
       const missingRes = await productPut(
@@ -543,8 +656,8 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(conflictDb.getSyncBumps()).toHaveLength(0);
     });
 
-    it('DELETE bumps products once on soft & hard delete and skips on 404/409', async () => {
-      const softDb = makeMockDb();
+    it('DELETE emits 0 bumps on soft-delete (returns deactivated product) and bumps once on hard-delete, with 0 audit_logs writes', async () => {
+      const softDb = makeMockDb({ initialProductsSyncVersion: 6 });
       const softRes = await productDelete(
         makeContext(
           'https://example.com/api/products/prod-1?soft=true',
@@ -555,10 +668,24 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
         )
       );
       expect(softRes.status).toBe(200);
-      expect(softDb.getSyncBumps()).toHaveLength(1);
-      expect(softDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      const softBody = (await softRes.json()) as {
+        success: boolean;
+        id: string;
+        deactivated: boolean;
+        product: { id: string; is_active: boolean; category_name: string | null; updated_at: string };
+        sync_version: number;
+      };
+      expect(softBody.success).toBe(true);
+      expect(softBody.deactivated).toBe(true);
+      expect(softBody.product.id).toBe('prod-1');
+      expect(softBody.product.is_active).toBe(false);
+      expect(softBody.product.category_name).toBe('Minuman');
+      expect(softBody.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(softBody.sync_version).toBe(6);
+      expect(softDb.getSyncBumps()).toHaveLength(0);
+      expect(softDb.getAuditLogWrites()).toHaveLength(0);
 
-      const hardDb = makeMockDb();
+      const hardDb = makeMockDb({ initialProductsSyncVersion: 6 });
       const hardRes = await productDelete(
         makeContext(
           'https://example.com/api/products/prod-1',
@@ -569,8 +696,17 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
         )
       );
       expect(hardRes.status).toBe(200);
+      const hardBody = (await hardRes.json()) as {
+        success: boolean;
+        id: string;
+        deleted: boolean;
+        sync_version: number;
+      };
+      expect(hardBody.deleted).toBe(true);
+      expect(hardBody.sync_version).toBe(7);
       expect(hardDb.getSyncBumps()).toHaveLength(1);
       expect(hardDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(hardDb.getAuditLogWrites()).toHaveLength(0);
 
       const conflictDb = makeMockDb({
         productDeleteFkCounts: { purchase_count: 1, return_count: 0 },
@@ -603,7 +739,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
   });
 
   describe('POST / PUT / DELETE /api/products/categories', () => {
-    it('bumps products once on category single-create, bulk-import, update, and delete', async () => {
+    it('bumps products once on category single-create, bulk-import, update, and delete, with 0 audit_logs writes', async () => {
       const createDb = makeMockDb();
       const createRes = await categoriesPost(
         makeContext('https://example.com/api/products/categories', 'POST', createDb, {
@@ -613,6 +749,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(createRes.status).toBe(201);
       expect(createDb.getSyncBumps()).toHaveLength(1);
       expect(createDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(createDb.getAuditLogWrites()).toHaveLength(0);
 
       const bulkDb = makeMockDb({ existingCategories: [], categoryBatchChanges: 1 });
       const bulkRes = await categoriesPost(
@@ -623,6 +760,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(bulkRes.status).toBe(201);
       expect(bulkDb.getSyncBumps()).toHaveLength(1);
       expect(bulkDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(bulkDb.getAuditLogWrites()).toHaveLength(0);
 
       const bulkNoopDb = makeMockDb({
         existingCategories: [{ id: 'cat-1', name: 'Snack', description: null }],
@@ -634,6 +772,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
       expect(bulkNoopRes.status).toBe(201);
       expect(bulkNoopDb.getSyncBumps()).toHaveLength(0);
+      expect(bulkNoopDb.getAuditLogWrites()).toHaveLength(0);
 
       const putDb = makeMockDb();
       const putRes = await categoriesPut(
@@ -645,6 +784,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(putRes.status).toBe(200);
       expect(putDb.getSyncBumps()).toHaveLength(1);
       expect(putDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(putDb.getAuditLogWrites()).toHaveLength(0);
 
       const delDb = makeMockDb();
       const delRes = await categoriesDelete(
@@ -653,6 +793,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       expect(delRes.status).toBe(200);
       expect(delDb.getSyncBumps()).toHaveLength(1);
       expect(delDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(delDb.getAuditLogWrites()).toHaveLength(0);
 
       const delMissingDb = makeMockDb({ categoryByIdRow: null });
       const delMissingRes = await categoriesDelete(
@@ -664,11 +805,32 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
   });
 
   describe('POST /api/products/stock-movements', () => {
-    it('Case 1 (restock) bumps products exactly once across items', async () => {
+    it('Case 1 (restock) emits 0 sync_versions bumps, 0 audit_logs writes, and returns updated products + sync_version', async () => {
       const db = makeMockDb({
+        initialProductsSyncVersion: 8,
         productsList: [
-          { id: 'prod-1', sku: 'SKU-1', name: 'Kopi', unit: 'pcs', buy_price: 3000, sell_price: 5000, stock: 10 },
-          { id: 'prod-2', sku: 'SKU-2', name: 'Gula', unit: 'pcs', buy_price: 4000, sell_price: 6000, stock: 5 },
+          {
+            id: 'prod-1',
+            sku: 'SKU-1',
+            name: 'Kopi',
+            category_id: 'cat-1',
+            category_name: 'Minuman',
+            unit: 'pcs',
+            buy_price: 3000,
+            sell_price: 5000,
+            stock: 10,
+          },
+          {
+            id: 'prod-2',
+            sku: 'SKU-2',
+            name: 'Gula',
+            category_id: 'cat-2',
+            category_name: 'Sembako',
+            unit: 'pcs',
+            buy_price: 4000,
+            sell_price: 6000,
+            stock: 5,
+          },
         ],
       });
       const res = await stockMovementsPost(
@@ -682,12 +844,21 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
 
       expect(res.status).toBe(201);
-      expect(db.getSyncBumps()).toHaveLength(1);
-      expect(db.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      const body = (await res.json()) as {
+        products: Array<{ id: string; stock: number; category_name: string | null; updated_at: string }>;
+        sync_version: number;
+      };
+      expect(body.sync_version).toBe(8);
+      expect(body.products).toHaveLength(2);
+      expect(body.products.find((p) => p.id === 'prod-1')?.stock).toBe(20);
+      expect(body.products.find((p) => p.id === 'prod-2')?.stock).toBe(10);
+      expect(body.products[0]?.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
     });
 
-    it('Case 2 (adjustment) bumps products atomically in batch, and zero-delta opname emits 0 bumps', async () => {
-      const adjDb = makeMockDb();
+    it('Case 2 (adjustment & opname) emits 0 sync_versions bumps, 0 audit_logs writes, and returns updated product + sync_version', async () => {
+      const adjDb = makeMockDb({ initialProductsSyncVersion: 8 });
       const adjRes = await stockMovementsPost(
         makeContext('https://example.com/api/products/stock-movements', 'POST', adjDb, {
           movement_type: 'adjustment',
@@ -696,11 +867,21 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
         })
       );
       expect(adjRes.status).toBe(201);
+      const adjBody = (await adjRes.json()) as {
+        new_stock: number;
+        product: { id: string; stock: number; category_name: string | null; updated_at: string };
+        sync_version: number;
+      };
+      expect(adjBody.new_stock).toBe(14);
+      expect(adjBody.product.stock).toBe(14);
+      expect(adjBody.product.category_name).toBe('Minuman');
+      expect(adjBody.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(adjBody.sync_version).toBe(8);
       expect(adjDb.batchCalls).toHaveLength(1);
-      expect(adjDb.getSyncBumps()).toHaveLength(1);
-      expect(adjDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(adjDb.getSyncBumps()).toHaveLength(0);
+      expect(adjDb.getAuditLogWrites()).toHaveLength(0);
 
-      const zeroOpnameDb = makeMockDb();
+      const zeroOpnameDb = makeMockDb({ initialProductsSyncVersion: 8 });
       const zeroOpnameRes = await stockMovementsPost(
         makeContext('https://example.com/api/products/stock-movements', 'POST', zeroOpnameDb, {
           movement_type: 'opname',
@@ -709,7 +890,15 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
         })
       );
       expect(zeroOpnameRes.status).toBe(201);
+      const zeroBody = (await zeroOpnameRes.json()) as {
+        product: { id: string; stock: number; updated_at: string };
+        sync_version: number;
+      };
+      expect(zeroBody.product.stock).toBe(10);
+      expect(zeroBody.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
+      expect(zeroBody.sync_version).toBe(8);
       expect(zeroOpnameDb.getSyncBumps()).toHaveLength(0);
+      expect(zeroOpnameDb.getAuditLogWrites()).toHaveLength(0);
     });
   });
 
@@ -951,7 +1140,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
   });
 
   describe('POS routine exclusions: checkout & parked-notes NEVER bump sync_versions', () => {
-    it('POST /api/pos/checkout emits 0 sync_versions bumps', async () => {
+    it('POST /api/pos/checkout emits 0 sync_versions bumps, 0 audit_logs writes, and returns updated_products with ISO updated_at', async () => {
       const db = makeMockDb();
       const res = await posCheckoutPost(
         makeContext('https://example.com/api/pos/checkout', 'POST', db, {
@@ -966,10 +1155,18 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
 
       expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        updated_products: Array<{ id: string; stock: number; updated_at: string }>;
+      };
+      expect(body.updated_products).toHaveLength(1);
+      expect(body.updated_products[0]?.id).toBe('prod-1');
+      expect(body.updated_products[0]?.stock).toBe(8);
+      expect(body.updated_products[0]?.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
       expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
     });
 
-    it('GET, POST, and DELETE /api/pos/parked-notes emit 0 sync_versions bumps', async () => {
+    it('GET, POST, and DELETE /api/pos/parked-notes emit 0 sync_versions bumps and 0 audit_logs writes', async () => {
       const getDb = makeMockDb({
         expiredParkedNotes: [
           {
@@ -985,6 +1182,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       const getBody = (await getRes.json()) as { cleanedCount: number };
       expect(getBody.cleanedCount).toBe(1);
       expect(getDb.getSyncBumps()).toHaveLength(0);
+      expect(getDb.getAuditLogWrites()).toHaveLength(0);
 
       const postDb = makeMockDb();
       const postRes = await parkedNotesPost(
@@ -995,6 +1193,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       );
       expect(postRes.status).toBe(201);
       expect(postDb.getSyncBumps()).toHaveLength(0);
+      expect(postDb.getAuditLogWrites()).toHaveLength(0);
 
       const delDb = makeMockDb({
         parkedNoteRow: {
@@ -1024,6 +1223,7 @@ describe('Phase 113 products sync_versions mutation hooks & POS exclusions', () 
       const delBody = (await delRes.json()) as { restoredCount: number };
       expect(delBody.restoredCount).toBe(2);
       expect(delDb.getSyncBumps()).toHaveLength(0);
+      expect(delDb.getAuditLogWrites()).toHaveLength(0);
     });
   });
 });
