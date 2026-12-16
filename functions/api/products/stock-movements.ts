@@ -94,6 +94,32 @@ function isValidYmd(value: unknown): value is string {
   );
 }
 
+async function readPurchasesSyncVersion(db: D1Database): Promise<number | null> {
+  try {
+    const verRow = await db
+      .prepare('SELECT version FROM sync_versions WHERE table_name = ? LIMIT 1')
+      .bind('purchases')
+      .first<{ version: number }>();
+    const parsed = Number(verRow?.version);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function computeMaxUpdatedAt(
+  rows: ReadonlyArray<{ updated_at?: string | null }>
+): string | null {
+  let maxTs: string | null = null;
+  for (const row of rows) {
+    const ts = typeof row?.updated_at === 'string' ? row.updated_at.trim() : '';
+    if (ts && (!maxTs || ts > maxTs)) {
+      maxTs = ts;
+    }
+  }
+  return maxTs;
+}
+
 async function generateNextPurchaseInvoiceNumber(db: D1Database, dateYmd: string): Promise<string> {
   const [yyyy, mm] = dateYmd.split('-');
   const prefix = `PB${yyyy.slice(-2)}${mm}-`;
@@ -134,8 +160,20 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     (url.searchParams.get('sort') || 'desc').trim().toLowerCase() === 'asc' ? 'ASC' : 'DESC';
 
   if (mode === 'purchases') {
+    const updatedAfter = (url.searchParams.get('updated_after') || '').trim();
     const pWhere: string[] = [];
     const pBind: unknown[] = [];
+
+    if (updatedAfter) {
+      if (Number.isNaN(Date.parse(updatedAfter)) || /^\d+$/.test(updatedAfter)) {
+        return jsonResponse(
+          { error: 'Parameter updated_after harus berupa ISO timestamp yang valid.' },
+          400
+        );
+      }
+      pWhere.unshift('pu.updated_at > ?');
+      pBind.unshift(updatedAfter);
+    }
 
     if (startDate) {
       pWhere.push('pu.purchase_date >= ?');
@@ -151,41 +189,57 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     }
 
     const whereSql = pWhere.length > 0 ? `WHERE ${pWhere.join(' AND ')}` : '';
-    const purchasesRes = await env.DB.prepare(
-      `SELECT
-         pu.id, pu.invoice_number, pu.supplier_id, pu.supplier_name,
-         pu.purchase_date, pu.total_amount, pu.payment_status,
-         pu.notes, pu.created_by, pu.created_at, pu.updated_at
-       FROM purchases pu
-       ${whereSql}
-       ORDER BY pu.purchase_date DESC, pu.created_at DESC`
-    )
-      .bind(...pBind)
-      .all<PurchaseRow>();
+    const purchasesOrderBy = updatedAfter
+      ? 'pu.updated_at ASC, pu.id ASC'
+      : 'pu.purchase_date DESC, pu.created_at DESC';
+
+    const [purchasesRes, purchasesSyncVersion] = await Promise.all([
+      env.DB.prepare(
+        `SELECT
+           pu.id, pu.invoice_number, pu.supplier_id, pu.supplier_name,
+           pu.purchase_date, pu.total_amount, pu.payment_status,
+           pu.notes, pu.created_by, pu.created_at, pu.updated_at
+         FROM purchases pu
+         ${whereSql}
+         ORDER BY ${purchasesOrderBy}`
+      )
+        .bind(...pBind)
+        .all<PurchaseRow>(),
+      readPurchasesSyncVersion(env.DB),
+    ]);
 
     const purchasesList = purchasesRes.results ?? [];
     const itemsByPurchaseId = new Map<string, PurchaseItemRow[]>();
 
     if (purchasesList.length > 0) {
-      const itemsRes = await env.DB.prepare(
-        `SELECT
-           pi.id, pi.purchase_id, pi.product_id,
-           p.sku AS product_sku, p.name AS product_name, p.unit AS product_unit,
-           pi.qty, pi.buy_price, pi.subtotal, pi.created_at
-         FROM purchase_items pi
-         LEFT JOIN products p ON p.id = pi.product_id
-         ORDER BY pi.created_at ASC`
-      ).all<PurchaseItemRow>();
+      const purchaseIds = Array.from(new Set(purchasesList.map((p) => p.id)));
+      const CHUNK = 80;
+      for (let i = 0; i < purchaseIds.length; i += CHUNK) {
+        const slice = purchaseIds.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(', ');
+        const itemsRes = await env.DB.prepare(
+          `SELECT
+             pi.id, pi.purchase_id, pi.product_id,
+             p.sku AS product_sku, p.name AS product_name, p.unit AS product_unit,
+             pi.qty, pi.buy_price, pi.subtotal, pi.created_at
+           FROM purchase_items pi
+           LEFT JOIN products p ON p.id = pi.product_id
+           WHERE pi.purchase_id IN (${placeholders})
+           ORDER BY pi.created_at ASC`
+        )
+          .bind(...slice)
+          .all<PurchaseItemRow>();
 
-      for (const item of itemsRes.results ?? []) {
-        const arr = itemsByPurchaseId.get(item.purchase_id) || [];
-        arr.push({
-          ...item,
-          qty: Number(item.qty ?? 0),
-          buy_price: Number(item.buy_price ?? 0),
-          subtotal: Number(item.subtotal ?? 0),
-        });
-        itemsByPurchaseId.set(item.purchase_id, arr);
+        for (const item of itemsRes.results ?? []) {
+          const arr = itemsByPurchaseId.get(item.purchase_id) || [];
+          arr.push({
+            ...item,
+            qty: Number(item.qty ?? 0),
+            buy_price: Number(item.buy_price ?? 0),
+            subtotal: Number(item.subtotal ?? 0),
+          });
+          itemsByPurchaseId.set(item.purchase_id, arr);
+        }
       }
     }
 
@@ -195,7 +249,29 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       items: itemsByPurchaseId.get(p.id) || [],
     }));
 
-    return jsonResponse({ purchases, total: purchases.length }, 200);
+    if (updatedAfter) {
+      const serverMaxUpdatedAt = computeMaxUpdatedAt(purchases) ?? updatedAfter;
+      return jsonResponse(
+        {
+          items: purchases,
+          delta: true,
+          sync_version: purchasesSyncVersion,
+          server_max_updated_at: serverMaxUpdatedAt,
+        },
+        200
+      );
+    }
+
+    const serverMaxUpdatedAt = computeMaxUpdatedAt(purchases);
+    return jsonResponse(
+      {
+        purchases,
+        total: purchases.length,
+        sync_version: purchasesSyncVersion,
+        server_max_updated_at: serverMaxUpdatedAt,
+      },
+      200
+    );
   }
 
   const whereClauses: string[] = [];
@@ -459,6 +535,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const purchaseId = shouldCreatePurchase ? crypto.randomUUID() : null;
     const statements: D1PreparedStatement[] = [];
     const createdMovements: Array<Record<string, unknown>> = [];
+    const createdPurchaseItems: PurchaseItemRow[] = [];
 
     if (shouldCreatePurchase && purchaseId) {
       statements.push(
@@ -499,13 +576,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
 
       if (shouldCreatePurchase && purchaseId) {
+        const purchaseItemId = crypto.randomUUID();
         statements.push(
           env.DB.prepare(
             `INSERT INTO purchase_items (
                id, purchase_id, product_id, qty, buy_price, subtotal, created_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?)`
           ).bind(
-            crypto.randomUUID(),
+            purchaseItemId,
             purchaseId,
             line.product_id,
             line.qty,
@@ -514,6 +592,18 @@ export const onRequestPost: AppPagesFunction = async (context) => {
             nowIso
           )
         );
+        createdPurchaseItems.push({
+          id: purchaseItemId,
+          purchase_id: purchaseId,
+          product_id: line.product_id,
+          product_sku: prod.sku,
+          product_name: prod.name,
+          product_unit: prod.unit ?? null,
+          qty: line.qty,
+          buy_price: effectiveCost,
+          subtotal: lineSubtotal,
+          created_at: nowIso,
+        });
       }
 
       const movId = crypto.randomUUID();
@@ -632,9 +722,28 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       return updatedProducts;
     };
 
-    const [updatedProducts, syncVersion] = await Promise.all([
+    const createdPurchase =
+      shouldCreatePurchase && purchaseId
+        ? {
+            id: purchaseId,
+            invoice_number: invoiceNo,
+            supplier_id: supplierId,
+            supplier_name: supplierName,
+            purchase_date: txDate,
+            total_amount: totalCost,
+            payment_status: paymentStatus,
+            notes,
+            created_by: data.user.id,
+            created_at: nowIso,
+            updated_at: nowIso,
+            items: createdPurchaseItems,
+          }
+        : null;
+
+    const [updatedProducts, syncVersion, purchasesSyncVersion] = await Promise.all([
       fetchUpdatedProducts(),
       readProductsSyncVersion(env.DB),
+      readPurchasesSyncVersion(env.DB),
     ]);
 
     await writeAuditLog(env.DB, {
@@ -663,7 +772,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         cash_flow_id: cashFlowId,
         movements: createdMovements,
         products: updatedProducts,
+        updated_products: updatedProducts,
+        purchase: createdPurchase,
         sync_version: syncVersion,
+        purchases_sync_version: purchasesSyncVersion,
       },
       201
     );
