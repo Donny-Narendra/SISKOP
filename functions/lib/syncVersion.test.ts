@@ -52,7 +52,7 @@ describe('functions/lib/syncVersion', () => {
     vi.restoreAllMocks();
   });
 
-  it('exposes the 8 allowed sync tables (5 master + 3 engines) and validates them strictly', () => {
+  it('exposes the 9 allowed sync tables (5 master + 3 engines + purchases) and validates them strictly', () => {
     expect(ALLOWED_SYNC_TABLES).toEqual([
       'anggota',
       'deposit_types',
@@ -62,6 +62,7 @@ describe('functions/lib/syncVersion', () => {
       'active_loans',
       'member_deposits',
       'flexible_credits',
+      'purchases',
     ]);
 
     expect(isAllowedSyncTable('anggota')).toBe(true);
@@ -72,11 +73,13 @@ describe('functions/lib/syncVersion', () => {
     expect(isAllowedSyncTable('active_loans')).toBe(true);
     expect(isAllowedSyncTable('member_deposits')).toBe(true);
     expect(isAllowedSyncTable('flexible_credits')).toBe(true);
+    expect(isAllowedSyncTable('purchases')).toBe(true);
 
     expect(isAllowedSyncTable('savings_rate_tier')).toBe(false);
     expect(isAllowedSyncTable('users')).toBe(false);
     expect(isAllowedSyncTable('anggota ')).toBe(false);
     expect(isAllowedSyncTable('products ')).toBe(false);
+    expect(isAllowedSyncTable('purchases ')).toBe(false);
     expect(isAllowedSyncTable('')).toBe(false);
     expect(isAllowedSyncTable('toString')).toBe(false);
   });
@@ -91,6 +94,7 @@ describe('functions/lib/syncVersion', () => {
       'active_loans',
       'member_deposits',
       'flexible_credits',
+      'purchases',
     ];
     expect(parseSyncTablesParam(null)).toEqual({
       tables: allTables,

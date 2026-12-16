@@ -111,7 +111,7 @@ describe('functions/api/sync/versions onRequestGet', () => {
     expect(db.executedQueries).toHaveLength(0);
   });
 
-  it('returns all 8 whitelisted tables with Cache-Control: no-store by default', async () => {
+  it('returns all 9 whitelisted tables with Cache-Control: no-store by default', async () => {
     const db = makeMockDb([
       { table_name: 'anggota', version: 5, updated_at: '2026-12-12 01:00:00' },
       { table_name: 'deposit_types', version: 2, updated_at: '2026-12-12 01:05:00' },
@@ -121,6 +121,7 @@ describe('functions/api/sync/versions onRequestGet', () => {
       { table_name: 'active_loans', version: 1, updated_at: '2026-12-14 00:00:00' },
       { table_name: 'member_deposits', version: 1, updated_at: '2026-12-14 00:00:00' },
       { table_name: 'flexible_credits', version: 1, updated_at: '2026-12-14 00:00:00' },
+      { table_name: 'purchases', version: 1, updated_at: '2026-12-16 00:00:00' },
     ]);
 
     const res = await onRequestGet(
@@ -144,6 +145,7 @@ describe('functions/api/sync/versions onRequestGet', () => {
         active_loans: 1,
         member_deposits: 1,
         flexible_credits: 1,
+        purchases: 1,
       },
       updatedAt: {
         anggota: '2026-12-12 01:00:00',
@@ -154,6 +156,7 @@ describe('functions/api/sync/versions onRequestGet', () => {
         active_loans: '2026-12-14 00:00:00',
         member_deposits: '2026-12-14 00:00:00',
         flexible_credits: '2026-12-14 00:00:00',
+        purchases: '2026-12-16 00:00:00',
       },
     });
     expect(db.executedQueries).toHaveLength(1);
@@ -166,6 +169,7 @@ describe('functions/api/sync/versions onRequestGet', () => {
       'active_loans',
       'member_deposits',
       'flexible_credits',
+      'purchases',
     ]);
   });
 
