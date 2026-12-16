@@ -15,14 +15,12 @@ import {
   ensureFiscalSummariesFresh,
   extractTopupRelationsFromLoans,
   extractValidYmd,
-  filterRedundantLegacyRepayments,
   getMonthDateBounds,
   indexEngine1Loans,
   isOpeningCashFlowCategory,
   isPosCashSaleCategory,
   isValidYmd,
   type CashFlowItemLike,
-  type FiscalDepositTxQueryRow,
   type FiscalLoanQueryRow,
   type FiscalMemberDepositQueryRow,
   type FiscalMonthlySummaryRow,
@@ -108,11 +106,86 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const url = new URL(request.url);
+  const action = (url.searchParams.get('action') || '').trim().toLowerCase();
+  const db = env.DB;
+
+  // ── Mode Super-Ringan: Validasi Stempel Periode (≤13 rows_read) ──
+  if (action === 'stamps') {
+    const rawYearParam = url.searchParams.get('year');
+    const parsedYear =
+      rawYearParam !== null && rawYearParam.trim() !== ''
+        ? Number(rawYearParam)
+        : Number(getTodayJakartaIso().slice(0, 4));
+    if (!Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
+      return jsonResponse({ error: 'Format year (2000..2100) tidak valid.' }, 400);
+    }
+
+    const [monthsRes, closingRow] = await Promise.all([
+      db
+        .prepare(
+          `SELECT fiscal_year, period_month, needs_recalc, updated_at
+           FROM fiscal_monthly_summaries
+           WHERE fiscal_year = ?
+           ORDER BY period_month ASC`
+        )
+        .bind(parsedYear)
+        .all<{
+          fiscal_year: number;
+          period_month: number;
+          needs_recalc: number;
+          updated_at: string;
+        }>(),
+      db
+        .prepare(
+          `SELECT fiscal_year, status, closing_date, executed_at
+           FROM fiscal_year_closings
+           WHERE fiscal_year = ?
+           LIMIT 1`
+        )
+        .bind(parsedYear)
+        .first<{
+          fiscal_year: number;
+          status: string;
+          closing_date: string;
+          executed_at?: string | null;
+        }>(),
+    ]);
+
+    const months = (monthsRes.results ?? []).map((row) => ({
+      fiscal_year: Number(row.fiscal_year),
+      period_month: Number(row.period_month),
+      needs_recalc: Number(row.needs_recalc) !== 0 ? 1 : 0,
+      updated_at: String(row.updated_at ?? ''),
+    }));
+
+    const yearClosing = closingRow
+      ? {
+          fiscal_year: Number(closingRow.fiscal_year),
+          status: String(closingRow.status ?? 'CLOSED'),
+          closing_date: String(closingRow.closing_date ?? ''),
+          executed_at: closingRow.executed_at ?? null,
+          updated_at: String(closingRow.executed_at ?? closingRow.closing_date ?? ''),
+        }
+      : null;
+
+    return jsonResponse(
+      {
+        year: parsedYear,
+        months,
+        yearClosing,
+      },
+      200
+    );
+  }
+
   const today = getTodayJakartaIso();
   const mode = (url.searchParams.get('mode') || '').trim().toLowerCase();
   const rawYear = url.searchParams.get('year');
   const rawMonth = url.searchParams.get('month');
   const unit = (url.searchParams.get('unit') || 'all').trim() || 'all';
+  const skipInventory =
+    url.searchParams.get('skip_inventory') === '1' ||
+    url.searchParams.get('skip_inventory') === 'true';
 
   let rawStart: string;
   let rawEnd: string;
@@ -159,7 +232,6 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
   const startDate = rawStart;
   const endDate = rawEnd;
-  const db = env.DB;
 
   const monthStartMatch = /^(\d{4})-(\d{2})-01$/.exec(startDate);
   const sy = monthStartMatch ? Number(monthStartMatch[1]) : null;
@@ -220,12 +292,16 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     crossYearPrevSummary = refreshedPrev.summariesByMonth.get(prevMonth) ?? crossYearPrevSummary;
   }
 
-  // 2. Pastikan ringkasan bulanan fiskal segar (0 scan transaksi bila bersih)
-  const { summariesByMonth, recalculatedFromMonth } = await ensureFiscalSummariesFresh(
-    db,
-    fiscalYear,
-    targetEndMonth
+  // 2. Pastikan ringkasan bulanan fiskal segar (0 scan transaksi bila bersih; sharedDatasets menghilangkan double-read)
+  const { summariesByMonth, recalculatedFromMonth, sharedDatasets } =
+    await ensureFiscalSummariesFresh(db, fiscalYear, targetEndMonth);
+
+  const canReuseSharedRange = Boolean(
+    sharedDatasets &&
+      sharedDatasets.rangeStart <= startDate &&
+      sharedDatasets.rangeEnd >= endDate
   );
+  const canReuseSharedAll = Boolean(sharedDatasets);
 
   const prevSummaryRow: FiscalMonthlySummaryRow | null =
     prevYear !== null && prevMonth !== null
@@ -250,6 +326,39 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const skipPrePeriodScan = Boolean(hasPriorArchive || prevSummaryRow || month1Summary);
 
   const endYearNum = fiscalYear;
+  const opnameStartIso = `${startDate}T00:00:00.000Z`;
+  const opnameEndIso = `${endDate}T23:59:59.999Z`;
+
+  // Pre-filter sharedDatasets in memory if Scenario B already fetched them
+  const sharedPeriodCf =
+    canReuseSharedRange && sharedDatasets
+      ? sharedDatasets.rangeCfRows.filter((r) => {
+          const eff = extractValidYmd(r.eff_date) || extractValidYmd(r.created_at);
+          return Boolean(eff && eff >= startDate && eff <= endDate);
+        })
+      : null;
+  const sharedPeriodSales =
+    canReuseSharedRange && sharedDatasets
+      ? sharedDatasets.rangeSalesRows.filter((s) => {
+          const eff = extractValidYmd(s.eff_date) || extractValidYmd(s.created_at);
+          return Boolean(eff && eff >= startDate && eff <= endDate);
+        })
+      : null;
+  const sharedPeriodSaleIdSet = sharedPeriodSales
+    ? new Set(sharedPeriodSales.map((s) => s.id))
+    : null;
+  const sharedPeriodSaleItems =
+    sharedPeriodSaleIdSet && sharedDatasets
+      ? sharedDatasets.rangeSaleItemsRows.filter((si) => sharedPeriodSaleIdSet.has(si.sale_id))
+      : null;
+  const sharedPeriodOpname =
+    canReuseSharedRange && sharedDatasets
+      ? sharedDatasets.rangeOpnameRows.filter((adj) => {
+          const d = extractValidYmd(adj.created_at);
+          return Boolean(d && d >= startDate && d <= endDate);
+        })
+      : null;
+
   const [
     priorCfRes,
     priorSalesRes,
@@ -257,227 +366,201 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     periodSalesRes,
     allLoansRes,
     periodSaleItemsRes,
-    allRepaymentsRes,
     opnameAdjRes,
-    allDepositTxRes,
     allMemberDepositsRes,
     allActiveProductsRes,
-    storeCreditSalesRes,
-    storeCreditPayRes,
     unpaidSupplierRow,
-    failedDebitTxRes,
-    failedDebitsRes,
     flexibleCreditsRes,
     closedFiscalRow,
     allClosedYearClosingsRes,
     titipanShuPayoutsRes,
   ] = await Promise.all([
     skipPrePeriodScan
-      ? Promise.resolve({ results: [] as Array<{ id: string; direction: string; amount: number; category: string; reference_id: string | null; description: string | null; created_at: string }> })
+      ? Promise.resolve({
+          results: [] as Array<{
+            id: string;
+            direction: string;
+            amount: number;
+            category: string;
+            reference_id: string | null;
+            description: string | null;
+            created_at: string;
+          }>,
+        })
       : db
           .prepare(
             `SELECT id, direction, amount, category, reference_id, description, created_at
              FROM cash_flow
-             WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) < ?`
+             WHERE transaction_date < ?`
           )
           .bind(startDate)
-          .all<{ id: string; direction: string; amount: number; category: string; reference_id: string | null; description: string | null; created_at: string }>(),
+          .all<{
+            id: string;
+            direction: string;
+            amount: number;
+            category: string;
+            reference_id: string | null;
+            description: string | null;
+            created_at: string;
+          }>(),
     skipPrePeriodScan
       ? Promise.resolve({ results: [] as Array<{ id: string; paid_cash: number }> })
       : db
           .prepare(
             `SELECT id, paid_cash
              FROM sales
-             WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
+             WHERE sale_status = 'completed'
                AND paid_cash > 0
-               AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) < ?`
+               AND transaction_date < ?`
           )
           .bind(startDate)
           .all<{ id: string; paid_cash: number }>(),
-    db
-      .prepare(
-        `SELECT
-           id, direction, amount, category, reference_id, description,
-           COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) AS eff_date,
-           created_at
-         FROM cash_flow
-         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) BETWEEN ? AND ?
-         ORDER BY eff_date ASC, created_at ASC, id ASC`
-      )
-      .bind(startDate, endDate)
-      .all<{
-        id: string;
-        direction: string;
-        amount: number;
-        category: string;
-        reference_id: string | null;
-        description: string | null;
-        eff_date: string;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
-        `SELECT
-           s.id, s.sale_number, s.member_id, s.subtotal, s.discount, s.total_amount,
-           s.paid_cash, s.paid_deposit, s.paid_credit, s.payment_scheme,
-           COALESCE(NULLIF(s.transaction_date, ''), substr(s.created_at, 1, 10)) AS eff_date,
-           s.created_at,
-           a.nrp AS member_nrp,
-           a.nama AS member_nama
-         FROM sales s
-         LEFT JOIN anggota a ON a.id = s.member_id
-         WHERE LOWER(COALESCE(s.sale_status, 'completed')) = 'completed'
-           AND COALESCE(NULLIF(s.transaction_date, ''), substr(s.created_at, 1, 10)) BETWEEN ? AND ?
-         ORDER BY eff_date ASC, s.created_at ASC, s.id ASC`
-      )
-      .bind(startDate, endDate)
-      .all<{
-        id: string;
-        sale_number: string;
-        member_id: string | null;
-        subtotal: number;
-        discount: number;
-        total_amount: number;
-        paid_cash: number;
-        paid_deposit: number;
-        paid_credit: number;
-        payment_scheme: string;
-        eff_date: string;
-        created_at: string;
-        member_nrp: string | null;
-        member_nama: string | null;
-      }>(),
-    db
-      .prepare(
-        `SELECT l.id, l.loan_number, l.member_id, l.refinanced_loan_id, l.topup_settlement_amount,
-                l.amount, l.principal_amount, l.cost_price, l.markup_amount, l.sisa_pinjaman, l.status,
-                l.transaction_date, l.disbursed_at, l.start_date, l.approved_at, l.created_at, l.notes,
-                l.item_description, l.remaining_principal, l.paid_principal, l.closed_at, l.closed_reason,
-                l.payment_history_json, l.monthly_summary_json, l.yearly_summary_json,
-                a.nrp AS member_nrp, a.nama AS member_nama
-         FROM loans l
-         LEFT JOIN anggota a ON a.id = l.member_id`
-      )
-      .all<FiscalLoanQueryRow>(),
-    db
-      .prepare(
-        `SELECT
-           si.sale_id,
-           si.product_id,
-           si.product_name,
-           si.qty,
-           si.price,
-           si.buy_price AS item_buy_price,
-           p.name AS product_master_name,
-           p.buy_price AS master_buy_price,
-           COALESCE(pc.name, 'Lainnya') AS category_name
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         LEFT JOIN products p ON p.id = si.product_id
-         LEFT JOIN product_categories pc ON pc.id = p.category_id
-         WHERE LOWER(COALESCE(s.sale_status, 'completed')) = 'completed'
-           AND COALESCE(NULLIF(s.transaction_date, ''), substr(s.created_at, 1, 10)) BETWEEN ? AND ?`
-      )
-      .bind(startDate, endDate)
-      .all<{
-        sale_id: string;
-        product_id: string | null;
-        product_name: string;
-        qty: number;
-        price: number;
-        item_buy_price: number;
-        product_master_name: string | null;
-        master_buy_price: number | null;
-        category_name: string;
-      }>(),
-    db
-      .prepare(
-        `SELECT
-           lr.id, lr.loan_id, lr.schedule_id, lr.amount_paid, lr.principal_portion,
-           lr.margin_portion, lr.period_year, lr.period_month, lr.transaction_date,
-           lr.payment_date, lr.payment_method, lr.receipt_number, lr.notes, lr.created_at,
-           ls.period_number AS sched_period_number,
-           ls.target_amount AS sched_target_amount,
-           ls.principal_portion AS sched_principal_portion,
-           ls.margin_portion AS sched_margin_portion,
-           ls.paid_amount AS sched_paid_amount,
-           ls.status AS sched_status,
-           l.loan_number, l.member_id, l.amount AS loan_amount,
-           l.principal_amount AS loan_principal_amount,
-           l.cost_price AS loan_cost_price,
-           l.markup_amount AS loan_markup_amount,
-           l.item_description AS loan_item_description,
-           l.status AS loan_status,
-           a.nrp AS member_nrp,
-           a.nama AS member_nama
-         FROM loan_repayments lr
-         LEFT JOIN loan_schedules ls ON ls.id = lr.schedule_id
-         LEFT JOIN loans l ON l.id = lr.loan_id
-         LEFT JOIN anggota a ON a.id = l.member_id`
-      )
-      .all<FiscalRepaymentQueryRow>(),
-    db
-      .prepare(
-        `SELECT
-           soa.id, soa.product_id, soa.reference_no, soa.qty_in, soa.qty_out,
-           soa.unit_cost, soa.total_value, soa.notes, soa.created_at,
-           p.name AS product_name
-         FROM stock_opname_adjustments soa
-         LEFT JOIN products p ON p.id = soa.product_id
-         WHERE substr(soa.created_at, 1, 10) BETWEEN ? AND ?`
-      )
-      .bind(startDate, endDate)
-      .all<{
-        id: string;
-        product_id: string;
-        reference_no: string;
-        qty_in: number;
-        qty_out: number;
-        unit_cost: number;
-        total_value: number;
-        notes: string | null;
-        created_at: string;
-        product_name: string | null;
-      }>(),
-    db
-      .prepare(
-        `SELECT member_deposit_id, transaction_type, amount, for_year, for_month, transaction_date, created_at
-         FROM deposit_transactions`
-      )
-      .all<FiscalDepositTxQueryRow>(),
-    db
-      .prepare(
-        `SELECT id, deposit_type_code, status, balance, monthly_summary_json, yearly_summary_json, created_at
-         FROM member_deposits`
-      )
-      .all<FiscalMemberDepositQueryRow>(),
-    db
-      .prepare('SELECT id, stock, buy_price, is_active FROM products WHERE is_active = 1 AND stock > 0')
-      .all<{ id: string; stock: number; buy_price: number; is_active: number }>(),
-    db
-      .prepare(
-        `SELECT id, member_id, paid_credit
-         FROM sales
-         WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
-           AND paid_credit > 0
-           AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .all<{ id: string; member_id: string | null; paid_credit: number }>(),
-    db
-      .prepare(
-        `SELECT scp.sale_id, scp.member_id, scp.amount, s.member_id AS sale_member_id
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id
-         WHERE COALESCE(NULLIF(scp.transaction_date, ''), NULLIF(scp.payment_date, ''), substr(scp.created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .all<{
-        sale_id: string | null;
-        member_id: string | null;
-        amount: number;
-        sale_member_id: string | null;
-      }>(),
+    sharedPeriodCf !== null
+      ? Promise.resolve({ results: sharedPeriodCf })
+      : db
+          .prepare(
+            `SELECT
+               id, direction, amount, category, reference_id, description,
+               transaction_date AS eff_date,
+               created_at
+             FROM cash_flow
+             WHERE transaction_date >= ? AND transaction_date <= ?
+             ORDER BY transaction_date ASC, created_at ASC, id ASC`
+          )
+          .bind(startDate, endDate)
+          .all<{
+            id: string;
+            direction: string;
+            amount: number;
+            category: string;
+            reference_id: string | null;
+            description: string | null;
+            eff_date: string;
+            created_at: string;
+          }>(),
+    sharedPeriodSales !== null
+      ? Promise.resolve({ results: sharedPeriodSales })
+      : db
+          .prepare(
+            `SELECT
+               s.id, s.sale_number, s.member_id, s.subtotal, s.discount, s.total_amount,
+               s.paid_cash, s.paid_deposit, s.paid_credit, s.payment_scheme,
+               s.transaction_date AS eff_date,
+               s.created_at,
+               a.nrp AS member_nrp,
+               a.nama AS member_nama
+             FROM sales s
+             LEFT JOIN anggota a ON a.id = s.member_id
+             WHERE s.sale_status = 'completed'
+               AND s.transaction_date >= ? AND s.transaction_date <= ?
+             ORDER BY s.transaction_date ASC, s.created_at ASC, s.id ASC`
+          )
+          .bind(startDate, endDate)
+          .all<{
+            id: string;
+            sale_number: string | null;
+            member_id: string | null;
+            subtotal: number;
+            discount: number;
+            total_amount: number;
+            paid_cash: number;
+            paid_deposit: number;
+            paid_credit: number;
+            payment_scheme: string;
+            eff_date: string;
+            created_at: string;
+            member_nrp: string | null;
+            member_nama: string | null;
+          }>(),
+    canReuseSharedAll && sharedDatasets
+      ? Promise.resolve({ results: sharedDatasets.allLoans })
+      : db
+          .prepare(
+            `SELECT l.id, l.loan_number, l.member_id, l.refinanced_loan_id, l.topup_settlement_amount,
+                    l.amount, l.principal_amount, l.cost_price, l.markup_amount, l.sisa_pinjaman, l.status,
+                    l.transaction_date, l.disbursed_at, l.start_date, l.approved_at, l.created_at, l.notes,
+                    l.item_description, l.remaining_principal, l.paid_principal, l.closed_at, l.closed_reason,
+                    l.payment_history_json, l.monthly_summary_json, l.yearly_summary_json,
+                    a.nrp AS member_nrp, a.nama AS member_nama
+             FROM loans l
+             LEFT JOIN anggota a ON a.id = l.member_id`
+          )
+          .all<FiscalLoanQueryRow>(),
+    sharedPeriodSaleItems !== null
+      ? Promise.resolve({ results: sharedPeriodSaleItems })
+      : db
+          .prepare(
+            `SELECT
+               si.sale_id,
+               si.product_id,
+               si.product_name,
+               si.qty,
+               si.price,
+               si.buy_price AS item_buy_price,
+               p.name AS product_master_name,
+               p.buy_price AS master_buy_price,
+               COALESCE(pc.name, 'Lainnya') AS category_name
+             FROM sales s
+             JOIN sale_items si ON si.sale_id = s.id
+             LEFT JOIN products p ON p.id = si.product_id
+             LEFT JOIN product_categories pc ON pc.id = p.category_id
+             WHERE s.sale_status = 'completed'
+               AND s.transaction_date >= ? AND s.transaction_date <= ?`
+          )
+          .bind(startDate, endDate)
+          .all<{
+            sale_id: string;
+            product_id: string | null;
+            product_name: string;
+            qty: number;
+            price: number;
+            item_buy_price: number;
+            product_master_name: string | null;
+            master_buy_price: number | null;
+            category_name: string;
+          }>(),
+    sharedPeriodOpname !== null
+      ? Promise.resolve({ results: sharedPeriodOpname })
+      : db
+          .prepare(
+            `SELECT
+               soa.id, soa.product_id, soa.reference_no, soa.qty_in, soa.qty_out,
+               soa.unit_cost, soa.total_value, soa.notes, soa.created_at,
+               p.name AS product_name
+             FROM stock_opname_adjustments soa
+             LEFT JOIN products p ON p.id = soa.product_id
+             WHERE soa.created_at >= ? AND soa.created_at <= ?`
+          )
+          .bind(opnameStartIso, opnameEndIso)
+          .all<{
+            id: string;
+            product_id: string;
+            reference_no: string;
+            qty_in: number;
+            qty_out: number;
+            unit_cost: number;
+            total_value: number;
+            notes: string | null;
+            created_at: string;
+            product_name: string | null;
+          }>(),
+    currentMonthSummary
+      ? Promise.resolve({ results: [] as FiscalMemberDepositQueryRow[] })
+      : canReuseSharedAll && sharedDatasets
+        ? Promise.resolve({ results: sharedDatasets.allMemberDeposits })
+        : db
+            .prepare(
+              `SELECT id, deposit_type_code, status, balance, monthly_summary_json, yearly_summary_json, created_at
+               FROM member_deposits`
+            )
+            .all<FiscalMemberDepositQueryRow>(),
+    skipInventory
+      ? Promise.resolve({
+          results: [] as Array<{ id: string; stock: number; buy_price: number; is_active: number }>,
+        })
+      : db
+          .prepare('SELECT id, stock, buy_price, is_active FROM products WHERE is_active = 1 AND stock > 0')
+          .all<{ id: string; stock: number; buy_price: number; is_active: number }>(),
     currentMonthSummary
       ? Promise.resolve({ unpaid_debt: currentMonthSummary.closing_supplier_debt })
       : db
@@ -489,60 +572,48 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
           )
           .bind(endDate)
           .first<{ unpaid_debt: number }>(),
-    db
-      .prepare(
-        `SELECT failed_debit_id, tx_type, amount
-         FROM failed_debit_transactions
-         WHERE COALESCE(NULLIF(transaction_date, ''), NULLIF(tx_date, ''), substr(created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .all<{ failed_debit_id: string; tx_type: string; amount: number }>(),
-    db
-      .prepare(
-        `SELECT id, member_id, total_principal, total_paid, remaining_balance
-         FROM failed_debits
-         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .all<{
-        id: string;
-        member_id: string | null;
-        total_principal: number;
-        total_paid: number;
-        remaining_balance: number;
-      }>(),
-    db
-      .prepare(
-        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
-                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
-         FROM flexible_credits`
-      )
-      .all<FlexibleCreditSummaryQueryRow>(),
+    canReuseSharedAll && sharedDatasets
+      ? Promise.resolve({ results: sharedDatasets.allFlexibleCredits })
+      : db
+          .prepare(
+            `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                    remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+             FROM flexible_credits`
+          )
+          .all<FlexibleCreditSummaryQueryRow>(),
     db
       .prepare(
         `SELECT * FROM fiscal_year_closings WHERE fiscal_year = ? AND status = 'CLOSED' LIMIT 1`
       )
       .bind(endYearNum)
       .first<Record<string, unknown>>(),
-    db
-      .prepare(
-        `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
-         FROM fiscal_year_closings
-         WHERE UPPER(COALESCE(status, 'CLOSED')) = 'CLOSED'`
-      )
-      .all<FiscalYearClosingShuQueryRow>(),
-    db
-      .prepare(
-        `SELECT id, direction, amount, category,
-                COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) AS eff_date,
-                created_at
-         FROM cash_flow
-         WHERE LOWER(COALESCE(direction, '')) = 'out'
-           AND UPPER(REPLACE(REPLACE(TRIM(COALESCE(category, '')), ' ', '_'), '-', '_')) = 'PEMBAYARAN_TITIPAN_SHU'
-           AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
-      )
-      .bind(endDate)
-      .all<TitipanShuCashFlowQueryRow>(),
+    currentMonthSummary
+      ? Promise.resolve({ results: [] as FiscalYearClosingShuQueryRow[] })
+      : canReuseSharedAll && sharedDatasets
+        ? Promise.resolve({ results: sharedDatasets.closedYearClosings })
+        : db
+            .prepare(
+              `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
+               FROM fiscal_year_closings
+               WHERE UPPER(COALESCE(status, 'CLOSED')) = 'CLOSED'`
+            )
+            .all<FiscalYearClosingShuQueryRow>(),
+    currentMonthSummary
+      ? Promise.resolve({ results: [] as TitipanShuCashFlowQueryRow[] })
+      : canReuseSharedAll && sharedDatasets
+        ? Promise.resolve({ results: sharedDatasets.titipanShuCashFlows })
+        : db
+            .prepare(
+              `SELECT id, direction, amount, category,
+                      transaction_date AS eff_date,
+                      created_at
+               FROM cash_flow
+               WHERE direction = 'out'
+                 AND category = 'PEMBAYARAN_TITIPAN_SHU'
+                 AND transaction_date <= ?`
+            )
+            .bind(endDate)
+            .all<TitipanShuCashFlowQueryRow>(),
   ]);
 
   // ── A. Arus Kas (Opening Balance + Period Rows + Top-Up Consolidation) ──
@@ -800,22 +871,9 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     });
   }
 
-  // Realisasi margin pembiayaan barang (100% Engine 1 JSON + fallback pra-cutover loan_repayments)
-  const repaymentsByLoan = new Map<string, FiscalRepaymentQueryRow[]>();
-  for (const r of allRepaymentsRes.results ?? []) {
-    if (!r.loan_id) continue;
-    const bucket = repaymentsByLoan.get(r.loan_id) ?? [];
-    bucket.push(r);
-    repaymentsByLoan.set(r.loan_id, bucket);
-  }
-
+  // Realisasi margin pembiayaan barang (100% Engine 1 JSON — 0 legacy loan_repayments scan)
   const cleanedRepaymentsByLoan = new Map<string, FiscalRepaymentQueryRow[]>();
   const cleanedAllRepayments: FiscalRepaymentQueryRow[] = [];
-  for (const [loanId, bucket] of repaymentsByLoan.entries()) {
-    const cleaned = filterRedundantLegacyRepayments(bucket);
-    cleanedRepaymentsByLoan.set(loanId, cleaned);
-    cleanedAllRepayments.push(...cleaned);
-  }
 
   const loanMarginResult = collectLoanMarginRealizationsForRange({
     loans: allLoans,
@@ -1033,27 +1091,35 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     activeLoanCount,
   };
 
-  // C2. Member savings liability as-of endDate (100% Engine 2 monthly_summary_json + fallback pra-cutover)
+  // C2. Member savings liability as-of endDate (100% Engine 2 monthly_summary_json atau currentMonthSummary)
   const endYear = Number(endDate.slice(0, 4));
   const endMonth = Number(endDate.slice(5, 7));
-  const memberSavingsSummary = computeMemberSavingsAsOf({
-    memberDeposits: allMemberDepositsRes.results ?? [],
-    depositTransactions: allDepositTxRes.results ?? [],
-    targetYear: endYear,
-    targetMonth: endMonth,
-    endDate,
-  });
+  const memberSavingsSummary = currentMonthSummary
+    ? {
+        totalMemberSavings: currentMonthSummary.closing_member_savings,
+        totalDepositsIn: currentMonthSummary.closing_member_savings,
+        totalWithdrawalsOut: 0,
+      }
+    : computeMemberSavingsAsOf({
+        memberDeposits: allMemberDepositsRes.results ?? [],
+        depositTransactions: [],
+        targetYear: endYear,
+        targetMonth: endMonth,
+        endDate,
+      });
 
-  // C3. Inventory asset summary
+  // C3. Inventory asset summary (lewati jika ?skip_inventory=1; frontend suntikkan dari IndexedDB 'products')
   let totalInventoryAssetValue = 0;
   let activeSkuCount = 0;
   let totalStockUnits = 0;
-  for (const p of allActiveProductsRes.results ?? []) {
-    const stock = Math.max(0, toIntRupiah(p.stock, 0));
-    if (stock <= 0) continue;
-    activeSkuCount += 1;
-    totalStockUnits += stock;
-    totalInventoryAssetValue += stock * Math.max(0, toIntRupiah(p.buy_price, 0));
+  if (!skipInventory) {
+    for (const p of allActiveProductsRes.results ?? []) {
+      const stock = Math.max(0, toIntRupiah(p.stock, 0));
+      if (stock <= 0) continue;
+      activeSkuCount += 1;
+      totalStockUnits += stock;
+      totalInventoryAssetValue += stock * Math.max(0, toIntRupiah(p.buy_price, 0));
+    }
   }
   const inventoryAssetSummary = {
     totalInventoryAssetValue,
@@ -1061,47 +1127,11 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     totalStockUnits,
   };
 
-  // C4. Store credit summary as-of endDate (Mesin 3 BON_TOKO + fallback arsip pra-cutover)
-  const legacyCreditByMember = new Map<string, number>();
-  const legacyPaidByMember = new Map<string, number>();
-  let totalCreditSales = flexBonSummary.totalAddedAsOf;
-  let totalRepaid = flexBonSummary.totalPaidAsOf;
-  let unlinkedRepaid = 0;
-
-  for (const sc of storeCreditSalesRes.results ?? []) {
-    if (sc.member_id && flexBonSummary.memberIds.has(sc.member_id)) continue;
-    if (flexBonSummary.refs.has(sc.id)) continue;
-    const amt = Math.max(0, toIntRupiah(sc.paid_credit, 0));
-    totalCreditSales += amt;
-    const key = sc.member_id || `sale:${sc.id}`;
-    legacyCreditByMember.set(key, (legacyCreditByMember.get(key) || 0) + amt);
-  }
-  for (const sp of storeCreditPayRes.results ?? []) {
-    const mKey = sp.member_id || sp.sale_member_id || '';
-    if (mKey && flexBonSummary.memberIds.has(mKey)) continue;
-    if (sp.sale_id && flexBonSummary.refs.has(sp.sale_id)) continue;
-    const amt = Math.max(0, toIntRupiah(sp.amount, 0));
-    totalRepaid += amt;
-    const key = sp.member_id || sp.sale_member_id || (sp.sale_id ? `sale:${sp.sale_id}` : '');
-    if (key) legacyPaidByMember.set(key, (legacyPaidByMember.get(key) || 0) + amt);
-    else unlinkedRepaid += amt;
-  }
-
-  let legacyOutstandingReceivable = 0;
-  const activeBonDebtorIds = new Set<string>(flexBonSummary.debtorMemberIds);
-  for (const [key, credit] of legacyCreditByMember.entries()) {
-    const rem = Math.max(0, credit - (legacyPaidByMember.get(key) || 0));
-    if (rem > 0) {
-      legacyOutstandingReceivable += rem;
-      activeBonDebtorIds.add(key);
-    }
-  }
-  if (legacyCreditByMember.size > 0) {
-    legacyOutstandingReceivable = Math.max(0, legacyOutstandingReceivable - unlinkedRepaid);
-  }
-  const totalOutstandingReceivable =
-    flexBonSummary.totalRemainingAsOf + legacyOutstandingReceivable;
-  const activeDebtorsCount = activeBonDebtorIds.size;
+  // C4. Store credit summary as-of endDate (100% Mesin 3 BON_TOKO — 0 legacy scan)
+  const totalCreditSales = flexBonSummary.totalAddedAsOf;
+  const totalRepaid = flexBonSummary.totalPaidAsOf;
+  const totalOutstandingReceivable = flexBonSummary.totalRemainingAsOf;
+  const activeDebtorsCount = flexBonSummary.debtorMemberIds.size;
   const storeCreditSummary = {
     totalOutstandingReceivable,
     activeDebtorsCount,
@@ -1114,14 +1144,13 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     ? currentMonthSummary.closing_supplier_debt
     : Math.max(0, toIntRupiah(unpaidSupplierRow?.unpaid_debt, 0));
 
-  const liveShuAccruedPayable = computeShuAccruedPayableAsOf({
-    closedYearClosings: allClosedYearClosingsRes.results ?? [],
-    titipanShuCashFlows: titipanShuPayoutsRes.results ?? [],
-    endDate,
-  });
   const shuAccruedPayable = currentMonthSummary
     ? Math.max(0, toIntRupiah(currentMonthSummary.closing_shu_accrued_payable, 0))
-    : liveShuAccruedPayable;
+    : computeShuAccruedPayableAsOf({
+        closedYearClosings: allClosedYearClosingsRes.results ?? [],
+        titipanShuCashFlows: titipanShuPayoutsRes.results ?? [],
+        endDate,
+      });
 
   if (currentMonthSummary) {
     loanReceivableSummary.totalLoanReceivable = currentMonthSummary.closing_loan_receivable;
@@ -1129,47 +1158,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     storeCreditSummary.totalOutstandingReceivable = currentMonthSummary.closing_bon_receivable;
   }
 
-  const fdMemberById = new Map<string, string>();
-  for (const fd of failedDebitsRes.results ?? []) {
-    if (fd.id && fd.member_id) {
-      fdMemberById.set(fd.id, fd.member_id);
-    }
-  }
-
-  const fdIdsWithTx = new Set<string>();
-  let fdDisbTotal = 0;
-  let fdPaidTotal = 0;
-  for (const tx of failedDebitTxRes.results ?? []) {
-    fdIdsWithTx.add(tx.failed_debit_id);
-    const txMemberId = fdMemberById.get(tx.failed_debit_id);
-    if (
-      flexTalanganSummary.legacyIds.has(tx.failed_debit_id) ||
-      (txMemberId && flexTalanganSummary.memberIds.has(txMemberId))
-    ) {
-      continue;
-    }
-    const amt = Math.max(0, toIntRupiah(tx.amount, 0));
-    const txType = String(tx.tx_type || '').toLowerCase();
-    if (txType === 'disbursement' || txType === 'topup') fdDisbTotal += amt;
-    else if (txType === 'payment') fdPaidTotal += amt;
-  }
-  let fdFallbackNet = 0;
-  for (const fd of failedDebitsRes.results ?? []) {
-    if (fdIdsWithTx.has(fd.id)) continue;
-    if (
-      flexTalanganSummary.legacyIds.has(fd.id) ||
-      (fd.member_id && flexTalanganSummary.memberIds.has(fd.member_id))
-    ) {
-      continue;
-    }
-    fdFallbackNet += Math.max(
-      0,
-      toIntRupiah(fd.total_principal, 0) - toIntRupiah(fd.total_paid, 0)
-    );
-  }
-  const legacyFailedDebitReceivable = Math.max(0, fdDisbTotal - fdPaidTotal + fdFallbackNet);
-  const totalFailedDebitReceivable =
-    flexTalanganSummary.totalRemainingAsOf + legacyFailedDebitReceivable;
+  const totalFailedDebitReceivable = flexTalanganSummary.totalRemainingAsOf;
 
   const flexibleCreditSummary = {
     bonTokoReceivable: flexBonSummary.totalRemainingAsOf,
@@ -1284,6 +1273,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       loanReceivableSummary,
       memberSavingsSummary,
       inventoryAssetSummary,
+      inventorySkipped: skipInventory,
       storeCreditSummary,
       flexibleCreditSummary,
       unpaidSupplierDebt,

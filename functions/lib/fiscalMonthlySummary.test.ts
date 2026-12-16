@@ -61,7 +61,11 @@ interface MockDataset {
     topup_settlement_amount: number | null;
     amount: number;
     principal_amount: number;
+    cost_price?: number | null;
+    markup_amount?: number | null;
     sisa_pinjaman: number | null;
+    remaining_principal?: number | null;
+    paid_principal?: number | null;
     status: string;
     transaction_date: string | null;
     disbursed_at: string | null;
@@ -69,6 +73,9 @@ interface MockDataset {
     approved_at: string | null;
     created_at: string;
     notes: string | null;
+    payment_history_json?: string | null;
+    monthly_summary_json?: string | null;
+    yearly_summary_json?: string | null;
   }>;
   loanRepayments: Array<{
     id: string;
@@ -113,6 +120,8 @@ interface MockDataset {
   memberDeposits: Array<{
     id: string;
     balance: number;
+    monthly_summary_json?: string | null;
+    yearly_summary_json?: string | null;
     created_at: string;
   }>;
   storeCreditPayments: Array<{
@@ -203,7 +212,10 @@ function createMockDb(
         .sort((a, b) => a.period_month - b.period_month);
     }
 
-    if (sql.includes('FROM cash_flow') && sql.includes('BETWEEN ? AND ?')) {
+    if (
+      sql.includes('FROM cash_flow') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('transaction_date >= ?') && sql.includes('transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.cashFlow
@@ -222,7 +234,16 @@ function createMockDb(
       });
     }
 
-    if (sql.includes('FROM sales s') && sql.includes('BETWEEN ? AND ?')) {
+    if (sql.includes('JOIN sale_items si') || sql.includes('FROM sale_items si')) {
+      const start = String(bindings[0]);
+      const end = String(bindings[1]);
+      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
+    }
+
+    if (
+      sql.includes('FROM sales s') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('s.transaction_date >= ?') && sql.includes('s.transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.sales
@@ -253,12 +274,6 @@ function createMockDb(
       });
     }
 
-    if (sql.includes('FROM sale_items si')) {
-      const start = String(bindings[0]);
-      const end = String(bindings[1]);
-      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
-    }
-
     if (sql.includes('FROM loans') && !sql.includes('loan_repayments')) {
       return data.loans;
     }
@@ -268,8 +283,8 @@ function createMockDb(
     }
 
     if (sql.includes('FROM stock_opname_adjustments')) {
-      const start = String(bindings[0]);
-      const end = String(bindings[1]);
+      const start = String(bindings[0]).slice(0, 10);
+      const end = String(bindings[1]).slice(0, 10);
       return data.opnameAdjustments.filter((adj) => {
         const d = adj.created_at.slice(0, 10);
         return d >= start && d <= end;
@@ -626,7 +641,11 @@ describe('functions/lib/fiscalMonthlySummary', () => {
             topup_settlement_amount: null,
             amount: 5_500_000,
             principal_amount: 5_500_000,
+            cost_price: 5_000_000,
+            markup_amount: 500_000,
             sisa_pinjaman: 4_400_000,
+            remaining_principal: 4_400_000,
+            paid_principal: 1_100_000,
             status: 'active',
             transaction_date: '2026-02-01',
             disbursed_at: '2026-02-01',
@@ -634,6 +653,22 @@ describe('functions/lib/fiscalMonthlySummary', () => {
             approved_at: '2026-02-01',
             created_at: '2026-02-01T00:00:00.000Z',
             notes: null,
+            payment_history_json: JSON.stringify([
+              {
+                ref: 'KW/1',
+                date: '2026-03-25',
+                period: '2026-03',
+                kind: 'REGULAR',
+                from_term: 1,
+                to_term: 1,
+                amount: 1_100_000,
+                method: 'potong_gaji',
+              },
+            ]),
+            monthly_summary_json: JSON.stringify({
+              '2026-03': { paid: 1_100_000, remaining: 4_400_000, terms_paid: 1 },
+            }),
+            yearly_summary_json: '{}',
           },
         ],
         loanRepayments: [
@@ -686,7 +721,28 @@ describe('functions/lib/fiscalMonthlySummary', () => {
           {
             id: 'md-1',
             balance: 3_000_000,
+            monthly_summary_json: JSON.stringify({
+              '2026-02': { in: 3_000_000, out: 0, end_bal: 3_000_000, paid: true },
+            }),
             created_at: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+        flexibleCredits: [
+          {
+            id: 'fc-bon-mem-1',
+            member_id: 'mem-1',
+            credit_type: 'BON_TOKO',
+            total_principal_accumulated: 800_000,
+            total_paid: 300_000,
+            remaining_balance: 500_000,
+            status: 'ACTIVE',
+            opened_date: '2026-02-15',
+            additions_json: JSON.stringify([
+              { date: '2026-02-15', period: '2026-02', amount: 800_000, due_date: '2026-03-15', ref: 'sale-m2' },
+            ]),
+            installments_json: JSON.stringify([
+              { installment_number: 1, date: '2026-03-15', period: '2026-03', amount: 300_000, balance_after: 500_000 },
+            ]),
           },
         ],
         storeCreditPayments: [

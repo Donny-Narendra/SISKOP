@@ -304,7 +304,10 @@ function createMockDb(seed?: Partial<Phase119MockDataset>) {
         .sort((a, b) => a.period_month - b.period_month);
     }
 
-    if (sql.includes('FROM cash_flow') && sql.includes('BETWEEN ? AND ?')) {
+    if (
+      sql.includes('FROM cash_flow') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('transaction_date >= ?') && sql.includes('transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.cashFlow
@@ -338,7 +341,16 @@ function createMockDb(seed?: Partial<Phase119MockDataset>) {
       });
     }
 
-    if (sql.includes('FROM sales s') && sql.includes('BETWEEN ? AND ?')) {
+    if (sql.includes('JOIN sale_items si') || sql.includes('FROM sale_items si')) {
+      const start = String(bindings[0]);
+      const end = String(bindings[1]);
+      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
+    }
+
+    if (
+      sql.includes('FROM sales s') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('s.transaction_date >= ?') && sql.includes('s.transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.sales
@@ -727,10 +739,23 @@ describe('Phase 119 3-Engine Reporting & shu_accrued_payable', () => {
           approved_at: '2026-01-15',
           created_at: '2026-01-15T00:00:00.000Z',
           notes: null,
-          remaining_principal: 0,
-          paid_principal: 0,
-          payment_history_json: '[]',
-          monthly_summary_json: '{}',
+          remaining_principal: 800_000,
+          paid_principal: 400_000,
+          payment_history_json: JSON.stringify([
+            {
+              ref: 'KW-B-1',
+              date: '2026-03-20',
+              period: '2026-03',
+              kind: 'REGULAR',
+              from_term: 1,
+              to_term: 1,
+              amount: 400_000,
+              method: 'POTONG_GAJI',
+            },
+          ]),
+          monthly_summary_json: JSON.stringify({
+            '2026-03': { paid: 400_000, remaining: 800_000, terms_paid: 1 },
+          }),
           yearly_summary_json: '{}',
         },
       ],

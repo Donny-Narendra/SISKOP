@@ -263,7 +263,10 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
         .sort((a, b) => a.period_month - b.period_month);
     }
 
-    if (sql.includes('FROM cash_flow') && sql.includes('BETWEEN ? AND ?')) {
+    if (
+      sql.includes('FROM cash_flow') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('transaction_date >= ?') && sql.includes('transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.cashFlow
@@ -274,6 +277,23 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
         .filter((r) => r.eff_date >= start && r.eff_date <= end);
     }
 
+    if (sql.includes('FROM cash_flow') && sql.includes('PEMBAYARAN_TITIPAN_SHU')) {
+      const end = String(bindings[0]);
+      return data.cashFlow
+        .filter((r) => {
+          const d = r.transaction_date || r.created_at.slice(0, 10);
+          return (
+            String(r.direction || '').toLowerCase() === 'out' &&
+            String(r.category || '').toUpperCase().trim() === 'PEMBAYARAN_TITIPAN_SHU' &&
+            d <= end
+          );
+        })
+        .map((r) => ({
+          ...r,
+          eff_date: r.transaction_date || r.created_at.slice(0, 10),
+        }));
+    }
+
     if (sql.includes('FROM cash_flow') && sql.includes('< ?')) {
       const cutoff = String(bindings[0]);
       return data.cashFlow.filter((r) => {
@@ -282,7 +302,16 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
       });
     }
 
-    if (sql.includes('FROM sales s') && sql.includes('BETWEEN ? AND ?')) {
+    if (sql.includes('JOIN sale_items si') || sql.includes('FROM sale_items si')) {
+      const start = String(bindings[0]);
+      const end = String(bindings[1]);
+      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
+    }
+
+    if (
+      sql.includes('FROM sales s') &&
+      (sql.includes('BETWEEN ? AND ?') || (sql.includes('s.transaction_date >= ?') && sql.includes('s.transaction_date <= ?')))
+    ) {
       const start = String(bindings[0]);
       const end = String(bindings[1]);
       return data.sales
@@ -315,12 +344,6 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
       });
     }
 
-    if (sql.includes('FROM sale_items si')) {
-      const start = String(bindings[0]);
-      const end = String(bindings[1]);
-      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
-    }
-
     if (sql.includes('FROM loans') && !sql.includes('loan_repayments')) {
       return data.loans;
     }
@@ -330,8 +353,8 @@ function createMockDb(seed?: Partial<MockFinancialDataset>) {
     }
 
     if (sql.includes('FROM stock_opname_adjustments')) {
-      const start = String(bindings[0]);
-      const end = String(bindings[1]);
+      const start = String(bindings[0]).slice(0, 10);
+      const end = String(bindings[1]).slice(0, 10);
       return data.opnameAdjustments.filter((adj) => {
         const d = adj.created_at.slice(0, 10);
         return d >= start && d <= end;
@@ -836,7 +859,7 @@ describe('functions/api/reports/financial', () => {
       queries.some(
         (q) =>
           q.sql.includes('FROM cash_flow') &&
-          q.sql.includes("COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) < ?")
+          q.sql.includes('transaction_date < ?')
       )
     ).toBe(true);
     expect(payload.openingBalance).toBe(4_000_000);
