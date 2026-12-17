@@ -31,6 +31,11 @@ import {
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { DataOriginScope } from '../../components/common/DataOriginScope';
+import type { DataOrigin } from '../../utils/dataOrigin';
+import {
+  buildYearEndArchiveStamp,
+  loadYearEndArchiveWithCache,
+} from '../../utils/closingArchiveCache';
 import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getAnggota } from '../../services/memberService';
@@ -281,6 +286,8 @@ export default function TutupBuku({
   const [savingAdj, setSavingAdj] = useState<boolean>(false);
   const [memberOptions, setMemberOptions] = useState<Array<{ id: string; nrp: string; nama: string }>>([]);
 
+  const [pageDataOrigin, setPageDataOrigin] = useState<DataOrigin>('D1_LIVE');
+
   const loadYearData = useCallback(async (targetYear: number) => {
     setLoading(true);
     setIsLoadingArchives(true);
@@ -288,19 +295,57 @@ export default function TutupBuku({
       const archivesPromise = getMonthlyClosingsByYear(targetYear);
       const profilePromise = getKoperasiProfile().catch(() => undefined);
       const adjustmentsPromise = getPriorYearAdjustments(targetYear).catch(() => []);
-      const [loadedSettings, history, loadedProfile] = await Promise.all([
+      const [loadedSettings, history, loadedProfile, loadedAdjustments] = await Promise.all([
         getOrInitYearEndSettings(targetYear),
         getFiscalYearClosingsHistory(),
         profilePromise,
+        adjustmentsPromise,
       ]);
 
-      const [preview, archives, loadedAdjustments, loadedLiquidity, loadedActiveBon] = await Promise.all([
-        computeYearEndPreview(targetYear, loadedSettings),
+      const closedRecord =
+        history.find((c) => c.fiscal_year === targetYear && c.status === 'CLOSED') ?? null;
+
+      let preview: YearEndClosingPreview;
+      let resolvedOrigin: DataOrigin = 'D1_LIVE';
+
+      if (closedRecord) {
+        // RAT-2: Tahun buku CLOSED -> gunakan stamp-validated IndexedDB archive cache (0 reads shu_member_distributions)
+        const expectedStamp = buildYearEndArchiveStamp({
+          closing: closedRecord as any,
+          adjustmentsCount: loadedAdjustments.length,
+          latestAdjustmentAt: loadedAdjustments[0]?.created_at ?? null,
+        });
+        const cachedRes = await loadYearEndArchiveWithCache<
+          YearEndClosingPreview,
+          PriorYearAdjustmentRecord
+        >({
+          fiscalYear: targetYear,
+          expectedStamp,
+          fetcher: async () => ({
+            preview: await computeYearEndPreview(targetYear, loadedSettings),
+            adjustments: loadedAdjustments,
+          }),
+        });
+        preview = cachedRes.preview;
+        resolvedOrigin = cachedRes.origin;
+      } else {
+        // RAT-1: Tahun berjalan -> 1x computeYearEndPreview (sudah menyertakan liquidity, 0 action=liquidity terpisah!)
+        preview = await computeYearEndPreview(targetYear, loadedSettings);
+        resolvedOrigin = 'D1_LIVE';
+      }
+
+      const [archives, loadedActiveBon] = await Promise.all([
         archivesPromise,
-        adjustmentsPromise,
-        getAnnualShuLiquidityBreakdown(targetYear).catch(() => null),
         getActiveStoreCreditByMember(`${targetYear}-12-31`).catch(() => ({})),
       ]);
+
+      const derivedLiquidity: AnnualShuLiquidityBreakdown = preview.liquidity ?? {
+        fiscalYear: targetYear,
+        unpaidStoreCreditBalance: preview.unpaidStoreCreditBalance ?? 0,
+        deferredStoreCreditMargin: preview.deferredStoreCreditMargin ?? 0,
+        activeStoreCreditCount: preview.activeStoreCreditCount ?? 0,
+        activeDebtorCount: preview.activeDebtorCount ?? 0,
+      };
 
       if (preview.isClosed && preview.closingRecord) {
         const rec = preview.closingRecord;
@@ -331,8 +376,9 @@ export default function TutupBuku({
       if (loadedProfile) {
         setKoperasiProfile(loadedProfile);
       }
+      setPageDataOrigin(resolvedOrigin);
       setRawPreview(preview);
-      setLiquidityBreakdown(loadedLiquidity);
+      setLiquidityBreakdown(derivedLiquidity);
       setActiveBonByMember(loadedActiveBon || {});
       setClosingsHistory(history);
       setMonthlyArchives(archives);
@@ -1179,7 +1225,7 @@ export default function TutupBuku({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin={pageDataOrigin}>
       <div className="space-y-6">
         {/* ── PAGE HEADER & YEAR PICKER ── */}
         <div className="flex flex-col gap-2 pb-4 border-b border-outline-variant/30">

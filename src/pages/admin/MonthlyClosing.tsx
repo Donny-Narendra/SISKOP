@@ -24,7 +24,13 @@ import {
   Wallet,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
+import type { DataOrigin } from '../../utils/dataOrigin';
+import {
+  loadMonthlyArchiveWithCache,
+  mergeLocalInventoryIntoMonthlySnapshot,
+} from '../../utils/closingArchiveCache';
+import { loadSyncedProductsCatalog } from '../../services/productService';
 import InfoTooltip from '../../components/ui/InfoTooltip';
 import { useFeedback } from '../../context/FeedbackContext';
 import { getKoperasiProfile } from '../../services/settingsService';
@@ -522,24 +528,141 @@ function MonthlyClosingContent({
     []
   );
 
+  const [pageDataOrigin, setPageDataOrigin] = useState<DataOrigin>('D1_LIVE');
+  const [inventoryFromLocalCache, setInventoryFromLocalCache] = useState<boolean>(false);
+
   const loadMonthData = useCallback(
-    async (targetYear: number, targetMonth: number) => {
+    async (targetYear: number, targetMonth: number, forceRefresh = false) => {
       setLoading(true);
       try {
-        const [calcSnapshot, closings, archivedSummaryRecs] = await Promise.all([
-          calculateMonthlySnapshot(targetYear, targetMonth),
-          getMonthlyClosingsByYear(targetYear),
-          getMonthlyMemberSummaries(targetYear, targetMonth).catch(() => []),
-        ]);
+        const closings = await getMonthlyClosingsByYear(targetYear);
         const rec = closings.find((c) => c.period_month === targetMonth) ?? null;
-        const mappedArchived =
-          rec && archivedSummaryRecs.length > 0
-            ? archivedSummaryRecs.map(toMonthlyMemberSummaryRow)
-            : calcSnapshot.memberSummaries ?? [];
 
-        setSnapshot(calcSnapshot);
+        if (rec && !forceRefresh) {
+          // TB-2: Bulan sudah disahkan -> gunakan stamp-validated IndexedDB archive cache (0 preview scan!)
+          const archiveRes = await loadMonthlyArchiveWithCache({
+            fiscalYear: targetYear,
+            periodMonth: targetMonth,
+            closingId: rec.id ?? null,
+            expectedUpdatedAt: rec.updated_at ?? null,
+            forceRefresh: false,
+            fetcher: () => getMonthlyMemberSummaries(targetYear, targetMonth).catch(() => []),
+          });
+
+          const mappedArchived = archiveRes.memberSummaries.map(toMonthlyMemberSummaryRow);
+          const totalAssets = Math.round(
+            Number(rec.closing_cash_balance || 0) +
+              Number(rec.total_loan_receivable || 0) +
+              Number(rec.total_store_credit_receivable || 0) +
+              Number(rec.total_failed_debit_receivable || 0) +
+              Number(rec.inventory_valuation || 0)
+          );
+          const totalLiabilities = Math.round(
+            Number(rec.total_savings_balance || 0) +
+              Number(rec.unpaid_supplier_debt || 0) +
+              Number(rec.shu_accrued_payable || 0)
+          );
+          const ytdNetShu = Math.round(Number(rec.ytd_net_shu || 0));
+          const initialCapitalAndReserves = totalAssets - totalLiabilities - ytdNetShu;
+          const totalEquity = initialCapitalAndReserves + ytdNetShu;
+
+          const monthlyRevenue = Math.round(Number(rec.monthly_revenue || 0));
+          const monthlyCogs = Math.round(Number(rec.monthly_cogs || 0));
+          const ytdRevenue = Math.round(Number(rec.ytd_revenue || 0));
+          const ytdCogs = Math.round(Number(rec.ytd_cogs || 0));
+          const savingsPokok = mappedArchived.reduce(
+            (sum, m) => sum + Math.round(Number(m.closingPokok || 0)),
+            0
+          );
+          const savingsWajib = mappedArchived.reduce(
+            (sum, m) => sum + Math.round(Number(m.closingWajib || 0)),
+            0
+          );
+          const savingsBelanja = mappedArchived.reduce(
+            (sum, m) => sum + Math.round(Number(m.closingBelanja || 0)),
+            0
+          );
+          const savingsLebaran = mappedArchived.reduce(
+            (sum, m) => sum + Math.round(Number(m.closingLebaran || 0)),
+            0
+          );
+          const activeLoanCount = mappedArchived.filter(
+            (m) => Math.round(Number(m.closingLoan || 0)) > 0
+          ).length;
+
+          const archivedSnapshot: MonthlyClosingSnapshot = {
+            fiscalYear: targetYear,
+            periodMonth: targetMonth,
+            cutoffDate: rec.cutoff_date,
+            openingCashBalance: Math.round(Number(rec.opening_cash_balance || 0)),
+            monthlyCashIn: Math.round(Number(rec.monthly_cash_in || 0)),
+            monthlyCashOut: Math.round(Number(rec.monthly_cash_out || 0)),
+            closingCashBalance: Math.round(Number(rec.closing_cash_balance || 0)),
+            totalSavingsBalance: Math.round(Number(rec.total_savings_balance || 0)),
+            savingsPokok,
+            savingsWajib,
+            savingsBelanja,
+            savingsLebaran,
+            totalLoanReceivable: Math.round(Number(rec.total_loan_receivable || 0)),
+            activeLoanCount,
+            totalStoreCreditReceivable: Math.round(Number(rec.total_store_credit_receivable || 0)),
+            totalFailedDebitReceivable: Math.round(Number(rec.total_failed_debit_receivable || 0)),
+            inventoryValuation: Math.round(Number(rec.inventory_valuation || 0)),
+            unpaidSupplierDebt: Math.round(Number(rec.unpaid_supplier_debt || 0)),
+            shuAccruedPayable: Math.round(Number(rec.shu_accrued_payable || 0)),
+            totalAssets,
+            totalLiabilities,
+            initialCapitalAndReserves,
+            totalEquity,
+            totalPassiva: totalLiabilities + totalEquity,
+            monthlyRevenue,
+            monthlyCogs,
+            monthlyGrossProfit: monthlyRevenue - monthlyCogs,
+            monthlyFinancingMargin: Math.round(Number(rec.monthly_financing_margin || 0)),
+            monthlyOpnameImpact: Math.round(Number(rec.monthly_opname_impact || 0)),
+            monthlyOpex: Math.round(Number(rec.monthly_opex || 0)),
+            monthlyNetShu: Math.round(Number(rec.monthly_net_shu || 0)),
+            ytdRevenue,
+            ytdCogs,
+            ytdGrossProfit: ytdRevenue - ytdCogs,
+            ytdFinancingMargin: Math.round(Number(rec.ytd_financing_margin || 0)),
+            ytdOpnameImpact: Math.round(Number(rec.ytd_opname_impact || 0)),
+            ytdOpex: Math.round(Number(rec.ytd_opex || 0)),
+            ytdNetShu,
+            memberSummaries: mappedArchived,
+          };
+
+          setSnapshot(archivedSnapshot);
+          setYearlyClosings(closings);
+          setArchivedMemberRows(mappedArchived);
+          setPageDataOrigin(archiveRes.origin);
+          setInventoryFromLocalCache(false);
+          setHasClientLoaded(true);
+          setSavingsPage(1);
+          setReceivablesPage(1);
+          syncFormFromRecord(rec, targetYear, targetMonth);
+          return;
+        }
+
+        // TB-3: Pratinjau bulan belum disahkan (atau Sinkronkan Ulang) -> ?skip_inventory=1 + shared products cache
+        const productsResult = await loadSyncedProductsCatalog({
+          forceDeltaCheck: forceRefresh,
+        }).catch(() => null);
+        const localProducts = Array.isArray(productsResult?.data) ? productsResult.data : null;
+        const skipInventory = Boolean(localProducts);
+
+        const rawSnapshot = await calculateMonthlySnapshot(targetYear, targetMonth, {
+          skipInventory,
+        });
+        const finalSnapshot = localProducts
+          ? mergeLocalInventoryIntoMonthlySnapshot(rawSnapshot, localProducts)
+          : rawSnapshot;
+
+        setSnapshot(finalSnapshot);
         setYearlyClosings(closings);
-        setArchivedMemberRows(mappedArchived);
+        setArchivedMemberRows(finalSnapshot.memberSummaries ?? []);
+        setPageDataOrigin('D1_LIVE');
+        setInventoryFromLocalCache(skipInventory);
         setHasClientLoaded(true);
         setSavingsPage(1);
         setReceivablesPage(1);
@@ -779,7 +902,7 @@ function MonthlyClosingContent({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
+      <DataOriginScope origin={pageDataOrigin}>
       <div className="space-y-6 pb-12">
         {/* Header & Period Selectors */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
@@ -1012,7 +1135,9 @@ function MonthlyClosingContent({
                     </span>
                   </div>
                   <p className="text-xl font-bold text-slate-900">
-                    {formatRp(snapshot.inventoryValuation)}
+                    <DataOriginValue origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : pageDataOrigin}>
+                      {formatRp(snapshot.inventoryValuation)}
+                    </DataOriginValue>
                   </p>
                   <div className="pt-2 border-t border-slate-100 text-xs text-slate-500">
                     Total nilai aset persediaan aktif dihitung dari{' '}
@@ -1123,7 +1248,9 @@ function MonthlyClosingContent({
                               </span>
                             </div>
                             <span className="font-semibold text-slate-900 whitespace-nowrap">
-                              {formatRp(balanceSheet.inventoryValuation)}
+                              <DataOriginValue origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : pageDataOrigin}>
+                                {formatRp(balanceSheet.inventoryValuation)}
+                              </DataOriginValue>
                             </span>
                           </div>
                         </div>
@@ -1137,7 +1264,9 @@ function MonthlyClosingContent({
                           data-testid="monthly-balance-total-assets"
                           className="text-lg sm:text-xl font-extrabold text-slate-900 tabular-nums"
                         >
-                          {formatRpSigned(balanceSheet.totalAssets)}
+                          <DataOriginValue origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : pageDataOrigin}>
+                            {formatRpSigned(balanceSheet.totalAssets)}
+                          </DataOriginValue>
                         </span>
                       </div>
                     </div>
@@ -1289,7 +1418,9 @@ function MonthlyClosingContent({
                           data-testid="monthly-balance-total-passiva"
                           className="text-lg sm:text-xl font-extrabold text-emerald-800 tabular-nums"
                         >
-                          {formatRpSigned(balanceSheet.totalPassiva)}
+                          <DataOriginValue origin={inventoryFromLocalCache ? 'VIRTUAL_COMPUTED' : pageDataOrigin}>
+                            {formatRpSigned(balanceSheet.totalPassiva)}
+                          </DataOriginValue>
                         </span>
                       </div>
                     </div>

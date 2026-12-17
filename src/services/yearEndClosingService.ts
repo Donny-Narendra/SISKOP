@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { invalidateYearEndArchiveCache } from '../utils/closingArchiveCache';
 import { invalidateMasterCache } from '../utils/masterSyncCache';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
@@ -170,6 +171,7 @@ export interface YearEndClosingPreview {
   deferredStoreCreditMargin?: number;
   activeStoreCreditCount?: number;
   activeDebtorCount?: number;
+  liquidity?: AnnualShuLiquidityBreakdown;
   realizedCashShu?: number;
   shuDistributionBasis?: ShuDistributionBasis;
   distributableShuBase?: number;
@@ -1030,7 +1032,9 @@ export async function executeYearEndClosing(
     }),
   });
 
-  const invalidations: Promise<void>[] = [];
+  const invalidations: Promise<void>[] = [
+    invalidateYearEndArchiveCache(fiscalYear),
+  ];
   if (
     (res.result.upgradedToResignedCount ?? 0) > 0 ||
     (res.result.settledSisaKliringCount ?? 0) > 0
@@ -1087,7 +1091,10 @@ export async function claimAccruedExMemberShu(
     }
   );
 
-  await invalidateMasterCache('anggota').catch(() => {});
+  await Promise.all([
+    invalidateMasterCache('anggota').catch(() => {}),
+    invalidateYearEndArchiveCache(payload.fiscalYear).catch(() => {}),
+  ]);
 
   return res.claim;
 }
@@ -1201,6 +1208,8 @@ export async function recordPriorYearAdjustment(
       reason: cleanReason,
     }),
   });
+
+  await invalidateYearEndArchiveCache(closedFiscalYear).catch(() => {});
 
   return {
     ...res.adjustment,

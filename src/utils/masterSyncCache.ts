@@ -2,6 +2,7 @@ import { SESSION_REPLACED_CODE, SESSION_REPLACED_EVENT } from '../lib/apiClient'
 import { markDataOrigin, setSourceOrigin } from './dataOrigin';
 import { clearAllRetailReportCache } from './retailReportCache';
 import { clearAllFinancialReportCache } from './financialReportCache';
+import { clearAllClosingArchiveCache } from './closingArchiveCache';
 
 export const MASTER_SYNC_DB_NAME = 'siskop_master_cache_v1';
 export const MASTER_SYNC_DB_VERSION = 1;
@@ -1196,4 +1197,5 @@ export async function clearAllMasterSyncCache(): Promise<void> {
 
   await clearAllRetailReportCache().catch(() => {});
   await clearAllFinancialReportCache().catch(() => {});
+  await clearAllClosingArchiveCache().catch(() => {});
 }
