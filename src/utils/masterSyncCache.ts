@@ -4,6 +4,7 @@ import { clearAllRetailReportCache } from './retailReportCache';
 import { clearAllFinancialReportCache } from './financialReportCache';
 import { clearAllClosingArchiveCache } from './closingArchiveCache';
 import { clearDashboardSummaryCache } from '../services/dashboardService';
+import { clearInventoryMutationCache } from '../services/inventoryMutationService';
 
 export const MASTER_SYNC_DB_NAME = 'siskop_master_cache_v1';
 export const MASTER_SYNC_DB_VERSION = 1;
@@ -1240,4 +1241,5 @@ export async function clearAllMasterSyncCache(): Promise<void> {
   await clearAllFinancialReportCache().catch(() => {});
   await clearAllClosingArchiveCache().catch(() => {});
   clearDashboardSummaryCache();
+  clearInventoryMutationCache();
 }

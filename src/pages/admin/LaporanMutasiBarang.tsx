@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete, { type ProductAutocompleteItem } from '../../components/common/ProductSearchAutocomplete';
 import {
   FileSpreadsheet,
@@ -29,8 +29,8 @@ import {
   getInventoryMutations,
   getProductStockLedger,
   getAllProductsForFilter,
+  filterInventoryMutationsLocally,
   type InventoryMutation,
-  type MutationKPISummary,
   type ProductOption,
   type ProductStockLedger,
   type MutationType
@@ -148,16 +148,18 @@ export default function LaporanMutasiBarang() {
     () => productsList.map((p) => ({ id: p.id, name: p.name, sku: p.sku || '-', stock: p.stock, unit: p.unit })),
     [productsList]
   );
-  const [mutations, setMutations] = useState<InventoryMutation[]>([]);
-  const [kpi, setKpi] = useState<MutationKPISummary>({
-    totalMasuk: 0,
-    totalKeluar: 0,
-    netPerubahan: 0,
-    totalNilaiMasuk: 0,
-    totalNilaiKeluar: 0,
-    totalTransaksi: 0,
-  });
+  const [rawMutations, setRawMutations] = useState<InventoryMutation[]>([]);
   const [productLedger, setProductLedger] = useState<ProductStockLedger | null>(null);
+
+  // Filter mutationType & searchQuery 100% di memori browser (0 request D1)
+  const { mutations, kpi } = useMemo(
+    () =>
+      filterInventoryMutationsLocally(rawMutations, {
+        mutationType: mutationType !== 'all' ? mutationType : undefined,
+        search: searchQuery.trim() || undefined,
+      }),
+    [rawMutations, mutationType, searchQuery]
+  );
 
   // UI States
   const [loading, setLoading] = useState<boolean>(true);
@@ -183,39 +185,31 @@ export default function LaporanMutasiBarang() {
     };
   }, []);
 
-  // Fetch Mutations & Ledger Data
-  const fetchData = useCallback(async () => {
+  // Fetch Mutations & Ledger Data (hanya saat rentang tanggal, produk, atau tombol Sinkronkan)
+  const fetchData = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
       if (selectedProductId !== 'all') {
-        // Mode Kartu Stok Produk Spesifik
-        const [ledgerRes, filterRes] = await Promise.all([
-          getProductStockLedger(selectedProductId, startDate, endDate),
-          getInventoryMutations({
-            startDate,
-            endDate,
-            productId: selectedProductId,
-            mutationType: mutationType !== 'all' ? mutationType : undefined,
-            search: searchQuery.trim() || undefined,
-          }),
-        ]);
-
+        // Mode Kartu Stok Produk Spesifik (1 request terpadu dengan period cache 15 dtk)
+        const ledgerRes = await getProductStockLedger(
+          selectedProductId,
+          startDate,
+          endDate,
+          undefined,
+          { forceRefresh }
+        );
         setProductLedger(ledgerRes);
-        setMutations(filterRes.mutations);
-        setKpi(filterRes.kpi);
+        setRawMutations(ledgerRes.mutations);
       } else {
         // Mode Semua Produk (General Warehouse Mutations)
         setProductLedger(null);
         const res = await getInventoryMutations({
           startDate,
           endDate,
-          mutationType: mutationType !== 'all' ? mutationType : undefined,
-          search: searchQuery.trim() || undefined,
+          forceRefresh,
         });
-
-        setMutations(res.mutations);
-        setKpi(res.kpi);
+        setRawMutations(res.mutations);
       }
       setCurrentPage(1);
     } catch (err: any) {
@@ -224,11 +218,15 @@ export default function LaporanMutasiBarang() {
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, selectedProductId, mutationType, searchQuery]);
+  }, [startDate, endDate, selectedProductId]);
 
   useEffect(() => {
-    fetchData();
+    fetchData(false);
   }, [fetchData]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [mutationType, searchQuery]);
 
   // Quick Preset Handlers
   const applyPreset = (preset: 'today' | '7days' | '30days' | 'thisMonth') => {
@@ -375,11 +373,10 @@ export default function LaporanMutasiBarang() {
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* ── Header Bar ── */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm">
-          <div>
+          <div data-origin-static="true">
             <div className="flex items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold tracking-wider uppercase bg-teal-50 text-teal-700 border border-teal-200">
                 Logistik &amp; Gudang
@@ -387,22 +384,23 @@ export default function LaporanMutasiBarang() {
               <span className="text-xs text-slate-400">•</span>
               <span className="text-xs font-medium text-slate-500">Audit Arus Inventori</span>
             </div>
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight mt-1">
+            <h1 className="text-2xl font-bold text-black tracking-tight mt-1">
               Laporan Mutasi Barang Gudang
             </h1>
-            <p className="text-sm text-slate-500 mt-1 max-w-2xl leading-relaxed">
+            <p className="text-sm text-slate-600 mt-1 max-w-2xl leading-relaxed">
               Audit arus pergerakan stok keluar-masuk (penjualan kasir, pembelian supplier, retur barang, klaim pengganti) dengan kalkulasi saldo berjalan.
             </p>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
             <button
-              onClick={fetchData}
+              onClick={() => fetchData(true)}
               disabled={loading}
-              title="Perbarui Data Mutasi"
-              className="h-10 w-10 inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-xs disabled:opacity-50"
+              title="Sinkronkan Data Mutasi dari Server"
+              className="h-10 px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 font-medium text-sm transition-colors shadow-xs disabled:opacity-50"
             >
               <RefreshCcw className={`w-4 h-4 ${loading ? 'animate-spin text-teal-600' : ''}`} />
+              <span>Sinkronkan</span>
             </button>
 
             <button
@@ -446,7 +444,7 @@ export default function LaporanMutasiBarang() {
           {/* Card 1: Total Barang Masuk (+) */}
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm relative overflow-hidden flex flex-col justify-between border-l-4 border-l-emerald-500">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-semibold uppercase tracking-wider text-black">
                 Total Barang Masuk (+)
               </span>
               <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-100">
@@ -454,20 +452,20 @@ export default function LaporanMutasiBarang() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-slate-900 tracking-tight">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold tracking-tight">
                 +{kpi.totalMasuk.toLocaleString('id-ID')}{' '}
-                <span className="text-xs font-normal text-slate-500">pcs</span>
-              </div>
-              <div className="text-xs text-emerald-700 font-medium mt-1">
+                <span className="text-xs font-normal">pcs</span>
+              </DataOriginValue>
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-xs font-medium mt-1">
                 Nilai Masuk: {formatCurrency(kpi.totalNilaiMasuk)}
-              </div>
+              </DataOriginValue>
             </div>
           </div>
 
           {/* Card 2: Total Barang Keluar (-) */}
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm relative overflow-hidden flex flex-col justify-between border-l-4 border-l-rose-500">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-semibold uppercase tracking-wider text-black">
                 Total Barang Keluar (-)
               </span>
               <div className="p-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-100">
@@ -475,13 +473,13 @@ export default function LaporanMutasiBarang() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-slate-900 tracking-tight">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold tracking-tight">
                 -{kpi.totalKeluar.toLocaleString('id-ID')}{' '}
-                <span className="text-xs font-normal text-slate-500">pcs</span>
-              </div>
-              <div className="text-xs text-rose-700 font-medium mt-1">
+                <span className="text-xs font-normal">pcs</span>
+              </DataOriginValue>
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-xs font-medium mt-1">
                 Nilai Keluar: {formatCurrency(kpi.totalNilaiKeluar)}
-              </div>
+              </DataOriginValue>
             </div>
           </div>
 
@@ -492,7 +490,7 @@ export default function LaporanMutasiBarang() {
             }`}
           >
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-semibold uppercase tracking-wider text-black">
                 Selisih Net Mutasi (+ / -)
               </span>
               <div
@@ -506,19 +504,11 @@ export default function LaporanMutasiBarang() {
               </div>
             </div>
             <div className="mt-3">
-              <div
-                className={`text-2xl font-bold tracking-tight ${
-                  kpi.netPerubahan > 0
-                    ? 'text-sky-700'
-                    : kpi.netPerubahan < 0
-                    ? 'text-amber-700'
-                    : 'text-slate-900'
-                }`}
-              >
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold tracking-tight">
                 {kpi.netPerubahan > 0 ? `+${kpi.netPerubahan.toLocaleString('id-ID')}` : kpi.netPerubahan.toLocaleString('id-ID')}{' '}
-                <span className="text-xs font-normal text-slate-500">pcs</span>
-              </div>
-              <div className="text-xs text-slate-500 font-medium mt-1">
+                <span className="text-xs font-normal">pcs</span>
+              </DataOriginValue>
+              <div data-origin-static="true" className="text-xs text-slate-600 font-medium mt-1">
                 {kpi.netPerubahan > 0
                   ? 'Arus Bersih: Bertambah'
                   : kpi.netPerubahan < 0
@@ -531,7 +521,7 @@ export default function LaporanMutasiBarang() {
           {/* Card 4: Total Mutasi Transaksi */}
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm relative overflow-hidden flex flex-col justify-between border-l-4 border-l-purple-500">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-semibold uppercase tracking-wider text-black">
                 Total Mutasi Transaksi
               </span>
               <div className="p-2 rounded-xl bg-purple-50 text-purple-600 border border-purple-100">
@@ -539,11 +529,11 @@ export default function LaporanMutasiBarang() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-slate-900 tracking-tight">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold tracking-tight">
                 {kpi.totalTransaksi.toLocaleString('id-ID')}{' '}
-                <span className="text-xs font-normal text-slate-500">Mutasi</span>
-              </div>
-              <div className="text-xs text-purple-700 font-medium mt-1">
+                <span className="text-xs font-normal">Mutasi</span>
+              </DataOriginValue>
+              <div data-origin-static="true" className="text-xs text-slate-600 font-medium mt-1">
                 Rekap Baris Log Pergerakan
               </div>
             </div>
@@ -587,43 +577,43 @@ export default function LaporanMutasiBarang() {
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
               <div className="bg-white/80 p-3 rounded-xl border border-teal-100">
-                <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
+                <span data-origin-static="true" className="text-[11px] font-semibold text-black uppercase tracking-wider block">
                   Saldo Awal Periode
                 </span>
-                <span className="text-base font-bold text-slate-800">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-base font-bold">
                   {productLedger.initialBalance.toLocaleString('id-ID')} {productLedger.unit}
-                </span>
-                <span className="text-[10px] text-slate-400 block mt-0.5">Sebelum {startDate}</span>
+                </DataOriginValue>
+                <span data-origin-static="true" className="text-[10px] text-slate-500 block mt-0.5">Sebelum {startDate}</span>
               </div>
 
               <div className="bg-white/80 p-3 rounded-xl border border-emerald-100">
-                <span className="text-[11px] font-semibold text-emerald-700 uppercase tracking-wider block">
+                <span data-origin-static="true" className="text-[11px] font-semibold text-black uppercase tracking-wider block">
                   Total Masuk Periode
                 </span>
-                <span className="text-base font-bold text-emerald-700">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-base font-bold">
                   +{productLedger.kpi.totalMasuk.toLocaleString('id-ID')} {productLedger.unit}
-                </span>
-                <span className="text-[10px] text-emerald-600/70 block mt-0.5">Penambahan</span>
+                </DataOriginValue>
+                <span data-origin-static="true" className="text-[10px] text-slate-500 block mt-0.5">Penambahan</span>
               </div>
 
               <div className="bg-white/80 p-3 rounded-xl border border-rose-100">
-                <span className="text-[11px] font-semibold text-rose-700 uppercase tracking-wider block">
+                <span data-origin-static="true" className="text-[11px] font-semibold text-black uppercase tracking-wider block">
                   Total Keluar Periode
                 </span>
-                <span className="text-base font-bold text-rose-700">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-base font-bold">
                   -{productLedger.kpi.totalKeluar.toLocaleString('id-ID')} {productLedger.unit}
-                </span>
-                <span className="text-[10px] text-rose-600/70 block mt-0.5">Pengurangan</span>
+                </DataOriginValue>
+                <span data-origin-static="true" className="text-[10px] text-slate-500 block mt-0.5">Pengurangan</span>
               </div>
 
               <div className="bg-white/80 p-3 rounded-xl border border-indigo-100">
-                <span className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wider block">
+                <span data-origin-static="true" className="text-[11px] font-semibold text-black uppercase tracking-wider block">
                   Saldo Akhir Periode
                 </span>
-                <span className="text-base font-bold text-indigo-900">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-base font-bold">
                   {productLedger.finalBalance.toLocaleString('id-ID')} {productLedger.unit}
-                </span>
-                <span className="text-[10px] text-indigo-600/70 block mt-0.5">Posisi {endDate}</span>
+                </DataOriginValue>
+                <span data-origin-static="true" className="text-[10px] text-slate-500 block mt-0.5">Posisi {endDate}</span>
               </div>
             </div>
           </div>
@@ -631,7 +621,7 @@ export default function LaporanMutasiBarang() {
 
         {/* ── Interactive Filter Controls Bar ── */}
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-          <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider pb-2 border-b border-slate-100">
+          <div data-origin-static="true" className="flex items-center gap-2 text-xs font-bold text-black uppercase tracking-wider pb-2 border-b border-slate-100">
             <Filter className="w-4 h-4 text-teal-600" />
             <span>Filter &amp; Kontrol Pencarian</span>
           </div>
@@ -639,7 +629,7 @@ export default function LaporanMutasiBarang() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Dari Tanggal */}
             <div>
-              <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+              <label data-origin-static="true" className="block text-xs font-semibold text-black uppercase tracking-wider mb-1.5">
                 Dari Tanggal
               </label>
               <div className="relative">
@@ -655,7 +645,7 @@ export default function LaporanMutasiBarang() {
 
             {/* Sampai Tanggal */}
             <div>
-              <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+              <label data-origin-static="true" className="block text-xs font-semibold text-black uppercase tracking-wider mb-1.5">
                 Sampai Tanggal
               </label>
               <div className="relative">
@@ -671,7 +661,7 @@ export default function LaporanMutasiBarang() {
 
             {/* Filter Jenis Mutasi */}
             <div>
-              <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+              <label data-origin-static="true" className="block text-xs font-semibold text-black uppercase tracking-wider mb-1.5">
                 Jenis Mutasi
               </label>
               <select
@@ -690,7 +680,7 @@ export default function LaporanMutasiBarang() {
 
             {/* Mode Kartu Stok Produk */}
             <div>
-              <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+              <label data-origin-static="true" className="block text-xs font-semibold text-black uppercase tracking-wider mb-1.5">
                 Mode Kartu Stok (Produk)
               </label>
               <ProductSearchAutocomplete
@@ -766,11 +756,11 @@ export default function LaporanMutasiBarang() {
         {/* ── Stock Ledger Table ── */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="font-bold text-slate-800 text-base">
+            <div data-origin-static="true">
+              <h3 className="font-bold text-black text-base">
                 Buku Besar Mutasi Stok (Stock Ledger)
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-600 mt-0.5">
                 Menampilkan seluruh riwayat pergerakan fisik barang terverifikasi secara kronologis.
               </p>
             </div>
@@ -816,24 +806,26 @@ export default function LaporanMutasiBarang() {
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="bg-slate-50/80 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200/80">
-                    <th className="py-3 px-4 w-12 text-center">No</th>
-                    <th className="py-3 px-4 w-40">Waktu &amp; Tanggal</th>
-                    <th className="py-3 px-4 w-44">No. Referensi</th>
-                    <th className="py-3 px-4">SKU &amp; Nama Barang</th>
-                    <th className="py-3 px-4 w-48 text-center">Jenis Mutasi</th>
-                    <th className="py-3 px-4 w-24 text-right">Masuk (+)</th>
-                    <th className="py-3 px-4 w-24 text-right">Keluar (-)</th>
-                    <th className="py-3 px-4 w-28 text-right">Saldo Berjalan</th>
-                    <th className="py-3 px-4 w-32 text-right">Harga Satuan</th>
-                    <th className="py-3 px-4 min-w-[200px]">Catatan / Keterangan</th>
+                  <tr className="bg-slate-50/80 text-[11px] font-bold text-black uppercase tracking-wider border-b border-slate-200/80">
+                    <th data-origin-static="true" className="py-3 px-4 w-12 text-center">No</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-40">Waktu &amp; Tanggal</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-44">No. Referensi</th>
+                    <th data-origin-static="true" className="py-3 px-4">SKU &amp; Nama Barang</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-48 text-center">Jenis Mutasi</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-24 text-right">Masuk (+)</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-24 text-right">Keluar (-)</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-28 text-right">Saldo Berjalan</th>
+                    <th data-origin-static="true" className="py-3 px-4 w-32 text-right">Harga Satuan</th>
+                    <th data-origin-static="true" className="py-3 px-4 min-w-[200px]">Catatan / Keterangan</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {paginatedMutations.map((item, index) => {
                     const rowNumber = (currentPage - 1) * pageSize + index + 1;
                     return (
-                      <tr
+                      <DataOriginScope
+                        as="tr"
+                        source={item}
                         key={item.mutation_id || `${item.reference_number}-${index}`}
                         className="hover:bg-slate-50/80 transition-colors"
                       >
@@ -878,10 +870,12 @@ export default function LaporanMutasiBarang() {
                             <span className="text-slate-300">-</span>
                           )}
                         </td>
-                        <td className="py-3.5 px-4 text-right font-bold text-slate-800 text-xs whitespace-nowrap">
-                          {item.balance_after !== undefined
-                            ? item.balance_after.toLocaleString('id-ID')
-                            : '-'}
+                        <td className="py-3.5 px-4 text-right font-bold text-xs whitespace-nowrap">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                            {item.balance_after !== undefined
+                              ? item.balance_after.toLocaleString('id-ID')
+                              : '-'}
+                          </DataOriginValue>
                         </td>
                         <td className="py-3.5 px-4 text-right text-xs text-slate-600 whitespace-nowrap">
                           {item.unit_price > 0 ? formatCurrency(item.unit_price) : '-'}
@@ -889,7 +883,7 @@ export default function LaporanMutasiBarang() {
                         <td className="py-3.5 px-4 text-xs text-slate-500 leading-relaxed">
                           {item.notes || '-'}
                         </td>
-                      </tr>
+                      </DataOriginScope>
                     );
                   })}
                 </tbody>
@@ -963,7 +957,6 @@ export default function LaporanMutasiBarang() {
           )}
         </div>
       </div>
-          </DataOriginScope>
     </AdminLayout>
   );
 }

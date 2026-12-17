@@ -1,4 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
+import { markDataOrigin } from '../utils/dataOrigin';
+import { loadSyncedProductsCatalog } from './productService';
 
 export type MutationType =
   | 'KELUAR_PENJUALAN'
@@ -30,6 +32,7 @@ export interface MutationFilter {
   productId?: string;
   mutationType?: string;
   search?: string;
+  forceRefresh?: boolean;
 }
 
 export interface MutationKPISummary {
@@ -209,6 +212,81 @@ export function getMockInventoryMutations(): InventoryMutation[] {
 export function resetInventoryMutationMockState(): void {
   mockProducts = INITIAL_MOCK_PRODUCTS.map(p => ({ ...p }));
   mockInventoryMutations = INITIAL_MOCK_MUTATIONS.map(m => ({ ...m }));
+  clearInventoryMutationCache();
+}
+
+// ─── Period Cache (15s Cooldown, LRU max 12) ──────────────────────────────────
+
+const INVENTORY_MUTATION_CACHE_COOLDOWN_MS = 15_000;
+const INVENTORY_MUTATION_CACHE_MAX_ENTRIES = 12;
+
+interface CachedPeriodPayload {
+  fetchedAt: number;
+  mutations: InventoryMutation[];
+  product: ProductOption | null;
+  initialBalance: number;
+  finalBalance: number;
+}
+
+const periodMutationCache = new Map<string, CachedPeriodPayload>();
+
+function buildPeriodCacheKey(
+  startDate: string,
+  endDate: string,
+  productId?: string,
+  initialBalanceOverride?: number
+): string {
+  const pid = productId && productId !== 'all' ? productId : 'all';
+  const overridePart = initialBalanceOverride !== undefined ? `_ov${initialBalanceOverride}` : '';
+  return `${startDate || ''}_${endDate || ''}_${pid}${overridePart}`;
+}
+
+function setPeriodCacheEntry(key: string, entry: CachedPeriodPayload): void {
+  if (periodMutationCache.has(key)) {
+    periodMutationCache.delete(key);
+  }
+  periodMutationCache.set(key, entry);
+  while (periodMutationCache.size > INVENTORY_MUTATION_CACHE_MAX_ENTRIES) {
+    const oldestKey = periodMutationCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      periodMutationCache.delete(oldestKey);
+    } else {
+      break;
+    }
+  }
+}
+
+export function clearInventoryMutationCache(): void {
+  periodMutationCache.clear();
+}
+
+/**
+ * Filter mutasi berdasarkan `mutationType` & `search` 100% di memori browser (0 request D1)
+ * sambil mempertahankan tanda DataOrigin pada masing-masing baris.
+ */
+export function filterInventoryMutationsLocally(
+  sourceMutations: InventoryMutation[],
+  filters: { mutationType?: string; search?: string }
+): { mutations: InventoryMutation[]; kpi: MutationKPISummary } {
+  let filtered = sourceMutations;
+  if (filters.mutationType && filters.mutationType !== 'all') {
+    filtered = filtered.filter((m) => m.mutation_type === filters.mutationType);
+  }
+  const search = (filters.search || '').trim().toLowerCase();
+  if (search) {
+    filtered = filtered.filter(
+      (m) =>
+        (m.reference_number && m.reference_number.toLowerCase().includes(search)) ||
+        (m.product_name && m.product_name.toLowerCase().includes(search)) ||
+        (m.sku && m.sku.toLowerCase().includes(search)) ||
+        (m.notes && m.notes.toLowerCase().includes(search)) ||
+        (m.type_label && m.type_label.toLowerCase().includes(search))
+    );
+  }
+  return {
+    mutations: filtered,
+    kpi: calculateKPISummary(filtered),
+  };
 }
 
 export function shouldFallback(e: any): boolean {
@@ -280,21 +358,30 @@ export function calculateKPISummary(mutations: InventoryMutation[]): MutationKPI
 
 /**
  * Mengambil daftar produk singkat untuk dropdown filter di antarmuka laporan mutasi.
+ * Menggunakan shared `masterSyncCache('products')` via `loadSyncedProductsCatalog()`
+ * agar tidak memindai 1.360 baris produk di D1 setiap kali halaman dibuka.
  */
-export async function getAllProductsForFilter(): Promise<ProductOption[]> {
+export async function getAllProductsForFilter(options?: {
+  forceRefresh?: boolean;
+}): Promise<ProductOption[]> {
   try {
-    const res = await apiFetch<MutationsApiResponse>('/api/products/mutations?mode=products');
-    if (!res || !Array.isArray(res.products)) {
+    const result = await loadSyncedProductsCatalog({
+      forceRefresh: options?.forceRefresh,
+    });
+    const catalog = result?.data;
+    if (!Array.isArray(catalog) || catalog.length === 0) {
       return getMockProducts();
     }
 
-    return res.products.map(p => ({
-      id: p.id,
-      name: p.name,
-      sku: p.sku || undefined,
-      stock: Number(p.stock) || 0,
-      unit: p.unit || 'pcs',
-    }));
+    return catalog
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        sku: p.sku || undefined,
+        stock: Number(p.stock) || 0,
+        unit: p.unit || 'pcs',
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'id-ID'));
   } catch (err: any) {
     if (!shouldFallback(err)) {
       console.warn('[inventoryMutationService] getAllProductsForFilter fallback:', err?.message || err);
@@ -303,9 +390,141 @@ export async function getAllProductsForFilter(): Promise<ProductOption[]> {
   }
 }
 
+async function fetchOrGetCachedPeriodMutations(params: {
+  startDate: string;
+  endDate: string;
+  productId?: string;
+  mode: 'mutations' | 'ledger';
+  forceRefresh?: boolean;
+  initialBalanceOverride?: number;
+}): Promise<{
+  mutations: InventoryMutation[];
+  product: ProductOption | null;
+  initialBalance: number;
+  finalBalance: number;
+  fromCache: boolean;
+} | null> {
+  const { startDate, endDate, productId, mode, forceRefresh, initialBalanceOverride } = params;
+  const scopedProductId = productId && productId !== 'all' ? productId : undefined;
+  const cacheKey = buildPeriodCacheKey(startDate, endDate, scopedProductId, initialBalanceOverride);
+
+  if (!forceRefresh) {
+    const cached = periodMutationCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < INVENTORY_MUTATION_CACHE_COOLDOWN_MS) {
+      // Refresh LRU position
+      periodMutationCache.delete(cacheKey);
+      periodMutationCache.set(cacheKey, cached);
+      const tagged = cached.mutations.map((item) =>
+        markDataOrigin({ ...item }, 'INDEXEDDB_CACHE')
+      );
+      return {
+        mutations: tagged,
+        product: cached.product ? { ...cached.product } : null,
+        initialBalance: cached.initialBalance,
+        finalBalance: cached.finalBalance,
+        fromCache: true,
+      };
+    }
+  }
+
+  const queryParams = new URLSearchParams({
+    mode: scopedProductId ? 'ledger' : mode,
+  });
+  if (scopedProductId) {
+    queryParams.set('product_id', scopedProductId);
+  }
+  queryParams.set('start_date', startDate || '');
+  queryParams.set('end_date', endDate || '');
+  if (initialBalanceOverride !== undefined) {
+    queryParams.set('initial_balance_override', String(initialBalanceOverride));
+  }
+
+  const res = await apiFetch<MutationsApiResponse>(
+    `/api/products/mutations?${queryParams.toString()}`
+  );
+  if (!res || !Array.isArray(res.mutations)) {
+    return null;
+  }
+
+  const product: ProductOption | null = res.product
+    ? {
+        id: res.product.id,
+        name: res.product.name,
+        sku: res.product.sku || '-',
+        unit: res.product.unit || 'pcs',
+        stock: Number(res.product.stock) || 0,
+      }
+    : scopedProductId
+      ? {
+          id: scopedProductId,
+          name: `Produk ${scopedProductId}`,
+          sku: '-',
+          unit: 'pcs',
+          stock: 0,
+        }
+      : null;
+
+  const initialBalance =
+    initialBalanceOverride !== undefined
+      ? initialBalanceOverride
+      : Number(res.initialBalance ?? 0);
+
+  let running = initialBalance;
+  const normalized: InventoryMutation[] = res.mutations.map((item) => {
+    const qtyIn = Number(item.qty_in) || 0;
+    const qtyOut = Number(item.qty_out) || 0;
+    if (scopedProductId) {
+      running =
+        item.balance_after !== undefined
+          ? Number(item.balance_after)
+          : running + qtyIn - qtyOut;
+    }
+
+    return {
+      mutation_id: String(item.mutation_id),
+      mutation_date: item.mutation_date,
+      product_id: item.product_id,
+      mutation_type: item.mutation_type as MutationType,
+      type_label: item.type_label || item.mutation_type,
+      reference_number: item.reference_number || '-',
+      qty_in: qtyIn,
+      qty_out: qtyOut,
+      unit_price: Number(item.unit_price) || 0,
+      notes: item.notes || '',
+      product_name: item.product_name || product?.name || `Produk ${item.product_id}`,
+      sku: item.sku || product?.sku || '-',
+      unit: item.unit || product?.unit || 'pcs',
+      balance_after: scopedProductId
+        ? running
+        : item.balance_after !== undefined
+          ? Number(item.balance_after)
+          : undefined,
+    };
+  });
+
+  const finalBalance =
+    res.finalBalance !== undefined ? Number(res.finalBalance) : scopedProductId ? running : 0;
+
+  setPeriodCacheEntry(cacheKey, {
+    fetchedAt: Date.now(),
+    mutations: normalized.map((item) => ({ ...item })),
+    product: product ? { ...product } : null,
+    initialBalance,
+    finalBalance,
+  });
+
+  return {
+    mutations: normalized.map((item) => markDataOrigin({ ...item }, 'D1_LIVE')),
+    product,
+    initialBalance,
+    finalBalance,
+    fromCache: false,
+  };
+}
+
 /**
  * Mengambil mutasi inventori berdasarkan filter (rentang tanggal, tipe mutasi, produk, & teks pencarian).
- * Menghitung ringkasan KPI dan kalkulasi running balance jika produk spesifik dipilih.
+ * Rentang tanggal + produk di-cache 15 detik; filter `mutationType` & `search` dijalankan 100% di memori.
  */
 export async function getInventoryMutations(filters: MutationFilter): Promise<{
   mutations: InventoryMutation[];
@@ -315,48 +534,21 @@ export async function getInventoryMutations(filters: MutationFilter): Promise<{
   const endDate = parseDateBoundary(filters.endDate, true);
 
   try {
-    const params = new URLSearchParams({
+    const periodData = await fetchOrGetCachedPeriodMutations({
+      startDate: filters.startDate || '',
+      endDate: filters.endDate || '',
+      productId: filters.productId,
       mode: 'mutations',
-      start_date: filters.startDate || '',
-      end_date: filters.endDate || '',
+      forceRefresh: filters.forceRefresh,
     });
-
-    if (filters.productId && filters.productId !== 'all') {
-      params.set('product_id', filters.productId);
-    }
-    if (filters.mutationType && filters.mutationType !== 'all') {
-      params.set('mutation_type', filters.mutationType);
-    }
-    if (filters.search && filters.search.trim()) {
-      params.set('search', filters.search.trim());
-    }
-
-    const res = await apiFetch<MutationsApiResponse>(`/api/products/mutations?${params.toString()}`);
-    if (!res || !Array.isArray(res.mutations)) {
+    if (!periodData) {
       return getMockInventoryMutationsWithFilter(filters, startDate, endDate);
     }
 
-    const mutations: InventoryMutation[] = res.mutations.map(item => ({
-      mutation_id: String(item.mutation_id),
-      mutation_date: item.mutation_date,
-      product_id: item.product_id,
-      mutation_type: item.mutation_type as MutationType,
-      type_label: item.type_label || item.mutation_type,
-      reference_number: item.reference_number || '-',
-      qty_in: Number(item.qty_in) || 0,
-      qty_out: Number(item.qty_out) || 0,
-      unit_price: Number(item.unit_price) || 0,
-      notes: item.notes || '',
-      product_name: item.product_name || `Produk ${item.product_id}`,
-      sku: item.sku || '-',
-      unit: item.unit || 'pcs',
-      balance_after: item.balance_after !== undefined ? Number(item.balance_after) : undefined,
-    }));
-
-    return {
-      mutations,
-      kpi: res.kpi ?? calculateKPISummary(mutations),
-    };
+    return filterInventoryMutationsLocally(periodData.mutations, {
+      mutationType: filters.mutationType,
+      search: filters.search,
+    });
   } catch (err: any) {
     if (!shouldFallback(err)) {
       console.warn('[inventoryMutationService] getInventoryMutations fallback:', err?.message || err);
@@ -465,28 +657,26 @@ export async function getProductStockLedger(
   productId: string,
   startDateStr: string,
   endDateStr: string,
-  initialBalanceOverride?: number
+  initialBalanceOverride?: number,
+  options?: { forceRefresh?: boolean }
 ): Promise<ProductStockLedger> {
   const startDate = parseDateBoundary(startDateStr, false);
   const endDate = parseDateBoundary(endDateStr, true);
 
   try {
-    const params = new URLSearchParams({
+    const periodData = await fetchOrGetCachedPeriodMutations({
+      startDate: startDateStr,
+      endDate: endDateStr,
+      productId,
       mode: 'ledger',
-      product_id: productId,
-      start_date: startDateStr,
-      end_date: endDateStr,
+      forceRefresh: options?.forceRefresh,
+      initialBalanceOverride,
     });
-    if (initialBalanceOverride !== undefined) {
-      params.set('initial_balance_override', String(initialBalanceOverride));
-    }
-
-    const res = await apiFetch<MutationsApiResponse>(`/api/products/mutations?${params.toString()}`);
-    if (!res || !Array.isArray(res.mutations)) {
+    if (!periodData) {
       return getMockProductStockLedger(productId, startDate, endDate, initialBalanceOverride);
     }
 
-    const product: ProductOption = res.product || {
+    const product: ProductOption = periodData.product || {
       id: productId,
       name: `Produk ${productId}`,
       sku: '-',
@@ -494,51 +684,16 @@ export async function getProductStockLedger(
       stock: 0,
     };
 
-    const initialBalance =
-      initialBalanceOverride !== undefined
-        ? initialBalanceOverride
-        : Number(res.initialBalance ?? 0);
-
-    let running = initialBalance;
-    const mutationsWithBalance: InventoryMutation[] = res.mutations.map(item => {
-      const qtyIn = Number(item.qty_in) || 0;
-      const qtyOut = Number(item.qty_out) || 0;
-      running =
-        item.balance_after !== undefined
-          ? Number(item.balance_after)
-          : running + qtyIn - qtyOut;
-
-      return {
-        mutation_id: String(item.mutation_id),
-        mutation_date: item.mutation_date,
-        product_id: item.product_id,
-        mutation_type: item.mutation_type as MutationType,
-        type_label: item.type_label || item.mutation_type,
-        reference_number: item.reference_number || '-',
-        qty_in: qtyIn,
-        qty_out: qtyOut,
-        unit_price: Number(item.unit_price) || 0,
-        notes: item.notes || '',
-        product_name: product.name,
-        sku: product.sku || '-',
-        unit: product.unit || 'pcs',
-        balance_after: running,
-      };
-    });
-
-    const finalBalance =
-      res.finalBalance !== undefined ? Number(res.finalBalance) : running;
-
     return {
       productId,
       productName: product.name,
       sku: product.sku || '-',
       unit: product.unit || 'pcs',
       currentStock: Number(product.stock) || 0,
-      initialBalance,
-      finalBalance,
-      mutations: mutationsWithBalance,
-      kpi: res.kpi ?? calculateKPISummary(mutationsWithBalance),
+      initialBalance: periodData.initialBalance,
+      finalBalance: periodData.finalBalance,
+      mutations: periodData.mutations,
+      kpi: calculateKPISummary(periodData.mutations),
     };
   } catch (err: any) {
     if (!shouldFallback(err)) {

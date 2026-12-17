@@ -11,13 +11,23 @@ import {
   setMockInventoryMutations,
   getMockInventoryMutations,
   resetInventoryMutationMockState,
+  clearInventoryMutationCache,
   InventoryMutation,
   ProductOption,
 } from './inventoryMutationService';
 import { apiFetch } from '../lib/apiClient';
+import { loadSyncedProductsCatalog } from './productService';
+import { getDataOrigin } from '../utils/dataOrigin';
+import { clearAllMasterSyncCache } from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
+  SESSION_REPLACED_CODE: 'SESSION_REPLACED',
+  SESSION_REPLACED_EVENT: 'siskop:session-replaced',
+}));
+
+vi.mock('./productService', () => ({
+  loadSyncedProductsCatalog: vi.fn(),
 }));
 
 describe('inventoryMutationService', () => {
@@ -26,6 +36,12 @@ describe('inventoryMutationService', () => {
     resetInventoryMutationMockState();
     // Default mock apiFetch returns undefined to trigger safe in-memory fallback
     vi.mocked(apiFetch).mockResolvedValue(undefined as any);
+    vi.mocked(loadSyncedProductsCatalog).mockResolvedValue({
+      data: [],
+      version: 1,
+      source: 'cache',
+      syncedAt: '2026-12-17T00:00:00.000Z',
+    });
   });
 
   describe('Utility & Helper Functions', () => {
@@ -358,23 +374,27 @@ describe('inventoryMutationService', () => {
     });
   });
 
-  describe('D1 API Integration (/api/products/mutations) & Fallback Handling', () => {
-    it('should fetch products via /api/products/mutations?mode=products when online', async () => {
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        products: [
-          { id: 'p-d1', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 },
+  describe('D1 API Integration (/api/products/mutations) & Period Cache Handling', () => {
+    it('should load products from shared loadSyncedProductsCatalog without calling ?mode=products', async () => {
+      vi.mocked(loadSyncedProductsCatalog).mockResolvedValueOnce({
+        data: [
+          { id: 'p-d1', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 } as any,
         ],
+        version: 1,
+        source: 'cache',
+        syncedAt: '2026-12-17T00:00:00.000Z',
       });
 
       const products = await getAllProductsForFilter();
 
-      expect(apiFetch).toHaveBeenCalledWith('/api/products/mutations?mode=products');
+      expect(loadSyncedProductsCatalog).toHaveBeenCalledTimes(1);
+      expect(apiFetch).not.toHaveBeenCalled();
       expect(products).toEqual([
         { id: 'p-d1', name: 'Kopi Arabika 1kg', sku: 'KOP-ARB', unit: 'kg', stock: 25 },
       ]);
     });
 
-    it('should fetch unified mutations from /api/products/mutations with query params', async () => {
+    it('should cache period dataset for 15s, filter mutationType & search locally, and purge on clearAllMasterSyncCache', async () => {
       const mockDbMutations = [
         {
           mutation_id: 'db-1',
@@ -392,35 +412,62 @@ describe('inventoryMutationService', () => {
           unit: 'kg',
           balance_after: 25,
         },
+        {
+          mutation_id: 'db-2',
+          mutation_date: '2026-10-03T11:00:00.000Z',
+          product_id: 'p-online',
+          mutation_type: 'KELUAR_PENJUALAN',
+          type_label: 'Penjualan Kasir',
+          reference_number: 'SL-DB-002',
+          qty_in: 0,
+          qty_out: 5,
+          unit_price: 60000,
+          notes: 'Penjualan Kasir',
+          product_name: 'Kopi Arabika 1kg',
+          sku: 'KOP-ARB',
+          unit: 'kg',
+          balance_after: 20,
+        },
       ];
 
-      vi.mocked(apiFetch).mockResolvedValueOnce({
+      vi.mocked(apiFetch).mockResolvedValue({
         mutations: mockDbMutations,
-        kpi: {
-          totalMasuk: 25,
-          totalKeluar: 0,
-          netPerubahan: 25,
-          totalNilaiMasuk: 1250000,
-          totalNilaiKeluar: 0,
-          totalTransaksi: 1,
-        },
       });
 
-      const res = await getInventoryMutations({
+      const first = await getInventoryMutations({
         startDate: '2026-10-01',
         endDate: '2026-10-31',
-        productId: 'p-online',
+      });
+
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/products/mutations?mode=mutations&start_date=2026-10-01&end_date=2026-10-31'
+      );
+      expect(first.mutations).toHaveLength(2);
+      expect(getDataOrigin(first.mutations[0])).toBe('D1_LIVE');
+
+      // Filter lokal (mutationType & search) dalam cooldown 15 dtk -> 0 request D1 tambahan!
+      const second = await getInventoryMutations({
+        startDate: '2026-10-01',
+        endDate: '2026-10-31',
         mutationType: 'MASUK_PEMBELIAN',
         search: 'PO-DB',
       });
 
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/products/mutations?mode=mutations&start_date=2026-10-01&end_date=2026-10-31&product_id=p-online&mutation_type=MASUK_PEMBELIAN&search=PO-DB'
-      );
-      expect(res.mutations).toHaveLength(1);
-      expect(res.mutations[0].reference_number).toBe('PO-DB-001');
-      expect(res.mutations[0].product_name).toBe('Kopi Arabika 1kg');
-      expect(res.kpi.totalMasuk).toBe(25);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(second.mutations).toHaveLength(1);
+      expect(second.mutations[0].reference_number).toBe('PO-DB-001');
+      expect(getDataOrigin(second.mutations[0])).toBe('INDEXEDDB_CACHE');
+      expect(second.kpi.totalMasuk).toBe(25);
+
+      // Logout purge via clearAllMasterSyncCache -> cache terhapus & fetch ulang
+      await clearAllMasterSyncCache();
+      await getInventoryMutations({
+        startDate: '2026-10-01',
+        endDate: '2026-10-31',
+      });
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+      clearInventoryMutationCache();
     });
 
     it('should fetch product stock ledger from /api/products/mutations?mode=ledger', async () => {
