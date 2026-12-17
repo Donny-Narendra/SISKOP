@@ -1,16 +1,19 @@
-import { markDataOrigin, type DataOrigin } from './dataOrigin';
+import { markDataOrigin, peekDataOrigin, type DataOrigin } from './dataOrigin';
 import {
   computeLocalInventoryValuation,
   type ProductValuationInput,
 } from './financialReportCache';
 
 export const CLOSING_ARCHIVE_CACHE_DB_NAME = 'siskop_closing_archive_cache_v1';
-export const CLOSING_ARCHIVE_CACHE_DB_VERSION = 1;
+export const CLOSING_ARCHIVE_CACHE_DB_VERSION = 2;
 export const MONTHLY_ARCHIVE_STORE_NAME = 'monthly_archives';
 export const YEAR_END_ARCHIVE_STORE_NAME = 'year_end_archives';
+export const RAT_PREVIEW_STORE_NAME = 'rat_previews';
 export const CLOSING_ARCHIVE_COOLDOWN_MS = 15_000;
+export const RAT_PREVIEW_COOLDOWN_MS = 15_000;
 export const MAX_CACHED_MONTHLY_ARCHIVES = 12;
 export const MAX_CACHED_YEAR_END_ARCHIVES = 5;
+export const MAX_CACHED_RAT_PREVIEWS = 3;
 
 export interface CachedMonthlyArchiveEntry<TMember = any> {
   cacheKey: string; // monthly:${year}-${month}
@@ -48,8 +51,37 @@ export interface YearEndArchiveLoadResult<TPreview = any, TAdjustment = any> {
   fromCache: boolean;
 }
 
+export interface CachedRatPreviewEntry<TPayload = any> {
+  cacheKey: string; // rat_preview:${year}
+  fiscalYear: number;
+  previewStamp: string;
+  payload: TPayload;
+  syncedAt: string;
+  lastCheckedAt: number;
+  lastAccessedAt: number;
+}
+
+export interface HydrateRatPreviewOptions {
+  previewOrigin?: DataOrigin;
+  membersOrigin?: DataOrigin;
+  settings?: {
+    reserve_fund_pct?: number;
+    member_borrower_pct?: number;
+    member_depositor_pct?: number;
+    management_fund_pct?: number;
+    employee_fund_pct?: number;
+    social_fund_pct?: number;
+    education_fund_pct?: number;
+    payout_method?: 'CASH_PAYOUT' | 'CREDIT_SAVINGS' | string;
+    shu_distribution_basis?: 'ACCRUAL' | 'REALIZED_CASH' | string;
+  } | null;
+  exMemberUnclaimedShuMode?: 'CASH_PAYOUT' | 'ACCRUED_PAYABLE';
+}
+
 const memoryMonthlyCache = new Map<string, CachedMonthlyArchiveEntry<any>>();
 const memoryYearEndCache = new Map<string, CachedYearEndArchiveEntry<any, any>>();
+const memoryRatPreviewCache = new Map<string, CachedRatPreviewEntry<any>>();
+const ratPreviewCooldownMap = new Map<number, number>();
 
 let cachedIdbFactory: IDBFactory | null = null;
 let cachedOpenPromise: Promise<IDBDatabase | null> | null = null;
@@ -79,6 +111,10 @@ export function buildMonthlyArchiveKey(year: number, month: number): string {
 
 export function buildYearEndArchiveKey(year: number): string {
   return `yearend:${year}`;
+}
+
+export function buildRatPreviewKey(year: number): string {
+  return `rat_preview:${year}`;
 }
 
 export function buildYearEndArchiveStamp(params: {
@@ -164,6 +200,9 @@ function openClosingArchiveDb(): Promise<IDBDatabase | null> {
           if (!db.objectStoreNames.contains(YEAR_END_ARCHIVE_STORE_NAME)) {
             db.createObjectStore(YEAR_END_ARCHIVE_STORE_NAME, { keyPath: 'cacheKey' });
           }
+          if (!db.objectStoreNames.contains(RAT_PREVIEW_STORE_NAME)) {
+            db.createObjectStore(RAT_PREVIEW_STORE_NAME, { keyPath: 'cacheKey' });
+          }
         } catch {
           // memory fallback
         }
@@ -186,6 +225,10 @@ function openClosingArchiveDb(): Promise<IDBDatabase | null> {
         if (cachedOpenPromise === openPromise) cachedOpenPromise = null;
         finish(null);
       };
+      req.onblocked = () => {
+        if (cachedOpenPromise === openPromise) cachedOpenPromise = null;
+        finish(null);
+      };
     } catch {
       resolve(null);
     }
@@ -205,6 +248,14 @@ async function runStoreOp<T>(
   if (!db) return { ok: false };
   return new Promise((resolve) => {
     try {
+      if (
+        db.objectStoreNames &&
+        typeof db.objectStoreNames.contains === 'function' &&
+        !db.objectStoreNames.contains(storeName)
+      ) {
+        resolve({ ok: false });
+        return;
+      }
       const tx = db.transaction(storeName, mode);
       const store = tx.objectStore(storeName);
       const req = exec(store);
@@ -226,7 +277,8 @@ async function runStoreOp<T>(
 async function pruneStoreLru(
   storeName: string,
   memMap: Map<string, { cacheKey: string; lastAccessedAt: number }>,
-  maxEntries: number
+  maxEntries: number,
+  onEvict?: (victim: { cacheKey: string; fiscalYear?: number }) => void
 ): Promise<void> {
   if (memMap.size > maxEntries) {
     const sorted = Array.from(memMap.values()).sort(
@@ -234,13 +286,12 @@ async function pruneStoreLru(
     );
     for (const victim of sorted.slice(0, sorted.length - maxEntries)) {
       memMap.delete(victim.cacheKey);
+      onEvict?.(victim as { cacheKey: string; fiscalYear?: number });
     }
   }
-  const allRes = await runStoreOp<Array<{ cacheKey: string; lastAccessedAt?: number }>>(
-    storeName,
-    'readonly',
-    (s) => s.getAll()
-  );
+  const allRes = await runStoreOp<
+    Array<{ cacheKey: string; fiscalYear?: number; lastAccessedAt?: number }>
+  >(storeName, 'readonly', (s) => s.getAll());
   if (!allRes.ok || !Array.isArray(allRes.value) || allRes.value.length <= maxEntries) {
     return;
   }
@@ -250,6 +301,7 @@ async function pruneStoreLru(
   for (const victim of sorted.slice(0, sorted.length - maxEntries)) {
     if (victim?.cacheKey) {
       memMap.delete(victim.cacheKey);
+      onEvict?.(victim);
       await runStoreOp(storeName, 'readwrite', (s) => s.delete(victim.cacheKey));
     }
   }
@@ -482,11 +534,610 @@ export async function loadYearEndArchiveWithCache<TPreview = any, TAdjustment = 
   };
 }
 
+// ─── Running-Year Preview Cache & 894-Member Hydration (RAT-1) ───────────────
+
+export function isRatPreviewWithinCooldown(
+  year: number,
+  nowMs = Date.now()
+): boolean {
+  const lastChecked = ratPreviewCooldownMap.get(year);
+  if (lastChecked === undefined) return false;
+  const elapsed = nowMs - lastChecked;
+  return elapsed >= 0 && elapsed < RAT_PREVIEW_COOLDOWN_MS;
+}
+
+export function markRatPreviewChecked(
+  year: number,
+  nowMs = Date.now()
+): void {
+  ratPreviewCooldownMap.set(year, nowMs);
+  const key = buildRatPreviewKey(year);
+  const mem = memoryRatPreviewCache.get(key);
+  if (mem) {
+    mem.lastCheckedAt = nowMs;
+    mem.lastAccessedAt = nextLruTs();
+  }
+}
+
+export async function getCachedRatPreview<TPayload = any>(
+  year: number
+): Promise<CachedRatPreviewEntry<TPayload> | null> {
+  const key = buildRatPreviewKey(year);
+  const mem = memoryRatPreviewCache.get(key);
+  if (mem) {
+    mem.lastAccessedAt = nextLruTs();
+    return clonePlain(mem) as CachedRatPreviewEntry<TPayload>;
+  }
+  const res = await runStoreOp<CachedRatPreviewEntry<TPayload> | undefined>(
+    RAT_PREVIEW_STORE_NAME,
+    'readonly',
+    (s) => s.get(key)
+  );
+  if (!res.ok || !res.value) return null;
+  const hydrated: CachedRatPreviewEntry<TPayload> = {
+    ...clonePlain(res.value),
+    lastAccessedAt: nextLruTs(),
+  };
+  memoryRatPreviewCache.set(key, hydrated);
+  return clonePlain(hydrated);
+}
+
+export async function setCachedRatPreview<TPayload = any>(
+  year: number,
+  data: {
+    payload: TPayload;
+    previewStamp: string;
+    syncedAt: string;
+    lastCheckedAt?: number;
+  }
+): Promise<void> {
+  const nowMs = data.lastCheckedAt ?? Date.now();
+  const record: CachedRatPreviewEntry<TPayload> = {
+    cacheKey: buildRatPreviewKey(year),
+    fiscalYear: year,
+    previewStamp: String(data.previewStamp || ''),
+    payload: clonePlain(data.payload),
+    syncedAt: data.syncedAt,
+    lastCheckedAt: nowMs,
+    lastAccessedAt: nextLruTs(),
+  };
+  memoryRatPreviewCache.set(record.cacheKey, record);
+  ratPreviewCooldownMap.set(year, nowMs);
+  await runStoreOp(RAT_PREVIEW_STORE_NAME, 'readwrite', (s) => s.put(record));
+  await pruneStoreLru(
+    RAT_PREVIEW_STORE_NAME,
+    memoryRatPreviewCache,
+    MAX_CACHED_RAT_PREVIEWS,
+    (victim) => {
+      if (typeof victim.fiscalYear === 'number') {
+        ratPreviewCooldownMap.delete(victim.fiscalYear);
+      } else {
+        const match = String(victim.cacheKey || '').match(/^rat_preview:(\d+)$/);
+        if (match) ratPreviewCooldownMap.delete(Number(match[1]));
+      }
+    }
+  );
+}
+
+export async function invalidateRatPreviewCache(year?: number): Promise<void> {
+  if (year !== undefined && Number.isFinite(year)) {
+    const key = buildRatPreviewKey(year);
+    memoryRatPreviewCache.delete(key);
+    ratPreviewCooldownMap.delete(year);
+    await runStoreOp(RAT_PREVIEW_STORE_NAME, 'readwrite', (s) => s.delete(key)).catch(
+      () => {}
+    );
+    return;
+  }
+  memoryRatPreviewCache.clear();
+  ratPreviewCooldownMap.clear();
+  await runStoreOp(RAT_PREVIEW_STORE_NAME, 'readwrite', (s) => s.clear()).catch(() => {});
+}
+
+/**
+ * Pure 894-member hydration engine for RAT-1: merges compact server contribution rows
+ * (`?skip_member_profiles=1`) with local cached `'anggota'` rows (including 0-contribution
+ * active members) and preserves `PENDING_RAT` ex-members with Rp 0 discrepancy vs server.
+ */
+export function hydrateRatPreviewWithCachedMembers<TPreview extends Record<string, any>>(
+  compactPreview: TPreview,
+  cachedActiveMembers: ReadonlyArray<Record<string, any>>,
+  options?: HydrateRatPreviewOptions
+): TPreview {
+  const previewOrigin: DataOrigin =
+    options?.previewOrigin ?? peekDataOrigin(compactPreview) ?? 'D1_LIVE';
+  const membersOrigin: DataOrigin =
+    options?.membersOrigin ?? peekDataOrigin(cachedActiveMembers) ?? 'INDEXEDDB_CACHE';
+
+  const nextPreview = clonePlain(compactPreview) as Record<string, any>;
+  const rawRows: Array<Record<string, any>> = Array.isArray(nextPreview.memberRows)
+    ? nextPreview.memberRows
+    : [];
+
+  if (nextPreview.isClosed) {
+    const closedRows = rawRows.map((row) => {
+      const tagged = {
+        ...row,
+        memberProfileOrigin: (row.memberProfileOrigin as DataOrigin | undefined) ?? previewOrigin,
+        contributionOrigin: (row.contributionOrigin as DataOrigin | undefined) ?? previewOrigin,
+      };
+      markDataOrigin(tagged, previewOrigin, { deep: false });
+      return tagged;
+    });
+    nextPreview.memberRows = closedRows;
+    markDataOrigin(nextPreview, previewOrigin, { deep: false });
+    return nextPreview as TPreview;
+  }
+
+  const exMemberRowsRaw: Array<Record<string, any>> = [];
+  const exMemberIds = new Set<string>();
+  for (const r of rawRows) {
+    if (!r || !r.memberId) continue;
+    const isEx = Boolean(
+      r.isExMember ||
+        r.settlementId ||
+        r.memberStatus === 'RESIGNED' ||
+        r.memberStatus === 'RESIGNED_DEBT'
+    );
+    if (isEx) {
+      exMemberRowsRaw.push(r);
+      exMemberIds.add(String(r.memberId));
+    }
+  }
+
+  const activeContribById = new Map<
+    string,
+    {
+      totalSavingsContribution: number;
+      totalTransactionContribution: number;
+      raw: Record<string, any>;
+    }
+  >();
+  for (const r of rawRows) {
+    if (!r || !r.memberId) continue;
+    const mId = String(r.memberId);
+    if (exMemberIds.has(mId)) continue;
+    activeContribById.set(mId, {
+      totalSavingsContribution: Math.max(0, Math.round(Number(r.totalSavingsContribution) || 0)),
+      totalTransactionContribution: Math.max(
+        0,
+        Math.round(Number(r.totalTransactionContribution) || 0)
+      ),
+      raw: r,
+    });
+  }
+
+  const cachedMemberById = new Map<string, Record<string, any>>();
+  for (const m of cachedActiveMembers ?? []) {
+    if (m && m.id) {
+      cachedMemberById.set(String(m.id), m);
+    }
+  }
+
+  interface HydratedInputRow {
+    memberId: string;
+    nrp: string;
+    nama: string;
+    nomor_referensi: string | null;
+    satker: string | null;
+    tanggal_lahir: string | null;
+    memberStatus: 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
+    isExMember: boolean;
+    settlementId: string | null;
+    settlementDate: string | null;
+    activeSisaKliring: number;
+    totalSavingsContribution: number;
+    totalTransactionContribution: number;
+    memberProfileOrigin: DataOrigin;
+    contributionOrigin: DataOrigin;
+    payoutStatus?: string;
+    exMemberPayoutMode?: 'CASH_PAYOUT' | 'ACCRUED_PAYABLE' | 'OFFSET_TO_DEBT';
+  }
+
+  const memberInputs: HydratedInputRow[] = [];
+  const seenActiveIds = new Set<string>();
+
+  for (const m of cachedActiveMembers ?? []) {
+    if (!m || !m.id) continue;
+    const mId = String(m.id);
+    if (exMemberIds.has(mId) || seenActiveIds.has(mId)) continue;
+    const isActive =
+      String(m.status || 'aktif').toLowerCase() === 'aktif' &&
+      String(m.membership_status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+    if (!isActive) continue;
+
+    seenActiveIds.add(mId);
+    const contrib = activeContribById.get(mId);
+    const memberProfileOrigin = peekDataOrigin(m) ?? membersOrigin;
+    memberInputs.push({
+      memberId: mId,
+      nrp: String(m.nrp ?? ''),
+      nama: String(m.nama ?? ''),
+      nomor_referensi: (m.nomor_referensi ?? null) as string | null,
+      satker: (m.satker ?? null) as string | null,
+      tanggal_lahir: (m.tanggal_lahir ?? null) as string | null,
+      memberStatus: 'ACTIVE',
+      isExMember: false,
+      settlementId: null,
+      settlementDate: null,
+      activeSisaKliring: 0,
+      totalSavingsContribution: contrib?.totalSavingsContribution ?? 0,
+      totalTransactionContribution: contrib?.totalTransactionContribution ?? 0,
+      memberProfileOrigin,
+      contributionOrigin: previewOrigin,
+    });
+  }
+
+  for (const [mId, contrib] of activeContribById.entries()) {
+    if (seenActiveIds.has(mId) || exMemberIds.has(mId)) continue;
+    seenActiveIds.add(mId);
+    const fallbackMember = cachedMemberById.get(mId);
+    const memberProfileOrigin = fallbackMember
+      ? (peekDataOrigin(fallbackMember) ?? membersOrigin)
+      : previewOrigin;
+    memberInputs.push({
+      memberId: mId,
+      nrp: String(fallbackMember?.nrp ?? contrib.raw?.nrp ?? ''),
+      nama: String(fallbackMember?.nama ?? contrib.raw?.nama ?? ''),
+      nomor_referensi: (fallbackMember?.nomor_referensi ??
+        contrib.raw?.nomor_referensi ??
+        null) as string | null,
+      satker: (fallbackMember?.satker ?? contrib.raw?.satker ?? null) as string | null,
+      tanggal_lahir: (fallbackMember?.tanggal_lahir ??
+        contrib.raw?.tanggal_lahir ??
+        null) as string | null,
+      memberStatus: 'ACTIVE',
+      isExMember: false,
+      settlementId: null,
+      settlementDate: null,
+      activeSisaKliring: 0,
+      totalSavingsContribution: contrib.totalSavingsContribution,
+      totalTransactionContribution: contrib.totalTransactionContribution,
+      memberProfileOrigin,
+      contributionOrigin: previewOrigin,
+    });
+  }
+
+  for (const ex of exMemberRowsRaw) {
+    const mId = String(ex.memberId);
+    const activeSisaKliring = Math.max(0, Math.round(Number(ex.activeSisaKliring ?? 0)));
+    const memberStatus: 'RESIGNED' | 'RESIGNED_DEBT' =
+      ex.memberStatus === 'RESIGNED_DEBT' || activeSisaKliring > 0
+        ? 'RESIGNED_DEBT'
+        : 'RESIGNED';
+    memberInputs.push({
+      memberId: mId,
+      nrp: String(ex.nrp ?? ''),
+      nama: String(ex.nama ?? 'Eks-Anggota'),
+      nomor_referensi: (ex.nomor_referensi ?? null) as string | null,
+      satker: (ex.satker ?? null) as string | null,
+      tanggal_lahir: (ex.tanggal_lahir ?? null) as string | null,
+      memberStatus,
+      isExMember: true,
+      settlementId: (ex.settlementId ?? null) as string | null,
+      settlementDate: (ex.settlementDate ?? null) as string | null,
+      activeSisaKliring,
+      totalSavingsContribution: Math.max(0, Math.round(Number(ex.totalSavingsContribution) || 0)),
+      totalTransactionContribution: Math.max(
+        0,
+        Math.round(Number(ex.totalTransactionContribution) || 0)
+      ),
+      memberProfileOrigin: (ex.memberProfileOrigin as DataOrigin | undefined) ?? previewOrigin,
+      contributionOrigin: previewOrigin,
+      ...(ex.payoutStatus !== undefined ? { payoutStatus: ex.payoutStatus } : {}),
+      ...(ex.exMemberPayoutMode !== undefined
+        ? { exMemberPayoutMode: ex.exMemberPayoutMode }
+        : {}),
+    });
+  }
+
+  const netShuAmount = Math.round(Number(nextPreview.netShuAmount) || 0);
+  const deferredMargin = Math.max(
+    0,
+    Math.round(
+      Number(
+        nextPreview.deferredStoreCreditMargin ??
+          nextPreview.liquidity?.deferredStoreCreditMargin ??
+          0
+      )
+    )
+  );
+  const realizedCashShu = Math.max(0, netShuAmount - deferredMargin);
+
+  const settingsOpt = options?.settings ?? null;
+  const basis: 'ACCRUAL' | 'REALIZED_CASH' =
+    String(
+      settingsOpt?.shu_distribution_basis ?? nextPreview.shuDistributionBasis ?? 'ACCRUAL'
+    ).toUpperCase() === 'REALIZED_CASH'
+      ? 'REALIZED_CASH'
+      : 'ACCRUAL';
+  const distributableShuBase =
+    settingsOpt !== null
+      ? basis === 'REALIZED_CASH'
+        ? realizedCashShu
+        : netShuAmount
+      : Math.max(
+          0,
+          Math.round(
+            Number(
+              nextPreview.distributableShuBase ??
+                (basis === 'REALIZED_CASH' ? realizedCashShu : netShuAmount)
+            )
+          )
+        );
+
+  let reserveFundAmount: number;
+  let memberBorrowerPool: number;
+  let memberDepositorPool: number;
+  let managementFundAmount: number;
+  let employeeFundAmount: number;
+  let socialFundAmount: number;
+  let educationFundAmount: number;
+  let otherFundAmount: number;
+  let memberShuTotal: number;
+  let jasaUsahaPool: number;
+  let jasaModalPool: number;
+
+  if (settingsOpt) {
+    const distributableShu = Math.max(0, Math.round(Number(distributableShuBase) || 0));
+    reserveFundAmount = Math.round(
+      distributableShu * (Number(settingsOpt.reserve_fund_pct ?? 20) / 100)
+    );
+    memberBorrowerPool = Math.round(
+      distributableShu * (Number(settingsOpt.member_borrower_pct ?? 30) / 100)
+    );
+    memberDepositorPool = Math.round(
+      distributableShu * (Number(settingsOpt.member_depositor_pct ?? 25) / 100)
+    );
+    managementFundAmount = Math.round(
+      distributableShu * (Number(settingsOpt.management_fund_pct ?? 10) / 100)
+    );
+    employeeFundAmount = Math.round(
+      distributableShu * (Number(settingsOpt.employee_fund_pct ?? 5) / 100)
+    );
+    socialFundAmount = Math.round(
+      distributableShu * (Number(settingsOpt.social_fund_pct ?? 5) / 100)
+    );
+    educationFundAmount = Math.max(
+      0,
+      distributableShu -
+        reserveFundAmount -
+        memberBorrowerPool -
+        memberDepositorPool -
+        managementFundAmount -
+        employeeFundAmount -
+        socialFundAmount
+    );
+    memberShuTotal = memberBorrowerPool + memberDepositorPool;
+    otherFundAmount =
+      managementFundAmount + employeeFundAmount + socialFundAmount + educationFundAmount;
+    jasaUsahaPool = memberBorrowerPool;
+    jasaModalPool = memberDepositorPool;
+  } else {
+    reserveFundAmount = Math.round(Number(nextPreview.reserveFundAmount) || 0);
+    memberBorrowerPool = Math.round(
+      Number(nextPreview.memberBorrowerPool ?? nextPreview.jasaUsahaPool) || 0
+    );
+    memberDepositorPool = Math.round(
+      Number(nextPreview.memberDepositorPool ?? nextPreview.jasaModalPool) || 0
+    );
+    managementFundAmount = Math.round(Number(nextPreview.managementFundAmount) || 0);
+    employeeFundAmount = Math.round(Number(nextPreview.employeeFundAmount) || 0);
+    socialFundAmount = Math.round(Number(nextPreview.socialFundAmount) || 0);
+    educationFundAmount = Math.round(Number(nextPreview.educationFundAmount) || 0);
+    otherFundAmount = Math.round(
+      Number(
+        nextPreview.otherFundAmount ??
+          managementFundAmount + employeeFundAmount + socialFundAmount + educationFundAmount
+      ) || 0
+    );
+    memberShuTotal = Math.round(
+      Number(nextPreview.memberShuTotal ?? memberBorrowerPool + memberDepositorPool) || 0
+    );
+    jasaUsahaPool = Math.round(Number(nextPreview.jasaUsahaPool ?? memberBorrowerPool) || 0);
+    jasaModalPool = Math.round(Number(nextPreview.jasaModalPool ?? memberDepositorPool) || 0);
+  }
+
+  const inferredExAccrued =
+    Number(nextPreview.shuAccruedPayable || 0) > 0 ||
+    exMemberRowsRaw.some(
+      (r) =>
+        r.exMemberPayoutMode === 'ACCRUED_PAYABLE' ||
+        String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE'
+    );
+  const exMemberUnclaimedMode: 'CASH_PAYOUT' | 'ACCRUED_PAYABLE' =
+    options?.exMemberUnclaimedShuMode !== undefined
+      ? options.exMemberUnclaimedShuMode === 'ACCRUED_PAYABLE'
+        ? 'ACCRUED_PAYABLE'
+        : 'CASH_PAYOUT'
+      : inferredExAccrued
+        ? 'ACCRUED_PAYABLE'
+        : 'CASH_PAYOUT';
+
+  const totalAllMembersSavings = memberInputs.reduce(
+    (sum, m) => sum + m.totalSavingsContribution,
+    0
+  );
+  const totalAllMembersTransactions = memberInputs.reduce(
+    (sum, m) => sum + m.totalTransactionContribution,
+    0
+  );
+
+  const memberRows = memberInputs.map((m) => {
+    const jasaModalAmount =
+      totalAllMembersSavings > 0
+        ? Math.round((m.totalSavingsContribution / totalAllMembersSavings) * jasaModalPool)
+        : 0;
+    const jasaUsahaAmount =
+      totalAllMembersTransactions > 0
+        ? Math.round(
+            (m.totalTransactionContribution / totalAllMembersTransactions) * jasaUsahaPool
+          )
+        : 0;
+    const totalShuReceived = jasaModalAmount + jasaUsahaAmount;
+
+    if (!m.isExMember) {
+      const row = {
+        memberId: m.memberId,
+        nrp: m.nrp,
+        nama: m.nama,
+        nomor_referensi: m.nomor_referensi,
+        satker: m.satker,
+        tanggal_lahir: m.tanggal_lahir,
+        memberStatus: 'ACTIVE' as const,
+        isExMember: false,
+        settlementId: null,
+        settlementDate: null,
+        activeSisaKliring: 0,
+        sisaKliringDeduction: 0,
+        remainingSisaKliringAfterShu: 0,
+        totalSavingsContribution: m.totalSavingsContribution,
+        totalTransactionContribution: m.totalTransactionContribution,
+        jasaModalAmount,
+        jasaUsahaAmount,
+        totalShuReceived,
+        netShuPayable: totalShuReceived,
+        memberProfileOrigin: m.memberProfileOrigin,
+        contributionOrigin: m.contributionOrigin,
+      };
+      markDataOrigin(row, previewOrigin, { deep: false });
+      return row;
+    }
+
+    const activeSisaKliring = Math.max(0, Math.round(Number(m.activeSisaKliring ?? 0)));
+    const sisaKliringDeduction =
+      activeSisaKliring > 0 ? Math.min(totalShuReceived, activeSisaKliring) : 0;
+    const remainingSisaKliringAfterShu = Math.max(0, activeSisaKliring - sisaKliringDeduction);
+    const netShuPayable = Math.max(0, totalShuReceived - sisaKliringDeduction);
+    const exMemberPayoutMode: 'CASH_PAYOUT' | 'ACCRUED_PAYABLE' | 'OFFSET_TO_DEBT' =
+      sisaKliringDeduction > 0 && netShuPayable === 0
+        ? 'OFFSET_TO_DEBT'
+        : exMemberUnclaimedMode === 'ACCRUED_PAYABLE'
+          ? 'ACCRUED_PAYABLE'
+          : 'CASH_PAYOUT';
+
+    const row = {
+      memberId: m.memberId,
+      nrp: m.nrp,
+      nama: m.nama,
+      nomor_referensi: m.nomor_referensi,
+      satker: m.satker,
+      tanggal_lahir: m.tanggal_lahir,
+      memberStatus: m.memberStatus,
+      isExMember: true,
+      settlementId: m.settlementId,
+      settlementDate: m.settlementDate,
+      activeSisaKliring,
+      sisaKliringDeduction,
+      remainingSisaKliringAfterShu,
+      totalSavingsContribution: m.totalSavingsContribution,
+      totalTransactionContribution: m.totalTransactionContribution,
+      jasaModalAmount,
+      jasaUsahaAmount,
+      totalShuReceived,
+      netShuPayable,
+      exMemberPayoutMode,
+      memberProfileOrigin: m.memberProfileOrigin,
+      contributionOrigin: m.contributionOrigin,
+    };
+    markDataOrigin(row, previewOrigin, { deep: false });
+    return row;
+  });
+
+  memberRows.sort((a, b) =>
+    b.totalShuReceived !== a.totalShuReceived
+      ? b.totalShuReceived - a.totalShuReceived
+      : String(a.nama || '').localeCompare(String(b.nama || ''), 'id')
+  );
+
+  const totalDistributedToMembers = memberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+  const exMemberRows = memberRows.filter((r) => r.isExMember);
+  const activeMemberRows = memberRows.filter((r) => !r.isExMember);
+  const exMemberCount = exMemberRows.length;
+  const exMemberShuTotal = exMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+  const totalSisaKliringOffset = exMemberRows.reduce(
+    (s, r) => s + Math.max(0, Math.round(Number(r.sisaKliringDeduction ?? 0))),
+    0
+  );
+  const exMemberNetTotal = exMemberRows.reduce(
+    (s, r) => s + Math.max(0, Math.round(Number(r.netShuPayable ?? r.totalShuReceived))),
+    0
+  );
+  const exMemberCashOut =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE' ? 0 : exMemberNetTotal;
+  const shuAccruedPayable =
+    exMemberUnclaimedMode === 'ACCRUED_PAYABLE' ? exMemberNetTotal : 0;
+  const activeMembersTotalShu = activeMemberRows.reduce((s, r) => s + r.totalShuReceived, 0);
+
+  const closingCashBalance = Math.round(Number(nextPreview.closingCashBalance) || 0);
+  const closingMemberSavings = Math.round(Number(nextPreview.closingMemberSavings) || 0);
+  const payoutMethod: 'CASH_PAYOUT' | 'CREDIT_SAVINGS' =
+    settingsOpt?.payout_method !== undefined
+      ? String(settingsOpt.payout_method).toUpperCase() === 'CREDIT_SAVINGS'
+        ? 'CREDIT_SAVINGS'
+        : 'CASH_PAYOUT'
+      : Math.round(Number(nextPreview.postShuMemberSavings) || 0) > closingMemberSavings
+        ? 'CREDIT_SAVINGS'
+        : 'CASH_PAYOUT';
+
+  const postShuCashBalance =
+    payoutMethod === 'CASH_PAYOUT'
+      ? closingCashBalance -
+        (exMemberCount === 0
+          ? memberShuTotal
+          : activeMembersTotalShu + exMemberCashOut)
+      : closingCashBalance - exMemberCashOut;
+  const postShuMemberSavings =
+    payoutMethod === 'CREDIT_SAVINGS'
+      ? closingMemberSavings +
+        (exMemberCount === 0 ? totalDistributedToMembers : activeMembersTotalShu)
+      : closingMemberSavings;
+
+  const hydratedPreview = {
+    ...nextPreview,
+    postShuCashBalance,
+    postShuMemberSavings,
+    reserveFundAmount,
+    memberBorrowerPool,
+    memberDepositorPool,
+    managementFundAmount,
+    employeeFundAmount,
+    socialFundAmount,
+    educationFundAmount,
+    otherFundAmount,
+    memberShuTotal,
+    jasaUsahaPool,
+    jasaModalPool,
+    totalDistributedToMembers,
+    totalAllMembersSavings,
+    totalAllMembersTransactions,
+    memberRows,
+    realizedCashShu,
+    shuDistributionBasis: basis,
+    distributableShuBase: Math.max(0, Math.round(Number(distributableShuBase) || 0)),
+    ...(exMemberCount > 0 || nextPreview.shuAccruedPayable !== undefined
+      ? { shuAccruedPayable }
+      : {}),
+    ...(exMemberCount > 0 || nextPreview.totalSisaKliringOffset !== undefined
+      ? { totalSisaKliringOffset }
+      : {}),
+    ...(exMemberCount > 0 || nextPreview.exMemberCount !== undefined
+      ? { exMemberCount, exMemberShuTotal }
+      : {}),
+  };
+
+  markDataOrigin(hydratedPreview, previewOrigin, { deep: false });
+  return hydratedPreview as unknown as TPreview;
+}
+
 export async function clearAllClosingArchiveCache(): Promise<void> {
   memoryMonthlyCache.clear();
   memoryYearEndCache.clear();
+  memoryRatPreviewCache.clear();
+  ratPreviewCooldownMap.clear();
   await Promise.all([
     runStoreOp(MONTHLY_ARCHIVE_STORE_NAME, 'readwrite', (s) => s.clear()).catch(() => {}),
     runStoreOp(YEAR_END_ARCHIVE_STORE_NAME, 'readwrite', (s) => s.clear()).catch(() => {}),
+    runStoreOp(RAT_PREVIEW_STORE_NAME, 'readwrite', (s) => s.clear()).catch(() => {}),
   ]);
 }

@@ -1,5 +1,8 @@
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMonthlyArchiveCacheFrom } from '../utils/closingArchiveCache';
+import {
+  invalidateMonthlyArchiveCacheFrom,
+  invalidateRatPreviewCache,
+} from '../utils/closingArchiveCache';
 
 export type MonthlyMemberSummaryStatus = 'ACTIVE' | 'RESIGNED' | 'RESIGNED_DEBT';
 
@@ -759,10 +762,13 @@ export async function saveMonthlyClosing(
         skipCascade: options?.skipCascade,
       }),
     });
-    await invalidateMonthlyArchiveCacheFrom(
-      payload.snapshot.fiscalYear,
-      payload.snapshot.periodMonth
-    ).catch(() => {});
+    await Promise.all([
+      invalidateMonthlyArchiveCacheFrom(
+        payload.snapshot.fiscalYear,
+        payload.snapshot.periodMonth
+      ).catch(() => {}),
+      invalidateRatPreviewCache(payload.snapshot.fiscalYear).catch(() => {}),
+    ]);
     return mapMonthlyClosingRow(res.closing);
   } catch (err: unknown) {
     const msg =

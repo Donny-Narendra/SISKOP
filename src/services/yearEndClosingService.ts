@@ -1,6 +1,16 @@
 import { apiFetch } from '../lib/apiClient';
-import { invalidateYearEndArchiveCache } from '../utils/closingArchiveCache';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getCachedRatPreview,
+  hydrateRatPreviewWithCachedMembers,
+  invalidateRatPreviewCache,
+  invalidateYearEndArchiveCache,
+  isRatPreviewWithinCooldown,
+  markRatPreviewChecked,
+  setCachedRatPreview,
+} from '../utils/closingArchiveCache';
+import { peekDataOrigin, type DataOrigin } from '../utils/dataOrigin';
+import { invalidateMasterCache, type SyncVersionsResponse } from '../utils/masterSyncCache';
+import { getSyncedMembers } from './memberService';
 
 export type ShuPayoutMethod = 'CASH_PAYOUT' | 'CREDIT_SAVINGS';
 export type ShuDistributionBasis = 'ACCRUAL' | 'REALIZED_CASH';
@@ -86,6 +96,8 @@ export interface MemberShuPreviewRow extends MemberContributionInput {
   netShuPayable?: number;
   remainingBonAfterShu?: number;
   exMemberPayoutMode?: ExMemberShuPayoutMode;
+  memberProfileOrigin?: DataOrigin;
+  contributionOrigin?: DataOrigin;
 }
 
 export interface FiscalYearClosingRecord {
@@ -187,6 +199,44 @@ export interface YearEndClosingPreview {
     periodMonth?: number;
     cutoffDate?: string;
   };
+  previewStamp?: string;
+  memberProfilesSkipped?: boolean;
+  activeStoreCreditByMember?: Record<string, number>;
+}
+
+export interface YearEndPreviewStampsResponse {
+  year: number;
+  previewStamp: string;
+  hasDirtyFiscalMonth: boolean;
+  settingsUpdatedAt: string | null;
+  closingStatus: string | null;
+  closingUpdatedAt: string | null;
+  monthlyArchiveCount: number;
+  monthlyMaxPeriodMonth: number;
+  monthlyMaxUpdatedAt: string | null;
+  pendingSettlementCount: number;
+  pendingSettlementMaxUpdatedAt: string | null;
+  settings: RatShuSettings;
+  closing: FiscalYearClosingRecord | null;
+  syncVersions: SyncVersionsResponse;
+}
+
+export interface LoadSyncedRatPreviewOptions {
+  settingsInput?: RatShuSettings;
+  exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
+  forceRefresh?: boolean;
+  nowMs?: number;
+}
+
+export interface LoadSyncedRatPreviewResult {
+  preview: YearEndClosingPreview;
+  origin: DataOrigin;
+  previewOrigin: DataOrigin;
+  membersOrigin: DataOrigin;
+  fromCache: boolean;
+  stampsChecked: boolean;
+  stamps?: YearEndPreviewStampsResponse;
+  syncedAt: string;
 }
 
 export interface ExecuteYearEndClosingOptions {
@@ -577,9 +627,23 @@ export function recalculatePreviewWithSettings(
           sisaKliringDeduction: 0,
           remainingSisaKliringAfterShu: 0,
           netShuPayable: row.totalShuReceived,
+          ...(orig.memberProfileOrigin !== undefined
+            ? { memberProfileOrigin: orig.memberProfileOrigin }
+            : {}),
+          ...(orig.contributionOrigin !== undefined
+            ? { contributionOrigin: orig.contributionOrigin }
+            : {}),
         };
       }
-      return row;
+      return {
+        ...row,
+        ...(orig?.memberProfileOrigin !== undefined
+          ? { memberProfileOrigin: orig.memberProfileOrigin }
+          : {}),
+        ...(orig?.contributionOrigin !== undefined
+          ? { contributionOrigin: orig.contributionOrigin }
+          : {}),
+      };
     }
 
     const activeSisaKliring = Math.max(0, Math.round(Number(orig?.activeSisaKliring ?? 0)));
@@ -607,6 +671,12 @@ export function recalculatePreviewWithSettings(
       remainingSisaKliringAfterShu,
       netShuPayable,
       exMemberPayoutMode,
+      ...(orig?.memberProfileOrigin !== undefined
+        ? { memberProfileOrigin: orig.memberProfileOrigin }
+        : {}),
+      ...(orig?.contributionOrigin !== undefined
+        ? { contributionOrigin: orig.contributionOrigin }
+        : {}),
     };
   });
 
@@ -948,6 +1018,8 @@ export async function saveYearEndSettings(settings: RatShuSettings): Promise<Rat
     }),
   });
 
+  await invalidateRatPreviewCache(normalized.fiscal_year).catch(() => {});
+
   return res?.settings
     ? normalizeRatSettings(res.settings, normalized.fiscal_year)
     : normalized;
@@ -977,29 +1049,61 @@ export async function getFiscalYearClosingsHistory(): Promise<FiscalYearClosingR
   }
 }
 
+function appendSettingsQueryParams(
+  params: URLSearchParams,
+  settingsInput?: RatShuSettings
+): void {
+  if (!settingsInput) return;
+  if (settingsInput.shu_distribution_basis) {
+    params.set('shu_distribution_basis', settingsInput.shu_distribution_basis);
+  }
+  if (settingsInput.payout_method) {
+    params.set('payout_method', settingsInput.payout_method);
+  }
+  if (settingsInput.target_deposit_type_code) {
+    params.set('target_deposit_type_code', settingsInput.target_deposit_type_code);
+  }
+  params.set('reserve_fund_pct', String(settingsInput.reserve_fund_pct));
+  params.set('member_borrower_pct', String(settingsInput.member_borrower_pct));
+  params.set('member_depositor_pct', String(settingsInput.member_depositor_pct));
+  params.set('management_fund_pct', String(settingsInput.management_fund_pct));
+  params.set('employee_fund_pct', String(settingsInput.employee_fund_pct));
+  params.set('social_fund_pct', String(settingsInput.social_fund_pct));
+  params.set('education_fund_pct', String(settingsInput.education_fund_pct));
+}
+
+async function fetchYearEndPreviewStampsWithMeta(fiscalYear: number): Promise<{
+  stamps: YearEndPreviewStampsResponse;
+  hasSettings: boolean;
+}> {
+  const res = await apiFetch<YearEndPreviewStampsResponse>(
+    `/api/year-end?action=preview-stamps&year=${encodeURIComponent(String(fiscalYear))}`
+  );
+  return {
+    hasSettings: Boolean(res?.settings),
+    stamps: {
+      ...res,
+      settings: res?.settings
+        ? normalizeRatSettings(res.settings, fiscalYear)
+        : createDefaultRatSettings(fiscalYear),
+      closing: res?.closing ? mapClosingRecord(res.closing) : null,
+    },
+  };
+}
+
+export async function getYearEndPreviewStamps(
+  fiscalYear: number
+): Promise<YearEndPreviewStampsResponse> {
+  const { stamps } = await fetchYearEndPreviewStampsWithMeta(fiscalYear);
+  return stamps;
+}
+
 export async function computeYearEndPreview(
   fiscalYear: number,
   settingsInput?: RatShuSettings
 ): Promise<YearEndClosingPreview> {
   const params = new URLSearchParams({ year: String(fiscalYear) });
-  if (settingsInput) {
-    if (settingsInput.shu_distribution_basis) {
-      params.set('shu_distribution_basis', settingsInput.shu_distribution_basis);
-    }
-    if (settingsInput.payout_method) {
-      params.set('payout_method', settingsInput.payout_method);
-    }
-    if (settingsInput.target_deposit_type_code) {
-      params.set('target_deposit_type_code', settingsInput.target_deposit_type_code);
-    }
-    params.set('reserve_fund_pct', String(settingsInput.reserve_fund_pct));
-    params.set('member_borrower_pct', String(settingsInput.member_borrower_pct));
-    params.set('member_depositor_pct', String(settingsInput.member_depositor_pct));
-    params.set('management_fund_pct', String(settingsInput.management_fund_pct));
-    params.set('employee_fund_pct', String(settingsInput.employee_fund_pct));
-    params.set('social_fund_pct', String(settingsInput.social_fund_pct));
-    params.set('education_fund_pct', String(settingsInput.education_fund_pct));
-  }
+  appendSettingsQueryParams(params, settingsInput);
 
   const res = await apiFetch<{ preview: YearEndClosingPreview }>(
     `/api/year-end/preview?${params.toString()}`
@@ -1009,6 +1113,144 @@ export async function computeYearEndPreview(
     return recalculatePreviewWithSettings(res.preview, settingsInput);
   }
   return res.preview;
+}
+
+/**
+ * 3-stage RAT-1 loader:
+ * Stage 1: <15s in-memory cooldown -> 0 D1 calls, INDEXEDDB_CACHE.
+ * Stage 2: ?action=preview-stamps -> <=25 rows_read, 0 sales/sale_items/anggota when stamp matches and !hasDirtyFiscalMonth.
+ * Stage 3: ?skip_member_profiles=1 + getSyncedMembers('anggota') -> hydrate 894 members & cache as D1_LIVE.
+ */
+export async function loadSyncedRatPreview(
+  fiscalYear: number,
+  options?: LoadSyncedRatPreviewOptions
+): Promise<LoadSyncedRatPreviewResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cached = await getCachedRatPreview<YearEndClosingPreview>(fiscalYear);
+
+  if (!forceRefresh && cached && isRatPreviewWithinCooldown(fiscalYear, nowMs)) {
+    let trackedMembersOrigin: DataOrigin = 'INDEXEDDB_CACHE';
+    const cachedMembers = await getSyncedMembers({
+      onSyncMeta: (meta) => {
+        trackedMembersOrigin = meta.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE';
+      },
+    });
+    const membersOrigin: DataOrigin = peekDataOrigin(cachedMembers) ?? trackedMembersOrigin;
+    const preview = hydrateRatPreviewWithCachedMembers(cached.payload, cachedMembers, {
+      previewOrigin: 'INDEXEDDB_CACHE',
+      membersOrigin,
+      settings: options?.settingsInput,
+      exMemberUnclaimedShuMode: options?.exMemberUnclaimedShuMode,
+    });
+    return {
+      preview,
+      origin: 'INDEXEDDB_CACHE',
+      previewOrigin: 'INDEXEDDB_CACHE',
+      membersOrigin,
+      fromCache: true,
+      stampsChecked: false,
+      syncedAt: cached.syncedAt,
+    };
+  }
+
+  let stamps: YearEndPreviewStampsResponse | undefined;
+  let hasServerStampSettings = false;
+  let stampsChecked = false;
+
+  if (!forceRefresh && cached) {
+    const stampMeta = await fetchYearEndPreviewStampsWithMeta(fiscalYear);
+    stamps = stampMeta.stamps;
+    hasServerStampSettings = stampMeta.hasSettings;
+    stampsChecked = true;
+
+    const stampMatches =
+      Boolean(stamps.previewStamp) &&
+      cached.previewStamp === stamps.previewStamp &&
+      !stamps.hasDirtyFiscalMonth;
+
+    if (stampMatches) {
+      markRatPreviewChecked(fiscalYear, nowMs);
+      let trackedMembersOrigin: DataOrigin = 'INDEXEDDB_CACHE';
+      const cachedMembers = await getSyncedMembers({
+        prefetchedVersions: stamps.syncVersions,
+        onSyncMeta: (meta) => {
+          trackedMembersOrigin = meta.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE';
+        },
+      });
+      const membersOrigin: DataOrigin = peekDataOrigin(cachedMembers) ?? trackedMembersOrigin;
+      const preview = hydrateRatPreviewWithCachedMembers(cached.payload, cachedMembers, {
+        previewOrigin: 'INDEXEDDB_CACHE',
+        membersOrigin,
+        settings: options?.settingsInput ?? (hasServerStampSettings ? stamps.settings : undefined),
+        exMemberUnclaimedShuMode: options?.exMemberUnclaimedShuMode,
+      });
+      return {
+        preview,
+        origin: 'INDEXEDDB_CACHE',
+        previewOrigin: 'INDEXEDDB_CACHE',
+        membersOrigin,
+        fromCache: true,
+        stampsChecked: true,
+        stamps,
+        syncedAt: cached.syncedAt,
+      };
+    }
+  }
+
+  const params = new URLSearchParams({
+    year: String(fiscalYear),
+    skip_member_profiles: '1',
+  });
+  appendSettingsQueryParams(params, options?.settingsInput);
+
+  let trackedMembersOrigin: DataOrigin = 'INDEXEDDB_CACHE';
+  const [res, cachedMembers] = await Promise.all([
+    apiFetch<{ preview: YearEndClosingPreview }>(
+      `/api/year-end/preview?${params.toString()}`
+    ),
+    getSyncedMembers({
+      forceRefresh,
+      prefetchedVersions: !forceRefresh ? stamps?.syncVersions : undefined,
+      onSyncMeta: (meta) => {
+        trackedMembersOrigin = meta.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE';
+      },
+    }),
+  ]);
+
+  const syncedAt = new Date(nowMs).toISOString();
+  const compactPreview = res.preview;
+  const membersOrigin: DataOrigin = peekDataOrigin(cachedMembers) ?? trackedMembersOrigin;
+
+  if (!compactPreview.isClosed) {
+    const resolvedStamp = compactPreview.previewStamp || stamps?.previewStamp || '';
+    await setCachedRatPreview(fiscalYear, {
+      payload: compactPreview,
+      previewStamp: resolvedStamp,
+      syncedAt,
+      lastCheckedAt: nowMs,
+    });
+  }
+
+  const preview = hydrateRatPreviewWithCachedMembers(compactPreview, cachedMembers, {
+    previewOrigin: 'D1_LIVE',
+    membersOrigin,
+    settings: !compactPreview.isClosed
+      ? (options?.settingsInput ?? (hasServerStampSettings ? stamps?.settings : undefined))
+      : undefined,
+    exMemberUnclaimedShuMode: options?.exMemberUnclaimedShuMode,
+  });
+
+  return {
+    preview,
+    origin: 'D1_LIVE',
+    previewOrigin: 'D1_LIVE',
+    membersOrigin,
+    fromCache: false,
+    stampsChecked,
+    ...(stamps ? { stamps } : {}),
+    syncedAt,
+  };
 }
 
 export async function executeYearEndClosing(
@@ -1034,6 +1276,7 @@ export async function executeYearEndClosing(
 
   const invalidations: Promise<void>[] = [
     invalidateYearEndArchiveCache(fiscalYear),
+    invalidateRatPreviewCache(fiscalYear),
   ];
   if (
     (res.result.upgradedToResignedCount ?? 0) > 0 ||
@@ -1094,6 +1337,7 @@ export async function claimAccruedExMemberShu(
   await Promise.all([
     invalidateMasterCache('anggota').catch(() => {}),
     invalidateYearEndArchiveCache(payload.fiscalYear).catch(() => {}),
+    invalidateRatPreviewCache(fiscalYear).catch(() => {}),
   ]);
 
   return res.claim;
@@ -1209,7 +1453,10 @@ export async function recordPriorYearAdjustment(
     }),
   });
 
-  await invalidateYearEndArchiveCache(closedFiscalYear).catch(() => {});
+  await Promise.all([
+    invalidateYearEndArchiveCache(closedFiscalYear).catch(() => {}),
+    invalidateRatPreviewCache(closedFiscalYear).catch(() => {}),
+  ]);
 
   return {
     ...res.adjustment,
