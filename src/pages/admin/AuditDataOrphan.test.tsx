@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi } from 'vitest';
 import AuditDataOrphan from './AuditDataOrphan';
-import type { OrphanRecordItem } from '../../services/orphanAuditService';
+import type { ConsistencyScanResult } from '../../services/orphanAuditService';
 
 vi.mock('../../components/layout/AdminLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => (
@@ -19,207 +19,202 @@ vi.mock('../../context/FeedbackContext', () => ({
   }),
 }));
 
-describe('AuditDataOrphan Page', () => {
-  it('renders positive empty state when no orphan records are found', () => {
+describe('AuditDataOrphan Page (Cek Konsistensi 3 Mesin Pra-RAT)', () => {
+  it('renders Ready State on initial mount with Tahun Fiskal selector, Jalankan Pemeriksaan button, and 4 category summary cards', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/admin/audit-orphan']}>
-        <AuditDataOrphan initialItems={[]} initialScannedAt="2026-11-23T10:00:00.000Z" />
+        <AuditDataOrphan initialYear={2026} />
       </MemoryRouter>
     );
 
-    expect(html).toContain('Verifikasi &amp; Audit Data Orphan');
-    expect(html).toContain('Database Bersih &amp; Sinkron');
-    expect(html).toContain('Tidak Ditemukan Data Orphan — Seluruh Referensi Database Valid');
-    expect(html).toContain('Pindai Ulang Sekarang');
+    expect(html).toContain('Cek Konsistensi 3 Mesin (Pra-RAT)');
+    expect(html).toContain('data-testid="consistency-year-select"');
+    expect(html).toContain('data-testid="run-consistency-check-btn"');
+    expect(html).toContain('Jalankan Pemeriksaan');
+    expect(html).toContain('data-testid="consistency-ready-state"');
+
+    expect(html).toContain('data-testid="summary-card-engine1_loans"');
+    expect(html).toContain('Pinjaman');
+    expect(html).toContain('data-testid="summary-card-engine2_deposits"');
+    expect(html).toContain('Simpanan');
+    expect(html).toContain('data-testid="summary-card-engine3_flexible_credits"');
+    expect(html).toContain('Piutang Bergulir &amp; Kliring');
+    expect(html).toContain('data-testid="summary-card-cash_flow_integrity"');
+    expect(html).toContain('Buku Kas');
+
+    expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="summary-count-engine1_loans"/);
+    expect(html).not.toContain('data-testid="consistency-clean-banner"');
+    expect(html).not.toContain('Verifikasi &amp; Audit Data Orphan');
   });
 
-  it('renders CF-AFC2CE88 and CF-9F0EE1EF with cash-in impact summary of Rp 1.300.000', () => {
-    const sampleItems: OrphanRecordItem[] = [
-      {
-        id: 'afc2ce88-1111-4000-8000-000000000001',
-        sourceTable: 'cash_flow',
-        referenceCode: 'CF-AFC2CE88',
-        transactionDate: '2026-11-10T08:00:00.000Z',
-        moduleCategory: 'Arus Kas Pinjaman',
-        description: 'Angsuran Pinjaman Budi (99999998)',
-        amount: 500000,
-        direction: 'in',
-        missingTarget: 'loans',
-        reason: 'Kontrak pinjaman anggota 99999998 sudah dihapus dari tabel loans.',
-        rawRecord: { id: 'afc2ce88-1111-4000-8000-000000000001', amount: 500000 },
-      },
-      {
-        id: '9f0ee1ef-2222-4000-8000-000000000002',
-        sourceTable: 'cash_flow',
-        referenceCode: 'CF-9F0EE1EF',
-        transactionDate: '2026-11-11T09:00:00.000Z',
-        moduleCategory: 'Arus Kas Pinjaman',
-        description: 'Angsuran Pinjaman Andi (99999999)',
-        amount: 800000,
-        direction: 'in',
-        missingTarget: 'loans',
-        reason: 'Kontrak pinjaman anggota 99999999 sudah dihapus dari tabel loans.',
-        rawRecord: { id: '9f0ee1ef-2222-4000-8000-000000000002', amount: 800000 },
-      },
-    ];
-
+  it('initializes Tahun Fiskal select from ?year=2025 query parameter while remaining in Ready State', () => {
     const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/admin/audit-orphan']}>
-        <AuditDataOrphan
-          initialItems={sampleItems}
-          initialScannedAt="2026-11-23T10:00:00.000Z"
-        />
+      <MemoryRouter initialEntries={['/admin/audit-orphan?year=2025']}>
+        <AuditDataOrphan />
       </MemoryRouter>
     );
 
-    expect(html).toContain('Perlu Perhatian Admin');
-    expect(html).toContain('CF-AFC2CE88');
-    expect(html).toContain('CF-9F0EE1EF');
-    expect(html).toContain('Rp');
-    expect(html).toContain('1.300.000');
-    expect(html).toContain('Hapus Terpilih (0)');
-    expect(html).toContain('Kontrak pinjaman anggota 99999998 sudah dihapus dari tabel loans.');
-    expect(html).toContain('Detail');
-    expect(html).toContain('Hapus');
+    expect(html).toContain('data-testid="consistency-ready-state"');
+    expect(html).toMatch(/<option value="2025" selected=""/);
   });
 
-  it('calculates Dampak Kas Masuk/Keluar strictly from cash_flow records and ignores loan_schedules amounts', () => {
-    const mixedItems: OrphanRecordItem[] = [
-      {
-        id: 'sch-orphan-1',
-        sourceTable: 'loan_schedules',
-        referenceCode: 'SCH-11111111',
-        transactionDate: '2026-11-05T00:00:00.000Z',
-        moduleCategory: 'Jadwal Angsuran',
-        description: 'Jadwal angsuran non-kas',
-        amount: 50000000,
-        direction: 'in',
-        missingTarget: 'loans',
-        reason: 'loan_id hilang',
-        rawRecord: { id: 'sch-orphan-1' },
+  it('renders clean banner "Seluruh 3 Mesin & Buku Kas Konsisten (0 Anomali)" when scan finds 0 issues', () => {
+    const cleanResult: ConsistencyScanResult = {
+      year: 2026,
+      scannedAt: '2026-12-17T03:00:00.000Z',
+      totalIssues: 0,
+      summaryByCategory: {
+        engine1_loans: 0,
+        engine2_deposits: 0,
+        engine3_flexible_credits: 0,
+        cash_flow_integrity: 0,
       },
-      {
-        id: 'cf-in-1',
-        sourceTable: 'cash_flow',
-        referenceCode: 'CF-22222222',
-        transactionDate: '2026-11-10T08:00:00.000Z',
-        moduleCategory: 'Arus Kas Pinjaman',
-        description: 'Kas masuk orphan',
-        amount: 350000,
-        direction: 'in',
-        missingTarget: 'loans',
-        reason: 'Induk pinjaman hilang',
-        rawRecord: { id: 'cf-in-1' },
-      },
-      {
-        id: 'cf-out-1',
-        sourceTable: 'cash_flow',
-        referenceCode: 'CF-33333333',
-        transactionDate: '2026-11-11T08:00:00.000Z',
-        moduleCategory: 'Arus Kas Simpanan',
-        description: 'Kas keluar orphan',
-        amount: 125000,
-        direction: 'out',
-        missingTarget: 'deposit_transactions',
-        reason: 'Transaksi simpanan hilang',
-        rawRecord: { id: 'cf-out-1' },
-      },
-    ];
+      issues: [],
+    };
 
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/admin/audit-orphan']}>
-        <AuditDataOrphan
-          initialItems={mixedItems}
-          initialScannedAt="2026-11-23T10:00:00.000Z"
-        />
+        <AuditDataOrphan initialResult={cleanResult} initialYear={2026} />
       </MemoryRouter>
     );
 
-    expect(html).toContain('350.000');
-    expect(html).toContain('125.000');
-    expect(html).not.toContain('50.350.000');
+    expect(html).toContain('data-testid="consistency-clean-banner"');
+    expect(html).toContain('Seluruh 3 Mesin &amp; Buku Kas Konsisten (0 Anomali)');
+    expect(html).not.toContain('data-testid="consistency-ready-state"');
   });
 
-  it('renders missing_receipt_and_cashflow items with Angsuran Belum Tersinkron summary and Sinkronkan actions without inflating cash impact', () => {
-    const syncItems: OrphanRecordItem[] = [
-      {
-        id: 'sch-mig-1',
-        sourceTable: 'loan_schedules',
-        anomalyType: 'missing_receipt_and_cashflow',
-        recommendedActionLabel: 'Sinkronkan Kwitansi & Kas',
-        referenceCode: 'SALDO-AWAL-197006162009101001-GAJISIPA • Bln Ke-1',
-        transactionDate: '2026-02-15',
-        moduleCategory: 'Angsuran Tanpa Kwitansi/Kas',
-        description: 'Angsuran Ke-1 (SALDO-AWAL-197006162009101001-GAJISIPA) — 197006162009101001 - Sutarman',
-        amount: 1000000,
-        direction: 'neutral',
-        missingTarget: 'loan_repayments & cash_flow',
-        reason: 'Jadwal angsuran sudah lunas namun belum memiliki No. Kwitansi dan belum tercatat di Arus Kas.',
-        rawRecord: {
-          hasReceipt: false,
-          hasCashFlow: false,
-          previewReceiptNumber: 'KW-MIGRASI/SALDO-AWAL-197006162009101001-GAJISIPA/B1',
-          previewCashFlowDate: '2026-02-15',
+  it('renders 4-category issues with Option B 3-layer DataOrigin colors and shows repair action ONLY for repairable=true items', () => {
+    const resultWithIssues: ConsistencyScanResult = {
+      year: 2026,
+      scannedAt: '2026-12-17T03:15:00.000Z',
+      totalIssues: 4,
+      summaryByCategory: {
+        engine1_loans: 1,
+        engine2_deposits: 1,
+        engine3_flexible_credits: 1,
+        cash_flow_integrity: 1,
+      },
+      issues: [
+        {
+          id: 'loan-arith:loan-1',
+          category: 'engine1_loans',
+          issueCode: 'LOAN_ARITHMETIC_MISMATCH',
+          severity: 'HIGH',
+          sourceTable: 'loans',
+          recordId: 'loan-1',
+          referenceCode: 'LN2026-0001',
+          memberName: 'Budi Santoso',
+          memberNrp: '19800101',
+          transactionDate: '2026-04-10',
+          expectedValue: 5_000_000,
+          actualValue: 4_500_000,
+          differenceAmount: 500_000,
+          description: 'Pinjaman LN2026-0001 tidak seimbang',
+          reason: 'paid_principal + remaining_principal != principal_amount',
+          repairable: true,
+          repairAction: 'repair_engine_summaries',
         },
-      },
-    ];
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/admin/audit-orphan']}>
-        <AuditDataOrphan
-          initialItems={syncItems}
-          initialScannedAt="2026-11-25T03:00:00.000Z"
-        />
-      </MemoryRouter>
-    );
-
-    expect(html).toContain('Angsuran Belum Tersinkron');
-    expect(html).toContain('Angsuran Tanpa Kwitansi/Kas');
-    expect(html).toContain('Sinkronisasi Kwitansi &amp; Kas');
-    expect(html).toContain('Sinkronkan Terpilih (0)');
-    expect(html).toContain('Sinkronkan');
-    expect(html).toContain('SALDO-AWAL-197006162009101001-GAJISIPA');
-    expect(html).toContain('1.000.000');
-  });
-
-  it('renders top-up rollover sync item with Tautkan Kwitansi Top-Up without inflating cash impact', () => {
-    const topupSyncItems: OrphanRecordItem[] = [
-      {
-        id: 'sch-topup-2',
-        sourceTable: 'loan_schedules',
-        anomalyType: 'missing_receipt_and_cashflow',
-        recommendedActionLabel: 'Tautkan Kwitansi Top-Up',
-        referenceCode: 'LN2610-0002 • Bln Ke-2',
-        transactionDate: '2026-12-02',
-        moduleCategory: 'Angsuran Tanpa Kwitansi/Kas',
-        description: 'Angsuran Ke-2 (LN2610-0002) — 19880101 - Budi',
-        amount: 500000,
-        direction: 'neutral',
-        missingTarget: 'loan_repayments',
-        reason: 'Termin lunas hasil Kompensasi Top-Up (LN2612-0002) belum memiliki kwitansi per termin di loan_repayments.',
-        rawRecord: {
-          hasReceipt: false,
-          hasCashFlow: true,
-          isTopupRollover: true,
-          topupNewLoanNumber: 'LN2612-0002',
-          previewReceiptNumber: 'KW-TOPUP/LN2610-0002/B2',
-          previewCashFlowDate: '2026-12-02',
+        {
+          id: 'dep-alltime:dep-1',
+          category: 'engine2_deposits',
+          issueCode: 'DEPOSIT_ALL_TIME_MISMATCH',
+          severity: 'HIGH',
+          sourceTable: 'member_deposits',
+          recordId: 'dep-1',
+          referenceCode: 'WAJIB-11223344',
+          memberName: 'Ani Wijaya',
+          memberNrp: '19850505',
+          transactionDate: '2026-05-01',
+          expectedValue: 1_200_000,
+          actualValue: 1_000_000,
+          differenceAmount: 200_000,
+          description: 'Akumulasi simpanan WAJIB tidak cocok',
+          reason: 'total_in_all_time - total_out_all_time != balance',
+          repairable: true,
+          repairAction: 'repair_engine_summaries',
         },
-      },
-    ];
+        {
+          id: 'clearance-resigned-debt:mem-9',
+          category: 'engine3_flexible_credits',
+          issueCode: 'RESIGNED_DEBT_MISSING_SISA_KLIRING',
+          severity: 'HIGH',
+          sourceTable: 'anggota',
+          recordId: 'mem-9',
+          referenceCode: '99990009',
+          memberName: 'Citra Eks',
+          memberNrp: '99990009',
+          transactionDate: '2026-06-15',
+          expectedValue: 'SISA_KLIRING ACTIVE > Rp 0',
+          actualValue: 'Tidak ditemukan SISA_KLIRING ACTIVE',
+          differenceAmount: 0,
+          description: 'Anggota RESIGNED_DEBT belum punya SISA_KLIRING ACTIVE',
+          reason: 'Status RESIGNED_DEBT wajib punya siklus SISA_KLIRING aktif',
+          repairable: false,
+        },
+        {
+          id: 'pos-missing-cf:sale-1',
+          category: 'cash_flow_integrity',
+          issueCode: 'POS_CASH_MISSING_CASH_FLOW',
+          severity: 'HIGH',
+          sourceTable: 'sales',
+          recordId: 'sale-1',
+          referenceCode: 'POS-20260701-009',
+          memberName: null,
+          memberNrp: null,
+          transactionDate: '2026-07-01',
+          expectedValue: 250_000,
+          actualValue: 0,
+          differenceAmount: 250_000,
+          description: 'Penjualan POS tunai belum masuk cash_flow',
+          reason: 'Transaksi POS tunai selesai tidak ada di tabel cash_flow',
+          repairable: false,
+        },
+      ],
+    };
 
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/admin/audit-orphan']}>
-        <AuditDataOrphan
-          initialItems={topupSyncItems}
-          initialScannedAt="2026-12-02T10:00:00.000Z"
-        />
+        <AuditDataOrphan initialResult={resultWithIssues} initialYear={2026} />
       </MemoryRouter>
     );
 
-    expect(html).toContain('LN2610-0002');
-    expect(html).toContain('Kompensasi Top-Up');
+    // 4 category cards & Option B 3-layer DataOrigin checks
+    expect(html).toContain('data-origin-static="true"');
+    expect(html).toContain('data-origin="D1_LIVE"');
+    expect(html).toContain('data-origin="VIRTUAL_COMPUTED"');
+    expect(html).toContain('<th data-origin-static="true"');
+
+    // Values displayed across computed vs D1 live
+    expect(html).toContain('LN2026-0001');
+    expect(html).toContain('5.000.000');
+    expect(html).toContain('4.500.000');
     expect(html).toContain('500.000');
-    expect(html).toContain('Sinkronkan Terpilih (0)');
+    expect(html).toContain('WAJIB-11223344');
+    expect(html).toContain('1.200.000');
+    expect(html).toContain('POS-20260701-009');
+    expect(html).toContain('250.000');
+
+    // Repair buttons strictly for repairable: true items only
+    expect(html).toContain('data-testid="repair-issue-btn-loan-arith:loan-1"');
+    expect(html).toContain('data-testid="repair-issue-btn-dep-alltime:dep-1"');
+    expect(html).not.toContain('data-testid="repair-issue-btn-clearance-resigned-debt:mem-9"');
+    expect(html).not.toContain('data-testid="repair-issue-btn-pos-missing-cf:sale-1"');
+    expect(html).toContain('Audit Manual');
+  });
+
+  it('contains zero window.alert or window.confirm calls and zero legacy scan symbols', async () => {
+    const fsSpecifier = 'node:fs';
+    const fsModule = (await import(/* @vite-ignore */ fsSpecifier)) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const pageSource = fsModule.readFileSync(
+      new URL('./AuditDataOrphan.tsx', import.meta.url),
+      'utf8'
+    );
+    expect(pageSource).not.toMatch(/window\.(alert|confirm)\b/);
+    expect(pageSource).not.toContain('deleteOrphanRecords');
+    expect(pageSource).not.toContain('loan_schedules');
+    expect(pageSource).not.toContain('loan_repayments');
+    expect(pageSource).not.toContain('deposit_transactions');
   });
 });

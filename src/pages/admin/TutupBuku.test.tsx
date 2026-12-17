@@ -1116,4 +1116,26 @@ describe('exportMonthlyArchiveRowPdf helper', () => {
     });
     expect(pdf.getNumberOfPages()).toBeGreaterThanOrEqual(20);
   });
+
+  it('renders Pre-RAT "Cek Konsistensi 3 Mesin" shortcut linking to /admin/audit-orphan?year=2026 with 0 scan calls on mount', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={samplePreview}
+      />
+    );
+
+    expect(html).toContain('data-testid="tutup-buku-consistency-link"');
+    expect(html).toContain('Cek Konsistensi 3 Mesin');
+    expect(html).toContain('/admin/audit-orphan?year=2026');
+    expect(
+      fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/audit-orphan/scan'))
+    ).toHaveLength(0);
+
+    vi.unstubAllGlobals();
+  });
 });

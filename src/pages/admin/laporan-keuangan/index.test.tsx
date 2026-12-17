@@ -3078,11 +3078,18 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
     });
   });
 
-  it('renders Verifikasi Data Orphan shortcut on Arus Kas tab with optional warning badge', () => {
-    const htmlDefault = renderToStaticMarkup(<LaporanKeuangan initialOrphanCount={0} />);
+  it('renders Cek Konsistensi 3 Mesin on-demand button and shortcut on Arus Kas tab with optional warning badge and 0 mount scans', () => {
+    vi.clearAllMocks();
+    const htmlDefault = renderToStaticMarkup(<LaporanKeuangan />);
     expect(htmlDefault).toContain('/admin/audit-orphan');
-    expect(htmlDefault).toContain('Verifikasi Data Orphan');
+    expect(htmlDefault).toContain('data-testid="cashflow-check-orphan-btn"');
+    expect(htmlDefault).toContain('data-testid="cashflow-audit-orphan-link"');
+    expect(htmlDefault).toContain('Cek Konsistensi 3 Mesin');
+    expect(htmlDefault).not.toContain('Verifikasi Data Orphan');
     expect(htmlDefault).not.toContain('data-testid="cashflow-audit-orphan-badge"');
+    expect(
+      vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).includes('/api/audit-orphan/scan'))
+    ).toHaveLength(0);
 
     const htmlWithOrphans = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/admin/laporan-keuangan']}>
@@ -3090,7 +3097,7 @@ describe('Pre-Period Opening Balance & Cumulative Vault Balance', () => {
       </MemoryRouter>
     );
     expect(htmlWithOrphans).toContain('/admin/audit-orphan');
-    expect(htmlWithOrphans).toContain('Verifikasi Data Orphan');
+    expect(htmlWithOrphans).toContain('Cek Konsistensi 3 Mesin');
     expect(htmlWithOrphans).toContain('data-testid="cashflow-audit-orphan-badge"');
     expect(htmlWithOrphans).toContain('>2<');
   });

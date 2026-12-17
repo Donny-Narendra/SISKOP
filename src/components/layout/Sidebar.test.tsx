@@ -150,7 +150,10 @@ describe('Sidebar Nested Accordion Navigation Hierarchy', () => {
     expect(html).not.toContain('aria-expanded');
   });
 
-  it('renders Verifikasi Data Orphan with warning badge when orphanCount > 0', () => {
+  it('renders Cek Konsistensi 3 Mesin with warning badge when orphanCount > 0 and triggers 0 scan calls on mount', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/admin/laporan-keuangan']}>
         <Sidebar userRole="admin" orphanCount={2} />
@@ -158,9 +161,19 @@ describe('Sidebar Nested Accordion Navigation Hierarchy', () => {
     );
 
     expect(html).toContain('/admin/audit-orphan');
-    expect(html).toContain('Verifikasi Data Orphan');
+    expect(html).toContain('Cek Konsistensi 3 Mesin');
+    expect(html).not.toContain('Verifikasi Data Orphan');
     expect(html).toContain('data-testid="sidebar-orphan-badge"');
     expect(html).toContain('>2<');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
+  });
+
+  it('labels /admin/audit-orphan as Cek Konsistensi 3 Mesin in navigationGroups', () => {
+    const laporanGroup = navigationGroups.find((g) => g.id === 'laporan');
+    const auditItem = laporanGroup?.items.find((i) => i.href === '/admin/audit-orphan');
+    expect(auditItem?.label).toBe('Cek Konsistensi 3 Mesin');
   });
 });
 
