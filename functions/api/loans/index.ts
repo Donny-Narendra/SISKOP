@@ -312,9 +312,14 @@ function formatLoanRow(row: LoanJoinedRow) {
 async function generateNextLoanNumber(db: D1Database, txDateYmd: string): Promise<string> {
   const [yyyy, mm] = txDateYmd.split('-');
   const prefix = `LN${yyyy.slice(-2)}${mm}-`;
+  // SARGable numeric-tail range scan: '0' (ASCII 48) .. '9' (ASCII 57), upper bound ':' (ASCII 58)
+  const lowerBound = `${prefix}0`;
+  const upperBound = `${prefix}:`;
   const res = await db
-    .prepare('SELECT loan_number FROM loans WHERE loan_number LIKE ?')
-    .bind(`${prefix}%`)
+    .prepare(
+      'SELECT loan_number FROM loans WHERE loan_number >= ? AND loan_number < ? ORDER BY loan_number DESC LIMIT 1'
+    )
+    .bind(lowerBound, upperBound)
     .all<{ loan_number: string | null }>();
 
   let maxSeq = 0;
@@ -536,18 +541,35 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   });
 
   if (hasPendingTopupCandidates) {
-    const activeLoansRes = await env.DB.prepare(
-      `SELECT l.*, lt.code AS lt_code, lt.name AS loan_type_name
-       FROM loans l
-       LEFT JOIN loan_types lt ON l.loan_type_id = lt.id
-       WHERE LOWER(l.status) IN ${RUNNING_STATUSES_SQL}
-          OR l.id IN (
-            SELECT refinanced_loan_id
-            FROM loans
-            WHERE refinanced_loan_id IS NOT NULL
-              AND LOWER(status) IN ('pending', 'draft')
-          )`
-    ).all<LoanD1Row>();
+    const activeLoansSql = memberId
+      ? `SELECT l.*, lt.code AS lt_code, lt.name AS loan_type_name
+         FROM loans l
+         LEFT JOIN loan_types lt ON l.loan_type_id = lt.id
+         WHERE l.member_id = ?
+           AND (
+             l.status IN ${RUNNING_STATUSES_SQL}
+             OR l.id IN (
+               SELECT refinanced_loan_id
+               FROM loans
+               WHERE member_id = ?
+                 AND status IN ('pending', 'PENDING', 'draft', 'DRAFT')
+                 AND refinanced_loan_id IS NOT NULL
+             )
+           )`
+      : `SELECT l.*, lt.code AS lt_code, lt.name AS loan_type_name
+         FROM loans l
+         LEFT JOIN loan_types lt ON l.loan_type_id = lt.id
+         WHERE l.status IN ${RUNNING_STATUSES_SQL}
+            OR l.id IN (
+              SELECT refinanced_loan_id
+              FROM loans
+              WHERE status IN ('pending', 'PENDING', 'draft', 'DRAFT')
+                AND refinanced_loan_id IS NOT NULL
+            )`;
+    const activeLoansStmt = env.DB.prepare(activeLoansSql);
+    const activeLoansRes = memberId
+      ? await activeLoansStmt.bind(memberId, memberId).all<LoanD1Row>()
+      : await activeLoansStmt.all<LoanD1Row>();
 
     const activeById = new Map<string, LoanD1Row>();
     const runningByMemberType = new Map<string, LoanD1Row[]>();
@@ -873,6 +895,22 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     body.topup_settlement_amount ?? body.refinance_deduction,
     0
   );
+
+  // Guard duplikasi pengajuan pending kembar per-(member_id, loan_type_code)
+  const existingPending = await env.DB.prepare(
+    `SELECT id, loan_number FROM loans WHERE member_id = ? AND status = 'pending' AND loan_type_code = ? LIMIT 1`
+  )
+    .bind(memberId, resolvedLoanTypeCode)
+    .first<{ id: string; loan_number: string | null }>();
+
+  if (existingPending) {
+    return jsonResponse(
+      {
+        error: `Anggota masih memiliki pengajuan berstatus menunggu persetujuan untuk jenis pinjaman ${resolvedLoanTypeCode} (${existingPending.loan_number || existingPending.id}). Selesaikan atau batalkan pengajuan tersebut terlebih dahulu.`,
+      },
+      409
+    );
+  }
 
   // Validasi per-(member_id, loan_type_code): pinjaman paralel beda jenis diizinkan;
   // jika jenis yang sama masih ACTIVE, wajib melalui Top-Up (refinanced_loan_id).
