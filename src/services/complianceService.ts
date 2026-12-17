@@ -594,20 +594,42 @@ export function parseCutoffDateInfo(dateStr?: string | null): CutoffDateInfo | n
   };
 }
 
-export async function resolveCutoffDateInfo(transactions?: any[] | null): Promise<CutoffDateInfo | null> {
+const CUTOFF_SETTING_CACHE_TTL_MS = 15_000;
+let cachedCutoffDateStr: string | null = null;
+let cachedCutoffFetchedAt = 0;
+
+export function clearComplianceCutoffCache(): void {
+  cachedCutoffDateStr = null;
+  cachedCutoffFetchedAt = 0;
+}
+
+export async function resolveCutoffDateInfo(
+  transactions?: any[] | null,
+  options?: { useCache?: boolean }
+): Promise<CutoffDateInfo | null> {
   let rawCutoffDateStr: string | null = null;
-  try {
-    const res = await apiFetch<{
-      key?: string;
-      value?: string | null;
-      setting?: { value?: string | null } | null;
-    }>('/api/system-settings?key=initial_savings_effective_date', { method: 'GET' });
-    const settingVal = res?.value ?? res?.setting?.value ?? null;
-    if (settingVal) {
-      rawCutoffDateStr = String(settingVal);
+  if (
+    options?.useCache &&
+    cachedCutoffDateStr &&
+    Date.now() - cachedCutoffFetchedAt < CUTOFF_SETTING_CACHE_TTL_MS
+  ) {
+    rawCutoffDateStr = cachedCutoffDateStr;
+  } else {
+    try {
+      const res = await apiFetch<{
+        key?: string;
+        value?: string | null;
+        setting?: { value?: string | null } | null;
+      }>('/api/system-settings?key=initial_savings_effective_date', { method: 'GET' });
+      const settingVal = res?.value ?? res?.setting?.value ?? null;
+      if (settingVal) {
+        rawCutoffDateStr = String(settingVal);
+        cachedCutoffDateStr = rawCutoffDateStr;
+        cachedCutoffFetchedAt = Date.now();
+      }
+    } catch {
+      // Fallback ke pemindaian deskripsi transaksi di bawah
     }
-  } catch {
-    // Fallback ke pemindaian deskripsi transaksi di bawah
   }
 
   if (!rawCutoffDateStr && Array.isArray(transactions) && transactions.length > 0) {
@@ -1112,7 +1134,7 @@ export async function getComplianceMatrixData(
   }
 
   // Ambil tanggal pengesahan saldo awal (cut-off) dari system_settings atau transaksi Saldo Awal Simpanan
-  const cutoffInfo = await resolveCutoffDateInfo(transactions);
+  const cutoffInfo = await resolveCutoffDateInfo(transactions, { useCache: true });
 
   // 3b. Hitung posisi saldo kas riil netto dari member_deposits.balance
   const netSavingsByMember: Record<string, MemberNetSavings> = {};

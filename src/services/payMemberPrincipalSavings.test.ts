@@ -80,11 +80,14 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
       const postedPayloads: any[] = [];
 
       vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
-        if (url.startsWith('/api/deposits?view=all')) {
+        if (url === '/api/deposits/types') {
           return {
             types: [{ id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' }],
+          } as any;
+        }
+        if (url.startsWith('/api/deposits?view=accounts&member_id=')) {
+          return {
             accounts: [],
-            transactions: [],
           } as any;
         }
         if (url.startsWith('/api/registers/next')) {
@@ -127,9 +130,13 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
       const postedPayloads: any[] = [];
 
       vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
-        if (url.startsWith('/api/deposits?view=all')) {
+        if (url === '/api/deposits/types') {
           return {
             types: [{ id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' }],
+          } as any;
+        }
+        if (url.startsWith('/api/deposits?view=accounts&member_id=')) {
+          return {
             accounts: [
               {
                 id: 'md-existing-999',
@@ -137,7 +144,6 @@ describe('payMemberPrincipalSavings and getActivePokokTariff', () => {
                 deposit_type_id: 'dt-pokok',
               },
             ],
-            transactions: [],
           } as any;
         }
         if (url.startsWith('/api/registers/next')) {

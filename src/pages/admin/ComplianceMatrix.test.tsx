@@ -1401,8 +1401,11 @@ describe('ComplianceMatrix Component - Dynamic Year Dropdown & Matrix Integratio
       expect(html).toContain(expectedRolling[1].label);
       expect(html).toContain(expectedRolling[11].label);
 
-      // Verify current month highlight on current rolling column
-      expect(html).toContain('bg-emerald-50/50 border-x-2 border-x-emerald-200/50 text-emerald-900 font-bold');
+      // Verify current month highlight on current rolling column (Option B static black text)
+      expect(html).toContain('bg-emerald-50/50 border-x-2 border-x-emerald-200/50 font-bold');
+      expect(html).toContain('data-origin-static="true"');
+      expect(html).toContain('data-origin="VIRTUAL_COMPUTED"');
+      expect(html).not.toContain('Gagal Debet');
     });
 
     it('renders green emerald styling for Hendra Gunawan paid months (Mei s/d Nov 2024)', () => {

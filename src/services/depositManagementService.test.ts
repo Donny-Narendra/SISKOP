@@ -7,6 +7,7 @@ import {
   getMemberDeposits,
   getSyncedMemberDeposits,
   getRealtimeMemberDeposits,
+  patchMemberDepositsCacheInPlace,
   parseMonthlySummary,
   parseYearlySummary,
   ensureMandatoryDepositsAndEnroll,
@@ -21,7 +22,12 @@ import {
 } from './koperasiService';
 import { apiFetch } from '../lib/apiClient';
 import { clearTierCache } from './savingsRateService';
-import { clearAllMasterSyncCache, type SyncMetadata } from '../utils/masterSyncCache';
+import {
+  clearAllMasterSyncCache,
+  type SyncMetadata,
+} from '../utils/masterSyncCache';
+import * as masterSyncCache from '../utils/masterSyncCache';
+import { getDataOrigin } from '../utils/dataOrigin';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -452,30 +458,42 @@ describe('depositManagementService', () => {
       ).toHaveLength(2);
     });
 
-    it('getRealtimeMemberDeposits memanggil endpoint realtime=1 dan mem-bypass cache', async () => {
-      const payload = {
+    it('getRealtimeMemberDeposits memanggil endpoint view=accounts&realtime=1 (0 deposit_transactions read) dan mengambil types dari cache tersinkronisasi', async () => {
+      const accountPayload = {
         accounts: [{ id: 'md-1', member_id: 'm-9', deposit_type_id: 'dt-sw', balance: 250000 }],
-        transactions: [],
+      };
+      const typesPayload = {
         types: [{ id: 'dt-sw', code: 'WAJIB', name: 'Simpanan Wajib', frequency_type: 'monthly', default_amount: 50000, can_be_withdrawn: false, usage_mode: 'TIDAK_DITARIK', is_active: true }],
       };
-      vi.mocked(apiFetch).mockResolvedValue(payload);
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits?view=accounts&member_id=m-9&realtime=1') return accountPayload;
+        if (url === '/api/deposits/types') return typesPayload;
+        return {};
+      });
 
       const res = await barrelGetRealtimeMemberDeposits('m-9');
-      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all&member_id=m-9&realtime=1', {
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=accounts&member_id=m-9&realtime=1', {
         method: 'GET',
       });
-      expect(res).toEqual(payload);
+      expect(apiFetch).not.toHaveBeenCalledWith(expect.stringContaining('view=all'), expect.anything());
+      expect(res.accounts).toEqual(accountPayload.accounts);
+      expect(res.transactions).toEqual([]);
+      expect(res.types).toHaveLength(1);
     });
 
-    it('getRealtimeMemberDeposits("m-1") memanggil endpoint &realtime=1 untuk member m-1', async () => {
-      const payload = { accounts: [{ id: 'md-m1', member_id: 'm-1', balance: 120000 }], transactions: [], types: [] };
-      vi.mocked(apiFetch).mockResolvedValue(payload);
+    it('getRealtimeMemberDeposits("m-1") memanggil endpoint view=accounts&member_id=m-1&realtime=1', async () => {
+      const accountPayload = { accounts: [{ id: 'md-m1', member_id: 'm-1', balance: 120000 }] };
+      vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+        if (url === '/api/deposits?view=accounts&member_id=m-1&realtime=1') return accountPayload;
+        if (url === '/api/deposits/types') return { types: [] };
+        return {};
+      });
 
       const res = await getRealtimeMemberDeposits('m-1');
-      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all&member_id=m-1&realtime=1', {
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=accounts&member_id=m-1&realtime=1', {
         method: 'GET',
       });
-      expect(res).toEqual(payload);
+      expect(res).toEqual({ accounts: accountPayload.accounts, transactions: [], types: [] });
     });
 
     it('usage_mode round-trip pada getDepositTypes & addDepositType mempertahankan usage_mode dan menginvalidasi cache deposit_types', async () => {
@@ -638,6 +656,54 @@ describe('depositManagementService', () => {
           remaining_balance: 30000,
         },
       ]);
+    });
+
+    it('patchMemberDepositsCacheInPlace mem-patch baris berubah secara in-place tanpa invalidateMasterCache dan menandai D1_LIVE hanya pada baris berubah', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(JSON.stringify({ versions: { member_deposits: 10 } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      );
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        accounts: [
+          { id: 'md-1', member_id: 'm-1', deposit_type_id: 'dt-sw', balance: 100000 },
+          { id: 'md-2', member_id: 'm-2', deposit_type_id: 'dt-sw', balance: 200000 },
+        ],
+      });
+
+      await getSyncedMemberDeposits();
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const patchSpy = vi.spyOn(masterSyncCache, 'patchCachedMasterData');
+      vi.mocked(apiFetch).mockClear();
+
+      const ok = await patchMemberDepositsCacheInPlace(
+        [
+          {
+            id: 'md-1',
+            member_id: 'm-1',
+            deposit_type_id: 'dt-sw',
+            balance: 250000,
+            is_terminated: false,
+          } as any,
+        ],
+        11
+      );
+
+      expect(ok).toBe(true);
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      expect(invalidateSpy).not.toHaveBeenCalledWith('member_deposits');
+
+      const afterPatch = await getSyncedMemberDeposits();
+      expect(apiFetch).not.toHaveBeenCalled();
+      const m1 = afterPatch.find((a) => a.id === 'md-1');
+      const m2 = afterPatch.find((a) => a.id === 'md-2');
+      expect(m1?.balance).toBe(250000);
+      expect(getDataOrigin(m1)).toBe('D1_LIVE');
+      expect(getDataOrigin(m2)).toBe('INDEXEDDB_CACHE');
     });
   });
 });

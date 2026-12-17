@@ -444,14 +444,22 @@ describe('savingsMatrixExporter', () => {
       expect(statusCf.rules[2].formulae).toEqual(['"LEBIH"']);
     });
 
-    it('should query D1 APIs when options.members, rateTiers, or memberDeposits are not provided', async () => {
-      const flatAccounts = mockMemberDeposits.map(({ deposit_transactions: _txs, ...acc }) => acc);
-      const flatTransactions = mockMemberDeposits.flatMap((md) =>
-        (md.deposit_transactions || []).map((tx: any) => ({
-          ...tx,
-          member_deposit_id: md.id
-        }))
-      );
+    it('should query synced D1 master endpoints (0 view=all) when options.members, rateTiers, or memberDeposits are not provided', async () => {
+      const engine2Accounts = [
+        {
+          id: 'md-1',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-wajib',
+          deposit_type_code: 'WAJIB',
+          balance: 300000,
+          total_in_all_time: 300000,
+          monthly_summary_json: JSON.stringify({
+            '2024-01': { in: 100000, out: 0, end_bal: 100000, paid: true },
+            '2024-02': { in: 200000, out: 0, end_bal: 300000, paid: true },
+          }),
+          deposit_types: { code: 'WAJIB', name: 'Simpanan Wajib' },
+        },
+      ];
 
       (apiFetch as any).mockImplementation(async (url: string) => {
         if (url === '/api/members') {
@@ -461,14 +469,10 @@ describe('savingsMatrixExporter', () => {
           return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
         }
         if (url.startsWith('/api/deposits/rates')) {
-          return { tiers: mockRateTiers };
+          return { tiers: mockRateTiers, memberRates: [] };
         }
-        if (url === '/api/deposits?view=all') {
-          return {
-            accounts: flatAccounts,
-            transactions: flatTransactions,
-            types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }]
-          };
+        if (url === '/api/deposits?view=accounts&scope=active') {
+          return { accounts: engine2Accounts };
         }
         return {};
       });
@@ -482,13 +486,8 @@ describe('savingsMatrixExporter', () => {
         autoSave: false
       });
 
-      expect(apiFetch).toHaveBeenCalledWith('/api/members', { method: 'GET' });
-      expect(apiFetch).toHaveBeenCalledWith('/api/deposits/types', { method: 'GET' });
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/deposits/rates?scope=tiers',
-        { method: 'GET' }
-      );
-      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=all', { method: 'GET' });
+      expect(apiFetch).toHaveBeenCalledWith('/api/deposits?view=accounts&scope=active', { method: 'GET' });
+      expect(apiFetch).not.toHaveBeenCalledWith('/api/deposits?view=all', expect.anything());
 
       const ws = wb.getWorksheet('Matriks WAJIB');
       expect(ws).toBeDefined();
@@ -497,8 +496,7 @@ describe('savingsMatrixExporter', () => {
       expect(ws!.getRow(2).getCell(7).value).toBe(300000);
     });
 
-    it('should fallback to /api/deposits/rates directly when getRateTiers returns empty', async () => {
-      let rateCalls = 0;
+    it('should load savings_rate_tiers through synced loadSavingsRateConfig without raw view=all fallback', async () => {
       (apiFetch as any).mockImplementation(async (url: string) => {
         if (url === '/api/members') {
           return { members: mockMembers };
@@ -507,12 +505,10 @@ describe('savingsMatrixExporter', () => {
           return { types: [{ id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' }] };
         }
         if (url.startsWith('/api/deposits/rates')) {
-          rateCalls += 1;
-          // Panggilan pertama dari getRateTiers kosong, panggilan fallback mengembalikan tiers
-          return { tiers: rateCalls === 1 ? [] : mockRateTiers };
+          return { tiers: mockRateTiers, memberRates: [] };
         }
-        if (url === '/api/deposits?view=all') {
-          return { accounts: [], transactions: [], types: [] };
+        if (url === '/api/deposits?view=accounts&scope=active') {
+          return { accounts: [] };
         }
         return {};
       });
@@ -524,8 +520,8 @@ describe('savingsMatrixExporter', () => {
         autoSave: false
       });
 
-      expect(rateCalls).toBe(2);
       expect(wb.getWorksheet('Matriks WAJIB')).toBeDefined();
+      expect(apiFetch).not.toHaveBeenCalledWith('/api/deposits?view=all', expect.anything());
     });
 
     it('should include members even if they have no member_deposits or transactions', async () => {

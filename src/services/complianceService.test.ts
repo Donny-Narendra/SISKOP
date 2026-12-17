@@ -15,10 +15,15 @@ import {
   MonthSavingsCell,
   MemberNetSavings,
   parseCutoffDateInfo,
+  clearComplianceCutoffCache,
 } from './complianceService';
 import { apiFetch } from '../lib/apiClient';
 import * as masterSyncCache from '../utils/masterSyncCache';
 import { clearTierCache } from './savingsRateService';
+
+beforeEach(() => {
+  clearComplianceCutoffCache();
+});
 
 vi.mock('../lib/apiClient', async () => {
   const actual = await vi.importActual<typeof import('../lib/apiClient')>('../lib/apiClient');
@@ -2751,6 +2756,19 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
   it('payMemberPrincipalSavings & importSavingsMatrixLedger meng-invalidate cache member_deposits setelah mutasi', async () => {
     const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
     vi.mocked(apiFetch).mockImplementation(async (url: string, opts?: any) => {
+      if (url.startsWith('/api/deposits/types')) {
+        return {
+          types: [
+            { id: 'dt-pokok', code: 'POKOK', name: 'Simpanan Pokok' },
+            { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib' },
+          ],
+        };
+      }
+      if (url.startsWith('/api/deposits?view=accounts&member_id=')) {
+        return {
+          accounts: [{ id: 'md-pokok', member_id: 'm-1', deposit_type_id: 'dt-pokok', monthly_summary_json: '{}' }],
+        };
+      }
       if (url.startsWith('/api/deposits?view=all')) {
         return {
           types: [
@@ -2864,6 +2882,87 @@ describe('complianceService - SUSPENDED (Nonaktif Sementara)', () => {
 
     const years = await getSavingsComplianceAvailableYears(fixedRefDate);
     expect(years).toEqual([2026]);
+  });
+
+  it('ganti tahun buku (2025 <-> 2026) membaca 100% dari cache tersinkronisasi (0 fetch D1) setelah warm load', async () => {
+    await masterSyncCache.clearAllMasterSyncCache();
+    clearComplianceCutoffCache();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            versions: {
+              anggota: 5,
+              member_deposits: 5,
+              deposit_types: 5,
+              savings_rate_tiers: 5,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+
+    vi.mocked(apiFetch).mockImplementation(async (url: string) => {
+      if (url === '/api/deposits/types') {
+        return {
+          types: [
+            { id: 'dt-wajib', code: 'WAJIB', name: 'Simpanan Wajib', default_amount: 100000 },
+          ],
+        };
+      }
+      if (url === '/api/deposits?view=accounts&scope=active') {
+        return {
+          accounts: [
+            {
+              id: 'md-w-1',
+              member_id: 'm-warm-1',
+              deposit_type_id: 'dt-wajib',
+              deposit_type_code: 'WAJIB',
+              balance: 100000,
+              total_in_all_time: 100000,
+              monthly_summary_json: JSON.stringify({
+                '2026-01': { in: 100000, out: 0, end_bal: 100000, paid: true },
+              }),
+            },
+          ],
+        };
+      }
+      if (url === '/api/members') {
+        return {
+          members: [
+            {
+              id: 'm-warm-1',
+              nrp: '77777',
+              nama: 'Warm Cache Member',
+              status: 'aktif',
+              membership_status: 'ACTIVE',
+              created_at: '2024-01-01T00:00:00Z',
+            },
+          ],
+        };
+      }
+      if (url.startsWith('/api/deposits/rates')) {
+        return { tiers: [], memberRates: [] };
+      }
+      if (url.startsWith('/api/system-settings')) {
+        return { value: '2026-03-01' };
+      }
+      return {};
+    });
+
+    const firstRes = await getComplianceMatrixData(2026);
+    expect(firstRes.rows).toHaveLength(1);
+
+    vi.mocked(apiFetch).mockClear();
+
+    // Switch Fiscal Year to 2025 within cooldown -> 0 D1 apiFetch calls
+    const secondRes = await getComplianceMatrixData(2025);
+    expect(secondRes.rows).toHaveLength(1);
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
   });
 });
 

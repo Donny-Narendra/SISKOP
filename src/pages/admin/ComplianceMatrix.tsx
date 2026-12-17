@@ -14,8 +14,7 @@ import {
 } from '../../utils/satkerHelper';
 import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
-import { getSourceOrigin } from '../../utils/dataOrigin';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   Search,
@@ -1891,24 +1890,24 @@ function ComplianceMatrixContent({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin={getSourceOrigin('member_deposits', 'INDEXEDDB_CACHE')}>
       <div className="mb-6 flex flex-col md:flex-row justify-between items-start md:items-end gap-4">
-        <div>
-          <div className="flex items-center gap-2 text-sm text-slate-500 mb-2">
+        <div data-origin-static="true" className="text-black">
+          <div className="flex items-center gap-2 text-sm text-black mb-2">
             <span>SIMKOP</span> <span className="text-slate-300">/</span>
             <span>Simpan Pinjam</span> <span className="text-slate-300">/</span>
-            <span className="text-slate-700 font-medium">Matriks Pembayaran</span>
+            <span className="text-black font-medium">Matriks Pembayaran</span>
           </div>
-          <h1 className="text-2xl font-bold text-slate-900">Matriks Tracking Pembayaran Simpanan Tahunan</h1>
-          <p className="text-slate-500 mt-1">Monitoring kepatuhan dan histori pembayaran simpanan seluruh anggota per bulan pada tahun berjalan.</p>
+          <h1 data-origin-static="true" className="text-2xl font-bold text-black">Matriks Tracking Pembayaran Simpanan Tahunan</h1>
+          <p data-origin-static="true" className="text-black/75 mt-1">Monitoring kepatuhan dan histori pembayaran simpanan seluruh anggota per bulan pada tahun berjalan.</p>
         </div>
         <button
           type="button"
+          data-origin-static="true"
           onClick={() => void handleManualRefresh()}
           disabled={loading}
           data-testid="refresh-matrix-btn"
           title="Segarkan cache lokal member_deposits dan muat ulang matriks dari D1"
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-50 text-black border border-slate-200 font-semibold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50"
         >
           <RefreshCw className={`w-4 h-4 text-emerald-600 ${loading ? 'animate-spin' : ''}`} />
           <span>Segarkan Data</span>
@@ -1920,8 +1919,12 @@ function ComplianceMatrixContent({
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 flex flex-col justify-between">
           <div className="flex justify-between items-start mb-4">
             <div>
-              <p className="text-sm font-medium text-slate-500">Tingkat Kepatuhan (YTD)</p>
-              <h3 className="text-2xl font-bold text-slate-800 mt-1">{ytdCompliance}%</h3>
+              <p data-origin-static="true" className="text-sm font-medium text-black">Tingkat Kepatuhan (YTD)</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="kpi-ytd-compliance">
+                  {ytdCompliance}%
+                </DataOriginValue>
+              </h3>
             </div>
             <div className="p-2 bg-emerald-50 rounded-lg">
               <CheckCircle2 className="w-5 h-5 text-emerald-600" />
@@ -1935,14 +1938,18 @@ function ComplianceMatrixContent({
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 flex flex-col justify-between">
           <div className="flex justify-between items-start mb-4">
             <div>
-              <p className="text-sm font-medium text-slate-500">Total Setoran Terkumpul ({year})</p>
-              <h3 className="text-2xl font-bold text-slate-800 mt-1">Rp {displayedTotalSetoran.toLocaleString('id-ID')}</h3>
+              <p data-origin-static="true" className="text-sm font-medium text-black">Total Setoran Terkumpul ({year})</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="kpi-total-setoran">
+                  Rp {displayedTotalSetoran.toLocaleString('id-ID')}
+                </DataOriginValue>
+              </h3>
             </div>
             <div className="p-2 bg-blue-50 rounded-lg">
               <FileSpreadsheet className="w-5 h-5 text-blue-600" />
             </div>
           </div>
-          <p className="text-xs text-emerald-600 font-medium flex items-center mt-2">
+          <p data-origin-static="true" className="text-xs text-black/75 font-medium flex items-center mt-2">
             <span className="mr-1">Real-time update</span> dari database
           </p>
         </div>
@@ -1950,21 +1957,25 @@ function ComplianceMatrixContent({
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 flex flex-col justify-between">
           <div className="flex justify-between items-start mb-4">
             <div>
-              <p className="text-sm font-medium text-slate-500">Anggota Menunggak Bulan Ini</p>
-              <h3 className="text-2xl font-bold text-red-600 mt-1">{membersInArrears} Orang</h3>
+              <p data-origin-static="true" className="text-sm font-medium text-black">Anggota Menunggak Bulan Ini</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="kpi-members-arrears">
+                  {membersInArrears} Orang
+                </DataOriginValue>
+              </h3>
             </div>
             <div className="p-2 bg-red-50 rounded-lg">
               <AlertTriangle className="w-5 h-5 text-red-600" />
             </div>
           </div>
-          <button className="text-xs text-red-600 hover:text-red-700 font-medium text-left mt-2 underline underline-offset-2">
+          <button data-origin-static="true" className="text-xs text-black hover:text-red-700 font-medium text-left mt-2 underline underline-offset-2">
             Lihat daftar anggota
           </button>
         </div>
       </div>
 
       {/* Control Toolbar */}
-      <div className="bg-white rounded-t-xl border border-slate-200 p-4 flex flex-col lg:flex-row justify-between items-center gap-4">
+      <div data-origin-static="true" className="bg-white rounded-t-xl border border-slate-200 p-4 flex flex-col lg:flex-row justify-between items-center gap-4 text-black">
         <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
           <select 
             value={year}
@@ -2318,14 +2329,14 @@ function ComplianceMatrixContent({
       <div className="bg-white border-x border-slate-200 overflow-hidden relative w-full">
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-left border-collapse min-w-[1200px]">
-            <thead className="bg-slate-50 text-slate-600 font-medium">
+            <thead className="bg-slate-50 text-black font-medium">
               <tr>
-                <th className="sticky left-0 bg-slate-50 z-10 py-3 px-4 border-b border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] min-w-[260px] w-64 md:w-[280px] shrink-0">
+                <th data-origin-static="true" className="sticky left-0 bg-slate-50 z-10 py-3 px-4 border-b border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] min-w-[260px] w-64 md:w-[280px] shrink-0 text-black">
                   Informasi Anggota
                 </th>
-                <th className="py-3 px-3 bg-slate-100/80 border-b border-r border-slate-200 text-center min-w-[165px] whitespace-nowrap font-semibold text-slate-700 text-xs">
+                <th data-origin-static="true" className="py-3 px-3 bg-slate-100/80 border-b border-r border-slate-200 text-center min-w-[165px] whitespace-nowrap font-semibold text-black text-xs">
                   <div>Saldo Awal</div>
-                  <div className="text-[10px] font-normal text-slate-500">
+                  <div className="text-[10px] font-normal text-black/75">
                     {cutoffInfo
                       ? `(Per ${cutoffInfo.formattedDate})`
                       : rollingMonths.length > 0
@@ -2345,20 +2356,21 @@ function ComplianceMatrixContent({
                   return (
                     <th
                       key={col.periodIndex}
-                      className={`py-3 px-2 border-b border-slate-200 text-center min-w-[95px] md:min-w-[105px] ${
-                        isCurrentMonth ? 'bg-emerald-50/50 border-x-2 border-x-emerald-200/50 text-emerald-900 font-bold' : ''
+                      data-origin-static="true"
+                      className={`py-3 px-2 border-b border-slate-200 text-center min-w-[95px] md:min-w-[105px] text-black ${
+                        isCurrentMonth ? 'bg-emerald-50/50 border-x-2 border-x-emerald-200/50 font-bold' : ''
                       }`}
                     >
                       <div>{col.label}</div>
                     </th>
                   );
                 })}
-                <th className="sticky right-0 bg-slate-50 z-10 py-3 px-4 border-b border-l border-slate-200 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.1)] w-[160px] text-center">
+                <th data-origin-static="true" className="sticky right-0 bg-slate-50 z-10 py-3 px-4 border-b border-l border-slate-200 shadow-[-2px_0_5px_-2px_rgba(0,0,0,0.1)] w-[160px] text-center text-black">
                   Kepatuhan & Aksi
                 </th>
               </tr>
             </thead>
-            <DataOriginScope as="tbody" origin="VIRTUAL_COMPUTED">
+            <tbody>
               {loading ? (
                 <tr>
                   <td colSpan={visibleMonths.length + 3} className="text-center py-8 text-slate-500">
@@ -2375,7 +2387,13 @@ function ComplianceMatrixContent({
                   </td>
                 </tr>
               ) : paginatedData.map((row) => (
-                <tr key={row.nrp} className="hover:bg-slate-50/50 transition-colors group/row">
+                <DataOriginScope
+                  as="tr"
+                  key={row.nrp}
+                  source={row}
+                  fallback="INDEXEDDB_CACHE"
+                  className="hover:bg-slate-50/50 transition-colors group/row"
+                >
                   <td className="sticky left-0 bg-white group-hover/row:bg-slate-50/90 z-10 py-3 px-4 border-b border-r border-slate-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] min-w-[260px] w-64 md:w-[280px] shrink-0">
                     <div className="flex flex-col">
                       <button
@@ -2533,7 +2551,9 @@ function ComplianceMatrixContent({
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex-1 flex flex-col gap-1">
                         <div className="flex justify-between items-center text-xs">
-                          <span className="font-medium text-slate-600">{row.compliance}%</span>
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
+                            {row.compliance}%
+                          </DataOriginValue>
                         </div>
                         <div className="w-full bg-slate-100 rounded-full h-1.5">
                           <div 
@@ -2557,9 +2577,9 @@ function ComplianceMatrixContent({
                       </button>
                     </div>
                   </td>
-                </tr>
+                </DataOriginScope>
               ))}
-            </DataOriginScope>
+            </tbody>
           </table>
         </div>
       </div>
@@ -2636,7 +2656,6 @@ function ComplianceMatrixContent({
           initialCutoffDate={effectiveCutoffDate}
           onClose={() => setSelectedMember(null)}
           onSuccess={async () => {
-            await invalidateMasterCache('member_deposits');
             await fetchComplianceMatrixData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers, setCutoffDate);
           }}
         />
@@ -2988,11 +3007,9 @@ function ComplianceMatrixContent({
         }}
         onSuccess={async () => {
           clearTierCache();
-          await invalidateMasterCache('member_deposits');
           await fetchComplianceData(year, setLoading, setData, setTargets, setTotalSetoran, setRateTiers);
         }}
       />
-      </DataOriginScope>
     </AdminLayout>
   );
 }
