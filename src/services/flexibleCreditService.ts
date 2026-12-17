@@ -454,7 +454,8 @@ export async function getSyncedActiveFlexibleCredits(
  */
 export async function getRealtimeMemberFlexibleCredits(
   memberId: string,
-  creditType?: FlexibleCreditType
+  creditType?: FlexibleCreditType,
+  options?: { status?: string }
 ): Promise<FlexibleCreditRecord[]> {
   const cleanMemberId = String(memberId ?? '').trim();
   if (!cleanMemberId) {
@@ -467,6 +468,9 @@ export async function getRealtimeMemberFlexibleCredits(
   });
   if (creditType) {
     params.set('credit_type', normalizeFlexibleCreditType(creditType));
+  }
+  if (options?.status) {
+    params.set('status', String(options.status).trim().toUpperCase());
   }
 
   const res = await apiFetch<unknown>(`/api/flexible-credits?${params.toString()}`, {

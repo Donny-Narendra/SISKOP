@@ -2118,6 +2118,7 @@ export const loanService = {
       topupSettlementAmount?: number;
       replacedMonthlyInstallment?: number;
       minAllowedDateIso?: string | null;
+      prevalidatedRemainingThp?: number;
     },
     goodsOptions?: {
       financingScheme?: FinancingScheme;
@@ -2188,7 +2189,12 @@ export const loanService = {
       );
     }
 
-    const { remaining_thp } = await this.getMemberTHP(memberId);
+    const hasPrevalidatedThp =
+      typeof topUpOptions?.prevalidatedRemainingThp === 'number' &&
+      Number.isFinite(topUpOptions.prevalidatedRemainingThp);
+    const remaining_thp = hasPrevalidatedThp
+      ? topUpOptions!.prevalidatedRemainingThp!
+      : (await this.getMemberTHP(memberId)).remaining_thp;
     const effectiveRemainingThp = remaining_thp + replacedInstallment;
     const eligibility = calculateTHPEligibility(
       effectiveRemainingThp,
@@ -2275,7 +2281,13 @@ export const loanService = {
       body: JSON.stringify(payload),
     });
 
-    await invalidateMasterCache('active_loans');
+    const createdStatus = String(res.loan?.status || 'pending').trim().toLowerCase();
+    if (createdStatus === 'pending' || createdStatus === 'draft') {
+      clearApprovalLoansCache();
+    } else {
+      await invalidateMasterCache('active_loans');
+      clearApprovalLoansCache();
+    }
     return res.loan;
   },
 

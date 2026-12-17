@@ -22,6 +22,10 @@ import {
   resolveMemberSavingsRate
 } from '../../services/savingsRateService';
 import {
+  getServerSyncVersions,
+  type SyncVersionsResponse,
+} from '../../utils/masterSyncCache';
+import {
   addFlexibleCredit,
   cancelFlexibleCreditInstallment,
   getRealtimeMemberFlexibleCredits,
@@ -182,14 +186,22 @@ export function isActiveApplicantMember(member: {
 
 export async function fetchSyncedActiveLoanApplicants(options?: {
   forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
 }) {
-  return getSyncedActiveMembers({ forceRefresh: options?.forceRefresh });
+  return getSyncedActiveMembers({
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+  });
 }
 
 export async function fetchSyncedActiveLoanTypes(options?: {
   forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
 }): Promise<LoanType[]> {
-  const allTypes = await getLoanTypes({ forceRefresh: options?.forceRefresh });
+  const allTypes = await getLoanTypes({
+    forceRefresh: options?.forceRefresh,
+    prefetchedVersions: options?.prefetchedVersions,
+  });
   return allTypes.filter((lt) => Boolean(lt.is_active));
 }
 
@@ -604,6 +616,7 @@ export async function submitLoanApplication(
     topupSettlementAmount?: number;
     replacedMonthlyInstallment?: number;
     minAllowedDateIso?: string | null;
+    prevalidatedRemainingThp?: number;
   },
   goodsOptions?: {
     financingScheme?: FinancingScheme;
@@ -964,13 +977,31 @@ export default function PengajuanPinjaman({
   const [success, setSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    loadAnggota();
-    if (initialLoanTypes === undefined) {
-      loadLoanTypes();
-    }
-    if (initialMinRemainingThp === undefined || initialMaxLoanAgeYears === undefined) {
-      loadLoanSettings();
-    }
+    let active = true;
+    (async () => {
+      const prefetchedVersions = await getServerSyncVersions([
+        'anggota',
+        'loan_types',
+        'deposit_types',
+        'savings_rate_tiers',
+      ]).catch(() => null);
+      if (!active) return;
+
+      void loadAnggota({ prefetchedVersions });
+      if (initialLoanTypes === undefined) {
+        void loadLoanTypes({ prefetchedVersions });
+      }
+      if (initialMinRemainingThp === undefined || initialMaxLoanAgeYears === undefined) {
+        void loadLoanSettings();
+      }
+      void loadSavingsRateConfig(false, {
+        useSyncedDepositTypes: true,
+        prefetchedVersions,
+      }).catch(() => null);
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function loadLoanSettings() {
@@ -987,9 +1018,11 @@ export default function PengajuanPinjaman({
     }
   }
 
-  async function loadLoanTypes() {
+  async function loadLoanTypes(options?: { prefetchedVersions?: SyncVersionsResponse | null }) {
     try {
-      const types = await fetchSyncedActiveLoanTypes();
+      const types = await fetchSyncedActiveLoanTypes({
+        prefetchedVersions: options?.prefetchedVersions,
+      });
       if (types) setLoanTypes(types);
     } catch (err) {
       console.error('Gagal memuat jenis pinjaman:', err);
@@ -1007,7 +1040,9 @@ export default function PengajuanPinjaman({
       setLoadingBayarSendiri(true);
       setBayarSendiriError(null);
       try {
-        const list = await getRealtimeMemberFlexibleCredits(memberId, 'BAYAR_SENDIRI');
+        const list = await getRealtimeMemberFlexibleCredits(memberId, 'BAYAR_SENDIRI', {
+          status: 'ACTIVE',
+        });
         const sorted = [...list].sort((a, b) => {
           if (a.status !== b.status) return a.status === 'ACTIVE' ? -1 : 1;
           return String(b.last_addition_date || '').localeCompare(String(a.last_addition_date || ''));
@@ -1059,13 +1094,17 @@ export default function PengajuanPinjaman({
     }
   }, [selectedAnggota]);
 
-  async function loadAnggota(options?: { forceRefresh?: boolean }) {
+  async function loadAnggota(options?: {
+    forceRefresh?: boolean;
+    prefetchedVersions?: SyncVersionsResponse | null;
+  }) {
     if (options?.forceRefresh) {
       setIsRefreshingMembers(true);
     }
     try {
       const activeOnly = await fetchSyncedActiveLoanApplicants({
         forceRefresh: options?.forceRefresh,
+        prefetchedVersions: options?.prefetchedVersions,
       });
       if (Array.isArray(activeOnly)) {
         setAnggotaList(activeOnly);
@@ -1129,8 +1168,8 @@ export default function PengajuanPinjaman({
       };
 
       const [rateConfig, personalLebaranRates, runningLoans] = await Promise.all([
-        loadSavingsRateConfig().catch(() => null),
-        getMemberLebaranRates(undefined, true).catch(() => []),
+        loadSavingsRateConfig(false, { useSyncedDepositTypes: true }).catch(() => null),
+        getMemberLebaranRates(memberId, false).catch(() => []),
         fetchRealtimeLoansWithFallback(),
       ]);
 
@@ -1219,18 +1258,18 @@ export default function PengajuanPinjaman({
         0
       );
 
-      const data = await loanService.getMemberTHP(memberId);
-      const selectedMember = anggotaList.find(a => String(a.id) === String(memberId));
-      let numericThp = data.master_thp;
-
-      if (!numericThp && selectedMember) {
-        numericThp = extractMemberTHP(selectedMember);
-      }
+      const selectedMember = anggotaList.find((a) => String(a.id) === String(memberId));
+      const fallbackThpData = selectedMember ? null : await loanService.getMemberTHP(memberId);
+      const numericThp = selectedMember
+        ? extractMemberTHP(selectedMember)
+        : Number(fallbackThpData?.master_thp || 0);
 
       setMasterThp(numericThp);
-      const currentInstallments = Number(data.active_installments || 0) || totalExistingInstallment;
+      const currentInstallments = selectedMember
+        ? totalExistingInstallment
+        : Number(fallbackThpData?.active_installments || 0) || totalExistingInstallment;
       const externalInstallments = Number(
-        (data as any)?.angsuran_lain_lain ?? selectedMember?.angsuran_lain_lain ?? 0
+        selectedMember?.angsuran_lain_lain ?? (fallbackThpData as any)?.angsuran_lain_lain ?? 0
       );
       const memberLebaranRate = resolveMemberSavingsRate(
         selectedMember?.id || memberId,
@@ -1240,11 +1279,15 @@ export default function PengajuanPinjaman({
         {
           globalTiers: rateConfig?.tiers,
           depositTypes: rateConfig?.depositTypes,
-          memberLebaranRates: personalLebaranRates,
+          memberLebaranRates:
+            personalLebaranRates.length > 0
+              ? personalLebaranRates
+              : rateConfig?.memberLebaranRates,
         }
       );
       const routineSavingsDeduction =
-        data.savings_deduction || (200000 + (memberLebaranRate > 0 ? memberLebaranRate : 0));
+        fallbackThpData?.savings_deduction ||
+        200000 + (memberLebaranRate > 0 ? memberLebaranRate : 0);
       const currentRemainingThp =
         numericThp - currentInstallments - externalInstallments - routineSavingsDeduction;
 
@@ -1605,14 +1648,22 @@ export default function PengajuanPinjaman({
     setSuccess(null);
     setSubmitting(true);
     try {
-      const topUpOptions = sameTypeSettlementTotal > 0
-        ? {
-            refinancedLoanId: sameTypeActiveLoans[0]?.id || null,
-            topupSettlementAmount: sameTypeSettlementTotal,
-            replacedMonthlyInstallment,
-            minAllowedDateIso: minAllowedLoanDate || undefined,
-          }
-        : undefined;
+      const prevalidatedRemainingThp =
+        thpData !== null && typeof thpData.remaining_thp === 'number'
+          ? thpData.remaining_thp
+          : undefined;
+      const topUpOptions =
+        sameTypeSettlementTotal > 0
+          ? {
+              refinancedLoanId: sameTypeActiveLoans[0]?.id || null,
+              topupSettlementAmount: sameTypeSettlementTotal,
+              replacedMonthlyInstallment,
+              minAllowedDateIso: minAllowedLoanDate || undefined,
+              ...(prevalidatedRemainingThp !== undefined ? { prevalidatedRemainingThp } : {}),
+            }
+          : prevalidatedRemainingThp !== undefined
+            ? { prevalidatedRemainingThp }
+            : undefined;
       const settlementSummary = sameTypeActiveLoans
         .map((l) => `${l.loanNumber} (Rp ${Number(l.remainingPrincipal).toLocaleString('id-ID')})`)
         .join(', ');
