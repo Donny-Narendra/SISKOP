@@ -2,6 +2,13 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import BukuBesarBonToko from './BukuBesarBonToko';
+import bukuBesarBonTokoRawSource from './BukuBesarBonToko.tsx?raw';
+import {
+  buildStoreCreditSummaryFromCycles,
+  buildStoreCreditLedgerFromCycles,
+} from '../../services/storeCreditLedgerService';
+import { getDataOrigin, markDataOrigin } from '../../utils/dataOrigin';
+import type { FlexibleCreditRecord } from '../../services/flexibleCreditService';
 
 // Mock layout
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -167,5 +174,84 @@ describe('BukuBesarBonToko Page Component', () => {
     expect(html).toContain('Filter Satker');
     expect(html).toContain('data-testid="export-bon-satker-btn"');
     expect(html).toContain('Ekspor Tagihan Bon (.xlsx)');
+  });
+
+  it('tidak memanggil GET /api/members mentah dan menerapkan pewarnaan 3 lapisan Opsi B', () => {
+    const html = renderToStaticMarkup(<BukuBesarBonToko />);
+    expect(html).toContain('data-origin-static="true"');
+    expect(html).toContain('data-origin="VIRTUAL_COMPUTED"');
+    expect(bukuBesarBonTokoRawSource).not.toContain("'/api/members'");
+    expect(bukuBesarBonTokoRawSource).toContain('getSyncedMembers');
+    expect(bukuBesarBonTokoRawSource).toContain("getServerSyncVersions(['anggota', 'flexible_credits'])");
+    expect(bukuBesarBonTokoRawSource).toContain('buildStoreCreditSummaryFromCycles');
+    expect(bukuBesarBonTokoRawSource).toContain('buildStoreCreditLedgerFromCycles');
+  });
+
+  it('menghitung summary & ledger siklus ACTIVE di memori dari cache flexible_credits sambil mempertahankan DataOrigin', () => {
+    const cachedCycle = markDataOrigin<FlexibleCreditRecord>(
+      {
+        id: 'fc-bon-1',
+        member_id: 'm-1',
+        credit_type: 'BON_TOKO',
+        status: 'ACTIVE',
+        total_principal_accumulated: 300000,
+        total_paid: 100000,
+        remaining_balance: 200000,
+        opened_date: '2026-12-01',
+        last_addition_date: '2026-12-05',
+        due_date: '2027-01-05',
+        is_overdue: false,
+        addition_count: 1,
+        installment_count: 1,
+        closed_at: null,
+        additions: [
+          {
+            seq: 1,
+            date: '2026-12-01',
+            period: '2026-12',
+            amount: 300000,
+            ref: 'POS-001',
+            due_date: '2027-01-05',
+            notes: 'Belanja Sembako',
+          },
+        ],
+        installments: [
+          {
+            installment_number: 1,
+            date: '2026-12-10',
+            period: '2026-12',
+            amount: 100000,
+            balance_after: 200000,
+            method: 'potong_gaji',
+            ref: 'ANG-001',
+            notes: 'Angsuran ke-1',
+          },
+        ],
+        monthly_summary: {},
+        yearly_summary: {},
+        member_nama: 'Sertu Budi',
+        member_nrp: '12345',
+        member_satker: 'STAF',
+      },
+      'INDEXEDDB_CACHE'
+    );
+
+    const summary = buildStoreCreditSummaryFromCycles([cachedCycle]);
+    expect(summary).toEqual({
+      totalCreditSales: 300000,
+      totalPaid: 100000,
+      outstandingDebt: 200000,
+      activeDebtorCount: 1,
+      totalTransactions: 2,
+    });
+
+    const ledger = buildStoreCreditLedgerFromCycles([cachedCycle]);
+    expect(ledger.items).toHaveLength(2);
+    expect(ledger.items[0].source_type).toBe('sale');
+    expect(ledger.items[0].running_debt).toBe(300000);
+    expect(ledger.items[1].source_type).toBe('payment');
+    expect(ledger.items[1].running_debt).toBe(200000);
+    expect(getDataOrigin(ledger.items[0])).toBe('INDEXEDDB_CACHE');
+    expect(getDataOrigin(ledger.items[1])).toBe('INDEXEDDB_CACHE');
   });
 });

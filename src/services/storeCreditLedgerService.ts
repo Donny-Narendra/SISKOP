@@ -6,7 +6,11 @@ import {
   extractYearMonthFromDate,
 } from '../utils/depositCashFlowFormat';
 import { getSatkerFileSlug, SATKER_ALL, SATKER_UNASSIGNED } from '../utils/satkerHelper';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  invalidateMasterCache,
+  registerMasterSyncCacheClearer,
+} from '../utils/masterSyncCache';
+import { markDataOrigin, peekDataOrigin } from '../utils/dataOrigin';
 import {
   cancelFlexibleCreditInstallment,
   getFlexibleCreditsList,
@@ -474,6 +478,276 @@ export function mapFlexibleCreditToStoreCreditPlan(
   };
 }
 
+// ─── 15s Archive Cache & Client-Side ACTIVE Cycle Builder ──────────────────────
+
+const STORE_CREDIT_ARCHIVE_COOLDOWN_MS = 15_000;
+
+interface CachedCyclesEntry {
+  fetchedAt: number;
+  cycles: FlexibleCreditRecord[];
+}
+
+interface CachedLedgerEntry {
+  fetchedAt: number;
+  result: { items: StoreCreditLedgerItem[]; summary: StoreCreditSummary; totalItems: number };
+}
+
+const archiveCyclesCache = new Map<string, CachedCyclesEntry>();
+const archiveLedgerCache = new Map<string, CachedLedgerEntry>();
+
+export function clearStoreCreditArchiveCache(): void {
+  archiveCyclesCache.clear();
+  archiveLedgerCache.clear();
+}
+
+registerMasterSyncCacheClearer(clearStoreCreditArchiveCache);
+
+export interface StoreCreditMemberLookupMeta {
+  nama?: string;
+  nrp?: string;
+  satker?: string | null;
+  nomor_referensi?: string | null;
+  tanggal_lahir?: string | null;
+}
+
+/**
+ * Menghitung ringkasan KPI Bon Toko 100% di memori browser dari daftar siklus `BON_TOKO`.
+ */
+export function buildStoreCreditSummaryFromCycles(
+  cycles: FlexibleCreditRecord[]
+): StoreCreditSummary {
+  let totalCreditSales = 0;
+  let totalPaid = 0;
+  let outstandingDebt = 0;
+  let activeDebtorCount = 0;
+  let totalTransactions = 0;
+
+  for (const cycle of cycles) {
+    totalCreditSales += sanitizeNumber(cycle.total_principal_accumulated);
+    totalPaid += sanitizeNumber(cycle.total_paid);
+    const rem = Math.max(0, sanitizeNumber(cycle.remaining_balance));
+    outstandingDebt += rem;
+    if (cycle.status === 'ACTIVE' && rem > 0) {
+      activeDebtorCount += 1;
+    }
+    totalTransactions +=
+      (cycle.additions?.length || cycle.addition_count || 0) +
+      (cycle.installments?.length || cycle.installment_count || 0);
+  }
+
+  return {
+    totalCreditSales: Math.round(totalCreditSales),
+    totalPaid: Math.round(totalPaid),
+    outstandingDebt: Math.round(outstandingDebt),
+    activeDebtorCount,
+    totalTransactions,
+  };
+}
+
+/**
+ * Membangun daftar mutasi buku besar Bon Toko (`StoreCreditLedgerItem[]`) 100% di memori browser
+ * dari siklus `flexible_credits` (selaras dengan `/api/store-credit`), mempertahankan DataOrigin per baris.
+ */
+export function buildStoreCreditLedgerFromCycles(
+  cycles: FlexibleCreditRecord[],
+  filters?: StoreCreditFilter,
+  memberMap?: Map<string, StoreCreditMemberLookupMeta>
+): { items: StoreCreditLedgerItem[]; summary: StoreCreditSummary; totalItems: number } {
+  const memberFilter = filters?.memberId && filters.memberId !== 'all' ? filters.memberId : '';
+  const statusFilter = filters?.statusFilter || 'ALL';
+  const startDate = filters?.startDate || '';
+  const endDate = filters?.endDate || '';
+  const search = (filters?.searchQuery || '').trim().toLowerCase();
+
+  type RawEntry = StoreCreditLedgerItem & { _origin: 'D1_LIVE' | 'INDEXEDDB_CACHE' };
+  const unified: RawEntry[] = [];
+
+  for (const cycle of cycles) {
+    if (memberFilter && cycle.member_id !== memberFilter) continue;
+
+    const cycleOrigin =
+      peekDataOrigin(cycle) === 'D1_LIVE' ? 'D1_LIVE' : 'INDEXEDDB_CACHE';
+    const memberMeta = memberMap?.get(cycle.member_id);
+    const memberName = cycle.member_nama || memberMeta?.nama || 'Anggota Toko';
+    const memberNrp = cycle.member_nrp || memberMeta?.nrp || '-';
+    const memberSatker = cycle.member_satker ?? memberMeta?.satker ?? null;
+    const memberRef = memberMeta?.nomor_referensi ?? null;
+    const memberDob = cycle.member_tanggal_lahir ?? memberMeta?.tanggal_lahir ?? null;
+    const cycleRefPrefix = `BON-${cycle.id.slice(0, 8)}`;
+
+    (cycle.additions || []).forEach((add, idx) => {
+      const seq = add.seq ?? idx + 1;
+      const refNo = add.ref || `${cycleRefPrefix}-${seq}`;
+      const txYmd = extractYmd(add.date) || cycle.opened_date || '';
+      const [pyStr, pmStr] = txYmd.split('-');
+      const py = Number(pyStr);
+      const pm = Number(pmStr);
+
+      unified.push({
+        id: `fc-add-${cycle.id}-${seq}`,
+        credit_id: cycle.id,
+        source_type: 'sale',
+        date: txYmd,
+        member_id: cycle.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        member_satker: memberSatker,
+        member_nomor_referensi: memberRef,
+        member_tanggal_lahir: memberDob,
+        reference_no: refNo,
+        debit: sanitizeNumber(add.amount),
+        credit: 0,
+        running_debt: 0,
+        status: cycle.status === 'PAID' ? 'PAID' : 'UNPAID',
+        notes: add.notes || 'Belanja Kasir POS (Bon Toko)',
+        payment_method: 'store_credit',
+        cashier_name: 'Kasir Toko / Petugas',
+        created_at: cycle.created_at || txYmd,
+        is_pos_sale: true,
+        parent_invoice_no: refNo,
+        transaction_date: txYmd,
+        period_year: Number.isInteger(py) ? py : null,
+        period_month: Number.isInteger(pm) ? pm : null,
+        due_date: add.due_date || cycle.due_date,
+        is_overdue: cycle.is_overdue,
+        remaining_balance: sanitizeNumber(cycle.remaining_balance),
+        addition_count: sanitizeNumber(cycle.addition_count),
+        installment_count: sanitizeNumber(cycle.installment_count),
+        _origin: cycleOrigin,
+      });
+    });
+
+    (cycle.installments || []).forEach((inst) => {
+      const refNo =
+        inst.ref || `ANG-${cycle.id.slice(0, 8)}-${inst.installment_number}`;
+      const txYmd = extractYmd(inst.date) || cycle.last_addition_date || '';
+      const [pyStr, pmStr] = txYmd.split('-');
+      const py = Number(pyStr);
+      const pm = Number(pmStr);
+      const method = inst.method || 'potong_gaji';
+
+      unified.push({
+        id: `fc-inst-${cycle.id}-${inst.installment_number}`,
+        credit_id: cycle.id,
+        source_type: 'payment',
+        date: txYmd,
+        member_id: cycle.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        member_satker: memberSatker,
+        member_nomor_referensi: memberRef,
+        member_tanggal_lahir: memberDob,
+        reference_no: refNo,
+        debit: 0,
+        credit: sanitizeNumber(inst.amount),
+        running_debt: 0,
+        status: 'PAID',
+        notes:
+          inst.notes ||
+          `Angsuran ke-${inst.installment_number} Bon Toko (${method})`,
+        payment_method: method,
+        cashier_name: 'Kasir Toko / Petugas',
+        created_at: cycle.updated_at || txYmd,
+        is_pos_sale: false,
+        period_number: inst.installment_number,
+        installment_number: inst.installment_number,
+        transaction_date: txYmd,
+        period_year: Number.isInteger(py) ? py : null,
+        period_month: Number.isInteger(pm) ? pm : null,
+        due_date: cycle.due_date,
+        is_overdue: cycle.is_overdue,
+        remaining_balance: sanitizeNumber(cycle.remaining_balance),
+        addition_count: sanitizeNumber(cycle.addition_count),
+        installment_count: sanitizeNumber(cycle.installment_count),
+        _origin: cycleOrigin,
+      });
+    });
+  }
+
+  unified.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.source_type !== b.source_type) {
+      return a.source_type === 'sale' ? -1 : 1;
+    }
+    if (
+      a.source_type === 'payment' &&
+      b.source_type === 'payment' &&
+      a.credit_id === b.credit_id &&
+      a.period_number !== undefined &&
+      b.period_number !== undefined &&
+      a.period_number !== b.period_number
+    ) {
+      return a.period_number - b.period_number;
+    }
+    return a.id.localeCompare(b.id);
+  });
+
+  const memberDebtMap = new Map<string, number>();
+  const ledger: StoreCreditLedgerItem[] = [];
+  let totalCreditSales = 0;
+  let totalPaid = 0;
+
+  for (const tx of unified) {
+    totalCreditSales += tx.debit;
+    totalPaid += tx.credit;
+
+    const prevDebt = memberDebtMap.get(tx.member_id) || 0;
+    const runningDebt = Math.max(0, prevDebt + tx.debit - tx.credit);
+    memberDebtMap.set(tx.member_id, runningDebt);
+
+    const txYmd = tx.transaction_date || extractYmd(tx.date);
+    if (startDate && txYmd && txYmd < startDate) continue;
+    if (endDate && txYmd && txYmd > endDate) continue;
+
+    if (statusFilter === 'PAID') {
+      if (tx.source_type === 'sale' && tx.status !== 'PAID' && runningDebt > 0) continue;
+    } else if (statusFilter === 'UNPAID') {
+      if (tx.source_type === 'payment') continue;
+      if (tx.status === 'PAID' || runningDebt === 0) continue;
+    }
+
+    if (search) {
+      const matches =
+        tx.member_name.toLowerCase().includes(search) ||
+        tx.member_nrp.toLowerCase().includes(search) ||
+        tx.reference_no.toLowerCase().includes(search) ||
+        (tx.notes || '').toLowerCase().includes(search) ||
+        (tx.cashier_name || '').toLowerCase().includes(search) ||
+        (tx.parent_invoice_no || '').toLowerCase().includes(search);
+      if (!matches) continue;
+    }
+
+    const finalStatus =
+      tx.source_type === 'sale' && runningDebt === 0 ? 'PAID' : tx.status;
+
+    const { _origin, ...cleanTx } = tx;
+    const entry: StoreCreditLedgerItem = {
+      ...cleanTx,
+      status: finalStatus,
+      running_debt: runningDebt,
+    };
+    markDataOrigin(entry, _origin);
+    ledger.push(entry);
+  }
+
+  let activeDebtorCount = 0;
+  for (const debt of memberDebtMap.values()) {
+    if (debt > 0) activeDebtorCount += 1;
+  }
+
+  return {
+    items: ledger,
+    summary: {
+      totalCreditSales: Math.round(totalCreditSales),
+      totalPaid: Math.round(totalPaid),
+      outstandingDebt: Math.round(Math.max(0, totalCreditSales - totalPaid)),
+      activeDebtorCount,
+      totalTransactions: ledger.length,
+    },
+    totalItems: ledger.length,
+  };
+}
+
 /**
  * Mengambil seluruh siklus aktif `BON_TOKO` dari cache lokal IndexedDB `'flexible_credits'`.
  */
@@ -482,12 +756,27 @@ export async function getSyncedActiveStoreCreditCycles(): Promise<FlexibleCredit
 }
 
 /**
- * Mengambil daftar siklus `BON_TOKO` langsung dari `/api/flexible-credits` (mendukung status `PAID` & `ALL`).
+ * Mengambil daftar siklus `BON_TOKO` langsung dari `/api/flexible-credits` (mendukung status `PAID` & `ALL`)
+ * dengan cache memori 15 detik untuk mencegah request berulang.
  */
 export async function getAllStoreCreditCycles(
-  status: 'ACTIVE' | 'PAID' | 'ALL' = 'ALL'
+  status: 'ACTIVE' | 'PAID' | 'ALL' = 'ALL',
+  options?: { forceRefresh?: boolean }
 ): Promise<FlexibleCreditRecord[]> {
-  return getFlexibleCreditsList({ creditType: 'BON_TOKO', status });
+  const cacheKey = `BON_TOKO_${status}`;
+  if (!options?.forceRefresh) {
+    const cached = archiveCyclesCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < STORE_CREDIT_ARCHIVE_COOLDOWN_MS) {
+      return cached.cycles.map((c) => markDataOrigin({ ...c }, 'INDEXEDDB_CACHE'));
+    }
+  }
+  const cycles = await getFlexibleCreditsList({ creditType: 'BON_TOKO', status });
+  const tagged = cycles.map((c) => markDataOrigin({ ...c }, 'D1_LIVE'));
+  archiveCyclesCache.set(cacheKey, {
+    fetchedAt: Date.now(),
+    cycles: cycles.map((c) => ({ ...c })),
+  });
+  return tagged;
 }
 
 /**
@@ -546,7 +835,8 @@ export async function getOutstandingStoreCreditSummary(): Promise<OutstandingSto
  * 2. Mengambil Buku Besar / Mutasi Piutang Bon Toko beserta Running Balance Utang
  */
 export async function getStoreCreditLedger(
-  filters?: StoreCreditFilter
+  filters?: StoreCreditFilter,
+  options?: { forceRefresh?: boolean }
 ): Promise<{ items: StoreCreditLedgerItem[]; summary: StoreCreditSummary; totalItems: number }> {
   try {
     const params = new URLSearchParams();
@@ -561,6 +851,20 @@ export async function getStoreCreditLedger(
     }
 
     const qs = params.toString();
+    const cacheKey = qs || '__ALL__';
+    if (!options?.forceRefresh) {
+      const cached = archiveLedgerCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < STORE_CREDIT_ARCHIVE_COOLDOWN_MS) {
+        return {
+          items: cached.result.items.map((item) =>
+            markDataOrigin({ ...item }, 'INDEXEDDB_CACHE')
+          ),
+          summary: { ...cached.result.summary },
+          totalItems: cached.result.totalItems,
+        };
+      }
+    }
+
     const res = await apiFetch<{
       ledger?: StoreCreditLedgerItem[];
       summary?: StoreCreditSummary;
@@ -568,21 +872,26 @@ export async function getStoreCreditLedger(
     }>(`/api/store-credit${qs ? `?${qs}` : ''}`, { method: 'GET' });
 
     const items: StoreCreditLedgerItem[] = Array.isArray(res.ledger)
-      ? res.ledger.map((item) => ({
-          ...item,
-          debit: sanitizeNumber(item.debit),
-          credit: sanitizeNumber(item.credit),
-          running_debt: sanitizeNumber(item.running_debt),
-          ...(item.remaining_balance !== undefined
-            ? { remaining_balance: sanitizeNumber(item.remaining_balance) }
-            : {}),
-          ...(item.addition_count !== undefined
-            ? { addition_count: sanitizeNumber(item.addition_count) }
-            : {}),
-          ...(item.installment_count !== undefined
-            ? { installment_count: sanitizeNumber(item.installment_count) }
-            : {}),
-        }))
+      ? res.ledger.map((item) =>
+          markDataOrigin(
+            {
+              ...item,
+              debit: sanitizeNumber(item.debit),
+              credit: sanitizeNumber(item.credit),
+              running_debt: sanitizeNumber(item.running_debt),
+              ...(item.remaining_balance !== undefined
+                ? { remaining_balance: sanitizeNumber(item.remaining_balance) }
+                : {}),
+              ...(item.addition_count !== undefined
+                ? { addition_count: sanitizeNumber(item.addition_count) }
+                : {}),
+              ...(item.installment_count !== undefined
+                ? { installment_count: sanitizeNumber(item.installment_count) }
+                : {}),
+            },
+            'D1_LIVE'
+          )
+        )
       : [];
     const summary: StoreCreditSummary = res.summary
       ? {
@@ -594,11 +903,20 @@ export async function getStoreCreditLedger(
         }
       : emptyStoreCreditSummary();
 
-    return {
+    const result = {
       items,
       summary,
       totalItems: Number(res.totalItems ?? items.length),
     };
+    archiveLedgerCache.set(cacheKey, {
+      fetchedAt: Date.now(),
+      result: {
+        items: items.map((item) => ({ ...item })),
+        summary: { ...summary },
+        totalItems: result.totalItems,
+      },
+    });
+    return result;
   } catch (err: any) {
     console.warn('Exception getStoreCreditLedger:', err?.message || err);
     return {
@@ -680,6 +998,7 @@ export async function settleStoreCredit(
         notes: payload.notes,
         recordCashFlow: payload.recordCashFlow,
       });
+      clearStoreCreditArchiveCache();
       const matchedInst = paid.credit.installments.find(
         (inst) => inst.installment_number === paid.installmentNumber
       );
@@ -724,6 +1043,7 @@ export async function settleStoreCredit(
     });
 
     await invalidateMasterCache('flexible_credits');
+    clearStoreCreditArchiveCache();
 
     const rawCredit = res.flexible_credit ?? res.credit;
     const normalizedCredit =
@@ -810,6 +1130,7 @@ export async function payStoreCreditInstallment(
           }),
         });
         await invalidateMasterCache('flexible_credits');
+    clearStoreCreditArchiveCache();
         const credit = normalizeFlexibleCreditRecord(res.flexible_credit ?? res.credit);
         return {
           success: true,
@@ -842,6 +1163,7 @@ export async function payStoreCreditInstallment(
       notes: payload.notes?.trim() || undefined,
       recordCashFlow: payload.recordCashFlow,
     });
+    clearStoreCreditArchiveCache();
 
     const matchedInst = paid.credit.installments.find(
       (inst) => inst.installment_number === paid.installmentNumber
@@ -879,6 +1201,7 @@ export async function cancelStoreCreditInstallment(
         installmentNumber: payload.installmentNumber,
         ref: payload.ref,
       });
+      clearStoreCreditArchiveCache();
       return {
         success: true,
         credit: res.credit,
@@ -914,6 +1237,7 @@ export async function cancelStoreCreditInstallment(
     });
 
     await invalidateMasterCache('flexible_credits');
+    clearStoreCreditArchiveCache();
 
     const rawCredit = res.flexible_credit ?? res.credit;
     return {
@@ -1626,6 +1950,7 @@ export async function payStoreCreditSchedule(
     });
 
     await invalidateMasterCache('flexible_credits');
+    clearStoreCreditArchiveCache();
 
     const rawCredit = res.flexible_credit ?? res.credit;
     return {
@@ -1787,6 +2112,7 @@ export async function applyStoreCreditShuOffset(
 
   if (settledMembersCount > 0) {
     await invalidateMasterCache('flexible_credits');
+    clearStoreCreditArchiveCache();
   }
 
   return {

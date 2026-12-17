@@ -1,5 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
 import { markDataOrigin } from '../utils/dataOrigin';
+import { registerMasterSyncCacheClearer } from '../utils/masterSyncCache';
 import { loadSyncedProductsCatalog } from './productService';
 
 export type MutationType =
@@ -259,6 +260,8 @@ function setPeriodCacheEntry(key: string, entry: CachedPeriodPayload): void {
 export function clearInventoryMutationCache(): void {
   periodMutationCache.clear();
 }
+
+registerMasterSyncCacheClearer(clearInventoryMutationCache);
 
 /**
  * Filter mutasi berdasarkan `mutationType` & `search` 100% di memori browser (0 request D1)

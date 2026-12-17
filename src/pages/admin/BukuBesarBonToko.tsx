@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
-import { getSourceOrigin } from '../../utils/dataOrigin';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
+import { markDataOrigin, peekDataOrigin } from '../../utils/dataOrigin';
 import {
   CreditCard,
   Receipt,
@@ -34,11 +34,12 @@ import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
-  getStoreCreditSummary,
   getStoreCreditLedger,
   exportStoreCreditToExcel,
   exportStoreCreditBillingBySatkerExcel,
   getAllStoreCreditCycles,
+  buildStoreCreditSummaryFromCycles,
+  buildStoreCreditLedgerFromCycles,
   mapFlexibleCreditToStoreCreditPlan,
   extractParentInvoiceFromNotes,
   extractInstallmentPeriodNumber,
@@ -47,6 +48,8 @@ import {
   StoreCreditFilter,
   StoreCreditPlanWithSchedules,
 } from '../../services/storeCreditLedgerService';
+import { getSyncedMembers } from '../../services/memberService';
+import { getServerSyncVersions } from '../../utils/masterSyncCache';
 import {
   getFlexibleCreditDetail,
   getSyncedActiveFlexibleCredits,
@@ -60,7 +63,6 @@ import {
 } from '../../utils/satkerHelper';
 import { getSaleReceiptDetail } from '../../services/retail-report.service';
 import type { SaleDetail } from '../../services/shoppingSavingsLedgerService';
-import { apiFetch } from '../../lib/apiClient';
 import StoreCreditScheduleModal from '../../components/pos/StoreCreditScheduleModal';
 import BayarBonModal from '../../components/pos/BayarBonModal';
 
@@ -275,42 +277,12 @@ export default function BukuBesarBonToko() {
   const printAreaRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    fetchMembers();
-  }, []);
-
-  useEffect(() => {
     loadLedgerData();
   }, [selectedMemberId, statusFilter, cycleScope, startDate, endDate]);
-
-  const fetchMembers = async () => {
-    try {
-      const res = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
-      const rows = (res.members || []).sort((a: any, b: any) =>
-        String(a?.nama || '').localeCompare(String(b?.nama || ''), 'id-ID')
-      );
-
-      setMembers(
-        rows.map((m: any) => ({
-          id: m.id,
-          nama: m.nama || 'Tanpa Nama',
-          nrp: m.nrp || '-',
-          satker: m.satker ?? null,
-          nomor_referensi: m.nomor_referensi ?? null,
-        }))
-      );
-    } catch (err: any) {
-      console.warn('Exception fetchMembers:', err?.message || err);
-    }
-  };
 
   const loadLedgerData = async (forceRefresh = false) => {
     setIsLoading(true);
     try {
-      // 1. Fetch Global Summary (Mesin 3 BON_TOKO)
-      const summaryData = await getStoreCreditSummary();
-      setSummary(summaryData);
-
-      // 2. Fetch Cycles: gunakan cache lokal `'flexible_credits'` untuk siklus ACTIVE
       const effectiveCycleMode: 'ACTIVE' | 'PAID' | 'ALL' =
         statusFilter === 'PAID'
           ? 'PAID'
@@ -318,20 +290,13 @@ export default function BukuBesarBonToko() {
             ? 'ACTIVE'
             : cycleScope;
 
-      try {
-        const cycles =
-          effectiveCycleMode === 'ACTIVE'
-            ? await getSyncedActiveFlexibleCredits({
-                creditType: 'BON_TOKO',
-                forceRefresh,
-              })
-            : await getAllStoreCreditCycles(effectiveCycleMode);
-        setBonCycles(cycles || []);
-      } catch (cErr) {
-        console.warn('Gagal memuat daftar siklus Bon Toko:', cErr);
-      }
+      // Prefetch versi sinkronisasi 'anggota' & 'flexible_credits' dalam 1 request tunggal
+      const prefetchedVersions = forceRefresh
+        ? undefined
+        : await getServerSyncVersions(['anggota', 'flexible_credits']).catch(
+            () => undefined
+          );
 
-      // 3. Fetch Filtered Ledger Mutasi
       const filterPayload: StoreCreditFilter = {
         memberId: selectedMemberId !== 'all' ? selectedMemberId : undefined,
         statusFilter,
@@ -340,8 +305,87 @@ export default function BukuBesarBonToko() {
         searchQuery,
       };
 
-      const result = await getStoreCreditLedger(filterPayload);
-      setLedgerItems(result.items);
+      const membersPromise = getSyncedMembers({
+        forceRefresh,
+        prefetchedVersions,
+      }).catch((err: any) => {
+        console.warn('Exception getSyncedMembers:', err?.message || err);
+        return [] as any[];
+      });
+
+      if (effectiveCycleMode === 'ACTIVE') {
+        // Siklus ACTIVE (default): 0 panggilan /api/members & 0 panggilan /api/store-credit saat warm/cooldown!
+        const [syncedMembers, activeCycles] = await Promise.all([
+          membersPromise,
+          getSyncedActiveFlexibleCredits({
+            creditType: 'BON_TOKO',
+            forceRefresh,
+            prefetchedVersions,
+          }),
+        ]);
+
+        const sortedMembers: MemberOption[] = (syncedMembers || [])
+          .map((m: any) => ({
+            id: m.id,
+            nama: m.nama || 'Tanpa Nama',
+            nrp: m.nrp || '-',
+            satker: m.satker ?? null,
+            nomor_referensi: m.nomor_referensi ?? null,
+          }))
+          .sort((a, b) => a.nama.localeCompare(b.nama, 'id-ID'));
+        setMembers(sortedMembers);
+
+        const freshMemberMap = new Map(
+          (syncedMembers || []).map((m: any) => [
+            m.id,
+            {
+              nama: m.nama,
+              nrp: m.nrp,
+              satker: m.satker ?? null,
+              nomor_referensi: m.nomor_referensi ?? null,
+              tanggal_lahir: m.tanggal_lahir ?? null,
+            },
+          ])
+        );
+
+        const safeCycles = activeCycles || [];
+        setBonCycles(safeCycles);
+        setSummary(buildStoreCreditSummaryFromCycles(safeCycles));
+        const derivedLedger = buildStoreCreditLedgerFromCycles(
+          safeCycles,
+          filterPayload,
+          freshMemberMap
+        );
+        setLedgerItems(derivedLedger.items);
+      } else {
+        // Cakupan riwayat PAID / ALL: baca arsip via cache 15 dtk
+        const [syncedMembers, archiveCycles, ledgerResult] = await Promise.all([
+          membersPromise,
+          getAllStoreCreditCycles(effectiveCycleMode, { forceRefresh }),
+          getStoreCreditLedger(filterPayload, { forceRefresh }),
+        ]);
+
+        const sortedMembers: MemberOption[] = (syncedMembers || [])
+          .map((m: any) => ({
+            id: m.id,
+            nama: m.nama || 'Tanpa Nama',
+            nrp: m.nrp || '-',
+            satker: m.satker ?? null,
+            nomor_referensi: m.nomor_referensi ?? null,
+          }))
+          .sort((a, b) => a.nama.localeCompare(b.nama, 'id-ID'));
+        setMembers(sortedMembers);
+
+        const safeCycles = archiveCycles || [];
+        setBonCycles(safeCycles);
+        setSummary(
+          safeCycles.length > 0
+            ? buildStoreCreditSummaryFromCycles(safeCycles)
+            : ledgerResult.summary
+        );
+        setLedgerItems(ledgerResult.items);
+      }
+
       setCurrentPage(1);
     } catch (err: any) {
       console.error('Gagal memuat buku besar bon toko:', err);
@@ -444,6 +488,7 @@ export default function BukuBesarBonToko() {
     });
 
     return ledgerItems.map((item) => {
+      const origin = peekDataOrigin(item);
       const derivedPeriod =
         item.period_number ?? extractInstallmentPeriodNumber(item.reference_no, item.notes);
       const memberMeta = item.member_id ? memberLookupById.get(item.member_id) : undefined;
@@ -451,13 +496,14 @@ export default function BukuBesarBonToko() {
       const memberRef = item.member_nomor_referensi ?? memberMeta?.nomor_referensi ?? null;
 
       if (item.source_type === 'sale') {
-        return {
+        const enriched = {
           ...item,
           member_satker: memberSatker,
           member_nomor_referensi: memberRef,
           parent_invoice_no: item.parent_invoice_no || item.reference_no,
           period_number: derivedPeriod,
         };
+        return origin ? markDataOrigin(enriched, origin) : enriched;
       }
 
       let parentInvoice =
@@ -486,13 +532,14 @@ export default function BukuBesarBonToko() {
         }
       }
 
-      return {
+      const enriched = {
         ...item,
         member_satker: memberSatker,
         member_nomor_referensi: memberRef,
         parent_invoice_no: parentInvoice,
         period_number: derivedPeriod,
       };
+      return origin ? markDataOrigin(enriched, origin) : enriched;
     });
   }, [ledgerItems, activePlanByMemberId, memberLookupById]);
 
@@ -900,10 +947,7 @@ export default function BukuBesarBonToko() {
 
   return (
     <AdminLayout>
-      <DataOriginScope
-        origin={getSourceOrigin('flexible_credits', 'INDEXEDDB_CACHE')}
-        className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0"
-      >
+      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0">
         {/* ========================================================
             HEADER HALAMAN
         ======================================================== */}
@@ -913,11 +957,11 @@ export default function BukuBesarBonToko() {
               <div className="p-2.5 bg-rose-100 text-rose-800 rounded-xl shadow-sm">
                 <CreditCard className="w-6 h-6" />
               </div>
-              <div>
-                <h1 className="text-2xl font-bold text-gray-900 tracking-tight">
+              <div data-origin-static="true">
+                <h1 className="text-2xl font-bold text-black tracking-tight">
                   Buku Besar Bon Toko (Piutang Kasir)
                 </h1>
-                <p className="text-sm text-gray-500">
+                <p className="text-sm text-gray-600">
                   Monitoring siklus piutang bergulir Bon Toko, batas waktu pelunasan, Angsuran ke-n, dan rekap potong gaji dinas
                 </p>
               </div>
@@ -1029,7 +1073,7 @@ export default function BukuBesarBonToko() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 print:hidden">
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Sisa Piutang Bon Belum Lunas
               </span>
               <div className="p-2 bg-rose-50 text-rose-600 rounded-lg">
@@ -1037,10 +1081,10 @@ export default function BukuBesarBonToko() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-rose-700">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(displayedSummary.outstandingDebt)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-gray-600 mt-1">
                 Total piutang bon yang siap ditagih / potong gaji
               </p>
             </div>
@@ -1048,7 +1092,7 @@ export default function BukuBesarBonToko() {
 
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Realisasi Pelunasan Masuk
               </span>
               <div className="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
@@ -1056,10 +1100,10 @@ export default function BukuBesarBonToko() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-emerald-700">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(displayedSummary.totalPaid)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-gray-600 mt-1">
                 Akumulasi angsuran &amp; pelunasan diterima
               </p>
             </div>
@@ -1067,7 +1111,7 @@ export default function BukuBesarBonToko() {
 
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Total Belanja Bon Kumulatif
               </span>
               <div className="p-2 bg-amber-50 text-amber-600 rounded-lg">
@@ -1075,10 +1119,10 @@ export default function BukuBesarBonToko() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-gray-900">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(displayedSummary.totalCreditSales)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-gray-600 mt-1">
                 Akumulasi seluruh belanja bon POS kasir
               </p>
             </div>
@@ -1086,7 +1130,7 @@ export default function BukuBesarBonToko() {
 
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Anggota Berutang Aktif
               </span>
               <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
@@ -1094,12 +1138,15 @@ export default function BukuBesarBonToko() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-indigo-900">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {displayedSummary.activeDebtorCount}{' '}
-                <span className="text-sm font-normal text-gray-500">Anggota</span>
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
-                {displayedSummary.totalTransactions} transaksi penambahan &amp; angsuran
+                <span className="text-sm font-normal">Anggota</span>
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-gray-600 mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                  {displayedSummary.totalTransactions}
+                </DataOriginValue>{' '}
+                transaksi penambahan &amp; angsuran
               </p>
             </div>
           </div>
@@ -1109,7 +1156,7 @@ export default function BukuBesarBonToko() {
             FILTER & SEARCH BAR (Berbagi untuk Kedua Tab)
         ======================================================== */}
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 sm:p-5 space-y-4 print:hidden">
-          <div className="flex items-center gap-2 text-sm font-semibold text-gray-800">
+          <div data-origin-static="true" className="flex items-center gap-2 text-sm font-semibold text-black">
             <Filter className="w-4 h-4 text-rose-600" />
             <span>Filter Piutang &amp; Mutasi Bon Toko</span>
           </div>
@@ -1117,7 +1164,7 @@ export default function BukuBesarBonToko() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             {/* Filter 0: Filter Satker */}
             <div>
-              <label className="block text-xs font-medium text-gray-700 mb-1">
+              <label data-origin-static="true" className="block text-xs font-medium text-black mb-1">
                 Filter Satker
               </label>
               <select
@@ -1362,16 +1409,16 @@ export default function BukuBesarBonToko() {
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead>
-                  <tr className="bg-gray-100/75 text-gray-700 border-b border-gray-200 text-xs uppercase tracking-wider">
-                    <th className="py-3 px-4 font-semibold text-center w-12">No</th>
-                    <th className="py-3 px-4 font-semibold">Anggota</th>
-                    <th className="py-3 px-4 font-semibold text-right">Akumulasi Utang</th>
-                    <th className="py-3 px-4 font-semibold text-right">Total Terbayar</th>
-                    <th className="py-3 px-4 font-semibold text-right">Sisa Utang</th>
-                    <th className="py-3 px-4 font-semibold text-center">Progres Angsuran</th>
-                    <th className="py-3 px-4 font-semibold text-center">Batas Waktu</th>
-                    <th className="py-3 px-4 font-semibold text-center">Status</th>
-                    <th className="py-3 px-4 font-semibold text-center print:hidden">Aksi</th>
+                  <tr className="bg-gray-100/75 text-black border-b border-gray-200 text-xs uppercase tracking-wider">
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-center w-12">No</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold">Anggota</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-right">Akumulasi Utang</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-right">Total Terbayar</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-right">Sisa Utang</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-center">Progres Angsuran</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-center">Batas Waktu</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-center">Status</th>
+                    <th data-origin-static="true" className="py-3 px-4 font-semibold text-center print:hidden">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-200">
@@ -1414,7 +1461,7 @@ export default function BukuBesarBonToko() {
                       );
 
                       return (
-                        <tr key={cycle.id} className="hover:bg-gray-50/75 transition-colors">
+                        <DataOriginScope as="tr" source={cycle} fallback="INDEXEDDB_CACHE" key={cycle.id} className="hover:bg-gray-50/75 transition-colors">
                           <td className="py-3 px-4 text-center text-gray-500 font-medium">
                             {rowNo}
                           </td>
@@ -1508,7 +1555,7 @@ export default function BukuBesarBonToko() {
                               )}
                             </div>
                           </td>
-                        </tr>
+                        </DataOriginScope>
                       );
                     })
                   )}
@@ -1619,25 +1666,25 @@ export default function BukuBesarBonToko() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs">
-                  <span className="text-gray-600">
+                  <span data-origin-static="true" className="text-black">
                     Tambah Utang (+):{' '}
-                    <strong className="text-rose-700">
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
                       {formatCurrency(aggregatedTotals.totalDebit)}
-                    </strong>
+                    </DataOriginValue>
                   </span>
                   <span className="text-gray-300">|</span>
-                  <span className="text-gray-600">
+                  <span data-origin-static="true" className="text-black">
                     Pelunasan (-):{' '}
-                    <strong className="text-emerald-700">
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
                       {formatCurrency(aggregatedTotals.totalCredit)}
-                    </strong>
+                    </DataOriginValue>
                   </span>
                   <span className="text-gray-300">|</span>
-                  <span className="text-gray-600">
+                  <span data-origin-static="true" className="text-black">
                     Sisa Piutang:{' '}
-                    <strong className="text-rose-900 font-bold">
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong" className="font-bold">
                       {formatCurrency(aggregatedTotals.netOutstanding)}
-                    </strong>
+                    </DataOriginValue>
                   </span>
                 </div>
               </div>
@@ -1645,39 +1692,39 @@ export default function BukuBesarBonToko() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm text-gray-600 border-collapse">
-                <thead className="bg-gray-100/75 text-gray-700 font-semibold text-xs uppercase tracking-wider border-b border-gray-200">
+                <thead className="bg-gray-100/75 text-black font-semibold text-xs uppercase tracking-wider border-b border-gray-200">
                   <tr>
-                    <th scope="col" className="px-4 py-3 text-center w-12">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-center w-12">
                       No
                     </th>
-                    <th scope="col" className="px-4 py-3 whitespace-nowrap">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 whitespace-nowrap">
                       Tanggal &amp; Jam
                     </th>
-                    <th scope="col" className="px-4 py-3">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3">
                       Anggota
                     </th>
-                    <th scope="col" className="px-4 py-3 text-center">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-center">
                       Jenis Mutasi
                     </th>
-                    <th scope="col" className="px-4 py-3">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3">
                       No. Bukti / Struk
                     </th>
-                    <th scope="col" className="px-4 py-3">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3">
                       Kasir / Petugas
                     </th>
-                    <th scope="col" className="px-4 py-3 text-right">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-right">
                       Tambah Utang (+)
                     </th>
-                    <th scope="col" className="px-4 py-3 text-right">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-right">
                       Pelunasan (-)
                     </th>
-                    <th scope="col" className="px-4 py-3 text-right">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-right">
                       Sisa Utang Anggota
                     </th>
-                    <th scope="col" className="px-4 py-3 text-center">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-center">
                       Status
                     </th>
-                    <th scope="col" className="px-4 py-3 text-center">
+                    <th data-origin-static="true" scope="col" className="px-4 py-3 text-center">
                       Aksi
                     </th>
                   </tr>
@@ -1727,7 +1774,7 @@ export default function BukuBesarBonToko() {
 
                       return (
                         <React.Fragment key={group.groupKey}>
-                          <tr className="bg-slate-50/90 hover:bg-rose-50/40 border-t-2 border-gray-200 transition-colors text-xs sm:text-sm">
+                          <DataOriginScope as="tr" source={parent ?? group.children[0]} fallback="INDEXEDDB_CACHE" className="bg-slate-50/90 hover:bg-rose-50/40 border-t-2 border-gray-200 transition-colors text-xs sm:text-sm">
                             <td className="px-3 py-3.5 text-center text-gray-700 font-semibold whitespace-nowrap">
                               <button
                                 type="button"
@@ -1918,13 +1965,16 @@ export default function BukuBesarBonToko() {
                                 <span className="text-xs text-gray-400 font-medium">-</span>
                               )}
                             </td>
-                          </tr>
+                          </DataOriginScope>
 
                           {!isCollapsed &&
                             group.children.map((child) => {
                               const childParentInv = child.parent_invoice_no;
                               return (
-                                <tr
+                                <DataOriginScope
+                                  as="tr"
+                                  source={child}
+                                  fallback="INDEXEDDB_CACHE"
                                   key={child.id}
                                   className="bg-white hover:bg-emerald-50/30 transition-colors text-xs sm:text-sm"
                                 >
@@ -2014,7 +2064,7 @@ export default function BukuBesarBonToko() {
                                   <td className="px-4 py-3 text-center whitespace-nowrap print:hidden">
                                     <span className="text-xs text-gray-400 font-medium">-</span>
                                   </td>
-                                </tr>
+                                </DataOriginScope>
                               );
                             })}
                         </React.Fragment>
@@ -2027,7 +2077,10 @@ export default function BukuBesarBonToko() {
                       const memberPlan = activePlanByMemberId.get(item.member_id);
 
                       return (
-                        <tr
+                        <DataOriginScope
+                          as="tr"
+                          source={item}
+                          fallback="INDEXEDDB_CACHE"
                           key={item.id}
                           className="hover:bg-gray-50/75 transition-colors text-xs sm:text-sm"
                         >
@@ -2167,7 +2220,7 @@ export default function BukuBesarBonToko() {
                               <span className="text-xs text-gray-400 font-medium">-</span>
                             )}
                           </td>
-                        </tr>
+                        </DataOriginScope>
                       );
                     })
                   )}
@@ -2183,14 +2236,20 @@ export default function BukuBesarBonToko() {
                       >
                         Total Periode Ini:
                       </td>
-                      <td className="px-4 py-3 text-right text-rose-700 text-sm">
-                        {formatCurrency(aggregatedTotals.totalDebit)}
+                      <td className="px-4 py-3 text-right text-sm">
+                        <DataOriginValue origin="VIRTUAL_COMPUTED">
+                          {formatCurrency(aggregatedTotals.totalDebit)}
+                        </DataOriginValue>
                       </td>
-                      <td className="px-4 py-3 text-right text-emerald-700 text-sm">
-                        {formatCurrency(aggregatedTotals.totalCredit)}
+                      <td className="px-4 py-3 text-right text-sm">
+                        <DataOriginValue origin="VIRTUAL_COMPUTED">
+                          {formatCurrency(aggregatedTotals.totalCredit)}
+                        </DataOriginValue>
                       </td>
-                      <td className="px-4 py-3 text-right text-rose-900 text-sm font-bold bg-rose-50/50">
-                        {formatCurrency(aggregatedTotals.netOutstanding)}
+                      <td className="px-4 py-3 text-right text-sm font-bold bg-rose-50/50">
+                        <DataOriginValue origin="VIRTUAL_COMPUTED">
+                          {formatCurrency(aggregatedTotals.netOutstanding)}
+                        </DataOriginValue>
                       </td>
                       <td colSpan={2}></td>
                     </tr>
@@ -2427,7 +2486,7 @@ export default function BukuBesarBonToko() {
               : undefined
           }
         />
-      </DataOriginScope>
+      </div>
     </AdminLayout>
   );
 }
