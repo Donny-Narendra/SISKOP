@@ -1,57 +1,102 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Link, useInRouterContext } from 'react-router-dom';
+import React, { useState, useMemo, useCallback } from 'react';
+import { Link, useInRouterContext, useSearchParams } from 'react-router-dom';
 import {
-  ShieldAlert,
   ShieldCheck,
-  RefreshCw,
-  Trash2,
+  ShieldAlert,
+  Play,
   Search,
   Eye,
   X,
   ArrowLeft,
-  ArrowDownLeft,
-  ArrowUpRight,
+  Wrench,
   AlertTriangle,
-  Database,
-  Loader2,
   CheckCircle2,
+  Loader2,
+  Landmark,
+  Wallet,
+  CreditCard,
+  BookOpen,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import { useFeedback } from '../../context/FeedbackContext';
-import { formatCurrency } from '../../utils/formatCurrency';
 import {
-  scanAllOrphanRecords,
-  deleteOrphanRecords,
-  syncUnreceiptedInstallments,
-  buildOrphanScanSummary,
-  type OrphanRecordItem,
-  type OrphanModuleCategory,
+  CONSISTENCY_CATEGORY_LABELS,
+  CONSISTENCY_CATEGORY_ORDER,
+  repairEngineSummaryIssues,
+  resolveDefaultFiscalYearWib,
+  scanEngineConsistency,
+  type ConsistencyCategory,
+  type ConsistencyIssue,
+  type ConsistencyScanResult,
 } from '../../services/orphanAuditService';
 
 export interface AuditDataOrphanProps {
-  initialItems?: OrphanRecordItem[];
-  initialScannedAt?: string;
-  skipInitialScan?: boolean;
+  initialResult?: ConsistencyScanResult | null;
+  initialYear?: number;
 }
 
-const MODULE_OPTIONS: Array<'ALL' | OrphanModuleCategory> = [
-  'ALL',
-  'Angsuran Tanpa Kwitansi/Kas',
-  'Arus Kas Pinjaman',
-  'Arus Kas Simpanan',
-  'Arus Kas Retail/Bon',
-  'Kontrak Pinjaman',
-  'Rekening Simpanan',
-  'Jadwal Angsuran',
-  'Pembayaran Angsuran',
-  'Transaksi Simpanan',
-];
+const CATEGORY_ICONS: Record<ConsistencyCategory, React.ComponentType<{ className?: string }>> = {
+  engine1_loans: CreditCard,
+  engine2_deposits: Wallet,
+  engine3_flexible_credits: Landmark,
+  cash_flow_integrity: BookOpen,
+};
 
-function formatAuditDate(dateStr?: string): string {
-  if (!dateStr) return '-';
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return String(dateStr).slice(0, 10) || '-';
-  return d.toLocaleString('id-ID', {
+const SOURCE_TABLE_LABELS: Record<ConsistencyIssue['sourceTable'], string> = {
+  loans: 'loans (Mesin 1)',
+  member_deposits: 'member_deposits (Mesin 2)',
+  flexible_credits: 'flexible_credits (Mesin 3)',
+  anggota: 'anggota (Kliring)',
+  sales: 'sales (POS Retail)',
+  cash_flow: 'cash_flow (Buku Kas)',
+};
+
+function parseFiscalYearParam(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^\d{4}$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isInteger(parsed) && parsed >= 2000 && parsed <= 2100 ? parsed : null;
+}
+
+function buildFiscalYearOptions(currentWibYear: number, selectedYear: number): number[] {
+  const years = new Set<number>([
+    currentWibYear + 1,
+    currentWibYear,
+    currentWibYear - 1,
+    currentWibYear - 2,
+    currentWibYear - 3,
+    selectedYear,
+  ]);
+  return Array.from(years)
+    .filter((yr) => yr >= 2000 && yr <= 2100)
+    .sort((a, b) => b - a);
+}
+
+function formatRupiahDisplay(amount: number): string {
+  const rounded = Math.round(Number(amount) || 0);
+  if (rounded < 0) {
+    return `-Rp ${Math.abs(rounded).toLocaleString('id-ID')}`;
+  }
+  return `Rp ${rounded.toLocaleString('id-ID')}`;
+}
+
+function formatDiagnosticValue(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-';
+  if (typeof value === 'number') {
+    return formatRupiahDisplay(value);
+  }
+  return String(value);
+}
+
+function formatAuditTimestamp(isoString?: string | null): string {
+  if (!isoString) return '-';
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return String(isoString).slice(0, 16) || '-';
+  }
+  return parsed.toLocaleString('id-ID', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -60,966 +105,903 @@ function formatAuditDate(dateStr?: string): string {
   });
 }
 
-export default function AuditDataOrphan({
-  initialItems,
-  initialScannedAt,
-  skipInitialScan = false,
-}: AuditDataOrphanProps = {}) {
+function formatIssueDate(dateStr?: string | null): string {
+  if (!dateStr) return '-';
+  const trimmed = String(dateStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    const parsed = new Date(trimmed.slice(0, 10) + 'T00:00:00');
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toLocaleDateString('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    }
+  }
+  return trimmed.slice(0, 10) || '-';
+}
+
+interface AuditDataOrphanContentProps extends AuditDataOrphanProps {
+  urlYear?: number | null;
+}
+
+function AuditDataOrphanContent({
+  initialResult,
+  initialYear,
+  urlYear = null,
+}: AuditDataOrphanContentProps) {
   const { showToast } = useFeedback();
   const inRouter = useInRouterContext();
+  const currentWibYear = useMemo(() => resolveDefaultFiscalYearWib(), []);
 
-  const [items, setItems] = useState<OrphanRecordItem[]>(initialItems ?? []);
-  const [scannedAt, setScannedAt] = useState<string>(initialScannedAt ?? '');
-  const [loading, setLoading] = useState<boolean>(
-    initialItems === undefined && !skipInitialScan
+  const defaultSelectedYear =
+    initialYear ?? urlYear ?? initialResult?.year ?? currentWibYear;
+
+  const [selectedYear, setSelectedYear] = useState<number>(defaultSelectedYear);
+  const [result, setResult] = useState<ConsistencyScanResult | null>(
+    initialResult ?? null
   );
-  const [isDeleting, setIsDeleting] = useState<boolean>(false);
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [isRepairing, setIsRepairing] = useState<boolean>(false);
 
-  const [moduleFilter, setModuleFilter] = useState<'ALL' | OrphanModuleCategory>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | ConsistencyCategory>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const [detailItem, setDetailItem] = useState<OrphanRecordItem | null>(null);
-  const [pendingDeleteItems, setPendingDeleteItems] = useState<OrphanRecordItem[] | null>(null);
-  const [pendingSyncItems, setPendingSyncItems] = useState<OrphanRecordItem[] | null>(null);
+  const [detailIssue, setDetailIssue] = useState<ConsistencyIssue | null>(null);
+  const [pendingRepairIssues, setPendingRepairIssues] = useState<ConsistencyIssue[] | null>(
+    null
+  );
 
-  const runScan = useCallback(async () => {
-    setLoading(true);
-    try {
-      const result = await scanAllOrphanRecords();
-      setItems(result.items);
-      setScannedAt(result.scannedAt);
-      setSelectedIds(new Set());
-    } catch (err: any) {
-      console.error('Gagal memindai data orphan:', err);
-      showToast(
-        'Gagal memindai data orphan: ' + (err?.message || 'Terjadi kesalahan sistem'),
-        'error'
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
+  const availableYears = useMemo(
+    () => buildFiscalYearOptions(currentWibYear, selectedYear),
+    [currentWibYear, selectedYear]
+  );
 
-  useEffect(() => {
-    if (initialItems === undefined && !skipInitialScan) {
-      runScan();
-    }
-  }, [initialItems, skipInitialScan, runScan]);
+  const handleRunScan = useCallback(
+    async (targetYear: number = selectedYear) => {
+      if (loading || isRepairing) return;
+      setLoading(true);
+      try {
+        const scanResult = await scanEngineConsistency(targetYear);
+        setResult(scanResult);
+        setSelectedIds(new Set());
+        setCategoryFilter('ALL');
+        if (scanResult.totalIssues === 0) {
+          showToast(
+            `Pemeriksaan Tahun Fiskal ${scanResult.year} selesai: 0 anomali ditemukan.`,
+            'success'
+          );
+        } else {
+          showToast(
+            `Ditemukan ${scanResult.totalIssues} anomali konsistensi pada Tahun Fiskal ${scanResult.year}.`,
+            'warning'
+          );
+        }
+      } catch (err: any) {
+        console.error('Gagal memeriksa konsistensi 3 Mesin:', err);
+        showToast(
+          'Gagal menjalankan pemeriksaan konsistensi: ' +
+            (err?.message || 'Terjadi kesalahan sistem'),
+          'error'
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [selectedYear, loading, isRepairing, showToast]
+  );
 
-  const summary = useMemo(() => buildOrphanScanSummary(items), [items]);
+  const issues = useMemo(() => result?.issues ?? [], [result]);
 
-  const filteredItems = useMemo(() => {
+  const filteredIssues = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return items.filter((item) => {
-      if (moduleFilter !== 'ALL' && item.moduleCategory !== moduleFilter) {
+    return issues.filter((issue) => {
+      if (categoryFilter !== 'ALL' && issue.category !== categoryFilter) {
         return false;
       }
       if (!q) return true;
       return (
-        item.referenceCode.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q) ||
-        item.reason.toLowerCase().includes(q) ||
-        item.missingTarget.toLowerCase().includes(q) ||
-        item.sourceTable.toLowerCase().includes(q) ||
-        item.id.toLowerCase().includes(q)
+        issue.referenceCode.toLowerCase().includes(q) ||
+        issue.issueCode.toLowerCase().includes(q) ||
+        issue.description.toLowerCase().includes(q) ||
+        issue.reason.toLowerCase().includes(q) ||
+        issue.sourceTable.toLowerCase().includes(q) ||
+        (issue.memberName || '').toLowerCase().includes(q) ||
+        (issue.memberNrp || '').toLowerCase().includes(q) ||
+        issue.recordId.toLowerCase().includes(q)
       );
     });
-  }, [items, moduleFilter, searchQuery]);
+  }, [issues, categoryFilter, searchQuery]);
 
-  const allFilteredSelected =
-    filteredItems.length > 0 && filteredItems.every((item) => selectedIds.has(item.id));
+  const repairableFilteredIssues = useMemo(
+    () => filteredIssues.filter((issue) => issue.repairable),
+    [filteredIssues]
+  );
 
-  const toggleSelectAllFiltered = () => {
+  const allRepairableFilteredSelected =
+    repairableFilteredIssues.length > 0 &&
+    repairableFilteredIssues.every((issue) => selectedIds.has(issue.id));
+
+  const toggleSelectAllRepairable = () => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const item of filteredItems) {
-          next.delete(item.id);
+      if (allRepairableFilteredSelected) {
+        for (const issue of repairableFilteredIssues) {
+          next.delete(issue.id);
         }
       } else {
-        for (const item of filteredItems) {
-          next.add(item.id);
+        for (const issue of repairableFilteredIssues) {
+          next.add(issue.id);
         }
       }
       return next;
     });
   };
 
-  const toggleSelectRow = (id: string) => {
+  const toggleSelectIssue = (issue: ConsistencyIssue) => {
+    if (!issue.repairable) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
+      if (next.has(issue.id)) {
+        next.delete(issue.id);
       } else {
-        next.add(id);
+        next.add(issue.id);
       }
       return next;
     });
   };
 
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedIds.has(item.id)),
-    [items, selectedIds]
+  const selectedRepairableIssues = useMemo(
+    () => issues.filter((issue) => issue.repairable && selectedIds.has(issue.id)),
+    [issues, selectedIds]
   );
 
-  const selectedDeleteItems = useMemo(
-    () =>
-      selectedItems.filter(
-        (item) => (item.anomalyType ?? 'orphan_delete') === 'orphan_delete'
-      ),
-    [selectedItems]
+  const allRepairableIssues = useMemo(
+    () => issues.filter((issue) => issue.repairable),
+    [issues]
   );
 
-  const selectedSyncItems = useMemo(
-    () =>
-      selectedItems.filter(
-        (item) => item.anomalyType === 'missing_receipt_and_cashflow'
-      ),
-    [selectedItems]
-  );
-
-  const pendingSyncSummary = useMemo(() => {
-    const targetItems = pendingSyncItems ?? [];
-    let totalAmount = 0;
-    let receiptsToCreate = 0;
-    let cashFlowsToCreate = 0;
-
-    for (const item of targetItems) {
-      totalAmount += Number(item.amount || 0);
-      if (item.rawRecord?.hasReceipt !== true) receiptsToCreate += 1;
-      if (item.rawRecord?.hasCashFlow !== true) cashFlowsToCreate += 1;
-    }
-
-    return {
-      totalItems: targetItems.length,
-      totalAmount,
-      receiptsToCreate,
-      cashFlowsToCreate,
-    };
-  }, [pendingSyncItems]);
-
-  const pendingDeleteSummary = useMemo(() => {
-    const targetItems = pendingDeleteItems ?? [];
-    return buildOrphanScanSummary(targetItems);
-  }, [pendingDeleteItems]);
-
-  const handleConfirmSync = async () => {
-    if (!pendingSyncItems || pendingSyncItems.length === 0) return;
-    setIsSyncing(true);
+  const handleConfirmRepair = async () => {
+    if (!pendingRepairIssues || pendingRepairIssues.length === 0 || isRepairing) return;
+    setIsRepairing(true);
     try {
-      const res = await syncUnreceiptedInstallments(pendingSyncItems);
-      if (res.errors.length > 0) {
+      const repairRes = await repairEngineSummaryIssues(pendingRepairIssues);
+      if (repairRes.errors.length > 0) {
         showToast(
-          `Sebagian sinkronisasi gagal: ${res.errors.join('; ')}`,
-          res.syncedCount > 0 ? 'warning' : 'error'
+          `Sebagian perbaikan gagal: ${repairRes.errors.join('; ')}`,
+          repairRes.repairedCount > 0 ? 'warning' : 'error'
+        );
+      } else if (repairRes.repairedCount > 0) {
+        showToast(
+          `Berhasil memperbaiki ${repairRes.repairedCount} ringkasan mesin (${repairRes.updatedTables.join(', ')}).`,
+          'success'
         );
       } else {
         showToast(
-          `Berhasil menyinkronkan ${res.syncedCount} angsuran (${res.createdReceiptsCount} kwitansi & ${res.createdCashFlowsCount} arus kas).`,
-          'success'
+          `Tidak ada baris yang berubah (${repairRes.skippedCount} dilewati).`,
+          'info'
         );
       }
-      setPendingSyncItems(null);
-      await runScan();
+      setPendingRepairIssues(null);
+      const refreshed = await scanEngineConsistency(result?.year ?? selectedYear);
+      setResult(refreshed);
+      setSelectedIds(new Set());
     } catch (err: any) {
       showToast(
-        'Gagal menyinkronkan angsuran: ' + (err?.message || 'Kesalahan sistem'),
+        'Gagal memperbaiki ringkasan mesin: ' + (err?.message || 'Kesalahan sistem'),
         'error'
       );
     } finally {
-      setIsSyncing(false);
+      setIsRepairing(false);
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (!pendingDeleteItems || pendingDeleteItems.length === 0) return;
-    setIsDeleting(true);
-    try {
-      const res = await deleteOrphanRecords(pendingDeleteItems);
-      if (res.errors.length > 0) {
-        showToast(
-          `Sebagian penghapusan gagal: ${res.errors.join('; ')}`,
-          res.deletedCount > 0 ? 'warning' : 'error'
-        );
-      } else {
-        showToast(
-          `Berhasil menghapus ${res.deletedCount} data orphan dari database.`,
-          'success'
-        );
-      }
-      setPendingDeleteItems(null);
-      await runScan();
-    } catch (err: any) {
-      showToast(
-        'Gagal menghapus data orphan: ' + (err?.message || 'Kesalahan sistem'),
-        'error'
-      );
-    } finally {
-      setIsDeleting(false);
-    }
-  };
+  const totalCount = result?.totalIssues ?? 0;
 
   return (
     <AdminLayout>
-      <div className="space-y-6">
-        {/* Header & Primary Actions */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              {inRouter ? (
-                <Link
-                  to="/admin/laporan-keuangan"
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-primary transition-colors"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  Laporan Keuangan
-                </Link>
-              ) : (
-                <a
-                  href="/admin/laporan-keuangan"
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-primary transition-colors"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  Laporan Keuangan
-                </a>
-              )}
-              <span className="text-slate-300">/</span>
-              <span className="text-xs font-semibold text-rose-600">Audit Integritas Referensi</span>
-            </div>
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2.5">
-              <ShieldAlert className="w-6 h-6 text-rose-600 shrink-0" />
-              Verifikasi &amp; Audit Data Orphan
-            </h1>
-            <p className="text-sm text-slate-600">
-              Deteksi mutasi arus kas, pinjaman, dan simpanan yang kehilangan referensi induk di database
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {scannedAt && (
-              <span className="text-xs text-slate-500 bg-slate-100 px-3 py-2 rounded-lg border border-slate-200">
-                Terakhir dipindai: <strong className="text-slate-700">{formatAuditDate(scannedAt)}</strong>
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={runScan}
-              disabled={loading || isDeleting || isSyncing}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-              Pindai Ulang Sekarang
-            </button>
-            {(summary.missingSyncCount > 0 || selectedSyncItems.length > 0) && (
-              <button
-                type="button"
-                onClick={() => setPendingSyncItems(selectedSyncItems)}
-                disabled={selectedSyncItems.length === 0 || isSyncing || isDeleting}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                Sinkronkan Terpilih ({selectedSyncItems.length})
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setPendingDeleteItems(selectedDeleteItems)}
-              disabled={selectedDeleteItems.length === 0 || isDeleting || isSyncing}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-            >
-              <Trash2 className="w-4 h-4" />
-              Hapus Terpilih ({selectedDeleteItems.length})
-            </button>
-          </div>
-        </div>
-
-        {/* 4-Column Summary Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Total Data Orphan Ditemukan
-              </span>
-              {summary.totalCount === 0 ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  Database Bersih &amp; Sinkron
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  Perlu Perhatian Admin
-                </span>
-              )}
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-extrabold text-slate-900">{summary.totalCount}</span>
-              <span className="text-xs text-slate-500">baris temuan lintas modul</span>
-            </div>
-          </div>
-
-          <div className="bg-white rounded-2xl border border-emerald-200 p-5 shadow-xs flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Angsuran Belum Tersinkron
-              </span>
-              <span className="p-1.5 rounded-lg bg-emerald-50 text-emerald-600">
-                <CheckCircle2 className="w-4 h-4" />
-              </span>
-            </div>
+      <DataOriginScope origin="D1_LIVE">
+        <div className="space-y-6">
+          {/* Header & On-Demand Fiscal Year Controls */}
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-4 border-b border-outline-variant/30">
             <div className="space-y-1">
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-extrabold text-emerald-700">
-                  {summary.missingSyncCount}
-                </span>
-                <span className="text-xs text-slate-500">
-                  periode ({formatCurrency(summary.missingSyncAmount)})
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-slate-500">
-                  Angsuran lunas tanpa kwitansi / arus kas
-                </p>
-                {summary.missingSyncCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setModuleFilter('Angsuran Tanpa Kwitansi/Kas')}
-                    className="text-[11px] font-semibold text-emerald-700 hover:underline shrink-0 cursor-pointer"
+              <div
+                data-origin-static="true"
+                className="flex items-center gap-2 text-xs"
+              >
+                {inRouter ? (
+                  <Link
+                    to="/admin/laporan-keuangan"
+                    data-origin-static="true"
+                    className="inline-flex items-center gap-1.5 font-semibold hover:text-primary transition-colors"
                   >
-                    Filter
-                  </button>
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Laporan Keuangan
+                  </Link>
+                ) : (
+                  <a
+                    href="/admin/laporan-keuangan"
+                    data-origin-static="true"
+                    className="inline-flex items-center gap-1.5 font-semibold hover:text-primary transition-colors"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Laporan Keuangan
+                  </a>
                 )}
+                <span className="text-slate-300">/</span>
+                <span data-origin-static="true" className="font-semibold">
+                  Diagnostik Pra-RAT
+                </span>
               </div>
-            </div>
-          </div>
 
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Dampak Kas Masuk Orphan
-              </span>
-              <span className="p-1.5 rounded-lg bg-emerald-50 text-emerald-600">
-                <ArrowDownLeft className="w-4 h-4" />
-              </span>
-            </div>
-            <div>
-              <p className="text-2xl font-extrabold text-emerald-700">
-                {formatCurrency(summary.cashInImpact)}
-              </p>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Menggelembungkan total kas masuk &amp; saldo brankas
+              <h1
+                data-origin-static="true"
+                className="text-2xl font-bold tracking-tight flex items-center gap-2.5"
+                style={{ fontFamily: "'IBM Plex Serif', serif" }}
+              >
+                <ShieldCheck className="w-6 h-6 text-emerald-700 shrink-0" />
+                <span>Cek Konsistensi 3 Mesin (Pra-RAT)</span>
+              </h1>
+              <p data-origin-static="true" className="text-sm">
+                Pemeriksaan konsistensi on-demand lintas Mesin 1 (Pinjaman), Mesin 2 (Simpanan), Mesin 3 (Piutang Bergulir &amp; Kliring), dan Buku Kas per tahun fiskal.
               </p>
             </div>
-          </div>
 
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Dampak Kas Keluar Orphan
-              </span>
-              <span className="p-1.5 rounded-lg bg-rose-50 text-rose-600">
-                <ArrowUpRight className="w-4 h-4" />
-              </span>
-            </div>
-            <div>
-              <p className="text-2xl font-extrabold text-rose-700">
-                {formatCurrency(summary.cashOutImpact)}
-              </p>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Mengurangi total saldo kas secara semu
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* Filter & Search Toolbar */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2">
-                <Database className="w-4 h-4 text-slate-400" />
-                <label htmlFor="orphan-module-filter" className="text-xs font-semibold text-slate-600">
-                  Kategori Modul:
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-2 bg-white border border-slate-300 rounded-xl px-3 py-2 shadow-xs">
+                <label
+                  htmlFor="consistency-year-select"
+                  data-origin-static="true"
+                  className="text-xs font-semibold whitespace-nowrap"
+                >
+                  Tahun Fiskal:
                 </label>
                 <select
-                  id="orphan-module-filter"
-                  value={moduleFilter}
-                  onChange={(e) => setModuleFilter(e.target.value as 'ALL' | OrphanModuleCategory)}
-                  className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-primary/20"
+                  id="consistency-year-select"
+                  data-testid="consistency-year-select"
+                  data-origin-static="true"
+                  value={selectedYear}
+                  disabled={loading || isRepairing}
+                  onChange={(e) => setSelectedYear(Number(e.target.value))}
+                  className="text-sm font-bold bg-transparent focus:outline-none cursor-pointer"
                 >
-                  {MODULE_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt === 'ALL' ? 'Semua Modul' : opt}
+                  {availableYears.map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr}
                     </option>
                   ))}
                 </select>
               </div>
-              <span className="text-xs text-slate-500">
-                Menampilkan <strong>{filteredItems.length}</strong> dari{' '}
-                <strong>{items.length}</strong> temuan
-              </span>
-            </div>
 
-            <div className="relative w-full md:w-80">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari kode referensi CF-..., LOAN-..., atau deskripsi..."
-                aria-label="Cari data orphan"
-                className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary/20"
-              />
-              {searchQuery && (
+              <button
+                type="button"
+                data-testid="run-consistency-check-btn"
+                onClick={() => void handleRunScan(selectedYear)}
+                disabled={loading || isRepairing}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {loading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
+                <span>{loading ? 'Memeriksa...' : 'Jalankan Pemeriksaan'}</span>
+              </button>
+
+              {selectedRepairableIssues.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Hapus pencarian"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  data-testid="repair-selected-btn"
+                  onClick={() => setPendingRepairIssues(selectedRepairableIssues)}
+                  disabled={loading || isRepairing}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <Wrench className="w-4 h-4" />
+                  <span>Perbaiki Ringkasan Terpilih ({selectedRepairableIssues.length})</span>
                 </button>
+              )}
+
+              {result && allRepairableIssues.length > 0 && selectedRepairableIssues.length === 0 && (
+                <button
+                  type="button"
+                  data-testid="repair-all-repairable-btn"
+                  onClick={() => setPendingRepairIssues(allRepairableIssues)}
+                  disabled={loading || isRepairing}
+                  className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>Perbaiki Semua Ringkasan ({allRepairableIssues.length})</span>
+                </button>
+              )}
+
+              {result && (
+                <span
+                  data-testid="consistency-scanned-at"
+                  data-origin-static="true"
+                  className="text-xs bg-slate-100 px-3 py-2 rounded-xl border border-slate-200"
+                >
+                  Tahun {result.year} • Diperiksa:{' '}
+                  <DataOriginValue origin="D1_LIVE" className="font-semibold">
+                    {formatAuditTimestamp(result.scannedAt)}
+                  </DataOriginValue>
+                </span>
               )}
             </div>
           </div>
 
-          {/* Audit Table */}
+          {/* 4 Category Summary Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            {CONSISTENCY_CATEGORY_ORDER.map((category) => {
+              const Icon = CATEGORY_ICONS[category];
+              const label = CONSISTENCY_CATEGORY_LABELS[category];
+              const count = result ? result.summaryByCategory[category] ?? 0 : null;
+              const isActiveFilter = categoryFilter === category;
+
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  data-testid={`summary-card-${category}`}
+                  onClick={() => {
+                    if (!result) return;
+                    setCategoryFilter((prev) => (prev === category ? 'ALL' : category));
+                  }}
+                  className={`text-left bg-white rounded-2xl border p-5 shadow-xs flex flex-col justify-between gap-3 transition-all ${
+                    result ? 'cursor-pointer hover:border-slate-300' : 'cursor-default'
+                  } ${
+                    isActiveFilter
+                      ? 'border-purple-400 ring-2 ring-purple-200'
+                      : count === null
+                        ? 'border-slate-200'
+                        : count === 0
+                          ? 'border-emerald-200'
+                          : 'border-amber-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 w-full">
+                    <span
+                      data-origin-static="true"
+                      className="text-xs font-bold uppercase tracking-wider"
+                    >
+                      {label}
+                    </span>
+                    <span className="p-2 rounded-xl bg-slate-100 text-slate-700 shrink-0">
+                      <Icon className="w-4 h-4" />
+                    </span>
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-2 w-full">
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      data-testid={`summary-count-${category}`}
+                      className="text-3xl font-extrabold tabular-nums"
+                    >
+                      {count === null ? '—' : count}
+                    </DataOriginValue>
+                    <span data-origin-static="true" className="text-xs">
+                      {count === null
+                        ? 'Siap diperiksa'
+                        : count === 0
+                          ? 'Konsisten'
+                          : 'anomali terdeteksi'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Main Diagnostic Workspace */}
           {loading ? (
-            <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500">
-              <Loader2 className="w-7 h-7 animate-spin text-primary" />
-              <p className="text-sm font-medium">Memindai integritas referensi lintas modul...</p>
+            <div
+              data-testid="consistency-loading-state"
+              className="bg-white rounded-2xl border border-slate-200 py-16 px-6 flex flex-col items-center justify-center gap-3"
+            >
+              <Loader2 className="w-8 h-8 animate-spin text-emerald-600" />
+              <p data-origin-static="true" className="text-sm font-semibold">
+                Memeriksa konsistensi 3 Mesin &amp; Buku Kas Tahun Fiskal {selectedYear}...
+              </p>
+              <p data-origin-static="true" className="text-xs">
+                Menggunakan kueri terindeks SARGable tanpa menyentuh tabel arsip legacy.
+              </p>
             </div>
-          ) : items.length === 0 ? (
-            <div className="py-16 px-6 text-center space-y-3">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto">
+          ) : !result ? (
+            <div
+              data-testid="consistency-ready-state"
+              className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3 shadow-xs"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center mx-auto">
                 <ShieldCheck className="w-6 h-6" />
               </div>
-              <h3 className="text-base font-bold text-slate-900">
-                Tidak Ditemukan Data Orphan — Seluruh Referensi Database Valid
-              </h3>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Seluruh mutasi arus kas, kontrak pinjaman, jadwal angsuran, dan rekening simpanan memiliki referensi induk yang konsisten.
+              <h2 data-origin-static="true" className="text-base font-bold">
+                Pemeriksaan Siap Dijalankan (Mode Hemat Kuota D1)
+              </h2>
+              <p data-origin-static="true" className="text-xs max-w-xl mx-auto leading-relaxed">
+                Halaman ini tidak menjalankan pemindaian otomatis saat dibuka. Pilih{' '}
+                <strong>Tahun Fiskal</strong> di atas lalu klik tombol{' '}
+                <strong>&ldquo;Jalankan Pemeriksaan&rdquo;</strong> untuk mengaudit konsistensi
+                Pinjaman, Simpanan, Piutang Bergulir &amp; Kliring, serta Buku Kas.
               </p>
             </div>
-          ) : filteredItems.length === 0 ? (
-            <div className="py-14 px-6 text-center space-y-2">
-              <p className="text-sm font-semibold text-slate-700">
-                Tidak ada temuan yang cocok dengan filter atau kata kunci pencarian.
+          ) : totalCount === 0 ? (
+            <div
+              data-testid="consistency-clean-banner"
+              className="bg-emerald-50/80 rounded-2xl border border-emerald-300 p-8 text-center space-y-3 shadow-xs"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto shadow-xs">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <h2 data-origin-static="true" className="text-lg font-bold">
+                Seluruh 3 Mesin &amp; Buku Kas Konsisten (0 Anomali)
+              </h2>
+              <p data-origin-static="true" className="text-xs max-w-xl mx-auto leading-relaxed">
+                Tidak ditemukan selisih ringkasan Mesin 1, Mesin 2, Mesin 3, maupun integritas arus kas &amp; POS untuk Tahun Fiskal{' '}
+                <DataOriginValue origin="D1_LIVE" className="font-bold">
+                  {result.year}
+                </DataOriginValue>
+                . Data siap untuk proses Tutup Buku &amp; SHU RAT.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setModuleFilter('ALL');
-                  setSearchQuery('');
-                }}
-                className="text-xs font-semibold text-primary hover:underline cursor-pointer"
-              >
-                Reset Filter
-              </button>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    <th className="py-3 px-4 w-10">
-                      <input
-                        type="checkbox"
-                        checked={allFilteredSelected}
-                        onChange={toggleSelectAllFiltered}
-                        aria-label="Pilih semua data orphan"
-                        className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                      />
-                    </th>
-                    <th className="py-3 px-3 whitespace-nowrap">Tanggal</th>
-                    <th className="py-3 px-3 whitespace-nowrap">Kode Referensi</th>
-                    <th className="py-3 px-3 whitespace-nowrap">Modul / Tabel</th>
-                    <th className="py-3 px-3 min-w-[220px]">Deskripsi Transaksi</th>
-                    <th className="py-3 px-3 text-right whitespace-nowrap">Nominal (Rp)</th>
-                    <th className="py-3 px-3 min-w-[240px]">Alasan Orphan (Target Hilang)</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {filteredItems.map((item) => {
-                    const checked = selectedIds.has(item.id);
-                    const isSyncItem = item.anomalyType === 'missing_receipt_and_cashflow';
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              {/* Filter Pills & Search Toolbar */}
+              <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-origin-static="true"
+                    onClick={() => setCategoryFilter('ALL')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                      categoryFilter === 'ALL'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Semua ({issues.length})
+                  </button>
+                  {CONSISTENCY_CATEGORY_ORDER.map((cat) => {
+                    const catCount = result.summaryByCategory[cat] ?? 0;
+                    const active = categoryFilter === cat;
                     return (
-                      <tr
-                        key={`${item.sourceTable}-${item.id}`}
-                        className={`transition-colors ${
-                          isSyncItem
-                            ? checked
-                              ? 'bg-emerald-50/60 hover:bg-emerald-50/70'
-                              : 'hover:bg-emerald-50/30'
-                            : checked
-                              ? 'bg-rose-50/50 hover:bg-rose-50/60'
-                              : 'hover:bg-rose-50/30'
+                      <button
+                        key={cat}
+                        type="button"
+                        data-origin-static="true"
+                        onClick={() => setCategoryFilter(cat)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-purple-700 text-white border-purple-700'
+                            : 'bg-white border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        <td className="py-3 px-4 align-top">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleSelectRow(item.id)}
-                            aria-label={`Pilih ${item.referenceCode}`}
-                            className={`rounded border-slate-300 mt-0.5 ${
-                              isSyncItem
-                                ? 'text-emerald-600 focus:ring-emerald-500'
-                                : 'text-rose-600 focus:ring-rose-500'
-                            }`}
-                          />
-                        </td>
-                        <td className="py-3 px-3 align-top text-slate-600 whitespace-nowrap">
-                          {formatAuditDate(item.transactionDate)}
-                        </td>
-                        <td className="py-3 px-3 align-top whitespace-nowrap">
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-[11px] font-bold text-slate-800">
-                            {item.referenceCode}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 align-top whitespace-nowrap">
-                          <div className="font-semibold text-slate-800">{item.moduleCategory}</div>
-                          <div className="text-[11px] font-mono text-slate-500">
-                            public.{item.sourceTable}
-                          </div>
-                          <span
-                            className={`inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                              isSyncItem
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : 'bg-rose-50 text-rose-700 border-rose-200'
-                            }`}
-                          >
-                            {isSyncItem ? 'Sinkronisasi Kwitansi & Kas' : 'Data Orphan'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 align-top text-slate-700">
-                          {item.description}
-                        </td>
-                        <td className="py-3 px-3 align-top text-right whitespace-nowrap">
-                          <div className="font-bold text-slate-900">
-                            {formatCurrency(item.amount)}
-                          </div>
-                          {item.direction === 'in' && (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700">
-                              Kas Masuk
-                            </span>
-                          )}
-                          {item.direction === 'out' && (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-50 text-rose-700">
-                              Kas Keluar
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 align-top">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded border text-[10px] font-semibold mb-1 ${
-                              isSyncItem
-                                ? 'bg-teal-50 border-teal-200 text-teal-800'
-                                : 'bg-amber-50 border-amber-200 text-amber-800'
-                            }`}
-                          >
-                            {isSyncItem
-                              ? `Belum Tercatat: ${item.missingTarget}`
-                              : `Target Hilang: ${item.missingTarget}`}
-                          </span>
-                          <p className="text-slate-600 leading-relaxed">{item.reason}</p>
-                        </td>
-                        <td className="py-3 px-4 align-top text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setDetailItem(item)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-semibold cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Detail
-                            </button>
-                            {isSyncItem ? (
-                              <button
-                                type="button"
-                                onClick={() => setPendingSyncItems([item])}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold cursor-pointer"
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                Sinkronkan
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setPendingDeleteItems([item])}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                Hapus
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
+                        {CONSISTENCY_CATEGORY_LABELS[cat]} ({catCount})
+                      </button>
                     );
                   })}
-                </tbody>
-              </table>
+                </div>
+
+                <div className="relative w-full lg:w-80">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari kode referensi, NRP, nama, atau deskripsi..."
+                    aria-label="Cari anomali konsistensi"
+                    className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Hapus pencarian"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {filteredIssues.length === 0 ? (
+                <div className="py-12 px-6 text-center space-y-2">
+                  <p data-origin-static="true" className="text-sm font-semibold">
+                    Tidak ada anomali yang cocok dengan filter atau kata kunci pencarian.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategoryFilter('ALL');
+                      setSearchQuery('');
+                    }}
+                    className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    Reset Filter
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider">
+                        <th data-origin-static="true" className="py-3 px-4 w-10">
+                          {repairableFilteredIssues.length > 0 && (
+                            <input
+                              type="checkbox"
+                              checked={allRepairableFilteredSelected}
+                              onChange={toggleSelectAllRepairable}
+                              aria-label="Pilih semua anomali yang dapat diperbaiki"
+                              className="rounded border-slate-300 text-purple-700 focus:ring-purple-500"
+                            />
+                          )}
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 whitespace-nowrap">
+                          Tanggal
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 whitespace-nowrap">
+                          Kategori &amp; Kode
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 whitespace-nowrap">
+                          Referensi &amp; Anggota
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 text-right whitespace-nowrap">
+                          Nilai Seharusnya
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 text-right whitespace-nowrap">
+                          Nilai Tercatat (D1)
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 text-right whitespace-nowrap">
+                          Selisih
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-3 min-w-[230px]">
+                          Diagnosis
+                        </th>
+                        <th data-origin-static="true" className="py-3 px-4 text-right whitespace-nowrap">
+                          Aksi
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {filteredIssues.map((issue) => {
+                        const checked = selectedIds.has(issue.id);
+                        return (
+                          <tr
+                            key={issue.id}
+                            data-testid={`consistency-issue-row-${issue.id}`}
+                            className={`transition-colors ${
+                              checked ? 'bg-purple-50/50 hover:bg-purple-50/70' : 'hover:bg-slate-50/80'
+                            }`}
+                          >
+                            <td data-origin-static="true" className="py-3 px-4 align-top">
+                              {issue.repairable ? (
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSelectIssue(issue)}
+                                  aria-label={`Pilih ${issue.referenceCode}`}
+                                  className="rounded border-slate-300 mt-0.5 text-purple-700 focus:ring-purple-500"
+                                />
+                              ) : (
+                                <span
+                                  data-origin-static="true"
+                                  title="Anomali ini memerlukan audit manual"
+                                  className="inline-block text-[10px] font-semibold"
+                                >
+                                  —
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3 align-top whitespace-nowrap">
+                              <DataOriginValue origin="D1_LIVE">
+                                {formatIssueDate(issue.transactionDate)}
+                              </DataOriginValue>
+                            </td>
+
+                            <td data-origin-static="true" className="py-3 px-3 align-top whitespace-nowrap">
+                              <div data-origin-static="true" className="font-semibold">
+                                {CONSISTENCY_CATEGORY_LABELS[issue.category]}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5">
+                                <span
+                                  data-origin-ignore="true"
+                                  className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                    issue.severity === 'HIGH'
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {issue.severity}
+                                </span>
+                                <DataOriginValue origin="D1_LIVE" className="font-mono text-[11px]">
+                                  {issue.sourceTable}
+                                </DataOriginValue>
+                              </div>
+                              <div data-origin-static="true" className="text-[10px] font-mono mt-0.5">
+                                {issue.issueCode}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 align-top">
+                              <DataOriginScope origin="D1_LIVE">
+                                <div className="font-mono font-bold">
+                                  <DataOriginValue origin="D1_LIVE">
+                                    {issue.referenceCode}
+                                  </DataOriginValue>
+                                </div>
+                                {(issue.memberName || issue.memberNrp) && (
+                                  <div className="text-[11px] mt-0.5">
+                                    <DataOriginValue origin="D1_LIVE">
+                                      {[issue.memberNrp, issue.memberName].filter(Boolean).join(' — ')}
+                                    </DataOriginValue>
+                                  </div>
+                                )}
+                              </DataOriginScope>
+                            </td>
+
+                            <td className="py-3 px-3 align-top text-right whitespace-nowrap tabular-nums">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold">
+                                {formatDiagnosticValue(issue.expectedValue)}
+                              </DataOriginValue>
+                            </td>
+
+                            <td className="py-3 px-3 align-top text-right whitespace-nowrap tabular-nums">
+                              <DataOriginValue origin="D1_LIVE" className="font-bold">
+                                {formatDiagnosticValue(issue.actualValue)}
+                              </DataOriginValue>
+                            </td>
+
+                            <td className="py-3 px-3 align-top text-right whitespace-nowrap tabular-nums">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold">
+                                {formatRupiahDisplay(issue.differenceAmount)}
+                              </DataOriginValue>
+                            </td>
+
+                            <td data-origin-static="true" className="py-3 px-3 align-top">
+                              <p data-origin-static="true" className="font-semibold leading-snug">
+                                {issue.description}
+                              </p>
+                              <p data-origin-static="true" className="text-[11px] mt-0.5 leading-relaxed">
+                                {issue.reason}
+                              </p>
+                            </td>
+
+                            <td data-origin-static="true" className="py-3 px-4 align-top text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailIssue(issue)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>Detail</span>
+                                </button>
+                                {issue.repairable ? (
+                                  <button
+                                    type="button"
+                                    data-testid={`repair-issue-btn-${issue.id}`}
+                                    onClick={() => setPendingRepairIssues([issue])}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    <Wrench className="w-3.5 h-3.5" />
+                                    <span>Perbaiki Ringkasan</span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    data-origin-static="true"
+                                    className="inline-flex items-center px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-semibold"
+                                  >
+                                    Audit Manual
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </div>
-      </div>
+      </DataOriginScope>
 
-      {/* Modal Detail Metadata Record */}
-      {detailItem && (
+      {/* Detail Modal */}
+      {detailIssue && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Detail Metadata Data Orphan"
+          aria-label="Detail Anomali Konsistensi 3 Mesin"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-2xl w-full overflow-hidden">
+          <DataOriginScope
+            origin="D1_LIVE"
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-2xl w-full overflow-hidden"
+          >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-slate-100 font-mono text-xs font-bold text-slate-800">
-                  {detailItem.referenceCode}
-                </span>
-                <h2 className="text-sm font-bold text-slate-900">Detail Record Orphan</h2>
+                <DataOriginValue
+                  origin="D1_LIVE"
+                  className="px-2 py-0.5 rounded bg-slate-100 font-mono text-xs font-bold"
+                >
+                  {detailIssue.referenceCode}
+                </DataOriginValue>
+                <h2 data-origin-static="true" className="text-sm font-bold">
+                  Detail Anomali Konsistensi
+                </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setDetailItem(null)}
+                onClick={() => setDetailIssue(null)}
                 aria-label="Tutup modal detail"
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
             <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                 <div>
-                  <span className="text-slate-500 block">Record UUID</span>
-                  <span className="font-mono font-semibold text-slate-800 break-all">
-                    {detailItem.id}
+                  <span data-origin-static="true" className="block font-semibold">
+                    Kategori
+                  </span>
+                  <span data-origin-static="true" className="font-bold">
+                    {CONSISTENCY_CATEGORY_LABELS[detailIssue.category]}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Tabel Sumber</span>
-                  <span className="font-mono font-semibold text-slate-800">
-                    public.{detailItem.sourceTable}
+                  <span data-origin-static="true" className="block font-semibold">
+                    Tabel Sumber
+                  </span>
+                  <DataOriginValue origin="D1_LIVE" className="font-mono font-semibold">
+                    {SOURCE_TABLE_LABELS[detailIssue.sourceTable]}
+                  </DataOriginValue>
+                </div>
+                <div>
+                  <span data-origin-static="true" className="block font-semibold">
+                    ID Record D1
+                  </span>
+                  <DataOriginValue origin="D1_LIVE" className="font-mono font-semibold break-all">
+                    {detailIssue.recordId}
+                  </DataOriginValue>
+                </div>
+                <div>
+                  <span data-origin-static="true" className="block font-semibold">
+                    Kode Diagnosis
+                  </span>
+                  <span data-origin-static="true" className="font-mono font-semibold">
+                    {detailIssue.issueCode} ({detailIssue.severity})
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Kategori Modul</span>
-                  <span className="font-semibold text-slate-800">{detailItem.moduleCategory}</span>
+                  <span data-origin-static="true" className="block font-semibold">
+                    Nilai Seharusnya (Komputasi)
+                  </span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold tabular-nums">
+                    {formatDiagnosticValue(detailIssue.expectedValue)}
+                  </DataOriginValue>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Target Induk Hilang</span>
-                  <span className="font-semibold text-rose-700">{detailItem.missingTarget}</span>
+                  <span data-origin-static="true" className="block font-semibold">
+                    Nilai Tercatat (D1 Live)
+                  </span>
+                  <DataOriginValue origin="D1_LIVE" className="font-bold tabular-nums">
+                    {formatDiagnosticValue(detailIssue.actualValue)}
+                  </DataOriginValue>
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
-                <strong className="block mb-1">Diagnosis Anomali:</strong>
-                {detailItem.reason}
-              </div>
-
-              <div>
-                <span className="text-slate-600 font-semibold block mb-1.5">
-                  Raw Database Payload (JSON):
-                </span>
-                <pre className="bg-slate-900 text-slate-100 p-3.5 rounded-xl overflow-x-auto text-[11px] font-mono leading-relaxed">
-                  {JSON.stringify(detailItem.rawRecord, null, 2)}
-                </pre>
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200">
+                <strong data-origin-static="true" className="block mb-1">
+                  Diagnosis Sistem:
+                </strong>
+                <p data-origin-static="true">{detailIssue.reason}</p>
               </div>
             </div>
+
             <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDetailItem(null)}
+                onClick={() => setDetailIssue(null)}
                 className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
               >
                 Tutup
               </button>
-              {detailItem.anomalyType === 'missing_receipt_and_cashflow' ? (
+              {detailIssue.repairable && (
                 <button
                   type="button"
                   onClick={() => {
-                    const target = detailItem;
-                    setDetailItem(null);
-                    setPendingSyncItems([target]);
+                    const target = detailIssue;
+                    setDetailIssue(null);
+                    setPendingRepairIssues([target]);
                   }}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-semibold cursor-pointer"
                 >
-                  Sinkronkan Record Ini
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = detailItem;
-                    setDetailItem(null);
-                    setPendingDeleteItems([target]);
-                  }}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
-                >
-                  Hapus Record Ini
+                  Perbaiki Ringkasan
                 </button>
               )}
             </div>
-          </div>
+          </DataOriginScope>
         </div>
       )}
 
-      {/* Modal Konfirmasi Sinkronisasi Kwitansi & Arus Kas */}
-      {pendingSyncItems && pendingSyncItems.length > 0 && (
+      {/* React Confirmation Modal for Deterministic Engine Summary Repair */}
+      {pendingRepairIssues && pendingRepairIssues.length > 0 && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Konfirmasi Sinkronisasi Kwitansi & Arus Kas"
+          aria-label="Konfirmasi Perbaikan Ringkasan Mesin"
+          data-testid="repair-confirmation-modal"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
         >
-          <div className="bg-white rounded-2xl border border-emerald-200 shadow-2xl max-w-2xl w-full overflow-hidden">
-            <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-emerald-800">
-                <CheckCircle2 className="w-5 h-5 shrink-0" />
-                <h2 className="text-sm font-bold">
-                  Konfirmasi Sinkronisasi {pendingSyncItems.length} Angsuran Lunas
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPendingSyncItems(null)}
-                disabled={isSyncing}
-                aria-label="Tutup konfirmasi sinkronisasi"
-                className="p-1 rounded-lg text-emerald-700 hover:bg-emerald-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4 text-xs">
-              <p className="text-slate-700 leading-relaxed">
-                Sistem akan menerbitkan rekaman kwitansi (<span className="font-mono">loan_repayments</span>) dan/atau mutasi kas masuk (<span className="font-mono">cash_flow</span>) secara idempoten sesuai tanggal efektif masing-masing periode:
-              </p>
-
-              {pendingSyncItems.some((item) => item.rawRecord?.isTopupRollover === true) && (
-                <div className="p-3 rounded-xl bg-teal-50 border border-teal-200 text-teal-900 leading-relaxed">
-                  Termin lunas hasil <strong>Kompensasi Top-Up</strong> akan ditautkan kwitansinya per termin dengan metode <span className="font-mono">Kompensasi Top-Up</span> tanpa menduplikasi mutasi kas yang sudah tercatat bersih pada pinjaman baru.
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                <div>
-                  <span className="text-slate-500 block">Kwitansi Baru</span>
-                  <strong className="text-slate-900">{pendingSyncSummary.receiptsToCreate} baris</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Mutasi Arus Kas Baru</span>
-                  <strong className="text-slate-900">{pendingSyncSummary.cashFlowsToCreate} baris</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Total Nominal Angsuran</span>
-                  <strong className="text-emerald-700">{formatCurrency(pendingSyncSummary.totalAmount)}</strong>
-                </div>
-              </div>
-
-              <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
-                {pendingSyncItems.map((item) => {
-                  const sch = item.rawRecord?.schedule;
-                  const loan = item.rawRecord?.loan;
-                  const loanNumber = String(loan?.loan_number || item.referenceCode);
-                  const periodNum = Number(sch?.period_number || 0);
-                  const isTopupRollover = item.rawRecord?.isTopupRollover === true;
-                  const previewReceipt =
-                    item.rawRecord?.previewReceiptNumber ||
-                    (isTopupRollover
-                      ? `KW-TOPUP/${loanNumber}/B${periodNum}`
-                      : `KW-MIGRASI/${loanNumber}/B${periodNum}`);
-                  const previewDate =
-                    item.rawRecord?.previewCashFlowDate ||
-                    String(sch?.due_date || item.transactionDate || '-').slice(0, 10);
-                  const hasReceipt = item.rawRecord?.hasReceipt === true;
-                  const hasCashFlow = item.rawRecord?.hasCashFlow === true;
-
-                  return (
-                    <div
-                      key={`${item.sourceTable}-${item.id}`}
-                      className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="font-semibold text-slate-900 truncate">
-                          {item.description}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span className="font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                            {previewReceipt}
-                          </span>
-                          <span className="text-slate-500">
-                            Tgl Kas: <strong className="text-slate-700">{previewDate}</strong>
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                              hasReceipt
-                                ? 'bg-slate-100 text-slate-500'
-                                : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                            }`}
-                          >
-                            {hasReceipt ? 'Kwitansi Ada' : 'Buat Kwitansi'}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                              hasCashFlow
-                                ? 'bg-slate-100 text-slate-500'
-                                : 'bg-teal-50 text-teal-700 border border-teal-200'
-                            }`}
-                          >
-                            {hasCashFlow
-                              ? isTopupRollover
-                                ? 'Kas Tercakup Top-Up'
-                                : 'Kas Ada'
-                              : 'Catat Arus Kas'}
-                          </span>
-                        </div>
-                      </div>
-                      <span className="font-bold text-slate-900 shrink-0">
-                        {formatCurrency(item.amount)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingSyncItems(null)}
-                disabled={isSyncing}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmSync}
-                disabled={isSyncing}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {isSyncing ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Menyinkronkan...
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Konfirmasi &amp; Terapkan Sinkronisasi
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Konfirmasi Penghapusan */}
-      {pendingDeleteItems && pendingDeleteItems.length > 0 && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Konfirmasi Hapus Data Orphan"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-        >
-          <div className="bg-white rounded-2xl border border-rose-200 shadow-2xl max-w-lg w-full overflow-hidden">
-            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-rose-800">
+          <div className="bg-white rounded-2xl border border-purple-200 shadow-2xl max-w-xl w-full overflow-hidden">
+            <div className="px-5 py-4 bg-purple-50 border-b border-purple-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-purple-900">
                 <AlertTriangle className="w-5 h-5 shrink-0" />
                 <h2 className="text-sm font-bold">
-                  Konfirmasi Hapus {pendingDeleteItems.length} Data Orphan
+                  Konfirmasi Perbaikan Ringkasan ({pendingRepairIssues.length} Anomali)
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setPendingDeleteItems(null)}
-                disabled={isDeleting}
-                aria-label="Tutup konfirmasi hapus"
-                className="p-1 rounded-lg text-rose-600 hover:bg-rose-100 cursor-pointer"
+                onClick={() => setPendingRepairIssues(null)}
+                disabled={isRepairing}
+                aria-label="Tutup modal konfirmasi perbaikan"
+                className="p-1 rounded-lg text-purple-700 hover:bg-purple-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs">
-              <p className="text-slate-700 leading-relaxed">
-                Tindakan ini akan menghapus permanen baris yatim berikut dari database agar laporan arus kas dan integritas tabel kembali sinkron:
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p className="leading-relaxed">
+                Sistem akan merekonstruksi ulang kolom ringkasan mesin (seperti{' '}
+                <code className="font-mono bg-slate-100 px-1 rounded">paid_principal</code>,{' '}
+                <code className="font-mono bg-slate-100 px-1 rounded">remaining_principal</code>,{' '}
+                <code className="font-mono bg-slate-100 px-1 rounded">balance</code>, atau{' '}
+                <code className="font-mono bg-slate-100 px-1 rounded">remaining_balance</code>) secara deterministik berdasarkan log JSON sumber otoritatif.
               </p>
-
-              <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
-                {pendingDeleteItems.map((item) => (
-                  <div
-                    key={`${item.sourceTable}-${item.id}`}
-                    className="px-3 py-2 flex items-center justify-between gap-2"
-                  >
+              <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                {pendingRepairIssues.map((item) => (
+                  <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <span className="font-mono font-bold text-slate-800 mr-2">
-                        {item.referenceCode}
-                      </span>
-                      <span className="text-slate-500 truncate">{item.sourceTable}</span>
+                      <div className="font-mono font-bold text-slate-900 truncate">
+                        {item.referenceCode} ({item.sourceTable})
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {item.description}
+                      </div>
                     </div>
-                    <span className="font-semibold text-slate-900 shrink-0">
-                      {formatCurrency(item.amount)}
+                    <span className="font-semibold text-purple-800 whitespace-nowrap tabular-nums">
+                      {formatRupiahDisplay(item.differenceAmount)}
                     </span>
                   </div>
                 ))}
               </div>
-
-              {(pendingDeleteSummary.cashInImpact > 0 ||
-                pendingDeleteSummary.cashOutImpact > 0) && (
-                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                  <div className="font-bold text-slate-800">
-                    Dampak Penyesuaian Saldo Kas Brankas:
-                  </div>
-                  {pendingDeleteSummary.cashInImpact > 0 && (
-                    <div className="text-rose-700">
-                      • Total Kas Masuk berkurang:{' '}
-                      <strong>-{formatCurrency(pendingDeleteSummary.cashInImpact)}</strong>
-                    </div>
-                  )}
-                  {pendingDeleteSummary.cashOutImpact > 0 && (
-                    <div className="text-emerald-700">
-                      • Total Kas Keluar berkurang:{' '}
-                      <strong>-{formatCurrency(pendingDeleteSummary.cashOutImpact)}</strong>
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
 
             <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPendingDeleteItems(null)}
-                disabled={isDeleting}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                onClick={() => setPendingRepairIssues(null)}
+                disabled={isRepairing}
+                className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer disabled:opacity-50"
               >
                 Batal
               </button>
               <button
                 type="button"
-                onClick={handleConfirmDelete}
-                disabled={isDeleting}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                data-testid="confirm-repair-btn"
+                onClick={() => void handleConfirmRepair()}
+                disabled={isRepairing}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
               >
-                {isDeleting ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Menghapus...
-                  </>
-                ) : (
-                  <>
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Ya, Hapus Permanen
-                  </>
-                )}
+                {isRepairing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isRepairing ? 'Memperbaiki...' : 'Ya, Perbaiki Ringkasan'}</span>
               </button>
             </div>
           </div>
@@ -1027,4 +1009,18 @@ export default function AuditDataOrphan({
       )}
     </AdminLayout>
   );
+}
+
+function AuditDataOrphanWithRouter(props: AuditDataOrphanProps) {
+  const [searchParams] = useSearchParams();
+  const urlYear = parseFiscalYearParam(searchParams.get('year'));
+  return <AuditDataOrphanContent {...props} urlYear={urlYear} />;
+}
+
+export default function AuditDataOrphan(props: AuditDataOrphanProps = {}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <AuditDataOrphanWithRouter {...props} />;
+  }
+  return <AuditDataOrphanContent {...props} />;
 }
