@@ -2274,6 +2274,17 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 **Verification:**
 - `16/16` must-haves PASS (`.gsd/phases/122/VERIFICATION.md`): `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run`, `npm run build`, dan `.\scripts\validate-all.ps1` lulus 100%, 0 `audit_logs` writes, `--local` D1 only.
 
+---
+
+### Phase 123: Lengkapi Optimasi `/admin/tutup-buku` Tahun Berjalan (`RAT-1`): Stamp-Validated `IndexedDB` Preview Cache, Hidrasi 894 Anggota dari Cache Lokal, & Pewarnaan `VIRTUAL_COMPUTED`
+**Status:** 📋 Planned
+**Depends on:** Phase 122
+**Objective:** Menutup celah terakhir pada halaman Tutup Buku / RAT (`/admin/tutup-buku`) untuk tahun fiskal berjalan (`RAT-1`) dengan menambahkan endpoint stempel ringan `?action=preview-stamps&year=YYYY` (≤25 `rows_read`, 0 `audit_logs`) dan mode hemat anggota `?skip_member_profiles=1` (hemat 894 `rows_read` `SCAN anggota`, selisih Rp 0), stamp-validated `IndexedDB` preview cache (`rat_preview:${year}`, LRU maks 3 tahun, cooldown 15 detik, pembersihan saat logout), hidrasi daftar lengkap 894 anggota aktif dari cache bersama `loadSyncedMasterData('anggota')`, tombol Sinkronkan (*force refresh*), serta presisi pewarnaan 3 lapisan Opsi B pada tabel Rincian Pembagian SHU Anggota (identitas mengikuti cache `'anggota'` Hitam, kontribusi mengikuti asal pratinjau Hitam/Hijau, kolom rumus SHU `VIRTUAL_COMPUTED` Ungu Gelap `#6d28d9`, label/header tetap Hitam `#000000`).
+**Plans:**
+- [ ] Plan 123.1: (Wave 1) Endpoint Stempel Ringan (`?action=preview-stamps&year=YYYY`) & Mode Hemat Anggota (`?skip_member_profiles=1`) pada `functions/api/year-end/index.ts` + Unit Tests Backend
+- [ ] Plan 123.2: (Wave 2) Stamp-Validated `IndexedDB` Cache `RAT-1` (`closingArchiveCache.ts`), Hidrasi Lokal `anggota` (`yearEndClosingService.ts`), Pewarnaan 3 Lapisan Opsi B & Tombol Sinkronkan (`TutupBuku.tsx`) + Full Quality Gate
+
+
 
 
 

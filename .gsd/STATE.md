@@ -1,15 +1,16 @@
 ## Current Position
-- **Phase**: 122 — Period-Scoped `IndexedDB` Cache + Delta Sync (`created_after`) & Lazy Receipt Cache pada Halaman Laporan Retail (`/admin/laporan-retail`)
-- **Task**: All `3/3` plans executed & verified (`122-1`..`122-3` complete)
-- **Status**: ✅ Complete & Verified (`16/16` must-haves PASS — `.gsd/phases/122/VERIFICATION.md`; `--local` D1 verified, `--remote` migrations `0014`–`0020` awaiting explicit user approval)
+- **Phase**: 123 — Lengkapi Optimasi `/admin/tutup-buku` Tahun Berjalan (`RAT-1`): Stamp-Validated `IndexedDB` Preview Cache, Hidrasi 894 Anggota dari Cache Lokal, & Pewarnaan `VIRTUAL_COMPUTED`
+- **Task**: Planning complete (`2/2` plans: `123-1-PLAN.md` Wave 1, `123-2-PLAN.md` Wave 2)
+- **Status**: Ready for execution (`/execute 123`)
 
 ## Last Session Summary
-Phase 122 selesai penuh across `3` plans (`3` waves, `9/9` atomic tasks) dan lulus verifikasi independen `16/16` must-haves PASS (`.gsd/phases/122/VERIFICATION.md`):
-- **Wave 1 (`122-1`, commits `a0d291a7`, `23f6f9d7`, `0c617b93`, `bda49863`)**: Verifikasi `EXPLAIN QUERY PLAN` D1 `--local`, upgrade `GET /api/reports/retail?section=eod` dengan delta sync berindeks `created_after` + agregat `total_cogs`/`gross_profit` ringan tanpa array `sale_items` mentah + delta `cashier_shifts` (`status='open' OR opened_at > ? OR closed_at > ?`) + 0 `audit_logs` writes + unit test backend Vitest.
-- **Wave 2 (`122-2`, commits `fc863dd9`, `6d6015c6`, `ee2edaea`, `47714524`)**: `src/utils/retailReportCache.ts` (`siskop_retail_report_cache_v1` terhubung ke `clearAllMasterSyncCache()`, LRU 12 periode & 100 struk `sale_receipt:${saleId}`), integrasi `retail-report.service.ts` (hit 0-D1 periode historis, cooldown 15s + delta merge periode aktif, `liveCashSales` shift `open`, Valuasi Stok in-memory via `loadSyncedProductsCatalog()`, lazy receipt, invalidasi tertarget pasca impor historis), patch in-place checkout POS di `posCheckoutService.ts` tanpa memajukan `lastSalesCreatedAt`, & unit test Vitest.
-- **Wave 3 (`122-3`, commits `3cab03b6`, `abaeb865`, `232fb9d5`, `3680382f`)**: Integrasi `/admin/laporan-retail` & `SaleReceiptModal.tsx` dengan lazy tab loading, pewarnaan 3 lapisan Opsi B (`DataOriginScope` per baris `tr`, `DataOriginValue` Ungu Gelap untuk KPI terhitung memori, label/header & `@media print` tetap Hitam `#000000`), tombol **Sinkronkan** ringkas + indikator `Cache Periode • Sinkron HH:mm`, preservasi ekspor Excel/PDF/Z-Report, UI tests (`SaleReceiptModal.test.tsx`, `laporan-retail/index.test.tsx`), & 5 gerbang verifikasi empiris penuh lulus 100%.
+Phase 123 selesai direncanakan across `2` plans (`2` waves, `6` atomic tasks) dan lulus `plan-checker`:
+- **Wave 1 (`123-1-PLAN.md`)**: Endpoint stempel ringan `?action=preview-stamps&year=YYYY` (read-only, ≤25 `rows_read`, 0 `audit_logs`, 0 baca `sales`/`sale_items`/`anggota`), mode hemat `?skip_member_profiles=1` pada `/api/year-end/preview` (hemat 894 `rows_read` `SCAN anggota`, selisih Rp 0), & unit test backend Vitest.
+- **Wave 2 (`123-2-PLAN.md`)**: Cache `rat_preview:${year}` pada `closingArchiveCache.ts` (LRU maks 3 tahun, cooldown 15 dtk, hapus saat logout), hidrasi 894 anggota dari `loadSyncedMasterData('anggota')` dengan paritas Rp 0, alur 3 tahap + invalidasi mutasi pada `yearEndClosingService.ts`, pewarnaan 3 lapisan Opsi B & tombol **Sinkronkan** di `TutupBuku.tsx`, unit test frontend, & 5 gerbang verifikasi empiris penuh.
+
+Phase 122 sebelumnya selesai penuh (`16/16` must-haves PASS — `.gsd/phases/122/VERIFICATION.md`).
 
 ## Next Steps
-1. **Review & Persetujuan Migrasi `--remote`**: Migrasi `0014`–`0020` saat ini baru diterapkan pada `siskop-db --local` dan **DILARANG** dijalankan ke `--remote` sebelum ada persetujuan eksplisit user.
-2. **Masa Tenggang Arsip Legacy (*Read-Only*)**: Seluruh tabel legacy (`deposit_transactions`, `loan_schedules`, `loan_repayments`, `loan_installments`, `store_credit_*`, `failed_debits*`) dipertahankan utuh sebagai arsip *read-only* (0 `DROP TABLE`) melewati minimal **1 siklus Tutup Bulan penuh** pasca cutover sebelum pertimbangan pembersihan permanen.
-3. Setelah disetujui user, lakukan backup D1 produksi sebelum menerapkan migrasi serta backfill terverifikasi ke `--remote`.
+1. `/execute 123` — jalankan seluruh plan Phase 123 (`123-1-PLAN.md` Wave 1 → `123-2-PLAN.md` Wave 2).
+2. **Review & Persetujuan Migrasi `--remote`**: Migrasi `0014`–`0020` saat ini baru diterapkan pada `siskop-db --local` dan **DILARANG** dijalankan ke `--remote` sebelum ada persetujuan eksplisit user.
+3. **Masa Tenggang Arsip Legacy (*Read-Only*)**: Seluruh tabel legacy (`deposit_transactions`, `loan_schedules`, `loan_repayments`, `loan_installments`, `store_credit_*`, `failed_debits*`) dipertahankan utuh sebagai arsip *read-only* (0 `DROP TABLE`) melewati minimal **1 siklus Tutup Bulan penuh** pasca cutover sebelum pertimbangan pembersihan permanen.
