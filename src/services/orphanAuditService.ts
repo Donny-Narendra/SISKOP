@@ -44,6 +44,7 @@ export interface ConsistencyScanResult {
   totalIssues: number;
   summaryByCategory: ConsistencySummaryByCategory;
   issues: ConsistencyIssue[];
+  excludedHistoricalImportedSalesCount?: number;
 }
 
 export interface RepairEngineSummariesResult {
@@ -204,12 +205,19 @@ export function normalizeConsistencyScanResult(
       ? raw.scannedAt
       : new Date().toISOString();
 
+  const excludedHistoricalImportedSalesCount =
+    typeof raw?.excludedHistoricalImportedSalesCount === 'number' &&
+    Number.isFinite(raw.excludedHistoricalImportedSalesCount)
+      ? Math.max(0, Math.trunc(raw.excludedHistoricalImportedSalesCount))
+      : 0;
+
   return {
     year: resolvedYear,
     scannedAt,
     totalIssues,
     summaryByCategory,
     issues,
+    excludedHistoricalImportedSalesCount,
   };
 }
 

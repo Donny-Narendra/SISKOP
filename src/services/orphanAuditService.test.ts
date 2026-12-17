@@ -122,6 +122,7 @@ describe('orphanAuditService (3-Engine Consistency Diagnostics)', () => {
         cash_flow_integrity: 1,
       },
       issues: sampleIssues,
+      excludedHistoricalImportedSalesCount: 0,
     });
 
     expect(dispatchedEvents).toHaveLength(1);

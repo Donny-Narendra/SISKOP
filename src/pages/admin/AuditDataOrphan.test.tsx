@@ -202,6 +202,57 @@ describe('AuditDataOrphan Page (Cek Konsistensi 3 Mesin Pra-RAT)', () => {
     expect(html).toContain('Audit Manual');
   });
 
+  it('displays excluded historical imported sales info note when excludedHistoricalImportedSalesCount > 0 while keeping Buku Kas count to real anomalies', () => {
+    const resultWithExcluded: ConsistencyScanResult = {
+      year: 2026,
+      scannedAt: '2026-12-17T03:30:00.000Z',
+      totalIssues: 1,
+      excludedHistoricalImportedSalesCount: 2233,
+      summaryByCategory: {
+        engine1_loans: 0,
+        engine2_deposits: 0,
+        engine3_flexible_credits: 0,
+        cash_flow_integrity: 1,
+      },
+      issues: [
+        {
+          id: 'cf-orphan:318a8b9e-0000-0000-0000-000000000001',
+          category: 'cash_flow_integrity',
+          issueCode: 'CASH_FLOW_ORPHAN_REFERENCE',
+          severity: 'HIGH',
+          sourceTable: 'cash_flow',
+          recordId: '318a8b9e-0000-0000-0000-000000000001',
+          referenceCode: 'CF-318A8B9E',
+          memberName: null,
+          memberNrp: null,
+          transactionDate: '2026-11-10',
+          expectedValue: 'Referensi valid (sales)',
+          actualValue: 50_000,
+          differenceAmount: 50_000,
+          description: 'Mutasi kas uji orphan',
+          reason: 'reference_id tidak ditemukan pada sales',
+          repairable: false,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/admin/audit-orphan']}>
+        <AuditDataOrphan initialResult={resultWithExcluded} initialYear={2026} />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="excluded-historical-sales-info"');
+    expect(html).toContain('2.233');
+    expect(html).toContain(
+      'nota impor riwayat penjualan historis dikecualikan dari pemeriksaan kas masuk POS.'
+    );
+    expect(html).toMatch(
+      /data-testid="summary-count-cash_flow_integrity"[^>]*>1</
+    );
+    expect(html).toContain('CF-318A8B9E');
+  });
+
   it('contains zero window.alert or window.confirm calls and zero legacy scan symbols', async () => {
     const fsSpecifier = 'node:fs';
     const fsModule = (await import(/* @vite-ignore */ fsSpecifier)) as {

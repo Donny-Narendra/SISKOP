@@ -60,9 +60,15 @@ export interface ConsistencyScanResult {
   totalIssues: number;
   summaryByCategory: ConsistencySummaryByCategory;
   issues: ConsistencyIssue[];
+  excludedHistoricalImportedSalesCount?: number;
   summary: {
     totalCount: number;
   };
+}
+
+export interface EngineConsistencyAnalysisResult {
+  issues: ConsistencyIssue[];
+  excludedHistoricalImportedSalesCount: number;
 }
 
 export interface CashFlowScanRow {
@@ -80,6 +86,8 @@ export interface SaleScanRow {
   id: string;
   sale_number: string | null;
   member_id: string | null;
+  shift_id?: string | null;
+  notes?: string | null;
   paid_cash: number;
   total_amount: number;
   payment_scheme: string;
@@ -308,12 +316,39 @@ function isLoanCategoryOrRef(catKey: string, refIdUpper: string): boolean {
 }
 
 /**
- * Pure 4-category 3-Engine & Cash Flow consistency analyzer.
+ * Detects whether a completed sale row originates from historical sales import
+ * (which by design does not require a matching cash_flow row unless explicitly opted in).
+ * Live POS checkout sales (with shift_id or POS... sale numbers) return false.
+ */
+export function isHistoricalImportedSale(
+  sale: Pick<SaleScanRow, 'shift_id' | 'notes' | 'sale_number'>
+): boolean {
+  const notes = String(sale.notes ?? '')
+    .trim()
+    .toLowerCase();
+  if (notes.includes('import riwayat penjualan')) {
+    return true;
+  }
+
+  const shiftId = String(sale.shift_id ?? '').trim();
+  const saleNumber = String(sale.sale_number ?? '').trim();
+  if (!shiftId && /^\d+$/.test(saleNumber)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Pure 4-category 3-Engine & Cash Flow consistency analyzer with metadata.
  * Audits Engine 1 (loans), Engine 2 (member_deposits), Engine 3 (flexible_credits & clearance),
  * and fiscal-year-bounded cash_flow vs completed cash sales / reference integrity.
  */
-export function analyzeEngineConsistency(dataset: ConsistencyDataset): ConsistencyIssue[] {
+export function analyzeEngineConsistencyWithMeta(
+  dataset: ConsistencyDataset
+): EngineConsistencyAnalysisResult {
   const issues: ConsistencyIssue[] = [];
+  let excludedHistoricalImportedSalesCount = 0;
 
   const memberById = new Map<string, MemberScanRow>();
   const validMemberIds = new Set<string>();
@@ -1023,6 +1058,11 @@ export function analyzeEngineConsistency(dataset: ConsistencyDataset): Consisten
     const member = sale.member_id ? memberById.get(sale.member_id) ?? null : null;
 
     if (matchedCfs.length === 0) {
+      if (isHistoricalImportedSale(sale)) {
+        excludedHistoricalImportedSalesCount += 1;
+        continue;
+      }
+
       issues.push({
         id: `pos-missing-cf:${sale.id}`,
         category: 'cash_flow_integrity',
@@ -1167,7 +1207,7 @@ export function analyzeEngineConsistency(dataset: ConsistencyDataset): Consisten
     }
   }
 
-  return issues.sort((a, b) => {
+  const sortedIssues = issues.sort((a, b) => {
     if (a.severity !== b.severity) {
       return a.severity === 'HIGH' ? -1 : 1;
     }
@@ -1175,6 +1215,18 @@ export function analyzeEngineConsistency(dataset: ConsistencyDataset): Consisten
     if (dateCmp !== 0) return dateCmp;
     return a.id.localeCompare(b.id);
   });
+
+  return {
+    issues: sortedIssues,
+    excludedHistoricalImportedSalesCount,
+  };
+}
+
+/**
+ * Pure 4-category 3-Engine & Cash Flow consistency analyzer.
+ */
+export function analyzeEngineConsistency(dataset: ConsistencyDataset): ConsistencyIssue[] {
+  return analyzeEngineConsistencyWithMeta(dataset).issues;
 }
 
 async function fetchMissingSalesByRefsChunked(
@@ -1260,7 +1312,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       .bind(yearStart, yearEnd)
       .all<CashFlowScanRow>(),
     env.DB.prepare(
-      `SELECT id, sale_number, member_id, paid_cash, total_amount, payment_scheme, sale_status, transaction_date, created_at
+      `SELECT id, sale_number, member_id, shift_id, notes, paid_cash, total_amount, payment_scheme, sale_status, transaction_date, created_at
        FROM sales
        WHERE sale_status = 'completed' AND transaction_date >= ? AND transaction_date <= ?`
     )
@@ -1319,7 +1371,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       ? await fetchMissingSalesByRefsChunked(env.DB, missingPosRefs)
       : [];
 
-  const issues = analyzeEngineConsistency({
+  const { issues, excludedHistoricalImportedSalesCount } = analyzeEngineConsistencyWithMeta({
     year,
     cashFlows,
     sales,
@@ -1350,6 +1402,7 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     totalIssues: issues.length,
     summaryByCategory,
     issues,
+    excludedHistoricalImportedSalesCount,
     summary: {
       totalCount: issues.length,
     },

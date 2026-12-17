@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { getTodayJakartaIso } from '../../../lib/d1Helpers';
 import type { AppPagesFunction, AuthUser } from '../../../lib/types';
 import {
+  isHistoricalImportedSale,
   onRequestGet as auditOrphanScanGet,
   type ConsistencyScanResult,
 } from '../scan';
@@ -888,5 +889,102 @@ describe('GET /api/audit-orphan/scan — On-Demand SARGable 3-Engine Consistency
       engine3_flexible_credits: 0,
       cash_flow_integrity: 0,
     });
+  });
+
+  it('excludes historical imported sales from POS_CASH_MISSING_CASH_FLOW while still detecting live POS missing cash_flow and CASH_FLOW_ORPHAN_REFERENCE', async () => {
+    expect(
+      isHistoricalImportedSale({
+        sale_number: '2213',
+        shift_id: null,
+        notes: 'Import Riwayat Penjualan Historis',
+      })
+    ).toBe(true);
+
+    expect(
+      isHistoricalImportedSale({
+        sale_number: '2214',
+        shift_id: null,
+        notes: null,
+      })
+    ).toBe(true);
+
+    expect(
+      isHistoricalImportedSale({
+        sale_number: 'POS2612-0004',
+        shift_id: 'shift-1',
+        notes: null,
+      })
+    ).toBe(false);
+
+    const { db } = createMockScanDb({
+      sales: [
+        // Historical imported sale without cash_flow -> MUST be excluded
+        {
+          id: 'sale-hist-2213',
+          sale_number: '2213',
+          member_id: null,
+          shift_id: null,
+          notes: 'Import Riwayat Penjualan Historis',
+          paid_cash: 150_000,
+          total_amount: 150_000,
+          payment_scheme: 'cash',
+          sale_status: 'completed',
+          transaction_date: '2026-05-04',
+          created_at: '2026-12-11T04:43:56.819Z',
+        },
+        // Live POS checkout sale without cash_flow -> MUST still trigger POS_CASH_MISSING_CASH_FLOW
+        {
+          id: 'sale-live-pos',
+          sale_number: 'POS2612-0004',
+          member_id: null,
+          shift_id: 'shift-1',
+          notes: null,
+          paid_cash: 40_000,
+          total_amount: 40_000,
+          payment_scheme: 'cash',
+          sale_status: 'completed',
+          transaction_date: '2026-12-17',
+          created_at: '2026-12-16T23:00:18.013Z',
+        },
+      ],
+      cashFlows: [
+        // Real orphan cash_flow (CF-318A8B9E style) -> MUST still be detected
+        {
+          id: '318a8b9e-0000-0000-0000-000000000001',
+          direction: 'in',
+          amount: 25_000,
+          category: 'Penjualan POS',
+          reference_id: 'nonexistent-sale-test',
+          description: 'Data uji kas masuk orphan',
+          transaction_date: '2026-12-10',
+          created_at: '2026-12-10T10:00:00Z',
+        },
+      ],
+    });
+
+    const res = await auditOrphanScanGet(
+      makeScanContext('https://example.com/api/audit-orphan/scan?year=2026', db)
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ConsistencyScanResult;
+
+    expect(body.excludedHistoricalImportedSalesCount).toBe(1);
+    expect(body.issues.some((i) => i.recordId === 'sale-hist-2213')).toBe(false);
+
+    const missingPosIssue = body.issues.find(
+      (i) => i.issueCode === 'POS_CASH_MISSING_CASH_FLOW' && i.recordId === 'sale-live-pos'
+    );
+    expect(missingPosIssue).toBeDefined();
+
+    const orphanCfIssue = body.issues.find(
+      (i) =>
+        i.issueCode === 'CASH_FLOW_ORPHAN_REFERENCE' &&
+        i.recordId === '318a8b9e-0000-0000-0000-000000000001'
+    );
+    expect(orphanCfIssue).toBeDefined();
+    expect(orphanCfIssue?.referenceCode).toBe('CF-318A8B9E');
+
+    expect(body.summaryByCategory.cash_flow_integrity).toBe(2);
+    expect(body.totalIssues).toBe(2);
   });
 });
