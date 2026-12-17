@@ -1,5 +1,7 @@
 import ExcelJS from 'exceljs';
 import { apiFetch } from '../lib/apiClient';
+import { markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
+import { registerMasterSyncCacheClearer } from '../utils/masterSyncCache';
 
 export interface ShoppingSavingsSummary {
   totalDeposit: number;
@@ -40,6 +42,14 @@ export interface ShoppingLedgerFilter {
   searchQuery?: string;
 }
 
+export interface ShoppingSavingsLedgerBundle {
+  summary: ShoppingSavingsSummary;
+  items: ShoppingLedgerItem[];
+  openingBalance: number;
+  totalItems: number;
+  origin: 'D1_LIVE' | 'INDEXEDDB_CACHE';
+}
+
 export interface SaleDetailItem {
   id: string;
   product_id?: string;
@@ -67,10 +77,67 @@ export interface SaleDetail {
   items: SaleDetailItem[];
 }
 
+export const LEDGER_CACHE_COOLDOWN_MS = 15_000;
+const MAX_LEDGER_CACHE_ENTRIES = 12;
+const MAX_RECEIPT_CACHE_ENTRIES = 50;
+
+interface CachedLedgerBundleEntry {
+  fetchedAt: number;
+  summary: ShoppingSavingsSummary;
+  items: ShoppingLedgerItem[];
+  openingBalance: number;
+  totalItems: number;
+}
+
+const ledgerBundleCache = new Map<string, CachedLedgerBundleEntry>();
+const inFlightBundleMap = new Map<string, Promise<ShoppingSavingsLedgerBundle>>();
+const saleDetailCache = new Map<string, SaleDetail>();
+
+export function clearShoppingSavingsLedgerCache(): void {
+  ledgerBundleCache.clear();
+  inFlightBundleMap.clear();
+  saleDetailCache.clear();
+}
+
+registerMasterSyncCacheClearer(clearShoppingSavingsLedgerCache);
+
 export const sanitizeNumber = (val: any, fallback = 0): number => {
   const num = Number(val);
   return isNaN(num) ? fallback : num;
 };
+
+function createEmptySummary(): ShoppingSavingsSummary {
+  return {
+    totalDeposit: 0,
+    totalWithdrawal: 0,
+    currentBalance: 0,
+    activeMemberCount: 0,
+    totalTransactions: 0
+  };
+}
+
+function buildLedgerCacheKey(filters?: Pick<ShoppingLedgerFilter, 'memberId' | 'startDate' | 'endDate'>): string {
+  const start = filters?.startDate?.trim() || '';
+  const end = filters?.endDate?.trim() || '';
+  const member = filters?.memberId?.trim() || 'all';
+  return `${start}_${end}_${member}`;
+}
+
+function tagLedgerItems(items: ShoppingLedgerItem[], origin: DataOrigin): ShoppingLedgerItem[] {
+  return items.map((item) => markDataOrigin({ ...item }, origin));
+}
+
+function setLruEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 /**
  * Mengambil daftar ID deposit_types untuk kategori Simpanan Belanja.
@@ -88,111 +155,193 @@ export async function getBelanjaDepositTypeIds(): Promise<string[]> {
 }
 
 /**
- * Sinkronkan penjualan kasir yang belum tercatat di deposit_transactions (backfill orphan sales)
+ * Legacy safe no-op: sinkronisasi orphan sales ke tabel arsip sudah dinonaktifkan
+ * pasca cutover Mesin 2 (`member_deposits`). Tidak mengirim HTTP POST ke backend.
  */
 export async function syncOrphanSalesToDepositLedger(): Promise<void> {
-  try {
-    await apiFetch('/api/reports/shopping-savings-ledger', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'sync_orphan_sales' }),
-    });
-  } catch (err: any) {
-    console.warn('Exception syncOrphanSalesToDepositLedger:', err?.message || err);
-  }
+  return Promise.resolve();
 }
 
 /**
- * 1. Mengambil ringkasan statistik Simpanan Belanja Koperasi
+ * Loader gabungan tunggal (1x GET ?mode=ledger) dengan cache cooldown 15 detik (LRU maks 12)
+ * dan deduplikasi in-flight. Filter `transactionType` dan `searchQuery` berjalan di memori browser.
  */
-export async function getShoppingSavingsSummary(): Promise<ShoppingSavingsSummary> {
-  const emptySummary: ShoppingSavingsSummary = {
-    totalDeposit: 0,
-    totalWithdrawal: 0,
-    currentBalance: 0,
-    activeMemberCount: 0,
-    totalTransactions: 0
-  };
+export async function getShoppingSavingsLedgerBundle(
+  filters?: Pick<ShoppingLedgerFilter, 'memberId' | 'startDate' | 'endDate'>,
+  options?: { forceRefresh?: boolean }
+): Promise<ShoppingSavingsLedgerBundle> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cacheKey = buildLedgerCacheKey(filters);
+  const now = Date.now();
 
-  try {
-    await syncOrphanSalesToDepositLedger();
-
-    const response = await apiFetch<{ summary?: Partial<ShoppingSavingsSummary> }>(
-      '/api/reports/shopping-savings-ledger?mode=ledger'
-    );
-
-    if (!response?.summary) {
-      return emptySummary;
+  if (!forceRefresh) {
+    const cached = ledgerBundleCache.get(cacheKey);
+    if (cached && now - cached.fetchedAt < LEDGER_CACHE_COOLDOWN_MS) {
+      // Refresh LRU recency
+      setLruEntry(ledgerBundleCache, cacheKey, cached, MAX_LEDGER_CACHE_ENTRIES);
+      return {
+        summary: { ...cached.summary },
+        items: tagLedgerItems(cached.items, 'INDEXEDDB_CACHE'),
+        openingBalance: cached.openingBalance,
+        totalItems: cached.totalItems,
+        origin: 'INDEXEDDB_CACHE'
+      };
     }
 
-    return {
-      totalDeposit: sanitizeNumber(response.summary.totalDeposit, 0),
-      totalWithdrawal: sanitizeNumber(response.summary.totalWithdrawal, 0),
-      currentBalance: sanitizeNumber(response.summary.currentBalance, 0),
-      activeMemberCount: sanitizeNumber(response.summary.activeMemberCount, 0),
-      totalTransactions: sanitizeNumber(response.summary.totalTransactions, 0)
-    };
-  } catch (err: any) {
-    console.warn('Exception getShoppingSavingsSummary:', err?.message || err);
-    return emptySummary;
+    const existingInFlight = inFlightBundleMap.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
   }
+
+  const fetchPromise = (async (): Promise<ShoppingSavingsLedgerBundle> => {
+    try {
+      const params = new URLSearchParams();
+      params.set('mode', 'ledger');
+      if (filters?.memberId && filters.memberId.trim() !== '') {
+        params.set('member_id', filters.memberId.trim());
+      }
+      if (filters?.startDate && filters.startDate.trim() !== '') {
+        params.set('start_date', filters.startDate.trim());
+      }
+      if (filters?.endDate && filters.endDate.trim() !== '') {
+        params.set('end_date', filters.endDate.trim());
+      }
+
+      const response = await apiFetch<{
+        summary?: Partial<ShoppingSavingsSummary>;
+        items?: ShoppingLedgerItem[];
+        openingBalance?: number;
+        totalItems?: number;
+      }>(`/api/reports/shopping-savings-ledger?${params.toString()}`);
+
+      const rawSummary = response?.summary;
+      const summary: ShoppingSavingsSummary = rawSummary
+        ? {
+            totalDeposit: sanitizeNumber(rawSummary.totalDeposit, 0),
+            totalWithdrawal: sanitizeNumber(rawSummary.totalWithdrawal, 0),
+            currentBalance: sanitizeNumber(rawSummary.currentBalance, 0),
+            activeMemberCount: sanitizeNumber(rawSummary.activeMemberCount, 0),
+            totalTransactions: sanitizeNumber(rawSummary.totalTransactions, 0)
+          }
+        : createEmptySummary();
+
+      const rawItems = Array.isArray(response?.items) ? response.items : [];
+      const openingBalance = sanitizeNumber(response?.openingBalance, 0);
+      const totalItems = sanitizeNumber(response?.totalItems, rawItems.length);
+
+      setLruEntry(
+        ledgerBundleCache,
+        cacheKey,
+        {
+          fetchedAt: Date.now(),
+          summary,
+          items: rawItems,
+          openingBalance,
+          totalItems
+        },
+        MAX_LEDGER_CACHE_ENTRIES
+      );
+
+      return {
+        summary: { ...summary },
+        items: tagLedgerItems(rawItems, 'D1_LIVE'),
+        openingBalance,
+        totalItems,
+        origin: 'D1_LIVE'
+      };
+    } catch (err: any) {
+      console.warn('Exception getShoppingSavingsLedgerBundle:', err?.message || err);
+      return {
+        summary: createEmptySummary(),
+        items: [],
+        openingBalance: 0,
+        totalItems: 0,
+        origin: 'D1_LIVE'
+      };
+    } finally {
+      inFlightBundleMap.delete(cacheKey);
+    }
+  })();
+
+  if (!forceRefresh) {
+    inFlightBundleMap.set(cacheKey, fetchPromise);
+  }
+
+  return fetchPromise;
 }
 
 /**
- * 2. Mengambil Buku Besar / Mutasi Simpanan Belanja dengan Running Balance
+ * 1. Mengambil ringkasan statistik Simpanan Belanja Koperasi (delegasi ke bundle tunggal)
+ */
+export async function getShoppingSavingsSummary(
+  options?: { forceRefresh?: boolean }
+): Promise<ShoppingSavingsSummary> {
+  const bundle = await getShoppingSavingsLedgerBundle(undefined, options);
+  return bundle.summary;
+}
+
+/**
+ * 2. Mengambil Buku Besar / Mutasi Simpanan Belanja dengan Running Balance (delegasi ke bundle tunggal)
  */
 export async function getMemberShoppingLedger(
-  filters?: ShoppingLedgerFilter
+  filters?: ShoppingLedgerFilter,
+  options?: { forceRefresh?: boolean }
 ): Promise<{ items: ShoppingLedgerItem[]; openingBalance: number; totalItems: number }> {
-  try {
-    await syncOrphanSalesToDepositLedger();
+  const bundle = await getShoppingSavingsLedgerBundle(
+    {
+      memberId: filters?.memberId,
+      startDate: filters?.startDate,
+      endDate: filters?.endDate
+    },
+    options
+  );
 
-    const params = new URLSearchParams();
-    params.set('mode', 'ledger');
-    if (filters?.memberId && filters.memberId.trim() !== '') {
-      params.set('member_id', filters.memberId.trim());
-    }
-    if (filters?.startDate && filters.startDate.trim() !== '') {
-      params.set('start_date', filters.startDate.trim());
-    }
-    if (filters?.endDate && filters.endDate.trim() !== '') {
-      params.set('end_date', filters.endDate.trim());
-    }
-    if (filters?.transactionType && filters.transactionType !== 'all') {
-      params.set('transaction_type', filters.transactionType);
-    }
-    if (filters?.searchQuery && filters.searchQuery.trim() !== '') {
-      params.set('search', filters.searchQuery.trim());
-    }
-
-    const response = await apiFetch<{
-      items?: ShoppingLedgerItem[];
-      openingBalance?: number;
-      totalItems?: number;
-    }>(`/api/reports/shopping-savings-ledger?${params.toString()}`);
-
-    const items = Array.isArray(response?.items) ? response.items : [];
-    const openingBalance = sanitizeNumber(response?.openingBalance, 0);
-    const totalItems = sanitizeNumber(response?.totalItems, items.length);
-
-    return {
-      items,
-      openingBalance,
-      totalItems
-    };
-  } catch (err: any) {
-    console.warn('Exception getMemberShoppingLedger:', err?.message || err);
-    return { items: [], openingBalance: 0, totalItems: 0 };
+  let items = bundle.items;
+  if (filters?.transactionType && filters.transactionType !== 'all') {
+    items = items.filter((item) => item.transaction_type === filters.transactionType);
   }
+  if (filters?.searchQuery && filters.searchQuery.trim() !== '') {
+    const q = filters.searchQuery.trim().toLowerCase();
+    items = items.filter(
+      (item) =>
+        item.member_name.toLowerCase().includes(q) ||
+        item.member_nrp.toLowerCase().includes(q) ||
+        item.reference_no.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        (item.cashier_name && item.cashier_name.toLowerCase().includes(q))
+    );
+  }
+
+  return {
+    items,
+    openingBalance: bundle.openingBalance,
+    totalItems: items.length
+  };
 }
 
 /**
  * 3. Mengambil rincian struk POS saat admin klik No. Bukti / Struk Kasir
+ *    Dilengkapi cache LRU maks 50 nota (nota POS selesai bersifat immutable -> 0 D1 reads saat klik ulang).
  */
 export async function getSaleDetailByInvoice(invoiceNumber: string): Promise<SaleDetail | null> {
   try {
     if (!invoiceNumber || !invoiceNumber.trim()) return null;
 
     const trimmed = invoiceNumber.trim();
+    const cacheKey = trimmed.toUpperCase();
+    const cached = saleDetailCache.get(cacheKey);
+    if (cached) {
+      setLruEntry(saleDetailCache, cacheKey, cached, MAX_RECEIPT_CACHE_ENTRIES);
+      return markDataOrigin(
+        {
+          ...cached,
+          items: cached.items.map((item) => ({ ...item }))
+        },
+        'INDEXEDDB_CACHE'
+      );
+    }
+
     const params = new URLSearchParams();
     params.set('mode', 'sale_detail');
     params.set('sale_number', trimmed);
@@ -207,7 +356,7 @@ export async function getSaleDetailByInvoice(invoiceNumber: string): Promise<Sal
     }
 
     const sale = response.sale;
-    return {
+    const normalizedDetail: SaleDetail = {
       id: sale.id,
       sale_number: sale.sale_number,
       created_at: sale.created_at,
@@ -236,6 +385,15 @@ export async function getSaleDetailByInvoice(invoiceNumber: string): Promise<Sal
           }))
         : []
     };
+
+    setLruEntry(saleDetailCache, cacheKey, normalizedDetail, MAX_RECEIPT_CACHE_ENTRIES);
+    return markDataOrigin(
+      {
+        ...normalizedDetail,
+        items: normalizedDetail.items.map((item) => ({ ...item }))
+      },
+      'D1_LIVE'
+    );
   } catch (err: any) {
     console.warn('Exception getSaleDetailByInvoice:', err?.message || err);
     return null;
@@ -430,4 +588,3 @@ export async function exportShoppingLedgerToExcel(
   a.click();
   window.URL.revokeObjectURL(url);
 }
-

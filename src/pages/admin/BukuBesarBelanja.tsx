@@ -22,15 +22,14 @@ import {
 import { formatCurrency } from '../../utils/formatCurrency';
 import { useFeedback } from '../../context/FeedbackContext';
 import {
-  getShoppingSavingsSummary,
-  getMemberShoppingLedger,
+  getShoppingSavingsLedgerBundle,
   getSaleDetailByInvoice,
   exportShoppingLedgerToExcel,
   ShoppingSavingsSummary,
   ShoppingLedgerItem,
   SaleDetail
 } from '../../services/shoppingSavingsLedgerService';
-import { apiFetch } from '../../lib/apiClient';
+import { getSyncedMembers } from '../../services/memberService';
 
 interface MemberOption {
   id: string;
@@ -102,19 +101,17 @@ export default function BukuBesarBelanja() {
     fetchMembers();
   }, []);
 
-  // Fetch ledger data whenever filters change
+  // Fetch ledger data whenever server-scoped filters change (transactionType & searchQuery berjalan 100% di memori)
   useEffect(() => {
-    loadLedgerData();
-  }, [selectedMemberId, startDate, endDate, transactionType]);
+    loadLedgerData(false);
+  }, [selectedMemberId, startDate, endDate]);
 
   const fetchMembers = async () => {
     try {
-      const response = await apiFetch<{
-        members?: Array<{ id: string; nama?: string | null; nrp?: string | null }>;
-      }>('/api/members');
+      const syncedMembers = await getSyncedMembers();
 
       setMembers(
-        (response?.members || []).map(m => ({
+        (syncedMembers || []).map(m => ({
           id: m.id,
           nama: m.nama || 'Tanpa Nama',
           nrp: m.nrp || '-'
@@ -125,25 +122,21 @@ export default function BukuBesarBelanja() {
     }
   };
 
-  const loadLedgerData = async () => {
+  const loadLedgerData = async (forceRefresh = false) => {
     setIsLoading(true);
     try {
-      // 1. Fetch Global Summary
-      const summaryData = await getShoppingSavingsSummary();
-      setSummary(summaryData);
+      const bundle = await getShoppingSavingsLedgerBundle(
+        {
+          memberId: selectedMemberId !== 'all' ? selectedMemberId : undefined,
+          startDate: startDate ? startDate : undefined,
+          endDate: endDate ? endDate : undefined
+        },
+        { forceRefresh }
+      );
 
-      // 2. Fetch Filtered Ledger
-      const filterPayload = {
-        memberId: selectedMemberId !== 'all' ? selectedMemberId : undefined,
-        startDate: startDate ? startDate : undefined,
-        endDate: endDate ? endDate : undefined,
-        transactionType: transactionType,
-        searchQuery: searchQuery
-      };
-
-      const result = await getMemberShoppingLedger(filterPayload);
-      setLedgerItems(result.items);
-      setOpeningBalance(result.openingBalance);
+      setSummary(bundle.summary);
+      setLedgerItems(bundle.items);
+      setOpeningBalance(bundle.openingBalance);
       setCurrentPage(1);
     } catch (err: any) {
       console.error('Gagal memuat buku besar belanja:', err);
@@ -153,11 +146,14 @@ export default function BukuBesarBelanja() {
     }
   };
 
-  // Client-side text search filtering
+  // Client-side transactionType & text search filtering (0 D1 reads)
   const filteredItems = useMemo(() => {
-    if (!searchQuery.trim()) return ledgerItems;
     const q = searchQuery.toLowerCase().trim();
     return ledgerItems.filter(item => {
+      if (transactionType !== 'all' && item.transaction_type !== transactionType) {
+        return false;
+      }
+      if (!q) return true;
       return (
         item.member_name.toLowerCase().includes(q) ||
         item.member_nrp.toLowerCase().includes(q) ||
@@ -166,12 +162,12 @@ export default function BukuBesarBelanja() {
         (item.cashier_name && item.cashier_name.toLowerCase().includes(q))
       );
     });
-  }, [ledgerItems, searchQuery]);
+  }, [ledgerItems, transactionType, searchQuery]);
 
-  // Reset to page 1 when searchQuery changes
+  // Reset to page 1 when local filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery]);
+  }, [searchQuery, transactionType]);
 
   // Pagination calculation
   const totalItems = filteredItems.length;
@@ -317,10 +313,10 @@ export default function BukuBesarBelanja() {
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
-              onClick={loadLedgerData}
+              onClick={() => loadLedgerData(true)}
               disabled={isLoading}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 transition-colors disabled:opacity-60"
-              title="Muat ulang data"
+              title="Muat ulang data langsung dari server"
             >
               <RotateCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
               <span>Segarkan</span>
