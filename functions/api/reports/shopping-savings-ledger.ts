@@ -6,30 +6,30 @@ interface DepositTypeMiniRow {
   id: string;
   code: string;
   name: string;
+  usage_mode?: string | null;
 }
 
-interface ShoppingTxRow {
+interface MemberDepositBelanjaRow {
   id: string;
-  member_deposit_id: string;
   member_id: string;
   deposit_type_id: string;
-  amount: number;
-  transaction_type: string;
-  for_month: number | null;
-  for_year: number | null;
-  period_month: number | null;
-  period_year: number | null;
-  transaction_date: string | null;
-  payment_method: string | null;
-  reference_no: string | null;
-  reference_id: string | null;
-  description: string | null;
-  notes: string | null;
-  created_by: string | null;
-  created_at: string;
+  deposit_type_code: string | null;
+  balance: number;
+  total_in_all_time: number;
+  total_out_all_time: number;
+  monthly_summary_json: string | null;
+  yearly_summary_json: string | null;
+  created_at: string | null;
+  updated_at: string | null;
   member_nama: string | null;
   member_nrp: string | null;
-  cashier_name: string | null;
+}
+
+interface GlobalBelanjaSummaryRow {
+  total_in: number;
+  total_out: number;
+  total_balance: number;
+  active_members: number;
 }
 
 interface PosSaleRow {
@@ -75,8 +75,52 @@ interface SaleItemRow {
   subtotal: number;
 }
 
+interface SummaryBucket {
+  in: number;
+  out: number;
+  end_bal: number;
+  refs?: string[];
+}
+
 const BELANJA_TYPE_WHERE_SQL =
-  "(UPPER(code) IN ('BELANJA', 'SB') OR LOWER(name) LIKE '%belanja%')";
+  "(usage_mode = 'KHUSUS_BELANJA_POS' OR code IN ('BELANJA', 'SB'))";
+
+function parseSummaryJsonMap(raw: string | null | undefined): Record<string, SummaryBucket> {
+  if (!raw) return {};
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, SummaryBucket> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanKey = key.trim();
+      if (!cleanKey || !val || typeof val !== 'object' || Array.isArray(val)) {
+        continue;
+      }
+      const rec = val as Record<string, unknown>;
+      const amountIn = Math.max(0, Math.trunc(Number(rec.in ?? 0)) || 0);
+      const amountOut = Math.max(0, Math.trunc(Number(rec.out ?? 0)) || 0);
+      const endBal = Math.trunc(Number(rec.end_bal ?? 0)) || 0;
+      const refs = Array.isArray(rec.refs)
+        ? rec.refs
+            .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+            .map((r) => r.trim())
+        : undefined;
+      result[cleanKey] = {
+        in: amountIn,
+        out: amountOut,
+        end_bal: endBal,
+        ...(refs && refs.length > 0 ? { refs } : {}),
+      };
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
 
 function toJakartaYmd(raw: string): string {
   const trimmed = raw.trim();
@@ -110,9 +154,7 @@ function toJakartaYmd(raw: string): string {
 
 function resolveDisplayTxDate(
   txDate: string | null | undefined,
-  createdAt: string | null | undefined,
-  forYear: number | null | undefined,
-  forMonth: number | null | undefined
+  createdAt: string | null | undefined
 ): string {
   const cleanTxDate = (txDate || '').trim();
   const cleanCreatedAt = (createdAt || '').trim();
@@ -129,9 +171,6 @@ function resolveDisplayTxDate(
   if (cleanCreatedAt) {
     return cleanCreatedAt;
   }
-  if (forYear && forMonth) {
-    return `${forYear}-${String(forMonth).padStart(2, '0')}-01T00:00:00.000Z`;
-  }
   return new Date().toISOString();
 }
 
@@ -144,9 +183,10 @@ function resolveOrderEpochMs(displayDate: string, createdAt?: string | null): nu
 
 /**
  * GET /api/reports/shopping-savings-ledger
+ * Sumber data: Mesin 2 (`member_deposits`) + nota POS (`sales` berindeks).
  * Mendukung mode:
  *   - 'ledger' (default): daftar mutasi simpanan belanja dengan running_balance, member_running_balance, summary, depositTypeIds
- *   - 'sale_detail': detail struk POS berdasarkan sale_id atau sale_number
+ *   - 'sale_detail': detail struk POS berdasarkan sale_number (SARGable) atau sale_id
  *   - 'types': daftar ID jenis simpanan Belanja
  */
 export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
@@ -165,11 +205,11 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       return jsonResponse({ error: 'Parameter sale_id atau sale_number wajib diisi.' }, 400);
     }
 
-    const candidateNumber = rawSaleNumber || rawSaleId;
+    const candidateNumber = (rawSaleNumber || rawSaleId).trim();
+    const normalizedSaleNumber = candidateNumber.toUpperCase();
     const cleanId = (rawSaleId || rawSaleNumber).replace(/^sale-/, '');
 
-    let sale = await env.DB.prepare(
-      `SELECT
+    const saleByNumberSql = `SELECT
          s.id, s.sale_number, s.member_id, s.cashier_id,
          s.subtotal, s.discount, s.total_amount,
          s.paid_cash, s.paid_deposit, s.paid_credit,
@@ -179,11 +219,18 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
        FROM sales s
        LEFT JOIN anggota a ON a.id = s.member_id
        LEFT JOIN users u ON u.id = s.cashier_id
-       WHERE UPPER(TRIM(s.sale_number)) = UPPER(TRIM(?))
-       LIMIT 1`
-    )
-      .bind(candidateNumber)
+       WHERE s.sale_number = ?
+       LIMIT 1`;
+
+    let sale = await env.DB.prepare(saleByNumberSql)
+      .bind(normalizedSaleNumber)
       .first<SaleHeaderRow>();
+
+    if (!sale && candidateNumber !== normalizedSaleNumber) {
+      sale = await env.DB.prepare(saleByNumberSql)
+        .bind(candidateNumber)
+        .first<SaleHeaderRow>();
+    }
 
     if (!sale && cleanId) {
       sale = await env.DB.prepare(
@@ -262,7 +309,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const typesRes = await env.DB.prepare(
-    `SELECT id, code, name
+    `SELECT id, code, name, usage_mode
      FROM deposit_types
      WHERE ${BELANJA_TYPE_WHERE_SQL}
      ORDER BY name ASC`
@@ -297,111 +344,112 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const transactionTypeFilter = (url.searchParams.get('transaction_type') || 'all').trim().toLowerCase();
   const searchQuery = (url.searchParams.get('search') || '').trim().toLowerCase();
 
-  const [txRes, salesRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT
-         dt_tx.id,
-         dt_tx.member_deposit_id,
-         md.member_id,
-         md.deposit_type_id,
-         dt_tx.amount,
-         dt_tx.transaction_type,
-         dt_tx.for_month,
-         dt_tx.for_year,
-         dt_tx.period_month,
-         dt_tx.period_year,
-         dt_tx.transaction_date,
-         dt_tx.payment_method,
-         dt_tx.reference_no,
-         dt_tx.reference_id,
-         dt_tx.description,
-         dt_tx.notes,
-         dt_tx.created_by,
-         dt_tx.created_at,
-         a.nama AS member_nama,
-         a.nrp AS member_nrp,
-         u.full_name AS cashier_name
-       FROM deposit_transactions dt_tx
-       JOIN member_deposits md ON md.id = dt_tx.member_deposit_id
-       JOIN deposit_types dty ON dty.id = md.deposit_type_id
-       LEFT JOIN anggota a ON a.id = md.member_id
-       LEFT JOIN users u ON u.id = dt_tx.created_by
-       WHERE (UPPER(dty.code) IN ('BELANJA', 'SB') OR LOWER(dty.name) LIKE '%belanja%')
-       ORDER BY dt_tx.created_at ASC`
-    ).all<ShoppingTxRow>(),
-    env.DB.prepare(
-      `SELECT
-         s.id,
-         s.sale_number,
-         s.member_id,
-         s.cashier_id,
-         s.paid_deposit,
-         s.total_amount,
-         s.payment_scheme,
-         s.sale_status,
-         s.transaction_date,
-         s.created_at,
-         a.nama AS member_nama,
-         a.nrp AS member_nrp,
-         u.full_name AS cashier_name
-       FROM sales s
-       LEFT JOIN anggota a ON a.id = s.member_id
-       LEFT JOIN users u ON u.id = s.cashier_id
-       WHERE s.paid_deposit > 0
-         AND LOWER(COALESCE(s.sale_status, 'completed')) IN ('completed', 'success')
-       ORDER BY s.created_at ASC`
-    ).all<PosSaleRow>(),
+  const typePlaceholders = depositTypeIds.map(() => '?').join(', ');
+
+  // 1. Query Mesin 2 (member_deposits) — memakai idx_member_deposits_type_id / idx_member_deposits_member_type_code
+  const mdWhereParts: string[] = [];
+  const mdBindings: unknown[] = [];
+  if (filterMemberId) {
+    mdWhereParts.push('md.member_id = ?');
+    mdBindings.push(filterMemberId);
+  }
+  mdWhereParts.push(`md.deposit_type_id IN (${typePlaceholders})`);
+  mdBindings.push(...depositTypeIds);
+
+  const mdQueryPromise = env.DB.prepare(
+    `SELECT
+       md.id,
+       md.member_id,
+       md.deposit_type_id,
+       md.deposit_type_code,
+       md.balance,
+       md.total_in_all_time,
+       md.total_out_all_time,
+       md.monthly_summary_json,
+       md.yearly_summary_json,
+       md.created_at,
+       md.updated_at,
+       a.nama AS member_nama,
+       a.nrp AS member_nrp
+     FROM member_deposits md
+     LEFT JOIN anggota a ON a.id = md.member_id
+     WHERE ${mdWhereParts.join(' AND ')}`
+  )
+    .bind(...mdBindings)
+    .all<MemberDepositBelanjaRow>();
+
+  // Global summary ringan saat filterMemberId aktif (memakai idx_member_deposits_type_id)
+  const globalSummaryPromise = filterMemberId
+    ? env.DB.prepare(
+        `SELECT
+           COALESCE(SUM(total_in_all_time), 0) AS total_in,
+           COALESCE(SUM(total_out_all_time), 0) AS total_out,
+           COALESCE(SUM(balance), 0) AS total_balance,
+           COUNT(DISTINCT member_id) AS active_members
+         FROM member_deposits
+         WHERE deposit_type_id IN (${typePlaceholders})`
+      )
+        .bind(...depositTypeIds)
+        .first<GlobalBelanjaSummaryRow>()
+    : Promise.resolve(null);
+
+  // 2. Query SARGable `sales` dengan pushdown member_id / rentang transaction_date
+  //    - Dengan member_id -> SEARCH s USING INDEX idx_sales_member_id
+  //    - Tanpa member_id -> SEARCH s USING INDEX idx_sales_status_tx_date
+  const salesWhereParts: string[] = ["s.sale_status = 'completed'", 's.paid_deposit > 0'];
+  const salesBindings: unknown[] = [];
+
+  if (filterMemberId) {
+    salesWhereParts.unshift('s.member_id = ?');
+    salesBindings.push(filterMemberId);
+  }
+  if (startDate) {
+    const startBound = startDate.includes('T') ? startDate : startDate.slice(0, 10);
+    salesWhereParts.push('s.transaction_date >= ?');
+    salesBindings.push(startBound);
+  }
+  if (endDate) {
+    const endBound = endDate.includes('T') ? endDate : `${endDate.slice(0, 10)}T23:59:59.999Z`;
+    salesWhereParts.push('s.transaction_date <= ?');
+    salesBindings.push(endBound);
+  }
+
+  const salesOrderSql = filterMemberId ? '' : 'ORDER BY s.transaction_date ASC';
+
+  const salesQueryPromise = env.DB.prepare(
+    `SELECT
+       s.id,
+       s.sale_number,
+       s.member_id,
+       s.cashier_id,
+       s.paid_deposit,
+       s.total_amount,
+       s.payment_scheme,
+       s.sale_status,
+       s.transaction_date,
+       s.created_at,
+       a.nama AS member_nama,
+       a.nrp AS member_nrp,
+       u.full_name AS cashier_name
+     FROM sales s
+     LEFT JOIN anggota a ON a.id = s.member_id
+     LEFT JOIN users u ON u.id = s.cashier_id
+     WHERE ${salesWhereParts.join(' AND ')}
+     ${salesOrderSql}`
+  )
+    .bind(...salesBindings)
+    .all<PosSaleRow>();
+
+  const [mdRes, globalSummaryRow, salesRes] = await Promise.all([
+    mdQueryPromise,
+    globalSummaryPromise,
+    salesQueryPromise,
   ]);
 
-  const allTransactions = txRes.results ?? [];
-  const allPosSales = salesRes.results ?? [];
+  const memberDeposits = mdRes.results ?? [];
+  const scopedSales = salesRes.results ?? [];
 
-  // 1. Global summary across all members
-  let totalDeposit = 0;
-  let totalWithdrawal = 0;
-  const globalActiveMembers = new Set<string>();
-
-  for (const tx of allTransactions) {
-    const amt = Number(tx.amount ?? 0);
-    const txType = (tx.transaction_type || '').toLowerCase();
-    if (txType === 'deposit') {
-      totalDeposit += amt;
-    } else if (txType === 'withdrawal' || txType === 'termination') {
-      totalWithdrawal += amt;
-    }
-    if (tx.member_id) {
-      globalActiveMembers.add(tx.member_id);
-    }
-  }
-
-  let salesDepositTotal = 0;
-  for (const sale of allPosSales) {
-    salesDepositTotal += Number(sale.paid_deposit ?? 0);
-    if (sale.member_id) {
-      globalActiveMembers.add(sale.member_id);
-    }
-  }
-  if (salesDepositTotal > totalWithdrawal) {
-    totalWithdrawal = salesDepositTotal;
-  }
-
-  const summary = {
-    totalDeposit,
-    totalWithdrawal,
-    currentBalance: totalDeposit - totalWithdrawal,
-    activeMemberCount: globalActiveMembers.size,
-    totalTransactions: allTransactions.length,
-  };
-
-  // 2. Build ledger items (filtered by member_id if supplied, matching historical service behavior)
-  const scopedTransactions = filterMemberId
-    ? allTransactions.filter((tx) => tx.member_id === filterMemberId)
-    : allTransactions;
-  const scopedSales = filterMemberId
-    ? allPosSales.filter((s) => s.member_id === filterMemberId)
-    : allPosSales;
-
-  const matchedInvoiceSet = new Set<string>();
+  // Bangun mutasi setoran masuk dari Mesin 2 (`member_deposits`) + pemakaian POS (`sales`)
   const rawItems: Array<{
     id: string;
     member_deposit_id: string;
@@ -421,78 +469,125 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     is_pos_sale: boolean;
   }> = [];
 
-  for (const tx of scopedTransactions) {
-    const isDeposit = (tx.transaction_type || '').toLowerCase() === 'deposit';
-    const amt = Number(tx.amount ?? 0);
-    const refNo = tx.reference_no || '';
-    const desc = tx.description || '';
-    const notes = tx.notes || '';
-    const payMethod =
-      tx.payment_method || (isDeposit ? 'Manual / Potong Gaji' : 'potong_simpanan_belanja');
+  let computedGlobalIn = 0;
+  let computedGlobalOut = 0;
+  let computedGlobalBalance = 0;
+  const globalActiveMembers = new Set<string>();
 
-    let isPosSale =
-      refNo.toUpperCase().startsWith('INV-') ||
-      refNo.toUpperCase().startsWith('POS-') ||
-      /^POS\d{4}-\d{4,}/i.test(refNo) ||
-      payMethod === 'potong_simpanan_belanja' ||
-      desc.toLowerCase().includes('kasir pos') ||
-      desc.toLowerCase().includes('belanja toko') ||
-      desc.toLowerCase().includes('nota #');
+  for (const md of memberDeposits) {
+    const totalIn = Math.max(0, Number(md.total_in_all_time ?? 0));
+    const totalOut = Math.max(0, Number(md.total_out_all_time ?? 0));
+    const balance = Number(md.balance ?? 0);
 
-    const matchingSale = scopedSales.find(
-      (s) =>
-        (s.sale_number && refNo && s.sale_number.toUpperCase() === refNo.toUpperCase()) ||
-        (s.sale_number && desc.includes(s.sale_number)) ||
-        (s.id && notes.includes(s.id))
-    );
-
-    let effectiveRefNo = refNo;
-    let effectiveCashierId = tx.created_by ?? undefined;
-    let effectiveCashierName = tx.cashier_name || '';
-
-    if (matchingSale) {
-      isPosSale = true;
-      effectiveRefNo = matchingSale.sale_number || effectiveRefNo;
-      effectiveCashierId = matchingSale.cashier_id ?? effectiveCashierId;
-      effectiveCashierName = matchingSale.cashier_name || effectiveCashierName;
-      matchedInvoiceSet.add(matchingSale.sale_number || matchingSale.id);
-    } else if (refNo) {
-      matchedInvoiceSet.add(refNo);
+    computedGlobalIn += totalIn;
+    computedGlobalOut += totalOut;
+    computedGlobalBalance += balance;
+    if (md.member_id) {
+      globalActiveMembers.add(md.member_id);
     }
 
-    const displayDate = resolveDisplayTxDate(
-      tx.transaction_date,
-      tx.created_at,
-      tx.for_year ?? tx.period_year,
-      tx.for_month ?? tx.period_month
-    );
+    const memberName = md.member_nama || 'Anggota Tanpa Nama';
+    const memberNrp = md.member_nrp || '-';
+    const monthlyMap = parseSummaryJsonMap(md.monthly_summary_json);
+    const yearlyMap = parseSummaryJsonMap(md.yearly_summary_json);
 
-    rawItems.push({
-      id: tx.id,
-      member_deposit_id: tx.member_deposit_id,
-      member_id: tx.member_id || '',
-      member_name: tx.member_nama || 'Anggota Tanpa Nama',
-      member_nrp: tx.member_nrp || '-',
-      transaction_date: displayDate,
-      transaction_type: isDeposit ? 'deposit' : 'withdrawal',
-      amount: amt,
-      reference_no: effectiveRefNo || (isDeposit ? 'SETORAN' : 'BELANJA'),
-      description: desc || (isDeposit ? 'Setoran Simpanan Belanja' : 'Belanja Toko di Kasir POS'),
-      notes,
-      payment_method: payMethod,
-      cashier_id: effectiveCashierId,
-      cashier_name: effectiveCashierName || 'Kasir Toko / Petugas',
-      created_at: tx.created_at || displayDate,
-      is_pos_sale: isPosSale,
-    });
+    const coveredYears = new Set<string>();
+    let accountedIn = 0;
+
+    const sortedMonths = Object.keys(monthlyMap).sort();
+    for (const periodKey of sortedMonths) {
+      const bucket = monthlyMap[periodKey];
+      if (!bucket) continue;
+      if (/^\d{4}-\d{2}$/.test(periodKey)) {
+        coveredYears.add(periodKey.slice(0, 4));
+      }
+      if (bucket.in > 0) {
+        accountedIn += bucket.in;
+        const txDate = /^\d{4}-\d{2}$/.test(periodKey)
+          ? `${periodKey}-01T00:00:00.000Z`
+          : resolveDisplayTxDate(md.created_at, md.updated_at);
+        const refNo = bucket.refs?.[0] || `SETORAN-${periodKey}`;
+        rawItems.push({
+          id: `md-in-${md.id}-${periodKey}`,
+          member_deposit_id: md.id,
+          member_id: md.member_id,
+          member_name: memberName,
+          member_nrp: memberNrp,
+          transaction_date: txDate,
+          transaction_type: 'deposit',
+          amount: bucket.in,
+          reference_no: refNo,
+          description: `Setoran Simpanan Belanja (${periodKey})`,
+          notes: `Ringkasan Mesin 2 periode ${periodKey}`,
+          payment_method: 'Manual / Potong Gaji',
+          cashier_name: 'Sistem / Admin',
+          created_at: txDate,
+          is_pos_sale: false,
+        });
+      }
+    }
+
+    const sortedYears = Object.keys(yearlyMap).sort();
+    for (const yearKey of sortedYears) {
+      if (coveredYears.has(yearKey)) continue;
+      const bucket = yearlyMap[yearKey];
+      if (!bucket || bucket.in <= 0) continue;
+      accountedIn += bucket.in;
+      const txDate = /^\d{4}$/.test(yearKey)
+        ? `${yearKey}-01-01T00:00:00.000Z`
+        : resolveDisplayTxDate(md.created_at, md.updated_at);
+      rawItems.push({
+        id: `md-yr-${md.id}-${yearKey}`,
+        member_deposit_id: md.id,
+        member_id: md.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        transaction_date: txDate,
+        transaction_type: 'deposit',
+        amount: bucket.in,
+        reference_no: `SETORAN-${yearKey}`,
+        description: `Setoran Simpanan Belanja Tahun ${yearKey}`,
+        notes: `Ringkasan tahunan Mesin 2 (${yearKey})`,
+        payment_method: 'Manual / Potong Gaji',
+        cashier_name: 'Sistem / Admin',
+        created_at: txDate,
+        is_pos_sale: false,
+      });
+    }
+
+    // Saldo pembuka / migrasi bila ada selisih total_in_all_time di luar ringkasan JSON
+    const remainingOpeningIn = totalIn - accountedIn;
+    if (remainingOpeningIn > 0) {
+      const openingDate = resolveDisplayTxDate(md.created_at, md.updated_at);
+      rawItems.push({
+        id: `md-open-${md.id}`,
+        member_deposit_id: md.id,
+        member_id: md.member_id,
+        member_name: memberName,
+        member_nrp: memberNrp,
+        transaction_date: openingDate,
+        transaction_type: 'deposit',
+        amount: remainingOpeningIn,
+        reference_no: 'SALDO-AWAL',
+        description: 'Saldo Awal / Akumulasi Setoran Simpanan Belanja',
+        notes: 'Penyesuaian saldo awal Mesin 2',
+        payment_method: 'Saldo Awal',
+        cashier_name: 'Sistem / Admin',
+        created_at: openingDate,
+        is_pos_sale: false,
+      });
+    }
   }
 
+  let salesDepositTotal = 0;
   for (const sale of scopedSales) {
-    const invNo = sale.sale_number || `INV-${sale.id}`;
-    if (matchedInvoiceSet.has(invNo) || matchedInvoiceSet.has(sale.id)) {
-      continue;
+    const paidDeposit = Number(sale.paid_deposit ?? 0);
+    salesDepositTotal += paidDeposit;
+    if (sale.member_id) {
+      globalActiveMembers.add(sale.member_id);
     }
-    const saleDisplayDate = resolveDisplayTxDate(sale.transaction_date, sale.created_at, null, null);
+    const invNo = sale.sale_number || `INV-${sale.id}`;
+    const saleDisplayDate = resolveDisplayTxDate(sale.transaction_date, sale.created_at);
     rawItems.push({
       id: `sale-${sale.id}`,
       member_deposit_id: '',
@@ -501,7 +596,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       member_nrp: sale.member_nrp || '-',
       transaction_date: saleDisplayDate,
       transaction_type: 'withdrawal',
-      amount: Number(sale.paid_deposit ?? 0),
+      amount: paidDeposit,
       reference_no: invNo,
       description: `Belanja Kasir POS (${invNo})`,
       notes: `Transaksi belanja kasir POS nota #${invNo}`,
@@ -511,7 +606,6 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       created_at: sale.created_at || saleDisplayDate,
       is_pos_sale: true,
     });
-    matchedInvoiceSet.add(invNo);
   }
 
   rawItems.sort((a, b) => {
@@ -522,7 +616,32 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     return a.created_at.localeCompare(b.created_at);
   });
 
-  // 3. Running balances computed chronologically across all scoped items
+  const totalDeposit = globalSummaryRow
+    ? Number(globalSummaryRow.total_in ?? 0)
+    : computedGlobalIn;
+  const baseTotalWithdrawal = globalSummaryRow
+    ? Number(globalSummaryRow.total_out ?? 0)
+    : computedGlobalOut;
+  const totalWithdrawal =
+    !filterMemberId && !startDate && !endDate
+      ? Math.max(baseTotalWithdrawal, salesDepositTotal)
+      : baseTotalWithdrawal;
+  const currentBalance = globalSummaryRow
+    ? Number(globalSummaryRow.total_balance ?? 0)
+    : computedGlobalBalance;
+  const activeMemberCount = globalSummaryRow
+    ? Number(globalSummaryRow.active_members ?? 0)
+    : globalActiveMembers.size;
+
+  const summary = {
+    totalDeposit,
+    totalWithdrawal,
+    currentBalance,
+    activeMemberCount,
+    totalTransactions: rawItems.length,
+  };
+
+  // Running balances computed chronologically across all scoped items
   let runningBalance = 0;
   const memberBalanceMap = new Map<string, number>();
   let openingBalance = 0;
@@ -624,9 +743,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
 
 /**
  * POST /api/reports/shopping-savings-ledger
- * Setelah cutover Mesin 2 (`member_deposits`), `deposit_transactions` berstatus arsip read-only.
- * `action === 'sync_orphan_sales'` dipertahankan sebagai no-op aman agar pembukaan Buku Besar
- * Belanja tidak menyisipkan baris baru ke `deposit_transactions` atau menimpa saldo Engine 2.
+ * Setelah cutover Mesin 2 (`member_deposits`), tabel legacy berstatus arsip read-only.
+ * `action === 'sync_orphan_sales'` dipertahankan sebagai safe no-op untuk kompatibilitas mundur.
  */
 export const onRequestPost: AppPagesFunction = async ({ request, data }) => {
   if (!data.user) {
