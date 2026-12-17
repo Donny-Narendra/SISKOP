@@ -96,7 +96,7 @@ export interface ActiveLoanMetricRow extends LoanD1Row {
   member_membership_status: string | null;
 }
 
-type SavingsMetricBucket = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN' | '';
+export type SavingsMetricBucket = 'POKOK' | 'WAJIB' | 'BELANJA' | 'LEBARAN' | '';
 
 interface ActiveMemberDepositMetricRow {
   id: string;
@@ -112,14 +112,7 @@ interface ActiveMemberDepositMetricRow {
   monthly_summary_json: string | null;
 }
 
-interface LegacyDepositTxAggRow {
-  member_deposit_id: string;
-  tx_count: number;
-  net_amount: number;
-  paid_current_wajib: number;
-}
-
-function classifyDepositMetricBucket(
+export function classifyDepositMetricBucket(
   mdCode?: string | null,
   dtCode?: string | null,
   dtName?: string | null
@@ -147,65 +140,17 @@ function classifyDepositMetricBucket(
   return '';
 }
 
-async function fetchLegacyDepositTxAggChunked(
-  db: D1Database,
-  depositIds: string[],
-  currentMonthWib: number,
-  currentYearWib: number
-): Promise<Map<string, { txCount: number; netAmount: number; paidCurrentWajib: number }>> {
-  const result = new Map<
-    string,
-    { txCount: number; netAmount: number; paidCurrentWajib: number }
-  >();
-  const uniqueIds = Array.from(new Set(depositIds.map((id) => id.trim()).filter(Boolean)));
-  if (uniqueIds.length === 0) return result;
-
-  const CHUNK = 40;
-  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
-    const slice = uniqueIds.slice(i, i + CHUNK);
-    const placeholders = slice.map(() => '?').join(', ');
-    const res = await db
-      .prepare(
-        `SELECT
-           member_deposit_id,
-           COUNT(*) AS tx_count,
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN LOWER(COALESCE(transaction_type, 'deposit')) IN ('withdrawal', 'termination')
-                 THEN -COALESCE(amount, 0)
-                 ELSE COALESCE(amount, 0)
-               END
-             ),
-             0
-           ) AS net_amount,
-           MAX(
-             CASE
-               WHEN for_month = ?
-                 AND for_year = ?
-                 AND LOWER(COALESCE(transaction_type, 'deposit')) = 'deposit'
-                 AND amount > 0
-               THEN 1
-               ELSE 0
-             END
-           ) AS paid_current_wajib
-         FROM deposit_transactions
-         WHERE member_deposit_id IN (${placeholders})
-         GROUP BY member_deposit_id`
-      )
-      .bind(currentMonthWib, currentYearWib, ...slice)
-      .all<LegacyDepositTxAggRow>();
-
-    for (const row of res.results ?? []) {
-      result.set(row.member_deposit_id, {
-        txCount: toIntRupiah(row.tx_count, 0),
-        netAmount: toIntRupiah(row.net_amount, 0),
-        paidCurrentWajib: toIntRupiah(row.paid_current_wajib, 0),
-      });
-    }
+export function isWajibPaidInPeriodFromSummary(
+  monthlySummaryJson: string | null | undefined,
+  lastPaidPeriod: string | null | undefined,
+  periodWib: string
+): boolean {
+  const monthlySummary = parseDepositSummaryJson(monthlySummaryJson);
+  const periodBucket = monthlySummary[periodWib];
+  if (Boolean(periodBucket?.paid) || toIntRupiah(periodBucket?.in, 0) > 0) {
+    return true;
   }
-
-  return result;
+  return String(lastPaidPeriod || '').trim() === periodWib;
 }
 
 interface PaidOffLoanMetricRow {
@@ -257,7 +202,6 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
   const todayWib = getTodayWib(now);
   const currentPeriodWib = todayWib.slice(0, 7);
   const currentYearWib = Number(todayWib.slice(0, 4));
-  const currentMonthWib = Number(todayWib.slice(5, 7));
   const nowIso = now.toISOString();
 
   const [
@@ -273,21 +217,18 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM anggota
-         WHERE LOWER(COALESCE(status, '')) = 'aktif'
-           AND UPPER(COALESCE(membership_status, 'ACTIVE')) = 'ACTIVE'`
+         WHERE membership_status = 'ACTIVE'
+           AND status IN ('aktif', 'Aktif', 'AKTIF')`
       )
       .first<{ cnt: number }>(),
     db
       .prepare(
         `SELECT COALESCE(SUM(COALESCE(total_amount, 0)), 0) AS total_today
          FROM sales
-         WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
-           AND (
-             transaction_date = ?
-             OR substr(COALESCE(created_at, ''), 1, 10) = ?
-           )`
+         WHERE sale_status = 'completed'
+           AND transaction_date = ?`
       )
-      .bind(todayWib, todayWib)
+      .bind(todayWib)
       .first<{ total_today: number }>(),
     db
       .prepare(
@@ -306,15 +247,15 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
          FROM loans l
          JOIN anggota a ON a.id = l.member_id
          LEFT JOIN loan_types lt ON lt.id = l.loan_type_id
-         WHERE LOWER(COALESCE(l.status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
-           AND LOWER(COALESCE(a.status, '')) = 'aktif'`
+         WHERE l.status IN ('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED')
+           AND a.status IN ('aktif', 'Aktif', 'AKTIF')`
       )
       .all<ActiveLoanMetricRow>(),
     db
       .prepare(
         `SELECT id, closed_at, payment_history_json, updated_at, disbursed_at, approved_at, created_at
          FROM loans
-         WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid_off', 'paid')`
+         WHERE status IN ('completed', 'COMPLETED', 'paid_off', 'PAID_OFF', 'paid', 'PAID')`
       )
       .all<PaidOffLoanMetricRow>(),
     db
@@ -350,10 +291,10 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
          FROM member_deposits md
          JOIN anggota a ON a.id = md.member_id
          JOIN deposit_types dt ON dt.id = md.deposit_type_id
-         WHERE LOWER(COALESCE(a.status, '')) = 'aktif'
-           AND UPPER(COALESCE(a.membership_status, 'ACTIVE')) = 'ACTIVE'
-           AND UPPER(COALESCE(md.status, 'ACTIVE')) = 'ACTIVE'
-           AND COALESCE(md.is_terminated, 0) = 0`
+         WHERE a.membership_status = 'ACTIVE'
+           AND a.status IN ('aktif', 'Aktif', 'AKTIF')
+           AND md.status IN ('ACTIVE', 'active')
+           AND md.is_terminated = 0`
       )
       .all<ActiveMemberDepositMetricRow>(),
   ]);
@@ -363,13 +304,6 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
   let savingsBelanjaTotal = 0;
   let savingsLebaranTotal = 0;
   const wajibPaidMemberIds = new Set<string>();
-  const legacyFallbackRows: Array<{
-    id: string;
-    member_id: string;
-    bucket: SavingsMetricBucket;
-    balance: number;
-    last_paid_period: string | null;
-  }> = [];
 
   for (const dep of activeMemberDepositsRes.results ?? []) {
     const bucket = classifyDepositMetricBucket(
@@ -377,53 +311,18 @@ export async function recalculateDashboardMetrics(db: D1Database): Promise<Dashb
       dep.dt_code,
       dep.dt_name
     );
-    const monthlySummary = parseDepositSummaryJson(dep.monthly_summary_json);
-    const hasEngine2Summary = Object.keys(monthlySummary).length > 0;
-
-    if (hasEngine2Summary) {
-      const bal = toIntRupiah(dep.balance, 0);
-      if (bucket === 'POKOK') savingsPokokTotal += bal;
-      else if (bucket === 'WAJIB') {
-        savingsWajibTotal += bal;
-        const periodBucket = monthlySummary[currentPeriodWib];
-        if (Boolean(periodBucket?.paid) || toIntRupiah(periodBucket?.in, 0) > 0) {
-          wajibPaidMemberIds.add(dep.member_id);
-        }
-      } else if (bucket === 'BELANJA') savingsBelanjaTotal += bal;
-      else if (bucket === 'LEBARAN') savingsLebaranTotal += bal;
-    } else {
-      legacyFallbackRows.push({
-        id: dep.id,
-        member_id: dep.member_id,
-        bucket,
-        balance: toIntRupiah(dep.balance, 0),
-        last_paid_period: dep.last_paid_period ?? null,
-      });
-    }
-  }
-
-  if (legacyFallbackRows.length > 0) {
-    const legacyAggMap = await fetchLegacyDepositTxAggChunked(
-      db,
-      legacyFallbackRows.map((r) => r.id),
-      currentMonthWib,
-      currentYearWib
-    );
-    for (const leg of legacyFallbackRows) {
-      const agg = legacyAggMap.get(leg.id);
-      const effectiveBalance =
-        agg && agg.txCount > 0 ? agg.netAmount : leg.balance;
-      if (leg.bucket === 'POKOK') savingsPokokTotal += effectiveBalance;
-      else if (leg.bucket === 'WAJIB') {
-        savingsWajibTotal += effectiveBalance;
-        if (
-          (agg && agg.paidCurrentWajib > 0) ||
-          String(leg.last_paid_period || '').trim() === currentPeriodWib
-        ) {
-          wajibPaidMemberIds.add(leg.member_id);
-        }
-      } else if (leg.bucket === 'BELANJA') savingsBelanjaTotal += effectiveBalance;
-      else if (leg.bucket === 'LEBARAN') savingsLebaranTotal += effectiveBalance;
+    const bal = toIntRupiah(dep.balance, 0);
+    if (bucket === 'POKOK') {
+      savingsPokokTotal += bal;
+    } else if (bucket === 'WAJIB') {
+      savingsWajibTotal += bal;
+      if (isWajibPaidInPeriodFromSummary(dep.monthly_summary_json, dep.last_paid_period, currentPeriodWib)) {
+        wajibPaidMemberIds.add(dep.member_id);
+      }
+    } else if (bucket === 'BELANJA') {
+      savingsBelanjaTotal += bal;
+    } else if (bucket === 'LEBARAN') {
+      savingsLebaranTotal += bal;
     }
   }
 
@@ -664,6 +563,365 @@ export function buildParkedNotesDeltaUpdate(
        WHERE id = 'default'`
     )
     .bind(safeParkedDelta, safeCriticalDelta, effectiveNowIso);
+}
+
+export interface SavingsMetricDeltaInput {
+  pokokDelta?: number;
+  wajibDelta?: number;
+  belanjaDelta?: number;
+  lebaranDelta?: number;
+  wajibPaidDelta?: number;
+  wajibUnpaidDelta?: number;
+  periodWib?: string;
+  nowIso?: string;
+}
+
+export function computeSavingsMetricDelta(params: {
+  bucket: SavingsMetricBucket;
+  prevBalance: number;
+  nextBalance: number;
+  prevWajibPaidInPeriod?: boolean;
+  nextWajibPaidInPeriod?: boolean;
+  isMemberActive?: boolean;
+  periodWib?: string;
+  nowIso?: string;
+}): SavingsMetricDeltaInput {
+  const periodWib = params.periodWib || getCurrentPeriodWib();
+  if (params.isMemberActive === false || !params.bucket) {
+    return {
+      pokokDelta: 0,
+      wajibDelta: 0,
+      belanjaDelta: 0,
+      lebaranDelta: 0,
+      wajibPaidDelta: 0,
+      wajibUnpaidDelta: 0,
+      periodWib,
+      nowIso: params.nowIso,
+    };
+  }
+
+  const balanceDelta = toIntRupiah(params.nextBalance, 0) - toIntRupiah(params.prevBalance, 0);
+  const prevPaid = Boolean(params.prevWajibPaidInPeriod) ? 1 : 0;
+  const nextPaid = Boolean(params.nextWajibPaidInPeriod) ? 1 : 0;
+  const wajibPaidDelta = params.bucket === 'WAJIB' ? nextPaid - prevPaid : 0;
+
+  return {
+    pokokDelta: params.bucket === 'POKOK' ? balanceDelta : 0,
+    wajibDelta: params.bucket === 'WAJIB' ? balanceDelta : 0,
+    belanjaDelta: params.bucket === 'BELANJA' ? balanceDelta : 0,
+    lebaranDelta: params.bucket === 'LEBARAN' ? balanceDelta : 0,
+    wajibPaidDelta,
+    wajibUnpaidDelta: -wajibPaidDelta,
+    periodWib,
+    nowIso: params.nowIso,
+  };
+}
+
+export function hasNonZeroSavingsDelta(delta: SavingsMetricDeltaInput): boolean {
+  return (
+    Math.trunc(Number(delta.pokokDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.wajibDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.belanjaDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.lebaranDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.wajibPaidDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.wajibUnpaidDelta) || 0) !== 0
+  );
+}
+
+export function buildSavingsMetricDeltaUpdate(
+  db: D1Database,
+  delta: SavingsMetricDeltaInput
+): D1PreparedStatement {
+  const safePokok = Math.trunc(Number(delta.pokokDelta) || 0);
+  const safeWajib = Math.trunc(Number(delta.wajibDelta) || 0);
+  const safeBelanja = Math.trunc(Number(delta.belanjaDelta) || 0);
+  const safeLebaran = Math.trunc(Number(delta.lebaranDelta) || 0);
+  const safeWajibPaid = Math.trunc(Number(delta.wajibPaidDelta) || 0);
+  const safeWajibUnpaid = Math.trunc(Number(delta.wajibUnpaidDelta) || 0);
+  const effectivePeriodWib = delta.periodWib || getCurrentPeriodWib();
+  const effectiveNowIso = delta.nowIso || new Date().toISOString();
+
+  return db
+    .prepare(
+      `UPDATE dashboard_metrics
+       SET
+         savings_pokok_total = MAX(0, savings_pokok_total + ?),
+         savings_wajib_total = MAX(0, savings_wajib_total + ?),
+         savings_belanja_total = MAX(0, savings_belanja_total + ?),
+         savings_lebaran_total = MAX(0, savings_lebaran_total + ?),
+         wajib_paid_count = CASE
+           WHEN current_period = ? THEN MAX(0, wajib_paid_count + ?)
+           ELSE wajib_paid_count
+         END,
+         wajib_unpaid_count = CASE
+           WHEN current_period = ? THEN MAX(0, wajib_unpaid_count + ?)
+           ELSE wajib_unpaid_count
+         END,
+         updated_at = ?
+       WHERE id = 'default'`
+    )
+    .bind(
+      safePokok,
+      safeWajib,
+      safeBelanja,
+      safeLebaran,
+      effectivePeriodWib,
+      safeWajibPaid,
+      effectivePeriodWib,
+      safeWajibUnpaid,
+      effectiveNowIso
+    );
+}
+
+export interface LoanMetricDeltaInput {
+  activeLoansCountDelta?: number;
+  activeLoansBalanceDelta?: number;
+  paidOffLoansYearCountDelta?: number;
+  installmentPaidDelta?: number;
+  installmentUnpaidDelta?: number;
+  periodWib?: string;
+  yearWib?: number;
+  nowIso?: string;
+}
+
+export interface LoanMetricSnapshotInput extends LoanD1Row {
+  member_status?: string | null;
+  member_membership_status?: string | null;
+  lt_code?: string | null;
+}
+
+const ACTIVE_LOAN_STATUS_SET = new Set(['active', 'approved', 'berjalan', 'disbursed']);
+const PAID_OFF_LOAN_STATUS_SET = new Set(['completed', 'paid_off', 'paid']);
+
+export function computeLoanInstallmentStatusInPeriod(
+  loanRow: LoanMetricSnapshotInput,
+  currentPeriodWib: string
+): 'paid' | 'unpaid' | 'none' {
+  const membershipUpper = String(loanRow.member_membership_status || 'ACTIVE')
+    .trim()
+    .toUpperCase();
+  const loanTypeUpper = String(loanRow.lt_code ?? loanRow.loan_type_code ?? '')
+    .trim()
+    .toUpperCase();
+  if (membershipUpper !== 'ACTIVE' || loanTypeUpper === 'SISA_KLIRING') {
+    return 'none';
+  }
+
+  const principal = toIntRupiah(loanRow.principal_amount || loanRow.amount || 0, 0);
+  if (principal <= 0) {
+    return 'none';
+  }
+
+  const state = hydrateLoanEngineState(loanRow);
+  const virtualSchedule = generateVirtualLoanSchedule(state);
+  const currentDueTerm = virtualSchedule.find((v) => v.due_period === currentPeriodWib);
+  if (!currentDueTerm) {
+    return 'none';
+  }
+
+  const isPaidInCurrentPeriod =
+    currentDueTerm.status === 'PAID' ||
+    (state.payment_history.length === 0 &&
+      state.paid_terms_count > 0 &&
+      currentDueTerm.term_number <= state.paid_terms_count) ||
+    (state.next_unpaid_period !== null &&
+      isValidPeriodKey(state.next_unpaid_period) &&
+      currentDueTerm.due_period < state.next_unpaid_period) ||
+    (state.remaining_principal === 0 && state.paid_principal > 0);
+
+  return isPaidInCurrentPeriod ? 'paid' : 'unpaid';
+}
+
+function evaluateLoanMetricContribution(
+  loanRow: LoanMetricSnapshotInput | null | undefined,
+  options: {
+    todayWib: string;
+    currentPeriodWib: string;
+    currentYearWib: number;
+  }
+): {
+  activeCount: number;
+  activeBalance: number;
+  paidOffYearCount: number;
+  installmentPaid: number;
+  installmentUnpaid: number;
+} {
+  if (!loanRow) {
+    return {
+      activeCount: 0,
+      activeBalance: 0,
+      paidOffYearCount: 0,
+      installmentPaid: 0,
+      installmentUnpaid: 0,
+    };
+  }
+
+  const statusLower = String(loanRow.status || '').trim().toLowerCase();
+  const memberStatusLower = String(loanRow.member_status ?? 'aktif').trim().toLowerCase();
+  const isActiveLoan = ACTIVE_LOAN_STATUS_SET.has(statusLower) && memberStatusLower === 'aktif';
+
+  let activeCount = 0;
+  let activeBalance = 0;
+  let installmentPaid = 0;
+  let installmentUnpaid = 0;
+
+  if (isActiveLoan) {
+    const state = hydrateLoanEngineState(loanRow);
+    activeCount = 1;
+    activeBalance = Math.max(0, toIntRupiah(state.remaining_principal, 0));
+    const instStatus = computeLoanInstallmentStatusInPeriod(loanRow, options.currentPeriodWib);
+    if (instStatus === 'paid') installmentPaid = 1;
+    else if (instStatus === 'unpaid') installmentUnpaid = 1;
+  }
+
+  let paidOffYearCount = 0;
+  if (PAID_OFF_LOAN_STATUS_SET.has(statusLower)) {
+    const paidOffYmd = resolvePaidOffYmdFromLoanRow({
+      id: loanRow.id,
+      closed_at: loanRow.closed_at ?? null,
+      payment_history_json: loanRow.payment_history_json ?? null,
+      updated_at: loanRow.updated_at ?? null,
+      disbursed_at: loanRow.disbursed_at ?? null,
+      approved_at: loanRow.approved_at ?? null,
+      created_at: loanRow.created_at ?? null,
+    });
+    if (paidOffYmd) {
+      const clampedYmd = paidOffYmd > options.todayWib ? options.todayWib : paidOffYmd;
+      if (Number(clampedYmd.slice(0, 4)) === options.currentYearWib) {
+        paidOffYearCount = 1;
+      }
+    }
+  }
+
+  return {
+    activeCount,
+    activeBalance,
+    paidOffYearCount,
+    installmentPaid,
+    installmentUnpaid,
+  };
+}
+
+export function computeLoanMetricDelta(
+  prevLoanRow: LoanMetricSnapshotInput | null | undefined,
+  nextLoanRow: LoanMetricSnapshotInput | null | undefined,
+  options?: {
+    todayWib?: string;
+    currentPeriodWib?: string;
+    currentYearWib?: number;
+    nowIso?: string;
+  }
+): LoanMetricDeltaInput {
+  const todayWib = options?.todayWib || getTodayWib();
+  const currentPeriodWib = options?.currentPeriodWib || todayWib.slice(0, 7);
+  const currentYearWib = options?.currentYearWib ?? Number(todayWib.slice(0, 4));
+
+  const prev = evaluateLoanMetricContribution(prevLoanRow, {
+    todayWib,
+    currentPeriodWib,
+    currentYearWib,
+  });
+  const next = evaluateLoanMetricContribution(nextLoanRow, {
+    todayWib,
+    currentPeriodWib,
+    currentYearWib,
+  });
+
+  return {
+    activeLoansCountDelta: next.activeCount - prev.activeCount,
+    activeLoansBalanceDelta: next.activeBalance - prev.activeBalance,
+    paidOffLoansYearCountDelta: next.paidOffYearCount - prev.paidOffYearCount,
+    installmentPaidDelta: next.installmentPaid - prev.installmentPaid,
+    installmentUnpaidDelta: next.installmentUnpaid - prev.installmentUnpaid,
+    periodWib: currentPeriodWib,
+    yearWib: currentYearWib,
+    nowIso: options?.nowIso,
+  };
+}
+
+export function hasNonZeroLoanDelta(delta: LoanMetricDeltaInput): boolean {
+  return (
+    Math.trunc(Number(delta.activeLoansCountDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.activeLoansBalanceDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.paidOffLoansYearCountDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.installmentPaidDelta) || 0) !== 0 ||
+    Math.trunc(Number(delta.installmentUnpaidDelta) || 0) !== 0
+  );
+}
+
+export function buildLoanMetricDeltaUpdate(
+  db: D1Database,
+  delta: LoanMetricDeltaInput
+): D1PreparedStatement {
+  const safeActiveCount = Math.trunc(Number(delta.activeLoansCountDelta) || 0);
+  const safeActiveBalance = Math.trunc(Number(delta.activeLoansBalanceDelta) || 0);
+  const safePaidOffYear = Math.trunc(Number(delta.paidOffLoansYearCountDelta) || 0);
+  const safeInstallmentPaid = Math.trunc(Number(delta.installmentPaidDelta) || 0);
+  const safeInstallmentUnpaid = Math.trunc(Number(delta.installmentUnpaidDelta) || 0);
+  const effectivePeriodWib = delta.periodWib || getCurrentPeriodWib();
+  const effectiveYearWib = delta.yearWib ?? getCurrentYearWib();
+  const effectiveNowIso = delta.nowIso || new Date().toISOString();
+
+  return db
+    .prepare(
+      `UPDATE dashboard_metrics
+       SET
+         active_loans_count = MAX(0, active_loans_count + ?),
+         active_loans_balance = MAX(0, active_loans_balance + ?),
+         paid_off_loans_year_count = CASE
+           WHEN current_year = ? THEN MAX(0, paid_off_loans_year_count + ?)
+           ELSE paid_off_loans_year_count
+         END,
+         installment_paid_count = CASE
+           WHEN current_period = ? THEN MAX(0, installment_paid_count + ?)
+           ELSE installment_paid_count
+         END,
+         installment_unpaid_count = CASE
+           WHEN current_period = ? THEN MAX(0, installment_unpaid_count + ?)
+           ELSE installment_unpaid_count
+         END,
+         updated_at = ?
+       WHERE id = 'default'`
+    )
+    .bind(
+      safeActiveCount,
+      safeActiveBalance,
+      effectiveYearWib,
+      safePaidOffYear,
+      effectivePeriodWib,
+      safeInstallmentPaid,
+      effectivePeriodWib,
+      safeInstallmentUnpaid,
+      effectiveNowIso
+    );
+}
+
+export interface MemberCountDeltaInput {
+  wajibUnpaidDelta: number;
+  periodWib?: string;
+  nowIso?: string;
+}
+
+export function buildMemberCountDeltaUpdate(
+  db: D1Database,
+  params: MemberCountDeltaInput
+): D1PreparedStatement {
+  const safeWajibUnpaid = Math.trunc(Number(params.wajibUnpaidDelta) || 0);
+  const effectivePeriodWib = params.periodWib || getCurrentPeriodWib();
+  const effectiveNowIso = params.nowIso || new Date().toISOString();
+
+  return db
+    .prepare(
+      `UPDATE dashboard_metrics
+       SET
+         wajib_unpaid_count = CASE
+           WHEN current_period = ? THEN MAX(0, wajib_unpaid_count + ?)
+           ELSE wajib_unpaid_count
+         END,
+         updated_at = ?
+       WHERE id = 'default'`
+    )
+    .bind(effectivePeriodWib, safeWajibUnpaid, effectiveNowIso);
 }
 
 export async function safeRecalculateDashboardMetrics(

@@ -8,10 +8,17 @@ import {
   buildPosSaleMetricUpdate,
   buildCriticalStockDeltaUpdate,
   buildParkedNotesDeltaUpdate,
+  buildSavingsMetricDeltaUpdate,
+  buildLoanMetricDeltaUpdate,
+  buildMemberCountDeltaUpdate,
+  computeSavingsMetricDelta,
+  computeLoanMetricDelta,
+  isWajibPaidInPeriodFromSummary,
   recalculateDashboardMetrics,
   safeRecalculateDashboardMetrics,
   formatDashboardSummaryResponse,
   type DashboardMetricsRow,
+  type LoanMetricSnapshotInput,
 } from '../functions/lib/dashboardMetrics';
 
 interface RecordedQuery {
@@ -203,6 +210,262 @@ describe('functions/lib/dashboardMetrics helpers', () => {
       expect(queries[1].sql).toContain('MAX(0, critical_stock_count + ?)');
       expect(queries[1].bindings).toEqual([-1, -2, '2026-12-11T02:10:00.000Z']);
     });
+
+    it('buildSavingsMetricDeltaUpdate, buildLoanMetricDeltaUpdate, dan buildMemberCountDeltaUpdate menjaga CASE period/year dan MAX(0, ...)', () => {
+      const { db, queries } = createMockDb();
+
+      buildSavingsMetricDeltaUpdate(db, {
+        pokokDelta: 100000,
+        wajibDelta: 50000,
+        belanjaDelta: -25000,
+        lebaranDelta: 75000,
+        wajibPaidDelta: 1,
+        wajibUnpaidDelta: -1,
+        periodWib: '2026-12',
+        nowIso: '2026-12-17T08:00:00.000Z',
+      });
+      expect(queries[0].sql).toContain('savings_pokok_total = MAX(0, savings_pokok_total + ?)');
+      expect(queries[0].sql).toContain('WHEN current_period = ? THEN MAX(0, wajib_paid_count + ?)');
+      expect(queries[0].bindings).toEqual([
+        100000,
+        50000,
+        -25000,
+        75000,
+        '2026-12',
+        1,
+        '2026-12',
+        -1,
+        '2026-12-17T08:00:00.000Z',
+      ]);
+
+      buildLoanMetricDeltaUpdate(db, {
+        activeLoansCountDelta: -1,
+        activeLoansBalanceDelta: -1000000,
+        paidOffLoansYearCountDelta: 1,
+        installmentPaidDelta: 0,
+        installmentUnpaidDelta: -1,
+        periodWib: '2026-12',
+        yearWib: 2026,
+        nowIso: '2026-12-17T08:05:00.000Z',
+      });
+      expect(queries[1].sql).toContain('WHEN current_year = ? THEN MAX(0, paid_off_loans_year_count + ?)');
+      expect(queries[1].sql).toContain('WHEN current_period = ? THEN MAX(0, installment_paid_count + ?)');
+      expect(queries[1].bindings).toEqual([
+        -1,
+        -1000000,
+        2026,
+        1,
+        '2026-12',
+        0,
+        '2026-12',
+        -1,
+        '2026-12-17T08:05:00.000Z',
+      ]);
+
+      buildMemberCountDeltaUpdate(db, {
+        wajibUnpaidDelta: 1,
+        periodWib: '2026-12',
+        nowIso: '2026-12-17T08:10:00.000Z',
+      });
+      expect(queries[2].sql).toContain('WHEN current_period = ? THEN MAX(0, wajib_unpaid_count + ?)');
+      expect(queries[2].bindings).toEqual(['2026-12', 1, '2026-12-17T08:10:00.000Z']);
+    });
+
+    it('paritas inkremental: serangkaian mutasi simpanan, pinjaman, dan anggota menghasilkan metrik identik (selisih Rp 0) dengan recalculateDashboardMetrics', async () => {
+      const now = new Date();
+      const todayWib = getTodayWib(now);
+      const currentPeriodWib = getCurrentPeriodWib(now);
+      const currentYearWib = getCurrentYearWib(now);
+
+      // Initial state: 2 active members, 1 wajib account unpaid, 1 active loan unpaid in currentPeriodWib
+      let activeMembersCount = 2;
+      const deposits = [
+        {
+          id: 'md-w-1',
+          member_id: 'm1',
+          md_deposit_type_code: 'WAJIB',
+          dt_code: 'WAJIB',
+          dt_name: 'Simpanan Wajib',
+          balance: 500000,
+          total_in_all_time: 500000,
+          last_paid_period: '2026-01',
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: '{}',
+        },
+      ];
+      const activeLoans: LoanMetricSnapshotInput[] = [
+        {
+          id: 'loan-1',
+          loan_number: 'LN-001',
+          member_id: 'm1',
+          loan_type_id: 'lt-1',
+          loan_type_code: 'REGULER',
+          lt_code: 'REGULER',
+          principal_amount: 2000000,
+          amount: 2000000,
+          tenor: 2,
+          agreed_tenor_months: 2,
+          monthly_target: 1000000,
+          planned_installment_amount: 1000000,
+          monthly_installment: 1000000,
+          last_installment_amount: 1000000,
+          first_due_period: currentPeriodWib,
+          paid_terms_count: 0,
+          paid_principal: 0,
+          remaining_principal: 2000000,
+          sisa_pinjaman: 2000000,
+          status: 'active',
+          member_status: 'aktif',
+          member_membership_status: 'ACTIVE',
+          payment_history_json: '[]',
+          monthly_summary_json: '{}',
+          yearly_summary_json: '{}',
+          closed_at: null,
+          updated_at: null,
+          disbursed_at: `${currentPeriodWib}-01`,
+          approved_at: `${currentPeriodWib}-01`,
+          created_at: `${currentPeriodWib}-01`,
+        },
+      ];
+      const paidOffLoans: Array<{
+        id: string;
+        closed_at: string | null;
+        payment_history_json: string | null;
+        updated_at: string | null;
+        disbursed_at: string | null;
+        approved_at: string | null;
+        created_at: string | null;
+      }> = [];
+
+      const runRecalc = async () => {
+        const { db } = createMockDb({
+          firstResolver: (sql) => {
+            if (sql.includes('FROM anggota')) return { cnt: activeMembersCount };
+            if (sql.includes('FROM sales')) return { total_today: 0 };
+            if (sql.includes('FROM products')) return { cnt: 0 };
+            if (sql.includes('FROM parked_notes')) return { cnt: 0 };
+            return null;
+          },
+          allResolver: (sql) => {
+            if (sql.includes('FROM member_deposits md')) return deposits;
+            if (sql.includes('FROM loans l')) return activeLoans;
+            if (sql.includes("IN ('completed', 'COMPLETED'")) return paidOffLoans;
+            return [];
+          },
+        });
+        return recalculateDashboardMetrics(db);
+      };
+
+      const inc = await runRecalc();
+
+      // Mutation 1: Member m1 pays Simpanan Wajib +100,000 for currentPeriodWib
+      const prevDep = { ...deposits[0] };
+      deposits[0].balance = 600000;
+      deposits[0].last_paid_period = currentPeriodWib;
+      deposits[0].monthly_summary_json = JSON.stringify({
+        [currentPeriodWib]: { in: 100000, out: 0, end_bal: 600000, paid: true },
+      });
+      const savDelta = computeSavingsMetricDelta({
+        bucket: 'WAJIB',
+        prevBalance: prevDep.balance,
+        nextBalance: deposits[0].balance,
+        prevWajibPaidInPeriod: isWajibPaidInPeriodFromSummary(
+          prevDep.monthly_summary_json,
+          prevDep.last_paid_period,
+          currentPeriodWib
+        ),
+        nextWajibPaidInPeriod: isWajibPaidInPeriodFromSummary(
+          deposits[0].monthly_summary_json,
+          deposits[0].last_paid_period,
+          currentPeriodWib
+        ),
+        isMemberActive: true,
+        periodWib: currentPeriodWib,
+      });
+      inc.savings_wajib_total += savDelta.wajibDelta ?? 0;
+      inc.wajib_paid_count += savDelta.wajibPaidDelta ?? 0;
+      inc.wajib_unpaid_count += savDelta.wajibUnpaidDelta ?? 0;
+
+      // Mutation 2: Member m1 pays installment #1 (1,000,000) -> still active, current period becomes paid
+      const prevLoan1 = { ...activeLoans[0] };
+      const nextLoan1: LoanMetricSnapshotInput = {
+        ...activeLoans[0],
+        paid_terms_count: 1,
+        paid_principal: 1000000,
+        remaining_principal: 1000000,
+        sisa_pinjaman: 1000000,
+        payment_history_json: JSON.stringify([
+          {
+            ref: 'PAY-1',
+            date: todayWib,
+            period: currentPeriodWib,
+            kind: 'REGULAR',
+            from_term: 1,
+            to_term: 1,
+            amount: 1000000,
+          },
+        ]),
+      };
+      activeLoans[0] = nextLoan1;
+      const loanDelta1 = computeLoanMetricDelta(prevLoan1, nextLoan1, {
+        todayWib,
+        currentPeriodWib,
+        currentYearWib,
+      });
+      inc.active_loans_count += loanDelta1.activeLoansCountDelta ?? 0;
+      inc.active_loans_balance += loanDelta1.activeLoansBalanceDelta ?? 0;
+      inc.paid_off_loans_year_count += loanDelta1.paidOffLoansYearCountDelta ?? 0;
+      inc.installment_paid_count += loanDelta1.installmentPaidDelta ?? 0;
+      inc.installment_unpaid_count += loanDelta1.installmentUnpaidDelta ?? 0;
+
+      // Mutation 3: Member m1 pays off remaining 1,000,000 -> status becomes 'paid'
+      const prevLoan2 = { ...activeLoans[0] };
+      const paidLoan: LoanMetricSnapshotInput = {
+        ...prevLoan2,
+        status: 'paid',
+        paid_terms_count: 2,
+        paid_principal: 2000000,
+        remaining_principal: 0,
+        sisa_pinjaman: 0,
+        closed_at: todayWib,
+      };
+      activeLoans.length = 0;
+      paidOffLoans.push({
+        id: paidLoan.id,
+        closed_at: paidLoan.closed_at ?? null,
+        payment_history_json: paidLoan.payment_history_json ?? null,
+        updated_at: null,
+        disbursed_at: null,
+        approved_at: null,
+        created_at: null,
+      });
+      const loanDelta2 = computeLoanMetricDelta(prevLoan2, paidLoan, {
+        todayWib,
+        currentPeriodWib,
+        currentYearWib,
+      });
+      inc.active_loans_count += loanDelta2.activeLoansCountDelta ?? 0;
+      inc.active_loans_balance += loanDelta2.activeLoansBalanceDelta ?? 0;
+      inc.paid_off_loans_year_count += loanDelta2.paidOffLoansYearCountDelta ?? 0;
+      inc.installment_paid_count += loanDelta2.installmentPaidDelta ?? 0;
+      inc.installment_unpaid_count += loanDelta2.installmentUnpaidDelta ?? 0;
+
+      // Mutation 4: Add 1 new active member
+      activeMembersCount += 1;
+      inc.wajib_unpaid_count += 1;
+
+      const recalced = await runRecalc();
+
+      expect(inc.savings_wajib_total).toBe(recalced.savings_wajib_total);
+      expect(inc.wajib_paid_count).toBe(recalced.wajib_paid_count);
+      expect(inc.wajib_unpaid_count).toBe(recalced.wajib_unpaid_count);
+      expect(inc.active_loans_count).toBe(recalced.active_loans_count);
+      expect(inc.active_loans_balance).toBe(recalced.active_loans_balance);
+      expect(inc.paid_off_loans_year_count).toBe(recalced.paid_off_loans_year_count);
+      expect(inc.installment_paid_count).toBe(recalced.installment_paid_count);
+      expect(inc.installment_unpaid_count).toBe(recalced.installment_unpaid_count);
+    });
   });
 
   describe('recalculateDashboardMetrics & safeRecalculateDashboardMetrics', () => {
@@ -385,7 +648,7 @@ describe('functions/lib/dashboardMetrics helpers', () => {
           if (sql.includes('FROM loans l')) {
             return [...paidActiveLoans, ...unpaidActiveLoans];
           }
-          if (sql.includes("IN ('completed', 'paid_off', 'paid')")) {
+          if (sql.includes("IN ('completed', 'COMPLETED'")) {
             return paidOffYearLoans;
           }
           return [];
@@ -411,10 +674,16 @@ describe('functions/lib/dashboardMetrics helpers', () => {
       expect(result.savings_lebaran_total).toBe(25000000);
 
       const paidOffQuery = queries.find((q) =>
-        q.sql.includes("IN ('completed', 'paid_off', 'paid')")
+        q.sql.includes("IN ('completed', 'COMPLETED'")
       );
-      expect(paidOffQuery?.sql).toContain("IN ('completed', 'paid_off', 'paid')");
+      expect(paidOffQuery?.sql).toContain("IN ('completed', 'COMPLETED', 'paid_off', 'PAID_OFF', 'paid', 'PAID')");
+      const salesQuery = queries.find((q) => q.sql.includes('FROM sales'));
+      expect(salesQuery?.sql).toContain("WHERE sale_status = 'completed'");
+      expect(salesQuery?.sql).toContain('AND transaction_date = ?');
+      expect(salesQuery?.sql).not.toContain('LOWER(');
+      expect(salesQuery?.bindings).toHaveLength(1);
       expect(queries.some((q) => q.sql.includes('loan_schedules'))).toBe(false);
+      expect(queries.some((q) => q.sql.includes('deposit_transactions'))).toBe(false);
 
       expect(runCalls).toHaveLength(1);
       expect(runCalls[0].sql).toContain('ON CONFLICT(id) DO UPDATE SET');
