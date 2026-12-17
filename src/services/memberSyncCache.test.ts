@@ -242,20 +242,26 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
       expect(meta[0]).toMatchObject({ version: 1, source: 'network' });
     }
 
-    it('invalidates anggota cache after createMember, addAnggota, updateAnggota, updateMemberSuspensionStatus, and deleteAnggota', async () => {
+    it('patches anggota cache in-place after createMember, updateAnggota, and deleteAnggota (0 full reload) and invalidates on fallback', async () => {
       const base: Anggota[] = [{ id: 'm-1', nrp: '101', nama: 'Awal' }];
       const updatedList: Anggota[] = [{ id: 'm-1', nrp: '101', nama: 'Baru' }];
 
-      // createMember
+      // createMember -> patches in-place (0 extra GET /api/members)
       await primeAnggotaCache(base);
       mockedApiFetch.mockResolvedValueOnce({
         success: true,
         member: { id: 'm-2', nrp: '102', nama: 'Created' },
+        sync_version: 2,
       });
       await createMember({ nrp: '102', nama: 'Created' });
-      await assertAnggotaCacheInvalidated(updatedList);
+      const metaAfterCreate: SyncMetadata[] = [];
+      const afterCreate = await fetchAllAnggotaPaged({
+        onSyncMeta: (m) => metaAfterCreate.push(m),
+      });
+      expect(afterCreate.map((m) => m.id)).toEqual(['m-1', 'm-2']);
+      expect(metaAfterCreate[0]).toMatchObject({ version: 2, source: 'cache' });
 
-      // addAnggota
+      // addAnggota -> still invalidates
       mockedApiFetch.mockReset();
       await primeAnggotaCache(base);
       mockedApiFetch.mockResolvedValueOnce({
@@ -265,17 +271,23 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
       await addAnggota({ nrp: '103', nama: 'Added' });
       await assertAnggotaCacheInvalidated(updatedList);
 
-      // updateAnggota
+      // updateAnggota -> patches in-place (0 extra GET /api/members)
       mockedApiFetch.mockReset();
       await primeAnggotaCache(base);
       mockedApiFetch.mockResolvedValueOnce({
         success: true,
         member: { id: 'm-1', nrp: '101', nama: 'Updated' },
+        sync_version: 3,
       });
       await updateAnggota('m-1', { nama: 'Updated' });
-      await assertAnggotaCacheInvalidated(updatedList);
+      const metaAfterUpdate: SyncMetadata[] = [];
+      const afterUpdate = await fetchAllAnggotaPaged({
+        onSyncMeta: (m) => metaAfterUpdate.push(m),
+      });
+      expect(afterUpdate).toEqual([{ id: 'm-1', nrp: '101', nama: 'Updated' }]);
+      expect(metaAfterUpdate[0]).toMatchObject({ version: 3, source: 'cache' });
 
-      // updateMemberSuspensionStatus
+      // updateMemberSuspensionStatus (without member payload -> fallback invalidate)
       mockedApiFetch.mockReset();
       await primeAnggotaCache(base);
       mockedApiFetch.mockResolvedValueOnce({ success: true });
@@ -289,12 +301,17 @@ describe('memberSyncCache - anggota sync cache & service invalidations', () => {
       });
       await assertAnggotaCacheInvalidated(updatedList);
 
-      // deleteAnggota
+      // deleteAnggota -> patches in-place (0 extra GET /api/members)
       mockedApiFetch.mockReset();
       await primeAnggotaCache(base);
-      mockedApiFetch.mockResolvedValueOnce({ success: true });
+      mockedApiFetch.mockResolvedValueOnce({ success: true, deletedId: 'm-1', sync_version: 4 });
       await deleteAnggota('m-1');
-      await assertAnggotaCacheInvalidated([]);
+      const metaAfterDelete: SyncMetadata[] = [];
+      const afterDelete = await fetchAllAnggotaPaged({
+        onSyncMeta: (m) => metaAfterDelete.push(m),
+      });
+      expect(afterDelete).toEqual([]);
+      expect(metaAfterDelete[0]).toMatchObject({ version: 4, source: 'cache' });
     });
 
     it('invalidates anggota cache after importMembersChunked and resetAllMembersData', async () => {

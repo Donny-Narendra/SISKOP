@@ -106,20 +106,15 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
       { id: 'dep-4', member_id: 'member-1', deposit_type_id: 'dt-lebaran', balance: 75000 },
     ];
 
-    const mockDepositTransactions = [
-      { member_deposit_id: 'dep-1', amount: 100000, transaction_type: 'deposit' },
-      { member_deposit_id: 'dep-2', amount: 200000, transaction_type: 'deposit' },
-      { member_deposit_id: 'dep-2', amount: 50000, transaction_type: 'withdrawal' },
-      { member_deposit_id: 'dep-3', amount: 50000, transaction_type: 'deposit' },
-      { member_deposit_id: 'dep-4', amount: 75000, transaction_type: 'deposit' },
-    ];
-
     const mockLoans = [
       {
         id: 'loan-1',
         member_id: 'member-1',
         amount: 5000000,
         principal_amount: 5000000,
+        paid_principal: 4200000,
+        remaining_principal: 800000,
+        sisa_pinjaman: 800000,
         tenor: 10,
         agreed_tenor_months: 10,
         disbursed_at: '2024-02-01T00:00:00.000Z',
@@ -131,6 +126,9 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
         member_id: 'member-2',
         amount: 2000000,
         principal_amount: 2000000,
+        paid_principal: 800000,
+        remaining_principal: 1200000,
+        sisa_pinjaman: 1200000,
         tenor: 5,
         agreed_tenor_months: 5,
         disbursed_at: '2024-03-10T00:00:00.000Z',
@@ -139,23 +137,12 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
       },
     ];
 
-    const mockSchedules = [
-      { id: 's1', loan_id: 'loan-1', target_amount: 500000, paid_amount: 500000, status: 'paid' },
-      { id: 's2', loan_id: 'loan-1', target_amount: 500000, paid_amount: 200000, status: 'partial' },
-      { id: 's3', loan_id: 'loan-1', target_amount: 500000, paid_amount: 0, status: 'unpaid' },
-    ];
-
-    const mockRepayments = [{ loan_id: 'loan-2', amount_paid: 800000 }];
-
     mockedApiFetch.mockResolvedValueOnce({
       members: mockMembers,
       depositTypes: mockDepositTypes,
       memberDeposits: mockMemberDeposits,
-      depositTransactions: mockDepositTransactions,
       loanTypes: [],
       loans: mockLoans,
-      loanSchedules: mockSchedules,
-      loanRepayments: mockRepayments,
     });
 
     const report = await getMembersComprehensiveReport();
@@ -344,6 +331,9 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
           id: 'loan-a',
           member_id: 'member-multi-loans',
           amount: 3000000,
+          principal_amount: 3000000,
+          paid_principal: 1000000,
+          remaining_principal: 2000000,
           tenor: 6,
           disbursed_at: '2024-01-15T00:00:00Z',
         },
@@ -351,14 +341,12 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
           id: 'loan-b',
           member_id: 'member-multi-loans',
           amount: 2000000,
+          principal_amount: 2000000,
+          paid_principal: 500000,
+          remaining_principal: 1500000,
           tenor: 12,
           disbursed_at: '2024-02-01T00:00:00Z',
         },
-      ],
-      loanSchedules: [],
-      loanRepayments: [
-        { loan_id: 'loan-a', amount_paid: 1000000 },
-        { loan_id: 'loan-b', amount_paid: 500000 },
       ],
     });
 
@@ -419,14 +407,14 @@ describe('memberService - getMembersComprehensiveReport & getMembersTemplateExpo
           member_id: 'm-tpl-1',
           loan_type_id: 'lt-reg',
           principal_amount: 6000000,
+          paid_principal: 1500000,
+          remaining_principal: 4500000,
           planned_installment_amount: 500000,
           agreed_tenor_months: 12,
           disbursed_at: '2025-01-01',
           status: 'active',
         },
       ],
-      loanSchedules: [],
-      loanRepayments: [{ loan_id: 'ln-1', amount_paid: 1500000 }],
     });
 
     const bundle = await getMembersTemplateExportData();

@@ -114,53 +114,29 @@ describe('MemberMigrationDetailModal - Snapshot Data Migrasi Awal Anggota', () =
   });
 });
 
-describe('extractMigrationDeposits - Overwritten Single Migration Balances Calculation', () => {
-  it('extracts clean single migration deposits and calculates total (Joko Ramadhan clean case)', () => {
+describe('extractMigrationDeposits - Engine 2 (1 Baris + JSON) Balances Calculation', () => {
+  it('extracts clean Engine 2 balances and calculates total (Joko Ramadhan clean case)', () => {
     const mockDeposits = [
       {
         deposit_types: { name: 'Simpanan Pokok', code: 'SP' },
-        deposit_transactions: [
-          {
-            id: 'tx-1',
-            amount: 10000,
-            description: 'Saldo Awal Migrasi Sistem',
-            created_at: '2023-01-01T00:00:00.000Z'
-          }
-        ]
+        deposit_type_code: 'SP',
+        balance: 10000,
       },
       {
         deposit_types: { name: 'Simpanan Wajib', code: 'SW' },
-        deposit_transactions: [
-          {
-            id: 'tx-2',
-            amount: 2000000,
-            description: 'Migrasi Saldo Awal (As-Is)',
-            created_at: '2023-01-01T00:00:00.000Z'
-          }
-        ]
+        deposit_type_code: 'SW',
+        balance: 2000000,
       },
       {
         deposit_types: { name: 'Simpanan Belanja', code: 'SB' },
-        deposit_transactions: [
-          {
-            id: 'tx-3',
-            amount: 500000,
-            description: 'Saldo Awal Migrasi Sistem',
-            created_at: '2023-01-01T00:00:00.000Z'
-          }
-        ]
+        deposit_type_code: 'SB',
+        balance: 500000,
       },
       {
         deposit_types: { name: 'Simpanan Lebaran', code: 'SL' },
-        deposit_transactions: [
-          {
-            id: 'tx-4',
-            amount: 300000,
-            description: 'Saldo Awal Migrasi Sistem',
-            created_at: '2023-01-01T00:00:00.000Z'
-          }
-        ]
-      }
+        deposit_type_code: 'SL',
+        balance: 300000,
+      },
     ];
 
     const result = extractMigrationDeposits(mockDeposits);
@@ -171,65 +147,30 @@ describe('extractMigrationDeposits - Overwritten Single Migration Balances Calcu
     expect(result.total).toBe(2810000);
   });
 
-  it('prioritizes latest migration transaction over accumulated 12 historical records (Joko Ramadhan multi-import test case)', () => {
-    // 12 historical transactions of Rp 10.000 from old repeated imports
-    const historicalTxs = Array.from({ length: 12 }, (_, i) => ({
-      id: `tx-old-${i + 1}`,
-      amount: 10000,
-      description: 'One-Time Principal Deposit Migration',
-      created_at: `2023-0${(i % 9) + 1}-01T00:00:00.000Z`
-    }));
-
-    // Add latest migration transaction with updated timestamp
-    historicalTxs.push({
-      id: 'tx-latest',
-      amount: 10000,
-      description: 'Saldo Awal Migrasi Sistem',
-      created_at: '2023-12-01T00:00:00.000Z'
-    });
-
+  it('falls back to latest monthly_summary_json end_bal when balance is 0', () => {
     const mockDeposits = [
       {
         deposit_types: { name: 'Simpanan Pokok', code: 'SP' },
-        deposit_transactions: historicalTxs
+        balance: 0,
+        monthly_summary_json: JSON.stringify({
+          '2023-01': { in: 10000, out: 0, end_bal: 10000, paid: false },
+        }),
       },
       {
         deposit_types: { name: 'Simpanan Wajib', code: 'SW' },
-        deposit_transactions: [
-          {
-            id: 'sw-1',
-            amount: 2000000,
-            description: 'Migrasi Saldo Awal (As-Is)',
-            created_at: '2023-12-01T00:00:00.000Z'
-          }
-        ]
+        balance: 2000000,
       },
       {
         deposit_types: { name: 'Simpanan Belanja', code: 'SB' },
-        deposit_transactions: [
-          {
-            id: 'sb-1',
-            amount: 500000,
-            description: 'Saldo Awal Migrasi Sistem',
-            created_at: '2023-12-01T00:00:00.000Z'
-          }
-        ]
+        balance: 500000,
       },
       {
         deposit_types: { name: 'Simpanan Lebaran', code: 'SL' },
-        deposit_transactions: [
-          {
-            id: 'sl-1',
-            amount: 300000,
-            description: 'Saldo Awal Migrasi Sistem',
-            created_at: '2023-12-01T00:00:00.000Z'
-          }
-        ]
-      }
+        balance: 300000,
+      },
     ];
 
     const result = extractMigrationDeposits(mockDeposits);
-    // Simpanan Pokok must be strictly Rp 10.000, NOT Rp 130.000 or accumulated Rp 120.000!
     expect(result.pokok).toBe(10000);
     expect(result.wajib).toBe(2000000);
     expect(result.belanja).toBe(500000);
@@ -237,32 +178,12 @@ describe('extractMigrationDeposits - Overwritten Single Migration Balances Calcu
     expect(result.total).toBe(2810000);
   });
 
-  it('recognizes various migration description formats (migrasi, migration, saldo awal, historical, one-time)', () => {
+  it('recognizes canonical deposit type codes (SP, SW, SB, SHR/SL)', () => {
     const mockDeposits = [
-      {
-        deposit_types: { name: 'Simpanan Pokok', code: 'SP' },
-        deposit_transactions: [
-          { id: '1', amount: 50000, description: 'One-Time Principal Deposit Migration', created_at: '2023-01-01' }
-        ]
-      },
-      {
-        deposit_types: { name: 'Simpanan Wajib', code: 'SW' },
-        deposit_transactions: [
-          { id: '2', amount: 150000, description: 'Historical Balance Migration', created_at: '2023-01-01' }
-        ]
-      },
-      {
-        deposit_types: { name: 'Simpanan Belanja', code: 'SB' },
-        deposit_transactions: [
-          { id: '3', amount: 75000, description: 'Saldo Awal Anggota', created_at: '2023-01-01' }
-        ]
-      },
-      {
-        deposit_types: { name: 'Simpanan Hari Raya', code: 'SHR' },
-        deposit_transactions: [
-          { id: '4', amount: 25000, description: 'Migrasi Saldo Awal', created_at: '2023-01-01' }
-        ]
-      }
+      { deposit_type_code: 'SP', balance: 50000 },
+      { deposit_type_code: 'SW', balance: 150000 },
+      { deposit_type_code: 'SB', balance: 75000 },
+      { deposit_type_code: 'SHR', balance: 25000 },
     ];
 
     const result = extractMigrationDeposits(mockDeposits);
@@ -273,12 +194,12 @@ describe('extractMigrationDeposits - Overwritten Single Migration Balances Calcu
     expect(result.total).toBe(300000);
   });
 
-  it('handles empty deposit transactions gracefully', () => {
+  it('handles zero balance accounts gracefully', () => {
     const mockDeposits = [
       {
         deposit_types: { name: 'Simpanan Pokok', code: 'SP' },
-        deposit_transactions: []
-      }
+        balance: 0,
+      },
     ];
 
     const result = extractMigrationDeposits(mockDeposits);
@@ -289,17 +210,16 @@ describe('extractMigrationDeposits - Overwritten Single Migration Balances Calcu
     expect(result.total).toBe(0);
   });
 
-  it('strictly discards historical accumulated records and reads only the exact latest single migration transaction', () => {
+  it('reads latest period from multi-month monthly_summary_json without accumulating old months', () => {
     const mockDeposits = [
       {
         deposit_types: { name: 'Simpanan Pokok', code: 'SP' },
-        deposit_transactions: [
-          { id: 'tx-old-1', amount: 10000, description: 'Migrasi Saldo Awal', created_at: '2023-01-01T00:00:00Z' },
-          { id: 'tx-old-2', amount: 10000, description: 'Migrasi Saldo Awal', created_at: '2023-02-01T00:00:00Z' },
-          { id: 'tx-old-3', amount: 100000, description: 'Historical Balance Migration', created_at: '2023-03-01T00:00:00Z' },
-          { id: 'tx-latest', amount: 10000, description: 'Saldo Awal Migrasi Sistem', created_at: '2023-11-01T00:00:00Z' }
-        ]
-      }
+        balance: 0,
+        monthly_summary_json: JSON.stringify({
+          '2023-01': { in: 10000, out: 0, end_bal: 10000, paid: false },
+          '2023-11': { in: 0, out: 0, end_bal: 10000, paid: false },
+        }),
+      },
     ];
 
     const result = extractMigrationDeposits(mockDeposits);

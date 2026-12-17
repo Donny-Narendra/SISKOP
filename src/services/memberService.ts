@@ -2,9 +2,12 @@ import { apiFetch } from '../lib/apiClient';
 import {
   loadSyncedMasterData,
   invalidateMasterCache,
+  patchCachedMasterData,
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
+import { markDataOrigin } from '../utils/dataOrigin';
+import { hydrateLoanEngineStateFromRow } from '../shared/engines/loanScheduleEngine';
 import { getActiveSavingsRateTiers } from './savingsRateService';
 import { normalizeName, type InitialSavingsRow } from '../utils/initialSavingsParser';
 import { normalizeSatker } from '../utils/memberMigrationParser';
@@ -144,13 +147,31 @@ export async function createMember(input: CreateMemberInput): Promise<Anggota> {
     anggotaPayload.suspension_reason = input.suspension_reason ?? null;
   }
 
-  const res = await apiFetch<{ success?: boolean; member: Anggota }>('/api/members', {
-    method: 'POST',
-    body: JSON.stringify(anggotaPayload),
-  });
+  const res = await apiFetch<{ success?: boolean; member: Anggota; sync_version?: number }>(
+    '/api/members',
+    {
+      method: 'POST',
+      body: JSON.stringify(anggotaPayload),
+    }
+  );
+
+  if (res.member) {
+    const liveMember = markDataOrigin({ ...res.member }, 'D1_LIVE');
+    const patched = await patchCachedMasterData<Anggota[]>(
+      'anggota',
+      (current) =>
+        [...current.filter((m) => m.id !== liveMember.id), liveMember].sort((a, b) =>
+          (a.nama || '').localeCompare(b.nama || '', 'id')
+        ),
+      res.sync_version
+    );
+    if (!patched) {
+      await invalidateMasterCache('anggota');
+    }
+    return liveMember;
+  }
 
   await invalidateMasterCache('anggota');
-
   return res.member;
 }
 
@@ -331,13 +352,27 @@ export async function updateAnggota(id: string, updates: Partial<Omit<Anggota, '
     }
   }
 
-  const res = await apiFetch<{ success?: boolean; member: Anggota }>(
+  const res = await apiFetch<{ success?: boolean; member: Anggota; sync_version?: number }>(
     `/api/members/${encodeURIComponent(id)}`,
     {
       method: 'PUT',
       body: JSON.stringify(payload),
     }
   );
+
+  if (res.member) {
+    const liveMember = markDataOrigin({ ...res.member }, 'D1_LIVE');
+    const patched = await patchCachedMasterData<Anggota[]>(
+      'anggota',
+      (current) => current.map((m) => (m.id === id ? liveMember : m)),
+      res.sync_version
+    );
+    if (!patched) {
+      await invalidateMasterCache('anggota');
+    }
+    return liveMember;
+  }
+
   await invalidateMasterCache('anggota');
   return res.member;
 }
@@ -361,7 +396,7 @@ export async function updateMemberSuspensionStatus(
   }
 
   const isSuspending = payload.newStatus === 'SUSPENDED';
-  await apiFetch<{ success?: boolean }>(
+  const res = await apiFetch<{ success?: boolean; member?: Anggota; sync_version?: number }>(
     `/api/members/${encodeURIComponent(payload.memberId)}`,
     {
       method: 'PUT',
@@ -373,14 +408,37 @@ export async function updateMemberSuspensionStatus(
       }),
     }
   );
+  if (res?.member) {
+    const liveMember = markDataOrigin({ ...res.member }, 'D1_LIVE');
+    const patched = await patchCachedMasterData<Anggota[]>(
+      'anggota',
+      (current) => current.map((m) => (m.id === payload.memberId ? liveMember : m)),
+      res.sync_version
+    );
+    if (!patched) {
+      await invalidateMasterCache('anggota');
+    }
+    return;
+  }
   await invalidateMasterCache('anggota');
 }
 
 export async function deleteAnggota(id: string): Promise<void> {
-  await apiFetch<{ success?: boolean }>(`/api/members/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  await invalidateMasterCache('anggota');
+  const res = await apiFetch<{ success?: boolean; deletedId?: string; sync_version?: number }>(
+    `/api/members/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+  const targetId = res?.deletedId || id;
+  const patched = await patchCachedMasterData<Anggota[]>(
+    'anggota',
+    (current) => current.filter((m) => m.id !== targetId),
+    res?.sync_version
+  );
+  if (!patched) {
+    await invalidateMasterCache('anggota');
+  }
 }
 
 // --- Mass Member Chunked Import & Auto-Provisioning Engine ---
@@ -724,11 +782,8 @@ interface MembersExportApiPayload {
   members?: any[];
   depositTypes?: any[];
   memberDeposits?: any[];
-  depositTransactions?: any[];
   loanTypes?: any[];
   loans?: any[];
-  loanSchedules?: any[];
-  loanRepayments?: any[];
 }
 
 function formatSafeDate(dateInput?: string | Date | null): string {
@@ -794,29 +849,13 @@ function classifyDepositCategory(
 function computeMemberDepositTotals(
   targetMemberSet: Set<string>,
   depositTypes: any[],
-  memberDeposits: any[],
-  depositTransactions: any[]
+  memberDeposits: any[]
 ): Map<string, { pokok: number; wajib: number; belanja: number; lebaran: number }> {
   const depositTypeMap = new Map<string, { code?: string | null; name?: string | null }>();
   for (const dt of depositTypes) {
     if (dt?.id) {
       depositTypeMap.set(dt.id, { code: dt.code, name: dt.name });
     }
-  }
-
-  const txNetByDepositId = new Map<string, number>();
-  const hasTxByDepositId = new Set<string>();
-  for (const tx of depositTransactions) {
-    const depId = tx?.member_deposit_id;
-    if (!depId) continue;
-    hasTxByDepositId.add(depId);
-    const amt = Number(tx.amount || 0);
-    if (isNaN(amt)) continue;
-    const prev = txNetByDepositId.get(depId) ?? 0;
-    txNetByDepositId.set(
-      depId,
-      tx.transaction_type === 'withdrawal' ? prev - amt : prev + amt
-    );
   }
 
   const depositTotals = new Map<
@@ -835,17 +874,68 @@ function computeMemberDepositTotals(
     }
 
     const typeInfo = depositTypeMap.get(dep.deposit_type_id);
-    const category = classifyDepositCategory(typeInfo?.code, typeInfo?.name);
+    const category = classifyDepositCategory(
+      dep.deposit_type_code ?? typeInfo?.code,
+      typeInfo?.name
+    );
     if (!category) continue;
 
-    const netBalance = hasTxByDepositId.has(dep.id)
-      ? (txNetByDepositId.get(dep.id) ?? 0)
-      : Number(dep.balance || 0);
-
-    totals[category] += netBalance;
+    totals[category] += Number(dep.balance || 0);
   }
 
   return depositTotals;
+}
+
+function resolveLoanExportBalances(loan: any): {
+  principal: number;
+  paidPrincipal: number;
+  remainingPrincipal: number;
+} {
+  const principal = Math.max(0, Number(loan?.principal_amount ?? loan?.amount ?? 0) || 0);
+  if (principal <= 0) {
+    return { principal: 0, paidPrincipal: 0, remainingPrincipal: 0 };
+  }
+
+  try {
+    const state = hydrateLoanEngineStateFromRow({
+      id: String(loan.id || ''),
+      member_id: String(loan.member_id || ''),
+      principal_amount: principal,
+      amount: loan.amount,
+      agreed_tenor_months: loan.agreed_tenor_months,
+      tenor: loan.tenor,
+      first_due_period: loan.first_due_period,
+      disbursed_at: loan.disbursed_at,
+      start_date: loan.start_date,
+      created_at: loan.created_at,
+      status: loan.status,
+      monthly_installment: loan.monthly_installment,
+      last_installment_amount: loan.last_installment_amount,
+      monthly_target: loan.monthly_target,
+      paid_terms_count: loan.paid_terms_count,
+      paid_principal: loan.paid_principal,
+      remaining_principal: loan.remaining_principal,
+      sisa_pinjaman: loan.sisa_pinjaman,
+      payment_history_json: loan.payment_history_json,
+      monthly_summary_json: loan.monthly_summary_json,
+      yearly_summary_json: loan.yearly_summary_json,
+    });
+    return {
+      principal: state.principal_amount,
+      paidPrincipal: Math.max(0, state.paid_principal),
+      remainingPrincipal: Math.max(0, state.remaining_principal),
+    };
+  } catch {
+    const remaining = Math.max(
+      0,
+      Number(loan?.remaining_principal ?? loan?.sisa_pinjaman ?? principal) || 0
+    );
+    const paid =
+      loan?.paid_principal !== undefined && loan?.paid_principal !== null
+        ? Math.max(0, Number(loan.paid_principal) || 0)
+        : Math.max(0, principal - remaining);
+    return { principal, paidPrincipal: paid, remainingPrincipal: remaining };
+  }
 }
 
 export async function getMembersComprehensiveReport(
@@ -872,44 +962,17 @@ export async function getMembersComprehensiveReport(
   const targetMemberSet = new Set<string>(members.map((m: any) => m.id).filter(Boolean));
   const depositTypes = Array.isArray(bundle.depositTypes) ? bundle.depositTypes : [];
   const memberDeposits = Array.isArray(bundle.memberDeposits) ? bundle.memberDeposits : [];
-  const depositTransactions = Array.isArray(bundle.depositTransactions)
-    ? bundle.depositTransactions
-    : [];
   const loansData = Array.isArray(bundle.loans) ? bundle.loans : [];
-  const schedulesData = Array.isArray(bundle.loanSchedules) ? bundle.loanSchedules : [];
-  const repaymentsData = Array.isArray(bundle.loanRepayments) ? bundle.loanRepayments : [];
 
   const depositTotals = computeMemberDepositTotals(
     targetMemberSet,
     depositTypes,
-    memberDeposits,
-    depositTransactions
+    memberDeposits
   );
 
   const activeLoans = loansData.filter(
     (loan: any) => loan?.member_id && targetMemberSet.has(loan.member_id)
   );
-
-  const schedulesByLoanId = new Map<string, any[]>();
-  const repaymentsByLoanId = new Map<string, any[]>();
-
-  if (activeLoans.length > 0) {
-    const activeLoanIds = new Set<string>(activeLoans.map((l: any) => l.id).filter(Boolean));
-
-    for (const sched of schedulesData) {
-      if (!sched?.loan_id || !activeLoanIds.has(sched.loan_id)) continue;
-      const list = schedulesByLoanId.get(sched.loan_id) || [];
-      list.push(sched);
-      schedulesByLoanId.set(sched.loan_id, list);
-    }
-
-    for (const rep of repaymentsData) {
-      if (!rep?.loan_id || !activeLoanIds.has(rep.loan_id)) continue;
-      const list = repaymentsByLoanId.get(rep.loan_id) || [];
-      list.push(rep);
-      repaymentsByLoanId.set(rep.loan_id, list);
-    }
-  }
 
   const memberLoansMap = new Map<string, any[]>();
   for (const loan of activeLoans) {
@@ -928,28 +991,9 @@ export async function getMembersComprehensiveReport(
     let tglAwalPinjaman = '';
 
     for (const loan of memberLoans) {
-      const principal = Number(loan.principal_amount || loan.amount || 0);
+      const { principal, remainingPrincipal } = resolveLoanExportBalances(loan);
       jumlahPinjaman += principal;
-
-      let sisa = 0;
-      const scheds = schedulesByLoanId.get(loan.id) || [];
-      if (scheds.length > 0) {
-        sisa = scheds
-          .filter((s: any) => String(s.status || '').toLowerCase() !== 'paid')
-          .reduce((sum: number, s: any) => {
-            const target = Number(s.target_amount || 0);
-            const paid = Number(s.paid_amount || 0);
-            return sum + Math.max(0, target - paid);
-          }, 0);
-      } else {
-        const reps = repaymentsByLoanId.get(loan.id) || [];
-        const paidReps = reps.reduce(
-          (sum: number, r: any) => sum + Number(r.amount_paid || 0),
-          0
-        );
-        sisa = Math.max(0, principal - paidReps);
-      }
-      sisaPinjaman += sisa;
+      sisaPinjaman += remainingPrincipal;
 
       const loanTenor = Number(loan.agreed_tenor_months || loan.tenor || 0);
       if (loanTenor > tenor) {
@@ -1056,19 +1100,13 @@ export async function getMembersTemplateExportData(
   const targetMemberSet = new Set<string>(members.map((m: any) => m.id).filter(Boolean));
   const depositTypes = Array.isArray(bundle.depositTypes) ? bundle.depositTypes : [];
   const memberDeposits = Array.isArray(bundle.memberDeposits) ? bundle.memberDeposits : [];
-  const depositTransactions = Array.isArray(bundle.depositTransactions)
-    ? bundle.depositTransactions
-    : [];
   const loanTypesData = Array.isArray(bundle.loanTypes) ? bundle.loanTypes : [];
   const loansData = Array.isArray(bundle.loans) ? bundle.loans : [];
-  const schedulesData = Array.isArray(bundle.loanSchedules) ? bundle.loanSchedules : [];
-  const repaymentsData = Array.isArray(bundle.loanRepayments) ? bundle.loanRepayments : [];
 
   const depositTotals = computeMemberDepositTotals(
     targetMemberSet,
     depositTypes,
-    memberDeposits,
-    depositTransactions
+    memberDeposits
   );
 
   const loanTypeMap = new Map<string, { code?: string | null; name?: string | null }>();
@@ -1081,23 +1119,6 @@ export async function getMembersTemplateExportData(
   const activeLoans = loansData.filter(
     (loan: any) => loan?.member_id && targetMemberSet.has(loan.member_id)
   );
-  const activeLoanIds = new Set<string>(activeLoans.map((l: any) => l.id).filter(Boolean));
-
-  const paidFromSchedulesByLoanId = new Map<string, number>();
-  for (const sched of schedulesData) {
-    if (!sched?.loan_id || !activeLoanIds.has(sched.loan_id)) continue;
-    const prev = paidFromSchedulesByLoanId.get(sched.loan_id) ?? 0;
-    paidFromSchedulesByLoanId.set(sched.loan_id, prev + Number(sched.paid_amount || 0));
-  }
-
-  const paidFromRepaymentsByLoanId = new Map<string, number>();
-  const hasRepaymentsByLoanId = new Set<string>();
-  for (const rep of repaymentsData) {
-    if (!rep?.loan_id || !activeLoanIds.has(rep.loan_id)) continue;
-    hasRepaymentsByLoanId.add(rep.loan_id);
-    const prev = paidFromRepaymentsByLoanId.get(rep.loan_id) ?? 0;
-    paidFromRepaymentsByLoanId.set(rep.loan_id, prev + Number(rep.amount_paid || 0));
-  }
 
   const memberLoansMap = new Map<string, any[]>();
   for (const loan of activeLoans) {
@@ -1154,9 +1175,7 @@ export async function getMembersTemplateExportData(
     } else {
       for (const loan of memberLoans) {
         const loanType = loanTypeMap.get(loan.loan_type_id);
-        const totalTerangsur = hasRepaymentsByLoanId.has(loan.id)
-          ? (paidFromRepaymentsByLoanId.get(loan.id) ?? 0)
-          : (paidFromSchedulesByLoanId.get(loan.id) ?? 0);
+        const { paidPrincipal } = resolveLoanExportBalances(loan);
 
         pinjamanRows.push({
           nomor_referensi: nomorReferensi,
@@ -1167,9 +1186,11 @@ export async function getMembersTemplateExportData(
           tgl_awal_pinjaman: formatSafeDate(
             loan.disbursed_at || loan.start_date || loan.approved_at || loan.created_at
           ),
-          nilai_angsuran: Number(loan.planned_installment_amount ?? loan.monthly_target ?? 0),
+          nilai_angsuran: Number(
+            loan.monthly_installment ?? loan.planned_installment_amount ?? loan.monthly_target ?? 0
+          ),
           tenor: Number(loan.agreed_tenor_months ?? loan.tenor ?? 0),
-          total_terangsur: Math.max(0, totalTerangsur),
+          total_terangsur: Math.max(0, paidPrincipal),
         });
       }
     }

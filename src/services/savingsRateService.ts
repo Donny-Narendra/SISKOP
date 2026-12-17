@@ -4,6 +4,8 @@ import {
   invalidateMasterCache,
   LEGACY_SAVINGS_RATE_TIERS_CACHE_KEY,
   loadSyncedMasterData,
+  registerMasterSyncCacheClearer,
+  VERSION_CHECK_COOLDOWN_MS,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
 import { getLastCompletedLebaranCycle } from './bulkWithdrawalService';
@@ -108,6 +110,25 @@ export const MEMBER_LEBARAN_RATES_STORAGE_KEY = 'simkop_member_lebaran_rates';
 let cachedRateTiers: SavingsRateTier[] | null = null;
 let cachedDepositTypes: DepositTypeRateRef[] | null = null;
 let cachedMemberLebaranRates: MemberLebaranRate[] | null = null;
+let cachedMemberLebaranRatesVersion: number | null = null;
+let cachedMemberLebaranRatesCheckedAt = 0;
+
+function resetLocalSavingsRateCaches(): void {
+  cachedRateTiers = null;
+  cachedDepositTypes = null;
+  cachedMemberLebaranRates = null;
+  cachedMemberLebaranRatesVersion = null;
+  cachedMemberLebaranRatesCheckedAt = 0;
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.removeItem(SAVINGS_RATE_TIERS_STORAGE_KEY);
+      storage.removeItem(MEMBER_LEBARAN_RATES_STORAGE_KEY);
+    } catch {}
+  }
+}
+
+registerMasterSyncCacheClearer(resetLocalSavingsRateCaches);
 
 /**
  * Normalisasi kode atau nama jenis simpanan ke kode kanonik ('POKOK', 'WAJIB', 'BELANJA', 'LEBARAN', atau uppercase kode kustom).
@@ -179,16 +200,7 @@ export function saveStoredLocalMemberLebaranRates(rates: MemberLebaranRate[]): v
 }
 
 export function clearTierCache(): void {
-  cachedRateTiers = null;
-  cachedDepositTypes = null;
-  cachedMemberLebaranRates = null;
-  const storage = getStorage();
-  if (storage) {
-    try {
-      storage.removeItem(SAVINGS_RATE_TIERS_STORAGE_KEY);
-      storage.removeItem(MEMBER_LEBARAN_RATES_STORAGE_KEY);
-    } catch {}
-  }
+  resetLocalSavingsRateCaches();
   void invalidateMasterCache('savings_rate_tiers');
 }
 
@@ -561,9 +573,24 @@ export async function fetchAllActiveMembersPaged(): Promise<ActiveMemberRateTarg
  */
 export async function getMemberLebaranRates(
   memberId?: string,
-  forceRefresh = false
+  forceRefresh = false,
+  options?: { prefetchedVersions?: SyncVersionsResponse | null }
 ): Promise<MemberLebaranRate[]> {
-  if (!forceRefresh && cachedMemberLebaranRates !== null) {
+  const serverVersionRaw = options?.prefetchedVersions?.versions?.savings_rate_tiers;
+  const serverVersion =
+    typeof serverVersionRaw === 'number' && Number.isFinite(serverVersionRaw)
+      ? serverVersionRaw
+      : null;
+
+  const isWithinCooldown =
+    cachedMemberLebaranRatesCheckedAt > 0 &&
+    Date.now() - cachedMemberLebaranRatesCheckedAt < VERSION_CHECK_COOLDOWN_MS;
+  const isVersionMatch =
+    serverVersion === null ||
+    cachedMemberLebaranRatesVersion === null ||
+    cachedMemberLebaranRatesVersion === serverVersion;
+
+  if (!forceRefresh && cachedMemberLebaranRates !== null && (isVersionMatch || isWithinCooldown)) {
     const filtered = memberId
       ? cachedMemberLebaranRates.filter((r) => r.member_id === memberId)
       : cachedMemberLebaranRates;
@@ -574,6 +601,10 @@ export async function getMemberLebaranRates(
     if (!memberId) {
       const pagedRows = await fetchAllMemberLebaranRatesPaged();
       cachedMemberLebaranRates = pagedRows;
+      if (serverVersion !== null) {
+        cachedMemberLebaranRatesVersion = serverVersion;
+      }
+      cachedMemberLebaranRatesCheckedAt = Date.now();
       saveStoredLocalMemberLebaranRates(pagedRows);
       return pagedRows;
     }
@@ -671,6 +702,8 @@ export async function upsertMemberLebaranRate(
       )
   );
   saveStoredLocalMemberLebaranRates(sortMemberLebaranRates([...filtered, savedRow]));
+  cachedMemberLebaranRatesCheckedAt = Date.now();
+  void invalidateMasterCache('savings_rate_tiers');
 
   return savedRow;
 }
@@ -694,6 +727,8 @@ export async function deleteMemberLebaranRate(id: string): Promise<boolean> {
       : getStoredLocalMemberLebaranRates()) || [];
   const updated = current.filter((r) => r.id !== id);
   saveStoredLocalMemberLebaranRates(updated);
+  cachedMemberLebaranRatesCheckedAt = Date.now();
+  void invalidateMasterCache('savings_rate_tiers');
   return true;
 }
 
@@ -839,8 +874,12 @@ export async function loadSavingsRateConfig(
   }
 ): Promise<SavingsRateResolver> {
   const [tiers, memberLebaranRates] = await Promise.all([
-    getRateTiers(undefined, forceRefresh).catch(() => [] as SavingsRateTier[]),
-    getMemberLebaranRates(undefined, forceRefresh).catch(() => [] as MemberLebaranRate[]),
+    getRateTiers(undefined, forceRefresh, {
+      prefetchedVersions: options?.prefetchedVersions,
+    }).catch(() => [] as SavingsRateTier[]),
+    getMemberLebaranRates(undefined, forceRefresh, {
+      prefetchedVersions: options?.prefetchedVersions,
+    }).catch(() => [] as MemberLebaranRate[]),
   ]);
 
   let depositTypes: DepositTypeRateRef[] = [];

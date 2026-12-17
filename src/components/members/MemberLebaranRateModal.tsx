@@ -150,8 +150,8 @@ export default function MemberLebaranRateModal({
 
       try {
         const [rates, config, lastCycle] = await Promise.all([
-          getMemberLebaranRates(member!.id, true).catch(() => [] as MemberLebaranRate[]),
-          loadSavingsRateConfig().catch(() => null),
+          getMemberLebaranRates(member!.id, false).catch(() => [] as MemberLebaranRate[]),
+          loadSavingsRateConfig(false).catch(() => null),
           getLastCompletedLebaranCycle().catch(() => null),
         ]);
 

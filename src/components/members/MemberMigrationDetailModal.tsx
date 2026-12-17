@@ -4,6 +4,8 @@ import { Anggota } from '../../services/koperasiService';
 import { apiFetch } from '../../lib/apiClient';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
+import { parseDepositSummaryJson } from '../../shared/engines/depositSummaryEngine';
+import { hydrateLoanEngineStateFromRow } from '../../shared/engines/loanScheduleEngine';
 import MemberLebaranRateModal from './MemberLebaranRateModal';
 
 interface MemberMigrationDetailModalProps {
@@ -36,56 +38,35 @@ export function extractMigrationDeposits(memberDepositsData: any[]): SimpananSna
   if (memberDepositsData && Array.isArray(memberDepositsData)) {
     for (const md of memberDepositsData) {
       const typeObj = Array.isArray(md.deposit_types) ? md.deposit_types[0] : md.deposit_types;
-      const typeName = (typeObj?.name || '').toLowerCase();
-      const typeCode = (typeObj?.code || '').toLowerCase();
-      const txs = (md.deposit_transactions as any[]) || [];
+      const typeName = String(typeObj?.name || md.deposit_type_name || '').toLowerCase();
+      const typeCode = String(
+        md.deposit_type_code || typeObj?.code || ''
+      ).toLowerCase();
 
-      // Filter transaksi yang berhubungan dengan migrasi / saldo awal
-      const migrationTxs = txs.filter((t: any) => {
-        const desc = (t.description || '').toLowerCase();
-        return (
-          desc.includes('migra') ||
-          desc.includes('migration') ||
-          desc.includes('saldo awal') ||
-          desc.includes('historical') ||
-          desc.includes('one-time')
-        );
-      });
-
-      // Tentukan nilai nominal saldo migrasi:
-      // Jika ada beberapa mutasi migrasi lama yang tertinggal di database karena re-import berulang sebelumnya,
-      // prioritaskan mutasi migrasi terbaru (berdasarkan created_at / id terbaru) alih-alih menjumlahkannya,
-      // agar nilai yang diambil adalah nilai mutasi tunggal terkini.
-      let amount = 0;
-      if (migrationTxs.length > 0) {
-        migrationTxs.sort((a: any, b: any) => {
-          const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
-          if (!isNaN(timeB) && !isNaN(timeA) && timeB !== timeA) {
-            return timeB - timeA;
-          }
-          return String(b.id || '').localeCompare(String(a.id || ''));
-        });
-        amount = Math.abs(Number(migrationTxs[0].amount || 0));
-      } else if (txs.length > 0) {
-        txs.sort((a: any, b: any) => {
-          const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
-          if (!isNaN(timeB) && !isNaN(timeA) && timeB !== timeA) {
-            return timeB - timeA;
-          }
-          return String(b.id || '').localeCompare(String(a.id || ''));
-        });
-        amount = Math.abs(Number(txs[0].amount || 0));
+      // Mesin 2 ("1 Baris + JSON"): baca langsung dari balance / monthly_summary_json
+      let amount = Math.max(0, Number(md.balance || 0));
+      if (amount === 0 && md.monthly_summary_json) {
+        const monthlySummary = parseDepositSummaryJson(md.monthly_summary_json);
+        const periods = Object.keys(monthlySummary).sort();
+        if (periods.length > 0) {
+          const latestBucket = monthlySummary[periods[periods.length - 1]];
+          amount = Math.max(0, Number(latestBucket?.end_bal ?? latestBucket?.in ?? 0));
+        }
       }
 
-      if (typeName.includes('pokok') || typeCode.includes('pokok')) {
+      if (typeName.includes('pokok') || typeCode === 'pokok' || typeCode === 'sp') {
         pokok = Math.max(pokok, amount);
-      } else if (typeName.includes('wajib') || typeCode.includes('wajib')) {
+      } else if (typeName.includes('wajib') || typeCode === 'wajib' || typeCode === 'sw') {
         wajib = Math.max(wajib, amount);
-      } else if (typeName.includes('belanja') || typeCode.includes('belanja')) {
+      } else if (typeName.includes('belanja') || typeCode === 'belanja' || typeCode === 'sb') {
         belanja = Math.max(belanja, amount);
-      } else if (typeName.includes('lebaran') || typeName.includes('hari raya') || typeCode.includes('lebaran')) {
+      } else if (
+        typeName.includes('lebaran') ||
+        typeName.includes('hari raya') ||
+        typeCode === 'lebaran' ||
+        typeCode === 'sl' ||
+        typeCode === 'shr'
+      ) {
         lebaran = Math.max(lebaran, amount);
       }
     }
@@ -154,14 +135,14 @@ export default function MemberMigrationDetailModal({
     async function fetchMigrationDetails() {
       setLoading(true);
       try {
-        // 1. Fetch deposit accounts, transactions, and loans in parallel from D1
+        // 1. Fetch deposit accounts (Engine 2) and loans (Engine 1) in parallel from D1
         const [depositsRes, loansRes] = await Promise.all([
-          apiFetch<{ accounts?: any[]; transactions?: any[] }>(
-            `/api/deposits?view=all&member_id=${encodeURIComponent(member!.id)}`,
+          apiFetch<{ accounts?: any[] }>(
+            `/api/deposits?view=accounts&member_id=${encodeURIComponent(member!.id)}`,
             { method: 'GET' }
           ).catch((mdErr: any) => {
-            console.warn('Gagal memuat deposit_transactions untuk member:', mdErr?.message || mdErr);
-            return { accounts: [], transactions: [] };
+            console.warn('Gagal memuat member_deposits untuk member:', mdErr?.message || mdErr);
+            return { accounts: [] };
           }),
           apiFetch<{ loans?: any[] }>(
             `/api/loans?member_id=${encodeURIComponent(member!.id)}`,
@@ -172,53 +153,19 @@ export default function MemberMigrationDetailModal({
           }),
         ]);
 
-        const txByAccountId = new Map<string, any[]>();
-        for (const tx of depositsRes?.transactions || []) {
-          if (!tx?.member_deposit_id) continue;
-          const list = txByAccountId.get(tx.member_deposit_id) || [];
-          list.push(tx);
-          txByAccountId.set(tx.member_deposit_id, list);
-        }
+        const depositSnapshot = extractMigrationDeposits(depositsRes?.accounts || []);
 
-        const memberDepositsData = (depositsRes?.accounts || []).map((acc: any) => ({
-          ...acc,
-          deposit_transactions: txByAccountId.get(acc.id) || [],
-        }));
-
-        const depositSnapshot = extractMigrationDeposits(memberDepositsData);
-
-        // 2. Find migration loan and fetch full schedules & repayments via GET /api/loans/:id
+        // 2. Find migration loan and hydrate Engine 1 state directly from loans JSON
         const loanData = loansRes?.loans || [];
         let parsedLoan: MigrationLoanDetail | null = null;
         if (loanData.length > 0) {
-          const candidateLoan =
+          const migLoan =
             loanData.find(
               (l: any) =>
                 (l.loan_number &&
                   (l.loan_number.startsWith('PINJ-MIGRASI') || l.loan_number.startsWith('LOAN-MIG'))) ||
                 (l.notes && l.notes.toLowerCase().includes('migrasi'))
             ) || loanData[0];
-
-          let migLoan = candidateLoan;
-          if (candidateLoan?.id) {
-            try {
-              const detailRes = await apiFetch<{
-                loan?: any;
-                schedules?: any[];
-                repayments?: any[];
-              }>(`/api/loans/${encodeURIComponent(candidateLoan.id)}`, { method: 'GET' });
-              if (detailRes?.loan) {
-                migLoan = {
-                  ...candidateLoan,
-                  ...detailRes.loan,
-                  loan_schedules: detailRes.loan.loan_schedules ?? detailRes.schedules ?? [],
-                  loan_repayments: detailRes.loan.loan_repayments ?? detailRes.repayments ?? [],
-                };
-              }
-            } catch (detailErr: any) {
-              console.warn('Gagal memuat detail pinjaman migrasi:', detailErr?.message || detailErr);
-            }
-          }
 
           if (migLoan && Number(migLoan.principal_amount || migLoan.amount || 0) > 0) {
             const principal = Number(migLoan.principal_amount || migLoan.amount || 0);
@@ -251,13 +198,47 @@ export default function MemberMigrationDetailModal({
               }
             }
 
-            // Hitung akumulasi yang sudah diangsur
-            const reps = (migLoan.loan_repayments as any[]) || [];
-            const scheds = (migLoan.loan_schedules as any[]) || [];
-            const paidFromReps = reps.reduce((sum: number, r: any) => sum + Number(r.amount_paid || 0), 0);
-            const paidFromScheds = scheds.reduce((sum: number, s: any) => sum + Number(s.paid_amount || 0), 0);
-            const totalPaid = Math.max(paidFromReps, paidFromScheds);
-            const remaining = Math.max(0, principal - totalPaid);
+            // Hitung akumulasi yang sudah diangsur langsung dari Mesin 1 (loans JSON)
+            let totalPaid = 0;
+            let remaining = principal;
+            try {
+              const engineState = hydrateLoanEngineStateFromRow({
+                id: String(migLoan.id || ''),
+                member_id: String(migLoan.member_id || member!.id),
+                principal_amount: principal,
+                amount: migLoan.amount,
+                agreed_tenor_months: migLoan.agreed_tenor_months,
+                tenor: migLoan.tenor,
+                first_due_period: migLoan.first_due_period,
+                disbursed_at: migLoan.disbursed_at,
+                start_date: migLoan.start_date,
+                created_at: migLoan.created_at,
+                status: migLoan.status,
+                monthly_installment: migLoan.monthly_installment,
+                last_installment_amount: migLoan.last_installment_amount,
+                monthly_target: migLoan.monthly_target,
+                paid_terms_count: migLoan.paid_terms_count,
+                paid_principal: migLoan.paid_principal,
+                remaining_principal: migLoan.remaining_principal,
+                sisa_pinjaman: migLoan.sisa_pinjaman,
+                payment_history_json: migLoan.payment_history_json,
+                monthly_summary_json: migLoan.monthly_summary_json,
+                yearly_summary_json: migLoan.yearly_summary_json,
+              });
+              totalPaid = Math.max(0, engineState.paid_principal);
+              remaining = Math.max(0, engineState.remaining_principal);
+            } catch {
+              remaining = Math.max(
+                0,
+                Number(migLoan.remaining_principal ?? migLoan.sisa_pinjaman ?? principal) || 0
+              );
+              totalPaid = Math.max(
+                0,
+                migLoan.paid_principal !== undefined && migLoan.paid_principal !== null
+                  ? Number(migLoan.paid_principal) || 0
+                  : principal - remaining
+              );
+            }
 
             parsedLoan = {
               id: migLoan.id,
