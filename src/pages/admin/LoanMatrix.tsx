@@ -1209,10 +1209,7 @@ const LoanMatrixContent: React.FC<LoanMatrixInternalProps> = ({
         setInlineSuccessMessage(successMsg);
       }
 
-      await fetchLoanMatrixData(year, setLoading, setData, {
-        ...matrixFetchOptions,
-        forceServer: true,
-      });
+      await fetchLoanMatrixData(year, setLoading, setData, matrixFetchOptions);
     } catch (err: any) {
       const status = err instanceof ApiError ? err.status : err?.status;
       const rawMessage =

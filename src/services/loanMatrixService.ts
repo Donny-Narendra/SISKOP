@@ -1,9 +1,11 @@
 import { apiFetch } from '../lib/apiClient';
 import {
+  getCachedMasterSnapshot,
   getCachedMasterWithinCooldown,
   getServerSyncVersions,
   invalidateMasterCache,
 } from '../utils/masterSyncCache';
+import { getDataOrigin, markDataOrigin } from '../utils/dataOrigin';
 import { extractYearMonthFromDate } from '../utils/depositCashFlowFormat';
 import { matchesSatkerFilter } from '../utils/satkerHelper';
 import {
@@ -17,6 +19,7 @@ import {
 import {
   buildVirtualSchedulesForLoanRow,
   loanService,
+  patchActiveLoanCacheRow,
   type BatchFifoLoanRepaymentParams,
   type BatchFifoLoanRepaymentResult,
   type CancelLoanPaymentParams,
@@ -855,6 +858,7 @@ function buildLoanMatrixSummaryFromData(
         anggota: member,
         loan_types: loanType,
       };
+      markDataOrigin(loansMap[loan.id], getDataOrigin(loan, 'INDEXEDDB_CACHE'), { deep: false });
 
       for (let i = 1; i <= 12; i++) {
         loansMap[loan.id].months[i] = {
@@ -1136,6 +1140,7 @@ function buildLoanMatrixSummaryFromData(
         anggota: member,
         loan_types: loanType,
       };
+      markDataOrigin(loansMap[loan.id], getDataOrigin(loan, 'INDEXEDDB_CACHE'), { deep: false });
     });
 
     if (addedMissingLoan) {
@@ -1360,12 +1365,18 @@ export const getCumulativePaidUpToMonth = (
 export const getLoanMatrixAvailableYears = async (): Promise<number[]> => {
   const currentYear = new Date().getFullYear();
   try {
-    const res = await apiFetch<{ loans?: any[]; schedules?: any[] }>(
-      '/api/loans/matrix?include_paid=true',
-      { method: 'GET' }
+    let loans: Loan[] = [];
+    const cooldownHit = await getCachedMasterWithinCooldown<Loan[]>('active_loans').catch(
+      () => null
     );
-    const loans = Array.isArray(res?.loans) ? res.loans : [];
-    const schedules = Array.isArray(res?.schedules) ? res.schedules : [];
+    if (cooldownHit && Array.isArray(cooldownHit.data)) {
+      loans = cooldownHit.data;
+    } else {
+      const synced = await loanService.getSyncedActiveLoans().catch(() => null);
+      if (Array.isArray(synced)) {
+        loans = synced;
+      }
+    }
 
     let startYear = currentYear;
     let endYear = currentYear;
@@ -1386,15 +1397,6 @@ export const getLoanMatrixAvailableYears = async (): Promise<number[]> => {
         const lastPeriod = addMonthsToPeriod(loan.first_due_period.trim(), tenorMonths - 1);
         const lastYear = Number(lastPeriod.slice(0, 4));
         if (lastYear > endYear) endYear = lastYear;
-      }
-    }
-
-    for (const sched of schedules) {
-      if (sched?.due_date) {
-        const parsedYear = parseDueDateYearMonth(sched.due_date).year;
-        if (parsedYear > endYear) {
-          endYear = parsedYear;
-        }
       }
     }
 
@@ -1465,33 +1467,78 @@ export interface LoanInteractiveGridSummary {
 export const getLoanInteractiveGrid = async (
   loanId: string
 ): Promise<LoanInteractiveGridSummary> => {
-  const res = await apiFetch<{
-    loan: any;
-    schedules: any[];
-    repayments: any[];
-  }>(`/api/loans/${encodeURIComponent(loanId)}`, { method: 'GET' });
+  let loan: any = null;
+  let rawSchedules: any[] = [];
+  let rawRepayments: any[] = [];
 
-  const loan = res?.loan;
-  if (!loan) {
-    throw new Error(`Pinjaman dengan ID ${loanId} tidak ditemukan`);
+  try {
+    const cooldownHit = await getCachedMasterWithinCooldown<Loan[]>('active_loans').catch(
+      () => null
+    );
+    const snapshotHit =
+      cooldownHit ?? (await getCachedMasterSnapshot<Loan[]>('active_loans').catch(() => null));
+    const cachedList = Array.isArray(snapshotHit?.data) ? snapshotHit.data : [];
+    const cachedLoan = cachedList.find((item) => item?.id === loanId);
+    if (cachedLoan && hasEngine1LoanShape(cachedLoan)) {
+      loan = cachedLoan;
+      rawSchedules = buildVirtualSchedulesForLoanRow(cachedLoan);
+      const state = hydrateLoanEngineStateFromRow({
+        ...cachedLoan,
+        id: String(cachedLoan.id),
+        member_id: String(cachedLoan.member_id ?? cachedLoan.anggota?.id ?? ''),
+        principal_amount: Math.max(
+          0,
+          Math.round(Number(cachedLoan.principal_amount ?? cachedLoan.amount ?? 0) || 0)
+        ),
+      });
+      rawRepayments = (state.payment_history || []).map((entry, idx) => ({
+        id: `virt-rep:${cachedLoan.id}:${entry.from_term}:${idx + 1}`,
+        loan_id: cachedLoan.id,
+        schedule_id: formatVirtualLoanScheduleId(cachedLoan.id, entry.from_term),
+        amount_paid: entry.amount,
+        payment_date: entry.date,
+        transaction_date: entry.date,
+        payment_method: entry.kind === 'KOMPENSASI_TOPUP' ? 'KOMPENSASI_TOPUP' : 'POTONG_GAJI',
+        receipt_number: entry.ref || null,
+        notes: entry.kind,
+      }));
+    }
+  } catch {
+    // Fallback ke GET /api/loans/:id
   }
 
-  const rawSchedules = Array.isArray(res?.schedules)
-    ? res.schedules
-    : Array.isArray(loan.loan_schedules)
-      ? loan.loan_schedules
-      : [];
+  if (!loan) {
+    const res = await apiFetch<{
+      loan: any;
+      schedules: any[];
+      repayments: any[];
+    }>(`/api/loans/${encodeURIComponent(loanId)}`, { method: 'GET' });
+
+    loan = res?.loan;
+    if (!loan) {
+      throw new Error(`Pinjaman dengan ID ${loanId} tidak ditemukan`);
+    }
+    markDataOrigin(loan, 'D1_LIVE', { deep: false });
+
+    rawSchedules = Array.isArray(res?.schedules)
+      ? res.schedules
+      : Array.isArray(loan.loan_schedules)
+        ? loan.loan_schedules
+        : [];
+    rawRepayments = Array.isArray(res?.repayments)
+      ? res.repayments
+      : Array.isArray(loan.loan_repayments)
+        ? loan.loan_repayments
+        : [];
+  }
+
   const schedules =
     rawSchedules.length > 0
       ? rawSchedules
       : hasEngine1LoanShape(loan)
         ? buildVirtualSchedulesForLoanRow(loan)
         : [];
-  const repayments = Array.isArray(res?.repayments)
-    ? res.repayments
-    : Array.isArray(loan.loan_repayments)
-      ? loan.loan_repayments
-      : [];
+  const repayments = rawRepayments;
 
   const principalAmount = Number(loan.principal_amount || loan.amount || 0);
   const tenor = Number(loan.tenor || 0);
@@ -1614,7 +1661,7 @@ export const getLoanInteractiveGrid = async (
 
   const member = loan.anggota || loan.member;
 
-  return {
+  const gridSummary: LoanInteractiveGridSummary = {
     loanId: loan.id,
     loanNumber: loan.loan_number || '',
     memberId: member?.id || loan.member_id || '',
@@ -1639,6 +1686,7 @@ export const getLoanInteractiveGrid = async (
     openingPaidPeriodsCount,
     forwardPaidTotal,
   };
+  return markDataOrigin(gridSummary, getDataOrigin(loan, 'D1_LIVE'), { deep: false });
 };
 
 export const calculateRemainingInstallmentDeficit = (
@@ -1692,11 +1740,19 @@ export const toggleLoanSchedulePaid = async (
       notes: notesDetail,
     };
 
-    await apiFetch<{ success?: boolean }>('/api/loans/repayments', {
+    const payRes = await apiFetch<{
+      success?: boolean;
+      updated_loan?: Record<string, unknown>;
+      sync_version?: number;
+    }>('/api/loans/repayments', {
       method: 'POST',
       body: JSON.stringify(requestBody),
     });
-    await invalidateMasterCache('active_loans');
+    if (payRes?.updated_loan) {
+      await patchActiveLoanCacheRow(payRes.updated_loan, payRes.sync_version);
+    } else {
+      await invalidateMasterCache('active_loans');
+    }
     return;
   }
 
@@ -1708,7 +1764,11 @@ export const toggleLoanSchedulePaid = async (
     payload?.recordCashFlow !== undefined ||
     payload?.auditMode !== undefined;
 
-  await apiFetch<{ success?: boolean }>('/api/loans/repayments', {
+  const cancelRes = await apiFetch<{
+    success?: boolean;
+    updated_loan?: Record<string, unknown>;
+    sync_version?: number;
+  }>('/api/loans/repayments', {
     method: 'POST',
     body: JSON.stringify({
       action: useEngine1Cancel ? 'cancel_pembayaran' : 'cancel_payment',
@@ -1722,7 +1782,11 @@ export const toggleLoanSchedulePaid = async (
       ...(payload?.auditMode !== undefined ? { audit_mode: payload.auditMode } : {}),
     }),
   });
-  await invalidateMasterCache('active_loans');
+  if (cancelRes?.updated_loan) {
+    await patchActiveLoanCacheRow(cancelRes.updated_loan, cancelRes.sync_version);
+  } else {
+    await invalidateMasterCache('active_loans');
+  }
 };
 
 export interface PayLoanScheduleParams {
@@ -1765,7 +1829,14 @@ export async function payLoanSchedule(params: PayLoanScheduleParams): Promise<Re
       ...(params.notes ? { notes: params.notes } : {}),
     }),
   });
-  await invalidateMasterCache('active_loans');
+  if (res && typeof res.updated_loan === 'object' && res.updated_loan !== null) {
+    await patchActiveLoanCacheRow(
+      res.updated_loan as Record<string, unknown>,
+      typeof res.sync_version === 'number' ? res.sync_version : undefined
+    );
+  } else {
+    await invalidateMasterCache('active_loans');
+  }
   return res;
 }
 

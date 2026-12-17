@@ -8,9 +8,11 @@ import {
   getServerSyncVersions,
   invalidateMasterCache,
   markMasterVersionChecked,
+  patchCachedMasterData,
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
+import { markDataOrigin } from '../utils/dataOrigin';
 import {
   formatVirtualLoanScheduleId,
   generateVirtualLoanSchedule,
@@ -1269,6 +1271,43 @@ export interface CancelLoanPaymentParams {
   auditMode?: boolean;
 }
 
+export async function patchActiveLoanCacheRow(
+  updatedLoanRaw: Record<string, any> | null | undefined,
+  syncVersion?: number
+): Promise<boolean> {
+  if (!updatedLoanRaw || typeof updatedLoanRaw !== 'object' || !updatedLoanRaw.id) {
+    return false;
+  }
+  const normalized = markDataOrigin(normalizeEngine1LoanRow(updatedLoanRaw), 'D1_LIVE');
+  const statusLower = String(normalized.status || '').trim().toLowerCase();
+  const isClosed =
+    statusLower === 'paid' ||
+    statusLower === 'paid_off' ||
+    statusLower === 'completed' ||
+    statusLower === 'lunas' ||
+    statusLower === 'rejected';
+
+  const patched = await patchCachedMasterData<Loan[]>(
+    'active_loans',
+    (current) => {
+      const list = Array.isArray(current) ? current : [];
+      if (isClosed) {
+        return list.filter((item) => item.id !== normalized.id);
+      }
+      const existingIdx = list.findIndex((item) => item.id === normalized.id);
+      if (existingIdx >= 0) {
+        const next = [...list];
+        next[existingIdx] = normalized;
+        return next;
+      }
+      return [normalized, ...list];
+    },
+    syncVersion
+  );
+
+  return patched !== null;
+}
+
 export interface CancelLoanPaymentResult {
   success: boolean;
   action: 'cancel_pembayaran';
@@ -1281,6 +1320,8 @@ export interface CancelLoanPaymentResult {
   sisaPinjaman?: number;
   remainingPrincipal?: number;
   loanStatus?: string;
+  updated_loan?: Loan;
+  sync_version?: number;
   items?: Array<Record<string, unknown>>;
 }
 
@@ -1331,7 +1372,11 @@ export async function cancelLoanPayment(
     body: JSON.stringify(payload),
   });
 
-  await invalidateMasterCache('active_loans');
+  if (res?.updated_loan) {
+    await patchActiveLoanCacheRow(res.updated_loan, res.sync_version);
+  } else {
+    await invalidateMasterCache('active_loans');
+  }
   return res;
 }
 

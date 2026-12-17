@@ -32,7 +32,6 @@ import {
   isValidPeriodKey,
   parseVirtualLoanScheduleId,
 } from '../../shared/engines/loanScheduleEngine';
-import { invalidateMasterCache } from '../../utils/masterSyncCache';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { generateLoanReceiptNumber } from '../../utils/receiptGenerator';
 
@@ -406,7 +405,6 @@ export default function LoanScheduleModal({
         auditMode: evidenceAuditMode,
       });
 
-      await invalidateMasterCache('active_loans');
       setEvidenceModalOpen(false);
       setSelectedPeriodForEvidence(null);
       await fetchGridData();
@@ -445,8 +443,6 @@ export default function LoanScheduleModal({
         recordCashFlow: !uncheckAuditMode,
         auditMode: uncheckAuditMode,
       });
-
-      await invalidateMasterCache('active_loans');
 
       setData(prev => {
         if (!prev) return null;
