@@ -134,6 +134,7 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
   }
 
   let nextMembershipStatus = existing.membership_status;
+  let nextLegacyStatus = existing.status;
   if (body.membership_status !== undefined) {
     const upper =
       typeof body.membership_status === 'string' ? body.membership_status.trim().toUpperCase() : '';
@@ -144,14 +145,16 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     setClauses.push('membership_status = ?');
     bindings.push(upper);
     if (body.status === undefined) {
+      nextLegacyStatus = normalizeLegacyStatus(undefined, upper);
       setClauses.push('status = ?');
-      bindings.push(normalizeLegacyStatus(undefined, upper));
+      bindings.push(nextLegacyStatus);
     }
   }
 
   if (body.status !== undefined) {
+    nextLegacyStatus = normalizeLegacyStatus(body.status, nextMembershipStatus);
     setClauses.push('status = ?');
-    bindings.push(normalizeLegacyStatus(body.status, nextMembershipStatus));
+    bindings.push(nextLegacyStatus);
   }
 
   if (body.tgl_awal_anggota !== undefined) {
@@ -235,7 +238,13 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
 
   await bumpSyncVersion(context.env.DB, 'anggota');
 
-  if (body.status !== undefined || body.membership_status !== undefined) {
+  const prevIsActive =
+    String(existing.status || '').trim().toLowerCase() === 'aktif' &&
+    String(existing.membership_status || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
+  const nextIsActive =
+    String(nextLegacyStatus || '').trim().toLowerCase() === 'aktif' &&
+    String(nextMembershipStatus || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
+  if (prevIsActive !== nextIsActive) {
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
 
@@ -272,7 +281,12 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
 
   await context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId).run();
   await bumpSyncVersion(context.env.DB, 'anggota');
-  await safeRecalculateDashboardMetrics(context.env.DB);
+  const wasActive =
+    String(existing.status || '').trim().toLowerCase() === 'aktif' &&
+    String(existing.membership_status || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
+  if (wasActive) {
+    await safeRecalculateDashboardMetrics(context.env.DB);
+  }
 
   return jsonResponse({ success: true }, 200);
 };

@@ -16,7 +16,14 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildSavingsMetricDeltaUpdate,
+  classifyDepositMetricBucket,
+  computeSavingsMetricDelta,
+  getCurrentPeriodWib,
+  hasNonZeroSavingsDelta,
+  type SavingsMetricDeltaInput,
+} from '../../lib/dashboardMetrics';
 import {
   buildBumpMemberDepositsSyncStmt,
   buildUpdateMemberDepositEngineStmt,
@@ -50,6 +57,8 @@ interface AccountLookupRow {
   dt_usage_mode: string | null;
   member_nrp: string;
   member_nama: string;
+  member_status?: string | null;
+  member_membership_status?: string | null;
 }
 
 interface DepositTypeLookupRow {
@@ -63,6 +72,8 @@ interface MemberLookupRow {
   id: string;
   nrp: string;
   nama: string;
+  status?: string | null;
+  membership_status?: string | null;
 }
 
 interface DepositEntryInput {
@@ -100,6 +111,9 @@ interface AccountStateBundle {
   memberNrp: string;
   memberNama: string;
   isNew: boolean;
+  isMetricActive: boolean;
+  initialBalance: number;
+  initialWajibPaidInPeriod: boolean;
   state: DepositEngineState;
 }
 
@@ -121,10 +135,45 @@ const ACCOUNT_SELECT_SQL = `SELECT
   dt.name AS deposit_type_name,
   dt.usage_mode AS dt_usage_mode,
   a.nrp AS member_nrp,
-  a.nama AS member_nama
+  a.nama AS member_nama,
+  a.status AS member_status,
+  a.membership_status AS member_membership_status
 FROM member_deposits md
 JOIN deposit_types dt ON dt.id = md.deposit_type_id
 JOIN anggota a ON a.id = md.member_id`;
+
+function isDepositAccountMetricActive(params: {
+  accountStatus?: string | null;
+  isTerminated?: number | null;
+  memberStatus?: string | null;
+  memberMembershipStatus?: string | null;
+}): boolean {
+  const accStatus = String(params.accountStatus ?? 'ACTIVE').trim().toUpperCase();
+  const isTerm = Number(params.isTerminated ?? 0) === 1;
+  const memStatus = String(params.memberStatus ?? 'aktif').trim().toLowerCase();
+  const memShip = String(params.memberMembershipStatus ?? 'ACTIVE').trim().toUpperCase();
+  return accStatus === 'ACTIVE' && !isTerm && memStatus === 'aktif' && memShip === 'ACTIVE';
+}
+
+function isWajibPaidInPeriodFromState(state: DepositEngineState, periodWib: string): boolean {
+  const periodBucket = state.monthly_summary[periodWib];
+  if (Boolean(periodBucket?.paid) || toIntRupiah(periodBucket?.in, 0) > 0) {
+    return true;
+  }
+  return String(state.last_paid_period || '').trim() === periodWib;
+}
+
+function accumulateSavingsDelta(
+  target: Required<Pick<SavingsMetricDeltaInput, 'pokokDelta' | 'wajibDelta' | 'belanjaDelta' | 'lebaranDelta' | 'wajibPaidDelta' | 'wajibUnpaidDelta'>>,
+  delta: SavingsMetricDeltaInput
+): void {
+  target.pokokDelta += delta.pokokDelta ?? 0;
+  target.wajibDelta += delta.wajibDelta ?? 0;
+  target.belanjaDelta += delta.belanjaDelta ?? 0;
+  target.lebaranDelta += delta.lebaranDelta ?? 0;
+  target.wajibPaidDelta += delta.wajibPaidDelta ?? 0;
+  target.wajibUnpaidDelta += delta.wajibUnpaidDelta ?? 0;
+}
 
 function isOpeningOrProtectedDescription(description?: string | null): boolean {
   const desc = String(description || '').toLowerCase();
@@ -221,7 +270,8 @@ function findDepositTypeByHints(
   });
 }
 
-function buildAccountBundleFromRow(row: AccountLookupRow): AccountStateBundle {
+function buildAccountBundleFromRow(row: AccountLookupRow, currentPeriodWib: string): AccountStateBundle {
+  const state = hydrateDepositEngineState(row);
   return {
     accountId: row.id,
     memberId: row.member_id,
@@ -231,7 +281,15 @@ function buildAccountBundleFromRow(row: AccountLookupRow): AccountStateBundle {
     memberNrp: row.member_nrp,
     memberNama: row.member_nama,
     isNew: false,
-    state: hydrateDepositEngineState(row),
+    isMetricActive: isDepositAccountMetricActive({
+      accountStatus: row.status,
+      isTerminated: row.is_terminated,
+      memberStatus: row.member_status,
+      memberMembershipStatus: row.member_membership_status,
+    }),
+    initialBalance: state.balance,
+    initialWajibPaidInPeriod: isWajibPaidInPeriodFromState(state, currentPeriodWib),
+    state,
   };
 }
 
@@ -445,8 +503,31 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     }
     withdrawalBatch.push(buildBumpMemberDepositsSyncStmt(env.DB));
 
+    const withdrawalPeriodWib = getCurrentPeriodWib();
+    const withdrawalMetricDelta = computeSavingsMetricDelta({
+      bucket: classifyDepositMetricBucket(
+        account.md_deposit_type_code,
+        account.deposit_type_code,
+        account.deposit_type_name
+      ),
+      prevBalance: state.balance,
+      nextBalance: nextState.balance,
+      prevWajibPaidInPeriod: isWajibPaidInPeriodFromState(state, withdrawalPeriodWib),
+      nextWajibPaidInPeriod: isWajibPaidInPeriodFromState(nextState, withdrawalPeriodWib),
+      isMemberActive: isDepositAccountMetricActive({
+        accountStatus: account.status,
+        isTerminated: account.is_terminated,
+        memberStatus: account.member_status,
+        memberMembershipStatus: account.member_membership_status,
+      }),
+      periodWib: withdrawalPeriodWib,
+      nowIso,
+    });
+    if (hasNonZeroSavingsDelta(withdrawalMetricDelta)) {
+      withdrawalBatch.push(buildSavingsMetricDeltaUpdate(env.DB, withdrawalMetricDelta));
+    }
+
     await executeChunkedBatch(env.DB, withdrawalBatch, 40);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
       {
@@ -517,16 +598,18 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   for (let i = 0; i < requestedAccountIds.length; i += 80) {
     const slice = requestedAccountIds.slice(i, i + 80);
     const placeholders = slice.map(() => '?').join(', ');
+    const currentPeriodWib = getCurrentPeriodWib();
     const res = await env.DB.prepare(`${ACCOUNT_SELECT_SQL} WHERE md.id IN (${placeholders})`)
       .bind(...slice)
       .all<AccountLookupRow>();
     for (const row of res.results ?? []) {
-      const bundle = buildAccountBundleFromRow(row);
+      const bundle = buildAccountBundleFromRow(row, currentPeriodWib);
       bundlesById.set(bundle.accountId, bundle);
       accountIdByPair.set(`${bundle.memberId}:${bundle.depositTypeId}`, bundle.accountId);
     }
   }
 
+  const depositCurrentPeriodWib = getCurrentPeriodWib();
   if (requestedMemberIds.length > 0) {
     const typesRes = await env.DB.prepare(
       'SELECT id, code, name, usage_mode FROM deposit_types'
@@ -537,7 +620,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       const slice = requestedMemberIds.slice(i, i + 80);
       const placeholders = slice.map(() => '?').join(', ');
       const [mRes, existingRes] = await Promise.all([
-        env.DB.prepare(`SELECT id, nrp, nama FROM anggota WHERE id IN (${placeholders})`)
+        env.DB.prepare(
+          `SELECT id, nrp, nama, status, membership_status FROM anggota WHERE id IN (${placeholders})`
+        )
           .bind(...slice)
           .all<MemberLookupRow>(),
         env.DB.prepare(`${ACCOUNT_SELECT_SQL} WHERE md.member_id IN (${placeholders})`)
@@ -550,7 +635,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
       for (const row of existingRes.results ?? []) {
         if (!bundlesById.has(row.id)) {
-          const bundle = buildAccountBundleFromRow(row);
+          const bundle = buildAccountBundleFromRow(row, depositCurrentPeriodWib);
           bundlesById.set(bundle.accountId, bundle);
           accountIdByPair.set(`${bundle.memberId}:${bundle.depositTypeId}`, bundle.accountId);
         }
@@ -660,6 +745,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           memberNrp: member.nrp,
           memberNama: member.nama,
           isNew: true,
+          isMetricActive: isDepositAccountMetricActive({
+            accountStatus: 'ACTIVE',
+            isTerminated: 0,
+            memberStatus: member.status,
+            memberMembershipStatus: member.membership_status,
+          }),
+          initialBalance: 0,
+          initialWajibPaidInPeriod: false,
           state: createDepositEngineState({
             id: newAccountId,
             member_id: member.id,
@@ -988,8 +1081,42 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   }
   mutationStatements.push(buildBumpMemberDepositsSyncStmt(env.DB));
 
+  const depositAccDelta = {
+    pokokDelta: 0,
+    wajibDelta: 0,
+    belanjaDelta: 0,
+    lebaranDelta: 0,
+    wajibPaidDelta: 0,
+    wajibUnpaidDelta: 0,
+  };
+  for (const bundle of touchedBundles) {
+    const itemDelta = computeSavingsMetricDelta({
+      bucket: classifyDepositMetricBucket(
+        bundle.state.deposit_type_code,
+        bundle.depositTypeCode,
+        bundle.depositTypeName
+      ),
+      prevBalance: bundle.initialBalance,
+      nextBalance: bundle.state.balance,
+      prevWajibPaidInPeriod: bundle.initialWajibPaidInPeriod,
+      nextWajibPaidInPeriod: isWajibPaidInPeriodFromState(bundle.state, depositCurrentPeriodWib),
+      isMemberActive: bundle.isMetricActive,
+      periodWib: depositCurrentPeriodWib,
+      nowIso,
+    });
+    accumulateSavingsDelta(depositAccDelta, itemDelta);
+  }
+  if (hasNonZeroSavingsDelta(depositAccDelta)) {
+    mutationStatements.push(
+      buildSavingsMetricDeltaUpdate(env.DB, {
+        ...depositAccDelta,
+        periodWib: depositCurrentPeriodWib,
+        nowIso,
+      })
+    );
+  }
+
   await executeChunkedBatch(env.DB, mutationStatements, 40);
-  await safeRecalculateDashboardMetrics(env.DB);
 
   const firstBundle = Array.from(touchedBundles)[0] ?? null;
   const updatedAccount = firstBundle
@@ -1041,6 +1168,8 @@ interface LegacyTxLookupRow {
   dt_usage_mode: string | null;
   member_nrp: string;
   member_nama: string;
+  member_status?: string | null;
+  member_membership_status?: string | null;
 }
 
 export const onRequestDelete: AppPagesFunction = async (context) => {
@@ -1276,8 +1405,31 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     }
     statements.push(buildBumpMemberDepositsSyncStmt(env.DB));
 
+    const cancelAPeriodWib = getCurrentPeriodWib();
+    const cancelAMetricDelta = computeSavingsMetricDelta({
+      bucket: classifyDepositMetricBucket(
+        accountRow.md_deposit_type_code,
+        accountRow.deposit_type_code,
+        accountRow.deposit_type_name
+      ),
+      prevBalance: state.balance,
+      nextBalance: nextState.balance,
+      prevWajibPaidInPeriod: isWajibPaidInPeriodFromState(state, cancelAPeriodWib),
+      nextWajibPaidInPeriod: isWajibPaidInPeriodFromState(nextState, cancelAPeriodWib),
+      isMemberActive: isDepositAccountMetricActive({
+        accountStatus: accountRow.status,
+        isTerminated: accountRow.is_terminated,
+        memberStatus: accountRow.member_status,
+        memberMembershipStatus: accountRow.member_membership_status,
+      }),
+      periodWib: cancelAPeriodWib,
+      nowIso,
+    });
+    if (hasNonZeroSavingsDelta(cancelAMetricDelta)) {
+      statements.push(buildSavingsMetricDeltaUpdate(env.DB, cancelAMetricDelta));
+    }
+
     await executeChunkedBatch(env.DB, statements, 40);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
       {
@@ -1347,7 +1499,11 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       );
     }
 
-    const updatedStates: Array<{ row: AccountLookupRow; state: DepositEngineState }> = [];
+    const updatedStates: Array<{
+      row: AccountLookupRow;
+      prevState: DepositEngineState;
+      state: DepositEngineState;
+    }> = [];
     const reversedByCashFlowRef = new Map<string, number>();
     let cancelledCount = 0;
     let totalReversedAmount = 0;
@@ -1359,7 +1515,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
         : null;
 
     for (const row of accountRows) {
-      let state = hydrateDepositEngineState(row);
+      const prevState = hydrateDepositEngineState(row);
+      let state = prevState;
       const periodsToCancel: string[] = [];
 
       if (targetPeriodKey) {
@@ -1414,7 +1571,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
         );
       }
 
-      updatedStates.push({ row, state });
+      updatedStates.push({ row, prevState, state });
     }
 
     if (cancelledCount === 0) {
@@ -1455,8 +1612,48 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     }
     statements.push(buildBumpMemberDepositsSyncStmt(env.DB));
 
+    const cancelBPeriodWib = getCurrentPeriodWib();
+    const cancelBAccDelta = {
+      pokokDelta: 0,
+      wajibDelta: 0,
+      belanjaDelta: 0,
+      lebaranDelta: 0,
+      wajibPaidDelta: 0,
+      wajibUnpaidDelta: 0,
+    };
+    for (const item of updatedStates) {
+      const itemDelta = computeSavingsMetricDelta({
+        bucket: classifyDepositMetricBucket(
+          item.row.md_deposit_type_code,
+          item.row.deposit_type_code,
+          item.row.deposit_type_name
+        ),
+        prevBalance: item.prevState.balance,
+        nextBalance: item.state.balance,
+        prevWajibPaidInPeriod: isWajibPaidInPeriodFromState(item.prevState, cancelBPeriodWib),
+        nextWajibPaidInPeriod: isWajibPaidInPeriodFromState(item.state, cancelBPeriodWib),
+        isMemberActive: isDepositAccountMetricActive({
+          accountStatus: item.row.status,
+          isTerminated: item.row.is_terminated,
+          memberStatus: item.row.member_status,
+          memberMembershipStatus: item.row.member_membership_status,
+        }),
+        periodWib: cancelBPeriodWib,
+        nowIso,
+      });
+      accumulateSavingsDelta(cancelBAccDelta, itemDelta);
+    }
+    if (hasNonZeroSavingsDelta(cancelBAccDelta)) {
+      statements.push(
+        buildSavingsMetricDeltaUpdate(env.DB, {
+          ...cancelBAccDelta,
+          periodWib: cancelBPeriodWib,
+          nowIso,
+        })
+      );
+    }
+
     await executeChunkedBatch(env.DB, statements, 40);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     const firstItem = updatedStates[0];
     return jsonResponse(
@@ -1513,7 +1710,9 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
      dty.name AS deposit_type_name,
      dty.usage_mode AS dt_usage_mode,
      a.nrp AS member_nrp,
-     a.nama AS member_nama
+     a.nama AS member_nama,
+     a.status AS member_status,
+     a.membership_status AS member_membership_status
    FROM deposit_transactions dt
    JOIN member_deposits md ON md.id = dt.member_deposit_id
    JOIN deposit_types dty ON dty.id = md.deposit_type_id
@@ -1545,7 +1744,15 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
 
   const stateByAccount = new Map<
     string,
-    { state: DepositEngineState; depositTypeId: string }
+    {
+      prevState: DepositEngineState;
+      state: DepositEngineState;
+      depositTypeId: string;
+      mdDepositTypeCode: string | null;
+      depositTypeCode: string;
+      depositTypeName: string;
+      isMetricActive: boolean;
+    }
   >();
   let totalReversedAmount = 0;
   let minAffectedDate: string | null = null;
@@ -1562,24 +1769,35 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
 
     let entry = stateByAccount.get(tx.member_deposit_id);
     if (!entry) {
+      const initialState = hydrateDepositEngineState({
+        id: tx.member_deposit_id,
+        member_id: tx.member_id,
+        deposit_type_id: tx.deposit_type_id,
+        md_deposit_type_code: tx.md_deposit_type_code,
+        deposit_type_code: tx.deposit_type_code,
+        usage_mode: tx.dt_usage_mode,
+        balance: tx.account_balance,
+        total_in_all_time: tx.total_in_all_time,
+        total_out_all_time: tx.total_out_all_time,
+        last_paid_period: tx.last_paid_period,
+        custom_monthly_rate: tx.custom_monthly_rate,
+        status: tx.status,
+        is_terminated: tx.is_terminated,
+        monthly_summary_json: tx.monthly_summary_json,
+        yearly_summary_json: tx.yearly_summary_json,
+      });
       entry = {
+        prevState: initialState,
+        state: initialState,
         depositTypeId: tx.deposit_type_id,
-        state: hydrateDepositEngineState({
-          id: tx.member_deposit_id,
-          member_id: tx.member_id,
-          deposit_type_id: tx.deposit_type_id,
-          md_deposit_type_code: tx.md_deposit_type_code,
-          deposit_type_code: tx.deposit_type_code,
-          usage_mode: tx.dt_usage_mode,
-          balance: tx.account_balance,
-          total_in_all_time: tx.total_in_all_time,
-          total_out_all_time: tx.total_out_all_time,
-          last_paid_period: tx.last_paid_period,
-          custom_monthly_rate: tx.custom_monthly_rate,
-          status: tx.status,
-          is_terminated: tx.is_terminated,
-          monthly_summary_json: tx.monthly_summary_json,
-          yearly_summary_json: tx.yearly_summary_json,
+        mdDepositTypeCode: tx.md_deposit_type_code,
+        depositTypeCode: tx.deposit_type_code,
+        depositTypeName: tx.deposit_type_name,
+        isMetricActive: isDepositAccountMetricActive({
+          accountStatus: tx.status,
+          isTerminated: tx.is_terminated,
+          memberStatus: tx.member_status,
+          memberMembershipStatus: tx.member_membership_status,
         }),
       };
       stateByAccount.set(tx.member_deposit_id, entry);
@@ -1717,8 +1935,43 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
   }
   statements.push(buildBumpMemberDepositsSyncStmt(env.DB));
 
+  const cancelCPeriodWib = getCurrentPeriodWib();
+  const cancelCAccDelta = {
+    pokokDelta: 0,
+    wajibDelta: 0,
+    belanjaDelta: 0,
+    lebaranDelta: 0,
+    wajibPaidDelta: 0,
+    wajibUnpaidDelta: 0,
+  };
+  for (const item of stateByAccount.values()) {
+    const itemDelta = computeSavingsMetricDelta({
+      bucket: classifyDepositMetricBucket(
+        item.mdDepositTypeCode,
+        item.depositTypeCode,
+        item.depositTypeName
+      ),
+      prevBalance: item.prevState.balance,
+      nextBalance: item.state.balance,
+      prevWajibPaidInPeriod: isWajibPaidInPeriodFromState(item.prevState, cancelCPeriodWib),
+      nextWajibPaidInPeriod: isWajibPaidInPeriodFromState(item.state, cancelCPeriodWib),
+      isMemberActive: item.isMetricActive,
+      periodWib: cancelCPeriodWib,
+      nowIso,
+    });
+    accumulateSavingsDelta(cancelCAccDelta, itemDelta);
+  }
+  if (hasNonZeroSavingsDelta(cancelCAccDelta)) {
+    statements.push(
+      buildSavingsMetricDeltaUpdate(env.DB, {
+        ...cancelCAccDelta,
+        periodWib: cancelCPeriodWib,
+        nowIso,
+      })
+    );
+  }
+
   await executeChunkedBatch(env.DB, statements, 40);
-  await safeRecalculateDashboardMetrics(env.DB);
 
   const firstEntry = Array.from(stateByAccount.values())[0];
   const updatedAccount = firstEntry

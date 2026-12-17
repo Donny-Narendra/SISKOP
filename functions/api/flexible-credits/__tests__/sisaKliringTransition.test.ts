@@ -1157,35 +1157,28 @@ describe('Phase 119.4 SISA_KLIRING Auto-Transitions, Orphan Audit & Dashboard Me
     );
     expect(legacyDepositQueries).toHaveLength(0);
 
-    // Fallback check when an active member_deposits row still has monthly_summary_json = '{}'
+    // Even when monthly_summary_json is '{}', dashboardMetrics reads member_deposits.balance directly
+    // without touching legacy deposit_transactions.
     db.state.memberDeposits.push({
       id: 'md-a2-lebaran',
       member_id: 'mem-a2',
       deposit_type_id: 'dt-lebaran',
       deposit_type_code: 'LEBARAN',
-      balance: 0,
-      total_in_all_time: 0,
+      balance: 120_000,
+      total_in_all_time: 120_000,
       last_paid_period: null,
       status: 'ACTIVE',
       is_terminated: 0,
       monthly_summary_json: '{}',
       created_at: '2026-01-01T00:00:00Z',
     });
-    db.state.depositTransactions.push({
-      id: 'dtx-leg-1',
-      member_deposit_id: 'md-a2-lebaran',
-      reference_no: 'KW-LEG-1',
-      amount: 120_000,
-      transaction_type: 'deposit',
-      for_month: currentMonth,
-      for_year: currentYear,
-      notes: null,
-      description: null,
-      created_at: '2026-01-15T00:00:00Z',
-    });
 
-    const metricsWithFallback = await recalculateDashboardMetrics(db as unknown as D1Database);
-    expect(metricsWithFallback.savings_lebaran_total).toBe(120_000);
+    const metricsWithoutLegacy = await recalculateDashboardMetrics(db as unknown as D1Database);
+    expect(metricsWithoutLegacy.savings_lebaran_total).toBe(120_000);
+    const allLegacyDepositQueries = db.executedSql.filter((q) =>
+      q.sql.toLowerCase().includes('deposit_transactions')
+    );
+    expect(allLegacyDepositQueries).toHaveLength(0);
     expect(db.getAuditLogTouches()).toHaveLength(0);
     expect(db.getLegacyTableWrites()).toHaveLength(0);
   });

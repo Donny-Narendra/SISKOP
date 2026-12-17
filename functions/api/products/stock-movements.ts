@@ -6,7 +6,10 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildCriticalStockDeltaUpdate,
+  computeCriticalStockDelta,
+} from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
 import {
@@ -69,6 +72,8 @@ interface ProductMiniRow {
   unit: string;
   buy_price: number;
   stock: number;
+  min_stock_alert?: number | null;
+  is_active?: number | null;
 }
 
 const VALID_MOVEMENT_TYPES = new Set([
@@ -475,7 +480,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       const slice = uniqueProductIds.slice(i, i + CHUNK);
       const placeholders = slice.map(() => '?').join(', ');
       const prodRes = await env.DB.prepare(
-        `SELECT id, sku, name, unit, buy_price, stock FROM products WHERE id IN (${placeholders})`
+        `SELECT id, sku, name, unit, buy_price, stock, min_stock_alert, is_active FROM products WHERE id IN (${placeholders})`
       )
         .bind(...slice)
         .all<ProductMiniRow>();
@@ -560,8 +565,20 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    const runningStockByProduct = new Map<string, number>();
+    let totalCriticalStockDelta = 0;
+
     for (const line of lines) {
       const prod = productMap.get(line.product_id)!;
+      const prevStock = runningStockByProduct.has(line.product_id)
+        ? runningStockByProduct.get(line.product_id)!
+        : Number(prod.stock ?? 0);
+      const nextStock = prevStock + line.qty;
+      runningStockByProduct.set(line.product_id, nextStock);
+      totalCriticalStockDelta += computeCriticalStockDelta(
+        { isActive: prod.is_active, stock: prevStock, minStockAlert: prod.min_stock_alert },
+        { isActive: prod.is_active, stock: nextStock, minStockAlert: prod.min_stock_alert }
+      );
       const effectiveCost = line.unit_cost > 0 ? line.unit_cost : Number(prod.buy_price ?? 0);
       const lineSubtotal = line.qty * effectiveCost;
 
@@ -685,9 +702,11 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (dirtyStmt) {
       statements.push(dirtyStmt);
     }
+    if (totalCriticalStockDelta !== 0) {
+      statements.push(buildCriticalStockDeltaUpdate(env.DB, totalCriticalStockDelta, nowIso));
+    }
 
     await executeChunkedBatch(env.DB, statements);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     const fetchUpdatedProducts = async () => {
       const updatedProducts: Array<ReturnType<typeof serializeProduct>> = [];
@@ -790,7 +809,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const product = await env.DB.prepare(
-    'SELECT id, sku, name, unit, buy_price, stock FROM products WHERE id = ? LIMIT 1'
+    'SELECT id, sku, name, unit, buy_price, stock, min_stock_alert, is_active FROM products WHERE id = ? LIMIT 1'
   )
     .bind(productId)
     .first<ProductMiniRow>();
@@ -895,6 +914,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   if (dirtyStmt) {
     case2Statements.push(dirtyStmt);
   }
+  const case2CriticalDelta = computeCriticalStockDelta(
+    { isActive: product.is_active, stock: currentStock, minStockAlert: product.min_stock_alert },
+    {
+      isActive: product.is_active,
+      stock: currentStock + qtyIn - qtyOut,
+      minStockAlert: product.min_stock_alert,
+    }
+  );
+  if (case2CriticalDelta !== 0) {
+    case2Statements.push(buildCriticalStockDeltaUpdate(env.DB, case2CriticalDelta, nowIso));
+  }
 
   try {
     const batchResults = await env.DB.batch(case2Statements);
@@ -911,8 +941,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
     throw err;
   }
-
-  await safeRecalculateDashboardMetrics(env.DB);
 
   const [updatedRow, syncVersion] = await Promise.all([
     env.DB.prepare(

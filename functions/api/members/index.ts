@@ -1,6 +1,9 @@
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildMemberCountDeltaUpdate,
+  safeRunDashboardStatement,
+} from '../../lib/dashboardMetrics';
 import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
@@ -261,7 +264,14 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     .run();
 
   await bumpSyncVersion(env.DB, 'anggota');
-  await safeRecalculateDashboardMetrics(env.DB);
+  const isNewMemberActive =
+    String(status || '').trim().toLowerCase() === 'aktif' &&
+    String(membershipStatus || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
+  if (isNewMemberActive) {
+    await safeRunDashboardStatement(
+      buildMemberCountDeltaUpdate(env.DB, { wajibUnpaidDelta: 1, nowIso })
+    );
+  }
 
   const created = await env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
     .bind(id)

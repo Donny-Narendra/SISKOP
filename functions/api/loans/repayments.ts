@@ -18,7 +18,14 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildLoanMetricDeltaUpdate,
+  computeLoanMetricDelta,
+  getTodayWib,
+  hasNonZeroLoanDelta,
+  type LoanMetricDeltaInput,
+  type LoanMetricSnapshotInput,
+} from '../../lib/dashboardMetrics';
 import {
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
@@ -57,6 +64,55 @@ interface RepaymentLoanRow extends LoanD1Row {
   member_membership_status?: string | null;
   lt_code?: string | null;
   loan_type_name?: string | null;
+}
+
+function toLoanMetricSnapshot(
+  row: RepaymentLoanRow,
+  nextState?: LoanEngineState,
+  nowIso?: string
+): LoanMetricSnapshotInput {
+  if (!nextState) {
+    return {
+      ...row,
+      member_status: row.member_status_legacy ?? 'aktif',
+    };
+  }
+  return {
+    ...row,
+    member_status: row.member_status_legacy ?? 'aktif',
+    status: nextState.status === 'PAID' ? 'paid' : 'active',
+    paid_terms_count: nextState.paid_terms_count,
+    paid_principal: nextState.paid_principal,
+    remaining_principal: nextState.remaining_principal,
+    sisa_pinjaman: nextState.remaining_principal,
+    next_unpaid_period: nextState.next_unpaid_period,
+    closed_at: nextState.status === 'PAID' ? (nextState.closed_at ?? nowIso ?? null) : null,
+    closed_reason: nextState.closed_reason ?? null,
+    payment_history_json: JSON.stringify(nextState.payment_history),
+    monthly_summary_json: JSON.stringify(nextState.monthly_summary),
+    yearly_summary_json: JSON.stringify(nextState.yearly_summary),
+    updated_at: nowIso ?? row.updated_at,
+  };
+}
+
+function accumulateLoanDelta(
+  target: Required<
+    Pick<
+      LoanMetricDeltaInput,
+      | 'activeLoansCountDelta'
+      | 'activeLoansBalanceDelta'
+      | 'paidOffLoansYearCountDelta'
+      | 'installmentPaidDelta'
+      | 'installmentUnpaidDelta'
+    >
+  >,
+  delta: LoanMetricDeltaInput
+): void {
+  target.activeLoansCountDelta += delta.activeLoansCountDelta ?? 0;
+  target.activeLoansBalanceDelta += delta.activeLoansBalanceDelta ?? 0;
+  target.paidOffLoansYearCountDelta += delta.paidOffLoansYearCountDelta ?? 0;
+  target.installmentPaidDelta += delta.installmentPaidDelta ?? 0;
+  target.installmentUnpaidDelta += delta.installmentUnpaidDelta ?? 0;
 }
 
 interface LegacyScheduleLookupRow {
@@ -995,6 +1051,16 @@ async function handleBatchFifoRepayment(
   >();
 
   const loanUpdateStmts: D1PreparedStatement[] = [];
+  const batchMetricTodayWib = getTodayWib();
+  const batchMetricPeriodWib = batchMetricTodayWib.slice(0, 7);
+  const batchMetricYearWib = Number(batchMetricTodayWib.slice(0, 4));
+  const batchAccLoanDelta = {
+    activeLoansCountDelta: 0,
+    activeLoansBalanceDelta: 0,
+    paidOffLoansYearCountDelta: 0,
+    installmentPaidDelta: 0,
+    installmentUnpaidDelta: 0,
+  };
   let totalInstallmentsPaid = 0;
   let totalAmountCollected = 0;
   let successCount = 0;
@@ -1054,6 +1120,18 @@ async function handleBatchFifoRepayment(
       })
     );
 
+    const itemLoanDelta = computeLoanMetricDelta(
+      toLoanMetricSnapshot(loanRow),
+      toLoanMetricSnapshot(loanRow, nextState, nowIso),
+      {
+        todayWib: batchMetricTodayWib,
+        currentPeriodWib: batchMetricPeriodWib,
+        currentYearWib: batchMetricYearWib,
+        nowIso,
+      }
+    );
+    accumulateLoanDelta(batchAccLoanDelta, itemLoanDelta);
+
     successCount += 1;
   }
 
@@ -1111,9 +1189,18 @@ async function handleBatchFifoRepayment(
     }
 
     statements.push(buildBumpActiveLoansSyncStmt(db));
+    if (hasNonZeroLoanDelta(batchAccLoanDelta)) {
+      statements.push(
+        buildLoanMetricDeltaUpdate(db, {
+          ...batchAccLoanDelta,
+          periodWib: batchMetricPeriodWib,
+          yearWib: batchMetricYearWib,
+          nowIso,
+        })
+      );
+    }
 
     await executeChunkedBatch(db, statements, 40);
-    await safeRecalculateDashboardMetrics(db);
   }
 
   return jsonResponse(
@@ -1541,6 +1628,17 @@ async function handleCancelPembayaran(
   >();
   const summaryItems: Array<Record<string, unknown>> = [];
 
+  const cancelMetricTodayWib = getTodayWib();
+  const cancelMetricPeriodWib = cancelMetricTodayWib.slice(0, 7);
+  const cancelMetricYearWib = Number(cancelMetricTodayWib.slice(0, 4));
+  const cancelAccLoanDelta = {
+    activeLoansCountDelta: 0,
+    activeLoansBalanceDelta: 0,
+    paidOffLoansYearCountDelta: 0,
+    installmentPaidDelta: 0,
+    installmentUnpaidDelta: 0,
+  };
+
   for (const [loanId, nextState] of workingStatesByLoanId.entries()) {
     const initialState = initialStatesByLoanId.get(loanId)!;
     const loanRow = preloadedLoansById.get(loanId)!;
@@ -1561,6 +1659,18 @@ async function handleCancelPembayaran(
         clearSettlementOnReopen: initialState.status === 'PAID' && nextState.status === 'ACTIVE',
       })
     );
+
+    const itemCancelDelta = computeLoanMetricDelta(
+      toLoanMetricSnapshot(loanRow),
+      toLoanMetricSnapshot(loanRow, nextState, nowIso),
+      {
+        todayWib: cancelMetricTodayWib,
+        currentPeriodWib: cancelMetricPeriodWib,
+        currentYearWib: cancelMetricYearWib,
+        nowIso,
+      }
+    );
+    accumulateLoanDelta(cancelAccLoanDelta, itemCancelDelta);
 
     summaryItems.push({
       loanId: loanRow.id,
@@ -1623,6 +1733,16 @@ async function handleCancelPembayaran(
     statements.push(dirtyStmt);
   }
   statements.push(buildBumpActiveLoansSyncStmt(db));
+  if (hasNonZeroLoanDelta(cancelAccLoanDelta)) {
+    statements.push(
+      buildLoanMetricDeltaUpdate(db, {
+        ...cancelAccLoanDelta,
+        periodWib: cancelMetricPeriodWib,
+        yearWib: cancelMetricYearWib,
+        nowIso,
+      })
+    );
+  }
 
   try {
     await executeChunkedBatch(db, statements, 40);
@@ -1640,8 +1760,6 @@ async function handleCancelPembayaran(
     }
     throw err;
   }
-
-  await safeRecalculateDashboardMetrics(db);
 
   const singleSummary = summaryItems.length === 1 ? summaryItems[0]! : null;
 
@@ -1927,8 +2045,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (dirtyStmt) statements.push(dirtyStmt);
     statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
+    const multiPeriodDelta = computeLoanMetricDelta(
+      toLoanMetricSnapshot(loanRow),
+      toLoanMetricSnapshot(loanRow, workingState, nowIso),
+      { nowIso }
+    );
+    if (hasNonZeroLoanDelta(multiPeriodDelta)) {
+      statements.push(buildLoanMetricDeltaUpdate(env.DB, multiPeriodDelta));
+    }
+
     await executeChunkedBatch(env.DB, statements, 40);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
       {
@@ -2119,8 +2245,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (dirtyStmt) statements.push(dirtyStmt);
     statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
+    const clearanceDelta = computeLoanMetricDelta(
+      toLoanMetricSnapshot(loanRow),
+      toLoanMetricSnapshot(loanRow, settled.nextState, nowIso),
+      { nowIso }
+    );
+    if (hasNonZeroLoanDelta(clearanceDelta)) {
+      statements.push(buildLoanMetricDeltaUpdate(env.DB, clearanceDelta));
+    }
+
     await executeChunkedBatch(env.DB, statements, 40);
-    await safeRecalculateDashboardMetrics(env.DB);
 
     return jsonResponse(
       {
@@ -2322,8 +2456,16 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
   if (dirtyStmt) statements.push(dirtyStmt);
   statements.push(buildBumpActiveLoansSyncStmt(env.DB));
 
+  const singleRepayDelta = computeLoanMetricDelta(
+    toLoanMetricSnapshot(loanRow),
+    toLoanMetricSnapshot(loanRow, workingState, nowIso),
+    { nowIso }
+  );
+  if (hasNonZeroLoanDelta(singleRepayDelta)) {
+    statements.push(buildLoanMetricDeltaUpdate(env.DB, singleRepayDelta));
+  }
+
   await executeChunkedBatch(env.DB, statements, 40);
-  await safeRecalculateDashboardMetrics(env.DB);
 
   return jsonResponse(
     {
