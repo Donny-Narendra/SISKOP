@@ -1732,7 +1732,9 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       expect(html).toContain('LOAN-1795334228834');
       expect(html).toContain('Rp 1.100.000');
       expect(html).toContain('1 / 3 Bln');
-      expect(html).toContain('bg-emerald-50 border border-emerald-200 font-semibold">1.100.000');
+      expect(html).toContain(
+        'bg-emerald-50 border border-emerald-200 font-semibold"><span data-origin-value="true" data-origin="VIRTUAL_COMPUTED">1.100.000</span>'
+      );
       expect(html).toContain('<span class="text-emerald-400 font-semibold">Lunas</span>');
       expect(html).toContain('<span>Terbayar:</span><span>Rp 1.100.000</span>');
       expect(html).toContain('<span>Sisa Angsuran:</span><span>Rp 2.200.000</span>');
@@ -1848,15 +1850,21 @@ describe('LoanMatrix Page Component - Dynamic Year Dropdown & Matrix Integration
       expect(html).toContain('Anggota Tes 2');
       expect(html).toContain('LOAN-1795334228834');
       expect(html).toContain('1 / 3 Bln');
-      expect(html).toContain('bg-emerald-50 border border-emerald-200 font-semibold">1.100.000');
+      expect(html).toContain(
+        'bg-emerald-50 border border-emerald-200 font-semibold"><span data-origin-value="true" data-origin="VIRTUAL_COMPUTED">1.100.000</span>'
+      );
 
       expect(html).toContain('anggota tes 1');
       expect(html).toContain('LOAN-1795333396946');
       expect(html).toContain('1 / 11 Bln');
-      expect(html).toContain('bg-emerald-50 border border-emerald-200 font-semibold">200.000');
+      expect(html).toContain(
+        'bg-emerald-50 border border-emerald-200 font-semibold"><span data-origin-value="true" data-origin="VIRTUAL_COMPUTED">200.000</span>'
+      );
 
       expect(html).toContain('<span class="text-emerald-400 font-semibold">Lunas</span>');
-      expect(html).toContain('bg-emerald-100 text-emerald-700">100%</div>');
+      expect(html).toContain(
+        'bg-emerald-100 text-emerald-700"><span data-origin-value="true" data-origin="VIRTUAL_COMPUTED">100%</span></div>'
+      );
       expect(html).not.toContain('>0 / 3 Bln<');
       expect(html).not.toContain('>0 / 11 Bln<');
     });

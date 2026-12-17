@@ -76,11 +76,13 @@ describe('loanMatrixService - getLoanMatrixAvailableYears', () => {
     vi.useRealTimers();
   });
 
-  it('Kasus 1: Tidak ada pinjaman aktif -> mengembalikan [currentYear]', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({ loans: [], schedules: [] });
+  it('Kasus 1: Tidak ada pinjaman aktif -> mengembalikan [currentYear] tanpa menembak /api/loans/matrix?include_paid=true', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({ loans: [] });
 
     const years = await getLoanMatrixAvailableYears();
-    expect(apiFetch).toHaveBeenCalledWith('/api/loans/matrix?include_paid=true', { method: 'GET' });
+    expect(apiFetch).not.toHaveBeenCalledWith('/api/loans/matrix?include_paid=true', {
+      method: 'GET',
+    });
     expect(years).toEqual([currentYear]);
   });
 
@@ -109,9 +111,10 @@ describe('loanMatrixService - getLoanMatrixAvailableYears', () => {
           status: 'active',
           disbursed_at: '2024-01-15T00:00:00.000Z',
           created_at: '2024-01-10T00:00:00.000Z',
+          first_due_period: '2024-02',
+          agreed_tenor_months: 57,
         },
       ],
-      schedules: [{ due_date: '2028-10-01' }],
     });
 
     const years = await getLoanMatrixAvailableYears();
@@ -1313,9 +1316,10 @@ describe('loanMatrixService - Pelacakan Jadwal Penuh Pinjaman (Full Schedule Tra
           status: 'active',
           disbursed_at: '2023-01-10T00:00:00.000Z',
           created_at: '2023-01-01T00:00:00.000Z',
+          first_due_period: '2023-02',
+          agreed_tenor_months: 69,
         },
       ],
-      schedules: [{ due_date: '2028-10-01' }],
     });
 
     const years = await getLoanMatrixAvailableYears();

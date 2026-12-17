@@ -1807,10 +1807,15 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     const cancelSingleBody = (await cancelSingleRes.json()) as {
       reversedAmount: number;
       remainingPrincipal: number;
+      updated_loan?: { id: string; paid_terms_count: number; remaining_principal: number };
+      sync_version?: number;
     };
     bodies.push(cancelSingleBody);
     expect(cancelSingleBody.reversedAmount).toBe(1_000_000);
     expect(cancelSingleBody.remainingPrincipal).toBe(12_000_000);
+    expect(cancelSingleBody.updated_loan?.id).toBe('loan-b1');
+    expect(cancelSingleBody.updated_loan?.paid_terms_count).toBe(0);
+    expect(cancelSingleBody.updated_loan?.remaining_principal).toBe(12_000_000);
     expect(db.state.loans.find((l) => l.id === 'loan-b1')?.paid_terms_count).toBe(0);
     expect(db.state.loans.find((l) => l.id === 'loan-b1')?.next_unpaid_period).toBe('2026-02');
     expect(db.state.cashFlows).toHaveLength(1);

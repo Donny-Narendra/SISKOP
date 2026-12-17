@@ -33,6 +33,7 @@ import {
   parseVirtualLoanScheduleId,
 } from '../../shared/engines/loanScheduleEngine';
 import { formatCurrency } from '../../utils/formatCurrency';
+import { DataOriginScope, DataOriginValue } from '../common/DataOriginScope';
 import { generateLoanReceiptNumber } from '../../utils/receiptGenerator';
 
 export interface LoanScheduleModalProps {
@@ -618,14 +619,14 @@ export default function LoanScheduleModal({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-slate-800">
+                <h2 data-origin-static="true" className="text-lg font-bold text-slate-800">
                   Buku Bantu Angsuran Pinjaman (Interactive Grid)
                 </h2>
-                <span className="text-xs bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full border border-emerald-300">
+                <span data-origin-static="true" className="text-xs bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full border border-emerald-300">
                   Real-time
                 </span>
               </div>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p data-origin-static="true" className="text-xs text-slate-500 mt-0.5">
                 Monitoring dan pencocokan pelunasan jadwal angsuran pinjaman per periode tenor secara interaktif.
               </p>
             </div>
@@ -640,19 +641,23 @@ export default function LoanScheduleModal({
         </div>
 
         {/* Member Profile Bar */}
-        <div className="px-6 py-3.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-4 text-xs">
+        <DataOriginScope
+          source={data}
+          fallback="INDEXEDDB_CACHE"
+          className="px-6 py-3.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-4 text-xs"
+        >
           <div className="flex flex-wrap items-center gap-6">
             <div className="flex items-center gap-2">
               <User className="w-4 h-4 text-slate-400" />
               <div>
-                <span className="text-slate-500">Anggota: </span>
+                <span data-origin-static="true" className="text-slate-500">Anggota: </span>
                 <span className="font-bold text-slate-800">{memberName || data?.memberName || '-'}</span>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-slate-400" />
               <div>
-                <span className="text-slate-500">NRP: </span>
+                <span data-origin-static="true" className="text-slate-500">NRP: </span>
                 <span className="font-mono font-semibold text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">
                   {memberNrp || data?.memberNrp || '-'}
                 </span>
@@ -661,21 +666,21 @@ export default function LoanScheduleModal({
             <div className="flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-slate-400" />
               <div>
-                <span className="text-slate-500">No. Pinjaman: </span>
+                <span data-origin-static="true" className="text-slate-500">No. Pinjaman: </span>
                 <span className="font-semibold text-slate-700">{data?.loanNumber || '-'}</span>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-slate-400" />
               <div>
-                <span className="text-slate-500">Tenor: </span>
+                <span data-origin-static="true" className="text-slate-500">Tenor: </span>
                 <span className="font-semibold text-slate-700">{data ? `${data.tenor} Bulan` : '-'}</span>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <Calendar className="w-4 h-4 text-slate-400" />
               <div>
-                <span className="text-slate-500">Tgl Pencairan: </span>
+                <span data-origin-static="true" className="text-slate-500">Tgl Pencairan: </span>
                 <span className="font-semibold text-slate-700">{formatDateIndo(data?.disbursedAt)}</span>
               </div>
             </div>
@@ -684,12 +689,12 @@ export default function LoanScheduleModal({
           {/* Saldo Comparison Header Bar */}
           <div className="flex items-center gap-3 bg-slate-50 px-3.5 py-1.5 rounded-xl border border-slate-200">
             <div>
-              <span className="text-[11px] text-slate-500">Total Terbayar: </span>
-              <span className="font-bold text-slate-800 font-mono text-xs">{formatCurrency(totalPaid)}</span>
+              <span data-origin-static="true" className="text-[11px] text-slate-500">Total Terbayar: </span>
+              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold text-slate-800 font-mono text-xs">{formatCurrency(totalPaid)}</DataOriginValue>
             </div>
-            <span className="text-slate-300">vs</span>
+            <span data-origin-static="true" className="text-slate-300">vs</span>
             <div>
-              <span className="text-[11px] text-slate-500">Total Pinjaman: </span>
+              <span data-origin-static="true" className="text-[11px] text-slate-500">Total Pinjaman: </span>
               <span className="font-bold text-slate-800 font-mono text-xs">{formatCurrency(principal)}</span>
             </div>
             <div className="ml-1">
@@ -701,12 +706,12 @@ export default function LoanScheduleModal({
               ) : (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-300">
                   <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
-                  Sisa Pinjaman: {formatCurrency(sisa)}
+                  Sisa Pinjaman: <DataOriginValue origin="VIRTUAL_COMPUTED">{formatCurrency(sisa)}</DataOriginValue>
                 </span>
               )}
             </div>
           </div>
-        </div>
+        </DataOriginScope>
 
         {/* Keterangan Status */}
         <div className="px-6 py-2.5 bg-slate-100/60 border-b border-slate-200 flex flex-wrap items-center justify-end gap-3">
@@ -840,18 +845,19 @@ export default function LoanScheduleModal({
               {/* Table Grid Horizontal */}
               <div ref={scrollContainerRef} className="overflow-x-auto">
                 <table className="w-full text-xs text-center border-collapse">
-                  <thead>
+                  <thead data-origin-static="true">
                     <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
-                      <th className="sticky left-0 bg-slate-100 z-10 py-2.5 px-3 text-left border-r border-slate-200 min-w-[140px]">
+                      <th data-origin-static="true" className="sticky left-0 bg-slate-100 z-10 py-2.5 px-3 text-left border-r border-slate-200 min-w-[140px]">
                         Periode &amp; Item
                       </th>
                       {showOpeningBalanceCol && (
                         <th
+                          data-origin-static="true"
                           data-testid="opening-balance-col-header"
                           className="py-2.5 px-3 text-center border-r border-amber-200 bg-amber-50/70 min-w-[165px] whitespace-nowrap"
                         >
-                          <div className="text-slate-800 font-bold">Saldo Awal Terangsur</div>
-                          <div className="text-[10px] font-medium text-amber-700">
+                          <div data-origin-static="true" className="text-slate-800 font-bold">Saldo Awal Terangsur</div>
+                          <div data-origin-static="true" className="text-[10px] font-medium text-amber-700">
                             Sah per {formattedCutoffDate}
                           </div>
                         </th>
@@ -859,6 +865,7 @@ export default function LoanScheduleModal({
                       {displayedPeriods.map(period => (
                         <th
                           key={period.id}
+                          data-origin-static="true"
                           ref={period.isCurrentMonth ? currentMonthColRef : null}
                           data-testid={period.isCurrentMonth ? 'current-month-col' : undefined}
                           className={`py-2.5 px-2 border-r border-slate-200 min-w-[84px] whitespace-nowrap transition-colors ${
@@ -978,13 +985,14 @@ export default function LoanScheduleModal({
                                   <FileText className="w-3.5 h-3.5" />
                                 </button>
                               </div>
-                              <span
+                              <DataOriginValue
+                                origin="VIRTUAL_COMPUTED"
                                 className={`text-[10px] px-1.5 py-0.5 rounded border leading-none font-mono ${badgeClass}`}
                                 title={`Target Angsuran: ${formatCurrency(period.targetAmount)} (Terbayar: ${formatCurrency(period.paidAmount)})`}
                                 data-testid={`badge-period-${period.periodNumber}`}
                               >
                                 {badgeLabel}
-                              </span>
+                              </DataOriginValue>
                             </div>
                           </td>
                         );
