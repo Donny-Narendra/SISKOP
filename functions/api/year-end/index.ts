@@ -209,6 +209,9 @@ export interface YearEndClosingPreviewD1 {
     periodMonth?: number;
     cutoffDate?: string;
   };
+  previewStamp?: string;
+  memberProfilesSkipped?: boolean;
+  activeStoreCreditByMember?: Record<string, number>;
 }
 
 export const STAMP_SYNC_TABLES = [
@@ -996,6 +999,7 @@ export async function computeYearEndPreviewD1(
   const exMemberUnclaimedMode = normalizeExMemberUnclaimedShuMode(
     overrides?.exMemberUnclaimedShuMode
   );
+  const skipMemberProfiles = Boolean(overrides?.skipMemberProfiles);
   const existingClosingRow = await db
     .prepare("SELECT * FROM fiscal_year_closings WHERE fiscal_year = ? AND status = 'CLOSED' LIMIT 1")
     .bind(fiscalYear)
@@ -1003,7 +1007,16 @@ export async function computeYearEndPreviewD1(
 
   if (existingClosingRow) {
     const closing = mapClosingRecord(existingClosingRow);
-    const [distRes, settlementsRes, loansMetaRes] = await Promise.all([
+    const [
+      distRes,
+      settlementsRes,
+      loansMetaRes,
+      liquidity,
+      fmsRes,
+      syncRes,
+      settingsRow,
+      monthlyAggRow,
+    ] = await Promise.all([
       db
         .prepare(
           `SELECT smd.*, a.nrp, a.nama, a.satker, a.nomor_referensi, a.tanggal_lahir,
@@ -1018,7 +1031,7 @@ export async function computeYearEndPreviewD1(
         .prepare(
           `SELECT id, member_id, settlement_date, settlement_type, residual_credit_id,
                   shu_eligible_year, shu_status, shu_closing_id,
-                  shu_distributed_amount, shu_compensated_amount, shu_payout_mode
+                  shu_distributed_amount, shu_compensated_amount, shu_payout_mode, updated_at
            FROM member_settlements
            WHERE shu_closing_id = ? OR shu_eligible_year = ?`
         )
@@ -1035,6 +1048,7 @@ export async function computeYearEndPreviewD1(
           shu_distributed_amount: number | null;
           shu_compensated_amount: number | null;
           shu_payout_mode: string | null;
+          updated_at?: string | null;
         }>(),
       db
         .prepare(
@@ -1049,6 +1063,37 @@ export async function computeYearEndPreviewD1(
           created_at: string | null;
           monthly_summary_json: string | null;
         }>(),
+      computeAnnualShuLiquidityD1(db, fiscalYear),
+      db
+        .prepare(
+          `SELECT period_month, needs_recalc, updated_at
+           FROM fiscal_monthly_summaries
+           WHERE fiscal_year = ?
+           ORDER BY period_month ASC`
+        )
+        .bind(fiscalYear)
+        .all<{ period_month: number; needs_recalc: number; updated_at: string | null }>(),
+      db
+        .prepare(
+          `SELECT table_name, version, updated_at
+           FROM sync_versions
+           WHERE table_name IN ('anggota', 'member_deposits', 'active_loans', 'flexible_credits')`
+        )
+        .all<{ table_name: string; version: number; updated_at: string | null }>(),
+      db
+        .prepare('SELECT * FROM rat_shu_settings WHERE fiscal_year = ? LIMIT 1')
+        .bind(fiscalYear)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt,
+                  COALESCE(MAX(period_month), 0) AS max_period_month,
+                  MAX(updated_at) AS max_updated_at
+           FROM monthly_closings
+           WHERE fiscal_year = ?`
+        )
+        .bind(fiscalYear)
+        .first<{ cnt: number; max_period_month: number; max_updated_at: string | null }>(),
     ]);
 
     const settlementByMemberId = new Map<
@@ -1151,7 +1196,6 @@ export async function computeYearEndPreviewD1(
       fiscalYear
     );
 
-    const liquidity = await computeAnnualShuLiquidityD1(db, fiscalYear);
     const closedAlloc = calculateShuAllocation(
       closing.net_shu_amount,
       normalizeRatSettings(
@@ -1167,6 +1211,34 @@ export async function computeYearEndPreviewD1(
         fiscalYear
       )
     );
+
+    const stampSettings = settingsRow
+      ? normalizeRatSettings(settingsRow as Partial<RatShuSettingsD1>, fiscalYear)
+      : createDefaultRatSettings(fiscalYear);
+    const pendingForStamp = (settlementsRes.results ?? []).filter(
+      (s) =>
+        Number(s.shu_eligible_year) === fiscalYear &&
+        String(s.shu_status || '').toUpperCase() === 'PENDING_RAT'
+    );
+    const closedMonthlyStamp = extractMonthlyAggStamp(monthlyAggRow);
+    const closedPreviewStamp = buildYearEndPreviewStamp({
+      fiscalMonthlySummaries: fmsRes.results ?? [],
+      syncVersions: normalizeStampSyncVersions(syncRes.results ?? []),
+      settingsUpdatedAt:
+        settingsRow && settingsRow.updated_at ? String(settingsRow.updated_at) : null,
+      settings: stampSettings,
+      closingStatus: String(existingClosingRow.status ?? 'CLOSED'),
+      closingUpdatedAt: String(
+        existingClosingRow.executed_at ?? existingClosingRow.closing_date ?? ''
+      ),
+      monthlyArchiveCount: closedMonthlyStamp.monthlyArchiveCount,
+      monthlyMaxPeriodMonth: closedMonthlyStamp.monthlyMaxPeriodMonth,
+      monthlyMaxUpdatedAt: closedMonthlyStamp.monthlyMaxUpdatedAt,
+      pendingSettlementCount: pendingForStamp.length,
+      pendingSettlementMaxUpdatedAt: pickMaxTimestamp(
+        pendingForStamp.map((s) => s.updated_at)
+      ),
+    });
 
     const opnameNetImpact =
       closing.net_shu_amount -
@@ -1220,6 +1292,8 @@ export async function computeYearEndPreviewD1(
       exMemberShuTotal,
       prunedLoansCandidateCount,
       memberSnapshotSource: { source: 'live_recalculation' },
+      previewStamp: closedPreviewStamp,
+      memberProfilesSkipped: skipMemberProfiles,
     };
   }
 
@@ -1251,6 +1325,9 @@ export async function computeYearEndPreviewD1(
     refClosingRow,
     flexibleCreditsRes,
     pendingSettlementsRes,
+    fmsRes,
+    syncRes,
+    monthlyAggRow,
   ] = await Promise.all([
     db
       .prepare(
@@ -1324,21 +1401,34 @@ export async function computeYearEndPreviewD1(
           start_date: string | null;
         }
       >(),
-    db
-      .prepare(
-        `SELECT id, nrp, nama, tanggal_lahir, nomor_referensi, satker, status, membership_status
-         FROM anggota`
-      )
-      .all<{
-        id: string;
-        nrp: string;
-        nama: string;
-        tanggal_lahir: string | null;
-        nomor_referensi: string | null;
-        satker: string | null;
-        status: string;
-        membership_status: string;
-      }>(),
+    skipMemberProfiles
+      ? Promise.resolve({
+          results: [] as Array<{
+            id: string;
+            nrp: string;
+            nama: string;
+            tanggal_lahir: string | null;
+            nomor_referensi: string | null;
+            satker: string | null;
+            status: string;
+            membership_status: string;
+          }>,
+        })
+      : db
+          .prepare(
+            `SELECT id, nrp, nama, tanggal_lahir, nomor_referensi, satker, status, membership_status
+             FROM anggota`
+          )
+          .all<{
+            id: string;
+            nrp: string;
+            nama: string;
+            tanggal_lahir: string | null;
+            nomor_referensi: string | null;
+            satker: string | null;
+            status: string;
+            membership_status: string;
+          }>(),
     db
       .prepare(
         `SELECT id, member_id, deposit_type_id, deposit_type_code, status, balance,
@@ -1385,7 +1475,7 @@ export async function computeYearEndPreviewD1(
       .prepare(
         `SELECT ms.id, ms.member_id, ms.settlement_date, ms.settlement_type,
                 ms.residual_credit_id, ms.shu_eligible_year, ms.shu_status,
-                ms.shu_basis_savings_json, ms.shu_basis_usaha_json,
+                ms.shu_basis_savings_json, ms.shu_basis_usaha_json, ms.updated_at,
                 a.nrp AS a_nrp, a.nama AS a_nama, a.nomor_referensi AS a_nomor_referensi,
                 a.satker AS a_satker, a.tanggal_lahir AS a_tanggal_lahir,
                 a.status AS a_status, a.membership_status AS a_membership_status
@@ -1406,6 +1496,7 @@ export async function computeYearEndPreviewD1(
         shu_status: string;
         shu_basis_savings_json: string | null;
         shu_basis_usaha_json: string | null;
+        updated_at: string | null;
         a_nrp: string | null;
         a_nama: string | null;
         a_nomor_referensi: string | null;
@@ -1414,6 +1505,32 @@ export async function computeYearEndPreviewD1(
         a_status: string | null;
         a_membership_status: string | null;
       }>(),
+    db
+      .prepare(
+        `SELECT period_month, needs_recalc, updated_at
+         FROM fiscal_monthly_summaries
+         WHERE fiscal_year = ?
+         ORDER BY period_month ASC`
+      )
+      .bind(fiscalYear)
+      .all<{ period_month: number; needs_recalc: number; updated_at: string | null }>(),
+    db
+      .prepare(
+        `SELECT table_name, version, updated_at
+         FROM sync_versions
+         WHERE table_name IN ('anggota', 'member_deposits', 'active_loans', 'flexible_credits')`
+      )
+      .all<{ table_name: string; version: number; updated_at: string | null }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(MAX(period_month), 0) AS max_period_month,
+                MAX(updated_at) AS max_updated_at
+         FROM monthly_closings
+         WHERE fiscal_year = ?`
+      )
+      .bind(fiscalYear)
+      .first<{ cnt: number; max_period_month: number; max_updated_at: string | null }>(),
   ]);
 
   // 4 tabel legacy sudah 100% cutover ke 3 Mesin aktif — 0 scan tabel legacy
@@ -1610,6 +1727,15 @@ export async function computeYearEndPreviewD1(
   }
   const closingStoreReceivable = flexBonYearEnd.totalRemainingAsOf + legacyStoreReceivable;
 
+  const pendingSettlementByMemberId = new Map<
+    string,
+    NonNullable<typeof pendingSettlementsRes.results>[number]
+  >();
+  for (const ms of pendingSettlementsRes.results ?? []) {
+    if (!ms.member_id) continue;
+    pendingSettlementByMemberId.set(ms.member_id, ms);
+  }
+
   // 4. Simpanan Anggota Aktif s/d 31 Des {fiscalYear} (Mesin 2 JSON + fallback pra-cutover deposit_transactions)
   const activeMembers = (anggotaRes.results ?? []).filter(
     (m) =>
@@ -1635,7 +1761,16 @@ export async function computeYearEndPreviewD1(
   const endPeriodKey = `${fiscalYear}-12`;
   const memberSavingsMap = new Map<string, number>();
   for (const md of memberDepositsRes.results ?? []) {
-    if (!activeMemberIds.has(md.member_id)) continue;
+    if (skipMemberProfiles) {
+      if (
+        String(md.status || 'ACTIVE').toUpperCase() !== 'ACTIVE' ||
+        pendingSettlementByMemberId.has(md.member_id)
+      ) {
+        continue;
+      }
+    } else if (!activeMemberIds.has(md.member_id)) {
+      continue;
+    }
     const monthlySummary = parseDepositSummaryJson(md.monthly_summary_json);
     const allPeriodKeys = Object.keys(monthlySummary)
       .filter((k) => isValidPeriodKey(k))
@@ -1729,15 +1864,6 @@ export async function computeYearEndPreviewD1(
     }
   }
 
-  const pendingSettlementByMemberId = new Map<
-    string,
-    NonNullable<typeof pendingSettlementsRes.results>[number]
-  >();
-  for (const ms of pendingSettlementsRes.results ?? []) {
-    if (!ms.member_id) continue;
-    pendingSettlementByMemberId.set(ms.member_id, ms);
-  }
-
   let memberSnapshotSource: YearEndClosingPreviewD1['memberSnapshotSource'] = {
     source: 'live_recalculation',
   };
@@ -1759,21 +1885,34 @@ export async function computeYearEndPreviewD1(
   }
 
   let memberInputs: MemberShuContributionInput[] = [];
+  let usedMonthlyMemberSnapshot = false;
 
   if (refClosingRow) {
-    const mmsRes = await db
-      .prepare(
-        `SELECT mms.*, a.nrp AS a_nrp, a.nama AS a_nama, a.nomor_referensi, a.satker, a.tanggal_lahir
-         FROM monthly_member_summaries mms
-         LEFT JOIN anggota a ON a.id = mms.member_id
-         WHERE mms.fiscal_year = ? AND mms.period_month = ?`
-      )
-      .bind(fiscalYear, refClosingRow.period_month)
-      .all<Record<string, unknown>>();
+    const mmsRes = skipMemberProfiles
+      ? await db
+          .prepare(
+            `SELECT member_id, member_status, closing_savings_total, ytd_shopping, ytd_loan_margin
+             FROM monthly_member_summaries
+             WHERE fiscal_year = ? AND period_month = ?`
+          )
+          .bind(fiscalYear, refClosingRow.period_month)
+          .all<Record<string, unknown>>()
+      : await db
+          .prepare(
+            `SELECT mms.*, a.nrp AS a_nrp, a.nama AS a_nama, a.nomor_referensi, a.satker, a.tanggal_lahir
+             FROM monthly_member_summaries mms
+             LEFT JOIN anggota a ON a.id = mms.member_id
+             WHERE mms.fiscal_year = ? AND mms.period_month = ?`
+          )
+          .bind(fiscalYear, refClosingRow.period_month)
+          .all<Record<string, unknown>>();
 
     const activeSnapshots = (mmsRes.results ?? []).filter((r) => {
       const mId = String(r.member_id || '');
       if (!mId || pendingSettlementByMemberId.has(mId)) return false;
+      if (skipMemberProfiles) {
+        return String(r.member_status || '').toUpperCase() === 'ACTIVE';
+      }
       return (
         String(r.member_status || '').toUpperCase() === 'ACTIVE' &&
         (activeMemberIds.size === 0 || activeMemberIds.has(mId))
@@ -1781,28 +1920,55 @@ export async function computeYearEndPreviewD1(
     });
 
     if (activeSnapshots.length > 0) {
-      memberInputs = activeSnapshots.map((r) => {
-        const mId = String(r.member_id);
-        const meta = anggotaMap.get(mId);
-        return {
-          memberId: mId,
-          nrp: String(r.member_nrp || r.a_nrp || meta?.nrp || ''),
-          nama: String(r.member_name || r.a_nama || meta?.nama || ''),
-          nomor_referensi: (r.nomor_referensi ?? meta?.nomor_referensi ?? null) as string | null,
-          satker: (r.satker ?? meta?.satker ?? null) as string | null,
-          tanggal_lahir: (r.tanggal_lahir ?? meta?.tanggal_lahir ?? null) as string | null,
-          memberStatus: 'ACTIVE',
-          isExMember: false,
-          settlementId: null,
-          settlementDate: null,
-          activeSisaKliring: 0,
-          totalSavingsContribution: Math.max(0, toIntRupiah(r.closing_savings_total, 0)),
-          totalTransactionContribution: Math.max(
+      usedMonthlyMemberSnapshot = true;
+      memberInputs = activeSnapshots
+        .map((r) => {
+          const mId = String(r.member_id);
+          const totalSavingsContribution = Math.max(0, toIntRupiah(r.closing_savings_total, 0));
+          const totalTransactionContribution = Math.max(
             0,
             toIntRupiah(r.ytd_shopping, 0) + toIntRupiah(r.ytd_loan_margin, 0)
-          ),
-        };
-      });
+          );
+          if (skipMemberProfiles) {
+            return {
+              memberId: mId,
+              nrp: '',
+              nama: '',
+              nomor_referensi: null,
+              satker: null,
+              tanggal_lahir: null,
+              memberStatus: 'ACTIVE' as const,
+              isExMember: false,
+              settlementId: null,
+              settlementDate: null,
+              activeSisaKliring: 0,
+              totalSavingsContribution,
+              totalTransactionContribution,
+            };
+          }
+          const meta = anggotaMap.get(mId);
+          return {
+            memberId: mId,
+            nrp: String(r.member_nrp || r.a_nrp || meta?.nrp || ''),
+            nama: String(r.member_name || r.a_nama || meta?.nama || ''),
+            nomor_referensi: (r.nomor_referensi ?? meta?.nomor_referensi ?? null) as string | null,
+            satker: (r.satker ?? meta?.satker ?? null) as string | null,
+            tanggal_lahir: (r.tanggal_lahir ?? meta?.tanggal_lahir ?? null) as string | null,
+            memberStatus: 'ACTIVE' as const,
+            isExMember: false,
+            settlementId: null,
+            settlementDate: null,
+            activeSisaKliring: 0,
+            totalSavingsContribution,
+            totalTransactionContribution,
+          };
+        })
+        .filter(
+          (m) =>
+            !skipMemberProfiles ||
+            m.totalSavingsContribution > 0 ||
+            m.totalTransactionContribution > 0
+        );
       memberSnapshotSource = {
         source: 'monthly_member_summaries',
         fiscalYear,
@@ -1812,25 +1978,52 @@ export async function computeYearEndPreviewD1(
     }
   }
 
-  if (memberInputs.length === 0) {
-    memberInputs = activeMembers
-      .filter((m) => !pendingSettlementByMemberId.has(m.id))
-      .map((m) => ({
-        memberId: m.id,
-        nrp: m.nrp,
-        nama: m.nama,
-        nomor_referensi: m.nomor_referensi ?? null,
-        satker: m.satker ?? null,
-        tanggal_lahir: m.tanggal_lahir ?? null,
-        memberStatus: 'ACTIVE',
-        isExMember: false,
-        settlementId: null,
-        settlementDate: null,
-        activeSisaKliring: 0,
-        totalSavingsContribution: memberSavingsMap.get(m.id) || 0,
-        totalTransactionContribution:
-          (memberPosSalesMap.get(m.id) || 0) + (memberMarginMap.get(m.id) || 0),
-      }));
+  if (!usedMonthlyMemberSnapshot) {
+    if (skipMemberProfiles) {
+      const contributorIds = new Set<string>([
+        ...memberSavingsMap.keys(),
+        ...memberPosSalesMap.keys(),
+        ...memberMarginMap.keys(),
+      ]);
+      memberInputs = Array.from(contributorIds)
+        .filter((mId) => Boolean(mId) && !pendingSettlementByMemberId.has(mId))
+        .map((mId) => ({
+          memberId: mId,
+          nrp: '',
+          nama: '',
+          nomor_referensi: null,
+          satker: null,
+          tanggal_lahir: null,
+          memberStatus: 'ACTIVE' as const,
+          isExMember: false,
+          settlementId: null,
+          settlementDate: null,
+          activeSisaKliring: 0,
+          totalSavingsContribution: memberSavingsMap.get(mId) || 0,
+          totalTransactionContribution:
+            (memberPosSalesMap.get(mId) || 0) + (memberMarginMap.get(mId) || 0),
+        }))
+        .filter((m) => m.totalSavingsContribution > 0 || m.totalTransactionContribution > 0);
+    } else {
+      memberInputs = activeMembers
+        .filter((m) => !pendingSettlementByMemberId.has(m.id))
+        .map((m) => ({
+          memberId: m.id,
+          nrp: m.nrp,
+          nama: m.nama,
+          nomor_referensi: m.nomor_referensi ?? null,
+          satker: m.satker ?? null,
+          tanggal_lahir: m.tanggal_lahir ?? null,
+          memberStatus: 'ACTIVE' as const,
+          isExMember: false,
+          settlementId: null,
+          settlementDate: null,
+          activeSisaKliring: 0,
+          totalSavingsContribution: memberSavingsMap.get(m.id) || 0,
+          totalTransactionContribution:
+            (memberPosSalesMap.get(m.id) || 0) + (memberMarginMap.get(m.id) || 0),
+        }));
+    }
   }
 
   // Merge eks-anggota yang memiliki member_settlements.shu_status = 'PENDING_RAT' pada fiscalYear
@@ -1983,6 +2176,32 @@ export async function computeYearEndPreviewD1(
     fiscalYear
   );
 
+  const activeStoreCreditByMember: Record<string, number> = {};
+  for (const [mId, bucket] of flexBonYearEnd.byMember.entries()) {
+    if (bucket.remainingAsOf > 0) {
+      activeStoreCreditByMember[mId] = bucket.remainingAsOf;
+    }
+  }
+
+  const pendingResults = pendingSettlementsRes.results ?? [];
+  const openMonthlyStamp = extractMonthlyAggStamp(monthlyAggRow);
+  const previewStamp = buildYearEndPreviewStamp({
+    fiscalMonthlySummaries: fmsRes.results ?? [],
+    syncVersions: normalizeStampSyncVersions(syncRes.results ?? []),
+    settingsUpdatedAt:
+      storedSettingsRow && storedSettingsRow.updated_at
+        ? String(storedSettingsRow.updated_at)
+        : null,
+    settings,
+    closingStatus: null,
+    closingUpdatedAt: null,
+    monthlyArchiveCount: openMonthlyStamp.monthlyArchiveCount,
+    monthlyMaxPeriodMonth: openMonthlyStamp.monthlyMaxPeriodMonth,
+    monthlyMaxUpdatedAt: openMonthlyStamp.monthlyMaxUpdatedAt,
+    pendingSettlementCount: pendingResults.length,
+    pendingSettlementMaxUpdatedAt: pickMaxTimestamp(pendingResults.map((r) => r.updated_at)),
+  });
+
   return {
     fiscalYear,
     closingDate: yearEndDate,
@@ -2031,7 +2250,36 @@ export async function computeYearEndPreviewD1(
     exMemberShuTotal,
     prunedLoansCandidateCount,
     memberSnapshotSource,
+    previewStamp,
+    memberProfilesSkipped: skipMemberProfiles,
+    activeStoreCreditByMember,
   };
+}
+
+function extractMonthlyAggStamp(
+  row: { cnt?: number; max_period_month?: number; max_updated_at?: string | null } | null
+) {
+  return {
+    monthlyArchiveCount: Math.max(0, toIntRupiah(row?.cnt, 0)),
+    monthlyMaxPeriodMonth: Math.max(0, toIntRupiah(row?.max_period_month, 0)),
+    monthlyMaxUpdatedAt:
+      row?.max_updated_at !== null && row?.max_updated_at !== undefined
+        ? String(row.max_updated_at) || null
+        : null,
+  };
+}
+
+function pickMaxTimestamp(values: Array<string | null | undefined>): string | null {
+  let maxVal: string | null = null;
+  for (const raw of values) {
+    if (raw === null || raw === undefined) continue;
+    const val = String(raw);
+    if (!val) continue;
+    if (maxVal === null || val > maxVal) {
+      maxVal = val;
+    }
+  }
+  return maxVal;
 }
 
 function normalizeStampSyncVersions(
@@ -2170,13 +2418,7 @@ export async function fetchYearEndPreviewStampsD1(
       ? mapClosingRecord(closingRow)
       : null;
 
-  const monthlyArchiveCount = Math.max(0, toIntRupiah(monthlyAggRow?.cnt, 0));
-  const monthlyMaxPeriodMonth = Math.max(0, toIntRupiah(monthlyAggRow?.max_period_month, 0));
-  const monthlyMaxUpdatedAt =
-    monthlyAggRow?.max_updated_at !== null && monthlyAggRow?.max_updated_at !== undefined
-      ? String(monthlyAggRow.max_updated_at) || null
-      : null;
-
+  const monthlyStamp = extractMonthlyAggStamp(monthlyAggRow);
   const pendingSettlementCount = Math.max(0, toIntRupiah(pendingSettlementAggRow?.cnt, 0));
   const pendingSettlementMaxUpdatedAt =
     pendingSettlementAggRow?.max_updated_at !== null &&
@@ -2191,9 +2433,9 @@ export async function fetchYearEndPreviewStampsD1(
     settings,
     closingStatus,
     closingUpdatedAt,
-    monthlyArchiveCount,
-    monthlyMaxPeriodMonth,
-    monthlyMaxUpdatedAt,
+    monthlyArchiveCount: monthlyStamp.monthlyArchiveCount,
+    monthlyMaxPeriodMonth: monthlyStamp.monthlyMaxPeriodMonth,
+    monthlyMaxUpdatedAt: monthlyStamp.monthlyMaxUpdatedAt,
     pendingSettlementCount,
     pendingSettlementMaxUpdatedAt,
   });
@@ -2205,9 +2447,9 @@ export async function fetchYearEndPreviewStampsD1(
     settingsUpdatedAt,
     closingStatus,
     closingUpdatedAt,
-    monthlyArchiveCount,
-    monthlyMaxPeriodMonth,
-    monthlyMaxUpdatedAt,
+    monthlyArchiveCount: monthlyStamp.monthlyArchiveCount,
+    monthlyMaxPeriodMonth: monthlyStamp.monthlyMaxPeriodMonth,
+    monthlyMaxUpdatedAt: monthlyStamp.monthlyMaxUpdatedAt,
     pendingSettlementCount,
     pendingSettlementMaxUpdatedAt,
     settings,
