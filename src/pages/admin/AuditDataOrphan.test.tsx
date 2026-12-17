@@ -2,8 +2,13 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi } from 'vitest';
-import AuditDataOrphan from './AuditDataOrphan';
-import type { ConsistencyScanResult } from '../../services/orphanAuditService';
+import AuditDataOrphan, { computeEstimatedNetCashImpact } from './AuditDataOrphan';
+import {
+  backfillPosCashFlowIssues,
+  deleteOrphanCashFlowIssues,
+  type ConsistencyIssue,
+  type ConsistencyScanResult,
+} from '../../services/orphanAuditService';
 
 vi.mock('../../components/layout/AdminLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => (
@@ -251,6 +256,152 @@ describe('AuditDataOrphan Page (Cek Konsistensi 3 Mesin Pra-RAT)', () => {
       /data-testid="summary-count-cash_flow_integrity"[^>]*>1</
     );
     expect(html).toContain('CF-318A8B9E');
+    // Orphan cash_flow row has selectable checkbox and Hapus Kas button
+    expect(html).toContain(
+      'data-testid="select-issue-checkbox-cf-orphan:318a8b9e-0000-0000-0000-000000000001"'
+    );
+    expect(html).toContain(
+      'data-testid="delete-orphan-cf-issue-btn-cf-orphan:318a8b9e-0000-0000-0000-000000000001"'
+    );
+    expect(html).toContain('Hapus Kas');
+  });
+
+  it('computes net cash impact accurately for delete_orphan_cash_flow and backfill_pos_cash_flow, and triggers zero scan calls on mount', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/admin/audit-orphan']}>
+        <AuditDataOrphan initialYear={2026} />
+      </MemoryRouter>
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+
+    const orphanIssues: ConsistencyIssue[] = [
+      {
+        id: 'cf-orphan:318a8b9e',
+        category: 'cash_flow_integrity',
+        issueCode: 'CASH_FLOW_ORPHAN_REFERENCE',
+        severity: 'HIGH',
+        sourceTable: 'cash_flow',
+        recordId: '318a8b9e',
+        referenceCode: 'CF-318A8B9E',
+        memberName: null,
+        memberNrp: null,
+        transactionDate: '2026-02-10',
+        expectedValue: 'Referensi valid (member_deposits)',
+        actualValue: 200_000,
+        differenceAmount: 200_000,
+        description: 'Kas masuk orphan',
+        reason: 'reference_id tidak ditemukan',
+        repairable: false,
+        cashDirection: 'in',
+      },
+      {
+        id: 'cf-orphan:38b91702',
+        category: 'cash_flow_integrity',
+        issueCode: 'CASH_FLOW_ORPHAN_REFERENCE',
+        severity: 'HIGH',
+        sourceTable: 'cash_flow',
+        recordId: '38b91702',
+        referenceCode: 'CF-38B91702',
+        memberName: null,
+        memberNrp: null,
+        transactionDate: '2026-03-05',
+        expectedValue: 'Referensi valid (member_deposits)',
+        actualValue: 50_000,
+        differenceAmount: 50_000,
+        description: 'Kas keluar orphan',
+        reason: 'reference_id tidak ditemukan',
+        repairable: false,
+        cashDirection: 'out',
+      },
+    ];
+
+    expect(computeEstimatedNetCashImpact('delete_orphan_cash_flow', orphanIssues)).toBe(-150_000);
+
+    const posIssues: ConsistencyIssue[] = [
+      {
+        id: 'pos-missing-cf:sale-1',
+        category: 'cash_flow_integrity',
+        issueCode: 'POS_CASH_MISSING_CASH_FLOW',
+        severity: 'HIGH',
+        sourceTable: 'sales',
+        recordId: 'sale-1',
+        referenceCode: 'POS-20260701-009',
+        memberName: null,
+        memberNrp: null,
+        transactionDate: '2026-07-01',
+        expectedValue: 250_000,
+        actualValue: 0,
+        differenceAmount: 250_000,
+        description: 'Penjualan POS tunai belum masuk cash_flow',
+        reason: 'Tidak ada mutasi cash_flow',
+        repairable: false,
+        cashDirection: 'in',
+      },
+    ];
+
+    expect(computeEstimatedNetCashImpact('backfill_pos_cash_flow', posIssues)).toBe(250_000);
+  });
+
+  it('calls POST /api/audit-orphan/sync with delete_orphan_cash_flow and backfill_pos_cash_flow payloads via orphanAuditService', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { action?: string };
+      if (parsed.action === 'delete_orphan_cash_flow') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'delete_orphan_cash_flow',
+            deletedCount: 2,
+            skippedCount: 0,
+            netCashImpact: -150_000,
+            earliestAffectedDate: '2026-02-10',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          action: 'backfill_pos_cash_flow',
+          insertedCount: 1,
+          skippedCount: 0,
+          earliestAffectedDate: '2026-04-10',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    try {
+      const delRes = await deleteOrphanCashFlowIssues(['cf-1', 'cf-2', 'cf-1']);
+      expect(delRes.deletedCount).toBe(2);
+      expect(delRes.netCashImpact).toBe(-150_000);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/audit-orphan/sync',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'delete_orphan_cash_flow',
+            cashFlowIds: ['cf-1', 'cf-2'],
+          }),
+        })
+      );
+
+      const backfillRes = await backfillPosCashFlowIssues(['sale-1']);
+      expect(backfillRes.insertedCount).toBe(1);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/audit-orphan/sync',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'backfill_pos_cash_flow',
+            saleIds: ['sale-1'],
+          }),
+        })
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('contains zero window.alert or window.confirm calls and zero legacy scan symbols', async () => {

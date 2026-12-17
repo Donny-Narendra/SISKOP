@@ -16,6 +16,8 @@ import {
   Wallet,
   CreditCard,
   BookOpen,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
 import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
@@ -23,6 +25,8 @@ import { useFeedback } from '../../context/FeedbackContext';
 import {
   CONSISTENCY_CATEGORY_LABELS,
   CONSISTENCY_CATEGORY_ORDER,
+  backfillPosCashFlowIssues,
+  deleteOrphanCashFlowIssues,
   repairEngineSummaryIssues,
   resolveDefaultFiscalYearWib,
   scanEngineConsistency,
@@ -121,6 +125,50 @@ function formatIssueDate(dateStr?: string | null): string {
   return trimmed.slice(0, 10) || '-';
 }
 
+function isOrphanCashFlowIssue(issue: ConsistencyIssue): boolean {
+  return issue.issueCode === 'CASH_FLOW_ORPHAN_REFERENCE';
+}
+
+function isPosMissingCashFlowIssue(issue: ConsistencyIssue): boolean {
+  return issue.issueCode === 'POS_CASH_MISSING_CASH_FLOW';
+}
+
+function isActionableIssue(issue: ConsistencyIssue): boolean {
+  return issue.repairable || isOrphanCashFlowIssue(issue) || isPosMissingCashFlowIssue(issue);
+}
+
+export function computeEstimatedNetCashImpact(
+  action: 'delete_orphan_cash_flow' | 'backfill_pos_cash_flow',
+  items: ReadonlyArray<ConsistencyIssue>
+): number {
+  let total = 0;
+  for (const item of items) {
+    const amount = Math.abs(Math.round(Number(item.differenceAmount) || 0));
+    if (action === 'backfill_pos_cash_flow') {
+      total += amount;
+    } else {
+      total += item.cashDirection === 'out' ? amount : -amount;
+    }
+  }
+  return total;
+}
+
+function formatSignedRupiahDisplay(amount: number): string {
+  const rounded = Math.round(Number(amount) || 0);
+  if (rounded > 0) {
+    return `+Rp ${rounded.toLocaleString('id-ID')}`;
+  }
+  if (rounded < 0) {
+    return `-Rp ${Math.abs(rounded).toLocaleString('id-ID')}`;
+  }
+  return 'Rp 0';
+}
+
+interface PendingCashFlowAction {
+  action: 'delete_orphan_cash_flow' | 'backfill_pos_cash_flow';
+  issues: ConsistencyIssue[];
+}
+
 interface AuditDataOrphanContentProps extends AuditDataOrphanProps {
   urlYear?: number | null;
 }
@@ -152,6 +200,8 @@ function AuditDataOrphanContent({
   const [pendingRepairIssues, setPendingRepairIssues] = useState<ConsistencyIssue[] | null>(
     null
   );
+  const [pendingCashFlowAction, setPendingCashFlowAction] =
+    useState<PendingCashFlowAction | null>(null);
 
   const availableYears = useMemo(
     () => buildFiscalYearOptions(currentWibYear, selectedYear),
@@ -214,24 +264,24 @@ function AuditDataOrphanContent({
     });
   }, [issues, categoryFilter, searchQuery]);
 
-  const repairableFilteredIssues = useMemo(
-    () => filteredIssues.filter((issue) => issue.repairable),
+  const actionableFilteredIssues = useMemo(
+    () => filteredIssues.filter((issue) => isActionableIssue(issue)),
     [filteredIssues]
   );
 
-  const allRepairableFilteredSelected =
-    repairableFilteredIssues.length > 0 &&
-    repairableFilteredIssues.every((issue) => selectedIds.has(issue.id));
+  const allActionableFilteredSelected =
+    actionableFilteredIssues.length > 0 &&
+    actionableFilteredIssues.every((issue) => selectedIds.has(issue.id));
 
-  const toggleSelectAllRepairable = () => {
+  const toggleSelectAllActionable = () => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (allRepairableFilteredSelected) {
-        for (const issue of repairableFilteredIssues) {
+      if (allActionableFilteredSelected) {
+        for (const issue of actionableFilteredIssues) {
           next.delete(issue.id);
         }
       } else {
-        for (const issue of repairableFilteredIssues) {
+        for (const issue of actionableFilteredIssues) {
           next.add(issue.id);
         }
       }
@@ -240,7 +290,7 @@ function AuditDataOrphanContent({
   };
 
   const toggleSelectIssue = (issue: ConsistencyIssue) => {
-    if (!issue.repairable) return;
+    if (!isActionableIssue(issue)) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(issue.id)) {
@@ -257,10 +307,67 @@ function AuditDataOrphanContent({
     [issues, selectedIds]
   );
 
+  const selectedOrphanCashFlowIssues = useMemo(
+    () => issues.filter((issue) => isOrphanCashFlowIssue(issue) && selectedIds.has(issue.id)),
+    [issues, selectedIds]
+  );
+
+  const selectedPosMissingCashFlowIssues = useMemo(
+    () => issues.filter((issue) => isPosMissingCashFlowIssue(issue) && selectedIds.has(issue.id)),
+    [issues, selectedIds]
+  );
+
   const allRepairableIssues = useMemo(
     () => issues.filter((issue) => issue.repairable),
     [issues]
   );
+
+  const handleConfirmCashFlowAction = async () => {
+    if (!pendingCashFlowAction || pendingCashFlowAction.issues.length === 0 || isRepairing) return;
+    setIsRepairing(true);
+    try {
+      if (pendingCashFlowAction.action === 'delete_orphan_cash_flow') {
+        const cfIds = pendingCashFlowAction.issues.map((item) => item.recordId);
+        const res = await deleteOrphanCashFlowIssues(cfIds);
+        if (res.deletedCount > 0) {
+          showToast(
+            `Berhasil menghapus ${res.deletedCount} baris kas orphan (dampak saldo kas: ${formatSignedRupiahDisplay(res.netCashImpact)}). Laporan & Dashboard disegarkan.`,
+            'success'
+          );
+        } else {
+          showToast(
+            `Tidak ada baris kas orphan yang dihapus (${res.skippedCount} dilewati karena referensi valid atau sudah tidak ada).`,
+            'info'
+          );
+        }
+      } else {
+        const saleIds = pendingCashFlowAction.issues.map((item) => item.recordId);
+        const res = await backfillPosCashFlowIssues(saleIds);
+        if (res.insertedCount > 0) {
+          showToast(
+            `Berhasil memulihkan ${res.insertedCount} baris kas masuk POS. Laporan & Dashboard disegarkan.`,
+            'success'
+          );
+        } else {
+          showToast(
+            `Tidak ada kas POS yang dipulihkan (${res.skippedCount} dilewati).`,
+            'info'
+          );
+        }
+      }
+      setPendingCashFlowAction(null);
+      const refreshed = await scanEngineConsistency(result?.year ?? selectedYear);
+      setResult(refreshed);
+      setSelectedIds(new Set());
+    } catch (err: any) {
+      showToast(
+        'Gagal memproses perbaikan Buku Kas: ' + (err?.message || 'Kesalahan sistem'),
+        'error'
+      );
+    } finally {
+      setIsRepairing(false);
+    }
+  };
 
   const handleConfirmRepair = async () => {
     if (!pendingRepairIssues || pendingRepairIssues.length === 0 || isRepairing) return;
@@ -399,6 +506,42 @@ function AuditDataOrphanContent({
                 >
                   <Wrench className="w-4 h-4" />
                   <span>Perbaiki Ringkasan Terpilih ({selectedRepairableIssues.length})</span>
+                </button>
+              )}
+
+              {selectedOrphanCashFlowIssues.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="delete-orphan-cf-btn"
+                  onClick={() =>
+                    setPendingCashFlowAction({
+                      action: 'delete_orphan_cash_flow',
+                      issues: selectedOrphanCashFlowIssues,
+                    })
+                  }
+                  disabled={loading || isRepairing}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Hapus Kas Orphan Terpilih ({selectedOrphanCashFlowIssues.length})</span>
+                </button>
+              )}
+
+              {selectedPosMissingCashFlowIssues.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="backfill-pos-cf-btn"
+                  onClick={() =>
+                    setPendingCashFlowAction({
+                      action: 'backfill_pos_cash_flow',
+                      issues: selectedPosMissingCashFlowIssues,
+                    })
+                  }
+                  disabled={loading || isRepairing}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Pulihkan Kas POS Terpilih ({selectedPosMissingCashFlowIssues.length})</span>
                 </button>
               )}
 
@@ -640,12 +783,12 @@ function AuditDataOrphanContent({
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider">
                         <th data-origin-static="true" className="py-3 px-4 w-10">
-                          {repairableFilteredIssues.length > 0 && (
+                          {actionableFilteredIssues.length > 0 && (
                             <input
                               type="checkbox"
-                              checked={allRepairableFilteredSelected}
-                              onChange={toggleSelectAllRepairable}
-                              aria-label="Pilih semua anomali yang dapat diperbaiki"
+                              checked={allActionableFilteredSelected}
+                              onChange={toggleSelectAllActionable}
+                              aria-label="Pilih semua anomali yang dapat ditindaklanjuti"
                               className="rounded border-slate-300 text-purple-700 focus:ring-purple-500"
                             />
                           )}
@@ -688,9 +831,10 @@ function AuditDataOrphanContent({
                             }`}
                           >
                             <td data-origin-static="true" className="py-3 px-4 align-top">
-                              {issue.repairable ? (
+                              {isActionableIssue(issue) ? (
                                 <input
                                   type="checkbox"
+                                  data-testid={`select-issue-checkbox-${issue.id}`}
                                   checked={checked}
                                   onChange={() => toggleSelectIssue(issue)}
                                   aria-label={`Pilih ${issue.referenceCode}`}
@@ -800,6 +944,36 @@ function AuditDataOrphanContent({
                                   >
                                     <Wrench className="w-3.5 h-3.5" />
                                     <span>Perbaiki Ringkasan</span>
+                                  </button>
+                                ) : isOrphanCashFlowIssue(issue) ? (
+                                  <button
+                                    type="button"
+                                    data-testid={`delete-orphan-cf-issue-btn-${issue.id}`}
+                                    onClick={() =>
+                                      setPendingCashFlowAction({
+                                        action: 'delete_orphan_cash_flow',
+                                        issues: [issue],
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Hapus Kas</span>
+                                  </button>
+                                ) : isPosMissingCashFlowIssue(issue) ? (
+                                  <button
+                                    type="button"
+                                    data-testid={`backfill-pos-issue-btn-${issue.id}`}
+                                    onClick={() =>
+                                      setPendingCashFlowAction({
+                                        action: 'backfill_pos_cash_flow',
+                                        issues: [issue],
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Pulihkan Kas</span>
                                   </button>
                                 ) : (
                                   <span
@@ -938,6 +1112,38 @@ function AuditDataOrphanContent({
                   Perbaiki Ringkasan
                 </button>
               )}
+              {isOrphanCashFlowIssue(detailIssue) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = detailIssue;
+                    setDetailIssue(null);
+                    setPendingCashFlowAction({
+                      action: 'delete_orphan_cash_flow',
+                      issues: [target],
+                    });
+                  }}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Hapus Kas Orphan
+                </button>
+              )}
+              {isPosMissingCashFlowIssue(detailIssue) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = detailIssue;
+                    setDetailIssue(null);
+                    setPendingCashFlowAction({
+                      action: 'backfill_pos_cash_flow',
+                      issues: [target],
+                    });
+                  }}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Pulihkan Kas POS
+                </button>
+              )}
             </div>
           </DataOriginScope>
         </div>
@@ -1021,6 +1227,164 @@ function AuditDataOrphanContent({
           </div>
         </div>
       )}
+
+      {/* React Confirmation Modal for Verified Cash Flow Actions */}
+      {pendingCashFlowAction && pendingCashFlowAction.issues.length > 0 && (() => {
+        const isDelete = pendingCashFlowAction.action === 'delete_orphan_cash_flow';
+        const estimatedImpact = computeEstimatedNetCashImpact(
+          pendingCashFlowAction.action,
+          pendingCashFlowAction.issues
+        );
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              isDelete ? 'Konfirmasi Hapus Kas Orphan' : 'Konfirmasi Pulihkan Kas POS'
+            }
+            data-testid="cash-flow-action-confirmation-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          >
+            <DataOriginScope
+              origin="D1_LIVE"
+              className={`bg-white rounded-2xl border shadow-2xl max-w-xl w-full overflow-hidden ${
+                isDelete ? 'border-rose-200' : 'border-emerald-200'
+              }`}
+            >
+              <div
+                className={`px-5 py-4 border-b flex items-center justify-between ${
+                  isDelete
+                    ? 'bg-rose-50 border-rose-200'
+                    : 'bg-emerald-50 border-emerald-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {isDelete ? (
+                    <Trash2 className="w-5 h-5 shrink-0 text-rose-700" />
+                  ) : (
+                    <RotateCcw className="w-5 h-5 shrink-0 text-emerald-700" />
+                  )}
+                  <h2 data-origin-static="true" className="text-sm font-bold">
+                    {isDelete
+                      ? `Konfirmasi Hapus Kas Orphan (${pendingCashFlowAction.issues.length} Baris)`
+                      : `Konfirmasi Pulihkan Kas POS (${pendingCashFlowAction.issues.length} Nota)`}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingCashFlowAction(null)}
+                  disabled={isRepairing}
+                  aria-label="Tutup modal konfirmasi buku kas"
+                  className="p-1 rounded-lg text-slate-600 hover:bg-white/70 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3.5 text-xs">
+                <p data-origin-static="true" className="leading-relaxed">
+                  {isDelete
+                    ? 'Server akan memverifikasi ulang bahwa setiap baris cash_flow di bawah benar-benar tidak memiliki referensi valid pada tabel induk sebelum menghapusnya secara atomik.'
+                    : 'Server akan memverifikasi ulang bahwa setiap nota penjualan POS tunai selesai di bawah belum memiliki pasangan kas masuk sebelum menyisipkan baris cash_flow secara atomik.'}
+                </p>
+
+                <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                  {pendingCashFlowAction.issues.map((item) => (
+                    <div
+                      key={item.id}
+                      className="px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <DataOriginValue
+                            origin="D1_LIVE"
+                            className="font-mono font-bold truncate"
+                          >
+                            {item.referenceCode}
+                          </DataOriginValue>
+                          <DataOriginValue origin="D1_LIVE" className="text-[11px]">
+                            {formatIssueDate(item.transactionDate)}
+                          </DataOriginValue>
+                          {isDelete && item.cashDirection && (
+                            <span
+                              data-origin-ignore="true"
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                item.cashDirection === 'out'
+                                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                  : 'bg-sky-50 text-sky-800 border border-sky-200'
+                              }`}
+                            >
+                              {item.cashDirection === 'out' ? 'Kas Keluar' : 'Kas Masuk'}
+                            </span>
+                          )}
+                        </div>
+                        <div data-origin-static="true" className="text-[11px] truncate mt-0.5">
+                          {item.description}
+                        </div>
+                      </div>
+                      <DataOriginValue
+                        origin="D1_LIVE"
+                        className="font-semibold whitespace-nowrap tabular-nums"
+                      >
+                        {formatRupiahDisplay(item.differenceAmount)}
+                      </DataOriginValue>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl border border-purple-200 bg-purple-50/60 px-4 py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div data-origin-static="true" className="font-bold">
+                      Estimasi Dampak Saldo Kas Brankas
+                    </div>
+                    <div data-origin-static="true" className="text-[11px] mt-0.5">
+                      Ringkasan bulanan Laporan Keuangan (fiscal_monthly_summaries) &amp; Dashboard akan dihitung ulang otomatis.
+                    </div>
+                  </div>
+                  <DataOriginValue
+                    origin="VIRTUAL_COMPUTED"
+                    data-testid="cash-impact-preview"
+                    className="text-base font-extrabold whitespace-nowrap tabular-nums"
+                  >
+                    {formatSignedRupiahDisplay(estimatedImpact)}
+                  </DataOriginValue>
+                </div>
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingCashFlowAction(null)}
+                  disabled={isRepairing}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-cash-flow-action-btn"
+                  onClick={() => void handleConfirmCashFlowAction()}
+                  disabled={isRepairing}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-50 ${
+                    isDelete
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-emerald-600 hover:bg-emerald-700'
+                  }`}
+                >
+                  {isRepairing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {isRepairing
+                      ? 'Memproses...'
+                      : isDelete
+                        ? 'Ya, Hapus Kas Orphan'
+                        : 'Ya, Pulihkan Kas POS'}
+                  </span>
+                </button>
+              </div>
+            </DataOriginScope>
+          </div>
+        );
+      })()}
     </AdminLayout>
   );
 }

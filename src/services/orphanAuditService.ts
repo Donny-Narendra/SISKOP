@@ -1,4 +1,6 @@
 import { apiFetch } from '../lib/apiClient';
+import { clearAllClosingArchiveCache } from '../utils/closingArchiveCache';
+import { clearAllFinancialReportCache } from '../utils/financialReportCache';
 
 export type ConsistencyCategory =
   | 'engine1_loans'
@@ -36,6 +38,7 @@ export interface ConsistencyIssue {
   reason: string;
   repairable: boolean;
   repairAction?: 'repair_engine_summaries';
+  cashDirection?: 'in' | 'out';
 }
 
 export interface ConsistencyScanResult {
@@ -52,6 +55,23 @@ export interface RepairEngineSummariesResult {
   skippedCount: number;
   errors: string[];
   updatedTables: Array<'loans' | 'member_deposits' | 'flexible_credits'>;
+}
+
+export interface DeleteOrphanCashFlowResult {
+  ok: boolean;
+  action: 'delete_orphan_cash_flow';
+  deletedCount: number;
+  skippedCount: number;
+  netCashImpact: number;
+  earliestAffectedDate: string | null;
+}
+
+export interface BackfillPosCashFlowResult {
+  ok: boolean;
+  action: 'backfill_pos_cash_flow';
+  insertedCount: number;
+  skippedCount: number;
+  earliestAffectedDate: string | null;
 }
 
 export interface ConsistencyAuditUpdatedDetail {
@@ -163,6 +183,9 @@ function normalizeIssue(raw: Partial<ConsistencyIssue>): ConsistencyIssue {
     reason: String(raw.reason ?? ''),
     repairable,
     ...(repairable && raw.repairAction ? { repairAction: raw.repairAction } : {}),
+    ...(raw.cashDirection === 'in' || raw.cashDirection === 'out'
+      ? { cashDirection: raw.cashDirection }
+      : {}),
   };
 }
 
@@ -286,4 +309,117 @@ export async function repairEngineSummaryIssues(
       ? (response.updatedTables as Array<'loans' | 'member_deposits' | 'flexible_credits'>)
       : [],
   };
+}
+
+async function invalidateReportAndClosingCaches(): Promise<void> {
+  await Promise.all([
+    clearAllFinancialReportCache().catch(() => {}),
+    clearAllClosingArchiveCache().catch(() => {}),
+  ]);
+}
+
+/**
+ * Menghapus baris cash_flow orphan yang telah diverifikasi ulang di server
+ * via POST /api/audit-orphan/sync (action: delete_orphan_cash_flow),
+ * lalu meng-invalidasi cache laporan keuangan & tutup buku lokal.
+ */
+export async function deleteOrphanCashFlowIssues(
+  cashFlowIds: ReadonlyArray<string>
+): Promise<DeleteOrphanCashFlowResult> {
+  const uniqueIds = Array.from(
+    new Set(
+      (Array.isArray(cashFlowIds) ? cashFlowIds : [])
+        .map((id) => String(id ?? '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (uniqueIds.length === 0) {
+    return {
+      ok: true,
+      action: 'delete_orphan_cash_flow',
+      deletedCount: 0,
+      skippedCount: 0,
+      netCashImpact: 0,
+      earliestAffectedDate: null,
+    };
+  }
+
+  const response = await apiFetch<Partial<DeleteOrphanCashFlowResult>>('/api/audit-orphan/sync', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'delete_orphan_cash_flow',
+      cashFlowIds: uniqueIds,
+    }),
+  });
+
+  const result: DeleteOrphanCashFlowResult = {
+    ok: Boolean(response?.ok ?? true),
+    action: 'delete_orphan_cash_flow',
+    deletedCount: Number(response?.deletedCount ?? 0) || 0,
+    skippedCount: Number(response?.skippedCount ?? 0) || 0,
+    netCashImpact: Number(response?.netCashImpact ?? 0) || 0,
+    earliestAffectedDate:
+      typeof response?.earliestAffectedDate === 'string' && response.earliestAffectedDate.trim()
+        ? response.earliestAffectedDate
+        : null,
+  };
+
+  if (result.deletedCount > 0) {
+    await invalidateReportAndClosingCaches();
+  }
+
+  return result;
+}
+
+/**
+ * Memulihkan baris cash_flow masuk untuk nota penjualan POS tunai live yang hilang
+ * via POST /api/audit-orphan/sync (action: backfill_pos_cash_flow),
+ * lalu meng-invalidasi cache laporan keuangan & tutup buku lokal.
+ */
+export async function backfillPosCashFlowIssues(
+  saleIds: ReadonlyArray<string>
+): Promise<BackfillPosCashFlowResult> {
+  const uniqueIds = Array.from(
+    new Set(
+      (Array.isArray(saleIds) ? saleIds : [])
+        .map((id) => String(id ?? '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (uniqueIds.length === 0) {
+    return {
+      ok: true,
+      action: 'backfill_pos_cash_flow',
+      insertedCount: 0,
+      skippedCount: 0,
+      earliestAffectedDate: null,
+    };
+  }
+
+  const response = await apiFetch<Partial<BackfillPosCashFlowResult>>('/api/audit-orphan/sync', {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'backfill_pos_cash_flow',
+      saleIds: uniqueIds,
+    }),
+  });
+
+  const result: BackfillPosCashFlowResult = {
+    ok: Boolean(response?.ok ?? true),
+    action: 'backfill_pos_cash_flow',
+    insertedCount: Number(response?.insertedCount ?? 0) || 0,
+    skippedCount: Number(response?.skippedCount ?? 0) || 0,
+    earliestAffectedDate:
+      typeof response?.earliestAffectedDate === 'string' && response.earliestAffectedDate.trim()
+        ? response.earliestAffectedDate
+        : null,
+  };
+
+  if (result.insertedCount > 0) {
+    await invalidateReportAndClosingCaches();
+  }
+
+  return result;
 }
