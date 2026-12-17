@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -30,7 +30,10 @@ import {
   X,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import {
+  DataOriginScope,
+  DataOriginValue,
+} from '../../components/common/DataOriginScope';
 import type { DataOrigin } from '../../utils/dataOrigin';
 import {
   buildYearEndArchiveStamp,
@@ -56,6 +59,7 @@ import {
   getFiscalYearClosingsHistory,
   getOrInitYearEndSettings,
   getPriorYearAdjustments,
+  loadSyncedRatPreview,
   recalculatePreviewWithSettings,
   recordPriorYearAdjustment,
   saveYearEndSettings,
@@ -149,6 +153,9 @@ export interface TutupBukuProps {
   initialExMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
   initialConfirmModalOpen?: boolean;
   initialNotes?: string;
+  initialPreviewOrigin?: DataOrigin;
+  initialMembersOrigin?: DataOrigin;
+  initialSyncTimestamp?: string | null;
 }
 
 type MemberStatusFilter = 'ALL' | 'ACTIVE' | 'EX_MEMBER';
@@ -197,6 +204,15 @@ const formatDateId = (raw?: string | null): string => {
   });
 };
 
+const formatSyncTimeHHmm = (raw?: string | null): string | null => {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+};
+
 function getAvailableFiscalYears(
   selectedYear: number,
   history: FiscalYearClosingRecord[]
@@ -227,6 +243,9 @@ export default function TutupBuku({
   initialExMemberUnclaimedShuMode = 'CASH_PAYOUT',
   initialConfirmModalOpen = false,
   initialNotes = '',
+  initialPreviewOrigin,
+  initialMembersOrigin,
+  initialSyncTimestamp = null,
 }: TutupBukuProps = {}) {
   const { showToast, showConfirm } = useFeedback();
   const inRouter = useInRouterContext();
@@ -286,111 +305,140 @@ export default function TutupBuku({
   const [savingAdj, setSavingAdj] = useState<boolean>(false);
   const [memberOptions, setMemberOptions] = useState<Array<{ id: string; nrp: string; nama: string }>>([]);
 
-  const [pageDataOrigin, setPageDataOrigin] = useState<DataOrigin>('D1_LIVE');
+  const [pageDataOrigin, setPageDataOrigin] = useState<DataOrigin>(
+    initialPreviewOrigin ?? 'D1_LIVE'
+  );
+  const [membersDataOrigin, setMembersDataOrigin] = useState<DataOrigin>(
+    initialMembersOrigin ?? 'INDEXEDDB_CACHE'
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(
+    initialSyncTimestamp ?? null
+  );
+  const exMemberUnclaimedShuModeRef = useRef<ExMemberUnclaimedShuMode>(exMemberUnclaimedShuMode);
+  exMemberUnclaimedShuModeRef.current = exMemberUnclaimedShuMode;
 
-  const loadYearData = useCallback(async (targetYear: number) => {
-    setLoading(true);
-    setIsLoadingArchives(true);
-    try {
-      const archivesPromise = getMonthlyClosingsByYear(targetYear);
-      const profilePromise = getKoperasiProfile().catch(() => undefined);
-      const adjustmentsPromise = getPriorYearAdjustments(targetYear).catch(() => []);
-      const [loadedSettings, history, loadedProfile, loadedAdjustments] = await Promise.all([
-        getOrInitYearEndSettings(targetYear),
-        getFiscalYearClosingsHistory(),
-        profilePromise,
-        adjustmentsPromise,
-      ]);
+  const loadYearData = useCallback(
+    async (targetYear: number, options?: { forceRefresh?: boolean }) => {
+      setLoading(true);
+      setIsLoadingArchives(true);
+      try {
+        const forceRefresh = Boolean(options?.forceRefresh);
+        const archivesPromise = getMonthlyClosingsByYear(targetYear);
+        const profilePromise = getKoperasiProfile().catch(() => undefined);
+        const [loadedSettings, history, loadedProfile] = await Promise.all([
+          getOrInitYearEndSettings(targetYear),
+          getFiscalYearClosingsHistory(),
+          profilePromise,
+        ]);
 
-      const closedRecord =
-        history.find((c) => c.fiscal_year === targetYear && c.status === 'CLOSED') ?? null;
+        const closedRecord =
+          history.find((c) => c.fiscal_year === targetYear && c.status === 'CLOSED') ?? null;
 
-      let preview: YearEndClosingPreview;
-      let resolvedOrigin: DataOrigin = 'D1_LIVE';
+        let preview: YearEndClosingPreview;
+        let resolvedOrigin: DataOrigin = 'D1_LIVE';
+        let resolvedMembersOrigin: DataOrigin = 'INDEXEDDB_CACHE';
+        let resolvedSyncedAt: string = new Date().toISOString();
+        let loadedAdjustments: PriorYearAdjustmentRecord[] = [];
 
-      if (closedRecord) {
-        // RAT-2: Tahun buku CLOSED -> gunakan stamp-validated IndexedDB archive cache (0 reads shu_member_distributions)
-        const expectedStamp = buildYearEndArchiveStamp({
-          closing: closedRecord as any,
-          adjustmentsCount: loadedAdjustments.length,
-          latestAdjustmentAt: loadedAdjustments[0]?.created_at ?? null,
-        });
-        const cachedRes = await loadYearEndArchiveWithCache<
-          YearEndClosingPreview,
-          PriorYearAdjustmentRecord
-        >({
+        if (closedRecord) {
+          // RAT-2: Tahun buku CLOSED -> gunakan stamp-validated IndexedDB archive cache (0 reads shu_member_distributions)
+          loadedAdjustments = await getPriorYearAdjustments(targetYear).catch(() => []);
+          const expectedStamp = buildYearEndArchiveStamp({
+            closing: closedRecord as any,
+            adjustmentsCount: loadedAdjustments.length,
+            latestAdjustmentAt: loadedAdjustments[0]?.created_at ?? null,
+          });
+          const cachedRes = await loadYearEndArchiveWithCache<
+            YearEndClosingPreview,
+            PriorYearAdjustmentRecord
+          >({
+            fiscalYear: targetYear,
+            expectedStamp,
+            forceRefresh,
+            fetcher: async () => ({
+              preview: await computeYearEndPreview(targetYear, loadedSettings),
+              adjustments: loadedAdjustments,
+            }),
+          });
+          preview = cachedRes.preview;
+          resolvedOrigin = cachedRes.origin;
+          resolvedMembersOrigin = cachedRes.origin;
+        } else {
+          // RAT-1: Tahun berjalan -> 3-stage cache + hidrasi 894 anggota lokal
+          const ratRes = await loadSyncedRatPreview(targetYear, {
+            settingsInput: loadedSettings,
+            exMemberUnclaimedShuMode: exMemberUnclaimedShuModeRef.current,
+            forceRefresh,
+          });
+          preview = ratRes.preview;
+          resolvedOrigin = ratRes.previewOrigin;
+          resolvedMembersOrigin = ratRes.membersOrigin;
+          resolvedSyncedAt = ratRes.syncedAt;
+        }
+
+        const [archives, loadedActiveBon] = await Promise.all([
+          archivesPromise,
+          preview.activeStoreCreditByMember !== undefined
+            ? Promise.resolve(preview.activeStoreCreditByMember)
+            : getActiveStoreCreditByMember(`${targetYear}-12-31`).catch(() => ({})),
+        ]);
+
+        const derivedLiquidity: AnnualShuLiquidityBreakdown = preview.liquidity ?? {
           fiscalYear: targetYear,
-          expectedStamp,
-          fetcher: async () => ({
-            preview: await computeYearEndPreview(targetYear, loadedSettings),
-            adjustments: loadedAdjustments,
-          }),
-        });
-        preview = cachedRes.preview;
-        resolvedOrigin = cachedRes.origin;
-      } else {
-        // RAT-1: Tahun berjalan -> 1x computeYearEndPreview (sudah menyertakan liquidity, 0 action=liquidity terpisah!)
-        preview = await computeYearEndPreview(targetYear, loadedSettings);
-        resolvedOrigin = 'D1_LIVE';
+          unpaidStoreCreditBalance: preview.unpaidStoreCreditBalance ?? 0,
+          deferredStoreCreditMargin: preview.deferredStoreCreditMargin ?? 0,
+          activeStoreCreditCount: preview.activeStoreCreditCount ?? 0,
+          activeDebtorCount: preview.activeDebtorCount ?? 0,
+        };
+
+        if (preview.isClosed && preview.closingRecord) {
+          const rec = preview.closingRecord;
+          setSettings({
+            ...loadedSettings,
+            fiscal_year: targetYear,
+            reserve_fund_pct: rec.reserve_fund_pct ?? loadedSettings.reserve_fund_pct,
+            member_shu_pct: rec.member_shu_pct ?? loadedSettings.member_shu_pct,
+            other_fund_pct: rec.other_fund_pct ?? loadedSettings.other_fund_pct,
+            member_business_pct: rec.member_business_pct ?? loadedSettings.member_business_pct,
+            member_capital_pct: rec.member_capital_pct ?? loadedSettings.member_capital_pct,
+            payout_method: rec.payout_method ?? loadedSettings.payout_method,
+            target_deposit_type_code:
+              rec.target_deposit_type_code ?? loadedSettings.target_deposit_type_code,
+          });
+          const hasAccrued =
+            (preview.shuAccruedPayable ?? rec.shu_accrued_payable ?? 0) > 0 ||
+            preview.memberRows.some(
+              (r) =>
+                String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE' ||
+                r.exMemberPayoutMode === 'ACCRUED_PAYABLE'
+            );
+          setExMemberUnclaimedShuMode(hasAccrued ? 'ACCRUED_PAYABLE' : 'CASH_PAYOUT');
+        } else {
+          setSettings(loadedSettings);
+        }
+
+        if (loadedProfile) {
+          setKoperasiProfile(loadedProfile);
+        }
+        setPageDataOrigin(resolvedOrigin);
+        setMembersDataOrigin(resolvedMembersOrigin);
+        setLastSyncedAt(resolvedSyncedAt);
+        setRawPreview(preview);
+        setLiquidityBreakdown(derivedLiquidity);
+        setActiveBonByMember(loadedActiveBon || {});
+        setClosingsHistory(history);
+        setMonthlyArchives(archives);
+        setPriorAdjustments(loadedAdjustments);
+      } catch (err: any) {
+        console.error('Gagal memuat pratinjau tutup buku:', err);
+        showToast(err?.message || 'Gagal memuat data tutup buku akhir tahun.', 'error');
+      } finally {
+        setLoading(false);
+        setIsLoadingArchives(false);
       }
-
-      const [archives, loadedActiveBon] = await Promise.all([
-        archivesPromise,
-        getActiveStoreCreditByMember(`${targetYear}-12-31`).catch(() => ({})),
-      ]);
-
-      const derivedLiquidity: AnnualShuLiquidityBreakdown = preview.liquidity ?? {
-        fiscalYear: targetYear,
-        unpaidStoreCreditBalance: preview.unpaidStoreCreditBalance ?? 0,
-        deferredStoreCreditMargin: preview.deferredStoreCreditMargin ?? 0,
-        activeStoreCreditCount: preview.activeStoreCreditCount ?? 0,
-        activeDebtorCount: preview.activeDebtorCount ?? 0,
-      };
-
-      if (preview.isClosed && preview.closingRecord) {
-        const rec = preview.closingRecord;
-        setSettings({
-          ...loadedSettings,
-          fiscal_year: targetYear,
-          reserve_fund_pct: rec.reserve_fund_pct ?? loadedSettings.reserve_fund_pct,
-          member_shu_pct: rec.member_shu_pct ?? loadedSettings.member_shu_pct,
-          other_fund_pct: rec.other_fund_pct ?? loadedSettings.other_fund_pct,
-          member_business_pct: rec.member_business_pct ?? loadedSettings.member_business_pct,
-          member_capital_pct: rec.member_capital_pct ?? loadedSettings.member_capital_pct,
-          payout_method: rec.payout_method ?? loadedSettings.payout_method,
-          target_deposit_type_code:
-            rec.target_deposit_type_code ?? loadedSettings.target_deposit_type_code,
-        });
-        const hasAccrued =
-          (preview.shuAccruedPayable ?? rec.shu_accrued_payable ?? 0) > 0 ||
-          preview.memberRows.some(
-            (r) =>
-              String(r.payoutStatus || '').toUpperCase() === 'ACCRUED_PAYABLE' ||
-              r.exMemberPayoutMode === 'ACCRUED_PAYABLE'
-          );
-        setExMemberUnclaimedShuMode(hasAccrued ? 'ACCRUED_PAYABLE' : 'CASH_PAYOUT');
-      } else {
-        setSettings(loadedSettings);
-      }
-
-      if (loadedProfile) {
-        setKoperasiProfile(loadedProfile);
-      }
-      setPageDataOrigin(resolvedOrigin);
-      setRawPreview(preview);
-      setLiquidityBreakdown(derivedLiquidity);
-      setActiveBonByMember(loadedActiveBon || {});
-      setClosingsHistory(history);
-      setMonthlyArchives(archives);
-      setPriorAdjustments(loadedAdjustments);
-    } catch (err: any) {
-      console.error('Gagal memuat pratinjau tutup buku:', err);
-      showToast(err?.message || 'Gagal memuat data tutup buku akhir tahun.', 'error');
-    } finally {
-      setLoading(false);
-      setIsLoadingArchives(false);
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     if (initialPreview && fiscalYear === defaultYear) {
@@ -1057,6 +1105,9 @@ export default function TutupBuku({
         exMemberUnclaimedShuMode,
       });
       setRawPreview(result.preview);
+      setPageDataOrigin('D1_LIVE');
+      setMembersDataOrigin('D1_LIVE');
+      setLastSyncedAt(new Date().toISOString());
       setIsConfirmModalOpen(false);
       setConfirmClosingPhrase('');
       const [refreshedHistory, refreshedActiveBon] = await Promise.all([
@@ -1229,42 +1280,48 @@ export default function TutupBuku({
       <div className="space-y-6">
         {/* ── PAGE HEADER & YEAR PICKER ── */}
         <div className="flex flex-col gap-2 pb-4 border-b border-outline-variant/30">
-          <div className="flex items-center gap-2 text-[12px] text-on-surface-variant">
-            <span className="font-bold text-primary">SIMKOP</span>
+          <div
+            data-origin-static="true"
+            className="flex items-center gap-2 text-[12px]"
+          >
+            <span data-origin-static="true" className="font-bold">SIMKOP</span>
             <span className="text-outline-variant">/</span>
-            <span>Laporan &amp; Keuangan</span>
+            <span data-origin-static="true">Laporan &amp; Keuangan</span>
             <span className="text-outline-variant">/</span>
-            <span className="text-secondary font-semibold">Tutup Buku &amp; SHU RAT</span>
+            <span data-origin-static="true" className="font-semibold">Tutup Buku &amp; SHU RAT</span>
           </div>
 
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
             <div>
               <div className="flex flex-wrap items-center gap-3">
                 <h1
-                  className="text-2xl font-bold text-primary"
+                  data-origin-static="true"
+                  className="text-2xl font-bold"
                   style={{ fontFamily: "'IBM Plex Serif', serif" }}
                 >
                   Tutup Buku Akhir Tahun &amp; Pembagian SHU (RAT)
                 </h1>
                 {isClosed ? (
                   <span
+                    data-origin-static="true"
                     data-testid="fiscal-year-status-badge"
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300"
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 border border-emerald-300"
                   >
                     <Lock className="w-3.5 h-3.5" />
                     SUDAH TUTUP BUKU (TERKUNCI)
                   </span>
                 ) : (
                   <span
+                    data-origin-static="true"
                     data-testid="fiscal-year-status-badge"
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300"
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 border border-amber-300"
                   >
                     <Unlock className="w-3.5 h-3.5" />
                     TAHUN BUKU AKTIF / TERBUKA
                   </span>
                 )}
               </div>
-              <p className="text-sm text-on-surface-variant mt-1">
+              <p data-origin-static="true" className="text-sm mt-1">
                 Konfigurasi rasio RAT, tinjau saldo bawaan ke 1 Januari {fiscalYear + 1} serta hak SHU per anggota, dan eksekusi tutup buku dalam satu klik.
               </p>
             </div>
@@ -1273,15 +1330,17 @@ export default function TutupBuku({
               <div className="flex items-center gap-2 bg-white border border-outline-variant/40 rounded-xl px-3 py-1.5 shadow-xs">
                 <label
                   htmlFor="fiscal-year-select"
-                  className="text-xs font-semibold text-slate-600 whitespace-nowrap"
+                  data-origin-static="true"
+                  className="text-xs font-semibold whitespace-nowrap"
                 >
                   Tahun Buku:
                 </label>
                 <select
                   id="fiscal-year-select"
+                  data-origin-static="true"
                   value={fiscalYear}
                   onChange={(e) => setFiscalYear(Number(e.target.value))}
-                  className="text-sm font-bold text-primary bg-transparent focus:outline-none cursor-pointer"
+                  className="text-sm font-bold bg-transparent focus:outline-none cursor-pointer"
                 >
                   {availableYears.map((yr) => (
                     <option key={yr} value={yr}>
@@ -1291,14 +1350,47 @@ export default function TutupBuku({
                 </select>
               </div>
 
+              {(lastSyncedAt || pageDataOrigin === 'INDEXEDDB_CACHE') && (() => {
+                const syncTimeLabel = formatSyncTimeHHmm(lastSyncedAt);
+                const isCachedOrigin = pageDataOrigin === 'INDEXEDDB_CACHE';
+                return (
+                  <span
+                    data-origin-ignore="true"
+                    data-testid="year-end-cache-status"
+                    title={lastSyncedAt ? `Terakhir sinkron: ${lastSyncedAt}` : undefined}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${
+                      isCachedOrigin
+                        ? 'bg-slate-100 text-slate-900 border-slate-300'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isCachedOrigin ? 'bg-slate-900' : 'bg-emerald-600'
+                      }`}
+                    />
+                    {isCachedOrigin
+                      ? syncTimeLabel
+                        ? `Cache Lokal • Sinkron ${syncTimeLabel}`
+                        : 'Cache Lokal'
+                      : syncTimeLabel
+                        ? `D1 Live • Sinkron ${syncTimeLabel}`
+                        : 'D1 Live'}
+                  </span>
+                );
+              })()}
+
               <button
                 type="button"
-                onClick={() => loadYearData(fiscalYear)}
+                data-origin-ignore="true"
+                data-testid="sync-year-end-button"
+                onClick={() => void loadYearData(fiscalYear, { forceRefresh: true })}
                 disabled={loading}
+                title="Sinkronkan ulang seluruh data Tutup Buku langsung dari database D1"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                Muat Ulang
+                Sinkronkan
               </button>
 
               <button
@@ -1395,7 +1487,7 @@ export default function TutupBuku({
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                      <tr className="border-b border-slate-200 uppercase text-[11px]">
                         <th className="py-2.5 px-3 font-semibold">Tgl Efektif</th>
                         <th className="py-2.5 px-3 font-semibold">No. Referensi</th>
                         <th className="py-2.5 px-3 font-semibold">Objek &amp; Anggota</th>
@@ -1580,7 +1672,8 @@ export default function TutupBuku({
                     <div>
                       <label
                         htmlFor={pot.id}
-                        className="block text-[11px] font-semibold text-slate-700 mb-1.5 leading-tight"
+                        data-origin-static="true"
+                        className="block text-[11px] font-semibold mb-1.5 leading-tight"
                       >
                         {pot.label}
                       </label>
@@ -1596,9 +1689,13 @@ export default function TutupBuku({
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:bg-slate-100 disabled:text-slate-500"
                       />
                     </div>
-                    <p className="text-[11px] font-semibold text-emerald-700 mt-1.5 tabular-nums truncate">
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
+                      className="text-[11px] font-semibold mt-1.5 tabular-nums truncate"
+                    >
                       {formatRp(pot.amount)}
-                    </p>
+                    </DataOriginValue>
                   </div>
                 ))}
               </div>
@@ -1854,48 +1951,63 @@ export default function TutupBuku({
                   className="grid grid-cols-1 sm:grid-cols-3 gap-3"
                 >
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    <p
+                      data-origin-static="true"
+                      className="text-[11px] font-bold uppercase tracking-wider"
+                    >
                       Total SHU Dialokasikan
                     </p>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="bon-offset-gross-shu"
-                      className="text-lg font-bold text-slate-900 mt-1 tabular-nums"
+                      className="text-lg font-bold mt-1 tabular-nums"
                     >
                       {formatRp(bonOffsetSummary.totalGrossShu)}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
+                    </DataOriginValue>
+                    <p data-origin-static="true" className="text-[11px] mt-0.5">
                       Total hak kotor anggota ({preview.memberRows.length} anggota)
                     </p>
                   </div>
 
                   <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                    <p
+                      data-origin-static="true"
+                      className="text-[11px] font-bold uppercase tracking-wider"
+                    >
                       Potongan Pelunasan Bon Toko
                     </p>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="bon-offset-total-deduction"
-                      className="text-lg font-bold text-amber-900 mt-1 tabular-nums"
+                      className="text-lg font-bold mt-1 tabular-nums"
                     >
                       {bonOffsetSummary.totalBonOffset > 0
                         ? `- ${formatRp(bonOffsetSummary.totalBonOffset)}`
                         : formatRp(0)}
-                    </p>
-                    <p className="text-[11px] text-amber-800 mt-0.5">
+                    </DataOriginValue>
+                    <p data-origin-static="true" className="text-[11px] mt-0.5">
                       {bonOffsetSummary.affectedMemberCount} anggota berutang bon terpotong
                     </p>
                   </div>
 
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                    <p
+                      data-origin-static="true"
+                      className="text-[11px] font-bold uppercase tracking-wider"
+                    >
                       Total SHU Bersih Dibayarkan
                     </p>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="bon-offset-net-payable"
-                      className="text-lg font-bold text-emerald-900 mt-1 tabular-nums"
+                      className="text-lg font-bold mt-1 tabular-nums"
                     >
                       {formatRp(bonOffsetSummary.totalNetCashShuOut)}
-                    </p>
-                    <p className="text-[11px] text-emerald-700 mt-0.5">
+                    </DataOriginValue>
+                    <p data-origin-static="true" className="text-[11px] mt-0.5">
                       {settings.payout_method === 'CASH_PAYOUT'
                         ? 'Kas keluar bersih dari brankas'
                         : 'Netto dikreditkan ke simpanan'}
@@ -2110,17 +2222,22 @@ export default function TutupBuku({
                   <div className="absolute top-0 left-0 right-0 h-1 bg-indigo-600" />
                   <div className="flex items-start justify-between">
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         Saldo Kas Akhir Brankas
                       </p>
-                      <p
+                      <DataOriginValue
+                        as="p"
+                        origin={pageDataOrigin}
                         data-testid="closing-cash-balance"
-                        className="text-2xl font-bold text-indigo-950 mt-1.5 tabular-nums"
+                        className="text-2xl font-bold mt-1.5 tabular-nums"
                         style={{ fontFamily: "'IBM Plex Serif', serif" }}
                       >
                         {formatRp(preview.closingCashBalance)}
-                      </p>
-                      <p className="text-[11px] text-indigo-600 mt-1">
+                      </DataOriginValue>
+                      <p data-origin-static="true" className="text-[11px] mt-1">
                         Posisi sebelum pembagian SHU (31 Des {fiscalYear})
                       </p>
                     </div>
@@ -2134,20 +2251,36 @@ export default function TutupBuku({
                   <div className="absolute top-0 left-0 right-0 h-1 bg-emerald-500" />
                   <div className="flex items-start justify-between">
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         Saldo Simpanan Anggota
                       </p>
-                      <p
+                      <DataOriginValue
+                        as="p"
+                        origin={pageDataOrigin}
                         data-testid="closing-member-savings"
-                        className="text-2xl font-bold text-emerald-950 mt-1.5 tabular-nums"
+                        className="text-2xl font-bold mt-1.5 tabular-nums"
                         style={{ fontFamily: "'IBM Plex Serif', serif" }}
                       >
                         {formatRp(preview.closingMemberSavings)}
-                      </p>
-                      <p className="text-[11px] text-emerald-600 mt-1">
-                        {settings.payout_method === 'CREDIT_SAVINGS'
-                          ? `Setelah kredit SHU: ${formatRp(effectivePostShuMemberSavings)}`
-                          : 'Pokok + Wajib + Belanja + Lebaran'}
+                      </DataOriginValue>
+                      <p data-origin-static="true" className="text-[11px] mt-1">
+                        {settings.payout_method === 'CREDIT_SAVINGS' ? (
+                          <>
+                            Setelah kredit SHU:{' '}
+                            <DataOriginValue
+                              origin="VIRTUAL_COMPUTED"
+                              data-testid="post-shu-member-savings"
+                              className="font-semibold tabular-nums"
+                            >
+                              {formatRp(effectivePostShuMemberSavings)}
+                            </DataOriginValue>
+                          </>
+                        ) : (
+                          'Pokok + Wajib + Belanja + Lebaran'
+                        )}
                       </p>
                     </div>
                     <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
@@ -2160,17 +2293,22 @@ export default function TutupBuku({
                   <div className="absolute top-0 left-0 right-0 h-1 bg-amber-500" />
                   <div className="flex items-start justify-between">
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         Sisa Piutang Pinjaman
                       </p>
-                      <p
+                      <DataOriginValue
+                        as="p"
+                        origin={pageDataOrigin}
                         data-testid="closing-loan-receivable"
-                        className="text-2xl font-bold text-amber-950 mt-1.5 tabular-nums"
+                        className="text-2xl font-bold mt-1.5 tabular-nums"
                         style={{ fontFamily: "'IBM Plex Serif', serif" }}
                       >
                         {formatRp(preview.closingLoanReceivable)}
-                      </p>
-                      <p className="text-[11px] text-amber-700 mt-1">
+                      </DataOriginValue>
+                      <p data-origin-static="true" className="text-[11px] mt-1">
                         Dibawa utuh ke jadwal angsuran {fiscalYear + 1}
                       </p>
                     </div>
@@ -2184,17 +2322,22 @@ export default function TutupBuku({
                   <div className="absolute top-0 left-0 right-0 h-1 bg-orange-500" />
                   <div className="flex items-start justify-between">
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-orange-700">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         Sisa Piutang Bon Toko
                       </p>
-                      <p
+                      <DataOriginValue
+                        as="p"
+                        origin={pageDataOrigin}
                         data-testid="closing-store-receivable"
-                        className="text-2xl font-bold text-orange-950 mt-1.5 tabular-nums"
+                        className="text-2xl font-bold mt-1.5 tabular-nums"
                         style={{ fontFamily: "'IBM Plex Serif', serif" }}
                       >
                         {formatRp(preview.closingStoreReceivable)}
-                      </p>
-                      <p className="text-[11px] text-orange-700 mt-1">
+                      </DataOriginValue>
+                      <p data-origin-static="true" className="text-[11px] mt-1">
                         Tagihan potong gaji belum lunas
                       </p>
                     </div>
@@ -2213,28 +2356,43 @@ export default function TutupBuku({
             >
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-700">
+                  <h2
+                    data-origin-static="true"
+                    className="text-sm font-bold uppercase tracking-wider"
+                  >
                     Akun Laba / SHU Tahun Buku {fiscalYear} (Ditutup &amp; Dinolkan ke Rp 0 untuk {fiscalYear + 1})
                   </h2>
-                  <p className="text-xs text-slate-500">
+                  <p data-origin-static="true" className="text-xs">
                     Kinerja penjualan retail &amp; pembiayaan barang periode 1 Jan – 31 Des {fiscalYear}
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-                  <span>
-                    Omzet POS: <strong className="text-slate-900">{formatRp(preview.grossSales)}</strong>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span data-origin-static="true">
+                    Omzet POS:{' '}
+                    <DataOriginValue origin={pageDataOrigin} className="font-bold tabular-nums">
+                      {formatRp(preview.grossSales)}
+                    </DataOriginValue>
                   </span>
                   <span>•</span>
-                  <span>
-                    HPP: <strong className="text-slate-900">{formatRp(preview.cogs)}</strong>
+                  <span data-origin-static="true">
+                    HPP:{' '}
+                    <DataOriginValue origin={pageDataOrigin} className="font-bold tabular-nums">
+                      {formatRp(preview.cogs)}
+                    </DataOriginValue>
                   </span>
                   <span>•</span>
-                  <span>
-                    Margin Barang: <strong className="text-teal-700">{formatRp(preview.goodsFinancingMargin)}</strong>
+                  <span data-origin-static="true">
+                    Margin Barang:{' '}
+                    <DataOriginValue origin={pageDataOrigin} className="font-bold tabular-nums">
+                      {formatRp(preview.goodsFinancingMargin)}
+                    </DataOriginValue>
                   </span>
                   <span>•</span>
-                  <span>
-                    Beban Opex: <strong className="text-rose-700">{formatRp(preview.opex)}</strong>
+                  <span data-origin-static="true">
+                    Beban Opex:{' '}
+                    <DataOriginValue origin={pageDataOrigin} className="font-bold tabular-nums">
+                      {formatRp(preview.opex)}
+                    </DataOriginValue>
                   </span>
                 </div>
               </div>
@@ -2248,7 +2406,10 @@ export default function TutupBuku({
                 <div className="rounded-xl border border-purple-200 bg-purple-50/60 p-4 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-purple-800">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         Total SHU Buku (Akrual)
                       </p>
                       <InfoTooltip
@@ -2256,15 +2417,17 @@ export default function TutupBuku({
                         content="Keseluruhan SHU bersih tahun buku dari transaksi Tunai, Potong Simpanan, dan Bon Toko ditambah realisasi margin pembiayaan barang dikurangi beban operasional."
                       />
                     </div>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="shu-accrual-amount"
-                      className="text-2xl font-bold text-purple-950 mt-1.5 tabular-nums"
+                      className="text-2xl font-bold mt-1.5 tabular-nums"
                       style={{ fontFamily: "'IBM Plex Serif', serif" }}
                     >
                       {formatRp(preview.netShuAmount)}
-                    </p>
+                    </DataOriginValue>
                   </div>
-                  <p className="text-[11px] text-purple-700 mt-2">
+                  <p data-origin-static="true" className="text-[11px] mt-2">
                     Tunai + Potong Simpanan + Bon Toko
                   </p>
                 </div>
@@ -2273,7 +2436,10 @@ export default function TutupBuku({
                 <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-4 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         SHU Tertahan di Piutang Bon Toko
                       </p>
                       <InfoTooltip
@@ -2281,31 +2447,35 @@ export default function TutupBuku({
                         content="Porsi margin laba kotor dari transaksi Bon Toko yang belum terpotong gaji atau belum dilunasi. Nilai ini masih berbentuk piutang anggota, belum menjadi uang tunai."
                       />
                     </div>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="shu-deferred-margin-amount"
-                      className="text-2xl font-bold text-amber-900 mt-1.5 tabular-nums"
+                      className="text-2xl font-bold mt-1.5 tabular-nums"
                       style={{ fontFamily: "'IBM Plex Serif', serif" }}
                     >
                       {effectiveDeferredMargin > 0
                         ? `- ${formatRp(effectiveDeferredMargin)}`
                         : formatRp(0)}
-                    </p>
+                    </DataOriginValue>
                   </div>
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-[11px] text-amber-800">
+                    <p data-origin-static="true" className="text-[11px]">
                       Dari {formatRp(effectiveUnpaidStoreCreditBalance)} piutang bon belum lunas ({effectiveActiveStoreCreditCount} transaksi{effectiveActiveDebtorCount > 0 ? ` • ${effectiveActiveDebtorCount} anggota` : ''})
                     </p>
                     {inRouter ? (
                       <Link
                         to="/admin/buku-besar-bon-toko"
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 hover:underline whitespace-nowrap"
+                        data-origin-static="true"
+                        className="inline-flex items-center gap-1 text-[11px] font-bold hover:underline whitespace-nowrap"
                       >
                         Buku Besar Bon Toko →
                       </Link>
                     ) : (
                       <a
                         href="/admin/buku-besar-bon-toko"
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 hover:underline whitespace-nowrap"
+                        data-origin-static="true"
+                        className="inline-flex items-center gap-1 text-[11px] font-bold hover:underline whitespace-nowrap"
                       >
                         Buku Besar Bon Toko →
                       </a>
@@ -2317,7 +2487,10 @@ export default function TutupBuku({
                 <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-4 flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                      <p
+                        data-origin-static="true"
+                        className="text-[11px] font-bold uppercase tracking-wider"
+                      >
                         SHU Terealisasi Kas (Siap Cair)
                       </p>
                       <InfoTooltip
@@ -2325,27 +2498,31 @@ export default function TutupBuku({
                         content="Nominal SHU bersih yang sudah masuk menjadi uang tunai di brankas/rekening koperasi (Total SHU Buku dikurangi margin laba kotor yang masih tertahan di piutang Bon Toko)."
                       />
                     </div>
-                    <p
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
                       data-testid="shu-realized-cash-amount"
-                      className="text-2xl font-bold text-emerald-950 mt-1.5 tabular-nums"
+                      className="text-2xl font-bold mt-1.5 tabular-nums"
                       style={{ fontFamily: "'IBM Plex Serif', serif" }}
                     >
                       {formatRp(realizedCashShu)}
-                    </p>
+                    </DataOriginValue>
                   </div>
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
                     {preview.closingCashBalance >= realizedCashShu ? (
                       <span
+                        data-origin-static="true"
                         data-testid="shu-cash-sufficiency-badge"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 border border-emerald-300"
                       >
                         <CheckCircle2 className="w-3 h-3 shrink-0" />
                         Kas Brankas Mencukupi ({formatRp(preview.closingCashBalance)})
                       </span>
                     ) : (
                       <span
+                        data-origin-static="true"
                         data-testid="shu-cash-sufficiency-badge"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 border border-rose-300"
                       >
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         Kas Brankas Kurang ({formatRp(preview.closingCashBalance)})
@@ -2357,14 +2534,19 @@ export default function TutupBuku({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <div className="rounded-xl border border-purple-200 bg-purple-50/70 p-4">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-purple-700">
+                  <p
+                    data-origin-static="true"
+                    className="text-[11px] font-bold uppercase tracking-wider"
+                  >
                     {distributionBasis === 'REALIZED_CASH'
                       ? 'Basis SHU Dibagikan (Kas)'
                       : 'SHU Bersih Tahun Buku'}
                   </p>
-                  <p
+                  <DataOriginValue
+                    as="p"
+                    origin="VIRTUAL_COMPUTED"
                     data-testid="net-shu-amount"
-                    className="text-xl font-bold text-purple-950 mt-1 tabular-nums"
+                    className="text-xl font-bold mt-1 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRp(
@@ -2372,8 +2554,8 @@ export default function TutupBuku({
                         ? realizedCashShu
                         : preview.netShuAmount
                     )}
-                  </p>
-                  <p className="text-[11px] text-purple-700 mt-1">
+                  </DataOriginValue>
+                  <p data-origin-static="true" className="text-[11px] mt-1">
                     {distributionBasis === 'REALIZED_CASH'
                       ? `Dari SHU Buku ${formatRp(preview.netShuAmount)} − Tertahan ${formatRp(effectiveDeferredMargin)}`
                       : 'Laba Kotor + Margin Barang − Opex'}
@@ -2381,51 +2563,80 @@ export default function TutupBuku({
                 </div>
 
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                  <p
+                    data-origin-static="true"
+                    className="text-[11px] font-bold uppercase tracking-wider"
+                  >
                     Cadangan Modal ({settings.reserve_fund_pct}%)
                   </p>
-                  <p
+                  <DataOriginValue
+                    as="p"
+                    origin="VIRTUAL_COMPUTED"
                     data-testid="reserve-fund-amount"
-                    className="text-xl font-bold text-emerald-950 mt-1 tabular-nums"
+                    className="text-xl font-bold mt-1 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRp(preview.reserveFundAmount)}
-                  </p>
-                  <p className="text-[11px] text-emerald-700 mt-1">
-                    {settings.other_fund_pct > 0
-                      ? `Dana Pengurus/Sosial (${settings.other_fund_pct}%): ${formatRp(preview.otherFundAmount)}`
-                      : 'Penguatan modal internal koperasi'}
+                  </DataOriginValue>
+                  <p data-origin-static="true" className="text-[11px] mt-1">
+                    {settings.other_fund_pct > 0 ? (
+                      <>
+                        Dana Pengurus/Sosial ({settings.other_fund_pct}%):{' '}
+                        <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold tabular-nums">
+                          {formatRp(preview.otherFundAmount)}
+                        </DataOriginValue>
+                      </>
+                    ) : (
+                      'Penguatan modal internal koperasi'
+                    )}
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-teal-200 bg-teal-50/70 p-4">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-teal-700">
+                  <p
+                    data-origin-static="true"
+                    className="text-[11px] font-bold uppercase tracking-wider"
+                  >
                     SHU Dibagikan ke Anggota ({settings.member_shu_pct}%)
                   </p>
-                  <p
+                  <DataOriginValue
+                    as="p"
+                    origin="VIRTUAL_COMPUTED"
                     data-testid="member-shu-total"
-                    className="text-xl font-bold text-teal-950 mt-1 tabular-nums"
+                    className="text-xl font-bold mt-1 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRp(preview.memberShuTotal)}
-                  </p>
-                  <p className="text-[11px] text-teal-700 mt-1">
-                    Usaha: {formatRp(preview.jasaUsahaPool)} • Modal: {formatRp(preview.jasaModalPool)}
+                  </DataOriginValue>
+                  <p data-origin-static="true" className="text-[11px] mt-1">
+                    Usaha:{' '}
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold tabular-nums">
+                      {formatRp(preview.jasaUsahaPool)}
+                    </DataOriginValue>{' '}
+                    • Modal:{' '}
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold tabular-nums">
+                      {formatRp(preview.jasaModalPool)}
+                    </DataOriginValue>
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-sky-700">
+                  <p
+                    data-origin-static="true"
+                    className="text-[11px] font-bold uppercase tracking-wider"
+                  >
                     Saldo Kas Setelah SHU (1 Jan {fiscalYear + 1})
                   </p>
-                  <p
+                  <DataOriginValue
+                    as="p"
+                    origin="VIRTUAL_COMPUTED"
                     data-testid="post-shu-cash-balance"
-                    className="text-xl font-bold text-sky-950 mt-1 tabular-nums"
+                    className="text-xl font-bold mt-1 tabular-nums"
                     style={{ fontFamily: "'IBM Plex Serif', serif" }}
                   >
                     {formatRp(effectivePostShuCashBalance)}
-                  </p>
-                  <p className="text-[11px] text-sky-700 mt-1">
+                  </DataOriginValue>
+                  <p data-origin-static="true" className="text-[11px] mt-1">
                     {settings.payout_method === 'CASH_PAYOUT'
                       ? bonOffsetSummary.totalBonOffset > 0 ||
                         exMemberSummary.totalSisaKliringOffset > 0 ||
@@ -2538,31 +2749,31 @@ export default function TutupBuku({
                 <table className="w-full text-xs sm:text-sm">
                   <thead className="bg-slate-50 border-b border-slate-200">
                     <tr>
-                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Bulan
                       </th>
-                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Status Rekap
                       </th>
-                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-left px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         No. Berita Acara &amp; Tgl Rapat
                       </th>
-                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Kas Akhir Bulan
                       </th>
-                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Simpanan Anggota
                       </th>
-                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Piutang Pinjaman
                       </th>
-                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         SHU Bulan Ini
                       </th>
-                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-right px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         SHU Akumulasi (YTD)
                       </th>
-                      <th className="text-center px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+                      <th className="text-center px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
                         Aksi
                       </th>
                     </tr>
@@ -2686,14 +2897,18 @@ export default function TutupBuku({
               <div className="px-5 py-4 border-b border-outline-variant/20 flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-bold text-primary flex items-center gap-2">
+                    <h2
+                      data-origin-static="true"
+                      className="text-base font-bold flex items-center gap-2"
+                    >
                       <Users className="w-4 h-4 text-teal-600" />
                       Rincian Pembagian SHU Anggota (Aktif &amp; Eks-Anggota Tahun Berjalan)
                     </h2>
                     {exMemberSummary.exMemberCount > 0 && (
                       <span
+                        data-origin-static="true"
                         data-testid="shu-ex-member-count-pill"
-                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-300"
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 border border-amber-300"
                       >
                         {exMemberSummary.exMemberCount} Eks-Anggota Disisihkan
                       </span>
@@ -2701,11 +2916,12 @@ export default function TutupBuku({
                     {preview.memberSnapshotSource?.source === 'monthly_member_summaries' &&
                       preview.memberSnapshotSource.periodMonth && (
                         <span
+                          data-origin-static="true"
                           data-testid="shu-member-snapshot-badge"
                           className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
                             preview.memberSnapshotSource.periodMonth === 12
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                              ? 'bg-emerald-50 border-emerald-200'
+                              : 'bg-amber-50 border-amber-200'
                           }`}
                         >
                           {`Basis SHU: Snapshot ${getMonthNameId(
@@ -2719,14 +2935,15 @@ export default function TutupBuku({
                       )}
                     {preview.memberSnapshotSource?.source === 'live_recalculation' && (
                       <span
+                        data-origin-static="true"
                         data-testid="shu-member-snapshot-badge"
-                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 border border-slate-200"
                       >
                         Basis SHU: Kalkulasi Live (Belum ada arsip bulanan)
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-on-surface-variant mt-0.5">
+                  <p data-origin-static="true" className="text-xs mt-0.5">
                     {exMemberSummary.exMemberCount === 0
                       ? filteredMemberRows.length === 0
                         ? `Menampilkan 0 dari ${preview.memberRows.length} anggota aktif`
@@ -2745,6 +2962,7 @@ export default function TutupBuku({
                   </p>
                   {exMemberSummary.exMemberCount > 0 && (
                     <div
+                      data-origin-static="true"
                       data-testid="shu-member-status-filter-pills"
                       className="flex flex-wrap items-center gap-1.5 mt-2"
                     >
@@ -2758,12 +2976,13 @@ export default function TutupBuku({
                         <button
                           key={tab.key}
                           type="button"
+                          data-origin-static={memberStatusFilter === tab.key ? undefined : 'true'}
                           data-testid={`shu-status-filter-${tab.key.toLowerCase()}`}
                           onClick={() => setMemberStatusFilter(tab.key)}
                           className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors cursor-pointer ${
                             memberStatusFilter === tab.key
                               ? 'bg-primary text-white border-primary shadow-xs'
-                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                              : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
                           }`}
                         >
                           {tab.label}
@@ -2775,11 +2994,12 @@ export default function TutupBuku({
 
                 <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full md:w-auto">
                   <select
+                    data-origin-static="true"
                     data-testid="shu-satker-filter"
                     aria-label="Filter Satker SHU"
                     value={selectedShuSatker}
                     onChange={(e) => setSelectedShuSatker(e.target.value)}
-                    className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
                   >
                     <option value={SATKER_ALL}>
                       Semua Satker ({shuSatkerOptions.totalCount} Anggota)
@@ -2849,47 +3069,47 @@ export default function TutupBuku({
                 <table className="w-full text-sm">
                   <thead className="bg-slate-50 border-b border-slate-200">
                     <tr>
-                      <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                         No. Ref, NRP, Nama &amp; Satker
                       </th>
-                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                         Kontribusi Simpanan
                       </th>
-                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                         Kontribusi Transaksi
                       </th>
-                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                         Jasa Penyimpan ({settings.member_depositor_pct}%)
                       </th>
-                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                         Jasa Peminjam ({settings.member_borrower_pct}%)
                       </th>
                       {showGrossAndNetColumns ? (
                         <>
-                          <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                             SHU Kotor (Rp)
                           </th>
                           {showBonOffsetColumns && (
-                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                               Potong Bon Toko (Rp)
                             </th>
                           )}
                           {showSisaKliringColumn && (
-                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                            <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                               Potong Sisa Kliring (Rp)
                             </th>
                           )}
-                          <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                          <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                             SHU Bersih Diterima (Rp)
                           </th>
                         </>
                       ) : (
-                        <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                           Total SHU Diterima (Rp)
                         </th>
                       )}
                       {showExMemberStatusColumn && (
-                        <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                           Status &amp; Aksi Penyerahan
                         </th>
                       )}
@@ -2906,7 +3126,8 @@ export default function TutupBuku({
                               : 1) +
                             (showExMemberStatusColumn ? 1 : 0)
                           }
-                          className="py-10 text-center text-sm text-slate-500"
+                          data-origin-static="true"
+                          className="py-10 text-center text-sm"
                         >
                           Tidak ada data anggota yang cocok.
                         </td>
@@ -2928,83 +3149,119 @@ export default function TutupBuku({
                             idx % 2 === 1 ? 'bg-slate-50/40' : ''
                           }`}
                         >
-                          <td className="px-4 py-3">
+                          <DataOriginScope
+                            as="td"
+                            source={
+                              row.memberProfileOrigin ??
+                              (isClosed ? pageDataOrigin : membersDataOrigin)
+                            }
+                            className="px-4 py-3"
+                          >
                             <div className="flex flex-wrap items-center gap-1.5">
                               {row.nomor_referensi && String(row.nomor_referensi).trim() && (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                                <span
+                                  data-origin-static="true"
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 border border-slate-200"
+                                >
                                   [{String(row.nomor_referensi).trim()}]
                                 </span>
                               )}
-                              <span className="font-semibold text-slate-900 text-xs sm:text-sm">
+                              <span className="font-semibold text-xs sm:text-sm">
                                 {row.nama}
                               </span>
                               {row.satker && String(row.satker).trim() && (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-amber-50 text-amber-800 border border-amber-200">
+                                <span
+                                  data-origin-static="true"
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-amber-50 border border-amber-200"
+                                >
                                   {String(row.satker).trim()}
                                 </span>
                               )}
                               {row._isExMember && (
                                 <span
+                                  data-origin-static="true"
                                   data-testid={`ex-member-badge-${row.memberId}`}
-                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 border border-purple-200"
                                 >
                                   {formatExMemberExitBadge(row.settlementDate)}
                                 </span>
                               )}
                               {isResignedDebt && (
                                 <span
+                                  data-origin-static="true"
                                   data-testid={`sisa-kliring-pill-${row.memberId}`}
-                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 border border-rose-200"
                                 >
                                   Sisa Kliring: {formatRp(row.activeSisaKliring ?? row.sisaKliringDeduction ?? 0)}
                                 </span>
                               )}
                               {isClosedAccrued && (
                                 <span
+                                  data-origin-static="true"
                                   data-testid={`titipan-shu-badge-${row.memberId}`}
-                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 border border-amber-300"
                                 >
                                   Titipan SHU Belum Diambil
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            <div className="text-[11px] font-mono mt-0.5">
                               NRP: {row.nrp || '-'}
                               {row.tanggal_lahir ? ` • Tgl Lahir: ${formatTanggalLahirWithAge(row.tanggal_lahir)}` : ''}
                             </div>
-                          </td>
-                          <td className="px-4 py-3 text-right tabular-nums text-slate-700 font-medium">
+                          </DataOriginScope>
+                          <DataOriginScope
+                            as="td"
+                            source={row.contributionOrigin ?? pageDataOrigin}
+                            className="px-4 py-3 text-right tabular-nums font-medium"
+                          >
                             {formatRp(row.totalSavingsContribution)}
-                          </td>
-                          <td className="px-4 py-3 text-right tabular-nums text-slate-700 font-medium">
+                          </DataOriginScope>
+                          <DataOriginScope
+                            as="td"
+                            source={row.contributionOrigin ?? pageDataOrigin}
+                            className="px-4 py-3 text-right tabular-nums font-medium"
+                          >
                             {formatRp(row.totalTransactionContribution)}
+                          </DataOriginScope>
+                          <td className="px-4 py-3 text-right tabular-nums font-semibold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {formatRp(row.jasaModalAmount)}
+                            </DataOriginValue>
                           </td>
-                          <td className="px-4 py-3 text-right tabular-nums text-indigo-700 font-semibold">
-                            {formatRp(row.jasaModalAmount)}
-                          </td>
-                          <td className="px-4 py-3 text-right tabular-nums text-teal-700 font-semibold">
-                            {formatRp(row.jasaUsahaAmount)}
+                          <td className="px-4 py-3 text-right tabular-nums font-semibold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {formatRp(row.jasaUsahaAmount)}
+                            </DataOriginValue>
                           </td>
                           {showGrossAndNetColumns ? (
                             <>
-                              <td className="px-4 py-3 text-right tabular-nums text-slate-700 font-semibold">
-                                {formatRp(row.totalShuReceived)}
+                              <td className="px-4 py-3 text-right tabular-nums font-semibold">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(row.totalShuReceived)}
+                                </DataOriginValue>
                               </td>
                               {showBonOffsetColumns && (
                                 <td className="px-4 py-3 text-right tabular-nums">
                                   {(row.bonDeduction ?? 0) > 0 ? (
                                     <div className="inline-flex flex-col items-end">
-                                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                      <span
+                                        data-origin-static="true"
+                                        className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 border border-amber-300"
+                                      >
                                         - {formatRp(row.bonDeduction ?? 0)}
                                       </span>
-                                      <span className="text-[10px] text-amber-800 mt-0.5 font-medium">
+                                      <span
+                                        data-origin-static="true"
+                                        className="text-[10px] mt-0.5 font-medium"
+                                      >
                                         {(row.remainingBonAfterShu ?? 0) > 0
                                           ? `Sisa bon: ${formatRp(row.remainingBonAfterShu ?? 0)}`
                                           : 'Lunas'}
                                       </span>
                                     </div>
                                   ) : (
-                                    <span className="text-slate-400">-</span>
+                                    <span data-origin-static="true">-</span>
                                   )}
                                 </td>
                               )}
@@ -3012,40 +3269,53 @@ export default function TutupBuku({
                                 <td className="px-4 py-3 text-right tabular-nums">
                                   {(row.sisaKliringDeduction ?? 0) > 0 ? (
                                     <div className="inline-flex flex-col items-end">
-                                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-900 border border-rose-300">
+                                      <span
+                                        data-origin-static="true"
+                                        className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 border border-rose-300"
+                                      >
                                         - {formatRp(row.sisaKliringDeduction ?? 0)}
                                       </span>
-                                      <span className="text-[10px] text-rose-800 mt-0.5 font-medium">
+                                      <span
+                                        data-origin-static="true"
+                                        className="text-[10px] mt-0.5 font-medium"
+                                      >
                                         {(row.remainingSisaKliringAfterShu ?? 0) > 0
                                           ? `Sisa Utang Setelah SHU: ${formatRp(row.remainingSisaKliringAfterShu ?? 0)}`
                                           : 'Sisa Utang Setelah SHU: Rp 0 (Lunas)'}
                                       </span>
                                     </div>
                                   ) : (
-                                    <span className="text-slate-400">-</span>
+                                    <span data-origin-static="true">-</span>
                                   )}
                                 </td>
                               )}
-                              <td className="px-4 py-3 text-right tabular-nums text-emerald-800 font-bold">
-                                {formatRp(row.netShuPayable ?? row.totalShuReceived)}
+                              <td className="px-4 py-3 text-right tabular-nums font-bold">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatRp(row.netShuPayable ?? row.totalShuReceived)}
+                                </DataOriginValue>
                               </td>
                             </>
                           ) : (
-                            <td className="px-4 py-3 text-right tabular-nums text-emerald-800 font-bold">
-                              {formatRp(row.totalShuReceived)}
+                            <td className="px-4 py-3 text-right tabular-nums font-bold">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                {formatRp(row.totalShuReceived)}
+                              </DataOriginValue>
                             </td>
                           )}
                           {showExMemberStatusColumn && (
                             <td className="px-4 py-3 text-right whitespace-nowrap">
                               {!row._isExMember ? (
-                                <span className="text-[11px] font-medium text-slate-500">
+                                <span data-origin-static="true" className="text-[11px] font-medium">
                                   {settings.payout_method === 'CREDIT_SAVINGS'
                                     ? `Kredit Simpanan (${settings.target_deposit_type_code || 'BELANJA'})`
                                     : 'Tunai / Transfer'}
                                 </span>
                               ) : isClosedAccrued ? (
                                 <div className="inline-flex flex-col items-end gap-1.5">
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                  <span
+                                    data-origin-static="true"
+                                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 border border-amber-300"
+                                  >
                                     Titipan SHU Belum Diambil
                                   </span>
                                   <button
@@ -3062,15 +3332,24 @@ export default function TutupBuku({
                                   </button>
                                 </div>
                               ) : row.exMemberPayoutMode === 'OFFSET_TO_DEBT' ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200">
+                                <span
+                                  data-origin-static="true"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 border border-rose-200"
+                                >
                                   Kompensasi Utang Kliring
                                 </span>
                               ) : row.exMemberPayoutMode === 'ACCRUED_PAYABLE' ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                <span
+                                  data-origin-static="true"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 border border-amber-200"
+                                >
                                   Titipan SHU (Passiva)
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                <span
+                                  data-origin-static="true"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 border border-emerald-200"
+                                >
                                   {isClosed ? 'Diserahkan Tunai' : 'Cash Out (Non-Simpanan)'}
                                 </span>
                               )}
@@ -3089,48 +3368,73 @@ export default function TutupBuku({
                             ? `TOTAL (SELURUH HASIL FILTER • ${filteredMemberRows.length} Anggota)`
                             : `TOTAL (${filteredMemberRows.length} Anggota)`}
                         </td>
-                        <td className="px-4 py-3 text-right font-bold text-slate-800 tabular-nums">
+                        <DataOriginScope
+                          as="td"
+                          origin={pageDataOrigin}
+                          className="px-4 py-3 text-right font-bold tabular-nums"
+                        >
                           {formatRp(filteredTotals.savings)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-bold text-slate-800 tabular-nums">
+                        </DataOriginScope>
+                        <DataOriginScope
+                          as="td"
+                          origin={pageDataOrigin}
+                          className="px-4 py-3 text-right font-bold tabular-nums"
+                        >
                           {formatRp(filteredTotals.transactions)}
+                        </DataOriginScope>
+                        <td className="px-4 py-3 text-right font-bold tabular-nums">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                            {formatRp(filteredTotals.jasaModal)}
+                          </DataOriginValue>
                         </td>
-                        <td className="px-4 py-3 text-right font-bold text-indigo-800 tabular-nums">
-                          {formatRp(filteredTotals.jasaModal)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-bold text-teal-800 tabular-nums">
-                          {formatRp(filteredTotals.jasaUsaha)}
+                        <td className="px-4 py-3 text-right font-bold tabular-nums">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                            {formatRp(filteredTotals.jasaUsaha)}
+                          </DataOriginValue>
                         </td>
                         {showGrossAndNetColumns ? (
                           <>
-                            <td className="px-4 py-3 text-right font-bold text-slate-800 tabular-nums">
-                              {formatRp(filteredTotals.totalShu)}
+                            <td className="px-4 py-3 text-right font-bold tabular-nums">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                {formatRp(filteredTotals.totalShu)}
+                              </DataOriginValue>
                             </td>
                             {showBonOffsetColumns && (
-                              <td className="px-4 py-3 text-right font-bold text-amber-800 tabular-nums">
-                                {filteredTotals.bonDeduction > 0
-                                  ? `- ${formatRp(filteredTotals.bonDeduction)}`
-                                  : formatRp(0)}
+                              <td className="px-4 py-3 text-right font-bold tabular-nums">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {filteredTotals.bonDeduction > 0
+                                    ? `- ${formatRp(filteredTotals.bonDeduction)}`
+                                    : formatRp(0)}
+                                </DataOriginValue>
                               </td>
                             )}
                             {showSisaKliringColumn && (
-                              <td className="px-4 py-3 text-right font-bold text-rose-800 tabular-nums">
-                                {filteredTotals.sisaKliringDeduction > 0
-                                  ? `- ${formatRp(filteredTotals.sisaKliringDeduction)}`
-                                  : formatRp(0)}
+                              <td className="px-4 py-3 text-right font-bold tabular-nums">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {filteredTotals.sisaKliringDeduction > 0
+                                    ? `- ${formatRp(filteredTotals.sisaKliringDeduction)}`
+                                    : formatRp(0)}
+                                </DataOriginValue>
                               </td>
                             )}
-                            <td className="px-4 py-3 text-right font-bold text-emerald-900 tabular-nums">
-                              {formatRp(filteredTotals.netShuPayable)}
+                            <td className="px-4 py-3 text-right font-bold tabular-nums">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                {formatRp(filteredTotals.netShuPayable)}
+                              </DataOriginValue>
                             </td>
                           </>
                         ) : (
-                          <td className="px-4 py-3 text-right font-bold text-emerald-900 tabular-nums">
-                            {formatRp(filteredTotals.totalShu)}
+                          <td className="px-4 py-3 text-right font-bold tabular-nums">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {formatRp(filteredTotals.totalShu)}
+                            </DataOriginValue>
                           </td>
                         )}
                         {showExMemberStatusColumn && (
-                          <td className="px-4 py-3 text-right text-[11px] font-semibold text-slate-600">
+                          <td
+                            data-origin-static="true"
+                            className="px-4 py-3 text-right text-[11px] font-semibold"
+                          >
                             {exMemberSummary.exMemberCount} Eks-Anggota
                           </td>
                         )}
@@ -3299,25 +3603,25 @@ export default function TutupBuku({
             <table className="w-full text-sm">
               <thead className="bg-slate-50 border-b border-slate-200">
                 <tr>
-                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     Tahun Buku
                   </th>
-                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     Status
                   </th>
-                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     Metode Penyaluran
                   </th>
-                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     SHU Bersih
                   </th>
-                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     SHU Anggota
                   </th>
-                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-right px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     Saldo Kas Bawaan (1 Jan)
                   </th>
-                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="text-left px-4 py-3 text-[11px] font-bold uppercase tracking-wider">
                     Tanggal Eksekusi
                   </th>
                 </tr>
