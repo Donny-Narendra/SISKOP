@@ -1,10 +1,30 @@
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { markDataOrigin, peekDataOrigin } from '../utils/dataOrigin';
+import {
+  invalidateMasterCache,
+  loadSyncedMasterData,
+  loadSyncedPurchaseReturns,
+  patchCachedProductRows,
+  patchCachedPurchaseReturnRows,
+  type SyncVersionsResponse,
+} from '../utils/masterSyncCache';
 import {
   generateNextCompactRegister,
   getNextCompactRegister,
   resolveValidDate,
 } from '../utils/receiptGenerator';
+
+export interface PurchaseReturnSyncOptions {
+  forceRefresh?: boolean;
+  forceFullRefresh?: boolean;
+  forceDeltaCheck?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+}
+
+export interface SupplierSyncOptions {
+  forceRefresh?: boolean;
+  prefetchedVersions?: SyncVersionsResponse | null;
+}
 
 interface ApiErrorLike extends Error {
   status: number;
@@ -256,6 +276,7 @@ function getMockReturnDetail(returnId: string): PurchaseReturn | null {
 }
 
 function formatReturnRecord(data: any): PurchaseReturn {
+  const existingOrigin = peekDataOrigin(data);
   const items = (data.items || []).map((it: any) => ({
     id: it.id,
     return_id: it.return_id,
@@ -269,7 +290,7 @@ function formatReturnRecord(data: any): PurchaseReturn {
     created_at: it.created_at,
   }));
 
-  return {
+  const formatted: PurchaseReturn = {
     id: data.id,
     return_number: data.return_number,
     return_date: data.return_date,
@@ -286,23 +307,36 @@ function formatReturnRecord(data: any): PurchaseReturn {
     updated_at: data.updated_at,
     items,
   };
+
+  if (existingOrigin) {
+    markDataOrigin(formatted, existingOrigin, { deep: true });
+  }
+
+  return formatted;
 }
 
 /**
- * Mengambil daftar supplier aktif dari endpoint D1 atau fallback list default.
+ * Mengambil daftar supplier aktif melalui IndexedDB sync cache (`suppliers`) atau fallback list default.
  */
-export async function getSuppliers(): Promise<Supplier[]> {
+export async function getSuppliers(options?: SupplierSyncOptions): Promise<Supplier[]> {
   try {
-    const res = await apiFetch<{ suppliers?: Supplier[] }>('/api/suppliers', {
-      method: 'GET',
+    const result = await loadSyncedMasterData<Supplier[]>({
+      tableName: 'suppliers',
+      forceRefresh: options?.forceRefresh,
+      prefetchedVersions: options?.prefetchedVersions,
+      fetcher: async () => {
+        const res = await apiFetch<{ suppliers?: Supplier[] }>('/api/suppliers', {
+          method: 'GET',
+        });
+        if (!res || !Array.isArray(res.suppliers)) {
+          return [];
+        }
+        return res.suppliers;
+      },
     });
 
-    if (!res || !Array.isArray(res.suppliers)) {
-      return getMockSuppliers();
-    }
-
-    if (res.suppliers.length > 0) {
-      return res.suppliers;
+    if (Array.isArray(result.data) && result.data.length > 0) {
+      return result.data;
     }
     return getMockSuppliers();
   } catch (err: any) {
@@ -314,19 +348,74 @@ export async function getSuppliers(): Promise<Supplier[]> {
 }
 
 /**
- * Mengambil seluruh riwayat faktur retur diurutkan dari yang terbaru (return_date DESC, created_at DESC).
+ * Mengambil seluruh riwayat faktur retur melalui IndexedDB delta sync (`purchase_returns`),
+ * diurutkan dari yang terbaru (return_date DESC, created_at DESC).
  */
-export async function getPurchaseReturns(): Promise<PurchaseReturn[]> {
+export async function getPurchaseReturns(
+  options?: PurchaseReturnSyncOptions
+): Promise<PurchaseReturn[]> {
   try {
-    const res = await apiFetch<{ returns?: any[] }>('/api/purchase-returns', {
-      method: 'GET',
+    let hadInvalidFullPayload = false;
+
+    const result = await loadSyncedPurchaseReturns<PurchaseReturn>({
+      forceFullRefresh: options?.forceFullRefresh ?? options?.forceRefresh,
+      forceDeltaCheck: options?.forceDeltaCheck,
+      prefetchedVersions: options?.prefetchedVersions,
+      fullFetcher: async () => {
+        const res = await apiFetch<{ returns?: any[]; sync_version?: number }>(
+          '/api/purchase-returns',
+          { method: 'GET' }
+        );
+        if (!res || !Array.isArray(res.returns)) {
+          hadInvalidFullPayload = true;
+          return { items: [] };
+        }
+        const items = res.returns.map(formatReturnRecord);
+        return {
+          items,
+          syncVersion: res.sync_version ?? null,
+        };
+      },
+      deltaFetcher: async (updatedAfter: string) => {
+        const res = await apiFetch<{
+          returns?: any[];
+          items?: any[];
+          delta?: boolean;
+          sync_version?: number | null;
+          server_max_timestamp?: string | null;
+          server_max_updated_at?: string | null;
+        }>(`/api/purchase-returns?updated_after=${encodeURIComponent(updatedAfter)}`, {
+          method: 'GET',
+        });
+        const rawItems = Array.isArray(res?.items)
+          ? res.items
+          : Array.isArray(res?.returns)
+            ? res.returns
+            : [];
+        return {
+          items: rawItems.map(formatReturnRecord),
+          delta: true,
+          sync_version: res?.sync_version ?? null,
+          server_max_updated_at:
+            res?.server_max_updated_at ?? res?.server_max_timestamp ?? null,
+        };
+      },
     });
 
-    if (!res || !Array.isArray(res.returns)) {
+    if (hadInvalidFullPayload) {
       return getMockReturnsWithItems();
     }
 
-    return res.returns.map(formatReturnRecord);
+    const outerOrigin =
+      peekDataOrigin(result.data) ??
+      (result.source === 'cache' ? 'INDEXEDDB_CACHE' : 'D1_LIVE');
+
+    const finalData = Array.isArray(result.data)
+      ? result.data.map(formatReturnRecord)
+      : [];
+
+    markDataOrigin(finalData, outerOrigin, { deep: false });
+    return finalData;
   } catch (err: any) {
     if (shouldFallback(err)) {
       return getMockReturnsWithItems();
@@ -416,7 +505,12 @@ export async function createPurchaseReturn(
 
   // 2. Kirim ke endpoint Cloudflare D1
   try {
-    const res = await apiFetch<{ success?: boolean; data?: any }>('/api/purchase-returns', {
+    const res = await apiFetch<{
+      success?: boolean;
+      data?: any;
+      purchase_return?: any;
+      updated_products?: Array<{ id: string } & Record<string, unknown>>;
+    }>('/api/purchase-returns', {
       method: 'POST',
       body: JSON.stringify({
         return_number: currentReturnNumber,
@@ -439,7 +533,8 @@ export async function createPurchaseReturn(
       }),
     });
 
-    if (!res || !res.data) {
+    const returnPayload = res?.purchase_return ?? res?.data;
+    if (!res || !returnPayload) {
       return executeInMemoryCreateReturn(
         payload,
         currentReturnNumber,
@@ -451,9 +546,18 @@ export async function createPurchaseReturn(
       );
     }
 
-    await invalidateMasterCache('products');
+    const formatted = formatReturnRecord(returnPayload);
+    markDataOrigin(formatted, 'D1_LIVE', { deep: true });
 
-    return formatReturnRecord(res.data);
+    if (Array.isArray(res.updated_products) && res.updated_products.length > 0) {
+      await patchCachedProductRows(res.updated_products);
+    } else {
+      await invalidateMasterCache('products');
+    }
+
+    await patchCachedPurchaseReturnRows([formatted]);
+
+    return formatted;
   } catch (err: any) {
     if (isApiError(err)) {
       throw err;
@@ -602,7 +706,17 @@ export async function completeReturnClaim(
     }
 
     if (res.success !== false) {
-      await invalidateMasterCache('products');
+      if (Array.isArray(res.updated_products) && res.updated_products.length > 0) {
+        await patchCachedProductRows(res.updated_products);
+      } else {
+        await invalidateMasterCache('products');
+      }
+
+      if (res.purchase_return) {
+        const formattedReturn = formatReturnRecord(res.purchase_return);
+        markDataOrigin(formattedReturn, 'D1_LIVE', { deep: true });
+        await patchCachedPurchaseReturnRows([formattedReturn]);
+      }
     }
 
     return res;
@@ -722,7 +836,7 @@ export async function updatePurchaseReturn(
   const nowIso = new Date().toISOString();
 
   try {
-    const res = await apiFetch<{ success?: boolean; data?: any }>(
+    const res = await apiFetch<{ success?: boolean; data?: any; purchase_return?: any }>(
       `/api/purchase-returns/${encodeURIComponent(returnId.trim())}`,
       {
         method: 'PUT',
@@ -734,11 +848,16 @@ export async function updatePurchaseReturn(
       }
     );
 
-    if (!res || !res.data) {
+    const updatedPayload = res?.purchase_return ?? res?.data;
+    if (!res || !updatedPayload) {
       return updateInMemoryReturn(returnId, payload, reason, userId, nowIso);
     }
 
-    return formatReturnRecord(res.data);
+    const formatted = formatReturnRecord(updatedPayload);
+    markDataOrigin(formatted, 'D1_LIVE', { deep: true });
+    await patchCachedPurchaseReturnRows([formatted]);
+
+    return formatted;
   } catch (err: any) {
     if (isApiError(err)) {
       throw err;

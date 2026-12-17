@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   RotateCcw,
+  RefreshCw,
   Plus,
   Search,
   Eye,
@@ -22,6 +23,7 @@ import {
   FileCheck,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import {
   purchaseReturnService,
   getPurchaseReturns,
@@ -32,6 +34,10 @@ import {
   ClaimStatus,
   PurchaseReturnType,
 } from '../../services/purchaseReturnService';
+import {
+  getCachedMasterWithinCooldown,
+  getServerSyncVersions,
+} from '../../utils/masterSyncCache';
 import { useAuth } from '../../contexts/AuthContext';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -43,6 +49,7 @@ export default function ManajemenReturPembelian() {
 
   const [returns, setReturns] = useState<PurchaseReturn[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const currentUser = user
     ? {
         id: user.id,
@@ -83,16 +90,39 @@ export default function ManajemenReturPembelian() {
     fetchReturns();
   }, []);
 
-  const fetchReturns = async () => {
+  const fetchReturns = async (options?: { forceRefresh?: boolean }) => {
     try {
-      setLoading(true);
-      const data = await getPurchaseReturns();
+      if (options?.forceRefresh) {
+        setIsSyncing(true);
+      } else {
+        setLoading(true);
+      }
+
+      if (!options?.forceRefresh) {
+        const cached = await getCachedMasterWithinCooldown<PurchaseReturn[]>('purchase_returns');
+        if (cached && Array.isArray(cached.data)) {
+          setReturns(cached.data);
+          return;
+        }
+      }
+
+      const prefetchedVersions = await getServerSyncVersions([
+        'purchase_returns',
+        'products',
+        'suppliers',
+      ]).catch(() => null);
+
+      const data = await getPurchaseReturns({
+        forceRefresh: options?.forceRefresh,
+        prefetchedVersions,
+      });
       setReturns(data);
     } catch (err: any) {
       console.error('Gagal mengambil data retur pembelian:', err);
       showToast(err.message || 'Gagal memuat data retur pembelian', 'error');
     } finally {
       setLoading(false);
+      setIsSyncing(false);
     }
   };
 
@@ -263,6 +293,7 @@ export default function ManajemenReturPembelian() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="INDEXEDDB_CACHE">
       <div className="flex flex-col gap-6">
         {/* Header Title & Actions */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -272,14 +303,26 @@ export default function ManajemenReturPembelian() {
                 <RotateCcw className="w-6 h-6" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-on-surface">Manajemen Retur Pembelian</h1>
-                <p className="text-sm text-on-surface-variant">
+                <h1 data-origin-static="true" className="text-2xl font-bold text-on-surface">Manajemen Retur Pembelian</h1>
+                <p data-origin-static="true" className="text-sm text-on-surface-variant">
                   Riwayat pengembalian barang rusak ke supplier & pemantauan otomatisasi klaim restock
                 </p>
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-center">
+          <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-center flex-wrap">
+            {/* Tombol Sinkronkan */}
+            <button
+              type="button"
+              onClick={() => fetchReturns({ forceRefresh: true })}
+              disabled={isSyncing || loading}
+              data-origin-static="true"
+              className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg border border-outline bg-surface hover:bg-surface-container text-on-surface font-medium text-sm transition-colors shadow-xs disabled:opacity-50"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Menyinkronkan...' : 'Sinkronkan'}</span>
+            </button>
+
             {/* Tombol Export Excel */}
             <button
               onClick={handleExportExcel}
@@ -313,9 +356,13 @@ export default function ManajemenReturPembelian() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40 flex items-center justify-between">
             <div>
-              <p className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Total Faktur Retur</p>
-              <h3 className="text-2xl font-bold text-on-surface mt-1">{totalInvoices}</h3>
-              <p className="text-xs text-on-surface-variant mt-0.5">Seluruh transaksi retur</p>
+              <p data-origin-static="true" className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Total Faktur Retur</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="metric-total-invoices">
+                  {totalInvoices}
+                </DataOriginValue>
+              </h3>
+              <p data-origin-static="true" className="text-xs text-on-surface-variant mt-0.5">Seluruh transaksi retur</p>
             </div>
             <div className="p-3 bg-primary/10 text-primary rounded-xl">
               <Receipt className="w-6 h-6" />
@@ -324,9 +371,13 @@ export default function ManajemenReturPembelian() {
 
           <div className="bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40 flex items-center justify-between">
             <div>
-              <p className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Total Nilai Retur</p>
-              <h3 className="text-2xl font-bold text-on-surface mt-1">Rp {totalAmount.toLocaleString('id-ID')}</h3>
-              <p className="text-xs text-on-surface-variant mt-0.5">Nilai perolehan barang retur</p>
+              <p data-origin-static="true" className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Total Nilai Retur</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="metric-total-amount">
+                  Rp {totalAmount.toLocaleString('id-ID')}
+                </DataOriginValue>
+              </h3>
+              <p data-origin-static="true" className="text-xs text-on-surface-variant mt-0.5">Nilai perolehan barang retur</p>
             </div>
             <div className="p-3 bg-secondary/10 text-secondary rounded-xl">
               <Boxes className="w-6 h-6" />
@@ -335,9 +386,13 @@ export default function ManajemenReturPembelian() {
 
           <div className="bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40 flex items-center justify-between">
             <div>
-              <p className="text-xs font-medium text-amber-700 uppercase tracking-wider">Menunggu Penggantian</p>
-              <h3 className="text-2xl font-bold text-amber-700 mt-1">{waitingClaimCount}</h3>
-              <p className="text-xs text-amber-600/80 mt-0.5">Klaim barang pengganti aktif</p>
+              <p data-origin-static="true" className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Menunggu Penggantian</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="metric-waiting-claim">
+                  {waitingClaimCount}
+                </DataOriginValue>
+              </h3>
+              <p data-origin-static="true" className="text-xs text-on-surface-variant mt-0.5">Klaim barang pengganti aktif</p>
             </div>
             <div className="p-3 bg-amber-500/10 text-amber-600 rounded-xl">
               <Clock className="w-6 h-6" />
@@ -346,9 +401,13 @@ export default function ManajemenReturPembelian() {
 
           <div className="bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40 flex items-center justify-between">
             <div>
-              <p className="text-xs font-medium text-emerald-700 uppercase tracking-wider">Klaim Selesai Diganti</p>
-              <h3 className="text-2xl font-bold text-emerald-700 mt-1">{completedClaimCount}</h3>
-              <p className="text-xs text-emerald-600/80 mt-0.5">Stok telah terisi kembali</p>
+              <p data-origin-static="true" className="text-xs font-medium text-on-surface-variant uppercase tracking-wider">Klaim Selesai Diganti</p>
+              <h3 className="text-2xl font-bold mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="metric-completed-claim">
+                  {completedClaimCount}
+                </DataOriginValue>
+              </h3>
+              <p data-origin-static="true" className="text-xs text-on-surface-variant mt-0.5">Stok telah terisi kembali</p>
             </div>
             <div className="p-3 bg-emerald-500/10 text-emerald-600 rounded-xl">
               <CheckCircle className="w-6 h-6" />
@@ -385,7 +444,7 @@ export default function ManajemenReturPembelian() {
 
           <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
             <div className="flex items-center gap-2">
-              <span className="text-xs text-on-surface-variant whitespace-nowrap">Status Klaim:</span>
+              <span data-origin-static="true" className="text-xs text-on-surface-variant whitespace-nowrap">Status Klaim:</span>
               <select
                 value={statusFilter}
                 onChange={(e) => {
@@ -402,7 +461,7 @@ export default function ManajemenReturPembelian() {
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="text-xs text-on-surface-variant whitespace-nowrap">Jenis:</span>
+              <span data-origin-static="true" className="text-xs text-on-surface-variant whitespace-nowrap">Jenis:</span>
               <select
                 value={typeFilter}
                 onChange={(e) => {
@@ -439,16 +498,16 @@ export default function ManajemenReturPembelian() {
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
-                <thead>
+                <thead data-origin-static="true">
                   <tr className="bg-surface-container-low text-xs font-semibold text-on-surface-variant border-b border-outline-variant/30">
-                    <th className="py-3.5 px-4">Tanggal</th>
-                    <th className="py-3.5 px-4">No. Retur</th>
-                    <th className="py-3.5 px-4">Supplier</th>
-                    <th className="py-3.5 px-4">No. Faktur Asal</th>
-                    <th className="py-3.5 px-4">Jenis Retur</th>
-                    <th className="py-3.5 px-4">Status Klaim</th>
-                    <th className="py-3.5 px-4 text-right">Total Nilai</th>
-                    <th className="py-3.5 px-4 text-center">Aksi</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">Tanggal</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">No. Retur</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">Supplier</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">No. Faktur Asal</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">Jenis Retur</th>
+                    <th data-origin-static="true" className="py-3.5 px-4">Status Klaim</th>
+                    <th data-origin-static="true" className="py-3.5 px-4 text-right">Total Nilai</th>
+                    <th data-origin-static="true" className="py-3.5 px-4 text-center">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-outline-variant/20 text-sm">
@@ -458,46 +517,51 @@ export default function ManajemenReturPembelian() {
                     const isCompleted = item.claim_status === 'SELESAI_DIGANTI';
 
                     return (
-                      <tr key={item.id} className="hover:bg-surface-container-low/50 transition-colors">
-                        <td className="py-3.5 px-4 text-on-surface whitespace-nowrap">{item.return_date}</td>
-                        <td className="py-3.5 px-4 font-mono font-medium text-primary whitespace-nowrap">
+                      <DataOriginScope
+                        as="tr"
+                        key={item.id}
+                        source={item}
+                        className="hover:bg-surface-container-low/50 transition-colors"
+                      >
+                        <td className="py-3.5 px-4 whitespace-nowrap">{item.return_date}</td>
+                        <td className="py-3.5 px-4 font-mono font-medium whitespace-nowrap">
                           {item.return_number}
                         </td>
-                        <td className="py-3.5 px-4 text-on-surface font-medium">{item.supplier_name}</td>
-                        <td className="py-3.5 px-4 text-on-surface-variant font-mono text-xs">
+                        <td className="py-3.5 px-4 font-medium">{item.supplier_name}</td>
+                        <td className="py-3.5 px-4 font-mono text-xs">
                           {item.original_invoice_number || '-'}
                         </td>
                         <td className="py-3.5 px-4">
                           {item.return_type === 'PIUTANG_PENGGANTIAN' ? (
-                            <span className="bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-0.5 rounded-full text-xs font-medium inline-block">
+                            <span data-origin-static="true" className="bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-0.5 rounded-full text-xs font-medium inline-block">
                               Piutang Penggantian
                             </span>
                           ) : (
-                            <span className="bg-rose-50 text-rose-700 border border-rose-200 px-2.5 py-0.5 rounded-full text-xs font-medium inline-block">
+                            <span data-origin-static="true" className="bg-rose-50 text-rose-700 border border-rose-200 px-2.5 py-0.5 rounded-full text-xs font-medium inline-block">
                               Barang Rusak
                             </span>
                           )}
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           {item.claim_status === 'MENUNGGU_PENGGANTIAN' && (
-                            <span className="bg-amber-500/10 text-amber-700 border border-amber-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
+                            <span data-origin-static="true" className="bg-amber-500/10 text-amber-700 border border-amber-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
                               <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
                               Menunggu Penggantian
                             </span>
                           )}
                           {item.claim_status === 'SELESAI_DIGANTI' && (
-                            <span className="bg-emerald-500/10 text-emerald-700 border border-emerald-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
+                            <span data-origin-static="true" className="bg-emerald-500/10 text-emerald-700 border border-emerald-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
                               <CheckCircle className="w-3 h-3 text-emerald-600" />
                               Selesai Diganti
                             </span>
                           )}
                           {item.claim_status === 'HAPUS_BUKU' && (
-                            <span className="bg-slate-500/10 text-slate-700 border border-slate-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
+                            <span data-origin-static="true" className="bg-slate-500/10 text-slate-700 border border-slate-300 px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1.5">
                               Hapus Buku
                             </span>
                           )}
                         </td>
-                        <td className="py-3.5 px-4 text-right font-medium text-on-surface whitespace-nowrap">
+                        <td className="py-3.5 px-4 text-right font-medium whitespace-nowrap">
                           Rp {item.total_amount.toLocaleString('id-ID')}
                         </td>
                         <td className="py-3.5 px-4">
@@ -542,7 +606,7 @@ export default function ManajemenReturPembelian() {
                             </button>
                           </div>
                         </td>
-                      </tr>
+                      </DataOriginScope>
                     );
                   })}
                 </tbody>
@@ -711,8 +775,10 @@ export default function ManajemenReturPembelian() {
                             <td className="py-2 px-3 text-right text-on-surface">
                               Rp {it.cost_per_unit.toLocaleString('id-ID')}
                             </td>
-                            <td className="py-2 px-3 text-right font-bold text-on-surface">
-                              Rp {(it.qty * it.cost_per_unit).toLocaleString('id-ID')}
+                            <td className="py-2 px-3 text-right font-bold">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                Rp {(it.qty * it.cost_per_unit).toLocaleString('id-ID')}
+                              </DataOriginValue>
                             </td>
                             <td className="py-2 px-3 text-on-surface-variant italic">{it.reason || '-'}</td>
                           </tr>
@@ -720,11 +786,13 @@ export default function ManajemenReturPembelian() {
                       </tbody>
                       <tfoot className="bg-surface-container-low font-bold">
                         <tr>
-                          <td colSpan={4} className="py-2.5 px-3 text-right text-on-surface">
+                          <td colSpan={4} data-origin-static="true" className="py-2.5 px-3 text-right text-on-surface">
                             Total Retur:
                           </td>
-                          <td className="py-2.5 px-3 text-right text-primary text-sm font-bold">
-                            Rp {selectedReturn.total_amount.toLocaleString('id-ID')}
+                          <td className="py-2.5 px-3 text-right text-sm font-bold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              Rp {selectedReturn.total_amount.toLocaleString('id-ID')}
+                            </DataOriginValue>
                           </td>
                           <td></td>
                         </tr>
@@ -919,6 +987,7 @@ export default function ManajemenReturPembelian() {
           </div>
         </div>
       )}
+      </DataOriginScope>
     </AdminLayout>
   );
 }

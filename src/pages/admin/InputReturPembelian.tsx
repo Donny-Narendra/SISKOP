@@ -16,10 +16,12 @@ import {
   CheckCircle,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import ProductSearchAutocomplete, {
   ProductAutocompleteItem,
 } from '../../components/common/ProductSearchAutocomplete';
-import { getProduk, Produk } from '../../services/koperasiService';
+import { type Produk } from '../../services/koperasiService';
+import { loadSyncedProductsCatalog } from '../../services/productService';
 import {
   createPurchaseReturn,
   generateNextReturnNumber,
@@ -27,6 +29,10 @@ import {
   Supplier,
   PurchaseReturnType,
 } from '../../services/purchaseReturnService';
+import {
+  getCachedMasterWithinCooldown,
+  getServerSyncVersions,
+} from '../../utils/masterSyncCache';
 import { useAuth } from '../../contexts/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
 
@@ -118,15 +124,38 @@ export default function InputReturPembelian() {
   const fetchInitialData = async () => {
     try {
       setLoadingInitial(true);
-      const [prodData, supData] = await Promise.all([
-        getProduk(),
-        getSuppliers(),
-        refreshReturnNumber(returnDate),
-      ]);
-      setProducts(prodData || []);
-      setSuppliers(supData || []);
 
-      if (supData && supData.length > 0) {
+      const [cachedProducts, cachedSuppliers] = await Promise.all([
+        getCachedMasterWithinCooldown<Produk[]>('products'),
+        getCachedMasterWithinCooldown<Supplier[]>('suppliers'),
+      ]);
+
+      let prodData: Produk[] = [];
+      let supData: Supplier[] = [];
+
+      if (cachedProducts && cachedSuppliers) {
+        prodData = cachedProducts.data || [];
+        supData = cachedSuppliers.data || [];
+        await refreshReturnNumber(returnDate);
+      } else {
+        const prefetchedVersions = await getServerSyncVersions([
+          'products',
+          'suppliers',
+        ]).catch(() => null);
+
+        const [prodRes, loadedSuppliers] = await Promise.all([
+          loadSyncedProductsCatalog({ prefetchedVersions }),
+          getSuppliers({ prefetchedVersions }),
+          refreshReturnNumber(returnDate),
+        ]);
+        prodData = prodRes.data || [];
+        supData = loadedSuppliers || [];
+      }
+
+      setProducts(prodData);
+      setSuppliers(supData);
+
+      if (supData.length > 0) {
         setSelectedSupplierId(supData[0].id);
         setCustomSupplierName(supData[0].name);
       }
@@ -341,6 +370,7 @@ export default function InputReturPembelian() {
 
   return (
     <AdminLayout>
+      <DataOriginScope origin="INDEXEDDB_CACHE">
       <div className="flex flex-col gap-6 max-w-6xl mx-auto">
         {/* Header Navigation */}
         <div className="flex items-center justify-between border-b border-outline-variant/30 pb-4">
@@ -353,8 +383,8 @@ export default function InputReturPembelian() {
               <ArrowLeft className="w-5 h-5" />
             </button>
             <div>
-              <h1 className="text-2xl font-bold text-on-surface">Input Retur Pembelian ke Supplier</h1>
-              <p className="text-sm text-on-surface-variant">
+              <h1 data-origin-static="true" className="text-2xl font-bold text-on-surface">Input Retur Pembelian ke Supplier</h1>
+              <p data-origin-static="true" className="text-sm text-on-surface-variant">
                 Catat pengembalian barang rusak atau klaim penggantian produk ke pihak supplier
               </p>
             </div>
@@ -376,14 +406,14 @@ export default function InputReturPembelian() {
           <form onSubmit={handleSubmitReturn} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Left Column: Form Header Details */}
             <div className="lg:col-span-1 flex flex-col gap-5 bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40">
-              <h2 className="text-sm font-bold text-on-surface border-b border-outline-variant/30 pb-2 flex items-center gap-2">
+              <h2 data-origin-static="true" className="text-sm font-bold text-on-surface border-b border-outline-variant/30 pb-2 flex items-center gap-2">
                 <FileText className="w-4 h-4 text-primary" />
                 Informasi Faktur Retur
               </h2>
 
               {/* Nomor Retur */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-on-surface">
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">
                   Nomor Retur <span className="text-error">*</span>
                 </label>
                 <div className="flex items-center gap-2">
@@ -408,7 +438,7 @@ export default function InputReturPembelian() {
 
               {/* Tanggal Retur */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-on-surface">
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">
                   Tanggal Retur <span className="text-error">*</span>
                 </label>
                 <div className="relative">
@@ -425,7 +455,7 @@ export default function InputReturPembelian() {
 
               {/* Supplier Selection */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-on-surface">
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">
                   Supplier <span className="text-error">*</span>
                 </label>
                 <select
@@ -455,7 +485,7 @@ export default function InputReturPembelian() {
 
               {/* Nomor Faktur Asal */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-on-surface">
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">
                   Nomor Faktur Pembelian Asal (Referensi)
                 </label>
                 <input
@@ -469,7 +499,7 @@ export default function InputReturPembelian() {
 
               {/* Jenis Retur */}
               <div className="flex flex-col gap-2">
-                <label className="text-xs font-semibold text-on-surface">
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">
                   Jenis Retur <span className="text-error">*</span>
                 </label>
                 <div className="grid grid-cols-1 gap-2">
@@ -523,7 +553,7 @@ export default function InputReturPembelian() {
 
               {/* Catatan Umum */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-on-surface">Catatan Umum</label>
+                <label data-origin-static="true" className="text-xs font-semibold text-on-surface">Catatan Umum</label>
                 <textarea
                   rows={2}
                   value={notes}
@@ -539,11 +569,11 @@ export default function InputReturPembelian() {
               <div className="bg-surface p-5 rounded-2xl shadow-sm border border-outline-variant/40 flex flex-col gap-4">
                 <div className="flex items-center justify-between border-b border-outline-variant/30 pb-3">
                   <div>
-                    <h2 className="text-base font-bold text-on-surface flex items-center gap-2">
+                    <h2 data-origin-static="true" className="text-base font-bold text-on-surface flex items-center gap-2">
                       <Boxes className="w-5 h-5 text-secondary" />
                       Daftar Barang yang Diretur
                     </h2>
-                    <p className="text-xs text-on-surface-variant mt-0.5">
+                    <p data-origin-static="true" className="text-xs text-on-surface-variant mt-0.5">
                       Pilih produk yang rusak atau cacat untuk dikeluarkan dari stok gudang
                     </p>
                   </div>
@@ -568,16 +598,16 @@ export default function InputReturPembelian() {
                 ) : (
                   <div className="overflow-x-auto border border-outline-variant/40 rounded-xl">
                     <table className="w-full text-left border-collapse text-xs">
-                      <thead className="bg-surface-container-low text-on-surface-variant font-semibold">
+                      <thead data-origin-static="true" className="bg-surface-container-low text-on-surface-variant font-semibold">
                         <tr className="border-b border-outline-variant/30">
-                          <th className="py-3 px-3">No</th>
-                          <th className="py-3 px-3">Produk & SKU</th>
-                          <th className="py-3 px-3 text-center">Stok Gudang</th>
-                          <th className="py-3 px-3 text-right">Qty Retur</th>
-                          <th className="py-3 px-3 text-right">Harga Beli Satuan</th>
-                          <th className="py-3 px-3 text-right">Subtotal</th>
-                          <th className="py-3 px-3">Alasan Retur</th>
-                          <th className="py-3 px-3 text-center">Aksi</th>
+                          <th data-origin-static="true" className="py-3 px-3">No</th>
+                          <th data-origin-static="true" className="py-3 px-3">Produk & SKU</th>
+                          <th data-origin-static="true" className="py-3 px-3 text-center">Stok Gudang</th>
+                          <th data-origin-static="true" className="py-3 px-3 text-right">Qty Retur</th>
+                          <th data-origin-static="true" className="py-3 px-3 text-right">Harga Beli Satuan</th>
+                          <th data-origin-static="true" className="py-3 px-3 text-right">Subtotal</th>
+                          <th data-origin-static="true" className="py-3 px-3">Alasan Retur</th>
+                          <th data-origin-static="true" className="py-3 px-3 text-center">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-outline-variant/20">
@@ -599,8 +629,10 @@ export default function InputReturPembelian() {
                             <td className="py-2.5 px-3 text-right text-on-surface">
                               Rp {item.costPerUnit.toLocaleString('id-ID')}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-bold text-primary">
-                              Rp {item.subtotal.toLocaleString('id-ID')}
+                            <td className="py-2.5 px-3 text-right font-bold">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid={`cart-item-subtotal-${idx}`}>
+                                Rp {item.subtotal.toLocaleString('id-ID')}
+                              </DataOriginValue>
                             </td>
                             <td className="py-2.5 px-3 text-on-surface-variant italic">
                               {item.reason || '-'}
@@ -620,11 +652,13 @@ export default function InputReturPembelian() {
                       </tbody>
                       <tfoot className="bg-surface-container-low font-bold">
                         <tr>
-                          <td colSpan={5} className="py-3 px-3 text-right text-on-surface text-sm">
+                          <td colSpan={5} data-origin-static="true" className="py-3 px-3 text-right text-on-surface text-sm">
                             Total Nilai Retur:
                           </td>
-                          <td className="py-3 px-3 text-right text-primary text-base font-bold">
-                            Rp {totalCartAmount.toLocaleString('id-ID')}
+                          <td className="py-3 px-3 text-right text-base font-bold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="input-retur-total-amount">
+                              Rp {totalCartAmount.toLocaleString('id-ID')}
+                            </DataOriginValue>
                           </td>
                           <td colSpan={2}></td>
                         </tr>
@@ -765,9 +799,11 @@ export default function InputReturPembelian() {
 
                 {/* Subtotal Preview */}
                 <div className="flex items-center justify-between p-2.5 bg-surface-container-lowest border border-outline-variant/40 rounded-lg">
-                  <span className="text-on-surface-variant">Subtotal Perkiraan:</span>
-                  <span className="font-bold text-primary text-sm">
-                    Rp {(itemQty * itemPrice).toLocaleString('id-ID')}
+                  <span data-origin-static="true" className="text-on-surface-variant">Subtotal Perkiraan:</span>
+                  <span className="font-bold text-sm">
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" data-testid="modal-subtotal-preview">
+                      Rp {(itemQty * itemPrice).toLocaleString('id-ID')}
+                    </DataOriginValue>
                   </span>
                 </div>
 
@@ -804,6 +840,7 @@ export default function InputReturPembelian() {
           </div>
         )}
       </div>
+      </DataOriginScope>
     </AdminLayout>
   );
 }

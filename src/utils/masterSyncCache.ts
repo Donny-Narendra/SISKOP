@@ -18,6 +18,8 @@ export type SyncMasterTable =
   | 'loan_types'
   | 'products'
   | 'purchases'
+  | 'purchase_returns'
+  | 'suppliers'
   | 'savings_rate_tiers'
   | 'active_loans'
   | 'member_deposits'
@@ -86,6 +88,16 @@ export const MASTER_SYNC_TABLE_CONFIGS: Record<SyncMasterTable, MasterSyncTableC
     tableName: 'purchases',
     endpoint: '/api/products/stock-movements?mode=purchases',
     extractArray: (payload) => extractArrayPayload(payload, ['purchases', 'items']),
+  },
+  purchase_returns: {
+    tableName: 'purchase_returns',
+    endpoint: '/api/purchase-returns',
+    extractArray: (payload) => extractArrayPayload(payload, ['returns', 'items']),
+  },
+  suppliers: {
+    tableName: 'suppliers',
+    endpoint: '/api/suppliers',
+    extractArray: (payload) => extractArrayPayload(payload, ['suppliers']),
   },
   savings_rate_tiers: {
     tableName: 'savings_rate_tiers',
@@ -947,6 +959,20 @@ export async function syncPurchasesDeltaCache<
   });
 }
 
+/**
+ * Typed convenience wrapper around `loadOrDeltaSyncMasterData` for the shared `'purchase_returns'` cache.
+ */
+export async function loadSyncedPurchaseReturns<
+  TItem extends { id: string; updated_at?: string | null },
+>(
+  options: Omit<LoadOrDeltaSyncMasterOptions<TItem>, 'tableName'>
+): Promise<SyncedMasterLoadResult<TItem[]>> {
+  return loadOrDeltaSyncMasterData<TItem>({
+    ...options,
+    tableName: 'purchase_returns',
+  });
+}
+
 async function writePatchedDeltaEntry<TItem>(
   tableName: SyncMasterTable,
   existing: MasterCacheEntry<TItem[]>,
@@ -1072,6 +1098,20 @@ export async function patchCachedPurchaseRows<TItem extends { id: string }>(
   options?: { overrideVersion?: number; prependNew?: boolean }
 ): Promise<SyncedMasterLoadResult<TItem[]> | null> {
   return patchCachedDeltaRows('purchases', updatedRows, {
+    ...options,
+    prependNew: options?.prependNew ?? true,
+  });
+}
+
+/**
+ * Patches or inserts specific purchase return rows in the cached `'purchase_returns'` entry in place
+ * WITHOUT advancing `lastSyncedAt`. Marks untouched rows `INDEXEDDB_CACHE` and patched rows `D1_LIVE`.
+ */
+export async function patchCachedPurchaseReturnRows<TItem extends { id: string }>(
+  updatedRows: Array<Partial<TItem> & { id: string }>,
+  options?: { overrideVersion?: number; prependNew?: boolean }
+): Promise<SyncedMasterLoadResult<TItem[]> | null> {
+  return patchCachedDeltaRows('purchase_returns', updatedRows, {
     ...options,
     prependNew: options?.prependNew ?? true,
   });
