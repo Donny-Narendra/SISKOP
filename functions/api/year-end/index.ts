@@ -211,6 +211,59 @@ export interface YearEndClosingPreviewD1 {
   };
 }
 
+export const STAMP_SYNC_TABLES = [
+  'anggota',
+  'member_deposits',
+  'active_loans',
+  'flexible_credits',
+] as const;
+
+export interface YearEndPreviewStampsD1 {
+  year: number;
+  previewStamp: string;
+  hasDirtyFiscalMonth: boolean;
+  settingsUpdatedAt: string | null;
+  closingStatus: string | null;
+  closingUpdatedAt: string | null;
+  monthlyArchiveCount: number;
+  monthlyMaxPeriodMonth: number;
+  monthlyMaxUpdatedAt: string | null;
+  pendingSettlementCount: number;
+  pendingSettlementMaxUpdatedAt: string | null;
+  settings: RatShuSettingsD1;
+  closing: FiscalYearClosingRecordD1 | null;
+  syncVersions: {
+    versions: Record<string, number>;
+    updatedAt: Record<string, string>;
+  };
+}
+
+export interface BuildYearEndPreviewStampParams {
+  fiscalMonthlySummaries: Array<{
+    period_month: number;
+    needs_recalc: number | boolean;
+    updated_at?: string | null;
+  }>;
+  syncVersions: {
+    versions: Record<string, number>;
+    updatedAt: Record<string, string>;
+  };
+  settingsUpdatedAt: string | null;
+  settings: RatShuSettingsD1;
+  closingStatus: string | null;
+  closingUpdatedAt: string | null;
+  monthlyArchiveCount: number;
+  monthlyMaxPeriodMonth: number;
+  monthlyMaxUpdatedAt: string | null;
+  pendingSettlementCount: number;
+  pendingSettlementMaxUpdatedAt: string | null;
+}
+
+export type YearEndPreviewOptions = Partial<RatShuSettingsD1> & {
+  exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
+  skipMemberProfiles?: boolean;
+};
+
 export class YearEndHttpError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -938,9 +991,7 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
 export async function computeYearEndPreviewD1(
   db: D1Database,
   fiscalYear: number,
-  overrides?: Partial<RatShuSettingsD1> & {
-    exMemberUnclaimedShuMode?: ExMemberUnclaimedShuMode;
-  }
+  overrides?: YearEndPreviewOptions
 ): Promise<YearEndClosingPreviewD1> {
   const exMemberUnclaimedMode = normalizeExMemberUnclaimedShuMode(
     overrides?.exMemberUnclaimedShuMode
@@ -1983,6 +2034,248 @@ export async function computeYearEndPreviewD1(
   };
 }
 
+function normalizeStampSyncVersions(
+  rows: Array<{ table_name: string; version: number; updated_at: string | null }>
+): { versions: Record<string, number>; updatedAt: Record<string, string> } {
+  const versions: Record<string, number> = {};
+  const updatedAt: Record<string, string> = {};
+  for (const table of STAMP_SYNC_TABLES) {
+    versions[table] = 0;
+    updatedAt[table] = '';
+  }
+  for (const row of rows) {
+    const tableName = String(row?.table_name || '');
+    if (!Object.prototype.hasOwnProperty.call(versions, tableName)) continue;
+    const parsedVersion = Number(row.version ?? 0);
+    versions[tableName] = Number.isFinite(parsedVersion) ? parsedVersion : 0;
+    updatedAt[tableName] = String(row.updated_at ?? '');
+  }
+  return { versions, updatedAt };
+}
+
+export function buildYearEndPreviewStamp(params: BuildYearEndPreviewStampParams): string {
+  const fmsPart = [...params.fiscalMonthlySummaries]
+    .sort((a, b) => Number(a.period_month) - Number(b.period_month))
+    .map(
+      (r) =>
+        `${Number(r.period_month)}:${Number(r.needs_recalc) !== 0 ? 1 : 0}:${String(r.updated_at || '')}`
+    )
+    .join(',');
+
+  const syncPart = STAMP_SYNC_TABLES.map((table) => {
+    const version = Number(params.syncVersions.versions[table] ?? 0);
+    const updatedAt = String(params.syncVersions.updatedAt[table] ?? '');
+    return `${table}=${Number.isFinite(version) ? version : 0}@${updatedAt}`;
+  }).join(',');
+
+  const s = params.settings;
+  const settingsPart = [
+    params.settingsUpdatedAt || 'none',
+    s.payout_method,
+    s.shu_distribution_basis,
+    [
+      s.reserve_fund_pct,
+      s.member_borrower_pct,
+      s.member_depositor_pct,
+      s.management_fund_pct,
+      s.employee_fund_pct,
+      s.social_fund_pct,
+      s.education_fund_pct,
+      s.target_deposit_type_code,
+    ].join(','),
+  ].join(':');
+
+  const closingPart = `${params.closingStatus || 'OPEN'}:${params.closingUpdatedAt || ''}`;
+  const monthlyPart = `${params.monthlyArchiveCount}:${params.monthlyMaxPeriodMonth}:${params.monthlyMaxUpdatedAt || ''}`;
+  const pendingPart = `${params.pendingSettlementCount}:${params.pendingSettlementMaxUpdatedAt || ''}`;
+
+  return [
+    `fms=[${fmsPart}]`,
+    `sync=[${syncPart}]`,
+    `rat=[${settingsPart}]`,
+    `cls=[${closingPart}]`,
+    `mcl=[${monthlyPart}]`,
+    `mst=[${pendingPart}]`,
+  ].join('|');
+}
+
+export async function fetchYearEndPreviewStampsD1(
+  db: D1Database,
+  fiscalYear: number
+): Promise<YearEndPreviewStampsD1> {
+  const [fmsRes, syncRes, settingsRow, closingRow, monthlyAggRow, pendingSettlementAggRow] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT period_month, needs_recalc, updated_at
+           FROM fiscal_monthly_summaries
+           WHERE fiscal_year = ?
+           ORDER BY period_month ASC`
+        )
+        .bind(fiscalYear)
+        .all<{ period_month: number; needs_recalc: number; updated_at: string | null }>(),
+      db
+        .prepare(
+          `SELECT table_name, version, updated_at
+           FROM sync_versions
+           WHERE table_name IN ('anggota', 'member_deposits', 'active_loans', 'flexible_credits')`
+        )
+        .all<{ table_name: string; version: number; updated_at: string | null }>(),
+      db
+        .prepare('SELECT * FROM rat_shu_settings WHERE fiscal_year = ? LIMIT 1')
+        .bind(fiscalYear)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM fiscal_year_closings WHERE fiscal_year = ? LIMIT 1')
+        .bind(fiscalYear)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt,
+                  COALESCE(MAX(period_month), 0) AS max_period_month,
+                  MAX(updated_at) AS max_updated_at
+           FROM monthly_closings
+           WHERE fiscal_year = ?`
+        )
+        .bind(fiscalYear)
+        .first<{ cnt: number; max_period_month: number; max_updated_at: string | null }>(),
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt,
+                  MAX(updated_at) AS max_updated_at
+           FROM member_settlements
+           WHERE shu_eligible_year = ?
+             AND UPPER(COALESCE(shu_status, '')) = 'PENDING_RAT'`
+        )
+        .bind(fiscalYear)
+        .first<{ cnt: number; max_updated_at: string | null }>(),
+    ]);
+
+  const fmsRows = fmsRes.results ?? [];
+  const hasDirtyFiscalMonth = fmsRows.some((r) => Number(r.needs_recalc) !== 0);
+  const syncVersions = normalizeStampSyncVersions(syncRes.results ?? []);
+
+  const settings = settingsRow
+    ? normalizeRatSettings(settingsRow as Partial<RatShuSettingsD1>, fiscalYear)
+    : createDefaultRatSettings(fiscalYear);
+  const settingsUpdatedAt =
+    settingsRow && settingsRow.updated_at ? String(settingsRow.updated_at) : null;
+
+  const closingStatus = closingRow ? String(closingRow.status ?? 'CLOSED') : null;
+  const closingUpdatedAt = closingRow
+    ? String(closingRow.executed_at ?? closingRow.closing_date ?? '')
+    : null;
+  const closing =
+    closingRow && String(closingRow.status || 'CLOSED').toUpperCase() === 'CLOSED'
+      ? mapClosingRecord(closingRow)
+      : null;
+
+  const monthlyArchiveCount = Math.max(0, toIntRupiah(monthlyAggRow?.cnt, 0));
+  const monthlyMaxPeriodMonth = Math.max(0, toIntRupiah(monthlyAggRow?.max_period_month, 0));
+  const monthlyMaxUpdatedAt =
+    monthlyAggRow?.max_updated_at !== null && monthlyAggRow?.max_updated_at !== undefined
+      ? String(monthlyAggRow.max_updated_at) || null
+      : null;
+
+  const pendingSettlementCount = Math.max(0, toIntRupiah(pendingSettlementAggRow?.cnt, 0));
+  const pendingSettlementMaxUpdatedAt =
+    pendingSettlementAggRow?.max_updated_at !== null &&
+    pendingSettlementAggRow?.max_updated_at !== undefined
+      ? String(pendingSettlementAggRow.max_updated_at) || null
+      : null;
+
+  const previewStamp = buildYearEndPreviewStamp({
+    fiscalMonthlySummaries: fmsRows,
+    syncVersions,
+    settingsUpdatedAt,
+    settings,
+    closingStatus,
+    closingUpdatedAt,
+    monthlyArchiveCount,
+    monthlyMaxPeriodMonth,
+    monthlyMaxUpdatedAt,
+    pendingSettlementCount,
+    pendingSettlementMaxUpdatedAt,
+  });
+
+  return {
+    year: fiscalYear,
+    previewStamp,
+    hasDirtyFiscalMonth,
+    settingsUpdatedAt,
+    closingStatus,
+    closingUpdatedAt,
+    monthlyArchiveCount,
+    monthlyMaxPeriodMonth,
+    monthlyMaxUpdatedAt,
+    pendingSettlementCount,
+    pendingSettlementMaxUpdatedAt,
+    settings,
+    closing,
+    syncVersions,
+  };
+}
+
+function parseOptionalPreviewNumber(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+export function parseYearEndPreviewOptionsFromUrl(
+  url: URL
+): { options?: YearEndPreviewOptions; error?: string } {
+  const options: YearEndPreviewOptions = {};
+  const rawBasis = url.searchParams.get('basis') || url.searchParams.get('shu_distribution_basis');
+  if (rawBasis && rawBasis.trim()) {
+    const norm = rawBasis.trim().toUpperCase();
+    if (norm === 'ACCRUAL' || norm === 'REALIZED_CASH') {
+      options.shu_distribution_basis = norm as ShuDistributionBasis;
+    } else {
+      return { error: 'Parameter basis harus ACCRUAL atau REALIZED_CASH.' };
+    }
+  }
+
+  const rawPayout = url.searchParams.get('payout_method');
+  if (rawPayout && rawPayout.trim()) {
+    const norm = rawPayout.trim().toUpperCase();
+    if (norm === 'CASH_PAYOUT' || norm === 'CREDIT_SAVINGS') {
+      options.payout_method = norm as ShuPayoutMethod;
+    }
+  }
+
+  const rawTargetDeposit = url.searchParams.get('target_deposit_type_code');
+  if (rawTargetDeposit && rawTargetDeposit.trim()) {
+    options.target_deposit_type_code = rawTargetDeposit.trim();
+  }
+
+  const pctKeys = [
+    'reserve_fund_pct',
+    'member_borrower_pct',
+    'member_depositor_pct',
+    'management_fund_pct',
+    'employee_fund_pct',
+    'social_fund_pct',
+    'education_fund_pct',
+  ] as const;
+
+  for (const key of pctKeys) {
+    const val = parseOptionalPreviewNumber(url.searchParams.get(key));
+    if (val !== undefined) {
+      options[key] = val;
+    }
+  }
+
+  const rawSkipProfiles = (url.searchParams.get('skip_member_profiles') || '').trim().toLowerCase();
+  if (rawSkipProfiles === '1' || rawSkipProfiles === 'true') {
+    options.skipMemberProfiles = true;
+  }
+
+  return {
+    options: Object.keys(options).length > 0 ? options : undefined,
+  };
+}
+
 async function upsertRatSettingsD1(db: D1Database, settings: RatShuSettingsD1): Promise<RatShuSettingsD1> {
   const nowIso = new Date().toISOString();
   const id = crypto.randomUUID();
@@ -2829,6 +3122,20 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const db = env.DB;
+
+  if (action === 'preview-stamps') {
+    const stamps = await fetchYearEndPreviewStampsD1(db, fiscalYear);
+    return jsonResponse(stamps, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (action === 'preview') {
+    const parsed = parseYearEndPreviewOptionsFromUrl(url);
+    if (parsed.error) {
+      return jsonResponse({ error: parsed.error }, 400);
+    }
+    const preview = await computeYearEndPreviewD1(db, fiscalYear, parsed.options);
+    return jsonResponse({ preview }, 200);
+  }
 
   if (action === 'history') {
     const res = await db
