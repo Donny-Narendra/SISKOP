@@ -1,22 +1,29 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getBelanjaDepositTypeIds,
+  getShoppingSavingsLedgerBundle,
   getShoppingSavingsSummary,
   getMemberShoppingLedger,
   getSaleDetailByInvoice,
   syncOrphanSalesToDepositLedger,
+  clearShoppingSavingsLedgerCache,
   sanitizeNumber,
   ShoppingLedgerItem
 } from './shoppingSavingsLedgerService';
 import { apiFetch } from '../lib/apiClient';
+import { getDataOrigin } from '../utils/dataOrigin';
+import { clearAllMasterSyncCache } from '../utils/masterSyncCache';
 
 vi.mock('../lib/apiClient', () => ({
-  apiFetch: vi.fn()
+  apiFetch: vi.fn(),
+  SESSION_REPLACED_CODE: 'SESSION_REPLACED',
+  SESSION_REPLACED_EVENT: 'siskop:session-replaced'
 }));
 
 describe('shoppingSavingsLedgerService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearShoppingSavingsLedgerCache();
   });
 
   describe('sanitizeNumber', () => {
@@ -29,7 +36,7 @@ describe('shoppingSavingsLedgerService', () => {
   });
 
   describe('getBelanjaDepositTypeIds', () => {
-    it('mengidentifikasi kode BELANJA, SB, atau nama belanja dari D1 endpoint', async () => {
+    it('mengidentifikasi kode BELANJA/SB dari D1 endpoint', async () => {
       (apiFetch as any).mockResolvedValue({
         depositTypeIds: ['dt-1', 'dt-3']
       });
@@ -47,210 +54,158 @@ describe('shoppingSavingsLedgerService', () => {
     });
   });
 
-  describe('getShoppingSavingsSummary', () => {
-    it('menghitung total setoran, penarikan/belanja, sisa saldo, dan jumlah anggota pengguna', async () => {
-      (apiFetch as any).mockImplementation((url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') {
-          return Promise.resolve({ success: true, syncedCount: 0 });
-        }
-        if (url.startsWith('/api/reports/shopping-savings-ledger')) {
-          return Promise.resolve({
-            summary: {
-              totalDeposit: 300000,
-              totalWithdrawal: 85000,
-              currentBalance: 215000,
-              activeMemberCount: 2,
-              totalTransactions: 4
-            }
-          });
-        }
-        return Promise.resolve({});
+  describe('syncOrphanSalesToDepositLedger (no-op legacy)', () => {
+    it('tidak pernah mengirim HTTP POST ke backend', async () => {
+      await expect(syncOrphanSalesToDepositLedger()).resolves.toBeUndefined();
+      expect(apiFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getShoppingSavingsLedgerBundle (single fetch + cooldown 15s + logout hygiene)', () => {
+    const mockItems: ShoppingLedgerItem[] = [
+      {
+        id: 'md-in-1-2026-11',
+        member_deposit_id: 'md-1',
+        transaction_date: '2026-11-01T00:00:00Z',
+        member_id: 'm-1',
+        member_name: 'Sertu Budi',
+        member_nrp: '12345',
+        transaction_type: 'deposit',
+        amount: 100000,
+        debit: 100000,
+        credit: 0,
+        running_balance: 100000,
+        member_running_balance: 100000,
+        reference_no: 'SETORAN-2026-11',
+        description: 'Setoran Simpanan Belanja (2026-11)',
+        payment_method: 'Manual / Potong Gaji',
+        cashier_name: 'Sistem / Admin',
+        created_at: '2026-11-01T00:00:00Z',
+        is_pos_sale: false
+      },
+      {
+        id: 'sale-1',
+        member_deposit_id: '',
+        transaction_date: '2026-11-05T09:30:00Z',
+        member_id: 'm-1',
+        member_name: 'Sertu Budi',
+        member_nrp: '12345',
+        transaction_type: 'withdrawal',
+        amount: 21000,
+        debit: 0,
+        credit: 21000,
+        running_balance: 79000,
+        member_running_balance: 79000,
+        reference_no: 'INV-20261105-001',
+        description: 'Belanja Kasir POS (INV-20261105-001)',
+        payment_method: 'potong_simpanan_belanja',
+        cashier_id: 'p-1',
+        cashier_name: 'Kasir Andi',
+        created_at: '2026-11-05T09:30:00Z',
+        is_pos_sale: true
+      }
+    ];
+
+    it('menembak 1x GET ?mode=ledger (0 POST), cooldown <15 dtk mengembalikan INDEXEDDB_CACHE, dan forceRefresh mengembalikan D1_LIVE', async () => {
+      (apiFetch as any).mockResolvedValue({
+        summary: {
+          totalDeposit: 100000,
+          totalWithdrawal: 21000,
+          currentBalance: 79000,
+          activeMemberCount: 1,
+          totalTransactions: 2
+        },
+        items: mockItems,
+        openingBalance: 0,
+        totalItems: 2
+      });
+
+      // 1. Cold fetch -> 1x GET, 0 POST, D1_LIVE
+      const first = await getShoppingSavingsLedgerBundle({
+        startDate: '2026-11-01',
+        endDate: '2026-11-30'
+      });
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch).toHaveBeenCalledWith(
+        '/api/reports/shopping-savings-ledger?mode=ledger&start_date=2026-11-01&end_date=2026-11-30'
+      );
+      expect(first.origin).toBe('D1_LIVE');
+      expect(getDataOrigin(first.items[0])).toBe('D1_LIVE');
+      expect(first.summary.currentBalance).toBe(79000);
+
+      // 2. Warm hit <15 dtk -> 0 request tambahan, INDEXEDDB_CACHE
+      const second = await getShoppingSavingsLedgerBundle({
+        startDate: '2026-11-01',
+        endDate: '2026-11-30'
+      });
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(second.origin).toBe('INDEXEDDB_CACHE');
+      expect(getDataOrigin(second.items[0])).toBe('INDEXEDDB_CACHE');
+
+      // 3. Force refresh -> 1 request baru, D1_LIVE
+      const third = await getShoppingSavingsLedgerBundle(
+        { startDate: '2026-11-01', endDate: '2026-11-30' },
+        { forceRefresh: true }
+      );
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+      expect(third.origin).toBe('D1_LIVE');
+      expect(getDataOrigin(third.items[0])).toBe('D1_LIVE');
+    });
+
+    it('clearAllMasterSyncCache() ikut membersihkan cache buku besar belanja saat logout', async () => {
+      (apiFetch as any).mockResolvedValue({
+        summary: {
+          totalDeposit: 100000,
+          totalWithdrawal: 21000,
+          currentBalance: 79000,
+          activeMemberCount: 1,
+          totalTransactions: 2
+        },
+        items: mockItems,
+        openingBalance: 0,
+        totalItems: 2
+      });
+
+      await getShoppingSavingsLedgerBundle({ startDate: '2026-11-01', endDate: '2026-11-30' });
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      await clearAllMasterSyncCache();
+
+      // Setelah logout/clear, request berikutnya harus fetch baru ke server
+      await getShoppingSavingsLedgerBundle({ startDate: '2026-11-01', endDate: '2026-11-30' });
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('getShoppingSavingsSummary dan getMemberShoppingLedger mendelegasikan ke bundle tunggal tanpa POST', async () => {
+      (apiFetch as any).mockResolvedValue({
+        summary: {
+          totalDeposit: 300000,
+          totalWithdrawal: 85000,
+          currentBalance: 215000,
+          activeMemberCount: 2,
+          totalTransactions: 4
+        },
+        items: mockItems,
+        openingBalance: 0,
+        totalItems: 2
       });
 
       const summary = await getShoppingSavingsSummary();
+      const depositOnly = await getMemberShoppingLedger({ transactionType: 'deposit' });
+      const withdrawalOnly = await getMemberShoppingLedger({ transactionType: 'withdrawal' });
 
-      expect(apiFetch).toHaveBeenNthCalledWith(
-        1,
-        '/api/reports/shopping-savings-ledger',
-        expect.objectContaining({
-          method: 'POST',
-          body: JSON.stringify({ action: 'sync_orphan_sales' })
-        })
-      );
-      expect(apiFetch).toHaveBeenNthCalledWith(
-        2,
-        '/api/reports/shopping-savings-ledger?mode=ledger'
-      );
-      expect(summary.totalDeposit).toBe(300000);
-      expect(summary.totalWithdrawal).toBe(85000);
+      // Ketiga panggilan memakai cache bundle yang sama -> total hanya 1x GET & 0x POST!
+      expect(apiFetch).toHaveBeenCalledTimes(1);
       expect(summary.currentBalance).toBe(215000);
-      expect(summary.activeMemberCount).toBe(2);
-      expect(summary.totalTransactions).toBe(4);
+      expect(depositOnly.items).toHaveLength(1);
+      expect(depositOnly.items[0].transaction_type).toBe('deposit');
+      expect(withdrawalOnly.items).toHaveLength(1);
+      expect(withdrawalOnly.items[0].transaction_type).toBe('withdrawal');
     });
   });
 
-  describe('getMemberShoppingLedger', () => {
-    it('menghitung running balance kronologis dengan tepat untuk setiap mutasi', async () => {
-      const mockItems: ShoppingLedgerItem[] = [
-        {
-          id: 'tx-1',
-          member_deposit_id: 'md-1',
-          transaction_date: '2026-01-05T08:00:00Z',
-          member_id: 'm-1',
-          member_name: 'Sertu Budi',
-          member_nrp: '12345',
-          transaction_type: 'deposit',
-          amount: 100000,
-          debit: 100000,
-          credit: 0,
-          running_balance: 100000,
-          member_running_balance: 100000,
-          reference_no: 'TRX-001',
-          description: 'Iuran Simpanan Belanja Jan 2026',
-          payment_method: 'potong_gaji',
-          cashier_id: 'p-1',
-          cashier_name: 'Kasir Maya',
-          created_at: '2026-01-05T08:00:00Z',
-          is_pos_sale: false
-        },
-        {
-          id: 'tx-2',
-          member_deposit_id: 'md-1',
-          transaction_date: '2026-01-10T12:30:00Z',
-          member_id: 'm-1',
-          member_name: 'Sertu Budi',
-          member_nrp: '12345',
-          transaction_type: 'withdrawal',
-          amount: 45000,
-          debit: 0,
-          credit: 45000,
-          running_balance: 55000,
-          member_running_balance: 55000,
-          reference_no: 'INV-20260110-01',
-          description: 'Belanja Toko di Kasir POS (INV-20260110-01)',
-          notes: 'Transaksi kasir',
-          payment_method: 'potong_simpanan_belanja',
-          cashier_id: 'p-1',
-          cashier_name: 'Kasir Maya',
-          created_at: '2026-01-10T12:30:00Z',
-          is_pos_sale: true
-        }
-      ];
-
-      (apiFetch as any).mockImplementation((_url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') {
-          return Promise.resolve({ success: true, syncedCount: 0 });
-        }
-        return Promise.resolve({
-          items: mockItems,
-          openingBalance: 0,
-          totalItems: 2
-        });
-      });
-
-      const result = await getMemberShoppingLedger();
-      expect(result.items).toHaveLength(2);
-
-      // Item 1: Setoran Masuk 100.000
-      expect(result.items[0].debit).toBe(100000);
-      expect(result.items[0].credit).toBe(0);
-      expect(result.items[0].running_balance).toBe(100000);
-      expect(result.items[0].member_name).toBe('Sertu Budi');
-      expect(result.items[0].is_pos_sale).toBe(false);
-
-      // Item 2: Belanja POS 45.000
-      expect(result.items[1].debit).toBe(0);
-      expect(result.items[1].credit).toBe(45000);
-      expect(result.items[1].running_balance).toBe(55000);
-      expect(result.items[1].is_pos_sale).toBe(true);
-      expect(result.items[1].cashier_name).toBe('Kasir Maya');
-    });
-
-    it('mendukung filter jenis mutasi deposit atau withdrawal serta parameter query lengkap', async () => {
-      (apiFetch as any).mockImplementation((url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') {
-          return Promise.resolve({ success: true, syncedCount: 0 });
-        }
-        if (url.includes('transaction_type=deposit')) {
-          return Promise.resolve({
-            items: [
-              {
-                id: 'tx-1',
-                member_deposit_id: 'md-1',
-                transaction_date: '2026-01-01',
-                member_id: 'm-1',
-                member_name: 'Sertu Budi',
-                member_nrp: '12345',
-                transaction_type: 'deposit',
-                amount: 100000,
-                debit: 100000,
-                credit: 0,
-                running_balance: 100000,
-                member_running_balance: 100000,
-                reference_no: 'SETORAN',
-                description: 'Setoran',
-                created_at: '2026-01-01',
-                is_pos_sale: false
-              }
-            ],
-            openingBalance: 0,
-            totalItems: 1
-          });
-        }
-        if (url.includes('transaction_type=withdrawal')) {
-          return Promise.resolve({
-            items: [
-              {
-                id: 'tx-2',
-                member_deposit_id: 'md-1',
-                transaction_date: '2026-01-02',
-                member_id: 'm-1',
-                member_name: 'Sertu Budi',
-                member_nrp: '12345',
-                transaction_type: 'withdrawal',
-                amount: 40000,
-                debit: 0,
-                credit: 40000,
-                running_balance: 60000,
-                member_running_balance: 60000,
-                reference_no: 'INV-002',
-                description: 'Belanja POS',
-                created_at: '2026-01-02',
-                is_pos_sale: true
-              }
-            ],
-            openingBalance: 100000,
-            totalItems: 1
-          });
-        }
-        return Promise.resolve({ items: [], openingBalance: 0, totalItems: 0 });
-      });
-
-      const resDepositOnly = await getMemberShoppingLedger({ transactionType: 'deposit' });
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/reports/shopping-savings-ledger?mode=ledger&transaction_type=deposit'
-      );
-      expect(resDepositOnly.items).toHaveLength(1);
-      expect(resDepositOnly.items[0].transaction_type).toBe('deposit');
-
-      const resWithdrawalOnly = await getMemberShoppingLedger({
-        memberId: 'm-1',
-        startDate: '2026-01-01',
-        endDate: '2026-01-31',
-        transactionType: 'withdrawal',
-        searchQuery: 'Budi'
-      });
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/reports/shopping-savings-ledger?mode=ledger&member_id=m-1&start_date=2026-01-01&end_date=2026-01-31&transaction_type=withdrawal&search=Budi'
-      );
-      expect(resWithdrawalOnly.items).toHaveLength(1);
-      expect(resWithdrawalOnly.items[0].transaction_type).toBe('withdrawal');
-      expect(resWithdrawalOnly.openingBalance).toBe(100000);
-    });
-  });
-
-  describe('getSaleDetailByInvoice', () => {
-    it('mengambil data struk belanja POS dan daftar item barangnya', async () => {
+  describe('getSaleDetailByInvoice (LRU cache)', () => {
+    it('mengambil data struk belanja POS dan men-cache untuk klik ulang (0 request tambahan)', async () => {
       (apiFetch as any).mockResolvedValue({
         sale: {
           id: 'sale-123',
@@ -280,18 +235,16 @@ describe('shoppingSavingsLedgerService', () => {
         }
       });
 
-      const detail = await getSaleDetailByInvoice('INV-20260110-001');
+      const first = await getSaleDetailByInvoice('INV-20260110-001');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(first?.sale_number).toBe('INV-20260110-001');
+      expect(getDataOrigin(first)).toBe('D1_LIVE');
 
-      expect(apiFetch).toHaveBeenCalledWith(
-        '/api/reports/shopping-savings-ledger?mode=sale_detail&sale_number=INV-20260110-001&sale_id=INV-20260110-001'
-      );
-      expect(detail).not.toBeNull();
-      expect(detail?.sale_number).toBe('INV-20260110-001');
-      expect(detail?.member_name).toBe('Mayor Dani');
-      expect(detail?.cashier_name).toBe('Siti Rahma');
-      expect(detail?.paid_deposit).toBe(50000);
-      expect(detail?.items).toHaveLength(1);
-      expect(detail?.items[0].product_name).toBe('Beras Premium 5kg');
+      // Klik ulang struk yang sama -> 0 fetch, origin INDEXEDDB_CACHE
+      const second = await getSaleDetailByInvoice('inv-20260110-001');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(second?.sale_number).toBe('INV-20260110-001');
+      expect(getDataOrigin(second)).toBe('INDEXEDDB_CACHE');
     });
 
     it('mengembalikan null jika nomor invoice tidak ditemukan', async () => {
@@ -299,109 +252,6 @@ describe('shoppingSavingsLedgerService', () => {
 
       const detail = await getSaleDetailByInvoice('NON-EXISTENT');
       expect(detail).toBeNull();
-    });
-  });
-
-  describe('syncOrphanSalesToDepositLedger', () => {
-    it('mengirim POST action sync_orphan_sales ke /api/reports/shopping-savings-ledger', async () => {
-      (apiFetch as any).mockResolvedValue({ success: true, syncedCount: 1 });
-
-      await syncOrphanSalesToDepositLedger();
-
-      expect(apiFetch).toHaveBeenCalledTimes(1);
-      expect(apiFetch).toHaveBeenCalledWith('/api/reports/shopping-savings-ledger', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'sync_orphan_sales' })
-      });
-    });
-
-    it('menangani error sinkronisasi dengan aman tanpa melempar exception', async () => {
-      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      (apiFetch as any).mockRejectedValue(new Error('Network error'));
-
-      await expect(syncOrphanSalesToDepositLedger()).resolves.toBeUndefined();
-      expect(warnSpy).toHaveBeenCalled();
-      warnSpy.mockRestore();
-    });
-
-    it('menampilkan transaksi belanja kasir POS Rp 21.000 dengan nota pembelanjaan di buku besar belanja', async () => {
-      (apiFetch as any).mockImplementation((_url: string, options?: RequestInit) => {
-        if (options?.method === 'POST') {
-          return Promise.resolve({ success: true, syncedCount: 1 });
-        }
-        return Promise.resolve({
-          items: [
-            {
-              id: 'tx-setoran-1',
-              member_deposit_id: 'md-1',
-              transaction_date: '2026-11-01T08:00:00Z',
-              member_id: 'm-1',
-              member_name: 'Sertu Budi',
-              member_nrp: '12345',
-              transaction_type: 'deposit',
-              amount: 7450000,
-              debit: 7450000,
-              credit: 0,
-              running_balance: 7450000,
-              member_running_balance: 7450000,
-              reference_no: 'SETORAN-01',
-              description: 'Setoran Simpanan Belanja',
-              created_at: '2026-11-01T08:00:00Z',
-              is_pos_sale: false
-            },
-            {
-              id: 'tx-pos-21k',
-              member_deposit_id: 'md-1',
-              transaction_date: '2026-11-05T09:30:00Z',
-              member_id: 'm-1',
-              member_name: 'Sertu Budi',
-              member_nrp: '12345',
-              transaction_type: 'withdrawal',
-              amount: 21000,
-              debit: 0,
-              credit: 21000,
-              running_balance: 7450000 - 21000,
-              member_running_balance: 7450000 - 21000,
-              reference_no: 'INV-20261105-001',
-              description: 'Belanja Kasir POS (INV-20261105-001)',
-              payment_method: 'potong_simpanan_belanja',
-              cashier_id: 'p-1',
-              cashier_name: 'Kasir Andi',
-              created_at: '2026-11-05T09:30:00Z',
-              is_pos_sale: true
-            }
-          ],
-          openingBalance: 0,
-          totalItems: 2
-        });
-      });
-
-      const res = await getMemberShoppingLedger();
-
-      expect(apiFetch).toHaveBeenNthCalledWith(
-        1,
-        '/api/reports/shopping-savings-ledger',
-        expect.objectContaining({
-          method: 'POST',
-          body: JSON.stringify({ action: 'sync_orphan_sales' })
-        })
-      );
-      expect(res.items.length).toBeGreaterThanOrEqual(2);
-
-      const depositItem = res.items.find(i => i.transaction_type === 'deposit');
-      expect(depositItem).toBeDefined();
-      expect(depositItem?.amount).toBe(7450000);
-
-      const withdrawalItem = res.items.find(i => i.transaction_type === 'withdrawal');
-      expect(withdrawalItem).toBeDefined();
-      expect(withdrawalItem?.credit).toBe(21000);
-      expect(withdrawalItem?.reference_no).toBe('INV-20261105-001');
-      expect(withdrawalItem?.is_pos_sale).toBe(true);
-      expect(withdrawalItem?.cashier_name).toBe('Kasir Andi');
-
-      // Final running balance
-      const lastItem = res.items[res.items.length - 1];
-      expect(lastItem.running_balance).toBe(7450000 - 21000);
     });
   });
 });

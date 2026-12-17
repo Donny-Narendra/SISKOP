@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import {
   ShoppingBag,
   Receipt,
@@ -289,7 +289,6 @@ export default function BukuBesarBelanja() {
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto print:p-0 print:m-0">
         {/* ========================================================
             HEADER HALAMAN
@@ -301,10 +300,10 @@ export default function BukuBesarBelanja() {
                 <ShoppingBag className="w-6 h-6" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-gray-900 tracking-tight">
+                <h1 data-origin-static="true" className="text-2xl font-bold text-black tracking-tight">
                   Buku Besar Simpanan Belanja
                 </h1>
-                <p className="text-sm text-gray-500">
+                <p data-origin-static="true" className="text-sm text-black">
                   Buku pembantu mutasi saldo simpanan belanja & audit pemakaian belanja kasir retail (POS)
                 </p>
               </div>
@@ -313,9 +312,10 @@ export default function BukuBesarBelanja() {
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
+              data-origin-static="true"
               onClick={() => loadLedgerData(true)}
               disabled={isLoading}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 transition-colors disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-black bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 transition-colors disabled:opacity-60"
               title="Muat ulang data langsung dari server"
             >
               <RotateCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
@@ -323,15 +323,17 @@ export default function BukuBesarBelanja() {
             </button>
 
             <button
+              data-origin-static="true"
               onClick={handlePrint}
               disabled={isLoading || filteredItems.length === 0}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 transition-colors disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-black bg-white border border-gray-300 rounded-lg shadow-sm hover:bg-gray-50 transition-colors disabled:opacity-60"
             >
               <Printer className="w-4 h-4 text-gray-600" />
               <span>Cetak Rekening Koran</span>
             </button>
 
             <button
+              data-origin-static="true"
               onClick={handleExportExcel}
               disabled={isExporting || isLoading || filteredItems.length === 0}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 rounded-lg shadow-sm transition-colors disabled:opacity-60"
@@ -370,7 +372,7 @@ export default function BukuBesarBelanja() {
           {/* Card 1: Total Setoran Terkumpul */}
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Total Setoran Masuk
               </span>
               <div className="p-2 bg-green-50 text-green-600 rounded-lg">
@@ -378,10 +380,10 @@ export default function BukuBesarBelanja() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-gray-900">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(summary.totalDeposit)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-black mt-1">
                 Akumulasi seluruh iuran & setoran belanja
               </p>
             </div>
@@ -390,7 +392,7 @@ export default function BukuBesarBelanja() {
           {/* Card 2: Total Belanja di Kasir POS */}
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Total Belanja Kasir POS
               </span>
               <div className="p-2 bg-blue-50 text-blue-600 rounded-lg">
@@ -398,10 +400,10 @@ export default function BukuBesarBelanja() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-blue-700">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(summary.totalWithdrawal)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-black mt-1">
                 Total pemakaian saldo belanja di kasir toko
               </p>
             </div>
@@ -410,7 +412,7 @@ export default function BukuBesarBelanja() {
           {/* Card 3: Sisa Saldo Mengendap */}
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Sisa Saldo Mengendap
               </span>
               <div className="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
@@ -418,10 +420,10 @@ export default function BukuBesarBelanja() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-emerald-700">
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="text-2xl font-bold">
                 {formatCurrency(summary.currentBalance)}
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
+              </DataOriginValue>
+              <p data-origin-static="true" className="text-xs text-black mt-1">
                 Dana simpanan belanja siap digunakan
               </p>
             </div>
@@ -430,7 +432,7 @@ export default function BukuBesarBelanja() {
           {/* Card 4: Jumlah Anggota Pengguna */}
           <div className="bg-white rounded-xl p-5 border border-gray-200 shadow-sm transition hover:shadow-md">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <span data-origin-static="true" className="text-xs font-semibold text-black uppercase tracking-wider">
                 Anggota Pemilik Rekening
               </span>
               <div className="p-2 bg-purple-50 text-purple-600 rounded-lg">
@@ -438,11 +440,17 @@ export default function BukuBesarBelanja() {
               </div>
             </div>
             <div className="mt-3">
-              <div className="text-2xl font-bold text-gray-900">
-                {summary.activeMemberCount} <span className="text-sm font-normal text-gray-500">Anggota</span>
+              <div className="text-2xl font-bold">
+                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                  {summary.activeMemberCount}
+                </DataOriginValue>{' '}
+                <span data-origin-static="true" className="text-sm font-normal text-black">Anggota</span>
               </div>
-              <p className="text-xs text-gray-500 mt-1">
-                {summary.totalTransactions} transaksi mutasi tercatat
+              <p className="text-xs text-black mt-1">
+                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                  {summary.totalTransactions}
+                </DataOriginValue>{' '}
+                <span data-origin-static="true">transaksi mutasi tercatat</span>
               </p>
             </div>
           </div>
@@ -452,7 +460,7 @@ export default function BukuBesarBelanja() {
             FILTER & SEARCH BAR
         ======================================================== */}
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 sm:p-5 space-y-4 print:hidden">
-          <div className="flex items-center gap-2 text-sm font-semibold text-gray-800">
+          <div data-origin-static="true" className="flex items-center gap-2 text-sm font-semibold text-black">
             <Filter className="w-4 h-4 text-emerald-600" />
             <span>Filter Mutasi Buku Besar</span>
           </div>
@@ -460,7 +468,7 @@ export default function BukuBesarBelanja() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Filter 1: Pilih Anggota */}
             <div>
-              <label className="block text-xs font-medium text-gray-700 mb-1">
+              <label data-origin-static="true" className="block text-xs font-medium text-black mb-1">
                 Pilih Anggota
               </label>
               <select
@@ -479,7 +487,7 @@ export default function BukuBesarBelanja() {
 
             {/* Filter 2: Jenis Mutasi */}
             <div>
-              <label className="block text-xs font-medium text-gray-700 mb-1">
+              <label data-origin-static="true" className="block text-xs font-medium text-black mb-1">
                 Jenis Mutasi
               </label>
               <select
@@ -495,7 +503,7 @@ export default function BukuBesarBelanja() {
 
             {/* Filter 3: Tanggal Mulai */}
             <div>
-              <label className="block text-xs font-medium text-gray-700 mb-1">
+              <label data-origin-static="true" className="block text-xs font-medium text-black mb-1">
                 Tanggal Mulai
               </label>
               <div className="relative">
@@ -510,7 +518,7 @@ export default function BukuBesarBelanja() {
 
             {/* Filter 4: Tanggal Selesai */}
             <div>
-              <label className="block text-xs font-medium text-gray-700 mb-1">
+              <label data-origin-static="true" className="block text-xs font-medium text-black mb-1">
                 Tanggal Selesai
               </label>
               <div className="relative">
@@ -527,31 +535,35 @@ export default function BukuBesarBelanja() {
           {/* Quick Date Presets & Text Search */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2 border-t border-gray-100">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs text-gray-500">Rentang Cepat:</span>
+              <span data-origin-static="true" className="text-xs text-black">Rentang Cepat:</span>
               <button
+                data-origin-static="true"
                 type="button"
                 onClick={handleSetToday}
-                className="px-2.5 py-1 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-md transition-colors"
+                className="px-2.5 py-1 text-xs font-medium text-black bg-gray-100 hover:bg-gray-200 rounded-md transition-colors"
               >
                 Hari Ini
               </button>
               <button
+                data-origin-static="true"
                 type="button"
                 onClick={handleSetThisMonth}
-                className="px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-100/70 hover:bg-emerald-200 rounded-md transition-colors font-semibold"
+                className="px-2.5 py-1 text-xs font-medium text-black bg-emerald-100/70 hover:bg-emerald-200 rounded-md transition-colors font-semibold"
               >
                 Bulan Ini
               </button>
               <button
+                data-origin-static="true"
                 type="button"
                 onClick={handleShowAll}
-                className="px-2.5 py-1 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-md transition-colors"
+                className="px-2.5 py-1 text-xs font-medium text-black bg-gray-100 hover:bg-gray-200 rounded-md transition-colors"
                 title="Tampilkan semua transaksi mutasi masuk dan keluar dari seluruh periode"
               >
                 Semua Riwayat
               </button>
               {(selectedMemberId !== 'all' || startDate !== defaultMonthRange.startDate || endDate !== defaultMonthRange.endDate || transactionType !== 'withdrawal' || searchQuery) && (
                 <button
+                  data-origin-static="true"
                   type="button"
                   onClick={handleResetFilters}
                   className="px-2.5 py-1 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-md transition-colors ml-1"
@@ -591,10 +603,10 @@ export default function BukuBesarBelanja() {
           {/* Table Header Info */}
           <div className="px-5 py-4 border-b border-gray-200 bg-gray-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-gray-900">
+              <h2 data-origin-static="true" className="text-base font-semibold text-black">
                 Mutasi Simpanan Belanja
               </h2>
-              <p className="text-xs text-gray-500">
+              <p data-origin-static="true" className="text-xs text-black">
                 Menampilkan {filteredItems.length} baris transaksi mutasi
                 {selectedMemberId !== 'all' && (
                   <span className="font-medium text-emerald-700 ml-1">
@@ -606,16 +618,25 @@ export default function BukuBesarBelanja() {
 
             {/* Subtotal ringkasan baris terfilter */}
             <div className="flex items-center gap-4 text-xs">
-              <span className="text-gray-600">
-                Masuk: <strong className="text-emerald-700">{formatCurrency(aggregatedTotals.totalMasuk)}</strong>
+              <span className="text-black">
+                <span data-origin-static="true">Masuk:</span>{' '}
+                <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                  {formatCurrency(aggregatedTotals.totalMasuk)}
+                </DataOriginValue>
               </span>
               <span className="text-gray-300">|</span>
-              <span className="text-gray-600">
-                Keluar: <strong className="text-blue-700">{formatCurrency(aggregatedTotals.totalKeluar)}</strong>
+              <span className="text-black">
+                <span data-origin-static="true">Keluar:</span>{' '}
+                <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                  {formatCurrency(aggregatedTotals.totalKeluar)}
+                </DataOriginValue>
               </span>
               <span className="text-gray-300">|</span>
-              <span className="text-gray-600">
-                Sisa: <strong className="text-emerald-800">{formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance ?? aggregatedTotals.netChange)}</strong>
+              <span className="text-black">
+                <span data-origin-static="true">Sisa:</span>{' '}
+                <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                  {formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance ?? aggregatedTotals.netChange)}
+                </DataOriginValue>
               </span>
             </div>
           </div>
@@ -623,17 +644,17 @@ export default function BukuBesarBelanja() {
           {/* Table Body */}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm text-gray-600 border-collapse">
-              <thead className="bg-gray-100/75 text-gray-700 font-semibold text-xs uppercase tracking-wider border-b border-gray-200">
+              <thead className="bg-gray-100/75 text-black font-semibold text-xs uppercase tracking-wider border-b border-gray-200">
                 <tr>
-                  <th scope="col" className="px-4 py-3 text-center w-12">No</th>
-                  <th scope="col" className="px-4 py-3 whitespace-nowrap">Tanggal & Jam</th>
-                  <th scope="col" className="px-4 py-3">Anggota</th>
-                  <th scope="col" className="px-4 py-3 text-center">Jenis Mutasi</th>
-                  <th scope="col" className="px-4 py-3">No. Bukti / Struk</th>
-                  <th scope="col" className="px-4 py-3">Kasir / Petugas</th>
-                  <th scope="col" className="px-4 py-3 text-right">Masuk (+)</th>
-                  <th scope="col" className="px-4 py-3 text-right">Keluar (-)</th>
-                  <th scope="col" className="px-4 py-3 text-right">Saldo Berjalan</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-center w-12 text-black">No</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 whitespace-nowrap text-black">Tanggal & Jam</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-black">Anggota</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-center text-black">Jenis Mutasi</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-black">No. Bukti / Struk</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-black">Kasir / Petugas</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-right text-black">Masuk (+)</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-right text-black">Keluar (-)</th>
+                  <th data-origin-static="true" scope="col" className="px-4 py-3 text-right text-black">Saldo Berjalan</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200">
@@ -684,8 +705,10 @@ export default function BukuBesarBelanja() {
                     const isDeposit = item.transaction_type === 'deposit';
 
                     return (
-                      <tr
+                      <DataOriginScope
+                        as="tr"
                         key={item.id}
+                        source={item}
                         className="hover:bg-gray-50/75 transition-colors text-xs sm:text-sm"
                       >
                         {/* No */}
@@ -778,10 +801,12 @@ export default function BukuBesarBelanja() {
                         </td>
 
                         {/* Saldo Berjalan */}
-                        <td className="px-4 py-3.5 text-right font-bold text-gray-900 whitespace-nowrap bg-gray-50/50">
-                          {formatCurrency(item.running_balance)}
+                        <td className="px-4 py-3.5 text-right font-bold whitespace-nowrap bg-gray-50/50">
+                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                            {formatCurrency(item.running_balance)}
+                          </DataOriginValue>
                         </td>
-                      </tr>
+                      </DataOriginScope>
                     );
                   })
                 )}
@@ -794,24 +819,45 @@ export default function BukuBesarBelanja() {
                     <td data-origin-static="true" colSpan={6} className="px-4 py-3 text-right uppercase text-xs tracking-wider text-black">
                       Total Periode Ini:
                     </td>
-                    <td className="px-4 py-3 text-right text-emerald-700 text-sm">
-                      {formatCurrency(aggregatedTotals.totalMasuk)}
+                    <td className="px-4 py-3 text-right text-sm">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatCurrency(aggregatedTotals.totalMasuk)}
+                      </DataOriginValue>
                     </td>
-                    <td className="px-4 py-3 text-right text-blue-700 text-sm">
-                      {formatCurrency(aggregatedTotals.totalKeluar)}
+                    <td className="px-4 py-3 text-right text-sm">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatCurrency(aggregatedTotals.totalKeluar)}
+                      </DataOriginValue>
                     </td>
-                    <td className="px-4 py-3 text-right text-emerald-800 text-sm font-bold bg-emerald-50/50">
-                      {formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance || 0)}
+                    <td className="px-4 py-3 text-right text-sm font-bold bg-emerald-50/50">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance || 0)}
+                      </DataOriginValue>
                     </td>
                   </tr>
                   <tr className="bg-emerald-50/40 text-xs text-gray-600 border-t border-gray-200">
                     <td colSpan={9} className="px-4 py-2 text-right">
-                      <span className="text-gray-500 mr-2">Ringkasan Mutasi:</span>
-                      <span>Masuk: <strong className="text-emerald-700">{formatCurrency(aggregatedTotals.totalMasuk)}</strong></span>
+                      <span data-origin-static="true" className="text-black mr-2">Ringkasan Mutasi:</span>
+                      <span>
+                        <span data-origin-static="true" className="text-black">Masuk:</span>{' '}
+                        <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                          {formatCurrency(aggregatedTotals.totalMasuk)}
+                        </DataOriginValue>
+                      </span>
                       <span className="mx-2 text-gray-300">|</span>
-                      <span>Keluar: <strong className="text-blue-700">{formatCurrency(aggregatedTotals.totalKeluar)}</strong></span>
+                      <span>
+                        <span data-origin-static="true" className="text-black">Keluar:</span>{' '}
+                        <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                          {formatCurrency(aggregatedTotals.totalKeluar)}
+                        </DataOriginValue>
+                      </span>
                       <span className="mx-2 text-gray-300">|</span>
-                      <span>Sisa: <strong className="text-emerald-800">{formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance || 0)}</strong></span>
+                      <span>
+                        <span data-origin-static="true" className="text-black">Sisa:</span>{' '}
+                        <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
+                          {formatCurrency(filteredItems[filteredItems.length - 1]?.running_balance || 0)}
+                        </DataOriginValue>
+                      </span>
                     </td>
                   </tr>
                 </tfoot>
@@ -908,7 +954,7 @@ export default function BukuBesarBelanja() {
                     <p className="text-sm">Rincian struk kasir tidak ditemukan di database.</p>
                   </div>
                 ) : (
-                  <>
+                  <DataOriginScope source={selectedSaleDetail} className="space-y-5">
                     {/* Invoice Metadata Info */}
                     <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 text-xs space-y-1.5">
                       <div className="flex justify-between">
@@ -940,12 +986,12 @@ export default function BukuBesarBelanja() {
                       </h4>
                       <div className="border border-gray-200 rounded-lg overflow-hidden">
                         <table className="w-full text-xs text-left">
-                          <thead className="bg-gray-100 text-gray-700 font-semibold border-b border-gray-200">
+                          <thead className="bg-gray-100 text-black font-semibold border-b border-gray-200">
                             <tr>
-                              <th className="px-3 py-2">Nama Barang</th>
-                              <th className="px-2 py-2 text-center w-14">Qty</th>
-                              <th className="px-3 py-2 text-right">Harga</th>
-                              <th className="px-3 py-2 text-right">Subtotal</th>
+                              <th data-origin-static="true" className="px-3 py-2 text-black">Nama Barang</th>
+                              <th data-origin-static="true" className="px-2 py-2 text-center w-14 text-black">Qty</th>
+                              <th data-origin-static="true" className="px-3 py-2 text-right text-black">Harga</th>
+                              <th data-origin-static="true" className="px-3 py-2 text-right text-black">Subtotal</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-gray-100">
@@ -1007,16 +1053,17 @@ export default function BukuBesarBelanja() {
                         )}
                       </div>
                     </div>
-                  </>
+                  </DataOriginScope>
                 )}
               </div>
 
               {/* Modal Footer */}
               <div className="px-6 py-3.5 bg-gray-50 border-t border-gray-200 flex justify-end gap-2">
                 <button
+                  data-origin-static="true"
                   type="button"
                   onClick={() => setIsReceiptModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 transition-colors"
+                  className="px-4 py-2 text-xs font-semibold text-black bg-white border border-gray-300 rounded-lg hover:bg-gray-100 transition-colors"
                 >
                   Tutup
                 </button>
@@ -1025,7 +1072,6 @@ export default function BukuBesarBelanja() {
           </div>
         )}
       </div>
-          </DataOriginScope>
     </AdminLayout>
   );
 }
