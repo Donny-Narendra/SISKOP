@@ -37,7 +37,8 @@ const ID_MONTH_NAMES = [
   'Desember',
 ] as const;
 
-const RUNNING_STATUSES_SQL = "('active', 'approved', 'berjalan', 'disbursed')";
+const RUNNING_STATUSES_SQL =
+  "('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED')";
 const RUNNING_STATUS_SET = new Set(['active', 'approved', 'berjalan', 'disbursed']);
 const CLOSED_STATUS_SET = new Set(['paid', 'paid_off', 'completed', 'rejected']);
 
@@ -395,26 +396,31 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const bindParams: unknown[] = [];
 
   if (scope === 'active') {
-    whereClauses.push("LOWER(l.status) = 'active'");
+    whereClauses.push("l.status IN ('active', 'ACTIVE')");
   } else if (rawStatus && rawStatus.toUpperCase() !== 'ALL') {
     const upper = rawStatus.toUpperCase();
     if (upper === 'PENDING') {
-      whereClauses.push("LOWER(l.status) IN ('pending', 'draft')");
+      whereClauses.push("l.status IN ('pending', 'PENDING', 'draft', 'DRAFT')");
     } else if (upper === 'APPROVED') {
       whereClauses.push(
-        "LOWER(l.status) IN ('approved', 'active', 'berjalan', 'disbursed', 'paid', 'paid_off', 'completed')"
+        "l.status IN ('approved', 'APPROVED', 'active', 'ACTIVE', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED', 'paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')"
       );
     } else if (upper === 'ACTIVE' || upper === 'RUNNING') {
-      whereClauses.push(`LOWER(l.status) IN ${RUNNING_STATUSES_SQL}`);
+      whereClauses.push(`l.status IN ${RUNNING_STATUSES_SQL}`);
     } else if (upper === 'PAID' || upper === 'PAID_OFF' || upper === 'COMPLETED') {
-      whereClauses.push("LOWER(l.status) IN ('paid', 'paid_off', 'completed')");
+      whereClauses.push("l.status IN ('paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')");
     } else {
-      const tokens = rawStatus
-        .split(',')
-        .map((t) => t.trim().toLowerCase())
-        .filter(Boolean);
+      const tokens = Array.from(
+        new Set(
+          rawStatus
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean)
+            .flatMap((t) => [t.toLowerCase(), t.toUpperCase()])
+        )
+      );
       if (tokens.length > 0) {
-        whereClauses.push(`LOWER(l.status) IN (${tokens.map(() => '?').join(', ')})`);
+        whereClauses.push(`l.status IN (${tokens.map(() => '?').join(', ')})`);
         bindParams.push(...tokens);
       }
     }

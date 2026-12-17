@@ -115,16 +115,6 @@ function accumulateLoanDelta(
   target.installmentUnpaidDelta += delta.installmentUnpaidDelta ?? 0;
 }
 
-interface LegacyScheduleLookupRow {
-  id: string;
-  loan_id: string;
-  period_number: number;
-  due_date: string | null;
-  target_amount?: number | null;
-  paid_amount?: number | null;
-  status?: string | null;
-}
-
 interface BatchRepaymentItemInput {
   loan_id?: unknown;
   loanId?: unknown;
@@ -439,47 +429,6 @@ async function fetchActiveLoansByMemberIdsChunked(
   }
 
   return rows;
-}
-
-async function fetchLegacySchedulesByIdsReadOnly(
-  db: D1Database,
-  scheduleIds: string[]
-): Promise<Map<string, LegacyScheduleLookupRow>> {
-  const map = new Map<string, LegacyScheduleLookupRow>();
-  const uniqueIds = Array.from(new Set(scheduleIds.map((id) => id.trim()).filter(Boolean)));
-  if (uniqueIds.length === 0) return map;
-
-  if (uniqueIds.length === 1) {
-    const row = await db
-      .prepare(
-        `SELECT id, loan_id, period_number, due_date, target_amount, paid_amount, status
-         FROM loan_schedules
-         WHERE id = ?
-         LIMIT 1`
-      )
-      .bind(uniqueIds[0]!)
-      .first<LegacyScheduleLookupRow>();
-    if (row) map.set(row.id, row);
-    return map;
-  }
-
-  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
-    const slice = uniqueIds.slice(i, i + CHUNK_SIZE);
-    const placeholders = slice.map(() => '?').join(', ');
-    const res = await db
-      .prepare(
-        `SELECT id, loan_id, period_number, due_date, target_amount, paid_amount, status
-         FROM loan_schedules
-         WHERE id IN (${placeholders})`
-      )
-      .bind(...slice)
-      .all<LegacyScheduleLookupRow>();
-    for (const row of res.results ?? []) {
-      map.set(row.id, row);
-    }
-  }
-
-  return map;
 }
 
 function assertRepaymentMemberActive(params: {
@@ -1404,35 +1353,15 @@ async function handleCancelPembayaran(
     );
   }
 
-  // Resolve virtual schedule IDs and collect legacy UUID schedule IDs for read-only fallback
-  const legacyScheduleIdsToLookup: string[] = [];
+  // Resolve virtual schedule IDs (100% Engine 1 — tanpa fallback tabel legacy)
   for (const t of rawTargets) {
     if (t.scheduleId) {
       const parsedVirt = parseVirtualLoanScheduleId(t.scheduleId);
       if (parsedVirt) {
         t.loanId = t.loanId || parsedVirt.loanId;
         t.termNumber = t.termNumber ?? parsedVirt.termNumber;
-      } else {
-        legacyScheduleIdsToLookup.push(t.scheduleId);
-      }
-    }
-  }
-
-  const legacySchedMap = await fetchLegacySchedulesByIdsReadOnly(
-    db,
-    legacyScheduleIdsToLookup
-  );
-
-  for (const t of rawTargets) {
-    if (t.scheduleId && !parseVirtualLoanScheduleId(t.scheduleId)) {
-      const legacySched = legacySchedMap.get(t.scheduleId);
-      if (!legacySched) {
-        if (!t.loanId) {
-          return jsonResponse({ error: 'Jadwal angsuran tidak ditemukan.' }, 404);
-        }
-      } else {
-        t.loanId = t.loanId || legacySched.loan_id;
-        t.termNumber = t.termNumber ?? Number(legacySched.period_number || 1);
+      } else if (!t.loanId) {
+        return jsonResponse({ error: 'Jadwal angsuran tidak ditemukan.' }, 404);
       }
     }
   }
@@ -1479,45 +1408,6 @@ async function handleCancelPembayaran(
     }
 
     let currentState = workingStatesByLoanId.get(loanId)!;
-
-    // Fallback read-only reconstruction ONLY if unbackfilled legacy loan has empty payment_history
-    if (
-      currentState.payment_history.length === 0 &&
-      target.scheduleId &&
-      !parseVirtualLoanScheduleId(target.scheduleId)
-    ) {
-      const legacyAllRes = await db.prepare(
-        `SELECT id, loan_id, period_number, due_date, target_amount, paid_amount, status
-         FROM loan_schedules
-         WHERE loan_id = ? AND COALESCE(paid_amount, 0) > 0
-         ORDER BY period_number ASC`
-      )
-        .bind(loanId)
-        .all<LegacyScheduleLookupRow>();
-      const legacyPaidRows = legacyAllRes.results ?? [];
-      if (legacyPaidRows.length > 0) {
-        const reconstructedHistory: LoanPaymentHistoryEntry[] = legacyPaidRows.map((ls) => {
-          const ym = extractYearMonth(ls.due_date);
-          const period = ym
-            ? `${String(ym.year).padStart(4, '0')}-${String(ym.month).padStart(2, '0')}`
-            : currentState.first_due_period;
-          const date = ym ? getEffectivePeriodDateIso(ym.year, ym.month) : currentState.approval_date;
-          return {
-            ref: ls.id,
-            date,
-            period,
-            kind: 'REGULAR',
-            from_term: Number(ls.period_number || 1),
-            to_term: Number(ls.period_number || 1),
-            amount: toIntRupiah(ls.paid_amount, 0),
-          };
-        });
-        currentState = {
-          ...currentState,
-          payment_history: reconstructedHistory,
-        };
-      }
-    }
 
     const cancelledForThisTarget: LoanPaymentHistoryEntry[] = [];
 
@@ -1805,6 +1695,16 @@ async function handleCancelPembayaran(
   }
 
   const singleSummary = summaryItems.length === 1 ? summaryItems[0]! : null;
+  let updatedLoanPatch: Record<string, unknown> | undefined;
+  if (singleSummary && workingStatesByLoanId.size === 1) {
+    const singleLoanId = String(singleSummary.loanId);
+    const singleLoanRow = preloadedLoansById.get(singleLoanId);
+    const singleNextState = workingStatesByLoanId.get(singleLoanId);
+    if (singleLoanRow && singleNextState) {
+      updatedLoanPatch = buildUpdatedLoanPatchRow(singleLoanRow, singleNextState, nowIso);
+    }
+  }
+  const syncVersion = await fetchActiveLoansSyncVersion(db);
 
   return jsonResponse(
     {
@@ -1823,6 +1723,8 @@ async function handleCancelPembayaran(
             loanStatus: singleSummary.loanStatus,
           }
         : {}),
+      ...(updatedLoanPatch ? { updated_loan: updatedLoanPatch } : {}),
+      ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
       items: summaryItems,
     },
     200
@@ -1902,7 +1804,6 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       return memberErr;
     }
 
-    const legacyIds: string[] = [];
     const selectedTerms = new Set<number>();
     for (const sid of selectedIds) {
       const parsedVirt = parseVirtualLoanScheduleId(sid);
@@ -1912,17 +1813,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         }
         selectedTerms.add(parsedVirt.termNumber);
       } else {
-        legacyIds.push(sid);
-      }
-    }
-
-    if (legacyIds.length > 0) {
-      const legacyMap = await fetchLegacySchedulesByIdsReadOnly(env.DB, legacyIds);
-      for (const lid of legacyIds) {
-        const legacySched = legacyMap.get(lid);
-        if (legacySched && legacySched.loan_id === loanId) {
-          selectedTerms.add(Number(legacySched.period_number || 1));
-        }
+        return jsonResponse({ error: 'Format schedule_id tidak valid.' }, 400);
       }
     }
 
@@ -2187,24 +2078,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       }
       loanId = parsedVirt.loanId;
       targetTermNumber = targetTermNumber ?? parsedVirt.termNumber;
-    } else {
-      const legacySched = await env.DB.prepare(
-        'SELECT id, loan_id, period_number, due_date FROM loan_schedules WHERE id = ? LIMIT 1'
-      )
-        .bind(scheduleId)
-        .first<LegacyScheduleLookupRow>();
-      if (!legacySched) {
-        return jsonResponse({ error: 'Jadwal angsuran tidak ditemukan.' }, 404);
-      }
-      if (loanId && loanId !== legacySched.loan_id) {
-        return jsonResponse(
-          { error: 'schedule_id tidak cocok dengan loan_id yang dikirim.' },
-          400
-        );
-      }
-      loanId = legacySched.loan_id;
-      targetTermNumber = targetTermNumber ?? Number(legacySched.period_number || 1);
-      targetScheduleDueDate = legacySched.due_date ?? null;
+    } else if (!loanId) {
+      return jsonResponse({ error: 'Jadwal angsuran tidak ditemukan.' }, 404);
     }
   }
 

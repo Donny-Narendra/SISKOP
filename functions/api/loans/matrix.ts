@@ -129,7 +129,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       : '';
 
   const whereClauses: string[] = [
-    "LOWER(l.status) NOT IN ('draft', 'pending', 'rejected', 'ditolak', 'cancelled')",
+    "l.status NOT IN ('draft', 'DRAFT', 'pending', 'PENDING', 'rejected', 'REJECTED', 'ditolak', 'DITOLAK', 'cancelled', 'CANCELLED')",
   ];
   const bindParams: unknown[] = [];
 
@@ -162,7 +162,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     bindParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
   } else if (!includePaid) {
     whereClauses.push(
-      `(LOWER(l.status) IN ('active', 'approved', 'berjalan', 'disbursed')
+      `(l.status IN ('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED')
         OR COALESCE(l.remaining_principal, 0) > 0
         OR COALESCE(l.sisa_pinjaman, 0) > 0)`
     );
