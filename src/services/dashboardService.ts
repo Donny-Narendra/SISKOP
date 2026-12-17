@@ -163,24 +163,78 @@ export function normalizeDashboardSummary(
   return normalized;
 }
 
+export const DASHBOARD_SUMMARY_COOLDOWN_MS = 15_000;
+
+interface CachedDashboardSummaryEntry {
+  data: DashboardSummaryResponse;
+  fetchedAt: number;
+}
+
+let cachedDashboardSummary: CachedDashboardSummaryEntry | null = null;
+let inFlightDashboardSummary: Promise<DashboardSummaryResponse> | null = null;
+
 /**
- * Mengambil ringkasan metrik dashboard dari tabel singleton `dashboard_metrics` (1 Row Read).
+ * Membersihkan cache memori cooldown ringkasan dashboard `/admin` (dipanggil saat logout / ganti akun).
  */
-export async function getDashboardSummary(): Promise<DashboardSummaryResponse> {
-  const res = await apiFetch<Partial<DashboardSummaryResponse>>('/api/admin/dashboard-summary', {
-    method: 'GET',
-  });
-  return normalizeDashboardSummary(res);
+export function clearDashboardSummaryCache(): void {
+  cachedDashboardSummary = null;
+  inFlightDashboardSummary = null;
 }
 
 /**
- * Memicu sinkronisasi ulang (recalculate) tabel singleton `dashboard_metrics` khusus Admin.
+ * Mengambil ringkasan metrik dashboard dari tabel singleton `dashboard_metrics` (1 Row Read)
+ * dengan perlindungan cooldown memori 15 detik & deduplikasi in-flight request.
+ */
+export async function getDashboardSummary(options?: {
+  forceRefresh?: boolean;
+}): Promise<DashboardSummaryResponse> {
+  const forceRefresh = options?.forceRefresh === true;
+
+  if (!forceRefresh && cachedDashboardSummary) {
+    const elapsed = Date.now() - cachedDashboardSummary.fetchedAt;
+    if (elapsed >= 0 && elapsed < DASHBOARD_SUMMARY_COOLDOWN_MS) {
+      return cachedDashboardSummary.data;
+    }
+  }
+
+  if (!forceRefresh && inFlightDashboardSummary) {
+    return inFlightDashboardSummary;
+  }
+
+  const requestPromise = (async (): Promise<DashboardSummaryResponse> => {
+    const res = await apiFetch<Partial<DashboardSummaryResponse>>('/api/admin/dashboard-summary', {
+      method: 'GET',
+    });
+    const normalized = normalizeDashboardSummary(res);
+    cachedDashboardSummary = {
+      data: normalized,
+      fetchedAt: Date.now(),
+    };
+    return normalized;
+  })().finally(() => {
+    if (inFlightDashboardSummary === requestPromise) {
+      inFlightDashboardSummary = null;
+    }
+  });
+
+  inFlightDashboardSummary = requestPromise;
+  return requestPromise;
+}
+
+/**
+ * Memicu sinkronisasi ulang (recalculate) tabel singleton `dashboard_metrics` khusus Admin
+ * dan langsung memperbarui cache memori cooldown 15 detik.
  */
 export async function syncDashboardSummary(): Promise<DashboardSummaryResponse> {
   const res = await apiFetch<Partial<DashboardSummaryResponse>>('/api/admin/dashboard-summary', {
     method: 'POST',
   });
-  return normalizeDashboardSummary(res);
+  const normalized = normalizeDashboardSummary(res);
+  cachedDashboardSummary = {
+    data: normalized,
+    fetchedAt: Date.now(),
+  };
+  return normalized;
 }
 
 /**

@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  DASHBOARD_SUMMARY_COOLDOWN_MS,
+  clearDashboardSummaryCache,
   getDashboardStats,
   getDashboardOverview,
   getDashboardSummary,
@@ -9,6 +11,7 @@ import {
   type DashboardOverview,
   type DashboardSummaryResponse,
 } from './dashboardService';
+import { clearAllMasterSyncCache } from '../utils/masterSyncCache';
 import { apiFetch } from '../lib/apiClient';
 
 vi.mock('../lib/apiClient', () => ({
@@ -149,6 +152,12 @@ describe('dashboardService (Cloudflare D1 /api/dashboard)', () => {
 describe('dashboardService singleton (/api/admin/dashboard-summary)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearDashboardSummaryCache();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    clearDashboardSummaryCache();
   });
 
   it('getDashboardSummary memanggil GET /api/admin/dashboard-summary dan menormalisasi field numerik serta savingsBreakdown', async () => {
@@ -278,5 +287,81 @@ describe('dashboardService singleton (/api/admin/dashboard-summary)', () => {
 
     vi.mocked(apiFetch).mockRejectedValueOnce(new Error('Forbidden'));
     await expect(syncDashboardSummary()).rejects.toThrow('Forbidden');
+  });
+
+  it('cooldown 15 detik: getDashboardSummary mengembalikan cache memori tanpa memanggil API ulang dalam 15 detik, dan fetch ulang setelah kedaluwarsa', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-17T09:00:00.000Z'));
+
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({ today_pos_revenue: 1000000, updated_at: '2026-12-17T09:00:00.000Z' })
+      .mockResolvedValueOnce({ today_pos_revenue: 2000000, updated_at: '2026-12-17T09:00:20.000Z' });
+
+    const first = await getDashboardSummary();
+    expect(first.today_pos_revenue).toBe(1000000);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    // 10 detik kemudian: masih dalam cooldown 15 detik -> 0 request baru
+    vi.advanceTimersByTime(DASHBOARD_SUMMARY_COOLDOWN_MS - 5000);
+    const cached = await getDashboardSummary();
+    expect(cached.today_pos_revenue).toBe(1000000);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    // Lewat 15 detik: fetch ulang ke server
+    vi.advanceTimersByTime(5001);
+    const refreshed = await getDashboardSummary();
+    expect(refreshed.today_pos_revenue).toBe(2000000);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('deduplikasi in-flight: 2 panggilan getDashboardSummary bersamaan hanya memicu 1 request apiFetch', async () => {
+    let resolveFetch!: (value: Partial<DashboardSummaryResponse>) => void;
+    const pendingPromise = new Promise<Partial<DashboardSummaryResponse>>((resolve) => {
+      resolveFetch = resolve;
+    });
+    vi.mocked(apiFetch).mockReturnValueOnce(pendingPromise);
+
+    const p1 = getDashboardSummary();
+    const p2 = getDashboardSummary();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    resolveFetch({ today_pos_revenue: 750000 });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.today_pos_revenue).toBe(750000);
+    expect(r2.today_pos_revenue).toBe(750000);
+  });
+
+  it('forceRefresh: true melewati cooldown, syncDashboardSummary memperbarui cache, dan clearAllMasterSyncCache mengosongkan cache', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-17T10:00:00.000Z'));
+
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce({ today_pos_revenue: 100000 })
+      .mockResolvedValueOnce({ today_pos_revenue: 200000 })
+      .mockResolvedValueOnce({ today_pos_revenue: 300000, success: true })
+      .mockResolvedValueOnce({ today_pos_revenue: 400000 });
+
+    await getDashboardSummary();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    // forceRefresh bypasses 15s cooldown
+    const forced = await getDashboardSummary({ forceRefresh: true });
+    expect(forced.today_pos_revenue).toBe(200000);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+
+    // syncDashboardSummary updates cache & resets cooldown timer
+    const synced = await syncDashboardSummary();
+    expect(synced.today_pos_revenue).toBe(300000);
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+
+    const fromSyncedCache = await getDashboardSummary();
+    expect(fromSyncedCache.today_pos_revenue).toBe(300000);
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+
+    // Logout cleanup via clearAllMasterSyncCache() invalidates cache
+    await clearAllMasterSyncCache();
+    const afterLogout = await getDashboardSummary();
+    expect(afterLogout.today_pos_revenue).toBe(400000);
+    expect(apiFetch).toHaveBeenCalledTimes(4);
   });
 });
