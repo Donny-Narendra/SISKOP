@@ -166,6 +166,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       );
     }
 
+    const existingNotes =
+      typeof task.notes === 'string' && task.notes.trim() ? task.notes.trim() : null;
+    if (
+      task.status === 'counted' &&
+      task.observed_qty !== null &&
+      Number(task.observed_qty) === cleanQty &&
+      existingNotes === cleanNotes
+    ) {
+      return jsonResponse({ task: sanitizeTaskForCaller(task, isAdmin) }, 200);
+    }
+
     const prod = await env.DB.prepare(
       'SELECT id, name, stock, buy_price, min_stock_alert, is_active FROM products WHERE id = ? LIMIT 1'
     )
@@ -183,7 +194,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const unitCostSnapshot = toIntRupiah(prod.buy_price, 0);
     const nowIso = new Date().toISOString();
 
-    await env.DB.prepare(
+    const updateRes = await env.DB.prepare(
       `UPDATE stock_opname_tasks
        SET observed_qty = ?,
            system_stock_snapshot = ?,
@@ -191,10 +202,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
            counted_at = ?,
            status = 'counted',
            notes = ?
-       WHERE id = ?`
+       WHERE id = ? AND status != 'resolved'`
     )
       .bind(cleanQty, systemSnapshot, unitCostSnapshot, nowIso, cleanNotes, taskId)
       .run();
+
+    if (Number(updateRes.meta?.changes ?? 0) === 0) {
+      return jsonResponse(
+        { error: 'Tugas ini sudah disahkan oleh Admin dan tidak dapat diubah.' },
+        409
+      );
+    }
 
     const updated = await env.DB.prepare(
       'SELECT * FROM stock_opname_tasks WHERE id = ? LIMIT 1'
@@ -302,10 +320,30 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     if (task.status === 'resolved') {
       return jsonResponse({ error: 'Tugas ini sudah disahkan oleh Admin.' }, 400);
     }
-    if (!isAdmin && task.recount_operator_id && task.recount_operator_id !== data.user.id) {
+    if (!isAdmin && (!task.recount_operator_id || task.recount_operator_id !== data.user.id)) {
       return jsonResponse(
-        { error: 'Forbidden: Tugas re-count ini ditugaskan ke operator lain.' },
+        { error: 'Forbidden: Tugas re-count ini tidak ditugaskan kepada Anda.' },
         403
+      );
+    }
+
+    const existingNotes =
+      typeof task.notes === 'string' && task.notes.trim() ? task.notes.trim() : null;
+    const nextNotes = hasNotes ? cleanNotes : existingNotes;
+
+    if (
+      task.status === 'recounted' &&
+      task.recount_qty !== null &&
+      Number(task.recount_qty) === cleanQty &&
+      existingNotes === nextNotes
+    ) {
+      return jsonResponse({ task: sanitizeTaskForCaller(task, isAdmin) }, 200);
+    }
+
+    if (task.status !== 'recount_requested') {
+      return jsonResponse(
+        { error: 'Tugas ini tidak sedang dalam status permintaan hitung ulang (recount_requested).' },
+        400
       );
     }
 
@@ -325,9 +363,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const effectiveRecountOpId = isAdmin
       ? requestedRecountOpId || task.recount_operator_id || data.user.id
       : data.user.id;
-    const nextNotes = hasNotes ? cleanNotes : task.notes;
 
-    await env.DB.prepare(
+    const updateRes = await env.DB.prepare(
       `UPDATE stock_opname_tasks
        SET recount_qty = ?,
            recount_system_snapshot = ?,
@@ -336,7 +373,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
            status = 'recounted',
            recount_operator_id = ?,
            notes = ?
-       WHERE id = ?`
+       WHERE id = ? AND status = 'recount_requested'`
     )
       .bind(
         cleanQty,
@@ -348,6 +385,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         taskId
       )
       .run();
+
+    if (Number(updateRes.meta?.changes ?? 0) === 0) {
+      return jsonResponse(
+        { error: 'Status tugas berubah atau sudah disahkan oleh Admin.' },
+        409
+      );
+    }
 
     const updated = await env.DB.prepare(
       'SELECT * FROM stock_opname_tasks WHERE id = ? LIMIT 1'

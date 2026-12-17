@@ -1569,12 +1569,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       String(body.today_str ?? body.todayStr ?? getTodayJakartaIso()).trim() ||
       getTodayJakartaIso();
     const requestedOpId = String(body.operator_id ?? body.operatorId ?? '').trim();
-    const operatorId =
-      data.user.role === 'admin'
-        ? requestedOpId || undefined
-        : requestedOpId || data.user.id;
-
-    const handover = await reassignTasksFromInactiveOperatorsInDb(env.DB, todayStr);
+    const isAdmin = data.user.role === 'admin';
+    const operatorId = isAdmin ? requestedOpId || undefined : data.user.id;
 
     const posSettingRow = await env.DB.prepare(
       'SELECT daily_opname_quota FROM pos_settings WHERE id = 1 LIMIT 1'
@@ -1582,6 +1578,44 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const rawQuota = Number(posSettingRow?.daily_opname_quota ?? 15);
     const quota = Math.max(1, Math.min(200, Number.isFinite(rawQuota) ? Math.round(rawQuota) : 15));
+
+    if (operatorId) {
+      const existingCountRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM stock_opname_tasks
+         WHERE assigned_operator_id = ? AND scheduled_date = ?`
+      )
+        .bind(operatorId, todayStr)
+        .first<{ cnt: number }>();
+
+      if (Number(existingCountRow?.cnt ?? 0) >= quota) {
+        const activeCycle = await env.DB.prepare(
+          `SELECT id, cycle_number
+           FROM stock_opname_cycles
+           WHERE status = 'active'
+           ORDER BY cycle_number DESC
+           LIMIT 1`
+        ).first<{ id: string; cycle_number: number }>();
+
+        return jsonResponse(
+          {
+            cycleNumber: activeCycle?.cycle_number ?? 1,
+            cycleId: activeCycle?.id ?? null,
+            quota,
+            deferredCount: 0,
+            assignedCount: 0,
+            createdCount: 0,
+            totalActiveProducts: 0,
+            cycleAssignedCount: 0,
+            operatorsCount: 1,
+            skippedReason: 'quota_already_filled',
+          },
+          200
+        );
+      }
+    }
+
+    const handover = await reassignTasksFromInactiveOperatorsInDb(env.DB, todayStr);
 
     const allOperators = await fetchOpnameOperatorsInDb(env.DB);
     if (allOperators.length === 0) {
