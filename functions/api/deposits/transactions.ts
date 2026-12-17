@@ -4,6 +4,8 @@ import {
   cancelDepositPayment,
   createDepositEngineState,
   inferDepositUsageMode,
+  parseDepositSummaryJson,
+  parseDepositYearlySummaryJson,
   rebuildDepositSummaries,
   type DepositEngineState,
 } from '../../../src/shared/engines/depositSummaryEngine';
@@ -309,6 +311,132 @@ function formatUpdatedAccountResponse(state: DepositEngineState, depositTypeId: 
   };
 }
 
+async function fetchUpdatedDepositsAndSyncVersion(
+  db: D1Database,
+  accountIds: string[]
+): Promise<{ updated_deposits?: Record<string, unknown>[]; sync_version?: number }> {
+  const uniqueIds = Array.from(new Set(accountIds.filter(Boolean)));
+  if (uniqueIds.length === 0 || uniqueIds.length > 10) {
+    return {};
+  }
+
+  try {
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const [accRes, verRow] = await Promise.all([
+      db
+        .prepare(
+          `SELECT
+             md.id,
+             md.member_id,
+             md.deposit_type_id,
+             md.deposit_type_code AS md_deposit_type_code,
+             md.balance,
+             md.total_in_all_time,
+             md.total_out_all_time,
+             md.last_paid_period,
+             md.custom_monthly_rate,
+             md.status,
+             md.monthly_summary_json,
+             md.yearly_summary_json,
+             md.is_terminated,
+             md.created_at,
+             md.updated_at,
+             dt.code AS deposit_type_code,
+             dt.name AS deposit_type_name,
+             dt.frequency_type,
+             dt.default_amount,
+             dt.can_be_withdrawn,
+             dt.usage_mode,
+             a.nrp AS member_nrp,
+             a.nama AS member_nama,
+             a.satker AS member_satker,
+             a.membership_status AS member_status
+           FROM member_deposits md
+           JOIN deposit_types dt ON dt.id = md.deposit_type_id
+           JOIN anggota a ON a.id = md.member_id
+           WHERE md.id IN (${placeholders})`
+        )
+        .bind(...uniqueIds)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare("SELECT version FROM sync_versions WHERE table_name = 'member_deposits' LIMIT 1")
+        .first<{ version?: number | null }>(),
+    ]);
+
+    const updatedDeposits = (accRes.results ?? []).map((row) => {
+      const resolvedTypeCode = String(row.md_deposit_type_code || row.deposit_type_code || '')
+        .trim()
+        .toUpperCase();
+      const resolvedUsageMode = inferDepositUsageMode(
+        resolvedTypeCode,
+        typeof row.usage_mode === 'string' ? row.usage_mode : null
+      );
+      const rawMonthlyJson =
+        typeof row.monthly_summary_json === 'string' && row.monthly_summary_json.trim()
+          ? row.monthly_summary_json
+          : '{}';
+      const rawYearlyJson =
+        typeof row.yearly_summary_json === 'string' && row.yearly_summary_json.trim()
+          ? row.yearly_summary_json
+          : '{}';
+      const isClosed =
+        Number(row.is_terminated) === 1 ||
+        String(row.status ?? '').trim().toUpperCase() === 'CLOSED';
+
+      return {
+        id: row.id,
+        member_id: row.member_id,
+        deposit_type_id: row.deposit_type_id,
+        deposit_type_code: resolvedTypeCode,
+        usage_mode: resolvedUsageMode,
+        balance: toIntRupiah(row.balance, 0),
+        total_in_all_time: toIntRupiah(row.total_in_all_time, 0),
+        total_out_all_time: toIntRupiah(row.total_out_all_time, 0),
+        last_paid_period: row.last_paid_period ?? null,
+        custom_monthly_rate:
+          row.custom_monthly_rate === null || row.custom_monthly_rate === undefined
+            ? null
+            : toIntRupiah(row.custom_monthly_rate, 0),
+        status: isClosed ? 'CLOSED' : 'ACTIVE',
+        monthly_summary_json: rawMonthlyJson,
+        yearly_summary_json: rawYearlyJson,
+        monthly_summary: parseDepositSummaryJson(row.monthly_summary_json),
+        yearly_summary: parseDepositYearlySummaryJson(row.yearly_summary_json),
+        is_terminated: Number(row.is_terminated) === 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        deposit_types: {
+          id: row.deposit_type_id,
+          code: row.deposit_type_code,
+          name: row.deposit_type_name,
+          frequency_type: row.frequency_type,
+          default_amount: Number(row.default_amount ?? 0),
+          can_be_withdrawn: Number(row.can_be_withdrawn) === 1,
+          usage_mode: resolvedUsageMode,
+        },
+        anggota: {
+          id: row.member_id,
+          nrp: row.member_nrp,
+          nama: row.member_nama,
+          satker: row.member_satker,
+          membership_status: row.member_status,
+        },
+      };
+    });
+
+    const parsedVersion = Number(verRow?.version);
+    const syncVersion =
+      Number.isFinite(parsedVersion) && parsedVersion > 0 ? parsedVersion : undefined;
+
+    return {
+      ...(updatedDeposits.length > 0 ? { updated_deposits: updatedDeposits } : {}),
+      ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 async function resolveSingleAccountForWithdrawal(
   db: D1Database,
   item: DepositEntryInput
@@ -529,6 +657,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     await executeChunkedBatch(env.DB, withdrawalBatch, 40);
 
+    const withdrawalPatchMeta = await fetchUpdatedDepositsAndSyncVersion(env.DB, [account.id]);
+
     return jsonResponse(
       {
         success: true,
@@ -545,6 +675,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
           description,
         },
         account: formatUpdatedAccountResponse(nextState, account.deposit_type_id, nowIso),
+        ...withdrawalPatchMeta,
       },
       200
     );
@@ -1118,10 +1249,15 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
   await executeChunkedBatch(env.DB, mutationStatements, 40);
 
-  const firstBundle = Array.from(touchedBundles)[0] ?? null;
+  const touchedBundlesList = Array.from(touchedBundles);
+  const firstBundle = touchedBundlesList[0] ?? null;
   const updatedAccount = firstBundle
     ? formatUpdatedAccountResponse(firstBundle.state, firstBundle.depositTypeId, nowIso)
     : null;
+  const patchMeta = await fetchUpdatedDepositsAndSyncVersion(
+    env.DB,
+    touchedBundlesList.map((b) => b.accountId)
+  );
 
   return jsonResponse(
     {
@@ -1129,6 +1265,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       transaction: createdTransactions[0] ?? null,
       transactions: createdTransactions,
       account: updatedAccount,
+      ...patchMeta,
     },
     201
   );
@@ -1431,6 +1568,8 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
 
     await executeChunkedBatch(env.DB, statements, 40);
 
+    const cancelAPatchMeta = await fetchUpdatedDepositsAndSyncVersion(env.DB, [memberDepositId]);
+
     return jsonResponse(
       {
         success: true,
@@ -1450,6 +1589,7 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
           },
         ],
         account: formatUpdatedAccountResponse(nextState, accountRow.deposit_type_id, nowIso),
+        ...cancelAPatchMeta,
       },
       200
     );

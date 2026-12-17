@@ -1427,12 +1427,12 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     if (dirtyStmt) {
       writeStmts.push(dirtyStmt);
     }
-    if (importedCount > 0) {
-      writeStmts.push(buildBumpMemberDepositsSyncStmt(env.DB));
-    }
+  }
+  if (importedCount > 0) {
+    writeStmts.push(buildBumpMemberDepositsSyncStmt(env.DB));
+  }
+  if (writeStmts.length > 0) {
     await executeChunkedBatch(env.DB, writeStmts, 40);
-  } else if (importedCount > 0) {
-    await bumpSyncVersion(env.DB, 'member_deposits');
   }
 
   await safeRecalculateDashboardMetrics(env.DB);

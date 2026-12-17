@@ -47,9 +47,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       accBind.push(depositTypeId);
     }
     if (scope === 'active') {
-      accWhere.push(
-        "COALESCE(md.status, 'ACTIVE') = 'ACTIVE' AND COALESCE(md.is_terminated, 0) = 0"
-      );
+      accWhere.push("md.status = 'ACTIVE' AND md.is_terminated = 0");
     }
 
     const whereSql = accWhere.length > 0 ? `WHERE ${accWhere.join(' AND ')}` : '';
