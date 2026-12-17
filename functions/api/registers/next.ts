@@ -30,7 +30,7 @@ interface RegisterTarget {
 const ALLOWED_REGISTER_TARGETS = new Map<string, RegisterTarget>([
   ['loans.loan_number', { table: 'loans', column: 'loan_number' }],
   ['loan_repayments.receipt_number', { table: 'loan_repayments', column: 'receipt_number', alsoScanFlexibleCredits: 'both' }],
-  ['deposit_transactions.reference_no', { table: 'deposit_transactions', column: 'reference_no' }],
+  ['cash_flow.reference_id', { table: 'cash_flow', column: 'reference_id' }],
   ['sales.sale_number', { table: 'sales', column: 'sale_number' }],
   ['purchases.invoice_number', { table: 'purchases', column: 'invoice_number' }],
   ['purchase_returns.return_number', { table: 'purchase_returns', column: 'return_number' }],
@@ -185,7 +185,10 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
   const rawColumn = (url.searchParams.get('column') || '').trim();
   const rawPrefix = (url.searchParams.get('prefix') || '').trim().toUpperCase();
 
-  const target = ALLOWED_REGISTER_TARGETS.get(`${rawTable}.${rawColumn}`);
+  let target = ALLOWED_REGISTER_TARGETS.get(`${rawTable}.${rawColumn}`);
+  if (!target && rawColumn === 'reference_no' && (rawPrefix === 'KW' || rawPrefix === 'KS')) {
+    target = { table: 'cash_flow', column: 'reference_id' };
+  }
   if (!target) {
     return jsonResponse(
       { error: 'Parameter table/column tidak diizinkan atau tidak valid.' },
@@ -219,8 +222,9 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
     const clean = String(rawCode || '').trim().toUpperCase();
     if (!clean.startsWith(periodPrefix)) return;
     const tail = clean.slice(periodPrefix.length);
-    if (!/^\d+$/.test(tail)) return;
-    const parsed = Number.parseInt(tail, 10);
+    const seqMatch = tail.match(/^(\d+)/);
+    if (!seqMatch) return;
+    const parsed = Number.parseInt(seqMatch[1]!, 10);
     if (Number.isFinite(parsed) && parsed > maxSeq) {
       maxSeq = parsed;
     }
@@ -236,10 +240,13 @@ export const onRequestGet: AppPagesFunction = async ({ env, data, request }) => 
       considerCode(code);
     }
   } else {
-    const querySql = `SELECT ${target.column} AS code FROM ${target.table} WHERE UPPER(${target.column}) LIKE ?`;
+    // SARGable numeric-tail range scan: '0' (ASCII 48) .. '9' (ASCII 57), upper bound ':' (ASCII 58)
+    const lowerBound = `${periodPrefix}0`;
+    const upperBound = `${periodPrefix}:`;
+    const querySql = `SELECT ${target.column} AS code FROM ${target.table} WHERE ${target.column} >= ? AND ${target.column} < ? ORDER BY ${target.column} DESC LIMIT 1`;
     const [rowsRes, flexCodes] = await Promise.all([
       env.DB.prepare(querySql)
-        .bind(`${periodPrefix}%`)
+        .bind(lowerBound, upperBound)
         .all<{ code: string | null }>(),
       target.alsoScanFlexibleCredits
         ? fetchFlexibleCreditJsonCodes(

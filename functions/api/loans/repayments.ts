@@ -175,6 +175,49 @@ FROM loans l
 JOIN anggota a ON a.id = l.member_id
 LEFT JOIN loan_types lt ON lt.id = l.loan_type_id`;
 
+function buildUpdatedLoanPatchRow(
+  loanRow: RepaymentLoanRow,
+  nextState: LoanEngineState,
+  nowIso: string
+): Record<string, unknown> {
+  const resolvedTypeCode =
+    String(nextState.loan_type_code || loanRow.loan_type_code || loanRow.lt_code || 'REGULER')
+      .trim()
+      .toUpperCase() || 'REGULER';
+  return {
+    ...loanRow,
+    member_name: loanRow.member_nama,
+    member_nama: loanRow.member_nama,
+    member_nrp: loanRow.member_nrp,
+    member_satker: loanRow.member_satker,
+    loan_type_code: resolvedTypeCode,
+    loan_type_name: loanRow.loan_type_name ?? null,
+    status: nextState.status === 'PAID' ? 'paid' : 'active',
+    sisa_pinjaman: nextState.remaining_principal,
+    remaining_principal: nextState.remaining_principal,
+    paid_principal: nextState.paid_principal,
+    paid_terms_count: nextState.paid_terms_count,
+    next_unpaid_period: nextState.next_unpaid_period,
+    closed_at: nextState.closed_at,
+    payment_history_json: JSON.stringify(nextState.payment_history),
+    monthly_summary_json: JSON.stringify(nextState.monthly_summary),
+    yearly_summary_json: JSON.stringify(nextState.yearly_summary),
+    updated_at: nowIso,
+  };
+}
+
+async function fetchActiveLoansSyncVersion(db: D1Database): Promise<number | undefined> {
+  try {
+    const row = await db
+      .prepare("SELECT version FROM sync_versions WHERE table_name = 'active_loans' LIMIT 1")
+      .first<{ version?: number | string | null }>();
+    const parsed = Number(row?.version);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isValidYmd(val: unknown): val is string {
   if (typeof val !== 'string') return false;
   const trimmed = val.trim();
@@ -2056,6 +2099,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     await executeChunkedBatch(env.DB, statements, 40);
 
+    const updatedLoan = buildUpdatedLoanPatchRow(loanRow, workingState, nowIso);
+    const syncVersion = await fetchActiveLoansSyncVersion(env.DB);
+
     return jsonResponse(
       {
         success: true,
@@ -2066,6 +2112,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         remainingPrincipal: workingState.remaining_principal,
         auditMode,
         details,
+        updated_loan: updatedLoan,
+        ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
       },
       200
     );
@@ -2256,6 +2304,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
     await executeChunkedBatch(env.DB, statements, 40);
 
+    const updatedLoan = buildUpdatedLoanPatchRow(loanRow, settled.nextState, nowIso);
+    const syncVersion = await fetchActiveLoansSyncVersion(env.DB);
+
     return jsonResponse(
       {
         success: true,
@@ -2267,6 +2318,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
         isAllPaid: true,
         receiptNumber: settlementRef,
         auditMode,
+        updated_loan: updatedLoan,
+        ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
         repayments: [
           makeVirtualRepaymentResponseItem({
             loanId,
@@ -2467,6 +2520,9 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
 
   await executeChunkedBatch(env.DB, statements, 40);
 
+  const updatedLoan = buildUpdatedLoanPatchRow(loanRow, workingState, nowIso);
+  const syncVersion = await fetchActiveLoansSyncVersion(env.DB);
+
   return jsonResponse(
     {
       success: true,
@@ -2481,6 +2537,8 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       receiptNumber: paymentRef,
       auditMode,
       repayments: createdRepayments,
+      updated_loan: updatedLoan,
+      ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
     },
     200
   );

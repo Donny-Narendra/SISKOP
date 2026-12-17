@@ -225,6 +225,37 @@ async function fetchActiveFlexibleCreditsByMemberIdsChunked(
   return result;
 }
 
+async function fetchSyncVersionSafe(
+  db: D1Database,
+  tableName: string
+): Promise<number | undefined> {
+  try {
+    const row = await db
+      .prepare('SELECT version FROM sync_versions WHERE table_name = ? LIMIT 1')
+      .bind(tableName)
+      .first<{ version?: number | string | null }>();
+    const parsed = Number(row?.version);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchMemberRowSafe(
+  db: D1Database,
+  memberId: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const row = await db
+      .prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
+      .bind(memberId)
+      .first<Record<string, unknown>>();
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function buildUpgradeResignedDebtToResignedStmt(
   db: D1Database,
   memberId: string,
@@ -1162,11 +1193,23 @@ export async function handleFlexibleCreditInstallmentPost(
     asOfDate: getTodayJakartaIso(),
   });
 
+  const [syncVersion, updatedMember, anggotaSyncVersion] = await Promise.all([
+    fetchSyncVersionSafe(env.DB, 'flexible_credits'),
+    membershipStatusUpdated
+      ? fetchMemberRowSafe(env.DB, nextState.member_id)
+      : Promise.resolve(null),
+    membershipStatusUpdated
+      ? fetchSyncVersionSafe(env.DB, 'anggota')
+      : Promise.resolve(undefined),
+  ]);
+
   return jsonResponse(
     {
       success: true,
       credit: serialized,
       flexible_credit: serialized,
+      updated_credit: serialized,
+      ...(syncVersion !== undefined ? { sync_version: syncVersion } : {}),
       installmentNumber,
       installment_number: installmentNumber,
       isCycleClosed,
@@ -1175,6 +1218,8 @@ export async function handleFlexibleCreditInstallmentPost(
       cash_flow_recorded: cashFlowRecorded,
       receiptNumber: installmentRef ?? null,
       ...(membershipStatusUpdated ? { membershipStatusUpdated } : {}),
+      ...(updatedMember ? { updated_member: updatedMember } : {}),
+      ...(anggotaSyncVersion !== undefined ? { anggota_sync_version: anggotaSyncVersion } : {}),
     },
     200
   );
