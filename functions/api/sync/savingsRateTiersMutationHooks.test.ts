@@ -270,7 +270,7 @@ describe('Phase 114 savings_rate_tiers sync_versions mutation hooks (/api/deposi
     expect(db.getSyncBumps()).toHaveLength(1);
   });
 
-  it('POST target=member_lebaran does NOT bump savings_rate_tiers in sync_versions', async () => {
+  it('POST target=member_lebaran atomically bumps savings_rate_tiers in sync_versions (0 new migrations)', async () => {
     const db = makeMockDb();
     const res = await ratesPost(
       makeContext('https://example.com/api/deposits/rates', 'POST', db, {
@@ -284,12 +284,12 @@ describe('Phase 114 savings_rate_tiers sync_versions mutation hooks (/api/deposi
     );
 
     expect(res.status).toBe(201);
-    expect(db.batchCalls).toHaveLength(0);
-    expect(db.getSyncBumps()).toHaveLength(0);
-    expect(db.getAnySyncBumps()).toHaveLength(0);
+    expect(db.batchCalls).toHaveLength(1);
+    expectAtomicTierSyncBump(db.batchCalls[0], 'INSERT INTO member_lebaran_rates');
+    expect(db.getSyncBumps()).toHaveLength(1);
   });
 
-  it('PUT and DELETE target=member_lebaran do NOT bump savings_rate_tiers', async () => {
+  it('PUT and DELETE target=member_lebaran atomically bump savings_rate_tiers in sync_versions', async () => {
     const putDb = makeMockDb();
     const putRes = await ratesPut(
       makeContext('https://example.com/api/deposits/rates', 'PUT', putDb, {
@@ -299,8 +299,9 @@ describe('Phase 114 savings_rate_tiers sync_versions mutation hooks (/api/deposi
       })
     );
     expect(putRes.status).toBe(200);
-    expect(putDb.batchCalls).toHaveLength(0);
-    expect(putDb.getSyncBumps()).toHaveLength(0);
+    expect(putDb.batchCalls).toHaveLength(1);
+    expectAtomicTierSyncBump(putDb.batchCalls[0], 'UPDATE member_lebaran_rates');
+    expect(putDb.getSyncBumps()).toHaveLength(1);
 
     const delDb = makeMockDb();
     const delRes = await ratesDelete(
@@ -311,8 +312,9 @@ describe('Phase 114 savings_rate_tiers sync_versions mutation hooks (/api/deposi
       )
     );
     expect(delRes.status).toBe(200);
-    expect(delDb.batchCalls).toHaveLength(0);
-    expect(delDb.getSyncBumps()).toHaveLength(0);
+    expect(delDb.batchCalls).toHaveLength(1);
+    expectAtomicTierSyncBump(delDb.batchCalls[0], 'DELETE FROM member_lebaran_rates');
+    expect(delDb.getSyncBumps()).toHaveLength(1);
   });
 
   it('POST tier with monthly_rate: 0 returns 400 with zero batch calls and zero sync_versions bumps', async () => {

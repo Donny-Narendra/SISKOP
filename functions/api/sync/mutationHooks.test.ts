@@ -143,6 +143,9 @@ function makeMockDb(options: MockDbOptions = {}) {
         ) {
           return { success: true, meta: { changes: options.memberDepositChanges ?? 1 } };
         }
+        if (s.sql.includes('INSERT INTO loans') || s.sql.includes('DELETE FROM loans')) {
+          return { success: true, meta: { changes: options.memberDepositChanges ?? 1 } };
+        }
         if (
           s.sql.includes('INSERT INTO deposit_types') ||
           s.sql.includes('INSERT INTO loan_types')
@@ -491,7 +494,7 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
       expect(db.getAuditLogWrites()).toHaveLength(0);
     });
 
-    it('full path: bumps deposit_types, loan_types, and anggota once each when newly seeded and member updated', async () => {
+    it('full path: bumps deposit_types, loan_types, anggota, member_deposits, and active_loans once each when newly seeded and updated', async () => {
       const db = makeMockDb({
         membersList: [],
         depositTypesList: [],
@@ -499,6 +502,7 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
         seedDepositChanges: 1,
         seedLoanChanges: 1,
         memberUpsertChanges: 1,
+        memberDepositChanges: 1,
       });
 
       const res = await membersMigratePost(
@@ -519,11 +523,18 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
 
       expect(res.status).toBe(200);
       const bumpedTables = db.getSyncBumps().map((q) => q.bindings[0]);
-      expect(bumpedTables).toEqual(['deposit_types', 'loan_types', 'anggota']);
+      expect(bumpedTables).toEqual([
+        'deposit_types',
+        'loan_types',
+        'anggota',
+        'member_deposits',
+        'active_loans',
+      ]);
       expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getDepositTransactionWrites()).toHaveLength(0);
     });
 
-    it('full path: skips deposit_types, loan_types, and anggota bumps when seed and member upserts yield 0 changes', async () => {
+    it('full path: skips all sync bumps when seed, member, deposit, and loan statements yield 0 changes', async () => {
       const db = makeMockDb({
         membersList: [{ id: 'm-1', nrp: '2001' }],
         depositTypesList: [],
@@ -531,6 +542,7 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
         seedDepositChanges: 0,
         seedLoanChanges: 0,
         memberUpsertChanges: 0,
+        memberDepositChanges: 0,
       });
 
       const res = await membersMigratePost(
@@ -551,6 +563,7 @@ describe('Phase 111.3 backend sync_versions mutation hooks', () => {
       expect(res.status).toBe(200);
       expect(db.getSyncBumps()).toHaveLength(0);
       expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getDepositTransactionWrites()).toHaveLength(0);
     });
   });
 });

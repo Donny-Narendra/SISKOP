@@ -292,7 +292,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     const id = existing?.id || crypto.randomUUID();
 
-    await context.env.DB.prepare(
+    const upsertLebaranStmt = context.env.DB.prepare(
       `INSERT INTO member_lebaran_rates (
          id, member_id, effective_year, effective_month, monthly_rate,
          cycle_label, notes, created_by, created_at, updated_at
@@ -305,20 +305,23 @@ export const onRequestPost: AppPagesFunction = async (context) => {
        WHERE member_lebaran_rates.monthly_rate IS NOT excluded.monthly_rate
          OR member_lebaran_rates.cycle_label IS NOT excluded.cycle_label
          OR member_lebaran_rates.notes IS NOT excluded.notes`
-    )
-      .bind(
-        id,
-        memberId,
-        effectiveYear,
-        effectiveMonth,
-        monthlyRate,
-        cycleLabel,
-        notes,
-        actor.id,
-        nowIso,
-        nowIso
-      )
-      .run();
+    ).bind(
+      id,
+      memberId,
+      effectiveYear,
+      effectiveMonth,
+      monthlyRate,
+      cycleLabel,
+      notes,
+      actor.id,
+      nowIso,
+      nowIso
+    );
+
+    await context.env.DB.batch([
+      upsertLebaranStmt,
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     const saved = await context.env.DB.prepare(
       'SELECT * FROM member_lebaran_rates WHERE member_id = ? AND effective_year = ? AND effective_month = ? LIMIT 1'
@@ -546,14 +549,17 @@ async function handleUpdateRate(
       );
     }
 
-    await context.env.DB.prepare(
+    const updateLebaranStmt = context.env.DB.prepare(
       `UPDATE member_lebaran_rates
        SET effective_year = ?, effective_month = ?, monthly_rate = ?,
            cycle_label = ?, notes = ?, updated_at = ?
        WHERE id = ?`
-    )
-      .bind(nextYear, nextMonth, nextRate, nextCycleLabel, nextNotes, nowIso, id)
-      .run();
+    ).bind(nextYear, nextMonth, nextRate, nextCycleLabel, nextNotes, nowIso, id);
+
+    await context.env.DB.batch([
+      updateLebaranStmt,
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     const updated = await context.env.DB.prepare(
       'SELECT * FROM member_lebaran_rates WHERE id = ? LIMIT 1'
@@ -662,9 +668,10 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
       return jsonResponse({ error: 'Ketentuan tarif Lebaran anggota tidak ditemukan.' }, 404);
     }
 
-    await context.env.DB.prepare('DELETE FROM member_lebaran_rates WHERE id = ?')
-      .bind(id)
-      .run();
+    await context.env.DB.batch([
+      context.env.DB.prepare('DELETE FROM member_lebaran_rates WHERE id = ?').bind(id),
+      bumpSyncVersionStmt(context.env.DB, 'savings_rate_tiers'),
+    ]);
 
     await writeAuditLog(context.env.DB, {
       userId: actor.id,

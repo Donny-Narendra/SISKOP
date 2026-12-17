@@ -346,6 +346,10 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
     const results = await executeChunkedBatch(env.DB, statements, 60);
     const updatedCount = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
 
+    if (updatedCount > 0) {
+      await bumpSyncVersion(env.DB, 'savings_rate_tiers');
+    }
+
     return jsonResponse({ success: true, updatedCount, errors }, 200);
   }
 

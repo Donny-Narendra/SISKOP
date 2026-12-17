@@ -2,20 +2,34 @@ import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
-  getEffectivePeriodDateIso,
   getTodayJakartaIso,
   normalizeSatker,
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import { buildUpdateMemberDepositEngineStmt } from '../../lib/depositEngineD1';
 import {
   buildMarkAllFiscalMonthsDirtyStmt,
   buildMarkFiscalMonthDirtyStmt,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import { toLoanD1Status } from '../../lib/loanEngineD1';
 import { bumpSyncVersion } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
+import {
+  applyDepositIn,
+  createDepositEngineState,
+  inferDepositUsageMode,
+} from '../../../src/shared/engines/depositSummaryEngine';
+import {
+  addMonthsToPeriod,
+  computeLoanInstallmentAmounts,
+  getTermTargetAmount,
+  rebuildLoanSummaries,
+  type LoanEngineState,
+  type LoanPaymentHistoryEntry,
+} from '../../../src/shared/engines/loanScheduleEngine';
 
 interface MigrationRowInput {
   nomor_referensi?: unknown;
@@ -52,6 +66,7 @@ interface MemberDepositRow {
   id: string;
   member_id: string;
   deposit_type_id: string;
+  deposit_type_code?: string | null;
 }
 
 interface ExistingLoanRow {
@@ -157,77 +172,82 @@ function findDepositType(types: DepositTypeRow[], keyword: string): DepositTypeR
   });
 }
 
-function extractYearMonthFromDueDate(dueDate: string): { year: number; month: number } | null {
-  const match = dueDate.trim().match(/^(\d{4})-(\d{1,2})/);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  if (!Number.isInteger(year) || year < 1900 || year > 2100) return null;
-  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
-  return { year, month };
-}
+function buildMigrationLoanEngineState(params: {
+  id: string;
+  memberId: string;
+  loanTypeCode: string;
+  nrp: string;
+  principal: number;
+  tenor: number;
+  sisaPinjaman: number;
+  loanTxYmd: string;
+}): LoanEngineState {
+  const { monthlyInstallment, lastInstallmentAmount } = computeLoanInstallmentAmounts(
+    params.principal,
+    params.tenor
+  );
+  const approvalPeriod = params.loanTxYmd.slice(0, 7);
+  const firstDuePeriod = addMonthsToPeriod(approvalPeriod, 1);
+  const alreadyPaid = Math.max(0, params.principal - params.sisaPinjaman);
 
-interface GeneratedSchedule {
-  period_number: number;
-  due_date: string;
-  target_amount: number;
-  paid_amount: number;
-  status: 'paid' | 'partial' | 'unpaid';
-}
-
-function buildMigrationSchedules(
-  principal: number,
-  tenor: number,
-  remainingBalance: number,
-  startDate: Date
-): GeneratedSchedule[] {
-  if (principal <= 0 || tenor <= 0) return [];
-
-  const safeRemaining = Math.max(0, Math.min(principal, remainingBalance));
-  const monthlyInstallment = Math.round(principal / tenor);
-  let alreadyPaid = Math.max(0, principal - safeRemaining);
-
-  const schedules: GeneratedSchedule[] = [];
-  const baseYear = startDate.getUTCFullYear();
-  const baseMonth = startDate.getUTCMonth();
-  const baseDay = startDate.getUTCDate();
-
-  for (let i = 0; i < tenor; i++) {
-    const targetAmount =
-      i === tenor - 1
-        ? principal - monthlyInstallment * (tenor - 1)
-        : monthlyInstallment;
-
-    const targetMonthOffset = baseMonth + (i + 1);
-    const targetYear = baseYear + Math.floor(targetMonthOffset / 12);
-    const targetMonth = ((targetMonthOffset % 12) + 12) % 12;
-    const maxDayInMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
-    const targetDay = Math.min(baseDay, maxDayInMonth);
-
-    const dueDate = `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
-
-    let paidAmount = 0;
-    let status: 'paid' | 'partial' | 'unpaid' = 'unpaid';
-    if (alreadyPaid >= targetAmount) {
-      paidAmount = targetAmount;
-      status = 'paid';
-      alreadyPaid -= targetAmount;
-    } else if (alreadyPaid > 0) {
-      paidAmount = alreadyPaid;
-      status = 'partial';
-      alreadyPaid = 0;
+  const paymentHistory: LoanPaymentHistoryEntry[] = [];
+  if (alreadyPaid > 0) {
+    let remainingToAllocate = alreadyPaid;
+    let paidTerms = 0;
+    for (let t = 1; t <= params.tenor; t += 1) {
+      const termTarget = getTermTargetAmount(
+        {
+          principal_amount: params.principal,
+          tenor_months: params.tenor,
+          monthly_installment: monthlyInstallment,
+          last_installment_amount: lastInstallmentAmount,
+        },
+        t
+      );
+      if (remainingToAllocate >= termTarget) {
+        paidTerms = t;
+        remainingToAllocate -= termTarget;
+      } else {
+        break;
+      }
     }
-
-    schedules.push({
-      period_number: i + 1,
-      due_date: dueDate,
-      target_amount: targetAmount,
-      paid_amount: paidAmount,
-      status,
+    const toTerm = Math.max(1, Math.min(params.tenor, paidTerms > 0 ? paidTerms : 1));
+    paymentHistory.push({
+      ref: `MIG-${params.nrp}`,
+      date: params.loanTxYmd,
+      period: approvalPeriod,
+      kind: 'REGULAR',
+      from_term: 1,
+      to_term: toTerm,
+      amount: alreadyPaid,
+      method: 'migration',
+      notes: 'Migrasi Angsuran Lampau',
     });
   }
 
-  return schedules;
+  const baseState: LoanEngineState = {
+    id: params.id,
+    member_id: params.memberId,
+    loan_type_code: params.loanTypeCode,
+    principal_amount: params.principal,
+    tenor_months: params.tenor,
+    approval_date: params.loanTxYmd,
+    first_due_period: firstDuePeriod,
+    monthly_installment: monthlyInstallment,
+    last_installment_amount: lastInstallmentAmount,
+    paid_terms_count: 0,
+    paid_principal: 0,
+    remaining_principal: params.principal,
+    next_unpaid_period: firstDuePeriod,
+    status: 'ACTIVE',
+    closed_at: null,
+    closed_reason: null,
+    payment_history: paymentHistory,
+    monthly_summary: {},
+    yearly_summary: {},
+  };
+
+  return rebuildLoanSummaries(baseState, approvalPeriod);
 }
 
 export const onRequestPost: AppPagesFunction = async (context) => {
@@ -394,7 +414,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         : Promise.resolve({ results: [] as DepositTypeRow[] }),
       hasAnySavings
         ? context.env.DB.prepare(
-            'SELECT id, member_id, deposit_type_id FROM member_deposits'
+            'SELECT id, member_id, deposit_type_id, deposit_type_code FROM member_deposits'
           ).all<MemberDepositRow>()
         : Promise.resolve({ results: [] as MemberDepositRow[] }),
       hasAnyLoans
@@ -513,12 +533,32 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     memberIdByNrp.set(m.nrp.trim(), m.id);
   }
 
+  const depositTypeCodeById = new Map<string, string>();
+  for (const dt of depositTypesList) {
+    depositTypeCodeById.set(dt.id, String(dt.code || '').trim().toUpperCase());
+  }
+
+  const loanTypeCodeById = new Map<string, string>();
+  for (const lt of loanTypesRes.results ?? []) {
+    loanTypeCodeById.set(lt.id, String(lt.code || '').trim().toUpperCase());
+  }
+  if (defaultLoanTypeId && !loanTypeCodeById.has(defaultLoanTypeId)) {
+    loanTypeCodeById.set(defaultLoanTypeId, 'REGULER');
+  }
+
   const accountByPair = new Map<string, string>();
-  const accountsByMember = new Map<string, string[]>();
+  const accountsByMember = new Map<string, { id: string; depositTypeId: string; code: string }[]>();
   for (const acc of memberDepositsRes.results ?? []) {
     accountByPair.set(`${acc.member_id}:${acc.deposit_type_id}`, acc.id);
     const list = accountsByMember.get(acc.member_id) ?? [];
-    list.push(acc.id);
+    list.push({
+      id: acc.id,
+      depositTypeId: acc.deposit_type_id,
+      code:
+        String(acc.deposit_type_code || '').trim().toUpperCase() ||
+        depositTypeCodeById.get(acc.deposit_type_id) ||
+        '',
+    });
     accountsByMember.set(acc.member_id, list);
   }
 
@@ -535,6 +575,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const statements: D1PreparedStatement[] = [];
   const memberStmtIndices: number[] = [];
+  const depositStmtIndices: number[] = [];
+  const loanStmtIndices: number[] = [];
   let processedCount = 0;
   let minAffectedDate: string | null = null;
   let hasHistoricalOverwrite = false;
@@ -588,7 +630,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     // -------------------------------------------------------------------------
-    // B. Setup Member Deposits & Clean-Overwrite Transactions (As-Is)
+    // B. Setup Member Deposits via Engine 2 ("1 Baris + JSON", 0 legacy tables)
     // -------------------------------------------------------------------------
     const pokokAmt = Math.max(0, toIntRupiah(row.jumlah_simpanan_pokok, 0));
     const wajibAmt = Math.max(0, toIntRupiah(row.jumlah_simpanan_wajib, 0));
@@ -597,22 +639,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const hasPositiveSavings =
       pokokAmt > 0 || wajibAmt > 0 || belanjaAmt > 0 || lebaranAmt > 0;
 
-    const existingMemberAccIds = [...(accountsByMember.get(memberId) ?? [])];
-    if (hasPositiveSavings && existingMemberAccIds.length > 0) {
+    const existingMemberAccounts = [...(accountsByMember.get(memberId) ?? [])];
+    if (hasPositiveSavings && existingMemberAccounts.length > 0) {
       hasHistoricalOverwrite = true;
-      for (const accId of existingMemberAccIds) {
-        statements.push(
-          context.env.DB.prepare(
-            `DELETE FROM cash_flow
-             WHERE reference_id IN (
-               SELECT id FROM deposit_transactions WHERE member_deposit_id = ?
-             )`
-          ).bind(accId),
-          context.env.DB.prepare(
-            'DELETE FROM deposit_transactions WHERE member_deposit_id = ?'
-          ).bind(accId)
-        );
-      }
     }
 
     const depositTypesNeeded = [
@@ -622,93 +651,95 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       { type: typeLebaran, amount: lebaranAmt, isRoutine: true },
     ];
 
-    const memberRecalcAccountIds = new Set<string>(
-      hasPositiveSavings ? existingMemberAccIds : []
-    );
+    const migrationPeriodKey = txDateYmd.slice(0, 7);
+    const updatedDepositAccountIds = new Set<string>();
 
     for (const item of depositTypesNeeded) {
       if (!item.type?.id) continue;
 
+      const typeCode = String(item.type.code || '').trim().toUpperCase();
+      const usageMode = inferDepositUsageMode(typeCode);
       const pairKey = `${memberId}:${item.type.id}`;
       let accountId = accountByPair.get(pairKey);
+      const isNewAccount = !accountId;
 
       if (!accountId) {
         accountId = crypto.randomUUID();
         accountByPair.set(pairKey, accountId);
         const list = accountsByMember.get(memberId) ?? [];
-        list.push(accountId);
+        list.push({ id: accountId, depositTypeId: item.type.id, code: typeCode });
         accountsByMember.set(memberId, list);
+      }
 
+      if (item.amount > 0) {
+        minAffectedDate = pickEarliestDate(minAffectedDate, txDateYmd);
+      }
+
+      let nextState = createDepositEngineState({
+        id: accountId,
+        member_id: memberId,
+        deposit_type_code: typeCode,
+        usage_mode: usageMode,
+      });
+
+      if (item.amount > 0) {
+        nextState = applyDepositIn(nextState, {
+          amount: item.amount,
+          periodKey: migrationPeriodKey,
+          ref: `MIG-${nrp}-${typeCode}`,
+          marksCompliancePaid: item.isRoutine,
+        });
+      }
+
+      if (isNewAccount) {
+        depositStmtIndices.push(statements.length);
         statements.push(
           context.env.DB.prepare(
             `INSERT OR IGNORE INTO member_deposits (
-               id, member_id, deposit_type_id, balance, is_terminated, created_at, updated_at
-             ) VALUES (?, ?, ?, 0, 0, ?, ?)`
-          ).bind(accountId, memberId, item.type.id, nowIso, nowIso)
+               id, member_id, deposit_type_id, deposit_type_code,
+               balance, total_in_all_time, total_out_all_time, last_paid_period,
+               status, is_terminated, monthly_summary_json, yearly_summary_json,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, ?, ?, ?)`
+          ).bind(
+            accountId,
+            memberId,
+            item.type.id,
+            typeCode,
+            nextState.balance,
+            nextState.total_in_all_time,
+            nextState.total_out_all_time,
+            nextState.last_paid_period,
+            JSON.stringify(nextState.monthly_summary),
+            JSON.stringify(nextState.yearly_summary),
+            nowIso,
+            nowIso
+          )
         );
+        updatedDepositAccountIds.add(accountId);
+      } else if (hasPositiveSavings) {
+        depositStmtIndices.push(statements.length);
+        statements.push(buildUpdateMemberDepositEngineStmt(context.env.DB, nextState, nowIso));
+        updatedDepositAccountIds.add(accountId);
       }
-
-      if (item.amount <= 0) continue;
-
-      minAffectedDate = pickEarliestDate(minAffectedDate, txDateYmd);
-      memberRecalcAccountIds.add(accountId);
-      const description = item.isRoutine
-        ? 'Migrasi Saldo Awal (As-Is)'
-        : 'One-Time Principal Deposit Migration';
-
-      statements.push(
-        context.env.DB.prepare(
-          `INSERT INTO deposit_transactions (
-             id, member_deposit_id, amount, transaction_type,
-             for_month, for_year, period_month, period_year,
-             transaction_date, payment_method, description, created_by, created_at
-           ) VALUES (?, ?, ?, 'deposit', NULL, NULL, NULL, NULL, ?, 'migration', ?, ?, ?)`
-        ).bind(
-          crypto.randomUUID(),
-          accountId,
-          item.amount,
-          txDateYmd,
-          description,
-          actor.id,
-          createdAtIso
-        )
-      );
     }
 
-    for (const accId of memberRecalcAccountIds) {
-      statements.push(
-        context.env.DB.prepare(
-          `UPDATE member_deposits
-           SET balance = MAX(
-             0,
-             COALESCE(
-               (SELECT SUM(
-                  CASE WHEN LOWER(dt.transaction_type) = 'deposit' THEN dt.amount ELSE -dt.amount END
-                )
-                FROM deposit_transactions dt
-                WHERE dt.member_deposit_id = member_deposits.id),
-               0
-             )
-           ),
-           updated_at = ?
-           WHERE id = ?
-             AND COALESCE(balance, 0) != MAX(
-               0,
-               COALESCE(
-                 (SELECT SUM(
-                    CASE WHEN LOWER(dt.transaction_type) = 'deposit' THEN dt.amount ELSE -dt.amount END
-                  )
-                  FROM deposit_transactions dt
-                  WHERE dt.member_deposit_id = member_deposits.id),
-                 0
-               )
-             )`
-        ).bind(nowIso, accId)
-      );
+    if (hasPositiveSavings && existingMemberAccounts.length > 0) {
+      for (const existingAcc of existingMemberAccounts) {
+        if (updatedDepositAccountIds.has(existingAcc.id)) continue;
+        const emptyState = createDepositEngineState({
+          id: existingAcc.id,
+          member_id: memberId,
+          deposit_type_code: existingAcc.code,
+          usage_mode: inferDepositUsageMode(existingAcc.code),
+        });
+        depositStmtIndices.push(statements.length);
+        statements.push(buildUpdateMemberDepositEngineStmt(context.env.DB, emptyState, nowIso));
+      }
     }
 
     // -------------------------------------------------------------------------
-    // C. Setup Migration Loans, Schedules & Repayments (Clean Overwrite)
+    // C. Setup Migration Loans via Engine 1 ("1 Baris + JSON", 0 legacy tables)
     // -------------------------------------------------------------------------
     const jumlahPinjaman = Math.max(0, toIntRupiah(row.jumlah_pinjaman, 0));
     const resolvedLoanTypeId =
@@ -743,13 +774,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       }
       for (const oldLoanId of migLoanIds) {
         statements.push(
-          context.env.DB.prepare(
-            `DELETE FROM cash_flow
-             WHERE reference_id IN (SELECT id FROM loan_repayments WHERE loan_id = ?)
-                OR reference_id = ?`
-          ).bind(oldLoanId, oldLoanId),
-          context.env.DB.prepare('DELETE FROM loan_repayments WHERE loan_id = ?').bind(oldLoanId),
-          context.env.DB.prepare('DELETE FROM loan_schedules WHERE loan_id = ?').bind(oldLoanId),
+          context.env.DB.prepare('DELETE FROM cash_flow WHERE reference_id = ?').bind(oldLoanId)
+        );
+        loanStmtIndices.push(statements.length);
+        statements.push(
           context.env.DB.prepare('DELETE FROM loans WHERE id = ?').bind(oldLoanId)
         );
       }
@@ -766,8 +794,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         0,
         Math.min(jumlahPinjaman, toIntRupiah(row.sisa_pinjaman, 0))
       );
-      const monthlyInstallment = Math.round(jumlahPinjaman / tenor);
-      const loanStatus = sisaPinjaman <= 0 ? 'completed' : 'active';
       const rawTglLabel =
         rawTglPinj !== null && rawTglPinj !== undefined && String(rawTglPinj).trim()
           ? String(rawTglPinj).trim()
@@ -777,36 +803,77 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         : `Migrasi Pinjaman Awal (Sisa: Rp ${sisaPinjaman}) (Nilai asli tgl/siklus Excel: "${rawTglLabel}")`;
 
       const newLoanId = crypto.randomUUID();
+      const resolvedLoanTypeCode = loanTypeCodeById.get(resolvedLoanTypeId) || 'REGULER';
+      const engineState = buildMigrationLoanEngineState({
+        id: newLoanId,
+        memberId,
+        loanTypeCode: resolvedLoanTypeCode,
+        nrp,
+        principal: jumlahPinjaman,
+        tenor,
+        sisaPinjaman,
+        loanTxYmd,
+      });
+      const d1LoanStatus = toLoanD1Status(engineState.status);
+
       loanIdByNumber.set(targetLoanNumber.toUpperCase(), newLoanId);
       loansByMember.set(memberId, [
         ...existingLoans.filter((l) => !migLoanIds.has(l.id)),
         { id: newLoanId, member_id: memberId, loan_number: targetLoanNumber, notes: loanNotes },
       ]);
 
+      loanStmtIndices.push(statements.length);
       statements.push(
         context.env.DB.prepare(
           `INSERT INTO loans (
-             id, loan_number, member_id, loan_type_id,
+             id, loan_number, member_id, loan_type_id, loan_type_code,
              purpose, amount, principal_amount, cost_price, markup_amount,
              tenor, agreed_tenor_months, monthly_target, planned_installment_amount,
-             sisa_pinjaman, status, start_date, transaction_date, disbursed_at,
-             applied_at, notes, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             first_due_period, monthly_installment, last_installment_amount,
+             paid_terms_count, paid_principal, remaining_principal, next_unpaid_period,
+             sisa_pinjaman, status, closed_at, closed_reason,
+             payment_history_json, monthly_summary_json, yearly_summary_json,
+             start_date, transaction_date, disbursed_at, applied_at,
+             notes, created_at, updated_at
+           ) VALUES (
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, 0,
+             ?, ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?
+           )`
         ).bind(
           newLoanId,
           targetLoanNumber,
           memberId,
           resolvedLoanTypeId,
+          resolvedLoanTypeCode,
           loanNotes,
           jumlahPinjaman,
           jumlahPinjaman,
           jumlahPinjaman,
           tenor,
           tenor,
-          monthlyInstallment,
-          monthlyInstallment,
-          sisaPinjaman,
-          loanStatus,
+          engineState.monthly_installment,
+          engineState.monthly_installment,
+          engineState.first_due_period,
+          engineState.monthly_installment,
+          engineState.last_installment_amount,
+          engineState.paid_terms_count,
+          engineState.paid_principal,
+          engineState.remaining_principal,
+          engineState.next_unpaid_period,
+          engineState.remaining_principal,
+          d1LoanStatus,
+          engineState.closed_at,
+          engineState.closed_reason,
+          JSON.stringify(engineState.payment_history),
+          JSON.stringify(engineState.monthly_summary),
+          JSON.stringify(engineState.yearly_summary),
           loanTxYmd,
           loanTxYmd,
           disbursedIso,
@@ -816,67 +883,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           nowIso
         )
       );
-
-      const schedules = buildMigrationSchedules(
-        jumlahPinjaman,
-        tenor,
-        sisaPinjaman,
-        validDisbursedDate
-      );
-
-      for (const sched of schedules) {
-        const schedId = crypto.randomUUID();
-        statements.push(
-          context.env.DB.prepare(
-            `INSERT INTO loan_schedules (
-               id, loan_id, period_number, due_date,
-               target_amount, principal_portion, margin_portion,
-               paid_amount, status, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
-          ).bind(
-            schedId,
-            newLoanId,
-            sched.period_number,
-            sched.due_date,
-            sched.target_amount,
-            sched.target_amount,
-            sched.paid_amount,
-            sched.status,
-            nowIso,
-            nowIso
-          )
-        );
-
-        if (sched.paid_amount > 0) {
-          const ym = extractYearMonthFromDueDate(sched.due_date);
-          const effTxDate = ym
-            ? getEffectivePeriodDateIso(ym.year, ym.month)
-            : sched.due_date.slice(0, 10);
-          minAffectedDate = pickEarliestDate(minAffectedDate, effTxDate);
-
-          statements.push(
-            context.env.DB.prepare(
-              `INSERT INTO loan_repayments (
-                 id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
-                 period_year, period_month, transaction_date, payment_date,
-                 payment_method, notes, created_by, created_at
-               ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'migration', 'Migrasi Angsuran Lampau', ?, ?)`
-            ).bind(
-              crypto.randomUUID(),
-              newLoanId,
-              schedId,
-              sched.paid_amount,
-              sched.paid_amount,
-              ym?.year ?? null,
-              ym?.month ?? null,
-              effTxDate,
-              sched.due_date,
-              actor.id,
-              nowIso
-            )
-          );
-        }
-      }
     }
 
     processedCount += 1;
@@ -892,6 +898,12 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const fullResults = await executeChunkedBatch(context.env.DB, statements, 60);
     if (memberStmtIndices.some((idx) => Number(fullResults[idx]?.meta?.changes ?? 0) > 0)) {
       await bumpSyncVersion(context.env.DB, 'anggota');
+    }
+    if (depositStmtIndices.some((idx) => Number(fullResults[idx]?.meta?.changes ?? 0) > 0)) {
+      await bumpSyncVersion(context.env.DB, 'member_deposits');
+    }
+    if (loanStmtIndices.some((idx) => Number(fullResults[idx]?.meta?.changes ?? 0) > 0)) {
+      await bumpSyncVersion(context.env.DB, 'active_loans');
     }
     await safeRecalculateDashboardMetrics(context.env.DB);
   }

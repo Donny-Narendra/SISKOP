@@ -2,7 +2,7 @@ import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { normalizeSatker, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
-import { bumpSyncVersion } from '../../lib/syncVersion';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 import {
   VALID_MEMBERSHIP_STATUSES,
@@ -81,6 +81,10 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
 
   const setClauses: string[] = [];
   const bindings: unknown[] = [];
+  let hasEffectiveChange = false;
+
+  const normalizeNullStr = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
 
   if (body.nrp !== undefined) {
     const nextNrp = typeof body.nrp === 'string' ? body.nrp.trim() : '';
@@ -96,9 +100,10 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
       if (conflict) {
         return jsonResponse({ error: `NRP '${nextNrp}' sudah digunakan anggota lain.` }, 409);
       }
+      hasEffectiveChange = true;
+      setClauses.push('nrp = ?');
+      bindings.push(nextNrp);
     }
-    setClauses.push('nrp = ?');
-    bindings.push(nextNrp);
   }
 
   if (body.nama !== undefined) {
@@ -106,31 +111,38 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     if (!nextNama) {
       return jsonResponse({ error: 'Nama anggota tidak boleh kosong.' }, 400);
     }
-    setClauses.push('nama = ?');
-    bindings.push(nextNama);
+    if (nextNama !== existing.nama) {
+      hasEffectiveChange = true;
+      setClauses.push('nama = ?');
+      bindings.push(nextNama);
+    }
   }
 
   if (body.nomor_referensi !== undefined) {
-    const val =
-      typeof body.nomor_referensi === 'string' && body.nomor_referensi.trim()
-        ? body.nomor_referensi.trim()
-        : null;
-    setClauses.push('nomor_referensi = ?');
-    bindings.push(val);
+    const val = normalizeNullStr(body.nomor_referensi);
+    if (val !== (existing.nomor_referensi ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('nomor_referensi = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.satker !== undefined) {
-    setClauses.push('satker = ?');
-    bindings.push(normalizeSatker(body.satker));
+    const val = normalizeSatker(body.satker);
+    if (val !== (existing.satker ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('satker = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.tanggal_lahir !== undefined) {
-    const val =
-      typeof body.tanggal_lahir === 'string' && body.tanggal_lahir.trim()
-        ? body.tanggal_lahir.trim()
-        : null;
-    setClauses.push('tanggal_lahir = ?');
-    bindings.push(val);
+    const val = normalizeNullStr(body.tanggal_lahir);
+    if (val !== (existing.tanggal_lahir ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('tanggal_lahir = ?');
+      bindings.push(val);
+    }
   }
 
   let nextMembershipStatus = existing.membership_status;
@@ -142,101 +154,137 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
       return jsonResponse({ error: `Status keanggotaan '${upper}' tidak valid.` }, 400);
     }
     nextMembershipStatus = upper;
-    setClauses.push('membership_status = ?');
-    bindings.push(upper);
+    if (upper !== existing.membership_status) {
+      hasEffectiveChange = true;
+      setClauses.push('membership_status = ?');
+      bindings.push(upper);
+    }
     if (body.status === undefined) {
       nextLegacyStatus = normalizeLegacyStatus(undefined, upper);
-      setClauses.push('status = ?');
-      bindings.push(nextLegacyStatus);
+      if (nextLegacyStatus !== existing.status) {
+        hasEffectiveChange = true;
+        setClauses.push('status = ?');
+        bindings.push(nextLegacyStatus);
+      }
     }
   }
 
   if (body.status !== undefined) {
     nextLegacyStatus = normalizeLegacyStatus(body.status, nextMembershipStatus);
-    setClauses.push('status = ?');
-    bindings.push(nextLegacyStatus);
+    if (nextLegacyStatus !== existing.status) {
+      hasEffectiveChange = true;
+      setClauses.push('status = ?');
+      bindings.push(nextLegacyStatus);
+    }
   }
 
   if (body.tgl_awal_anggota !== undefined) {
-    setClauses.push('tgl_awal_anggota = ?');
-    bindings.push(
-      typeof body.tgl_awal_anggota === 'string' && body.tgl_awal_anggota.trim()
-        ? body.tgl_awal_anggota.trim()
-        : null
-    );
+    const val = normalizeNullStr(body.tgl_awal_anggota);
+    if (val !== (existing.tgl_awal_anggota ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('tgl_awal_anggota = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.tgl_keluar_anggota !== undefined) {
-    setClauses.push('tgl_keluar_anggota = ?');
-    bindings.push(
-      typeof body.tgl_keluar_anggota === 'string' && body.tgl_keluar_anggota.trim()
-        ? body.tgl_keluar_anggota.trim()
-        : null
-    );
+    const val = normalizeNullStr(body.tgl_keluar_anggota);
+    if (val !== (existing.tgl_keluar_anggota ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('tgl_keluar_anggota = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.suspended_at !== undefined) {
-    setClauses.push('suspended_at = ?');
-    bindings.push(
-      typeof body.suspended_at === 'string' && body.suspended_at.trim()
-        ? body.suspended_at.trim()
-        : null
-    );
+    const val = normalizeNullStr(body.suspended_at);
+    if (val !== (existing.suspended_at ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('suspended_at = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.suspension_reason !== undefined) {
-    setClauses.push('suspension_reason = ?');
-    bindings.push(
-      typeof body.suspension_reason === 'string' && body.suspension_reason.trim()
-        ? body.suspension_reason.trim()
-        : null
-    );
+    const val = normalizeNullStr(body.suspension_reason);
+    if (val !== (existing.suspension_reason ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('suspension_reason = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.master_thp !== undefined || body.thp !== undefined) {
-    setClauses.push('master_thp = ?');
-    bindings.push(toIntRupiah(body.master_thp ?? body.thp, existing.master_thp));
+    const val = toIntRupiah(body.master_thp ?? body.thp, existing.master_thp);
+    if (val !== Number(existing.master_thp ?? 0)) {
+      hasEffectiveChange = true;
+      setClauses.push('master_thp = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.take_home_pay !== undefined) {
-    setClauses.push('take_home_pay = ?');
-    bindings.push(toIntRupiah(body.take_home_pay, existing.take_home_pay));
+    const val = toIntRupiah(body.take_home_pay, existing.take_home_pay);
+    if (val !== Number(existing.take_home_pay ?? 0)) {
+      hasEffectiveChange = true;
+      setClauses.push('take_home_pay = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.angsuran_lain_lain !== undefined) {
-    setClauses.push('angsuran_lain_lain = ?');
-    bindings.push(toIntRupiah(body.angsuran_lain_lain, existing.angsuran_lain_lain));
+    const val = toIntRupiah(body.angsuran_lain_lain, existing.angsuran_lain_lain);
+    if (val !== Number(existing.angsuran_lain_lain ?? 0)) {
+      hasEffectiveChange = true;
+      setClauses.push('angsuran_lain_lain = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.bank_account_number !== undefined) {
-    setClauses.push('bank_account_number = ?');
-    bindings.push(
-      typeof body.bank_account_number === 'string' && body.bank_account_number.trim()
-        ? body.bank_account_number.trim()
-        : null
-    );
+    const val = normalizeNullStr(body.bank_account_number);
+    if (val !== (existing.bank_account_number ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('bank_account_number = ?');
+      bindings.push(val);
+    }
   }
 
   if (body.bank_name !== undefined) {
-    setClauses.push('bank_name = ?');
-    bindings.push(
-      typeof body.bank_name === 'string' && body.bank_name.trim() ? body.bank_name.trim() : null
-    );
+    const val = normalizeNullStr(body.bank_name);
+    if (val !== (existing.bank_name ?? null)) {
+      hasEffectiveChange = true;
+      setClauses.push('bank_name = ?');
+      bindings.push(val);
+    }
   }
 
-  if (setClauses.length === 0) {
-    return jsonResponse({ success: true, member: existing }, 200);
+  if (!hasEffectiveChange || setClauses.length === 0) {
+    const syncRow = await context.env.DB.prepare(
+      "SELECT version FROM sync_versions WHERE table_name = 'anggota' LIMIT 1"
+    )
+      .first<{ version: number }>()
+      .catch(() => null);
+    const syncVersion =
+      syncRow && Number.isFinite(Number(syncRow.version)) ? Number(syncRow.version) : undefined;
+    return jsonResponse(
+      { success: true, member: existing, sync_version: syncVersion, unchanged: true },
+      200
+    );
   }
 
   const nowIso = new Date().toISOString();
   setClauses.push('updated_at = ?');
   bindings.push(nowIso, memberId);
 
-  await context.env.DB.prepare(`UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`)
-    .bind(...bindings)
-    .run();
+  const updateStmt = context.env.DB.prepare(
+    `UPDATE anggota SET ${setClauses.join(', ')} WHERE id = ?`
+  ).bind(...bindings);
 
-  await bumpSyncVersion(context.env.DB, 'anggota');
+  await context.env.DB.batch([
+    updateStmt,
+    bumpSyncVersionStmt(context.env.DB, 'anggota'),
+  ]);
 
   const prevIsActive =
     String(existing.status || '').trim().toLowerCase() === 'aktif' &&
@@ -248,11 +296,19 @@ async function handleUpdateMember(context: Parameters<AppPagesFunction>[0]): Pro
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
 
-  const updated = await context.env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
-    .bind(memberId)
-    .first<MemberRow>();
+  const [updated, syncRow] = await Promise.all([
+    context.env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
+      .bind(memberId)
+      .first<MemberRow>(),
+    context.env.DB.prepare("SELECT version FROM sync_versions WHERE table_name = 'anggota' LIMIT 1")
+      .first<{ version: number }>()
+      .catch(() => null),
+  ]);
 
-  return jsonResponse({ success: true, member: updated }, 200);
+  const syncVersion =
+    syncRow && Number.isFinite(Number(syncRow.version)) ? Number(syncRow.version) : undefined;
+
+  return jsonResponse({ success: true, member: updated, sync_version: syncVersion }, 200);
 }
 
 export const onRequestPut: AppPagesFunction = async (context) => {
@@ -279,8 +335,10 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Anggota tidak ditemukan.' }, 404);
   }
 
-  await context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId).run();
-  await bumpSyncVersion(context.env.DB, 'anggota');
+  await context.env.DB.batch([
+    context.env.DB.prepare('DELETE FROM anggota WHERE id = ?').bind(memberId),
+    bumpSyncVersionStmt(context.env.DB, 'anggota'),
+  ]);
   const wasActive =
     String(existing.status || '').trim().toLowerCase() === 'aktif' &&
     String(existing.membership_status || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
@@ -288,5 +346,13 @@ export const onRequestDelete: AppPagesFunction = async (context) => {
     await safeRecalculateDashboardMetrics(context.env.DB);
   }
 
-  return jsonResponse({ success: true }, 200);
+  const syncRow = await context.env.DB.prepare(
+    "SELECT version FROM sync_versions WHERE table_name = 'anggota' LIMIT 1"
+  )
+    .first<{ version: number }>()
+    .catch(() => null);
+  const syncVersion =
+    syncRow && Number.isFinite(Number(syncRow.version)) ? Number(syncRow.version) : undefined;
+
+  return jsonResponse({ success: true, deletedId: memberId, sync_version: syncVersion }, 200);
 };

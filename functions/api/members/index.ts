@@ -4,7 +4,7 @@ import {
   buildMemberCountDeltaUpdate,
   safeRunDashboardStatement,
 } from '../../lib/dashboardMetrics';
-import { bumpSyncVersion } from '../../lib/syncVersion';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface MemberRow {
@@ -89,8 +89,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   if (satkerFilter) {
-    whereClauses.push('UPPER(TRIM(satker)) = UPPER(TRIM(?))');
-    bindings.push(satkerFilter);
+    whereClauses.push('satker = ?');
+    bindings.push(normalizeSatker(satkerFilter) ?? satkerFilter.toUpperCase());
   }
 
   if (searchFilter) {
@@ -231,7 +231,7 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
       ? body.suspension_reason.trim()
       : null;
 
-  await env.DB.prepare(
+  const insertStmt = env.DB.prepare(
     `INSERT INTO anggota (
        id, nomor_referensi, nrp, nama, satker, tanggal_lahir,
        status, membership_status, tgl_awal_anggota, joined_at,
@@ -239,43 +239,65 @@ export const onRequestPost: AppPagesFunction = async ({ request, env, data }) =>
        master_thp, take_home_pay, angsuran_lain_lain,
        bank_account_number, bank_name, created_at, updated_at
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      id,
-      nomorReferensi,
-      nrp,
-      nama,
-      satker,
-      tanggalLahir,
-      status,
-      membershipStatus,
-      tglAwalAnggota,
-      createdAt,
-      suspendedAt,
-      suspensionReason,
-      masterThp,
-      takeHomePay,
-      angsuranLainLain,
-      bankAccountNumber,
-      bankName,
-      createdAt,
-      nowIso
-    )
-    .run();
+  ).bind(
+    id,
+    nomorReferensi,
+    nrp,
+    nama,
+    satker,
+    tanggalLahir,
+    status,
+    membershipStatus,
+    tglAwalAnggota,
+    createdAt,
+    suspendedAt,
+    suspensionReason,
+    masterThp,
+    takeHomePay,
+    angsuranLainLain,
+    bankAccountNumber,
+    bankName,
+    createdAt,
+    nowIso
+  );
 
-  await bumpSyncVersion(env.DB, 'anggota');
   const isNewMemberActive =
     String(status || '').trim().toLowerCase() === 'aktif' &&
     String(membershipStatus || 'ACTIVE').trim().toUpperCase() === 'ACTIVE';
+
+  const batchStmts: D1PreparedStatement[] = [
+    insertStmt,
+    bumpSyncVersionStmt(env.DB, 'anggota'),
+  ];
   if (isNewMemberActive) {
-    await safeRunDashboardStatement(
-      buildMemberCountDeltaUpdate(env.DB, { wajibUnpaidDelta: 1, nowIso })
-    );
+    batchStmts.push(buildMemberCountDeltaUpdate(env.DB, { wajibUnpaidDelta: 1, nowIso }));
   }
 
-  const created = await env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
-    .bind(id)
-    .first<MemberRow>();
+  try {
+    await env.DB.batch(batchStmts);
+  } catch (batchErr) {
+    // Fallback jika tabel dashboard_metrics belum tersedia pada environment/mock tertentu
+    if (isNewMemberActive && batchStmts.length > 2) {
+      await env.DB.batch([insertStmt, bumpSyncVersionStmt(env.DB, 'anggota')]);
+      await safeRunDashboardStatement(
+        buildMemberCountDeltaUpdate(env.DB, { wajibUnpaidDelta: 1, nowIso })
+      );
+    } else {
+      throw batchErr;
+    }
+  }
 
-  return jsonResponse({ success: true, member: created }, 201);
+  const [created, syncRow] = await Promise.all([
+    env.DB.prepare('SELECT * FROM anggota WHERE id = ? LIMIT 1')
+      .bind(id)
+      .first<MemberRow>(),
+    env.DB.prepare("SELECT version FROM sync_versions WHERE table_name = 'anggota' LIMIT 1")
+      .first<{ version: number }>()
+      .catch(() => null),
+  ]);
+
+  const syncVersion =
+    syncRow && Number.isFinite(Number(syncRow.version)) ? Number(syncRow.version) : undefined;
+
+  return jsonResponse({ success: true, member: created, sync_version: syncVersion }, 201);
 };
