@@ -2289,12 +2289,14 @@ Spesifikasi lengkap & aturan bisnis terkunci dicatat pada `.gsd/THREE_ENGINE_ROA
 ---
 
 ### Phase 124: Refactor `/admin/audit-orphan` Menjadi Alat Diagnostik On-Demand "Cek Konsistensi 3 Mesin (Pra-RAT)" (0 Legacy Scans, 0 Auto-Scan, SARGable per Tahun Fiskal)
-**Status:** 📋 Planned
+**Status:** ✅ Complete
 **Depends on:** Phase 123
 **Objective:** Meringkas dan memodernisasi modul `/admin/audit-orphan` (`functions/api/audit-orphan/*`, `src/services/orphanAuditService.ts`, `src/pages/admin/AuditDataOrphan.tsx`, serta shortcut di `/admin/laporan-keuangan`, `/admin/tutup-buku`, dan navigasi admin) agar 100% selaras dengan Arsitektur 3 Mesin "1 Baris + JSON": menghapus total 6 tabel legacy & `audit_logs`, memfokuskan `GET /api/audit-orphan/scan?year=YYYY` (read-only, `requireAdmin`, `Cache-Control: no-store`, SARGable `transaction_date >= ? AND transaction_date <= ?`) pada 4 kategori pemeriksaan (`engine1_loans`, `engine2_deposits`, `engine3_flexible_credits`, `cash_flow_integrity`), menerapkan 100% on-demand UI (0 auto-scan saat mount) dengan pewarnaan 3 lapisan Opsi B, 0 native `alert()`/`confirm()`, 0 migrasi D1 baru, dan 0 penulisan ke `audit_logs`.
 **Plans:**
-- [ ] Plan 124.1: (Wave 1) Refactor Backend `functions/api/audit-orphan/*` ke Scanner Konsistensi 3 Mesin SARGable (0 Legacy Scans, 0 `audit_logs`) + `EXPLAIN QUERY PLAN` & Backend Vitest Suite
-- [ ] Plan 124.2: (Wave 2) Upgrade `orphanAuditService.ts`, On-Demand UI `AuditDataOrphan.tsx` ("Cek Konsistensi 3 Mesin (Pra-RAT)"), Pewarnaan Opsi B, Shortcut di `laporan-keuangan` & `TutupBuku`, Frontend Tests, & 5-Gate Verification
+- [x] Plan 124.1: (Wave 1) Refactor Backend `functions/api/audit-orphan/*` ke Scanner Konsistensi 3 Mesin SARGable (0 Legacy Scans, 0 `audit_logs`) + `EXPLAIN QUERY PLAN` & Backend Vitest Suite
+- [x] Plan 124.2: (Wave 2) Upgrade `orphanAuditService.ts`, On-Demand UI `AuditDataOrphan.tsx` ("Cek Konsistensi 3 Mesin (Pra-RAT)"), Pewarnaan Opsi B, Shortcut di `laporan-keuangan` & `TutupBuku`, Frontend Tests, & 5-Gate Verification
+**Verification:**
+- `10/10` must-haves PASS (`.gsd/phases/124/VERIFICATION.md`): `npx tsc --noEmit`, `npx tsc -p functions/tsconfig.json --noEmit`, `npx vitest run`, `npm run build`, dan `.\scripts\validate-all.ps1` lulus 100%, 0 migrasi D1 baru, 0 referensi tabel legacy/`audit_logs`, 0 auto-scan saat mount.
 
 
 
