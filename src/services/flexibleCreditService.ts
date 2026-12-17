@@ -1,4 +1,5 @@
 import { apiFetch, ApiError } from '../lib/apiClient';
+import { markDataOrigin } from '../utils/dataOrigin';
 import {
   isFlexibleCreditOverdue,
   isValidFlexibleCreditType,
@@ -113,6 +114,8 @@ export interface PayFlexibleCreditInstallmentResult {
   isCycleClosed: boolean;
   cashFlowRecorded: boolean;
   syncVersion?: number;
+  updatedMember?: Record<string, unknown> | null;
+  anggotaSyncVersion?: number;
 }
 
 export interface CancelFlexibleCreditInstallmentPayload {
@@ -675,9 +678,8 @@ export async function payFlexibleCreditInstallment(
     }
   );
 
-  await invalidateMasterCache('flexible_credits');
-
   const rawCredit =
+    asPlainObject(res?.updated_credit) ??
     asPlainObject(res?.credit) ??
     asPlainObject(res?.flexible_credit) ??
     asPlainObject(res?.data) ??
@@ -691,16 +693,64 @@ export async function payFlexibleCreditInstallment(
     res?.isCycleClosed ?? res?.is_cycle_closed ?? credit.status === 'PAID'
   );
   const syncVersionRaw = res?.syncVersion ?? res?.sync_version;
+  const syncVersion =
+    typeof syncVersionRaw === 'number' && Number.isFinite(syncVersionRaw)
+      ? syncVersionRaw
+      : undefined;
+  const updatedMember = asPlainObject(res?.updated_member) ?? null;
+  const anggotaSyncVersionRaw = res?.anggota_sync_version ?? res?.anggotaSyncVersion;
+  const anggotaSyncVersion =
+    typeof anggotaSyncVersionRaw === 'number' && Number.isFinite(anggotaSyncVersionRaw)
+      ? anggotaSyncVersionRaw
+      : undefined;
+
+  let patchedFlexCache = false;
+  if (credit.id) {
+    const liveCredit = markDataOrigin({ ...credit }, 'D1_LIVE');
+    const patched = await patchCachedMasterData<FlexibleCreditRecord[]>(
+      'flexible_credits',
+      (currentData) => {
+        const list = Array.isArray(currentData) ? currentData : [];
+        if (liveCredit.status === 'PAID') {
+          return list.filter((item) => item && item.id !== liveCredit.id);
+        }
+        let replaced = false;
+        const next = list.map((item) => {
+          if (item && item.id === liveCredit.id) {
+            replaced = true;
+            return liveCredit;
+          }
+          return item;
+        });
+        if (!replaced) {
+          next.push(liveCredit);
+        }
+        return next;
+      },
+      syncVersion
+    );
+    if (patched) {
+      patchedFlexCache = true;
+      for (const item of patched.data) {
+        if (item && item.id === liveCredit.id) {
+          markDataOrigin(item, 'D1_LIVE');
+        }
+      }
+    }
+  }
+
+  if (!patchedFlexCache) {
+    await invalidateMasterCache('flexible_credits');
+  }
 
   return {
     credit,
     installmentNumber,
     isCycleClosed,
     cashFlowRecorded: Boolean(res?.cashFlowRecorded ?? res?.cash_flow_recorded ?? false),
-    syncVersion:
-      typeof syncVersionRaw === 'number' && Number.isFinite(syncVersionRaw)
-        ? syncVersionRaw
-        : undefined,
+    syncVersion,
+    updatedMember,
+    anggotaSyncVersion,
   };
 }
 

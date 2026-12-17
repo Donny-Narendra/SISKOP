@@ -1053,10 +1053,16 @@ export async function getActivePokokTariff(): Promise<number> {
       return Number(activeTier.monthly_rate);
     }
 
-    const resp = await apiFetch<{ types?: DepositTypeRateRef[] }>('/api/deposits/types', {
-      method: 'GET',
+    const syncRes = await loadSyncedMasterData<DepositTypeRateRef[]>({
+      tableName: 'deposit_types',
+      fetcher: async () => {
+        const resp = await apiFetch<{ types?: DepositTypeRateRef[] }>('/api/deposits/types', {
+          method: 'GET',
+        });
+        return Array.isArray(resp?.types) ? resp.types : [];
+      },
     });
-    const dTypes = Array.isArray(resp?.types) ? resp.types : [];
+    const dTypes = Array.isArray(syncRes?.data) ? syncRes.data : [];
     if (dTypes.length > 0) {
       const match = dTypes.find((dt: any) => {
         const c = (dt.code || '').toUpperCase();

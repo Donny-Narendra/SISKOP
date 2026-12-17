@@ -6,7 +6,11 @@ import { apiFetch } from '../lib/apiClient';
 import type { ParsedMonthlyDeposit } from '../utils/savingsMatrixImporter';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
-import { getServerSyncVersions, invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  getServerSyncVersions,
+  invalidateMasterCache,
+  registerMasterSyncCacheClearer,
+} from '../utils/masterSyncCache';
 import { getDataOrigin, markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
 import {
   getDepositTypes,
@@ -603,13 +607,16 @@ export function clearComplianceCutoffCache(): void {
   cachedCutoffFetchedAt = 0;
 }
 
+registerMasterSyncCacheClearer(clearComplianceCutoffCache);
+
 export async function resolveCutoffDateInfo(
   transactions?: any[] | null,
   options?: { useCache?: boolean }
 ): Promise<CutoffDateInfo | null> {
+  const useCache = options?.useCache !== false;
   let rawCutoffDateStr: string | null = null;
   if (
-    options?.useCache &&
+    useCache &&
     cachedCutoffDateStr &&
     Date.now() - cachedCutoffFetchedAt < CUTOFF_SETTING_CACHE_TTL_MS
   ) {

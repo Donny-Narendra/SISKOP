@@ -1,5 +1,10 @@
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import {
+  invalidateMasterCache,
+  loadSyncedMasterData,
+  patchCachedMasterData,
+} from '../utils/masterSyncCache';
+import { markDataOrigin } from '../utils/dataOrigin';
 import { parseDepositSummaryJson } from '../shared/engines/depositSummaryEngine';
 import {
   formatVirtualLoanScheduleId,
@@ -9,7 +14,10 @@ import {
   parseVirtualLoanScheduleId,
 } from '../shared/engines/loanScheduleEngine';
 import { matchDepositType, parseCutoffDateInfo, resolveCutoffDateInfo } from './complianceService';
-import { ensureMandatoryDepositsAndEnroll } from './depositManagementService';
+import {
+  ensureMandatoryDepositsAndEnroll,
+  patchMemberDepositsCacheInPlace,
+} from './depositManagementService';
 import { getInitialLoansCutOffDate, parseLoanCutoffDateInfo } from './loanMatrixService';
 import {
   getRealtimeMemberLoans,
@@ -423,7 +431,7 @@ export async function resolveSetoranSavingsCutoffDate(
   memberTxs: any[],
   selectedYear: number
 ): Promise<string> {
-  const cutoffInfo = await resolveCutoffDateInfo(memberTxs).catch(() => null);
+  const cutoffInfo = await resolveCutoffDateInfo(memberTxs, { useCache: true }).catch(() => null);
   if (cutoffInfo?.dateStr) {
     return cutoffInfo.dateStr;
   }
@@ -603,15 +611,26 @@ export async function calculateMemberCumulativeBills(
     console.warn('ensureMandatoryDepositsAndEnroll warning:', err);
   }
 
-  // 2. Fetch realtime member deposits (?realtime=1), rate tiers, active loans, and realtime flexible credits in parallel from D1
-  const [depositsRes, rateTiers, activePokokRate, memberLebaranRates, loansRes, flexibleCredits] = await Promise.all([
+  // 2. Fetch realtime member deposits (?view=accounts&realtime=1), synced deposit types, rate tiers, active loans, and realtime flexible credits in parallel
+  const [depositsRes, syncedDepositTypes, rateTiers, activePokokRate, memberLebaranRates, loansRes, flexibleCredits] = await Promise.all([
     apiFetch<{ accounts?: any[]; transactions?: any[]; types?: any[] }>(
-      `/api/deposits?view=all&member_id=${encodeURIComponent(memberRecord.id)}&realtime=1`,
+      `/api/deposits?view=accounts&member_id=${encodeURIComponent(memberRecord.id)}&realtime=1`,
       { method: 'GET' }
     ),
+    loadSyncedMasterData<any[]>({
+      tableName: 'deposit_types',
+      fetcher: async () => {
+        const res = await apiFetch<{ types?: any[] }>('/api/deposits/types', {
+          method: 'GET',
+        });
+        return Array.isArray(res?.types) ? res.types : [];
+      },
+    })
+      .then((res) => (Array.isArray(res?.data) ? res.data : []))
+      .catch(() => [] as any[]),
     getRateTiers(undefined, false),
     getActivePokokTariff().catch(() => 0),
-    getMemberLebaranRates(memberRecord.id, true).catch(() => [] as MemberLebaranRate[]),
+    getMemberLebaranRates(memberRecord.id, false).catch(() => [] as MemberLebaranRate[]),
     apiFetch<{ loans?: any[] }>(
       `/api/loans?member_id=${encodeURIComponent(memberRecord.id)}&status=ACTIVE`,
       { method: 'GET' }
@@ -628,7 +647,9 @@ export async function calculateMemberCumulativeBills(
     }),
   ]);
 
-  const depositTypes = (depositsRes?.types || []).filter(
+  const rawDepositTypes =
+    syncedDepositTypes.length > 0 ? syncedDepositTypes : depositsRes?.types || [];
+  const depositTypes = rawDepositTypes.filter(
     (dt: any) => dt.is_active !== false && Number(dt.is_active ?? 1) !== 0
   );
   const memberDeposits = depositsRes?.accounts || [];
@@ -1100,8 +1121,8 @@ export async function processMemberPayment(
       ? getEffectivePeriodDateIso(selectedYear, selectedMonth, todayIsoDate)
       : todayIsoDate;
   const receiptNo = await generateNextCompactRegister({
-    table: 'deposit_transactions',
-    column: 'reference_no',
+    table: 'cash_flow',
+    column: 'reference_id',
     prefix: 'KS',
     date: now,
   });
@@ -1381,26 +1402,87 @@ export async function processMemberPayment(
 
   // 2. Persist savings atomically via POST /api/deposits/transactions (also updates Engine 2 JSON & cash_flow)
   if (depositBatchItems.length > 0) {
-    await apiFetch('/api/deposits/transactions', {
+    const depRes = await apiFetch<{
+      updated_deposits?: any[];
+      sync_version?: number;
+    }>('/api/deposits/transactions', {
       method: 'POST',
       body: JSON.stringify({ items: depositBatchItems }),
     });
-    await invalidateMasterCache('member_deposits');
+    await patchMemberDepositsCacheInPlace(depRes?.updated_deposits, depRes?.sync_version);
   }
 
   // 3. Persist loan repayments atomically via POST /api/loans/repayments (Engine 1 JSON + cash_flow)
+  const updatedLoansById = new Map<string, any>();
+  let latestLoanSyncVersion: number | undefined;
   for (const repaymentPayload of loanPaymentPayloads) {
-    await apiFetch('/api/loans/repayments', {
+    const repayRes = await apiFetch<{
+      updated_loan?: Record<string, unknown>;
+      sync_version?: number;
+    }>('/api/loans/repayments', {
       method: 'POST',
       body: JSON.stringify(repaymentPayload),
     });
+    if (repayRes?.updated_loan && typeof repayRes.updated_loan.id === 'string') {
+      updatedLoansById.set(
+        repayRes.updated_loan.id,
+        normalizeEngine1LoanRow(repayRes.updated_loan)
+      );
+    }
+    if (typeof repayRes?.sync_version === 'number' && Number.isFinite(repayRes.sync_version)) {
+      latestLoanSyncVersion = repayRes.sync_version;
+    }
   }
   if (loanPaymentPayloads.length > 0) {
-    await invalidateMasterCache('active_loans');
+    if (updatedLoansById.size > 0) {
+      const patchedLoans = await patchCachedMasterData<any[]>(
+        'active_loans',
+        (currentData) => {
+          const list = Array.isArray(currentData) ? currentData : [];
+          const seen = new Set<string>();
+          const next: any[] = [];
+          for (const item of list) {
+            const replacement = item?.id ? updatedLoansById.get(item.id) : undefined;
+            if (replacement) {
+              seen.add(item.id);
+              const statusLower = String(replacement.status || '').trim().toLowerCase();
+              if (statusLower !== 'paid' && statusLower !== 'paid_off' && statusLower !== 'completed') {
+                next.push(markDataOrigin({ ...replacement }, 'D1_LIVE'));
+              }
+            } else {
+              next.push(item);
+            }
+          }
+          for (const [id, replacement] of updatedLoansById.entries()) {
+            if (!seen.has(id)) {
+              const statusLower = String(replacement.status || '').trim().toLowerCase();
+              if (statusLower !== 'paid' && statusLower !== 'paid_off' && statusLower !== 'completed') {
+                next.push(markDataOrigin({ ...replacement }, 'D1_LIVE'));
+              }
+            }
+          }
+          return next;
+        },
+        latestLoanSyncVersion
+      );
+      if (patchedLoans) {
+        for (const item of patchedLoans.data) {
+          if (item?.id && updatedLoansById.has(item.id)) {
+            markDataOrigin(item, 'D1_LIVE');
+          }
+        }
+      } else {
+        await invalidateMasterCache('active_loans');
+      }
+    } else {
+      await invalidateMasterCache('active_loans');
+    }
   }
 
   // 3b. Persist flexible credit installments via Mesin 3 (Angsuran ke-n + cash_flow + sync_versions)
   let hasSisaKliringPayoff = false;
+  let updatedMemberFromPayoff: Record<string, unknown> | null = null;
+  let anggotaSyncVersionFromPayoff: number | undefined;
   for (const fcPayment of flexibleCreditPaymentQueue) {
     const payRes = await payFlexibleCreditInstallment(fcPayment.flexibleCreditId, {
       amount: fcPayment.payAmount,
@@ -1431,6 +1513,12 @@ export async function processMemberPayment(
       (payRes.credit?.status === 'PAID' || remainingAfter <= 0)
     ) {
       hasSisaKliringPayoff = true;
+      if (payRes.updatedMember && typeof payRes.updatedMember.id === 'string') {
+        updatedMemberFromPayoff = payRes.updatedMember;
+      }
+      if (typeof payRes.anggotaSyncVersion === 'number') {
+        anggotaSyncVersionFromPayoff = payRes.anggotaSyncVersion;
+      }
     }
 
     receiptLines.push({
@@ -1449,10 +1537,29 @@ export async function processMemberPayment(
   }
 
   if (hasSisaKliringPayoff) {
-    await Promise.all([
-      invalidateMasterCache('flexible_credits'),
-      invalidateMasterCache('anggota'),
-    ]);
+    if (updatedMemberFromPayoff && typeof updatedMemberFromPayoff.id === 'string') {
+      const targetMemberId = updatedMemberFromPayoff.id;
+      const liveMember = markDataOrigin({ ...updatedMemberFromPayoff }, 'D1_LIVE');
+      const patchedMember = await patchCachedMasterData<any[]>(
+        'anggota',
+        (currentData) => {
+          const list = Array.isArray(currentData) ? currentData : [];
+          return list.map((m) => (m?.id === targetMemberId ? liveMember : m));
+        },
+        anggotaSyncVersionFromPayoff
+      );
+      if (patchedMember) {
+        for (const m of patchedMember.data) {
+          if (m?.id === targetMemberId) {
+            markDataOrigin(m, 'D1_LIVE');
+          }
+        }
+      } else {
+        await invalidateMasterCache('anggota');
+      }
+    } else {
+      await invalidateMasterCache('anggota');
+    }
   }
 
   // 4. Load official koperasi profile for receipt header
