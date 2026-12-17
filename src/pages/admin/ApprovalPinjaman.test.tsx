@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ApprovalPinjaman, { buildApprovalConfirmMessage } from './ApprovalPinjaman';
+import approvalSource from './ApprovalPinjaman.tsx?raw';
 import { loanService, getRealtimeMemberLoans } from '../../services/loanService';
+import { markDataOrigin } from '../../utils/dataOrigin';
 import { apiFetch } from '../../lib/apiClient';
 import * as exportUtils from '../../lib/exportUtils';
 
@@ -820,6 +822,90 @@ describe('ApprovalPinjaman Page Component', () => {
       expect(emptyRealtimeHtml).toContain('Anggota tidak memiliki pinjaman aktif lain saat ini.');
       expect(emptyRealtimeHtml).not.toContain('data-testid="approval-topup-compensation-panel"');
       expect(htmlWithRealtime).not.toContain('Gagal Debet');
+    });
+  });
+
+  describe('Wave 2 & Wave 3: Zero Double-Fetch, Zero Mount APPROVED Fetch, & Option B 3-Layer Coloring', () => {
+    it('renders Option B 3-layer data-origin attributes on headers, rows (D1_LIVE vs INDEXEDDB_CACHE), count badges, and modal computed values', () => {
+      const liveLoan = markDataOrigin(
+        {
+          id: 'loan-live-1',
+          loan_number: 'LN-LIVE-001',
+          member_id: 'm-1',
+          amount: 5000000,
+          principal_amount: 5000000,
+          tenor: 10,
+          status: 'pending',
+          transaction_date: '2026-12-01',
+          refinanced_loan_id: 'loan-old-1',
+          topup_settlement_amount: 1000000,
+          topup_old_loan_numbers: ['LN-OLD-001'],
+          loan_types: { id: 'lt-1', code: 'REGULER', name: 'Reguler' },
+          anggota: { id: 'm-1', nrp: '10001', nama: 'Anggota Live' },
+        },
+        'D1_LIVE',
+        { deep: true }
+      );
+      const cachedLoan = markDataOrigin(
+        {
+          id: 'loan-cache-2',
+          loan_number: 'LN-CACHE-002',
+          member_id: 'm-2',
+          amount: 3000000,
+          principal_amount: 3000000,
+          tenor: 6,
+          status: 'pending',
+          transaction_date: '2026-12-02',
+          loan_types: { id: 'lt-1', code: 'REGULER', name: 'Reguler' },
+          anggota: { id: 'm-2', nrp: '10002', nama: 'Anggota Cache' },
+        },
+        'INDEXEDDB_CACHE',
+        { deep: true }
+      );
+
+      const html = renderToStaticMarkup(
+        <ApprovalPinjaman
+          initialTab="PENDING"
+          initialCounts={{ pending: 2, approved: 15 }}
+          initialPinjamanList={[liveLoan, cachedLoan]}
+          initialReviewLoan={liveLoan}
+          initialReviewRealtimeLoans={[]}
+        />
+      );
+
+      // Static black headers & thead th
+      expect(html).toContain('<h1 data-origin-static="true"');
+      expect(html).toContain('<th data-origin-static="true"');
+      expect(html).toContain('data-testid="btn-sync-approval"');
+
+      // Per-row data origin (Green D1_LIVE vs Black INDEXEDDB_CACHE)
+      expect(html).toContain('<tr data-origin="D1_LIVE"');
+      expect(html).toContain('<tr data-origin="INDEXEDDB_CACHE"');
+
+      // Computed purple badges & modal values
+      expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="badge-count-pending"/);
+      expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="badge-count-approved"/);
+      expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="modal-gross-disbursement"/);
+      expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="modal-effective-settlement"/);
+      expect(html).toMatch(/data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="modal-net-disbursement"/);
+
+      // No global hardcoded D1_LIVE wrapper
+      expect(html).not.toContain('<div data-origin="D1_LIVE">');
+    });
+
+    it('enforces zero tab double-fetch, zero mount APPROVED full fetch, in-place decision updates, and zero window.alert/confirm in ApprovalPinjaman.tsx', () => {
+      const source = approvalSource;
+
+      expect(source).not.toContain('<DataOriginScope origin="D1_LIVE">');
+      expect(source).not.toContain("loadData('PENDING')");
+      expect(source).not.toContain("loadData('APPROVED')");
+      expect(source).not.toContain("loadData('ALL')");
+      expect(source).not.toContain("getLoanApplications('APPROVED')");
+      expect(source).not.toContain('refreshCountsAfterDecision');
+      expect(source).toContain('getApprovalCounts');
+      expect(source).toContain('applyDecisionInPlace');
+      expect(source).not.toMatch(/window\.(alert|confirm)\s*\(/);
+      expect(source).not.toMatch(/gagal\s*debet/i);
     });
   });
 });

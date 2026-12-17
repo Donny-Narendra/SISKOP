@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import {
   loanService,
   getRealtimeMemberLoans,
@@ -11,7 +11,7 @@ import {
   LoanType,
   isGoodsMarkupLoan,
 } from '../../services/loanService';
-import { Loader2, CheckCircle, XCircle, Download, FileText, Eye, Search, ChevronLeft, ChevronRight, RotateCcw, AlertTriangle, X, BookOpen } from 'lucide-react';
+import { Loader2, CheckCircle, XCircle, Download, FileText, Eye, Search, ChevronLeft, ChevronRight, RotateCcw, AlertTriangle, X, BookOpen, RefreshCw } from 'lucide-react';
 import StatusBadge, { StatusType } from '../../components/ui/StatusBadge';
 import { exportToExcel, exportToPDF } from '../../lib/exportUtils';
 import { useFeedback } from '../../context/FeedbackContext';
@@ -228,11 +228,19 @@ function ApprovalPinjamanContent({
 
   useEffect(() => {
     if (initialCounts === undefined && initialPinjamanList === undefined) {
-      loanService.getLoanApplications('APPROVED')
-        .then(res => {
-          if (res) setCounts(prev => ({ ...prev, approved: res.length }));
-        })
-        .catch(() => {});
+      if (typeof loanService.getApprovalCounts === 'function') {
+        loanService
+          .getApprovalCounts()
+          .then((res) => {
+            if (res) {
+              setCounts((prev) => ({
+                pending: typeof res.pending === 'number' ? res.pending : prev.pending,
+                approved: typeof res.approved === 'number' ? res.approved : prev.approved,
+              }));
+            }
+          })
+          .catch(() => {});
+      }
     }
     if (initialPinjamanList === undefined && typeof loanService.getActiveLoanTypes === 'function') {
       loanService.getActiveLoanTypes()
@@ -247,11 +255,14 @@ function ApprovalPinjamanContent({
     setCurrentPage(1);
   }, [activeTab, searchQuery, selectedLoanTypeFilter, startDateFilter, endDateFilter, pageSize]);
 
-  async function loadData(tab: LoanApplicationStatusTab = activeTab) {
+  async function loadData(
+    tab: LoanApplicationStatusTab = activeTab,
+    options?: { forceRefresh?: boolean }
+  ) {
     try {
       setLoading(true);
       setError(null);
-      const data = await loanService.getLoanApplications(tab);
+      const data = await loanService.getLoanApplications(tab, options);
       setPinjamanList(data || []);
       setError(null);
 
@@ -267,27 +278,44 @@ function ApprovalPinjamanContent({
     }
   }
 
-  const refreshCountsAfterDecision = async () => {
-    const refreshPromises: Promise<any>[] = [loadData(activeTab)];
-    if (activeTab !== 'PENDING') {
-      refreshPromises.push(
-        loanService.getLoanApplications('PENDING')
-          .then(res => {
-            if (res) setCounts(prev => ({ ...prev, pending: res.length }));
-          })
-          .catch(() => {})
-      );
-    }
-    if (activeTab !== 'APPROVED') {
-      refreshPromises.push(
-        loanService.getLoanApplications('APPROVED')
-          .then(res => {
-            if (res) setCounts(prev => ({ ...prev, approved: res.length }));
-          })
-          .catch(() => {})
-      );
-    }
-    await Promise.all(refreshPromises);
+  const handleManualSync = async () => {
+    await Promise.all([
+      loadData(activeTab, { forceRefresh: true }),
+      typeof loanService.getApprovalCounts === 'function'
+        ? loanService
+            .getApprovalCounts({ forceRefresh: true })
+            .then((res) => {
+              if (res) {
+                setCounts({
+                  pending: res.pending,
+                  approved: res.approved,
+                });
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+    ]);
+  };
+
+  const applyDecisionInPlace = (loanId: string, action: 'approved' | 'rejected') => {
+    setPinjamanList((prev) => {
+      if (activeTab === 'PENDING') {
+        return prev.filter((item) => String(item.id) !== String(loanId));
+      }
+      if (activeTab === 'ALL') {
+        return prev.map((item) =>
+          String(item.id) === String(loanId)
+            ? { ...item, status: action === 'approved' ? 'active' : 'rejected' }
+            : item
+        );
+      }
+      return prev;
+    });
+
+    setCounts((prev) => ({
+      pending: Math.max(0, prev.pending - 1),
+      approved: action === 'approved' ? prev.approved + 1 : prev.approved,
+    }));
   };
 
   const openApprovalReviewModal = async (targetLoan: any) => {
@@ -332,7 +360,7 @@ function ApprovalPinjamanContent({
       setReviewModalLoan(null);
       setReviewRealtimeLoans([]);
       showToast('Pengajuan pinjaman berhasil disetujui dan diaktifkan.', 'success');
-      await refreshCountsAfterDecision();
+      applyDecisionInPlace(id, 'approved');
     } catch (err: any) {
       showToast(err.message || 'Terjadi kesalahan', 'error');
     } finally {
@@ -370,7 +398,7 @@ function ApprovalPinjamanContent({
         await loanService.rejectLoan(id);
         showToast('Pinjaman berhasil ditolak', 'success');
       }
-      await refreshCountsAfterDecision();
+      applyDecisionInPlace(id, action);
     } catch (err: any) {
       showToast(err.message || 'Terjadi kesalahan', 'error');
     } finally {
@@ -409,15 +437,7 @@ function ApprovalPinjamanContent({
         'success'
       );
 
-      await Promise.all([
-        loadData(activeTab),
-        loanService
-          .getLoanApplications('PENDING')
-          .then((res) => {
-            if (res) setCounts((prev) => ({ ...prev, pending: res.length }));
-          })
-          .catch(() => {}),
-      ]);
+      await handleManualSync();
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengembalikan pinjaman ke status Pending.', 'error');
     } finally {
@@ -592,17 +612,28 @@ function ApprovalPinjamanContent({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="mb-6 flex justify-between items-end">
         <div>
-          <h1 className="text-2xl font-bold text-[var(--color-text)]">Persetujuan Pinjaman</h1>
-          <p className="text-[var(--color-text-secondary)]">Kelola persetujuan pinjaman anggota (Khusus Admin)</p>
+          <h1 data-origin-static="true" className="text-2xl font-bold text-[#000000]">Persetujuan Pinjaman</h1>
+          <p data-origin-static="true" className="text-[#000000]">Kelola persetujuan pinjaman anggota (Khusus Admin)</p>
         </div>
         <div className="flex gap-2">
+          <button
+            type="button"
+            data-testid="btn-sync-approval"
+            data-origin-static="true"
+            onClick={handleManualSync}
+            disabled={loading}
+            className="flex items-center gap-2 px-4 py-2 bg-white text-[#000000] border border-slate-300 rounded-md hover:bg-slate-50 font-medium text-sm transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            Sinkronkan
+          </button>
           {activeTab === 'APPROVED' && (
             <button
               type="button"
               data-testid="btn-reset-to-pending"
+              data-origin-static="true"
               onClick={() => {
                 setResetConfirmText('');
                 setIsResetModalOpen(true);
@@ -615,6 +646,7 @@ function ApprovalPinjamanContent({
             </button>
           )}
           <button 
+            data-origin-static="true"
             onClick={handleExportExcel}
             className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 font-medium text-sm transition-colors"
           >
@@ -622,6 +654,7 @@ function ApprovalPinjamanContent({
             Export Excel
           </button>
           <button 
+            data-origin-static="true"
             onClick={handleExportPDF}
             className="flex items-center gap-2 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 font-medium text-sm transition-colors"
           >
@@ -637,57 +670,65 @@ function ApprovalPinjamanContent({
           <button
             type="button"
             data-testid="tab-pending"
+            data-origin-static="true"
             onClick={() => {
               onClearOpenDetail?.();
               setActiveTab('PENDING');
-              loadData('PENDING');
             }}
             className={`flex items-center gap-2 pb-3 px-3 text-sm font-medium border-b-2 transition-colors ${
               activeTab === 'PENDING'
-                ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                ? 'border-[var(--color-primary)] text-[#000000] font-semibold'
+                : 'border-transparent text-[#000000] hover:border-gray-300'
             }`}
           >
             Menunggu Persetujuan
             {counts.pending > 0 && (
-              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-amber-100 text-amber-800">
+              <DataOriginValue
+                origin="VIRTUAL_COMPUTED"
+                data-testid="badge-count-pending"
+                className="px-2 py-0.5 text-xs font-semibold rounded-full bg-purple-50 text-[#6d28d9]"
+              >
                 {counts.pending}
-              </span>
+              </DataOriginValue>
             )}
           </button>
           <button
             type="button"
             data-testid="tab-approved"
+            data-origin-static="true"
             onClick={() => {
               onClearOpenDetail?.();
               setActiveTab('APPROVED');
-              loadData('APPROVED');
             }}
             className={`flex items-center gap-2 pb-3 px-3 text-sm font-medium border-b-2 transition-colors ${
               activeTab === 'APPROVED'
-                ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                ? 'border-[var(--color-primary)] text-[#000000] font-semibold'
+                : 'border-transparent text-[#000000] hover:border-gray-300'
             }`}
           >
             Sudah Disetujui
             {counts.approved > 0 && (
-              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-green-100 text-green-800">
+              <DataOriginValue
+                origin="VIRTUAL_COMPUTED"
+                data-testid="badge-count-approved"
+                className="px-2 py-0.5 text-xs font-semibold rounded-full bg-purple-50 text-[#6d28d9]"
+              >
                 {counts.approved}
-              </span>
+              </DataOriginValue>
             )}
           </button>
           <button
             type="button"
             data-testid="tab-all"
+            data-origin-static="true"
             onClick={() => {
               onClearOpenDetail?.();
               setActiveTab('ALL');
-              loadData('ALL');
             }}
             className={`flex items-center gap-2 pb-3 px-3 text-sm font-medium border-b-2 transition-colors ${
               activeTab === 'ALL'
-                ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                ? 'border-[var(--color-primary)] text-[#000000] font-semibold'
+                : 'border-transparent text-[#000000] hover:border-gray-300'
             }`}
           >
             Semua Riwayat
@@ -700,7 +741,8 @@ function ApprovalPinjamanContent({
           <div className="flex-1 min-w-[220px]">
             <label
               htmlFor="approval-search-input"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1"
+              data-origin-static="true"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-[#000000] mb-1"
             >
               Cari Anggota / Kontrak
             </label>
@@ -721,7 +763,8 @@ function ApprovalPinjamanContent({
           <div className="min-w-[190px]">
             <label
               htmlFor="approval-loan-type-filter"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1"
+              data-origin-static="true"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-[#000000] mb-1"
             >
               Jenis Pinjaman
             </label>
@@ -745,7 +788,8 @@ function ApprovalPinjamanContent({
             <div>
               <label
                 htmlFor="approval-start-date-filter"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1"
+                data-origin-static="true"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-[#000000] mb-1"
               >
                 {activeTab === 'APPROVED' ? 'Tgl Disetujui (Dari)' : 'Dari Tanggal'}
               </label>
@@ -760,7 +804,8 @@ function ApprovalPinjamanContent({
             <div>
               <label
                 htmlFor="approval-end-date-filter"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1"
+                data-origin-static="true"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-[#000000] mb-1"
               >
                 {activeTab === 'APPROVED' ? 'Tgl Disetujui (Sampai)' : 'Sampai Tanggal'}
               </label>
@@ -776,6 +821,7 @@ function ApprovalPinjamanContent({
             {hasActiveFilters && (
               <button
                 type="button"
+                data-origin-static="true"
                 onClick={() => {
                   setSearchQuery('');
                   setSelectedLoanTypeFilter('ALL');
@@ -793,15 +839,15 @@ function ApprovalPinjamanContent({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-gray-100 text-gray-600 text-sm">
-                <th className="py-3 px-4 font-medium border-b border-gray-200">No. Anggota</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Nama Anggota</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Tgl Pengajuan / Pencairan</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Tgl Disetujui</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-right">Jumlah Pinjaman</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-center">Tenor</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-center">Status</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-center">Aksi</th>
+              <tr className="bg-gray-100 text-[#000000] text-sm">
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">No. Anggota</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Nama Anggota</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Tgl Pengajuan / Pencairan</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Tgl Disetujui</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-right text-[#000000]">Jumlah Pinjaman</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-center text-[#000000]">Tenor</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-center text-[#000000]">Status</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-center text-[#000000]">Aksi</th>
               </tr>
             </thead>
             <tbody>
@@ -830,7 +876,12 @@ function ApprovalPinjamanContent({
                 paginatedApplications.map((p) => {
                   const isPending = !p.status || p.status === 'draft' || p.status === 'pending';
                   return (
-                    <tr key={p.id} className="border-b border-gray-100 hover:bg-gray-50">
+                    <DataOriginScope
+                      as="tr"
+                      key={p.id}
+                      source={p}
+                      className="border-b border-gray-100 hover:bg-gray-50"
+                    >
                       <td className="py-3 px-4 text-sm text-gray-900">
                         <div>{p.anggota?.no_anggota || p.anggota?.nrp || '-'}</div>
                         {p.loan_number && (
@@ -957,7 +1008,7 @@ function ApprovalPinjamanContent({
                           </a>
                         </div>
                       </td>
-                    </tr>
+                    </DataOriginScope>
                   );
                 })
               )}
@@ -1257,15 +1308,33 @@ function ApprovalPinjamanContent({
                       </div>
                       <div className="flex justify-between gap-2">
                         <span>Nilai Pencairan Pinjaman Baru:</span>
-                        <span className="font-semibold tabular-nums">{formatRupiah(grossDisbursement)}</span>
+                        <DataOriginValue
+                          origin="VIRTUAL_COMPUTED"
+                          data-testid="modal-gross-disbursement"
+                          className="font-semibold tabular-nums text-[#6d28d9]"
+                        >
+                          {formatRupiah(grossDisbursement)}
+                        </DataOriginValue>
                       </div>
-                      <div className="flex justify-between gap-2 text-rose-700">
+                      <div className="flex justify-between gap-2">
                         <span>Sisa Pokok Kompensasi:</span>
-                        <span className="font-bold tabular-nums">- {formatRupiah(effectiveSettlement)}</span>
+                        <DataOriginValue
+                          origin="VIRTUAL_COMPUTED"
+                          data-testid="modal-effective-settlement"
+                          className="font-bold tabular-nums text-[#6d28d9]"
+                        >
+                          - {formatRupiah(effectiveSettlement)}
+                        </DataOriginValue>
                       </div>
-                      <div className="flex justify-between gap-2 pt-1.5 border-t border-indigo-200 text-emerald-800 font-bold text-sm">
+                      <div className="flex justify-between gap-2 pt-1.5 border-t border-indigo-200 font-bold text-sm">
                         <span>Pencairan Bersih Diterima:</span>
-                        <span className="tabular-nums">{formatRupiah(netDisbursement)}</span>
+                        <DataOriginValue
+                          origin="VIRTUAL_COMPUTED"
+                          data-testid="modal-net-disbursement"
+                          className="tabular-nums text-[#6d28d9]"
+                        >
+                          {formatRupiah(netDisbursement)}
+                        </DataOriginValue>
                       </div>
                     </div>
                     <p className="text-[11px] text-indigo-800 bg-white/80 rounded-lg p-2 border border-indigo-200/80 leading-relaxed">
@@ -1412,7 +1481,6 @@ function ApprovalPinjamanContent({
           </div>
         </div>
       )}
-          </DataOriginScope>
     </AdminLayout>
   );
 }
