@@ -52,6 +52,7 @@ export interface ConsistencyIssue {
   reason: string;
   repairable: boolean;
   repairAction?: 'repair_engine_summaries';
+  cashDirection?: 'in' | 'out';
 }
 
 export interface ConsistencyScanResult {
@@ -337,6 +338,273 @@ export function isHistoricalImportedSale(
   }
 
   return false;
+}
+
+export interface CashFlowReferenceSets {
+  validLoanIds: Set<string>;
+  validLoanNumbers: Set<string>;
+  validLoanPaymentRefs: Set<string>;
+  validMemberDepositIds: Set<string>;
+  validDepositRefs: Set<string>;
+  validFlexibleCreditIds: Set<string>;
+  validFlexibleAdditionRefs: Set<string>;
+  validFlexibleInstallmentRefs: Set<string>;
+  validSettlementIds: Set<string>;
+  validSettlementMemberIds: Set<string>;
+  validResidualCreditIds: Set<string>;
+  validMemberIds: Set<string>;
+  validSaleIds: Set<string>;
+  validSaleNumbers: Set<string>;
+  validPurchaseIds: Set<string>;
+  validPurchaseInvoices: Set<string>;
+  validCashierShiftIds: Set<string>;
+  validClosingIds: Set<string>;
+  allValidReferenceSets: ReadonlyArray<Set<string>>;
+}
+
+export interface CashFlowOrphanEvaluation {
+  checked: boolean;
+  isOrphan: boolean;
+  refId: string;
+  missingDomainLabel: string;
+}
+
+export function buildCashFlowReferenceSets(dataset: {
+  loans: ReadonlyArray<Pick<LoanScanRow, 'id' | 'loan_number' | 'payment_history_json'>>;
+  memberDeposits: ReadonlyArray<Pick<MemberDepositScanRow, 'id' | 'monthly_summary_json'>>;
+  flexibleCredits: ReadonlyArray<Pick<FlexibleCreditScanRow, 'id' | 'additions_json' | 'installments_json'>>;
+  members: ReadonlyArray<Pick<MemberScanRow, 'id'>>;
+  memberSettlements: ReadonlyArray<Pick<MemberSettlementScanRow, 'id' | 'member_id' | 'residual_credit_id'>>;
+  sales?: ReadonlyArray<Pick<SaleScanRow, 'id' | 'sale_number'>>;
+  extraSales?: ReadonlyArray<Pick<SaleScanRow, 'id' | 'sale_number'>>;
+  purchases: ReadonlyArray<Pick<PurchaseLookupRow, 'id' | 'invoice_number'>>;
+  cashierShifts: ReadonlyArray<Pick<CashierShiftLookupRow, 'id'>>;
+  fiscalYearClosings: ReadonlyArray<Pick<FiscalYearClosingLookupRow, 'id'>>;
+}): CashFlowReferenceSets {
+  const validMemberIds = new Set<string>();
+  for (const member of dataset.members) {
+    addIdVariants(validMemberIds, member.id);
+  }
+
+  const validLoanIds = new Set<string>();
+  const validLoanNumbers = new Set<string>();
+  const validLoanPaymentRefs = new Set<string>();
+  for (const loan of dataset.loans) {
+    if (!loan.id) continue;
+    addIdVariants(validLoanIds, loan.id);
+    addIdVariants(validLoanNumbers, loan.loan_number);
+    const paymentHistory = parseLoanPaymentHistoryJson(loan.payment_history_json);
+    for (const entry of paymentHistory) {
+      addIdVariants(validLoanPaymentRefs, entry.ref);
+    }
+  }
+
+  const validMemberDepositIds = new Set<string>();
+  const validDepositRefs = new Set<string>();
+  for (const dep of dataset.memberDeposits) {
+    if (!dep.id) continue;
+    addIdVariants(validMemberDepositIds, dep.id);
+    const monthlySummary = parseDepositSummaryJson(dep.monthly_summary_json);
+    for (const periodKey of Object.keys(monthlySummary)) {
+      const bucket = monthlySummary[periodKey];
+      if (!bucket?.refs) continue;
+      for (const ref of bucket.refs) {
+        addIdVariants(validDepositRefs, ref);
+      }
+    }
+  }
+
+  const validFlexibleCreditIds = new Set<string>();
+  const validFlexibleAdditionRefs = new Set<string>();
+  const validFlexibleInstallmentRefs = new Set<string>();
+  for (const fc of dataset.flexibleCredits) {
+    if (!fc.id) continue;
+    addIdVariants(validFlexibleCreditIds, fc.id);
+    const additions = parseFlexibleCreditAdditionsJson(fc.additions_json);
+    const installments = parseFlexibleCreditInstallmentsJson(fc.installments_json);
+    for (const add of additions) {
+      addIdVariants(validFlexibleAdditionRefs, add.ref);
+    }
+    for (const inst of installments) {
+      addIdVariants(validFlexibleInstallmentRefs, inst.ref);
+    }
+  }
+
+  const validSettlementIds = new Set<string>();
+  const validSettlementMemberIds = new Set<string>();
+  const validResidualCreditIds = new Set<string>();
+  for (const ms of dataset.memberSettlements) {
+    addIdVariants(validSettlementIds, ms.id);
+    addIdVariants(validSettlementMemberIds, ms.member_id);
+    addIdVariants(validResidualCreditIds, ms.residual_credit_id);
+  }
+
+  const validSaleIds = new Set<string>();
+  const validSaleNumbers = new Set<string>();
+  for (const sale of dataset.sales ?? []) {
+    addIdVariants(validSaleIds, sale.id);
+    addIdVariants(validSaleNumbers, sale.sale_number);
+  }
+  for (const extraSale of dataset.extraSales ?? []) {
+    addIdVariants(validSaleIds, extraSale.id);
+    addIdVariants(validSaleNumbers, extraSale.sale_number);
+  }
+
+  const validPurchaseIds = new Set<string>();
+  const validPurchaseInvoices = new Set<string>();
+  for (const purchase of dataset.purchases) {
+    addIdVariants(validPurchaseIds, purchase.id);
+    addIdVariants(validPurchaseInvoices, purchase.invoice_number);
+  }
+
+  const validCashierShiftIds = new Set<string>();
+  for (const shift of dataset.cashierShifts) {
+    addIdVariants(validCashierShiftIds, shift.id);
+  }
+
+  const validClosingIds = new Set<string>();
+  for (const closing of dataset.fiscalYearClosings) {
+    addIdVariants(validClosingIds, closing.id);
+  }
+
+  const allValidReferenceSets: ReadonlyArray<Set<string>> = [
+    validLoanIds,
+    validLoanNumbers,
+    validLoanPaymentRefs,
+    validMemberDepositIds,
+    validDepositRefs,
+    validFlexibleCreditIds,
+    validFlexibleAdditionRefs,
+    validFlexibleInstallmentRefs,
+    validSettlementIds,
+    validSettlementMemberIds,
+    validResidualCreditIds,
+    validMemberIds,
+    validSaleIds,
+    validSaleNumbers,
+    validPurchaseIds,
+    validPurchaseInvoices,
+    validCashierShiftIds,
+    validClosingIds,
+  ];
+
+  return {
+    validLoanIds,
+    validLoanNumbers,
+    validLoanPaymentRefs,
+    validMemberDepositIds,
+    validDepositRefs,
+    validFlexibleCreditIds,
+    validFlexibleAdditionRefs,
+    validFlexibleInstallmentRefs,
+    validSettlementIds,
+    validSettlementMemberIds,
+    validResidualCreditIds,
+    validMemberIds,
+    validSaleIds,
+    validSaleNumbers,
+    validPurchaseIds,
+    validPurchaseInvoices,
+    validCashierShiftIds,
+    validClosingIds,
+    allValidReferenceSets,
+  };
+}
+
+/**
+ * Single source of truth for verifying whether a cash_flow row has an orphan reference_id.
+ * Used by both GET /api/audit-orphan/scan and POST /api/audit-orphan/sync.
+ */
+export function evaluateCashFlowOrphanStatus(
+  cf: Pick<CashFlowScanRow, 'id' | 'category' | 'reference_id'>,
+  refSets: CashFlowReferenceSets
+): CashFlowOrphanEvaluation {
+  const refId = String(cf.reference_id || '').trim();
+  if (!cf.id || !refId) {
+    return { checked: false, isOrphan: false, refId, missingDomainLabel: '' };
+  }
+
+  const catKey = normalizeCategoryKey(cf.category);
+  if (
+    !catKey ||
+    EXEMPT_MANUAL_CASH_FLOW_CATEGORIES.has(catKey) ||
+    catKey.startsWith('SALDO_AWAL')
+  ) {
+    return { checked: false, isOrphan: false, refId, missingDomainLabel: '' };
+  }
+
+  const refIdUpper = refId.toUpperCase();
+  let hasValidTarget = false;
+  let missingDomainLabel = 'tabel referensi';
+
+  if (isPosCashSaleCategory(cf.category)) {
+    missingDomainLabel = 'sales';
+    hasValidTarget = hasRefInSets(refId, [refSets.validSaleIds, refSets.validSaleNumbers]);
+  } else if (isLoanCategoryOrRef(catKey, refIdUpper)) {
+    missingDomainLabel = 'loans';
+    hasValidTarget = hasRefInSets(refId, [
+      refSets.validLoanIds,
+      refSets.validLoanNumbers,
+      refSets.validLoanPaymentRefs,
+    ]);
+  } else if (DEPOSIT_CASH_FLOW_CATEGORIES.has(catKey)) {
+    missingDomainLabel = 'member_deposits';
+    hasValidTarget =
+      hasRefInSets(refId, [
+        refSets.validMemberDepositIds,
+        refSets.validDepositRefs,
+        refSets.validMemberIds,
+      ]) || hasBatchPrefixMatch(refIdUpper, refSets.validDepositRefs);
+  } else if (FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES.has(catKey)) {
+    missingDomainLabel = 'flexible_credits';
+    hasValidTarget = hasRefInSets(refId, [
+      refSets.validFlexibleCreditIds,
+      refSets.validFlexibleAdditionRefs,
+      refSets.validFlexibleInstallmentRefs,
+      ...(catKey === 'PELUNASAN_SISA_KLIRING'
+        ? [refSets.validSettlementIds, refSets.validMemberIds, refSets.validSettlementMemberIds]
+        : []),
+    ]);
+  } else if (CLEARANCE_CASH_FLOW_CATEGORIES.has(catKey)) {
+    missingDomainLabel = 'member_settlements / anggota / flexible_credits';
+    hasValidTarget = hasRefInSets(refId, [
+      refSets.validSettlementIds,
+      refSets.validSettlementMemberIds,
+      refSets.validResidualCreditIds,
+      refSets.validMemberIds,
+      refSets.validFlexibleCreditIds,
+      refSets.validFlexibleInstallmentRefs,
+      refSets.validMemberDepositIds,
+      refSets.validDepositRefs,
+    ]);
+  } else if (catKey === 'PEMBAYARAN_TITIPAN_SHU') {
+    missingDomainLabel = 'member_settlements / anggota';
+    hasValidTarget = hasRefInSets(refId, [refSets.validSettlementIds, refSets.validMemberIds]);
+  } else if (PURCHASE_CASH_FLOW_CATEGORIES.has(catKey)) {
+    missingDomainLabel = 'purchases';
+    hasValidTarget = hasRefInSets(refId, [
+      refSets.validPurchaseIds,
+      refSets.validPurchaseInvoices,
+    ]);
+  } else if (SHIFT_CASH_FLOW_CATEGORIES.has(catKey)) {
+    missingDomainLabel = 'cashier_shifts';
+    hasValidTarget = hasRefInSets(refId, [refSets.validCashierShiftIds]);
+  } else if (catKey === 'PEMBAGIAN_SHU_RAT') {
+    missingDomainLabel = 'fiscal_year_closings';
+    hasValidTarget = hasRefInSets(refId, [refSets.validClosingIds]);
+  } else {
+    missingDomainLabel = 'tabel transaksi utama';
+    hasValidTarget =
+      hasRefInSets(refId, refSets.allValidReferenceSets) ||
+      hasBatchPrefixMatch(refIdUpper, refSets.validDepositRefs);
+  }
+
+  return {
+    checked: true,
+    isOrphan: !hasValidTarget,
+    refId,
+    missingDomainLabel,
+  };
 }
 
 /**
@@ -1080,6 +1348,7 @@ export function analyzeEngineConsistencyWithMeta(
         description: `Penjualan POS tunai ${saleCode} (${formatRupiah(paidCash)}) belum tercatat di cash_flow`,
         reason: `Transaksi penjualan selesai ${saleCode} dengan paid_cash ${formatRupiah(paidCash)} pada tahun buku ${dataset.year} tidak memiliki pasangan mutasi kas masuk pada tabel cash_flow.`,
         repairable: false,
+        cashDirection: 'in',
       });
       continue;
     }
@@ -1107,85 +1376,39 @@ export function analyzeEngineConsistencyWithMeta(
     }
   }
 
+  const cfRefSets: CashFlowReferenceSets = {
+    validLoanIds,
+    validLoanNumbers,
+    validLoanPaymentRefs,
+    validMemberDepositIds,
+    validDepositRefs,
+    validFlexibleCreditIds,
+    validFlexibleAdditionRefs,
+    validFlexibleInstallmentRefs,
+    validSettlementIds,
+    validSettlementMemberIds,
+    validResidualCreditIds,
+    validMemberIds,
+    validSaleIds,
+    validSaleNumbers,
+    validPurchaseIds,
+    validPurchaseInvoices,
+    validCashierShiftIds,
+    validClosingIds,
+    allValidReferenceSets,
+  };
+
   // 4b. cash_flow rows in year with non-empty reference_id -> verify non-legacy targets
   for (const cf of dataset.cashFlows) {
-    if (!cf.id) continue;
-    const refId = String(cf.reference_id || '').trim();
-    if (!refId) continue;
+    const evalRes = evaluateCashFlowOrphanStatus(cf, cfRefSets);
+    if (!evalRes.checked) continue;
 
-    const catKey = normalizeCategoryKey(cf.category);
-    if (
-      !catKey ||
-      EXEMPT_MANUAL_CASH_FLOW_CATEGORIES.has(catKey) ||
-      catKey.startsWith('SALDO_AWAL')
-    ) {
-      continue;
-    }
-
-    const refIdUpper = refId.toUpperCase();
-    let hasValidTarget = false;
-    let missingDomainLabel = 'tabel referensi';
-
-    if (isPosCashSaleCategory(cf.category)) {
-      missingDomainLabel = 'sales';
-      hasValidTarget = hasRefInSets(refId, [validSaleIds, validSaleNumbers]);
-    } else if (isLoanCategoryOrRef(catKey, refIdUpper)) {
-      missingDomainLabel = 'loans';
-      hasValidTarget = hasRefInSets(refId, [
-        validLoanIds,
-        validLoanNumbers,
-        validLoanPaymentRefs,
-      ]);
-    } else if (DEPOSIT_CASH_FLOW_CATEGORIES.has(catKey)) {
-      missingDomainLabel = 'member_deposits';
-      hasValidTarget =
-        hasRefInSets(refId, [validMemberDepositIds, validDepositRefs, validMemberIds]) ||
-        hasBatchPrefixMatch(refIdUpper, validDepositRefs);
-    } else if (FLEXIBLE_CREDIT_CASH_FLOW_CATEGORIES.has(catKey)) {
-      missingDomainLabel = 'flexible_credits';
-      hasValidTarget = hasRefInSets(refId, [
-        validFlexibleCreditIds,
-        validFlexibleAdditionRefs,
-        validFlexibleInstallmentRefs,
-        ...(catKey === 'PELUNASAN_SISA_KLIRING'
-          ? [validSettlementIds, validMemberIds, validSettlementMemberIds]
-          : []),
-      ]);
-    } else if (CLEARANCE_CASH_FLOW_CATEGORIES.has(catKey)) {
-      missingDomainLabel = 'member_settlements / anggota / flexible_credits';
-      hasValidTarget = hasRefInSets(refId, [
-        validSettlementIds,
-        validSettlementMemberIds,
-        validResidualCreditIds,
-        validMemberIds,
-        validFlexibleCreditIds,
-        validFlexibleInstallmentRefs,
-        validMemberDepositIds,
-        validDepositRefs,
-      ]);
-    } else if (catKey === 'PEMBAYARAN_TITIPAN_SHU') {
-      missingDomainLabel = 'member_settlements / anggota';
-      hasValidTarget = hasRefInSets(refId, [validSettlementIds, validMemberIds]);
-    } else if (PURCHASE_CASH_FLOW_CATEGORIES.has(catKey)) {
-      missingDomainLabel = 'purchases';
-      hasValidTarget = hasRefInSets(refId, [validPurchaseIds, validPurchaseInvoices]);
-    } else if (SHIFT_CASH_FLOW_CATEGORIES.has(catKey)) {
-      missingDomainLabel = 'cashier_shifts';
-      hasValidTarget = hasRefInSets(refId, [validCashierShiftIds]);
-    } else if (catKey === 'PEMBAGIAN_SHU_RAT') {
-      missingDomainLabel = 'fiscal_year_closings';
-      hasValidTarget = hasRefInSets(refId, [validClosingIds]);
-    } else {
-      missingDomainLabel = 'tabel transaksi utama';
-      hasValidTarget =
-        hasRefInSets(refId, allValidReferenceSets) ||
-        hasBatchPrefixMatch(refIdUpper, validDepositRefs);
-    }
-
-    if (!hasValidTarget) {
+    if (evalRes.isOrphan) {
       const amount = toIntRupiah(cf.amount, 0);
       const cfCode = `CF-${cf.id.slice(0, 8).toUpperCase()}`;
       const txDate = String(cf.transaction_date || cf.created_at || '').slice(0, 10);
+      const cashDirection: 'in' | 'out' =
+        String(cf.direction || '').trim().toLowerCase() === 'out' ? 'out' : 'in';
       issues.push({
         id: `cf-orphan:${cf.id}`,
         category: 'cash_flow_integrity',
@@ -1197,12 +1420,13 @@ export function analyzeEngineConsistencyWithMeta(
         memberName: null,
         memberNrp: null,
         transactionDate: txDate,
-        expectedValue: `Referensi valid (${missingDomainLabel})`,
+        expectedValue: `Referensi valid (${evalRes.missingDomainLabel})`,
         actualValue: amount,
         differenceAmount: amount,
         description: String(cf.description || `Mutasi kas ${cf.category} (${cfCode})`),
-        reason: `Mutasi cash_flow kategori ${cf.category} memiliki reference_id "${refId}" yang tidak ditemukan pada ${missingDomainLabel}.`,
+        reason: `Mutasi cash_flow kategori ${cf.category} memiliki reference_id "${evalRes.refId}" yang tidak ditemukan pada ${evalRes.missingDomainLabel}.`,
         repairable: false,
+        cashDirection,
       });
     }
   }
@@ -1229,7 +1453,7 @@ export function analyzeEngineConsistency(dataset: ConsistencyDataset): Consisten
   return analyzeEngineConsistencyWithMeta(dataset).issues;
 }
 
-async function fetchMissingSalesByRefsChunked(
+export async function fetchMissingSalesByRefsChunked(
   db: D1Database,
   missingRefs: string[]
 ): Promise<Array<Pick<SaleScanRow, 'id' | 'sale_number'>>> {

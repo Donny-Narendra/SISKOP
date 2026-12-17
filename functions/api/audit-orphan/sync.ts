@@ -20,8 +20,25 @@ import {
 import {
   buildMarkAllFiscalMonthsDirtyStmt,
   buildMarkFiscalMonthDirtyStmt,
+  isPosCashSaleCategory,
   pickEarliestDate,
 } from '../../lib/fiscalMonthlySummary';
+import {
+  buildCashFlowReferenceSets,
+  evaluateCashFlowOrphanStatus,
+  fetchMissingSalesByRefsChunked,
+  isHistoricalImportedSale,
+  type CashFlowScanRow,
+  type CashierShiftLookupRow,
+  type FiscalYearClosingLookupRow,
+  type FlexibleCreditScanRow,
+  type LoanScanRow,
+  type MemberDepositScanRow,
+  type MemberScanRow,
+  type MemberSettlementScanRow,
+  type PurchaseLookupRow,
+  type SaleScanRow,
+} from './scan';
 import {
   buildUpdateFlexibleCreditEngineStmt,
   hydrateFlexibleCreditFromRow,
@@ -47,10 +64,378 @@ const NO_STORE_HEADERS: HeadersInit = {
   'Cache-Control': 'no-store',
 };
 
+const MAX_CASH_FLOW_ACTION_IDS = 100;
+
 interface QueuedRepairItem {
   sourceTable: RepairableSourceTable;
   recordId: string;
   dateHint: string | null;
+}
+
+function parseValidatedIdList(raw: unknown): { ids: string[]; error?: string } {
+  if (!Array.isArray(raw)) {
+    return { ids: [], error: 'Parameter ID wajib berupa array string.' };
+  }
+  const deduped = Array.from(
+    new Set(
+      raw
+        .map((v) => String(v ?? '').trim())
+        .filter((v) => v.length > 0)
+    )
+  );
+  if (deduped.length === 0) {
+    return { ids: [], error: 'Minimal 1 ID valid wajib dipilih.' };
+  }
+  if (deduped.length > MAX_CASH_FLOW_ACTION_IDS) {
+    return {
+      ids: [],
+      error: `Maksimal ${MAX_CASH_FLOW_ACTION_IDS} ID per permintaan.`,
+    };
+  }
+  return { ids: deduped };
+}
+
+async function fetchCashFlowRowsByIdsChunked(
+  db: D1Database,
+  ids: string[]
+): Promise<CashFlowScanRow[]> {
+  const rows: CashFlowScanRow[] = [];
+  const chunkSize = 40;
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const slice = ids.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT id, direction, amount, category, reference_id, description, transaction_date, created_at
+         FROM cash_flow
+         WHERE id IN (${placeholders})`
+      )
+      .bind(...slice)
+      .all<CashFlowScanRow>();
+    rows.push(...(res.results ?? []));
+  }
+  return rows;
+}
+
+async function fetchSalesRowsByIdsChunked(
+  db: D1Database,
+  ids: string[]
+): Promise<SaleScanRow[]> {
+  const rows: SaleScanRow[] = [];
+  const chunkSize = 40;
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const slice = ids.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT id, sale_number, member_id, shift_id, notes, paid_cash, total_amount, payment_scheme, sale_status, transaction_date, created_at
+         FROM sales
+         WHERE id IN (${placeholders})`
+      )
+      .bind(...slice)
+      .all<SaleScanRow>();
+    rows.push(...(res.results ?? []));
+  }
+  return rows;
+}
+
+async function fetchExistingPosCashFlowRefsChunked(
+  db: D1Database,
+  refs: string[]
+): Promise<Set<string>> {
+  const uniqueRefs = Array.from(new Set(refs.map((r) => r.trim()).filter(Boolean)));
+  const covered = new Set<string>();
+  if (uniqueRefs.length === 0) return covered;
+
+  const chunkSize = 20;
+  for (let i = 0; i < uniqueRefs.length; i += chunkSize) {
+    const slice = uniqueRefs.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT id, direction, category, reference_id
+         FROM cash_flow
+         WHERE reference_id IN (${placeholders})
+            OR UPPER(TRIM(COALESCE(reference_id, ''))) IN (${placeholders})`
+      )
+      .bind(...slice, ...slice.map((r) => r.toUpperCase()))
+      .all<Pick<CashFlowScanRow, 'id' | 'direction' | 'category' | 'reference_id'>>();
+    for (const cf of res.results ?? []) {
+      if (!isPosCashSaleCategory(cf.category)) continue;
+      if (String(cf.direction || '').trim().toLowerCase() === 'out') continue;
+      const refTrim = String(cf.reference_id || '').trim();
+      if (!refTrim) continue;
+      covered.add(refTrim);
+      covered.add(refTrim.toUpperCase());
+    }
+  }
+  return covered;
+}
+
+async function handleDeleteOrphanCashFlow(
+  env: { DB: D1Database },
+  rawCashFlowIds: unknown
+): Promise<Response> {
+  const { ids, error } = parseValidatedIdList(rawCashFlowIds);
+  if (error) {
+    return jsonResponse({ error }, 400, NO_STORE_HEADERS);
+  }
+
+  const requestedRows = await fetchCashFlowRowsByIdsChunked(env.DB, ids);
+  const rowById = new Map<string, CashFlowScanRow>();
+  const refIdsToLookup: string[] = [];
+  for (const row of requestedRows) {
+    if (!row.id) continue;
+    rowById.set(row.id, row);
+    const refTrim = String(row.reference_id || '').trim();
+    if (refTrim) {
+      refIdsToLookup.push(refTrim);
+    }
+  }
+
+  let refSets = buildCashFlowReferenceSets({
+    loans: [],
+    memberDeposits: [],
+    flexibleCredits: [],
+    members: [],
+    memberSettlements: [],
+    extraSales: [],
+    purchases: [],
+    cashierShifts: [],
+    fiscalYearClosings: [],
+  });
+
+  if (requestedRows.length > 0) {
+    const [
+      loansRes,
+      memberDepositsRes,
+      flexibleCreditsRes,
+      membersRes,
+      memberSettlementsRes,
+      purchasesRes,
+      cashierShiftsRes,
+      fiscalYearClosingsRes,
+      extraSales,
+    ] = await Promise.all([
+      env.DB.prepare('SELECT id, loan_number, payment_history_json FROM loans').all<
+        Pick<LoanScanRow, 'id' | 'loan_number' | 'payment_history_json'>
+      >(),
+      env.DB.prepare('SELECT id, monthly_summary_json FROM member_deposits').all<
+        Pick<MemberDepositScanRow, 'id' | 'monthly_summary_json'>
+      >(),
+      env.DB.prepare('SELECT id, additions_json, installments_json FROM flexible_credits').all<
+        Pick<FlexibleCreditScanRow, 'id' | 'additions_json' | 'installments_json'>
+      >(),
+      env.DB.prepare('SELECT id FROM anggota').all<Pick<MemberScanRow, 'id'>>(),
+      env.DB.prepare(
+        'SELECT id, member_id, residual_credit_id FROM member_settlements'
+      ).all<Pick<MemberSettlementScanRow, 'id' | 'member_id' | 'residual_credit_id'>>(),
+      env.DB.prepare('SELECT id, invoice_number FROM purchases').all<PurchaseLookupRow>(),
+      env.DB.prepare('SELECT id FROM cashier_shifts').all<CashierShiftLookupRow>(),
+      env.DB.prepare('SELECT id FROM fiscal_year_closings').all<FiscalYearClosingLookupRow>(),
+      fetchMissingSalesByRefsChunked(env.DB, refIdsToLookup),
+    ]);
+
+    refSets = buildCashFlowReferenceSets({
+      loans: loansRes.results ?? [],
+      memberDeposits: memberDepositsRes.results ?? [],
+      flexibleCredits: flexibleCreditsRes.results ?? [],
+      members: membersRes.results ?? [],
+      memberSettlements: memberSettlementsRes.results ?? [],
+      extraSales,
+      purchases: purchasesRes.results ?? [],
+      cashierShifts: cashierShiftsRes.results ?? [],
+      fiscalYearClosings: fiscalYearClosingsRes.results ?? [],
+    });
+  }
+
+  const verifiedOrphanRows: CashFlowScanRow[] = [];
+  let skippedCount = 0;
+
+  for (const cfId of ids) {
+    const row = rowById.get(cfId);
+    if (!row) {
+      skippedCount += 1;
+      continue;
+    }
+    const evalRes = evaluateCashFlowOrphanStatus(row, refSets);
+    if (!evalRes.checked || !evalRes.isOrphan) {
+      skippedCount += 1;
+      continue;
+    }
+    verifiedOrphanRows.push(row);
+  }
+
+  let deletedCount = 0;
+  let netCashImpact = 0;
+  let earliestAffectedDate: string | null = null;
+  const nowIso = new Date().toISOString();
+
+  if (verifiedOrphanRows.length > 0) {
+    const deleteStmts = verifiedOrphanRows.map((row) =>
+      env.DB.prepare('DELETE FROM cash_flow WHERE id = ?').bind(row.id)
+    );
+    const results = await executeChunkedBatch(env.DB, deleteStmts, 40);
+    for (let i = 0; i < results.length; i += 1) {
+      const changes = Number(results[i]?.meta?.changes ?? 0);
+      const row = verifiedOrphanRows[i];
+      if (changes > 0 && row) {
+        deletedCount += changes;
+        const amount = toIntRupiah(row.amount, 0);
+        const isOut = String(row.direction || '').trim().toLowerCase() === 'out';
+        netCashImpact += isOut ? amount : -amount;
+        earliestAffectedDate = pickEarliestDate(
+          earliestAffectedDate,
+          row.transaction_date,
+          row.created_at
+        );
+      } else {
+        skippedCount += 1;
+      }
+    }
+  }
+
+  if (deletedCount > 0) {
+    const dirtyStmt =
+      buildMarkFiscalMonthDirtyStmt(env.DB, earliestAffectedDate, nowIso) ??
+      buildMarkAllFiscalMonthsDirtyStmt(env.DB, nowIso);
+    await executeChunkedBatch(env.DB, [dirtyStmt], 40);
+    await safeRecalculateDashboardMetrics(env.DB);
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      action: 'delete_orphan_cash_flow',
+      deletedCount,
+      skippedCount,
+      netCashImpact,
+      earliestAffectedDate,
+    },
+    200,
+    NO_STORE_HEADERS
+  );
+}
+
+async function handleBackfillPosCashFlow(
+  env: { DB: D1Database },
+  rawSaleIds: unknown,
+  actorId: string | null
+): Promise<Response> {
+  const { ids, error } = parseValidatedIdList(rawSaleIds);
+  if (error) {
+    return jsonResponse({ error }, 400, NO_STORE_HEADERS);
+  }
+
+  const fetchedSales = await fetchSalesRowsByIdsChunked(env.DB, ids);
+  const saleById = new Map<string, SaleScanRow>();
+  const lookupRefs: string[] = [];
+  for (const sale of fetchedSales) {
+    if (!sale.id) continue;
+    saleById.set(sale.id, sale);
+    lookupRefs.push(sale.id);
+    if (sale.sale_number?.trim()) {
+      lookupRefs.push(sale.sale_number.trim());
+    }
+  }
+
+  const existingPosRefs = await fetchExistingPosCashFlowRefsChunked(env.DB, lookupRefs);
+  const verifiedSales: SaleScanRow[] = [];
+  let skippedCount = 0;
+
+  for (const saleId of ids) {
+    const sale = saleById.get(saleId);
+    if (!sale) {
+      skippedCount += 1;
+      continue;
+    }
+    if (String(sale.sale_status || '').trim().toLowerCase() !== 'completed') {
+      skippedCount += 1;
+      continue;
+    }
+    const paidCash = toIntRupiah(sale.paid_cash, 0);
+    if (paidCash <= 0) {
+      skippedCount += 1;
+      continue;
+    }
+    if (isHistoricalImportedSale(sale)) {
+      skippedCount += 1;
+      continue;
+    }
+    const saleNumUpper = String(sale.sale_number || '').trim().toUpperCase();
+    if (
+      existingPosRefs.has(sale.id) ||
+      existingPosRefs.has(sale.id.toUpperCase()) ||
+      (saleNumUpper && existingPosRefs.has(saleNumUpper))
+    ) {
+      skippedCount += 1;
+      continue;
+    }
+    verifiedSales.push(sale);
+  }
+
+  let insertedCount = 0;
+  let earliestAffectedDate: string | null = null;
+  const nowIso = new Date().toISOString();
+
+  if (verifiedSales.length > 0) {
+    const insertStmts = verifiedSales.map((sale) => {
+      const paidCash = toIntRupiah(sale.paid_cash, 0);
+      const txDate = String(sale.transaction_date || sale.created_at || nowIso).slice(0, 10);
+      const saleLabel = sale.sale_number?.trim() || sale.id;
+      const description = `Penjualan POS ${saleLabel} (Pemulihan Audit)`;
+      return env.DB.prepare(
+        `INSERT INTO cash_flow (
+           id, direction, amount, category, reference_id, description,
+           transaction_date, created_by, created_at
+         ) VALUES (?, 'in', ?, 'Penjualan POS', ?, ?, ?, ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        paidCash,
+        sale.id,
+        description,
+        txDate,
+        actorId,
+        nowIso
+      );
+    });
+
+    const results = await executeChunkedBatch(env.DB, insertStmts, 40);
+    for (let i = 0; i < results.length; i += 1) {
+      const changes = Number(results[i]?.meta?.changes ?? 0);
+      const sale = verifiedSales[i];
+      if (changes > 0 && sale) {
+        insertedCount += changes;
+        earliestAffectedDate = pickEarliestDate(
+          earliestAffectedDate,
+          sale.transaction_date,
+          sale.created_at
+        );
+      } else {
+        skippedCount += 1;
+      }
+    }
+  }
+
+  if (insertedCount > 0) {
+    const dirtyStmt =
+      buildMarkFiscalMonthDirtyStmt(env.DB, earliestAffectedDate, nowIso) ??
+      buildMarkAllFiscalMonthsDirtyStmt(env.DB, nowIso);
+    await executeChunkedBatch(env.DB, [dirtyStmt], 40);
+    await safeRecalculateDashboardMetrics(env.DB);
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      action: 'backfill_pos_cash_flow',
+      insertedCount,
+      skippedCount,
+      earliestAffectedDate,
+    },
+    200,
+    NO_STORE_HEADERS
+  );
 }
 
 export const onRequestPost: AppPagesFunction = async (context) => {
@@ -72,10 +457,17 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   const action = String(body.action ?? '').trim().toLowerCase();
+  if (action === 'delete_orphan_cash_flow') {
+    return handleDeleteOrphanCashFlow(env, body.cashFlowIds);
+  }
+  if (action === 'backfill_pos_cash_flow') {
+    const actorId = context.data.user?.id ?? null;
+    return handleBackfillPosCashFlow(env, body.saleIds, actorId);
+  }
   if (action !== 'repair_engine_summaries') {
     return jsonResponse(
       {
-        error: `Aksi '${action || '-'}' tidak didukung. Gunakan action 'repair_engine_summaries'.`,
+        error: `Aksi '${action || '-'}' tidak didukung. Gunakan action 'repair_engine_summaries', 'delete_orphan_cash_flow', atau 'backfill_pos_cash_flow'.`,
       },
       400,
       NO_STORE_HEADERS

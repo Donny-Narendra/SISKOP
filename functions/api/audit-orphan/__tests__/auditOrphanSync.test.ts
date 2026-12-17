@@ -133,17 +133,47 @@ function makeScanContext(
   } as unknown as Parameters<AppPagesFunction>[0];
 }
 
+interface CashFlowMockRow {
+  id: string;
+  direction: string;
+  amount: number;
+  category: string;
+  reference_id: string | null;
+  description: string | null;
+  transaction_date: string;
+  created_by?: string | null;
+  created_at: string;
+}
+
+interface SaleMockRow {
+  id: string;
+  sale_number: string | null;
+  member_id: string | null;
+  shift_id?: string | null;
+  notes?: string | null;
+  paid_cash: number;
+  total_amount: number;
+  payment_scheme: string;
+  sale_status: string;
+  transaction_date: string;
+  created_at: string;
+}
+
 function createStatefulSyncDb(seed?: {
   members?: Array<{ id: string; nrp: string; nama: string; status: string; membership_status: string }>;
   loans?: LoanMockRow[];
   memberDeposits?: DepositMockRow[];
   flexibleCredits?: FlexibleCreditMockRow[];
+  cashFlows?: CashFlowMockRow[];
+  sales?: SaleMockRow[];
   fiscalSummaries?: Array<{ fiscal_year: number; period_month: number; needs_recalc: number; updated_at: string }>;
 }) {
   const members = [...(seed?.members ?? [])];
   const loans = [...(seed?.loans ?? [])];
   const memberDeposits = [...(seed?.memberDeposits ?? [])];
   const flexibleCredits = [...(seed?.flexibleCredits ?? [])];
+  const cashFlows = [...(seed?.cashFlows ?? [])];
+  const sales = [...(seed?.sales ?? [])];
   const fiscalSummaries = [...(seed?.fiscalSummaries ?? [])];
   const syncVersions = new Map<string, number>();
   const executedSql: RecordedQuery[] = [];
@@ -180,6 +210,64 @@ function createStatefulSyncDb(seed?: {
       const id = String(bindings[0] ?? '');
       const found = flexibleCredits.find((fc) => fc.id === id);
       return { results: found ? [{ ...found }] : [], success: true };
+    }
+
+    if (norm.includes('FROM cash_flow WHERE id IN (')) {
+      const idSet = new Set(bindings.map((b) => String(b)));
+      return { results: cashFlows.filter((cf) => idSet.has(cf.id)).map((cf) => ({ ...cf })), success: true };
+    }
+
+    if (norm.includes('FROM cash_flow WHERE reference_id IN (')) {
+      const refSet = new Set(bindings.map((b) => String(b)));
+      return {
+        results: cashFlows
+          .filter((cf) => {
+            const ref = String(cf.reference_id ?? '').trim();
+            return ref && (refSet.has(ref) || refSet.has(ref.toUpperCase()));
+          })
+          .map((cf) => ({ ...cf })),
+        success: true,
+      };
+    }
+
+    if (norm.includes('FROM cash_flow WHERE transaction_date >= ?')) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: cashFlows
+          .filter((cf) => cf.transaction_date >= start && cf.transaction_date <= end)
+          .map((cf) => ({ ...cf })),
+        success: true,
+      };
+    }
+
+    if (norm.includes('FROM sales WHERE id IN (')) {
+      const refSet = new Set(bindings.map((b) => String(b)));
+      return {
+        results: sales
+          .filter((s) => {
+            const num = String(s.sale_number ?? '').trim().toUpperCase();
+            return refSet.has(s.id) || (num && refSet.has(num));
+          })
+          .map((s) => ({ ...s })),
+        success: true,
+      };
+    }
+
+    if (norm.includes("FROM sales WHERE sale_status = 'completed'")) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: sales
+          .filter(
+            (s) =>
+              s.sale_status === 'completed' &&
+              s.transaction_date >= start &&
+              s.transaction_date <= end
+          )
+          .map((s) => ({ ...s })),
+        success: true,
+      };
     }
 
     // Read queries for round-trip scan.ts + dashboardMetrics
@@ -345,6 +433,29 @@ function createStatefulSyncDb(seed?: {
       return { success: true, meta: { changes: 1 } };
     }
 
+    if (norm.startsWith('DELETE FROM cash_flow WHERE id = ?')) {
+      const id = String(bindings[0] ?? '');
+      const idx = cashFlows.findIndex((cf) => cf.id === id);
+      if (idx === -1) return { success: true, meta: { changes: 0 } };
+      cashFlows.splice(idx, 1);
+      return { success: true, meta: { changes: 1 } };
+    }
+
+    if (norm.startsWith('INSERT INTO cash_flow')) {
+      cashFlows.push({
+        id: String(bindings[0] ?? ''),
+        direction: 'in',
+        amount: Number(bindings[1] ?? 0),
+        category: 'Penjualan POS',
+        reference_id: String(bindings[2] ?? ''),
+        description: String(bindings[3] ?? ''),
+        transaction_date: String(bindings[4] ?? ''),
+        created_by: bindings[5] != null ? String(bindings[5]) : null,
+        created_at: String(bindings[6] ?? ''),
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
+
     if (norm.startsWith('INSERT INTO sync_versions')) {
       const tableName = String(bindings[0] ?? '');
       syncVersions.set(tableName, (syncVersions.get(tableName) ?? 0) + 1);
@@ -408,7 +519,7 @@ function createStatefulSyncDb(seed?: {
 
   return {
     db,
-    state: { loans, memberDeposits, flexibleCredits, fiscalSummaries, syncVersions },
+    state: { loans, memberDeposits, flexibleCredits, cashFlows, sales, fiscalSummaries, syncVersions },
     executedSql,
   };
 }
@@ -423,15 +534,14 @@ const FORBIDDEN_SYNC_STRINGS = [
   'failed_debit_transactions',
   'audit_logs',
   'writeAuditLog',
-  'DELETE FROM',
   'delete_orphans',
   'cleanup_saldo_awal',
   'cleanup_topup',
   'sync_installments',
 ] as const;
 
-describe('POST /api/audit-orphan/sync — Deterministic 3-Engine Summary Repair Only', () => {
-  it('contains zero legacy actions, legacy tables, audit_logs, or DELETE statements in source', async () => {
+describe('POST /api/audit-orphan/sync — Verified 3-Engine & Cash Flow Actions', () => {
+  it('contains zero legacy actions, legacy tables, or audit_logs in source, and DELETE is restricted strictly to cash_flow', async () => {
     const fsSpecifier = 'node:fs';
     const fsModule = (await import(/* @vite-ignore */ fsSpecifier)) as {
       readFileSync: (path: URL, encoding: string) => string;
@@ -442,6 +552,11 @@ describe('POST /api/audit-orphan/sync — Deterministic 3-Engine Summary Repair 
     );
     for (const forbidden of FORBIDDEN_SYNC_STRINGS) {
       expect(syncSource).not.toContain(forbidden);
+    }
+    const deleteMatches = syncSource.match(/DELETE FROM\s+\w+/gi) ?? [];
+    expect(deleteMatches.length).toBeGreaterThan(0);
+    for (const match of deleteMatches) {
+      expect(match.toUpperCase()).toBe('DELETE FROM CASH_FLOW');
     }
   });
 
@@ -748,6 +863,246 @@ describe('POST /api/audit-orphan/sync — Deterministic 3-Engine Summary Repair 
         if (forbidden === 'writeAuditLog') continue;
         expect(q.sql.toLowerCase()).not.toContain(forbidden.toLowerCase());
       }
+    }
+  });
+
+  it('delete_orphan_cash_flow: deletes verified orphan cash_flow rows, refuses valid referenced rows, sets fiscal_monthly_summaries dirty, and passes round-trip scan', async () => {
+    const { db, state, executedSql } = createStatefulSyncDb({
+      members: [
+        { id: 'mem-1', nrp: '1001', nama: 'Anggota Uji', status: 'aktif', membership_status: 'ACTIVE' },
+      ],
+      memberDeposits: [
+        {
+          id: 'dep-valid-1',
+          member_id: 'mem-1',
+          deposit_type_id: 'dt-wajib',
+          deposit_type_code: 'WAJIB',
+          balance: 100_000,
+          total_in_all_time: 100_000,
+          total_out_all_time: 0,
+          last_paid_period: '2026-03',
+          custom_monthly_rate: null,
+          status: 'ACTIVE',
+          is_terminated: 0,
+          monthly_summary_json: JSON.stringify({
+            '2026-03': { in: 100_000, out: 0, end_bal: 100_000, paid: true, refs: ['DEP-VALID-REF'] },
+          }),
+          yearly_summary_json: '{}',
+          created_at: '2026-03-01T00:00:00Z',
+          updated_at: '2026-03-01T00:00:00Z',
+        },
+      ],
+      cashFlows: [
+        {
+          id: '318a8b9e-0000-0000-0000-000000000001',
+          direction: 'in',
+          amount: 200_000,
+          category: 'SIMPANAN',
+          reference_id: 'DEP-MISSING-1',
+          description: 'Sisa data uji kas masuk orphan',
+          transaction_date: '2026-02-10',
+          created_at: '2026-02-10T08:00:00Z',
+        },
+        {
+          id: '38b91702-0000-0000-0000-000000000002',
+          direction: 'out',
+          amount: 50_000,
+          category: 'PENARIKAN_SIMPANAN',
+          reference_id: 'DEP-MISSING-2',
+          description: 'Sisa data uji kas keluar orphan',
+          transaction_date: '2026-03-05',
+          created_at: '2026-03-05T08:00:00Z',
+        },
+        {
+          id: 'cf-valid-deposit-row',
+          direction: 'in',
+          amount: 100_000,
+          category: 'SIMPANAN',
+          reference_id: 'DEP-VALID-REF',
+          description: 'Setoran valid anggota',
+          transaction_date: '2026-03-01',
+          created_at: '2026-03-01T08:00:00Z',
+        },
+      ],
+      fiscalSummaries: [
+        { fiscal_year: 2026, period_month: 1, needs_recalc: 0, updated_at: '2026-01-31T00:00:00Z' },
+        { fiscal_year: 2026, period_month: 2, needs_recalc: 0, updated_at: '2026-02-28T00:00:00Z' },
+        { fiscal_year: 2026, period_month: 3, needs_recalc: 0, updated_at: '2026-03-31T00:00:00Z' },
+      ],
+    });
+
+    // Enforce admin only
+    const deniedRes = await auditOrphanSyncPost(
+      makeSyncContext(
+        { action: 'delete_orphan_cash_flow', cashFlowIds: ['318a8b9e-0000-0000-0000-000000000001'] },
+        db,
+        makeAuthUser('operator')
+      )
+    );
+    expect(deniedRes.status).toBe(403);
+
+    // Attempt to delete both orphan rows + 1 valid referenced row
+    const res = await auditOrphanSyncPost(
+      makeSyncContext(
+        {
+          action: 'delete_orphan_cash_flow',
+          cashFlowIds: [
+            '318a8b9e-0000-0000-0000-000000000001',
+            '38b91702-0000-0000-0000-000000000002',
+            'cf-valid-deposit-row',
+          ],
+        },
+        db
+      )
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = (await res.json()) as {
+      ok: boolean;
+      action: string;
+      deletedCount: number;
+      skippedCount: number;
+      netCashImpact: number;
+      earliestAffectedDate: string | null;
+    };
+    expect(body).toEqual({
+      ok: true,
+      action: 'delete_orphan_cash_flow',
+      deletedCount: 2,
+      skippedCount: 1,
+      netCashImpact: -150_000, // deleting +200k in (-200k) and -50k out (+50k) => -150k
+      earliestAffectedDate: '2026-02-10',
+    });
+
+    // Valid cash_flow row MUST remain untouched
+    expect(state.cashFlows).toHaveLength(1);
+    expect(state.cashFlows[0]!.id).toBe('cf-valid-deposit-row');
+
+    // fiscal_monthly_summaries dirty from Feb (month 2) onwards, Jan (month 1) untouched
+    expect(state.fiscalSummaries[0]!.needs_recalc).toBe(0);
+    expect(state.fiscalSummaries[1]!.needs_recalc).toBe(1);
+    expect(state.fiscalSummaries[2]!.needs_recalc).toBe(1);
+
+    // Round-trip scan now reports 0 anomalies
+    const rescan = await auditOrphanScanGet(
+      makeScanContext('https://example.com/api/audit-orphan/scan?year=2026', db)
+    );
+    expect(rescan.status).toBe(200);
+    const rescanBody = (await rescan.json()) as ConsistencyScanResult;
+    expect(rescanBody.totalIssues).toBe(0);
+
+    for (const q of executedSql) {
+      expect(q.sql.toUpperCase()).not.toContain('AUDIT_LOGS');
+    }
+  });
+
+  it('backfill_pos_cash_flow: restores missing POS cash_flow for live completed cash sales, skips historical imports & already-covered sales, and marks fiscal_monthly_summaries dirty', async () => {
+    const { db, state, executedSql } = createStatefulSyncDb({
+      sales: [
+        {
+          id: 'sale-live-missing',
+          sale_number: 'POS-20260410-001',
+          member_id: null,
+          shift_id: 'shift-1',
+          notes: null,
+          paid_cash: 125_000,
+          total_amount: 125_000,
+          payment_scheme: 'cash',
+          sale_status: 'completed',
+          transaction_date: '2026-04-10',
+          created_at: '2026-04-10T10:00:00Z',
+        },
+        {
+          id: 'sale-historical-import',
+          sale_number: '100234',
+          member_id: null,
+          shift_id: null,
+          notes: 'Import riwayat penjualan 2026',
+          paid_cash: 75_000,
+          total_amount: 75_000,
+          payment_scheme: 'cash',
+          sale_status: 'completed',
+          transaction_date: '2026-04-11',
+          created_at: '2026-04-11T10:00:00Z',
+        },
+        {
+          id: 'sale-already-covered',
+          sale_number: 'POS-20260412-002',
+          member_id: null,
+          shift_id: 'shift-1',
+          notes: null,
+          paid_cash: 50_000,
+          total_amount: 50_000,
+          payment_scheme: 'cash',
+          sale_status: 'completed',
+          transaction_date: '2026-04-12',
+          created_at: '2026-04-12T10:00:00Z',
+        },
+      ],
+      cashFlows: [
+        {
+          id: 'cf-existing-pos',
+          direction: 'in',
+          amount: 50_000,
+          category: 'Penjualan POS',
+          reference_id: 'sale-already-covered',
+          description: 'Penjualan POS POS-20260412-002',
+          transaction_date: '2026-04-12',
+          created_at: '2026-04-12T10:00:00Z',
+        },
+      ],
+      fiscalSummaries: [
+        { fiscal_year: 2026, period_month: 3, needs_recalc: 0, updated_at: '2026-03-31T00:00:00Z' },
+        { fiscal_year: 2026, period_month: 4, needs_recalc: 0, updated_at: '2026-04-30T00:00:00Z' },
+      ],
+    });
+
+    const res = await auditOrphanSyncPost(
+      makeSyncContext(
+        {
+          action: 'backfill_pos_cash_flow',
+          saleIds: ['sale-live-missing', 'sale-historical-import', 'sale-already-covered'],
+        },
+        db
+      )
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = (await res.json()) as {
+      ok: boolean;
+      action: string;
+      insertedCount: number;
+      skippedCount: number;
+      earliestAffectedDate: string | null;
+    };
+    expect(body).toEqual({
+      ok: true,
+      action: 'backfill_pos_cash_flow',
+      insertedCount: 1,
+      skippedCount: 2,
+      earliestAffectedDate: '2026-04-10',
+    });
+
+    const inserted = state.cashFlows.find((cf) => cf.reference_id === 'sale-live-missing');
+    expect(inserted).toBeDefined();
+    expect(inserted?.direction).toBe('in');
+    expect(inserted?.amount).toBe(125_000);
+    expect(inserted?.category).toBe('Penjualan POS');
+    expect(inserted?.transaction_date).toBe('2026-04-10');
+
+    expect(state.fiscalSummaries[0]!.needs_recalc).toBe(0);
+    expect(state.fiscalSummaries[1]!.needs_recalc).toBe(1);
+
+    // Round-trip scan now reports 0 anomalies
+    const rescan = await auditOrphanScanGet(
+      makeScanContext('https://example.com/api/audit-orphan/scan?year=2026', db)
+    );
+    expect(rescan.status).toBe(200);
+    const rescanBody = (await rescan.json()) as ConsistencyScanResult;
+    expect(rescanBody.totalIssues).toBe(0);
+
+    for (const q of executedSql) {
+      expect(q.sql.toUpperCase()).not.toContain('AUDIT_LOGS');
     }
   });
 });
