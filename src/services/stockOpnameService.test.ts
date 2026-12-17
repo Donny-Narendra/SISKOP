@@ -708,4 +708,64 @@ describe('stockOpnameService', () => {
     expect(bundle.operators[0].id).toBe('op-1');
     expect(bundle.allOperators).toHaveLength(3);
   });
+
+  it('caches getOperatorBlindTasks for 15s, marks origin, patches in-place on submit, and clears on clearAllMasterSyncCache', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      tasks: [
+        {
+          id: 'bt-1',
+          cycle_id: 'c1',
+          cycle_number: 1,
+          slot_index: 0,
+          product_id: 'p1',
+          sku: 'SKU-1',
+          product_name: 'Gula 1kg',
+          unit: 'pcs',
+          category_group: 'Sembako',
+          scheduled_date: '2026-12-17',
+          status: 'pending',
+          is_reassigned: false,
+          is_recount_task: false,
+          observed_qty: null,
+          counted_at: null,
+          recount_qty: null,
+          recounted_at: null,
+          notes: null,
+        },
+      ],
+    });
+
+    const first = await getOperatorBlindTasks('op-1', '2026-12-17');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(getDataOrigin(first[0])).toBe('D1_LIVE');
+
+    // Second call within 15s cooldown hits cache (0 extra network calls)
+    const second = await getOperatorBlindTasks('op-1', '2026-12-17');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(getDataOrigin(second[0])).toBe('INDEXEDDB_CACHE');
+
+    // Submit blind count patches cached task in-place without invalidating 15s cooldown
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      task: {
+        id: 'bt-1',
+        status: 'counted',
+        observed_qty: 14,
+        counted_at: '2026-12-17T10:00:00Z',
+        notes: null,
+      },
+    });
+    const saved = await submitOperatorBlindCount('bt-1', 14);
+    expect(getDataOrigin(saved)).toBe('D1_LIVE');
+
+    const afterPatch = await getOperatorBlindTasks('op-1', '2026-12-17');
+    expect(apiFetch).toHaveBeenCalledTimes(2); // 1 initial fetch + 1 submit, 0 refetch
+    expect(afterPatch[0].status).toBe('counted');
+    expect(afterPatch[0].observed_qty).toBe(14);
+
+    // Logout / master cache clear purges operator blind tasks cache
+    await clearAllMasterSyncCache();
+    vi.mocked(apiFetch).mockResolvedValueOnce({ tasks: [] });
+    await getOperatorBlindTasks('op-1', '2026-12-17');
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+  });
 });
