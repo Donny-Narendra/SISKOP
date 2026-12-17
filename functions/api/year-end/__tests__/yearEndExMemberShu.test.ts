@@ -483,6 +483,11 @@ function createMockDb(seed?: Partial<MockDataset>) {
         .filter((cf) => cf.eff_date <= endDate)
         .sort((a, b) => a.eff_date.localeCompare(b.eff_date));
     }
+    if (sql.includes('JOIN sale_items si') || sql.includes('FROM sale_items si')) {
+      const start = String(bindings[0]);
+      const end = String(bindings[1]);
+      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
+    }
     if (sql.includes('FROM sales') && sql.includes('paid_credit > 0')) {
       return data.sales.filter((s) => s.sale_status.toLowerCase() === 'completed' && s.paid_credit > 0);
     }
@@ -492,11 +497,6 @@ function createMockDb(seed?: Partial<MockDataset>) {
         const eff = s.transaction_date || s.created_at.slice(0, 10);
         return s.sale_status.toLowerCase() === 'completed' && eff <= endDate;
       });
-    }
-    if (sql.includes('FROM sale_items si')) {
-      const start = String(bindings[0]);
-      const end = String(bindings[1]);
-      return data.saleItems.filter((si) => si.eff_date >= start && si.eff_date <= end);
     }
     if (sql.includes('FROM store_credit_payments')) {
       return data.storeCreditPayments;

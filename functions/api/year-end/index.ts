@@ -187,6 +187,13 @@ export interface YearEndClosingPreviewD1 {
   deferredStoreCreditMargin: number;
   activeStoreCreditCount: number;
   activeDebtorCount: number;
+  liquidity?: {
+    fiscalYear: number;
+    unpaidStoreCreditBalance: number;
+    deferredStoreCreditMargin: number;
+    activeStoreCreditCount: number;
+    activeDebtorCount: number;
+  };
   realizedCashShu: number;
   shuDistributionBasis: ShuDistributionBasis;
   distributableShuBase: number;
@@ -757,77 +764,38 @@ function mapClosingRecord(row: Record<string, unknown>): FiscalYearClosingRecord
   };
 }
 
-async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
+function computeAnnualShuLiquidityFromDatasets(params: {
+  fiscalYear: number;
+  sales: Array<{
+    id: string;
+    member_id: string | null;
+    total_amount: number;
+    paid_credit: number;
+    transaction_date: string | null;
+    period_year: number | null;
+    period_month: number | null;
+    created_at: string;
+  }>;
+  saleItems: Array<{
+    sale_id: string;
+    qty: number;
+    item_buy_price: number;
+    master_buy_price: number | null;
+  }>;
+  flexibleCredits: FlexibleCreditSummaryQueryRow[];
+}) {
+  const { fiscalYear, sales, saleItems, flexibleCredits } = params;
   const yearStartDate = `${fiscalYear}-01-01`;
   const yearEndDate = `${fiscalYear}-12-31`;
 
-  const [salesRes, saleItemsRes, scPayRes, flexBonRes] = await Promise.all([
-    db
-      .prepare(
-        `SELECT id, member_id, total_amount, paid_credit, sale_status,
-                transaction_date, period_year, period_month, created_at
-         FROM sales
-         WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
-           AND paid_credit > 0`
-      )
-      .all<{
-        id: string;
-        member_id: string | null;
-        total_amount: number;
-        paid_credit: number;
-        sale_status: string;
-        transaction_date: string | null;
-        period_year: number | null;
-        period_month: number | null;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
-        `SELECT si.sale_id, si.qty, si.buy_price AS item_buy_price, p.buy_price AS master_buy_price
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         LEFT JOIN products p ON p.id = si.product_id
-         WHERE LOWER(COALESCE(s.sale_status, 'completed')) = 'completed'
-           AND s.paid_credit > 0`
-      )
-      .all<{
-        sale_id: string;
-        qty: number;
-        item_buy_price: number;
-        master_buy_price: number | null;
-      }>(),
-    db
-      .prepare(
-        `SELECT sale_id, member_id, amount, transaction_date, period_year, period_month, payment_date, created_at
-         FROM store_credit_payments`
-      )
-      .all<{
-        sale_id: string | null;
-        member_id: string | null;
-        amount: number;
-        transaction_date: string | null;
-        period_year: number | null;
-        period_month: number | null;
-        payment_date: string | null;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
-        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
-                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
-         FROM flexible_credits
-         WHERE credit_type = 'BON_TOKO'`
-      )
-      .all<FlexibleCreditSummaryQueryRow>(),
-  ]);
-
   const flexBon = analyzeFlexibleCreditsForPeriod(
-    flexBonRes.results ?? [],
+    flexibleCredits,
     yearEndDate,
     yearStartDate
   ).byType.BON_TOKO;
 
-  const creditSales = (salesRes.results ?? []).filter((s) => {
+  const creditSales = sales.filter((s) => {
+    if (toIntRupiah(s.paid_credit, 0) <= 0) return false;
     const effDate = resolveRowEffectiveYmd(s);
     return !effDate || (effDate >= yearStartDate && effDate <= yearEndDate);
   });
@@ -843,7 +811,7 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
   }
 
   const costBySaleId = new Map<string, number>();
-  for (const si of saleItemsRes.results ?? []) {
+  for (const si of saleItems) {
     const qty = Math.max(0, toIntRupiah(si.qty, 0));
     const unitBuy =
       toIntRupiah(si.item_buy_price, 0) > 0
@@ -852,28 +820,11 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
     costBySaleId.set(si.sale_id, (costBySaleId.get(si.sale_id) || 0) + qty * unitBuy);
   }
 
-  const creditSaleIds = new Set(creditSales.map((s) => s.id));
-  const paidBySaleId = new Map<string, number>();
   const unlinkedPaidByMember = new Map<string, number>();
-
   for (const [mId, bucket] of flexBon.byMember.entries()) {
     const paidForYearSales = Math.max(0, bucket.paidAsOf - bucket.beforeAdded);
     if (paidForYearSales > 0) {
       unlinkedPaidByMember.set(mId, paidForYearSales);
-    }
-  }
-
-  for (const p of scPayRes.results ?? []) {
-    if (p.member_id && flexBon.memberIds.has(p.member_id)) continue;
-    if (p.sale_id && flexBon.refs.has(p.sale_id)) continue;
-    const pDate = resolveRowEffectiveYmd(p, 'payment_date');
-    if (pDate && pDate > yearEndDate) continue;
-    const amt = Math.max(0, toIntRupiah(p.amount, 0));
-    if (amt <= 0) continue;
-    if (p.sale_id && creditSaleIds.has(p.sale_id)) {
-      paidBySaleId.set(p.sale_id, (paidBySaleId.get(p.sale_id) || 0) + amt);
-    } else if (!p.sale_id && p.member_id) {
-      unlinkedPaidByMember.set(p.member_id, (unlinkedPaidByMember.get(p.member_id) || 0) + amt);
     }
   }
 
@@ -891,7 +842,7 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
   for (const s of sortedSales) {
     const paidCredit = Math.max(0, toIntRupiah(s.paid_credit, 0));
     const totalAmount = Math.max(paidCredit, toIntRupiah(s.total_amount, 0));
-    let appliedPaid = paidBySaleId.get(s.id) || 0;
+    let appliedPaid = 0;
     const remAfterDirect = Math.max(0, paidCredit - appliedPaid);
     if (remAfterDirect > 0 && s.member_id) {
       const pool = unlinkedPaidByMember.get(s.member_id) || 0;
@@ -921,6 +872,67 @@ async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
     activeStoreCreditCount,
     activeDebtorCount: activeDebtorIds.size,
   };
+}
+
+async function computeAnnualShuLiquidityD1(db: D1Database, fiscalYear: number) {
+  const yearStartDate = `${fiscalYear}-01-01`;
+  const yearEndDate = `${fiscalYear}-12-31`;
+
+  const [salesRes, saleItemsRes, flexBonRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, member_id, total_amount, paid_credit, sale_status,
+                transaction_date, period_year, period_month, created_at
+         FROM sales
+         WHERE sale_status = 'completed'
+           AND transaction_date >= ? AND transaction_date <= ?
+           AND paid_credit > 0`
+      )
+      .bind(yearStartDate, yearEndDate)
+      .all<{
+        id: string;
+        member_id: string | null;
+        total_amount: number;
+        paid_credit: number;
+        sale_status: string;
+        transaction_date: string | null;
+        period_year: number | null;
+        period_month: number | null;
+        created_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT si.sale_id, si.qty, si.buy_price AS item_buy_price, p.buy_price AS master_buy_price
+         FROM sales s
+         JOIN sale_items si ON si.sale_id = s.id
+         LEFT JOIN products p ON p.id = si.product_id
+         WHERE s.sale_status = 'completed'
+           AND s.transaction_date >= ? AND s.transaction_date <= ?
+           AND s.paid_credit > 0`
+      )
+      .bind(yearStartDate, yearEndDate)
+      .all<{
+        sale_id: string;
+        qty: number;
+        item_buy_price: number;
+        master_buy_price: number | null;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+         FROM flexible_credits
+         WHERE credit_type = 'BON_TOKO'`
+      )
+      .all<FlexibleCreditSummaryQueryRow>(),
+  ]);
+
+  return computeAnnualShuLiquidityFromDatasets({
+    fiscalYear,
+    sales: salesRes.results ?? [],
+    saleItems: saleItemsRes.results ?? [],
+    flexibleCredits: flexBonRes.results ?? [],
+  });
 }
 
 export async function computeYearEndPreviewD1(
@@ -1147,6 +1159,7 @@ export async function computeYearEndPreviewD1(
       deferredStoreCreditMargin: liquidity.deferredStoreCreditMargin,
       activeStoreCreditCount: liquidity.activeStoreCreditCount,
       activeDebtorCount: liquidity.activeDebtorCount,
+      liquidity,
       realizedCashShu: Math.max(0, closing.net_shu_amount - liquidity.deferredStoreCreditMargin),
       shuDistributionBasis: closing.shu_distribution_basis,
       distributableShuBase: closing.net_shu_amount,
@@ -1173,32 +1186,29 @@ export async function computeYearEndPreviewD1(
 
   const yearStartDate = `${fiscalYear}-01-01`;
   const yearEndDate = `${fiscalYear}-12-31`;
+  const opnameStartIso = `${yearStartDate}T00:00:00.000Z`;
+  const opnameEndIso = `${yearEndDate}T23:59:59.999Z`;
 
   const [
     cfRes,
     salesRes,
     saleItemsRes,
     loansRes,
-    repaymentsRes,
-    schedulesRes,
-    scPayRes,
     anggotaRes,
     memberDepositsRes,
-    depositTxRes,
     opnameRes,
     refClosingRow,
-    liquidity,
     flexibleCreditsRes,
     pendingSettlementsRes,
   ] = await Promise.all([
     db
       .prepare(
         `SELECT id, direction, amount, category, reference_id, description,
-                COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) AS eff_date,
+                transaction_date AS eff_date,
                 created_at
          FROM cash_flow
-         WHERE COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?
-         ORDER BY eff_date ASC, created_at ASC`
+         WHERE transaction_date <= ?
+         ORDER BY transaction_date ASC, created_at ASC`
       )
       .bind(yearEndDate)
       .all<{
@@ -1216,8 +1226,8 @@ export async function computeYearEndPreviewD1(
         `SELECT id, member_id, total_amount, paid_cash, paid_credit, sale_status,
                 transaction_date, period_year, period_month, created_at
          FROM sales
-         WHERE LOWER(COALESCE(sale_status, 'completed')) = 'completed'
-           AND COALESCE(NULLIF(transaction_date, ''), substr(created_at, 1, 10)) <= ?`
+         WHERE sale_status = 'completed'
+           AND transaction_date <= ?`
       )
       .bind(yearEndDate)
       .all<{
@@ -1235,11 +1245,11 @@ export async function computeYearEndPreviewD1(
     db
       .prepare(
         `SELECT si.sale_id, si.qty, si.buy_price AS item_buy_price, p.buy_price AS master_buy_price
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
+         FROM sales s
+         JOIN sale_items si ON si.sale_id = s.id
          LEFT JOIN products p ON p.id = si.product_id
-         WHERE LOWER(COALESCE(s.sale_status, 'completed')) = 'completed'
-           AND COALESCE(NULLIF(s.transaction_date, ''), substr(s.created_at, 1, 10)) BETWEEN ? AND ?`
+         WHERE s.sale_status = 'completed'
+           AND s.transaction_date >= ? AND s.transaction_date <= ?`
       )
       .bind(yearStartDate, yearEndDate)
       .all<{
@@ -1263,62 +1273,6 @@ export async function computeYearEndPreviewD1(
           start_date: string | null;
         }
       >(),
-    db
-      .prepare(
-        `SELECT id, loan_id, schedule_id, amount_paid, principal_portion, margin_portion,
-                period_year, period_month, transaction_date, payment_date,
-                payment_method, receipt_number, notes, created_at
-         FROM loan_repayments`
-      )
-      .all<{
-        id: string;
-        loan_id: string;
-        schedule_id: string | null;
-        amount_paid: number;
-        principal_portion: number;
-        margin_portion: number;
-        period_year: number | null;
-        period_month: number | null;
-        transaction_date: string | null;
-        payment_date: string | null;
-        payment_method: string | null;
-        receipt_number: string | null;
-        notes: string | null;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
-        `SELECT id, target_amount, principal_portion, margin_portion, paid_amount, status
-         FROM loan_schedules`
-      )
-      .all<{
-        id: string;
-        target_amount: number;
-        principal_portion: number;
-        margin_portion: number;
-        paid_amount?: number | null;
-        status?: string | null;
-      }>(),
-    db
-      .prepare(
-        `SELECT scp.id, scp.sale_id, scp.member_id, scp.amount, scp.transaction_date,
-                scp.period_year, scp.period_month, scp.payment_date, scp.created_at,
-                s.member_id AS sale_member_id
-         FROM store_credit_payments scp
-         LEFT JOIN sales s ON s.id = scp.sale_id`
-      )
-      .all<{
-        id: string;
-        sale_id: string | null;
-        member_id: string | null;
-        amount: number;
-        transaction_date: string | null;
-        period_year: number | null;
-        period_month: number | null;
-        payment_date: string | null;
-        created_at: string;
-        sale_member_id: string | null;
-      }>(),
     db
       .prepare(
         `SELECT id, nrp, nama, tanggal_lahir, nomor_referensi, satker, status, membership_status
@@ -1353,25 +1307,11 @@ export async function computeYearEndPreviewD1(
       }>(),
     db
       .prepare(
-        `SELECT id, member_deposit_id, transaction_type, amount, for_year, transaction_date, created_at
-         FROM deposit_transactions`
-      )
-      .all<{
-        id: string;
-        member_deposit_id: string;
-        transaction_type: string;
-        amount: number;
-        for_year: number | null;
-        transaction_date: string | null;
-        created_at: string;
-      }>(),
-    db
-      .prepare(
         `SELECT qty_in, qty_out, unit_cost
          FROM stock_opname_adjustments
-         WHERE substr(created_at, 1, 10) BETWEEN ? AND ?`
+         WHERE created_at >= ? AND created_at <= ?`
       )
-      .bind(yearStartDate, yearEndDate)
+      .bind(opnameStartIso, opnameEndIso)
       .all<{ qty_in: number; qty_out: number; unit_cost: number }>(),
     db
       .prepare(
@@ -1383,7 +1323,6 @@ export async function computeYearEndPreviewD1(
       )
       .bind(fiscalYear)
       .first<{ period_month: number; cutoff_date: string }>(),
-    computeAnnualShuLiquidityD1(db, fiscalYear),
     db
       .prepare(
         `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
@@ -1425,6 +1364,20 @@ export async function computeYearEndPreviewD1(
         a_membership_status: string | null;
       }>(),
   ]);
+
+  // 4 tabel legacy sudah 100% cutover ke 3 Mesin aktif — 0 scan tabel legacy
+  const repaymentsRes = { results: [] as Array<{ id: string; loan_id: string; schedule_id: string | null; amount_paid: number; principal_portion: number; margin_portion: number; period_year: number | null; period_month: number | null; transaction_date: string | null; payment_date: string | null; payment_method: string | null; receipt_number: string | null; notes: string | null; created_at: string }> };
+  const schedulesRes = { results: [] as Array<{ id: string; target_amount: number; principal_portion: number; margin_portion: number; paid_amount?: number | null; status?: string | null }> };
+  const scPayRes = { results: [] as Array<{ id: string; sale_id: string | null; member_id: string | null; amount: number; transaction_date: string | null; period_year: number | null; period_month: number | null; payment_date: string | null; created_at: string; sale_member_id: string | null }> };
+  const depositTxRes = { results: [] as Array<{ id: string; member_deposit_id: string; transaction_type: string; amount: number; for_year: number | null; transaction_date: string | null; created_at: string }> };
+
+  // Hitung likuiditas langsung dari dataset yang sudah dimuat (0 double-read sales/sale_items)
+  const liquidity = computeAnnualShuLiquidityFromDatasets({
+    fiscalYear,
+    sales: salesRes.results ?? [],
+    saleItems: saleItemsRes.results ?? [],
+    flexibleCredits: flexibleCreditsRes.results ?? [],
+  });
 
   const flexYearEndAnalysis = analyzeFlexibleCreditsForPeriod(
     flexibleCreditsRes.results ?? [],
@@ -2017,6 +1970,7 @@ export async function computeYearEndPreviewD1(
     deferredStoreCreditMargin: liquidity.deferredStoreCreditMargin,
     activeStoreCreditCount: liquidity.activeStoreCreditCount,
     activeDebtorCount: liquidity.activeDebtorCount,
+    liquidity,
     realizedCashShu,
     shuDistributionBasis: basis,
     distributableShuBase: allocation.distributableShu,

@@ -286,7 +286,7 @@ function createMonthlyClosingTestDb(seed?: Partial<MockDataset>) {
           (r) => r.category.trim().toUpperCase().replace(/\s+/g, '_') === 'KLIRING_ANGGOTA_KELUAR'
         );
       }
-      if (norm.includes('BETWEEN ? AND ?')) {
+      if (norm.includes('BETWEEN ? AND ?') || (norm.includes('transaction_date >= ?') && norm.includes('transaction_date <= ?'))) {
         const start = String(bindings[0]);
         const end = String(bindings[1]);
         return data.cashFlow.filter((r) => {
