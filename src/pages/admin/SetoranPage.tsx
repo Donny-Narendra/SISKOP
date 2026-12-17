@@ -17,8 +17,7 @@ import {
   WalletCards,
 } from 'lucide-react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
-import { getSourceOrigin } from '../../utils/dataOrigin';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import SetoranReceiptModal from '../../components/setoran/SetoranReceiptModal';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useOptionalAuth } from '../../contexts/AuthContext';
@@ -488,7 +487,6 @@ export const SetoranPage: React.FC = () => {
 
   return (
     <AdminLayout>
-      <DataOriginScope origin={getSourceOrigin('member_deposits', 'INDEXEDDB_CACHE')}>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {/* Page Header */}
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
@@ -497,12 +495,15 @@ export const SetoranPage: React.FC = () => {
               <Wallet className="w-6 h-6" />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+              <h1
+                data-origin-static="true"
+                className="text-xl sm:text-2xl font-extrabold text-black tracking-tight"
+              >
                 Pusat Pembayaran Anggota
               </h1>
-              <p className="text-sm text-slate-500 mt-0.5">
+              <p data-origin-static="true" className="text-sm text-black mt-0.5">
                 Hitung tagihan tunggakan pasca cut-off hingga bulan terpilih dengan alokasi otomatis{' '}
-                <span className="font-semibold text-slate-700">FIFO</span> &amp; cetak kwitansi resmi.
+                <span className="font-semibold text-black">FIFO</span> &amp; cetak kwitansi resmi.
               </p>
             </div>
           </div>
@@ -527,7 +528,10 @@ export const SetoranPage: React.FC = () => {
             {/* Searchable Member Selector */}
             <div ref={memberDropdownRef} className="lg:col-span-7 relative">
               <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                <label
+                  data-origin-static="true"
+                  className="block text-xs font-bold uppercase tracking-wider text-black"
+                >
                   Cari &amp; Pilih Anggota (No. Ref / NRP / Nama / Satker)
                 </label>
                 <button
@@ -588,48 +592,74 @@ export const SetoranPage: React.FC = () => {
                       const noRefText = formatMemberNoRef(m.nomor_referensi);
                       const satkerText = formatMemberSatker(m.satker);
                       return (
-                        <button
+                        <DataOriginScope
                           key={m.id}
-                          type="button"
-                          onClick={() => handleSelectMember(m)}
-                          className={`w-full text-left px-4 py-2.5 hover:bg-emerald-50 transition-colors flex items-center justify-between gap-3 cursor-pointer ${
-                            selectedMember?.id === m.id ? 'bg-emerald-50/80' : ''
-                          }`}
+                          source={m}
+                          fallback="INDEXEDDB_CACHE"
                         >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
-                                No. Ref: {noRefText}
-                              </span>
-                              <span className="text-sm font-bold text-slate-900 truncate">
-                                {m.nama}
-                              </span>
-                              {String(m.membership_status || '').trim().toUpperCase() === 'RESIGNED_DEBT' && (
-                                <span className="text-[11px] font-semibold bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 rounded-full shrink-0">
-                                  Keluar — Sisa Kliring
+                          <button
+                            type="button"
+                            onClick={() => handleSelectMember(m)}
+                            className={`w-full text-left px-4 py-2.5 hover:bg-emerald-50 transition-colors flex items-center justify-between gap-3 cursor-pointer ${
+                              selectedMember?.id === m.id ? 'bg-emerald-50/80' : ''
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                                  <span data-origin-static="true">No. Ref: </span>
+                                  <DataOriginValue source={m} fallback="INDEXEDDB_CACHE">
+                                    {noRefText}
+                                  </DataOriginValue>
                                 </span>
-                              )}
-                              {satkerText && (
-                                <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
-                                  {satkerText}
+                                <DataOriginValue
+                                  source={m}
+                                  fallback="INDEXEDDB_CACHE"
+                                  className="text-sm font-bold truncate"
+                                >
+                                  {m.nama}
+                                </DataOriginValue>
+                                {String(m.membership_status || '').trim().toUpperCase() === 'RESIGNED_DEBT' && (
+                                  <span
+                                    data-origin-static="true"
+                                    className="text-[11px] font-semibold bg-purple-100 text-black border border-purple-300 px-2 py-0.5 rounded-full shrink-0"
+                                  >
+                                    Keluar — Sisa Kliring
+                                  </span>
+                                )}
+                                {satkerText && (
+                                  <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                                    <DataOriginValue source={m} fallback="INDEXEDDB_CACHE">
+                                      {satkerText}
+                                    </DataOriginValue>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 mt-1 flex-wrap text-xs text-slate-500">
+                                <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                                  <span data-origin-static="true">NRP: </span>
+                                  <DataOriginValue source={m} fallback="INDEXEDDB_CACHE">
+                                    {m.nrp || '-'}
+                                  </DataOriginValue>
                                 </span>
-                              )}
+                                {m.tanggal_lahir && (
+                                  <span>
+                                    <span data-origin-static="true">Tgl Lahir: </span>
+                                    <DataOriginValue source={m} fallback="INDEXEDDB_CACHE">
+                                      {formatTanggalLahirWithAge(m.tanggal_lahir)}
+                                    </DataOriginValue>
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2 mt-1 flex-wrap text-xs text-slate-500">
-                              <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
-                                NRP: {m.nrp || '-'}
-                              </span>
-                              {m.tanggal_lahir && (
-                                <span>
-                                  Tgl Lahir: {formatTanggalLahirWithAge(m.tanggal_lahir)}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <span className="text-xs font-semibold text-emerald-700 shrink-0">
-                            Pilih
-                          </span>
-                        </button>
+                            <span
+                              data-origin-static="true"
+                              className="text-xs font-semibold text-black shrink-0"
+                            >
+                              Pilih
+                            </span>
+                          </button>
+                        </DataOriginScope>
                       );
                     })
                   )}
@@ -639,7 +669,10 @@ export const SetoranPage: React.FC = () => {
 
             {/* Target Billing Month */}
             <div className="lg:col-span-2">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+              <label
+                data-origin-static="true"
+                className="block text-xs font-bold uppercase tracking-wider text-black mb-1.5"
+              >
                 Sampai Bulan
               </label>
               <div className="relative">
@@ -660,7 +693,10 @@ export const SetoranPage: React.FC = () => {
 
             {/* Target Billing Year */}
             <div className="lg:col-span-2">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+              <label
+                data-origin-static="true"
+                className="block text-xs font-bold uppercase tracking-wider text-black mb-1.5"
+              >
                 Tahun
               </label>
               <select
@@ -727,19 +763,27 @@ export const SetoranPage: React.FC = () => {
             </div>
           </div>
         ) : billingSummary ? (
-          <>
+          <DataOriginScope origin="D1_LIVE" className="space-y-6">
             {/* Member & Cumulative Summary KPIs */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                <span
+                  data-origin-static="true"
+                  className="text-xs font-bold uppercase tracking-wider text-black"
+                >
                   Anggota Terpilih
                 </span>
-                <div className="text-base font-extrabold text-slate-900 mt-1 truncate">
-                  {billingSummary.member.nama}
+                <div className="text-base font-extrabold mt-1 truncate">
+                  <DataOriginValue origin="D1_LIVE">
+                    {billingSummary.member.nama}
+                  </DataOriginValue>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
-                  <span className="font-mono text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
-                    No. Ref: {formatMemberNoRef(selectedMember.nomor_referensi)}
+                  <span className="font-mono text-[11px] font-semibold bg-indigo-50 border border-indigo-200/70 px-1.5 py-0.5 rounded shrink-0">
+                    <span data-origin-static="true">No. Ref: </span>
+                    <DataOriginValue origin="D1_LIVE">
+                      {formatMemberNoRef(selectedMember.nomor_referensi)}
+                    </DataOriginValue>
                   </span>
                   {String(
                     billingSummary.member.membership_status ||
@@ -748,48 +792,69 @@ export const SetoranPage: React.FC = () => {
                   )
                     .trim()
                     .toUpperCase() === 'RESIGNED_DEBT' && (
-                    <span className="text-[11px] font-semibold bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 rounded-full shrink-0">
+                    <span
+                      data-origin-static="true"
+                      className="text-[11px] font-semibold bg-purple-100 text-black border border-purple-300 px-2 py-0.5 rounded-full shrink-0"
+                    >
                       Keluar — Sisa Kliring
                     </span>
                   )}
                   {formatMemberSatker(selectedMember.satker) && (
-                    <span className="text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
-                      {formatMemberSatker(selectedMember.satker)}
+                    <span className="text-[11px] font-medium bg-emerald-50 border border-emerald-200/70 px-2 py-0.5 rounded-full shrink-0">
+                      <DataOriginValue origin="D1_LIVE">
+                        {formatMemberSatker(selectedMember.satker)}
+                      </DataOriginValue>
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 mt-1.5">
-                  <span className="font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
-                    NRP: {billingSummary.member.nrp || '-'}
+                  <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+                    <span data-origin-static="true">NRP: </span>
+                    <DataOriginValue origin="D1_LIVE">
+                      {billingSummary.member.nrp || '-'}
+                    </DataOriginValue>
                   </span>
                   {billingSummary.member.tanggal_lahir ? (
                     <span>
-                      Tgl Lahir: {formatTanggalLahirWithAge(billingSummary.member.tanggal_lahir)}
+                      <span data-origin-static="true">Tgl Lahir: </span>
+                      <DataOriginValue origin="D1_LIVE">
+                        {formatTanggalLahirWithAge(billingSummary.member.tanggal_lahir)}
+                      </DataOriginValue>
                     </span>
                   ) : null}
                 </div>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                <span
+                  data-origin-static="true"
+                  className="text-xs font-bold uppercase tracking-wider text-black"
+                >
                   Total Tagihan s/d {selectedPeriodLabel}
                 </span>
-                <div className="text-xl font-extrabold text-slate-900 font-mono mt-1">
-                  {formatCurrency(billingSummary.totalTagihan)}
+                <div className="text-xl font-extrabold font-mono mt-1">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatCurrency(billingSummary.totalTagihan)}
+                  </DataOriginValue>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
+                <div data-origin-static="true" className="text-[11px] text-black mt-0.5">
                   {billingSummary.items.length} pos kewajiban aktif
                 </div>
               </div>
 
               <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 shadow-xs">
-                <span className="text-xs font-bold uppercase tracking-wider text-amber-700">
+                <span
+                  data-origin-static="true"
+                  className="text-xs font-bold uppercase tracking-wider text-black"
+                >
                   Tunggakan Lampau
                 </span>
-                <div className="text-xl font-extrabold text-amber-800 font-mono mt-1">
-                  {formatCurrency(billingSummary.totalTunggakan)}
+                <div className="text-xl font-extrabold font-mono mt-1">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatCurrency(billingSummary.totalTunggakan)}
+                  </DataOriginValue>
                 </div>
-                <div className="text-[11px] text-amber-700/90 mt-0.5">
+                <div data-origin-static="true" className="text-[11px] text-black mt-0.5">
                   {billingSummary.savingsCutoffDate
                     ? `Pasca cut-off: ${billingSummary.savingsCutoffDate}`
                     : 'Periode sebelum bulan terpilih'}
@@ -797,13 +862,18 @@ export const SetoranPage: React.FC = () => {
               </div>
 
               <div className="bg-sky-50/70 border border-sky-200 rounded-2xl p-4 shadow-xs">
-                <span className="text-xs font-bold uppercase tracking-wider text-sky-700">
+                <span
+                  data-origin-static="true"
+                  className="text-xs font-bold uppercase tracking-wider text-black"
+                >
                   Kewajiban Bulan Ini
                 </span>
-                <div className="text-xl font-extrabold text-sky-900 font-mono mt-1">
-                  {formatCurrency(billingSummary.totalBulanIni)}
+                <div className="text-xl font-extrabold font-mono mt-1">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatCurrency(billingSummary.totalBulanIni)}
+                  </DataOriginValue>
                 </div>
-                <div className="text-[11px] text-sky-700 mt-0.5">
+                <div data-origin-static="true" className="text-[11px] text-black mt-0.5">
                   Periode {selectedPeriodLabel}
                 </div>
               </div>
@@ -834,13 +904,17 @@ export const SetoranPage: React.FC = () => {
               <div className="lg:col-span-8 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-sm font-bold uppercase tracking-wider text-slate-600">
+                    <h2
+                      data-origin-static="true"
+                      className="text-sm font-bold uppercase tracking-wider text-black"
+                    >
                       Rincian Tagihan Simpanan &amp; Pinjaman
                     </h2>
                     {lastBillsSyncedAt ? (
                       <span
                         data-testid="realtime-bills-badge"
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                        data-origin-static="true"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-black border border-emerald-200"
                       >
                         Realtime D1 • {lastBillsSyncedAt}
                       </span>
@@ -920,18 +994,19 @@ export const SetoranPage: React.FC = () => {
                               )}
                               <div>
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-base font-bold text-slate-900">
+                                  <DataOriginValue origin="D1_LIVE" className="text-base font-bold">
                                     {item.name}
-                                  </span>
+                                  </DataOriginValue>
                                   <span
+                                    data-origin-static="true"
                                     className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide ${
                                       fcBadge
                                         ? fcBadge.className
                                         : item.category === 'loan'
-                                        ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                        ? 'bg-indigo-50 text-black border border-indigo-200'
                                         : item.category === 'pokok'
-                                        ? 'bg-violet-50 text-violet-700 border border-violet-200'
-                                        : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                        ? 'bg-violet-50 text-black border border-violet-200'
+                                        : 'bg-slate-100 text-black border border-slate-200'
                                     }`}
                                   >
                                     {fcBadge
@@ -946,6 +1021,7 @@ export const SetoranPage: React.FC = () => {
                                 <div className="text-xs text-slate-500 mt-0.5">
                                   {isFlexibleCredit && fcDueMeta ? (
                                     <span
+                                      data-origin-static="true"
                                       className={`font-semibold ${
                                         fcDueMeta.tone === 'overdue'
                                           ? 'text-red-700'
@@ -963,16 +1039,22 @@ export const SetoranPage: React.FC = () => {
                                   ) : (
                                     <>
                                       {item.arrearsAmount > 0 ? (
-                                        <span className="text-amber-700 font-semibold">
-                                          Tunggakan: {formatCurrency(item.arrearsAmount)}
+                                        <span className="font-semibold">
+                                          <span data-origin-static="true">Tunggakan: </span>
+                                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                            {formatCurrency(item.arrearsAmount)}
+                                          </DataOriginValue>
                                         </span>
                                       ) : null}
                                       {item.arrearsAmount > 0 && item.currentMonthAmount > 0
                                         ? ' • '
                                         : null}
                                       {item.currentMonthAmount > 0 ? (
-                                        <span className="text-sky-700 font-semibold">
-                                          Bulan Ini: {formatCurrency(item.currentMonthAmount)}
+                                        <span className="font-semibold">
+                                          <span data-origin-static="true">Bulan Ini: </span>
+                                          <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                            {formatCurrency(item.currentMonthAmount)}
+                                          </DataOriginValue>
                                         </span>
                                       ) : null}
                                     </>
@@ -982,11 +1064,16 @@ export const SetoranPage: React.FC = () => {
                             </button>
 
                             <div className="text-left sm:text-right pl-8 sm:pl-0">
-                              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                              <div
+                                data-origin-static="true"
+                                className="text-[11px] font-semibold uppercase tracking-wider text-black"
+                              >
                                 Total Sisa Tagihan
                               </div>
-                              <div className="text-lg font-extrabold font-mono text-slate-900">
-                                {formatCurrency(item.totalDue)}
+                              <div className="text-lg font-extrabold font-mono">
+                                <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                  {formatCurrency(item.totalDue)}
+                                </DataOriginValue>
                               </div>
                             </div>
                           </div>
@@ -1033,12 +1120,12 @@ export const SetoranPage: React.FC = () => {
                                       : 'bg-sky-50 text-sky-800 border-sky-200'
                                   }`}
                                 >
-                                  <span>
+                                  <span data-origin-static="true">
                                     {m.label} ({m.statusLabel}):
                                   </span>
-                                  <span className="font-mono font-bold">
+                                  <DataOriginValue origin="D1_LIVE" className="font-mono font-bold">
                                     {formatCurrency(m.remaining)}
-                                  </span>
+                                  </DataOriginValue>
                                   {m.paidAmount > 0 ? (
                                     <span className="text-[10px] opacity-80">
                                       (Cicil)
@@ -1055,7 +1142,8 @@ export const SetoranPage: React.FC = () => {
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                 <label
                                   htmlFor={`pay-input-${item.id}`}
-                                  className="text-xs font-bold text-slate-700"
+                                  data-origin-static="true"
+                                  className="text-xs font-bold text-black"
                                 >
                                   {isFlexibleCredit
                                     ? `Nominal Angsuran ke-${nextInstallmentNo} (Rp)`
@@ -1134,22 +1222,32 @@ export const SetoranPage: React.FC = () => {
                                   </div>
                                 ) : currentPay < item.totalDue ? (
                                   <div className="bg-teal-50/70 border border-teal-200/80 rounded-xl px-3 py-2 text-xs text-teal-900">
-                                    <span className="font-bold">Angsuran ke-{nextInstallmentNo} (Nominal Bebas): </span>
-                                    Bayar {formatCurrency(currentPay)} • Sisa utang setelah bayar{' '}
-                                    <span className="font-mono font-bold">
-                                      {formatCurrency(item.totalDue - currentPay)}
+                                    <span data-origin-static="true" className="font-bold">
+                                      Angsuran ke-{nextInstallmentNo} (Nominal Bebas):{' '}
                                     </span>
+                                    <span data-origin-static="true">Bayar </span>
+                                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-mono font-bold">
+                                      {formatCurrency(currentPay)}
+                                    </DataOriginValue>
+                                    <span data-origin-static="true"> • Sisa utang setelah bayar </span>
+                                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-mono font-bold">
+                                      {formatCurrency(item.totalDue - currentPay)}
+                                    </DataOriginValue>
                                   </div>
                                 ) : null
                               ) : fifoPreview.length > 0 ? (
                                 <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl px-3 py-2 text-xs text-amber-900">
-                                  <span className="font-bold">Alokasi FIFO Otomatis: </span>
-                                  {fifoPreview
-                                    .map(
-                                      (entry) =>
-                                        `${entry.label} (${formatCurrency(entry.allocated)})`
-                                    )
-                                    .join(' + ')}
+                                  <span data-origin-static="true" className="font-bold">
+                                    Alokasi FIFO Otomatis:{' '}
+                                  </span>
+                                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
+                                    {fifoPreview
+                                      .map(
+                                        (entry) =>
+                                          `${entry.label} (${formatCurrency(entry.allocated)})`
+                                      )
+                                      .join(' + ')}
+                                  </DataOriginValue>
                                 </div>
                               ) : null}
                             </div>
@@ -1179,7 +1277,10 @@ export const SetoranPage: React.FC = () => {
                 <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-5">
                   <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100">
                     <CreditCard className="w-5 h-5 text-emerald-600" />
-                    <h2 className="text-base font-extrabold text-slate-900">
+                    <h2
+                      data-origin-static="true"
+                      className="text-base font-extrabold text-black"
+                    >
                       Ringkasan Pembayaran
                     </h2>
                   </div>
@@ -1187,7 +1288,7 @@ export const SetoranPage: React.FC = () => {
                   {/* Selected Lines Summary */}
                   <div className="space-y-2 text-xs">
                     {selectedPayableEntries.length === 0 ? (
-                      <p className="text-slate-400 italic py-2">
+                      <p data-origin-static="true" className="text-slate-500 italic py-2">
                         Belum ada tagihan yang dicentang untuk dibayar.
                       </p>
                     ) : (
@@ -1196,38 +1297,53 @@ export const SetoranPage: React.FC = () => {
                           key={`sum-${item.id}`}
                           className="flex items-center justify-between gap-2 text-slate-700"
                         >
-                          <span className="truncate font-medium">{item.name}</span>
-                          <span className="font-mono font-bold text-slate-900 shrink-0">
+                          <DataOriginValue origin="D1_LIVE" className="truncate font-medium">
+                            {item.name}
+                          </DataOriginValue>
+                          <DataOriginValue
+                            origin="VIRTUAL_COMPUTED"
+                            className="font-mono font-bold shrink-0"
+                          >
                             {formatCurrency(payAmount)}
-                          </span>
+                          </DataOriginValue>
                         </div>
                       ))
                     )}
                   </div>
 
                   <div className="pt-3 border-t border-slate-200 flex items-baseline justify-between">
-                    <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    <span
+                      data-origin-static="true"
+                      className="text-xs font-bold uppercase tracking-wider text-black"
+                    >
                       Total Pembayaran
                     </span>
-                    <span className="text-2xl font-extrabold font-mono text-emerald-700">
+                    <DataOriginValue
+                      origin="VIRTUAL_COMPUTED"
+                      className="text-2xl font-extrabold font-mono"
+                    >
                       {formatCurrency(totalSelectedPay)}
-                    </span>
+                    </DataOriginValue>
                   </div>
 
                   {/* Explicit Payment Method Selector: Potong Gaji (default), Tunai, Transfer Bank */}
                   <div className="space-y-2">
-                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                    <label
+                      data-origin-static="true"
+                      className="block text-xs font-bold uppercase tracking-wider text-black"
+                    >
                       Metode Pembayaran
                     </label>
                     <div className="grid grid-cols-2 gap-2.5">
                       <button
                         type="button"
+                        data-origin-static="true"
                         onClick={() => setPaymentMethod('potong_gaji')}
                         aria-pressed={paymentMethod === 'potong_gaji'}
                         className={`col-span-2 flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-sm font-semibold transition-all cursor-pointer ${
                           paymentMethod === 'potong_gaji'
-                            ? 'border-emerald-600 bg-emerald-50 text-emerald-800 ring-2 ring-emerald-500/20'
-                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            ? 'border-emerald-600 bg-emerald-50 text-black ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 bg-white text-black hover:bg-slate-50'
                         }`}
                       >
                         <WalletCards className="w-4 h-4 shrink-0" />
@@ -1236,12 +1352,13 @@ export const SetoranPage: React.FC = () => {
 
                       <button
                         type="button"
+                        data-origin-static="true"
                         onClick={() => setPaymentMethod('tunai')}
                         aria-pressed={paymentMethod === 'tunai'}
                         className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-sm font-semibold transition-all cursor-pointer ${
                           paymentMethod === 'tunai'
-                            ? 'border-emerald-600 bg-emerald-50 text-emerald-800 ring-2 ring-emerald-500/20'
-                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            ? 'border-emerald-600 bg-emerald-50 text-black ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 bg-white text-black hover:bg-slate-50'
                         }`}
                       >
                         <Banknote className="w-4 h-4 shrink-0" />
@@ -1250,12 +1367,13 @@ export const SetoranPage: React.FC = () => {
 
                       <button
                         type="button"
+                        data-origin-static="true"
                         onClick={() => setPaymentMethod('transfer_bank')}
                         aria-pressed={paymentMethod === 'transfer_bank'}
                         className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-sm font-semibold transition-all cursor-pointer ${
                           paymentMethod === 'transfer_bank'
-                            ? 'border-blue-600 bg-blue-50 text-blue-800 ring-2 ring-blue-500/20'
-                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            ? 'border-blue-600 bg-blue-50 text-black ring-2 ring-blue-500/20'
+                            : 'border-slate-200 bg-white text-black hover:bg-slate-50'
                         }`}
                       >
                         <Building2 className="w-4 h-4 shrink-0" />
@@ -1297,7 +1415,7 @@ export const SetoranPage: React.FC = () => {
                 </div>
               </div>
             </div>
-          </>
+          </DataOriginScope>
         ) : null}
       </div>
 
@@ -1307,7 +1425,6 @@ export const SetoranPage: React.FC = () => {
         isOpen={Boolean(activeReceipt)}
         onClose={() => setActiveReceipt(null)}
       />
-          </DataOriginScope>
     </AdminLayout>
   );
 };

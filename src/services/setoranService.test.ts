@@ -528,9 +528,15 @@ vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
 }));
 
-vi.mock('./depositManagementService', () => ({
-  ensureMandatoryDepositsAndEnroll: vi.fn(async () => undefined),
-}));
+vi.mock('./depositManagementService', async () => {
+  const actual = await vi.importActual<typeof import('./depositManagementService')>(
+    './depositManagementService'
+  );
+  return {
+    ...actual,
+    ensureMandatoryDepositsAndEnroll: vi.fn(async () => undefined),
+  };
+});
 
 vi.mock('./savingsRateService', async () => {
   const actual = await vi.importActual<typeof import('./savingsRateService')>('./savingsRateService');
@@ -1229,8 +1235,12 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
 
     const depositGetCall = vi
       .mocked(apiFetch)
-      .mock.calls.find(([url]) => String(url).includes('/api/deposits?view=all&member_id=mem-1'));
+      .mock.calls.find(([url]) => String(url).includes('/api/deposits?view=accounts&member_id=mem-1'));
     expect(depositGetCall?.[0]).toContain('realtime=1');
+    const legacyViewAllCall = vi
+      .mocked(apiFetch)
+      .mock.calls.find(([url]) => String(url).includes('view=all'));
+    expect(legacyViewAllCall).toBeUndefined();
 
     expect(summary.settledItems.some((s) => s.code === 'POKOK')).toBe(true);
     expect(summary.settledItems.some((s) => s.code === 'BELANJA')).toBe(true);
@@ -1621,6 +1631,174 @@ describe('setoranService — Cumulative Arrears & FIFO Settlement', () => {
       expect(cancelRes.credit.status).toBe('ACTIVE');
       expect(cancelRes.credit.remaining_balance).toBe(1000000);
       expect(invalidateSpy).toHaveBeenCalledWith('flexible_credits');
+    });
+
+    it('patches member_deposits, active_loans, flexible_credits, and anggota in place without invalidateMasterCache when backend returns patch payloads', async () => {
+      const patchSpy = vi
+        .spyOn(masterSyncCache, 'patchCachedMasterData')
+        .mockImplementation(async (tableName, updater, overrideVersion) => ({
+          data: updater([] as any),
+          version: overrideVersion ?? 1,
+          source: 'cache',
+          syncedAt: new Date().toISOString(),
+        }));
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+
+      const baseImpl = vi.mocked(apiFetch).getMockImplementation()!;
+      vi.mocked(apiFetch).mockImplementation(async (rawUrl: string, options?: RequestInit) => {
+        const parsedUrl = new URL(rawUrl, 'http://localhost');
+        const method = (options?.method || 'GET').toUpperCase();
+        if (parsedUrl.pathname === '/api/deposits/transactions' && method === 'POST') {
+          return {
+            success: true,
+            updated_deposits: [
+              { id: 'md-wajib', member_id: 'mem-1', deposit_type_id: 'dt-wajib', balance: 250000 },
+            ],
+            sync_version: 11,
+          };
+        }
+        if (parsedUrl.pathname === '/api/loans/repayments' && method === 'POST') {
+          return {
+            success: true,
+            updated_loan: {
+              id: 'loan-1',
+              member_id: 'mem-1',
+              status: 'active',
+              remaining_principal: 4000000,
+              sisa_pinjaman: 4000000,
+            },
+            sync_version: 22,
+          };
+        }
+        if (
+          parsedUrl.pathname === '/api/flexible-credits/fc-sk-1/installments' &&
+          method === 'POST'
+        ) {
+          return {
+            success: true,
+            updated_credit: {
+              id: 'fc-sk-1',
+              member_id: 'mem-1',
+              credit_type: 'SISA_KLIRING',
+              status: 'PAID',
+              total_principal: 500000,
+              paid_amount: 500000,
+              remaining_balance: 0,
+              installment_count: 1,
+            },
+            sync_version: 33,
+            updated_member: {
+              id: 'mem-1',
+              nama: 'Budi Santoso',
+              nrp: '88010023',
+              membership_status: 'RESIGNED',
+              status: 'nonaktif',
+            },
+            anggota_sync_version: 44,
+            installmentNumber: 1,
+            isCycleClosed: true,
+          };
+        }
+        return baseImpl(rawUrl, options);
+      });
+
+      await processMemberPayment({
+        member: {
+          id: 'mem-1',
+          nama: 'Budi Santoso',
+          nrp: '88010023',
+        },
+        items: [
+          {
+            item: {
+              id: 'dep:dt-wajib',
+              category: 'savings',
+              code: 'WAJIB',
+              name: 'Simpanan Wajib',
+              depositTypeId: 'dt-wajib',
+              memberDepositId: 'md-wajib',
+              arrearsAmount: 0,
+              currentMonthAmount: 200000,
+              totalDue: 200000,
+              canPayPartial: true,
+              unpaidMonths: [
+                {
+                  year: 2026,
+                  month: 11,
+                  periodIndex: 2026 * 12 + 11,
+                  label: 'Nov 2026',
+                  fullLabel: 'November 2026',
+                  expectedAmount: 200000,
+                  paidAmount: 0,
+                  remaining: 200000,
+                  isArrears: false,
+                  statusLabel: 'Bulan Ini',
+                },
+              ],
+            },
+            payAmount: 200000,
+          },
+          {
+            item: {
+              id: 'loan:loan-1',
+              category: 'loan',
+              code: 'REGULER',
+              name: 'Pinjaman Reguler',
+              loanId: 'loan-1',
+              arrearsAmount: 0,
+              currentMonthAmount: 500000,
+              totalDue: 500000,
+              canPayPartial: true,
+              unpaidMonths: [
+                {
+                  year: 2026,
+                  month: 11,
+                  periodIndex: 2026 * 12 + 11,
+                  label: 'Nov 2026',
+                  fullLabel: 'November 2026',
+                  expectedAmount: 500000,
+                  paidAmount: 0,
+                  remaining: 500000,
+                  isArrears: false,
+                  statusLabel: 'Bulan Ini',
+                  scheduleId: 'sched-1',
+                },
+              ],
+            },
+            payAmount: 500000,
+          },
+          {
+            item: {
+              id: 'fc:fc-sk-1',
+              category: 'flexible_credit',
+              code: 'SISA_KLIRING',
+              creditType: 'SISA_KLIRING',
+              flexibleCreditId: 'fc-sk-1',
+              name: 'Sisa Kliring',
+              arrearsAmount: 500000,
+              currentMonthAmount: 0,
+              totalDue: 500000,
+              canPayPartial: true,
+              unpaidMonths: [],
+              installmentCount: 0,
+            },
+            payAmount: 500000,
+          },
+        ],
+        paymentMethod: 'tunai',
+        selectedYear: 2026,
+        selectedMonth: 11,
+      });
+
+      const patchedTables = patchSpy.mock.calls.map(([tableName]) => tableName);
+      expect(patchedTables).toContain('member_deposits');
+      expect(patchedTables).toContain('active_loans');
+      expect(patchedTables).toContain('flexible_credits');
+      expect(patchedTables).toContain('anggota');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      patchSpy.mockRestore();
+      invalidateSpy.mockRestore();
     });
   });
 });

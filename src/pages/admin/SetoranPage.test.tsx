@@ -85,4 +85,14 @@ describe('SetoranPage - Synced Member Cache & Manual Refresh', () => {
     expect(refreshedMembers).toHaveLength(2);
     expect(apiFetch).not.toHaveBeenCalled();
   });
+
+  it('applies Option B 3-layer DataOrigin coloring without a global page-level INDEXEDDB_CACHE scope', () => {
+    const html = renderToStaticMarkup(<SetoranPage />);
+
+    expect(html).not.toContain('<div data-testid="admin-layout"><div data-origin="INDEXEDDB_CACHE">');
+    expect(html).toContain('data-origin-static="true"');
+    expect(html).toMatch(/<h1[^>]*data-origin-static="true"[^>]*>Pusat Pembayaran Anggota<\/h1>/);
+    expect(html).toMatch(/<label[^>]*data-origin-static="true"[^>]*>Sampai Bulan<\/label>/);
+    expect(html).toMatch(/<label[^>]*data-origin-static="true"[^>]*>Tahun<\/label>/);
+  });
 });
