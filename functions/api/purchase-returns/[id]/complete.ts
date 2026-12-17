@@ -1,11 +1,18 @@
 import { requireAdmin, writeAuditLog } from '../../../lib/audit';
 import { jsonResponse } from '../../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody } from '../../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import {
+  buildCriticalStockDeltaUpdate,
+  computeCriticalStockDelta,
+} from '../../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import { bumpSyncVersionStmt } from '../../../lib/syncVersion';
 import type { AppPagesFunction } from '../../../lib/types';
-import type { PurchaseReturnRow } from '../index';
+import {
+  fetchPurchaseReturnById,
+  fetchSerializedProductsByIds,
+  type PurchaseReturnRow,
+} from '../index';
 
 interface ReturnItemRow {
   id: string;
@@ -78,6 +85,41 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     .all<ReturnItemRow>();
 
   const returnItems = itemsRes.results ?? [];
+  const restockQtyByProduct = new Map<string, number>();
+  for (const item of returnItems) {
+    const qty = Number(item.qty ?? 0);
+    if (qty > 0) {
+      restockQtyByProduct.set(
+        item.product_id,
+        (restockQtyByProduct.get(item.product_id) ?? 0) + qty
+      );
+    }
+  }
+
+  const uniqueProductIds = Array.from(restockQtyByProduct.keys());
+  let criticalStockDelta = 0;
+  if (uniqueProductIds.length > 0) {
+    const CHUNK = 80;
+    for (let i = 0; i < uniqueProductIds.length; i += CHUNK) {
+      const slice = uniqueProductIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const prodRes = await env.DB.prepare(
+        `SELECT id, stock, is_active, min_stock_alert FROM products WHERE id IN (${placeholders})`
+      )
+        .bind(...slice)
+        .all<{ id: string; stock: number; is_active: number | null; min_stock_alert: number | null }>();
+
+      for (const prod of prodRes.results ?? []) {
+        const addedQty = restockQtyByProduct.get(prod.id) ?? 0;
+        const prevStock = Number(prod.stock ?? 0);
+        criticalStockDelta += computeCriticalStockDelta(
+          { isActive: prod.is_active, stock: prevStock, minStockAlert: prod.min_stock_alert },
+          { isActive: prod.is_active, stock: prevStock + addedQty, minStockAlert: prod.min_stock_alert }
+        );
+      }
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const txDate = getTodayJakartaIso();
 
@@ -150,9 +192,15 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     statements.push(dirtyStmt);
   }
 
+  if (criticalStockDelta !== 0) {
+    statements.push(buildCriticalStockDeltaUpdate(env.DB, criticalStockDelta, nowIso));
+  }
+
   if (returnItems.length > 0 && totalRestockedQty > 0) {
     statements.push(bumpSyncVersionStmt(env.DB, 'products'));
   }
+
+  statements.push(bumpSyncVersionStmt(env.DB, 'purchase_returns'));
 
   try {
     const batchResults = await env.DB.batch(statements);
@@ -179,7 +227,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     throw err;
   }
 
-  await safeRecalculateDashboardMetrics(env.DB);
+  const [updatedProducts, updatedReturn] = await Promise.all([
+    fetchSerializedProductsByIds(env.DB, uniqueProductIds),
+    fetchPurchaseReturnById(env.DB, returnId),
+  ]);
 
   const auditResult = await writeAuditLog(env.DB, {
     userId: data.user.id,
@@ -211,6 +262,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       total_restocked_qty: totalRestockedQty,
       audit_log_id: auditResult.id ?? null,
       completed_at: nowIso,
+      purchase_return: updatedReturn,
+      updated_products: updatedProducts,
     },
     200
   );

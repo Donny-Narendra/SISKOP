@@ -1,7 +1,8 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { parseJsonBody } from '../../lib/d1Helpers';
-import { markFiscalMonthDirtySafe, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
+import { buildMarkFiscalMonthDirtyStmt, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
+import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 import { fetchPurchaseReturnById, isValidYmd } from './index';
 
@@ -143,18 +144,18 @@ export const onRequestPut: AppPagesFunction = async (context) => {
 
   const nowIso = new Date().toISOString();
 
-  const updateRes = await env.DB.prepare(
-    `UPDATE purchase_returns
-     SET return_number = ?,
-         return_date = ?,
-         supplier_id = ?,
-         supplier_name = ?,
-         original_invoice_number = ?,
-         notes = ?,
-         updated_at = ?
-     WHERE id = ? AND claim_status != 'SELESAI_DIGANTI'`
-  )
-    .bind(
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE purchase_returns
+       SET return_number = ?,
+           return_date = ?,
+           supplier_id = ?,
+           supplier_name = ?,
+           original_invoice_number = ?,
+           notes = ?,
+           updated_at = ?
+       WHERE id = ? AND claim_status != 'SELESAI_DIGANTI'`
+    ).bind(
       nextReturnNumber,
       nextReturnDate,
       nextSupplierId,
@@ -163,21 +164,27 @@ export const onRequestPut: AppPagesFunction = async (context) => {
       nextNotes,
       nowIso,
       returnId
-    )
-    .run();
+    ),
+  ];
 
-  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+  const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
+    env.DB,
+    pickEarliestDate(existing.return_date, nextReturnDate),
+    nowIso
+  );
+  if (dirtyStmt) {
+    statements.push(dirtyStmt);
+  }
+
+  statements.push(bumpSyncVersionStmt(env.DB, 'purchase_returns'));
+
+  const batchResults = await env.DB.batch(statements);
+  if (Number(batchResults[0]?.meta?.changes ?? 0) === 0) {
     return jsonResponse(
       { error: 'Retur pembelian yang klaimnya sudah selesai tidak dapat diubah.' },
       409
     );
   }
-
-  await markFiscalMonthDirtySafe(
-    env.DB,
-    pickEarliestDate(existing.return_date, nextReturnDate),
-    nowIso
-  );
 
   const updatedReturn = await fetchPurchaseReturnById(env.DB, returnId);
 
@@ -195,7 +202,7 @@ export const onRequestPut: AppPagesFunction = async (context) => {
     notes: rawReason || 'Perubahan informasi retur pembelian',
   });
 
-  return jsonResponse({ success: true, data: updatedReturn }, 200);
+  return jsonResponse({ success: true, data: updatedReturn, purchase_return: updatedReturn }, 200);
 };
 
 export const onRequestPatch = onRequestPut;

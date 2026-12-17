@@ -1,6 +1,7 @@
 import { requireAdmin, writeAuditLog } from '../lib/audit';
 import { jsonResponse } from '../lib/auth';
 import { parseJsonBody } from '../lib/d1Helpers';
+import { bumpSyncVersionStmt } from '../lib/syncVersion';
 import type { AppPagesFunction } from '../lib/types';
 
 interface SupplierRow {
@@ -58,12 +59,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
 
-  await env.DB.prepare(
-    `INSERT INTO suppliers (id, name, phone, address, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  )
-    .bind(id, name, phone, address, createdAt)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO suppliers (id, name, phone, address, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(id, name, phone, address, createdAt),
+    bumpSyncVersionStmt(env.DB, 'suppliers'),
+  ]);
 
   const supplier = {
     id,

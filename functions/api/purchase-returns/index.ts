@@ -1,10 +1,14 @@
 import { requireAdmin, writeAuditLog } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildCriticalStockDeltaUpdate,
+  computeCriticalStockDelta,
+} from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt, extractValidYmd } from '../../lib/fiscalMonthlySummary';
 import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
+import { serializeProduct, type ProductJoinedRow } from '../products/index';
 
 export interface PurchaseReturnRow {
   id: string;
@@ -72,6 +76,8 @@ interface ProductMiniRow {
   sku: string;
   name: string;
   stock: number;
+  is_active: number | null;
+  min_stock_alert: number | null;
 }
 
 interface ValidatedReturnItem {
@@ -120,32 +126,89 @@ function resolveReturnPrefix(dateInput: string | null, explicitPrefix?: string |
   return `RB${ymd.slice(2, 4)}${ymd.slice(5, 7)}-`;
 }
 
+export function computePrefixUpperBound(prefix: string): string {
+  if (!prefix) return '\uffff';
+  const lastCode = prefix.charCodeAt(prefix.length - 1);
+  return prefix.slice(0, -1) + String.fromCharCode(lastCode + 1);
+}
+
+export async function fetchSerializedProductsByIds(
+  db: D1Database,
+  productIds: string[]
+): Promise<Array<ReturnType<typeof serializeProduct>>> {
+  const uniqueIds = Array.from(new Set(productIds.filter((id) => typeof id === 'string' && id.trim())));
+  if (uniqueIds.length === 0) return [];
+
+  const updatedProducts: Array<ReturnType<typeof serializeProduct>> = [];
+  const CHUNK = 80;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const prodRes = await db
+      .prepare(
+        `SELECT
+           p.id,
+           p.sku,
+           p.name,
+           p.category_id,
+           pc.name AS category_name,
+           p.unit,
+           p.buy_price,
+           p.sell_price,
+           p.stock,
+           p.min_stock_alert,
+           p.is_active,
+           p.created_at,
+           p.updated_at
+         FROM products p
+         LEFT JOIN product_categories pc ON pc.id = p.category_id
+         WHERE p.id IN (${placeholders})`
+      )
+      .bind(...slice)
+      .all<ProductJoinedRow>();
+
+    for (const row of prodRes.results ?? []) {
+      updatedProducts.push(serializeProduct(row));
+    }
+  }
+  return updatedProducts;
+}
+
 async function generateNextReturnNumber(
   db: D1Database,
   periodPrefix: string
 ): Promise<{ nextNumber: string; prefix: string; sequence: number }> {
-  const res = await db
-    .prepare('SELECT return_number FROM purchase_returns WHERE UPPER(return_number) LIKE ?')
-    .bind(`${periodPrefix}%`)
-    .all<{ return_number: string | null }>();
+  const normalizedPrefix = periodPrefix.toUpperCase();
+  const upperBound = computePrefixUpperBound(normalizedPrefix);
+  const row = await db
+    .prepare(
+      `SELECT return_number
+       FROM purchase_returns
+       WHERE return_number >= ? AND return_number < ?
+       ORDER BY return_number DESC
+       LIMIT 1`
+    )
+    .bind(normalizedPrefix, upperBound)
+    .first<{ return_number: string | null }>();
 
   let maxSeq = 0;
-  for (const row of res.results ?? []) {
-    const clean = String(row.return_number || '').trim().toUpperCase();
-    if (!clean.startsWith(periodPrefix)) continue;
-    const tail = clean.slice(periodPrefix.length);
-    if (/^\d+$/.test(tail)) {
-      const num = Number.parseInt(tail, 10);
-      if (Number.isFinite(num) && num > maxSeq) {
-        maxSeq = num;
+  if (row?.return_number) {
+    const clean = String(row.return_number).trim().toUpperCase();
+    if (clean.startsWith(normalizedPrefix)) {
+      const tail = clean.slice(normalizedPrefix.length);
+      if (/^\d+$/.test(tail)) {
+        const num = Number.parseInt(tail, 10);
+        if (Number.isFinite(num) && num > maxSeq) {
+          maxSeq = num;
+        }
       }
     }
   }
 
   const nextSeq = maxSeq + 1;
   return {
-    nextNumber: `${periodPrefix}${String(nextSeq).padStart(4, '0')}`,
-    prefix: periodPrefix,
+    nextNumber: `${normalizedPrefix}${String(nextSeq).padStart(4, '0')}`,
+    prefix: normalizedPrefix,
     sequence: nextSeq,
   };
 }
@@ -283,9 +346,17 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     bindings.push(typeFilter);
   }
 
+  const updatedAfter = (url.searchParams.get('updated_after') || '').trim();
+
   if (returnPrefixParam) {
-    whereClauses.push('UPPER(pr.return_number) LIKE ?');
-    bindings.push(`${returnPrefixParam.toUpperCase()}%`);
+    const normalizedPrefix = returnPrefixParam.toUpperCase();
+    whereClauses.push('pr.return_number >= ? AND pr.return_number < ?');
+    bindings.push(normalizedPrefix, computePrefixUpperBound(normalizedPrefix));
+  }
+
+  if (updatedAfter) {
+    whereClauses.push('pr.updated_at > ?');
+    bindings.push(updatedAfter);
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
@@ -331,6 +402,25 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const returns = returnRows.map((row) =>
     serializePurchaseReturn(row, itemsByReturnId.get(row.id) ?? [])
   );
+
+  if (updatedAfter) {
+    let serverMaxTimestamp = updatedAfter;
+    for (const row of returnRows) {
+      if (row.updated_at && row.updated_at > serverMaxTimestamp) {
+        serverMaxTimestamp = row.updated_at;
+      }
+    }
+    return jsonResponse(
+      {
+        returns,
+        items: returns,
+        total: returns.length,
+        delta: true,
+        server_max_timestamp: serverMaxTimestamp,
+      },
+      200
+    );
+  }
 
   return jsonResponse({ returns, total: returns.length }, 200);
 };
@@ -440,7 +530,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     const slice = uniqueProductIds.slice(i, i + CHUNK);
     const placeholders = slice.map(() => '?').join(', ');
     const prodRes = await env.DB.prepare(
-      `SELECT id, sku, name, stock FROM products WHERE id IN (${placeholders})`
+      `SELECT id, sku, name, stock, is_active, min_stock_alert FROM products WHERE id IN (${placeholders})`
     )
       .bind(...slice)
       .all<ProductMiniRow>();
@@ -516,6 +606,25 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const effectiveReturnDate = extractValidYmd(returnDateRaw) || getTodayJakartaIso();
   const nowIso = new Date().toISOString();
   const returnId = crypto.randomUUID();
+
+  let criticalStockDelta = 0;
+  for (const [productId, totalQty] of requestedQtyByProduct.entries()) {
+    const prod = productMap.get(productId);
+    if (!prod) continue;
+    const prevStock = Number(prod.stock ?? 0);
+    criticalStockDelta += computeCriticalStockDelta(
+      {
+        isActive: prod.is_active,
+        stock: prevStock,
+        minStockAlert: prod.min_stock_alert,
+      },
+      {
+        isActive: prod.is_active,
+        stock: prevStock - totalQty,
+        minStockAlert: prod.min_stock_alert,
+      }
+    );
+  }
 
   const itemIds = validatedItems.map(() => crypto.randomUUID());
 
@@ -611,7 +720,12 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       statements.push(dirtyStmt);
     }
 
+    if (criticalStockDelta !== 0) {
+      statements.push(buildCriticalStockDeltaUpdate(env.DB, criticalStockDelta, nowIso));
+    }
+
     statements.push(bumpSyncVersionStmt(env.DB, 'products'));
+    statements.push(bumpSyncVersionStmt(env.DB, 'purchase_returns'));
 
     return statements;
   };
@@ -659,7 +773,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     return jsonResponse({ error: 'Gagal menyimpan data retur pembelian.' }, 500);
   }
 
-  await safeRecalculateDashboardMetrics(env.DB);
+  const updatedProducts = await fetchSerializedProductsByIds(env.DB, uniqueProductIds);
 
   const createdItems: SerializedPurchaseReturnItem[] = validatedItems.map((item, idx) => {
     const prod = productMap.get(item.product_id);
@@ -708,5 +822,13 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     notes: `Pembuatan retur pembelian nomor ${currentReturnNumber}`,
   });
 
-  return jsonResponse({ success: true, data: createdReturn }, 201);
+  return jsonResponse(
+    {
+      success: true,
+      data: createdReturn,
+      purchase_return: createdReturn,
+      updated_products: updatedProducts,
+    },
+    201
+  );
 };

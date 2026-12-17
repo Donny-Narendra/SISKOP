@@ -12,7 +12,9 @@ export type SyncMasterTable =
   | 'active_loans'
   | 'member_deposits'
   | 'flexible_credits'
-  | 'purchases';
+  | 'purchases'
+  | 'purchase_returns'
+  | 'suppliers';
 
 export const ALLOWED_SYNC_TABLES: readonly SyncMasterTable[] = [
   'anggota',
@@ -24,6 +26,8 @@ export const ALLOWED_SYNC_TABLES: readonly SyncMasterTable[] = [
   'member_deposits',
   'flexible_credits',
   'purchases',
+  'purchase_returns',
+  'suppliers',
 ] as const;
 
 const ALLOWED_SYNC_TABLE_SET: ReadonlySet<string> = new Set(ALLOWED_SYNC_TABLES);
