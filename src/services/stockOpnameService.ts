@@ -32,6 +32,9 @@ const comparisonInFlight = new Map<string, Promise<OpnameComparisonRow[]>>();
 const kpiCache = new Map<string, TimedCacheEntry<OperatorKpiRow[]>>();
 const kpiInFlight = new Map<string, Promise<OperatorKpiRow[]>>();
 
+const operatorBlindTasksCache = new Map<string, TimedCacheEntry<OperatorBlindTask[]>>();
+const operatorBlindTasksInFlight = new Map<string, Promise<OperatorBlindTask[]>>();
+
 function isCacheFresh(entry: TimedCacheEntry<unknown> | null | undefined): boolean {
   return Boolean(entry && Date.now() - entry.fetchedAt < STOCK_OPNAME_CACHE_TTL_MS);
 }
@@ -46,7 +49,7 @@ function tagRowsWithOrigin<T extends object>(rows: T[], origin: DataOrigin): T[]
   return cloned;
 }
 
-export function clearStockOpnameCache(): void {
+function clearAdminStockOpnameCaches(): void {
   progressCache = null;
   progressInFlight = null;
   accessBundleCache = null;
@@ -55,6 +58,42 @@ export function clearStockOpnameCache(): void {
   comparisonInFlight.clear();
   kpiCache.clear();
   kpiInFlight.clear();
+}
+
+export function clearStockOpnameCache(): void {
+  clearAdminStockOpnameCaches();
+  operatorBlindTasksCache.clear();
+  operatorBlindTasksInFlight.clear();
+}
+
+export function patchOperatorBlindTaskCache(
+  updatedTask: Partial<OperatorBlindTask> & { id: string }
+): void {
+  if (!updatedTask?.id) return;
+  for (const [key, entry] of operatorBlindTasksCache.entries()) {
+    let changed = false;
+    const nextData = entry.data.map((task) => {
+      if (task.id !== updatedTask.id) return task;
+      changed = true;
+      const merged: OperatorBlindTask = {
+        ...task,
+        ...(updatedTask.status !== undefined ? { status: updatedTask.status } : {}),
+        ...(updatedTask.observed_qty !== undefined ? { observed_qty: updatedTask.observed_qty } : {}),
+        ...(updatedTask.counted_at !== undefined ? { counted_at: updatedTask.counted_at } : {}),
+        ...(updatedTask.recount_qty !== undefined ? { recount_qty: updatedTask.recount_qty } : {}),
+        ...(updatedTask.recounted_at !== undefined ? { recounted_at: updatedTask.recounted_at } : {}),
+        ...(updatedTask.notes !== undefined ? { notes: updatedTask.notes } : {}),
+      };
+      markDataOrigin(merged, 'D1_LIVE', { deep: false });
+      return merged;
+    });
+    if (changed) {
+      operatorBlindTasksCache.set(key, {
+        data: nextData,
+        fetchedAt: entry.fetchedAt,
+      });
+    }
+  }
 }
 
 registerMasterSyncCacheClearer(clearStockOpnameCache);
@@ -921,20 +960,47 @@ export async function ensureDailyOpnameAssignments(options?: {
  */
 export async function getOperatorBlindTasks(
   operatorId: string,
-  todayStr: string = getLocalDateStr()
+  todayStr: string = getLocalDateStr(),
+  options?: { forceRefresh?: boolean }
 ): Promise<OperatorBlindTask[]> {
   if (!operatorId) return [];
 
-  const params = new URLSearchParams({
-    action: 'operator_blind_tasks',
-    scheduled_date: todayStr,
-    operator_id: operatorId,
-  });
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cacheKey = `${operatorId}|${todayStr}`;
 
-  const res = await apiFetch<{ tasks?: OperatorBlindTask[] }>(
-    `/api/stock-opname?${params.toString()}`
-  );
-  return res?.tasks || [];
+  const cached = operatorBlindTasksCache.get(cacheKey);
+  if (!forceRefresh && isCacheFresh(cached) && cached) {
+    return tagRowsWithOrigin(cached.data, 'INDEXEDDB_CACHE');
+  }
+
+  const inFlight = operatorBlindTasksInFlight.get(cacheKey);
+  if (!forceRefresh && inFlight) {
+    return inFlight;
+  }
+
+  const promise = (async (): Promise<OperatorBlindTask[]> => {
+    const params = new URLSearchParams({
+      action: 'operator_blind_tasks',
+      scheduled_date: todayStr,
+      operator_id: operatorId,
+    });
+
+    const res = await apiFetch<{ tasks?: OperatorBlindTask[] }>(
+      `/api/stock-opname?${params.toString()}`
+    );
+    const tasks = res?.tasks || [];
+    operatorBlindTasksCache.set(cacheKey, { data: tasks, fetchedAt: Date.now() });
+    return tagRowsWithOrigin(tasks, 'D1_LIVE');
+  })();
+
+  operatorBlindTasksInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (operatorBlindTasksInFlight.get(cacheKey) === promise) {
+      operatorBlindTasksInFlight.delete(cacheKey);
+    }
+  }
 }
 
 export const getOperatorDailyTasks = getOperatorBlindTasks;
@@ -960,7 +1026,11 @@ export async function submitOperatorBlindCount(
     }),
   });
 
-  clearStockOpnameCache();
+  clearAdminStockOpnameCaches();
+  if (res?.task) {
+    markDataOrigin(res.task, 'D1_LIVE', { deep: false });
+    patchOperatorBlindTaskCache(res.task);
+  }
   return res.task;
 }
 
@@ -1006,7 +1076,11 @@ export async function submitRecountObservation(
     }),
   });
 
-  clearStockOpnameCache();
+  clearAdminStockOpnameCaches();
+  if (res?.task) {
+    markDataOrigin(res.task, 'D1_LIVE', { deep: false });
+    patchOperatorBlindTaskCache(res.task);
+  }
   return res.task;
 }
 

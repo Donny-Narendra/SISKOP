@@ -17,17 +17,19 @@ import {
   X,
 } from 'lucide-react';
 import CameraScannerModal from '../../components/pos/CameraScannerModal';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useOptionalAuth } from '../../contexts/AuthContext';
 import {
   ensureDailyOpnameAssignments,
-  getMyOperatorAccess,
+  getLocalDateStr,
   getOperatorDailyTasks,
   submitOperatorBlindCount,
   submitRecountObservation,
   type CurrentOperatorAccess,
   type OperatorBlindTask,
 } from '../../services/stockOpnameService';
+import { markDataOrigin } from '../../utils/dataOrigin';
 
 type TaskFilterTab = 'all' | 'pending' | 'done' | 'recount';
 type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
@@ -54,16 +56,36 @@ export default function OperatorOpnameOnlyPage() {
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const lastSavedQtyRef = useRef<Record<string, number>>({});
   const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const inFlightTaskIdsRef = useRef<Set<string>>(new Set());
+  const hasAutoEnsuredTodayRef = useRef<string | null>(null);
 
   const loadTasksForOperator = useCallback(
-    async (operatorId: string, syncFirst: boolean = true) => {
+    async (
+      operatorId: string,
+      options?: { allowAutoEnsure?: boolean; forceRefresh?: boolean }
+    ) => {
       setIsLoading(true);
       try {
-        if (syncFirst) {
-          await ensureDailyOpnameAssignments({ operatorId });
+        const todayStr = getLocalDateStr();
+        const list = await getOperatorDailyTasks(operatorId, todayStr, {
+          forceRefresh: options?.forceRefresh,
+        });
+
+        const ensureKey = `${operatorId}|${todayStr}`;
+        if (
+          list.length === 0 &&
+          options?.allowAutoEnsure &&
+          hasAutoEnsuredTodayRef.current !== ensureKey
+        ) {
+          hasAutoEnsuredTodayRef.current = ensureKey;
+          await ensureDailyOpnameAssignments({ operatorId, todayStr });
+          const refreshed = await getOperatorDailyTasks(operatorId, todayStr, {
+            forceRefresh: true,
+          });
+          setTasks(refreshed);
+        } else {
+          setTasks(list);
         }
-        const list = await getOperatorDailyTasks(operatorId);
-        setTasks(list);
       } catch (err: any) {
         showToast(err?.message || 'Gagal memuat tugas cek fisik inventory.', 'error');
       } finally {
@@ -86,10 +108,15 @@ export default function OperatorOpnameOnlyPage() {
           return;
         }
 
-        const opAccess = await getMyOperatorAccess(
-          user.id,
-          user.role || 'operator'
-        );
+        const opAccess: CurrentOperatorAccess = {
+          id: user.id,
+          nama: user.full_name || 'Operator',
+          role: user.role || 'operator',
+          is_active: user.is_active !== false,
+          can_access_pos: user.can_access_pos !== false,
+          can_access_opname: user.can_access_opname !== false,
+          opname_only_login: Boolean(user.opname_only),
+        };
         if (!active) return;
 
         if (opAccess.role !== 'admin' && !opAccess.can_access_opname) {
@@ -102,7 +129,7 @@ export default function OperatorOpnameOnlyPage() {
         }
 
         setAccess(opAccess);
-        await loadTasksForOperator(opAccess.id, true);
+        await loadTasksForOperator(opAccess.id, { allowAutoEnsure: true });
       } catch (err: any) {
         if (active) {
           showToast(err?.message || 'Gagal memverifikasi sesi operator.', 'error');
@@ -157,8 +184,9 @@ export default function OperatorOpnameOnlyPage() {
     if (!access?.id) return;
     setIsSyncing(true);
     try {
-      const res = await ensureDailyOpnameAssignments({ operatorId: access.id });
-      const list = await getOperatorDailyTasks(access.id);
+      const todayStr = getLocalDateStr();
+      const res = await ensureDailyOpnameAssignments({ operatorId: access.id, todayStr });
+      const list = await getOperatorDailyTasks(access.id, todayStr, { forceRefresh: true });
       setTasks(list);
       showToast(
         `Tugas tersinkronisasi: ${list.length} item aktif pada Siklus #${res.cycleNumber}.`,
@@ -292,6 +320,9 @@ export default function OperatorOpnameOnlyPage() {
       }
 
       const parsedQty = Math.floor(numericVal);
+      if (inFlightTaskIdsRef.current.has(task.id)) {
+        return;
+      }
       if (lastSavedQtyRef.current[task.id] === parsedQty) {
         setSaveStatuses((prev) =>
           prev[task.id] === 'saved' ? prev : { ...prev, [task.id]: 'saved' }
@@ -300,7 +331,9 @@ export default function OperatorOpnameOnlyPage() {
       }
 
       const executeSave = async () => {
+        if (inFlightTaskIdsRef.current.has(task.id)) return;
         if (lastSavedQtyRef.current[task.id] === parsedQty) return;
+        inFlightTaskIdsRef.current.add(task.id);
         setSaveStatuses((prev) => ({ ...prev, [task.id]: 'saving' }));
 
         try {
@@ -313,21 +346,24 @@ export default function OperatorOpnameOnlyPage() {
 
           lastSavedQtyRef.current[task.id] = parsedQty;
           setTasks((prev) =>
-            prev.map((t) =>
-              t.id === task.id
-                ? {
-                    ...t,
-                    status: isRecount ? 'recounted' : 'counted',
-                    observed_qty: isRecount ? t.observed_qty : parsedQty,
-                    recount_qty: isRecount ? parsedQty : t.recount_qty,
-                  }
-                : t
-            )
+            prev.map((t) => {
+              if (t.id !== task.id) return t;
+              const updated: OperatorBlindTask = {
+                ...t,
+                status: isRecount ? 'recounted' : 'counted',
+                observed_qty: isRecount ? t.observed_qty : parsedQty,
+                recount_qty: isRecount ? parsedQty : t.recount_qty,
+              };
+              markDataOrigin(updated, 'D1_LIVE', { deep: false });
+              return updated;
+            })
           );
           setSaveStatuses((prev) => ({ ...prev, [task.id]: 'saved' }));
         } catch (err: any) {
           setSaveStatuses((prev) => ({ ...prev, [task.id]: 'error' }));
           showToast(err?.message || 'Gagal menyimpan hasil hitung fisik.', 'error');
+        } finally {
+          inFlightTaskIdsRef.current.delete(task.id);
         }
       };
 
@@ -358,41 +394,55 @@ export default function OperatorOpnameOnlyPage() {
   const isAdmin = access?.role === 'admin';
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900 flex flex-col">
-      {/* Sticky Full-Width Header */}
-      <header className="bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-30 shadow-md">
+    <div className="min-h-screen bg-slate-100 text-black flex flex-col">
+      {/* Sticky Full-Width Header (Option B Layer 1: Static Chrome #000000 on High-Contrast Surface) */}
+      <header className="bg-white text-black border-b border-slate-200 sticky top-0 z-30 shadow-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center">
-                <ClipboardCheck className="w-4 h-4 text-emerald-300" />
+              <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-300 flex items-center justify-center">
+                <ClipboardCheck className="w-4 h-4 text-black" />
               </div>
-              <h1 className="text-base sm:text-lg font-bold tracking-tight">
+              <h1
+                data-origin-static="true"
+                className="text-base sm:text-lg font-bold tracking-tight text-black"
+              >
                 Cek Fisik Inventory (Blind Count)
               </h1>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/30">
+              <span
+                data-origin-static="true"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-black border border-amber-300"
+              >
                 <EyeOff className="w-3 h-3" />
                 Stok Sistem Tersembunyi
               </span>
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
-                Siklus #{progress.cycleNumber}
+              <span
+                data-origin-static="true"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-black border border-slate-300"
+              >
+                Siklus #
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold">
+                  {progress.cycleNumber}
+                </DataOriginValue>
               </span>
             </div>
-            <p className="text-xs text-slate-300">
-              Petugas: <strong className="text-white">{access?.nama || 'Operator'}</strong> •{' '}
+            <p data-origin-static="true" className="text-xs text-black">
+              Petugas: <strong className="text-black">{access?.nama || 'Operator'}</strong> •{' '}
               {todayFormatted} • Progres:{' '}
-              <strong className="text-emerald-300">
-                {progress.completed} / {progress.total} Barang Selesai
-              </strong>
+              <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong" className="font-bold tabular-nums">
+                {progress.completed} / {progress.total}
+              </DataOriginValue>{' '}
+              Barang Selesai
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              data-origin-static="true"
               onClick={handleSyncTasks}
               disabled={isSyncing || isLoading}
-              className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              className="px-3.5 py-2 rounded-xl bg-teal-100 hover:bg-teal-200 text-black border border-teal-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
             >
               <Sparkles className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
               <span>{isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Tugas'}</span>
@@ -400,18 +450,20 @@ export default function OperatorOpnameOnlyPage() {
 
             <button
               type="button"
+              data-origin-static="true"
               onClick={() => setIsScannerOpen(true)}
-              className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-black border border-slate-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
             >
-              <Camera className="w-4 h-4 text-sky-300" />
+              <Camera className="w-4 h-4" />
               <span>Scan Kamera</span>
             </button>
 
             {canSwitchToPos && (
               <button
                 type="button"
+                data-origin-static="true"
                 onClick={() => navigate('/admin/kasir', { state: { allowPosSwitch: true } })}
-                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-black border border-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <ShoppingCart className="w-4 h-4" />
                 <span>Buka Kasir POS</span>
@@ -421,8 +473,9 @@ export default function OperatorOpnameOnlyPage() {
             {isAdmin && (
               <button
                 type="button"
+                data-origin-static="true"
                 onClick={() => navigate('/admin')}
-                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-black border border-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <LayoutDashboard className="w-4 h-4" />
                 <span>Dashboard Admin</span>
@@ -431,8 +484,9 @@ export default function OperatorOpnameOnlyPage() {
 
             <button
               type="button"
+              data-origin-static="true"
               onClick={handleLogout}
-              className="px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-rose-100 hover:bg-rose-200 text-black border border-rose-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
               <span>Keluar</span>
@@ -447,23 +501,33 @@ export default function OperatorOpnameOnlyPage() {
         <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-bold text-slate-900">
-                Progres Hari Ini: {progress.completed} / {progress.total} Barang Selesai
+              <h2 data-origin-static="true" className="text-sm font-bold text-black">
+                Progres Hari Ini:{' '}
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-extrabold tabular-nums">
+                  {progress.completed} / {progress.total}
+                </DataOriginValue>{' '}
+                Barang Selesai
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p data-origin-static="true" className="text-xs text-black/80 mt-0.5">
                 Hitung langsung jumlah fisik di rak/gudang tanpa melihat stok sistem. Nilai stok saat simpan otomatis dikunci untuk rekonsiliasi Admin.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
+              <DataOriginValue
+                origin="VIRTUAL_COMPUTED"
+                className="text-lg font-extrabold tabular-nums"
+              >
                 {progress.pct}%
-              </span>
+              </DataOriginValue>
               <button
                 type="button"
-                onClick={() => access?.id && loadTasksForOperator(access.id, false)}
+                data-origin-static="true"
+                onClick={() =>
+                  access?.id && loadTasksForOperator(access.id, { forceRefresh: true })
+                }
                 disabled={isLoading}
                 title="Muat ulang daftar tugas"
-                className="p-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 cursor-pointer disabled:opacity-50"
+                className="p-2 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-black cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
               </button>
@@ -472,16 +536,23 @@ export default function OperatorOpnameOnlyPage() {
 
           <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden">
             <div
-              className="h-full bg-emerald-500 transition-all duration-300 rounded-full"
+              className="h-full bg-violet-600 transition-all duration-300 rounded-full"
               style={{ width: `${progress.pct}%` }}
             />
           </div>
 
           {progress.recountPending > 0 && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center gap-2">
-              <RotateCcw className="w-4 h-4 shrink-0 text-amber-600" />
+            <div
+              data-origin-static="true"
+              className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-semibold text-black flex items-center gap-2"
+            >
+              <RotateCcw className="w-4 h-4 shrink-0 text-amber-700" />
               <span>
-                Terdapat {progress.recountPending} item diminta hitung ulang (Re-Count) oleh Admin. Prioritaskan item bertanda kuning.
+                Terdapat{' '}
+                <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-extrabold tabular-nums">
+                  {progress.recountPending}
+                </DataOriginValue>{' '}
+                item diminta hitung ulang (Re-Count) oleh Admin. Prioritaskan item bertanda kuning.
               </span>
             </div>
           )}
@@ -490,7 +561,7 @@ export default function OperatorOpnameOnlyPage() {
         {/* Search, Category Filter & Status Tabs */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs flex flex-col lg:flex-row lg:items-center gap-3">
           <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-black/60 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
               type="text"
@@ -498,13 +569,14 @@ export default function OperatorOpnameOnlyPage() {
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={handleBarcodeEnter}
               placeholder="Scan Barcode / SKU atau ketik Nama Produk / Kategori (Enter untuk fokus qty)..."
-              className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+              className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-xl text-black focus:outline-none focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
             />
             {searchQuery && (
               <button
                 type="button"
+                data-origin-static="true"
                 onClick={() => setSearchQuery('')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-black/60 hover:text-black cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -513,9 +585,10 @@ export default function OperatorOpnameOnlyPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <select
+              data-origin-static="true"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
-              className="px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-700 font-medium"
+              className="px-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-xl text-black font-medium"
             >
               <option value="all">Semua Kategori ({categories.length})</option>
               {categories.map((cat) => (
@@ -525,7 +598,22 @@ export default function OperatorOpnameOnlyPage() {
               ))}
             </select>
 
-            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+            <span
+              data-origin-static="true"
+              className="text-xs font-semibold text-black px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200"
+            >
+              Menampilkan{' '}
+              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold tabular-nums">
+                {filteredTasks.length}
+              </DataOriginValue>{' '}
+              item •{' '}
+              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold tabular-nums">
+                {categories.length}
+              </DataOriginValue>{' '}
+              kategori
+            </span>
+
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold border border-slate-200">
               {(
                 [
                   { id: 'all', label: 'Semua' },
@@ -537,11 +625,12 @@ export default function OperatorOpnameOnlyPage() {
                 <button
                   key={tab.id}
                   type="button"
+                  data-origin-static="true"
                   onClick={() => setFilterTab(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg transition-colors cursor-pointer text-black ${
                     filterTab === tab.id
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:bg-white/70'
+                      ? 'bg-white border border-slate-400 font-bold shadow-xs'
+                      : 'hover:bg-white/70'
                   }`}
                 >
                   {tab.label}
@@ -553,17 +642,23 @@ export default function OperatorOpnameOnlyPage() {
 
         {/* Blind Count Task Grid */}
         {isLoading ? (
-          <div className="bg-white rounded-2xl border border-slate-200 py-20 text-center text-slate-500 text-sm">
+          <div
+            data-origin-static="true"
+            className="bg-white rounded-2xl border border-slate-200 py-20 text-center text-black text-sm"
+          >
             <div className="inline-block w-8 h-8 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin mb-2" />
             <p>Memuat daftar tugas cek fisik inventory...</p>
           </div>
         ) : filteredTasks.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 py-16 px-6 text-center text-slate-500 text-sm">
-            <ClipboardCheck className="w-11 h-11 text-slate-300 mx-auto mb-2" />
-            <p className="font-semibold text-slate-700">
+          <div
+            data-origin-static="true"
+            className="bg-white rounded-2xl border border-slate-200 py-16 px-6 text-center text-black text-sm"
+          >
+            <ClipboardCheck className="w-11 h-11 text-slate-400 mx-auto mb-2" />
+            <p className="font-semibold text-black">
               Tidak ada item cek fisik pada filter ini
             </p>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-black/70 mt-1">
               {tasks.length === 0
                 ? 'Klik "Sinkronkan Tugas" di atas untuk mengambil jadwal cek fisik hari ini.'
                 : 'Ubah kata kunci pencarian, kategori, atau tab filter status.'}
@@ -587,8 +682,9 @@ export default function OperatorOpnameOnlyPage() {
                   task.status !== 'recount_requested');
 
               return (
-                <div
+                <DataOriginScope
                   key={task.id}
+                  source={task}
                   className={`bg-white rounded-2xl border p-4 shadow-2xs transition-all space-y-3 ${
                     task.is_recount_task && task.status === 'recount_requested'
                       ? 'border-amber-300 ring-1 ring-amber-200'
@@ -602,49 +698,55 @@ export default function OperatorOpnameOnlyPage() {
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 border border-slate-200">
                           {task.sku}
                         </span>
-                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200">
                           {task.category_group}
                         </span>
-                        <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-50 text-slate-600 border border-slate-200">
-                          Satuan: {task.unit}
+                        <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-50 border border-slate-200">
+                          <span data-origin-static="true" className="text-black">
+                            Satuan:
+                          </span>{' '}
+                          {task.unit}
                         </span>
                         {task.is_reassigned && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200">
                             Pengalihan{task.reassigned_from_name ? ` (${task.reassigned_from_name})` : ''}
                           </span>
                         )}
                         {task.is_recount_task && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                          <span
+                            data-origin-static="true"
+                            className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-black border border-amber-300"
+                          >
                             Re-Count Admin
                           </span>
                         )}
                       </div>
-                      <h3 className="text-sm font-bold text-slate-900 leading-snug">
+                      <h3 className="text-sm font-bold leading-snug">
                         {task.product_name}
                       </h3>
                     </div>
 
                     <div className="shrink-0">
                       {task.status === 'resolved' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-100 border border-emerald-200">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Disahkan
                         </span>
                       ) : task.status === 'counted' || task.status === 'recounted' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-teal-50 text-teal-700 border border-teal-200">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-teal-50 border border-teal-200">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Sudah Dihitung
                         </span>
                       ) : task.status === 'recount_requested' ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 border border-amber-300">
                           <RotateCcw className="w-3.5 h-3.5" />
                           Hitung Ulang
                         </span>
                       ) : (
-                        <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600">
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 border border-slate-200">
                           Belum Dihitung
                         </span>
                       )}
@@ -653,7 +755,10 @@ export default function OperatorOpnameOnlyPage() {
 
                   <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 pt-1">
                     <div className="flex-1 max-w-xs">
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      <label
+                        data-origin-static="true"
+                        className="block text-[11px] font-semibold text-black mb-1"
+                      >
                         {task.is_recount_task ? 'Qty Hitung Ulang' : 'Jumlah Fisik'} ({task.unit})
                       </label>
                       <input
@@ -681,33 +786,37 @@ export default function OperatorOpnameOnlyPage() {
                           }
                         }}
                         placeholder="0"
-                        className="w-full px-3 py-2 text-sm font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 disabled:bg-slate-100"
+                        className="w-full px-3 py-2 text-sm font-bold bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 disabled:bg-slate-100"
                       />
                     </div>
 
                     <div className="shrink-0 sm:pb-1.5">
                       {saveStatus === 'saving' ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-600">
+                        <span
+                          data-origin-static="true"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-black"
+                        >
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           Menyimpan...
                         </span>
                       ) : saveStatus === 'error' ? (
                         <button
                           type="button"
+                          data-origin-static="true"
                           onClick={() => triggerQuantityAutoSave(task, draftVal, true)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-black border border-rose-300 hover:bg-rose-100 transition-colors cursor-pointer"
                         >
-                          <AlertCircle className="w-3.5 h-3.5" />
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-700" />
                           Gagal • Ulangi
                         </button>
                       ) : showSavedBadge ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-50 border border-emerald-200">
                           Tersimpan ✓
                         </span>
                       ) : null}
                     </div>
                   </div>
-                </div>
+                </DataOriginScope>
               );
             })}
           </div>
