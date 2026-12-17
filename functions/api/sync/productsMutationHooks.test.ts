@@ -955,8 +955,11 @@ describe('Phase 120 structural-vs-routine products sync_versions hooks & delta p
       );
       expect(createRes.status).toBe(201);
       expect(createDb.batchCalls).toHaveLength(1);
-      expect(createDb.getSyncBumps()).toHaveLength(1);
-      expect(createDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(createDb.getSyncBumps()).toHaveLength(2);
+      expect(createDb.getSyncBumps().map((b) => b.bindings[0])).toEqual([
+        'products',
+        'purchase_returns',
+      ]);
 
       const completeDb = makeMockDb({
         purchaseReturnRow: {
@@ -988,8 +991,11 @@ describe('Phase 120 structural-vs-routine products sync_versions hooks & delta p
       );
       expect(completeRes.status).toBe(200);
       expect(completeDb.batchCalls).toHaveLength(1);
-      expect(completeDb.getSyncBumps()).toHaveLength(1);
-      expect(completeDb.getSyncBumps()[0]?.bindings).toEqual(['products']);
+      expect(completeDb.getSyncBumps()).toHaveLength(2);
+      expect(completeDb.getSyncBumps().map((b) => b.bindings[0])).toEqual([
+        'products',
+        'purchase_returns',
+      ]);
 
       const emptyCompleteDb = makeMockDb({
         purchaseReturnRow: {
@@ -1012,7 +1018,8 @@ describe('Phase 120 structural-vs-routine products sync_versions hooks & delta p
         )
       );
       expect(emptyCompleteRes.status).toBe(200);
-      expect(emptyCompleteDb.getSyncBumps()).toHaveLength(0);
+      expect(emptyCompleteDb.getSyncBumps()).toHaveLength(1);
+      expect(emptyCompleteDb.getSyncBumps()[0]?.bindings).toEqual(['purchase_returns']);
     });
   });
 

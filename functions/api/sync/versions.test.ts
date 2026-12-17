@@ -122,6 +122,8 @@ describe('functions/api/sync/versions onRequestGet', () => {
       { table_name: 'member_deposits', version: 1, updated_at: '2026-12-14 00:00:00' },
       { table_name: 'flexible_credits', version: 1, updated_at: '2026-12-14 00:00:00' },
       { table_name: 'purchases', version: 1, updated_at: '2026-12-16 00:00:00' },
+      { table_name: 'purchase_returns', version: 1, updated_at: '2026-12-17 00:00:00' },
+      { table_name: 'suppliers', version: 1, updated_at: '2026-12-17 00:00:00' },
     ]);
 
     const res = await onRequestGet(
@@ -146,6 +148,8 @@ describe('functions/api/sync/versions onRequestGet', () => {
         member_deposits: 1,
         flexible_credits: 1,
         purchases: 1,
+        purchase_returns: 1,
+        suppliers: 1,
       },
       updatedAt: {
         anggota: '2026-12-12 01:00:00',
@@ -157,6 +161,8 @@ describe('functions/api/sync/versions onRequestGet', () => {
         member_deposits: '2026-12-14 00:00:00',
         flexible_credits: '2026-12-14 00:00:00',
         purchases: '2026-12-16 00:00:00',
+        purchase_returns: '2026-12-17 00:00:00',
+        suppliers: '2026-12-17 00:00:00',
       },
     });
     expect(db.executedQueries).toHaveLength(1);
@@ -170,6 +176,8 @@ describe('functions/api/sync/versions onRequestGet', () => {
       'member_deposits',
       'flexible_credits',
       'purchases',
+      'purchase_returns',
+      'suppliers',
     ]);
   });
 
