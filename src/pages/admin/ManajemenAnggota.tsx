@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
-import { getSourceOrigin } from '../../utils/dataOrigin';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
+import { markDataOrigin } from '../../utils/dataOrigin';
 import { getAnggota, fetchAllAnggotaPaged, updateAnggota, Anggota, LoanType } from '../../services/koperasiService';
 import { Search, Loader2, Plus, Edit2, Eye, X, Download, Upload, RotateCcw, Wallet, Banknote, FileSpreadsheet, CheckCircle2, AlertTriangle, Users, PauseCircle, PlayCircle, Sparkles, Sliders, ChevronDown, MapPin, RefreshCw } from 'lucide-react';
 import { getServerSyncVersions, type SyncMetadata } from '../../utils/masterSyncCache';
@@ -42,7 +42,6 @@ import { useFeedback } from '../../context/FeedbackContext';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { formatTanggalLahir, formatTanggalLahirWithAge, hitungUsia } from '../../utils/dateUtils';
 import {
-  getActiveSavingsRateTiers,
   getRateTiers,
   loadSavingsRateConfig,
   resolveMemberLebaranRateInfo,
@@ -446,6 +445,8 @@ export default function ManajemenAnggota({
     loadData();
   }, []);
 
+  const lastRateConfigRef = useRef<SavingsRateResolver | null>(null);
+
   async function loadData(forceRefresh = false) {
     try {
       if (forceRefresh) {
@@ -458,26 +459,33 @@ export default function ManajemenAnggota({
         'anggota',
         'deposit_types',
         'loan_types',
+        'savings_rate_tiers',
       ]);
-      const [data, rates, loanTypes, rateConfig] = await Promise.all([
+      const [data, loanTypes, rateConfig] = await Promise.all([
         fetchAllAnggotaPaged({
           forceRefresh,
           prefetchedVersions,
           onSyncMeta: (meta) => setSyncStatus(meta),
         }),
-        initialActivePokokRate !== undefined ? Promise.resolve(null) : getActiveSavingsRateTiers().catch(() => null),
         getActiveLoanTypes({ forceRefresh, prefetchedVersions }).catch(() => []),
-        loadSavingsRateConfig(true, {
+        loadSavingsRateConfig(forceRefresh, {
           useSyncedDepositTypes: true,
           forceDepositTypesRefresh: forceRefresh,
           prefetchedVersions,
         }).catch(() => null),
       ]);
+      lastRateConfigRef.current = rateConfig;
       setAnggotaList(data);
       setIsAuditLoggingEnabledState(initialAuditLoggingEnabled);
       setMemberLebaranRateMap(buildMemberLebaranRateMap(data, rateConfig));
-      if (rates && (rates['POKOK'] || rates['SP'])) {
-        setActivePokokRate(rates['POKOK'] || rates['SP']);
+      if (initialActivePokokRate === undefined && rateConfig) {
+        const now = new Date();
+        const pokokRate =
+          rateConfig.getRateForPeriod('POKOK', now.getFullYear(), now.getMonth() + 1) ||
+          rateConfig.getRateForPeriod('SP', now.getFullYear(), now.getMonth() + 1);
+        if (pokokRate > 0) {
+          setActivePokokRate(pokokRate);
+        }
       }
       if (Array.isArray(loanTypes) && loanTypes.length > 0) {
         setActiveLoanTypes(loanTypes);
@@ -574,10 +582,14 @@ export default function ManajemenAnggota({
           take_home_pay: normalizedMasterThp,
           bank_account_number: formData.bank_account_number,
         };
-        await updateAnggota(editingAnggota.id, updatePayload);
+        const updatedMember = await updateAnggota(editingAnggota.id, updatePayload);
+        const liveMember = markDataOrigin({ ...updatedMember }, 'D1_LIVE');
+        setAnggotaList((prev) =>
+          prev.map((m) => (m.id === editingAnggota.id ? liveMember : m))
+        );
         showToast('Data anggota berhasil diperbarui.', 'success');
       } else {
-        await createMember({
+        const createdMember = await createMember({
           nomor_referensi: formData.nomor_referensi?.trim() || null,
           nrp: formData.nrp,
           nama: formData.nama,
@@ -588,10 +600,19 @@ export default function ManajemenAnggota({
           bank_account_number: formData.bank_account_number,
           tgl_awal_anggota: formData.tgl_awal_anggota,
         });
+        const liveMember = markDataOrigin({ ...createdMember }, 'D1_LIVE');
+        setAnggotaList((prev) => {
+          const next = [...prev.filter((m) => m.id !== liveMember.id), liveMember].sort((a, b) =>
+            (a.nama || '').localeCompare(b.nama || '', 'id')
+          );
+          if (lastRateConfigRef.current) {
+            setMemberLebaranRateMap(buildMemberLebaranRateMap(next, lastRateConfigRef.current));
+          }
+          return next;
+        });
         showToast('Anggota baru berhasil ditambahkan.', 'success');
       }
       setShowModal(false);
-      await loadData(true);
     } catch (err: any) {
       showToast(err.message || 'Gagal menyimpan anggota', 'error');
     } finally {
@@ -1199,18 +1220,41 @@ export default function ManajemenAnggota({
     </div>
   ) : null;
 
+  const memberSummaryStats = useMemo(() => {
+    let activeCount = 0;
+    let resignedDebtCount = 0;
+    let resignedCount = 0;
+    for (const m of anggotaList) {
+      const status = String(m.membership_status || 'ACTIVE').toUpperCase();
+      if (status === 'ACTIVE') activeCount += 1;
+      else if (status === 'RESIGNED_DEBT') resignedDebtCount += 1;
+      else if (status === 'RESIGNED') resignedCount += 1;
+    }
+    return {
+      totalCount: anggotaList.length,
+      activeCount,
+      resignedDebtCount,
+      resignedCount,
+      satkerCount: existingSatkerOptions.length,
+    };
+  }, [anggotaList, existingSatkerOptions]);
+
   return (
     <AdminLayout>
-      <DataOriginScope origin={getSourceOrigin('anggota', 'INDEXEDDB_CACHE')}>
       <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-[var(--color-text)]">Manajemen Anggota</h1>
-          <p className="text-[var(--color-text-secondary)]">Kelola data induk anggota koperasi</p>
+          <h1 data-origin-static="true" className="text-2xl font-bold text-[#000000]">
+            Manajemen Anggota
+          </h1>
+          <p data-origin-static="true" className="text-sm text-[#000000]">
+            Kelola data induk anggota koperasi
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {syncStatus && (
             <span
+              data-origin-static="true"
               data-testid="sync-status-badge"
               title={`Terakhir sinkron: ${syncStatus.syncedAt}`}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border ${
@@ -1232,17 +1276,77 @@ export default function ManajemenAnggota({
 
           <button
             type="button"
+            data-origin-static="true"
             data-testid="manual-resync-button"
             onClick={() => void loadData(true)}
             disabled={loading || isManualSyncing}
             title="Sinkronkan ulang data master dari server"
-            className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[#000000] text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 shrink-0 ${isManualSyncing ? 'animate-spin' : ''}`}
             />
             <span>Sinkronkan Ulang</span>
           </button>
+        </div>
+      </div>
+
+      {/* Ringkasan KPI Terhitung Lokal (Opsi B: VIRTUAL_COMPUTED Ungu Gelap #6d28d9) */}
+      <div className="mb-4 grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+          <div data-origin-static="true" className="text-[11px] font-medium text-[#000000]">
+            Total Anggota
+          </div>
+          <DataOriginValue
+            origin="VIRTUAL_COMPUTED"
+            className="text-lg font-bold text-[#6d28d9] tabular-nums"
+          >
+            {memberSummaryStats.totalCount}
+          </DataOriginValue>
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+          <div data-origin-static="true" className="text-[11px] font-medium text-[#000000]">
+            Anggota Aktif
+          </div>
+          <DataOriginValue
+            origin="VIRTUAL_COMPUTED"
+            className="text-lg font-bold text-[#6d28d9] tabular-nums"
+          >
+            {memberSummaryStats.activeCount}
+          </DataOriginValue>
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+          <div data-origin-static="true" className="text-[11px] font-medium text-[#000000]">
+            Keluar (Berutang)
+          </div>
+          <DataOriginValue
+            origin="VIRTUAL_COMPUTED"
+            className="text-lg font-bold text-[#6d28d9] tabular-nums"
+          >
+            {memberSummaryStats.resignedDebtCount}
+          </DataOriginValue>
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5">
+          <div data-origin-static="true" className="text-[11px] font-medium text-[#000000]">
+            Keluar (Selesai)
+          </div>
+          <DataOriginValue
+            origin="VIRTUAL_COMPUTED"
+            className="text-lg font-bold text-[#6d28d9] tabular-nums"
+          >
+            {memberSummaryStats.resignedCount}
+          </DataOriginValue>
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 col-span-2 sm:col-span-1">
+          <div data-origin-static="true" className="text-[11px] font-medium text-[#000000]">
+            Jumlah Satker
+          </div>
+          <DataOriginValue
+            origin="VIRTUAL_COMPUTED"
+            className="text-lg font-bold text-[#6d28d9] tabular-nums"
+          >
+            {memberSummaryStats.satkerCount}
+          </DataOriginValue>
         </div>
       </div>
 
@@ -1437,19 +1541,19 @@ export default function ManajemenAnggota({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-gray-100 text-gray-600 text-sm">
-                <th className="py-3 px-4 font-medium border-b border-gray-200">No. Referensi</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">NRP</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Nama</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Satker</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Tanggal Lahir</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Nomor Rekening</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-right">
+              <tr className="bg-gray-100 text-[#000000] text-sm">
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">No. Referensi</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">NRP</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Nama</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Satker</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Tanggal Lahir</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Nomor Rekening</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-right text-[#000000]">
                   Komitmen Tarif Lebaran
                 </th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Status</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200">Terdaftar</th>
-                <th className="py-3 px-4 font-medium border-b border-gray-200 text-center w-28">Aksi</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Status</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-[#000000]">Terdaftar</th>
+                <th data-origin-static="true" className="py-3 px-4 font-medium border-b border-gray-200 text-center w-28 text-[#000000]">Aksi</th>
               </tr>
             </thead>
             <tbody>
@@ -1474,7 +1578,13 @@ export default function ManajemenAnggota({
                 </tr>
               ) : (
                 paginatedList.map((anggota) => (
-                  <tr key={anggota.id} className="border-b border-gray-100 hover:bg-gray-50">
+                  <DataOriginScope
+                    as="tr"
+                    key={anggota.id}
+                    source={anggota}
+                    fallback="INDEXEDDB_CACHE"
+                    className="border-b border-gray-100 hover:bg-gray-50"
+                  >
                     <td className="py-3 px-4 font-mono text-xs text-slate-700">
                       {anggota.nomor_referensi || '-'}
                     </td>
@@ -1513,9 +1623,12 @@ export default function ManajemenAnggota({
                         const isCustom = rateInfo?.isCustom ?? false;
                         return (
                           <div className="inline-flex flex-col items-end">
-                            <span className="text-sm font-bold text-slate-900 tabular-nums">
+                            <DataOriginValue
+                              origin="VIRTUAL_COMPUTED"
+                              className="text-sm font-bold text-[#6d28d9] tabular-nums"
+                            >
                               Rp {Number(amount).toLocaleString('id-ID')}
-                            </span>
+                            </DataOriginValue>
                             <span
                               className={`mt-0.5 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                                 isCustom
@@ -1595,7 +1708,7 @@ export default function ManajemenAnggota({
                         </button>
                       </div>
                     </td>
-                  </tr>
+                  </DataOriginScope>
                 ))
               )}
             </tbody>
@@ -1604,10 +1717,18 @@ export default function ManajemenAnggota({
 
         {/* Pagination Footer */}
         <div className="flex flex-col md:flex-row justify-between items-center gap-4 text-sm p-4 border-t border-gray-200 bg-gray-50">
-          <div className="flex items-center gap-2 text-gray-600">
-            <span>
-              Menampilkan {filteredList.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
-              {Math.min(currentPage * itemsPerPage, filteredList.length)} dari {filteredList.length} anggota
+          <div className="flex items-center gap-2 text-[#000000]">
+            <span data-origin-static="true">
+              Menampilkan{' '}
+              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-[#6d28d9]">
+                {filteredList.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-
+                {Math.min(currentPage * itemsPerPage, filteredList.length)}
+              </DataOriginValue>{' '}
+              dari{' '}
+              <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-[#6d28d9]">
+                {filteredList.length}
+              </DataOriginValue>{' '}
+              anggota
             </span>
             <select 
               value={itemsPerPage}
@@ -3060,7 +3181,6 @@ export default function ManajemenAnggota({
           </div>
         </div>
       )}
-          </DataOriginScope>
     </AdminLayout>
   );
 }
