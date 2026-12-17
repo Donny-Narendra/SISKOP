@@ -3,7 +3,11 @@ import { jsonResponse } from '../../lib/auth';
 import { executeChunkedBatch, parseJsonBody, toIntRupiah } from '../../lib/d1Helpers';
 import { markFiscalMonthDirtySafe } from '../../lib/fiscalMonthlySummary';
 import type { AppPagesFunction } from '../../lib/types';
-import { calculateMonthlySnapshotD1, type MonthlyClosingSnapshotD1 } from './preview';
+import {
+  calculateMonthlySnapshotD1,
+  type MonthlyClosingPreloadedDatasets,
+  type MonthlyClosingSnapshotD1,
+} from './preview';
 
 const MONTH_NAMES_ID = [
   'Januari',
@@ -459,23 +463,106 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         evaluation_notes: string | null;
       }>();
 
-    for (const targetArchive of subsequentRes.results ?? []) {
-      const targetMonth = toIntRupiah(targetArchive.period_month, 0);
-      if (targetMonth < 1 || targetMonth > 12) continue;
+    const subsequentTargets = subsequentRes.results ?? [];
+    if (subsequentTargets.length > 0) {
+      // Pre-load dataset bersama 1x di luar loop cascade (0 query ulang penuh per bulan!)
+      const [
+        anggotaRes,
+        memberSettlementsRes,
+        clearanceLogsRes,
+        depositTypesRes,
+        memberDepositsRes,
+        loansRes,
+        loanTypesRes,
+        productsRes,
+        flexibleCreditsRes,
+        closedYearClosingsRes,
+        clearanceCfAllRes,
+      ] = await Promise.all([
+        env.DB.prepare(
+          `SELECT id, nrp, nama, satker, nomor_referensi, status, membership_status, tgl_keluar_anggota, updated_at
+           FROM anggota`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['anggota']>[number]>(),
+        env.DB.prepare(
+          `SELECT member_id, settlement_date, settlement_type, residual_credit_id
+           FROM member_settlements`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['memberSettlements']>[number]>(),
+        env.DB.prepare('SELECT anggota_id, created_at FROM member_clearance_logs').all<
+          NonNullable<MonthlyClosingPreloadedDatasets['clearanceLogs']>[number]
+        >(),
+        env.DB.prepare('SELECT id, code, name FROM deposit_types').all<
+          NonNullable<MonthlyClosingPreloadedDatasets['depositTypes']>[number]
+        >(),
+        env.DB.prepare(
+          `SELECT id, member_id, deposit_type_id, deposit_type_code, balance,
+                  monthly_summary_json, yearly_summary_json, status, is_terminated, created_at
+           FROM member_deposits`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['memberDeposits']>[number]>(),
+        env.DB.prepare(
+          `SELECT id, loan_number, member_id, loan_type_id, loan_type_code, amount, principal_amount,
+                  sisa_pinjaman, status, disbursed_at, start_date, approved_at, transaction_date,
+                  created_at, cost_price, markup_amount, notes,
+                  remaining_principal, paid_principal, closed_at, closed_reason,
+                  payment_history_json, monthly_summary_json, yearly_summary_json
+           FROM loans`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['loans']>[number]>(),
+        env.DB.prepare('SELECT id, code, name FROM loan_types').all<
+          NonNullable<MonthlyClosingPreloadedDatasets['loanTypes']>[number]
+        >(),
+        env.DB.prepare('SELECT id, buy_price, stock, is_active FROM products').all<
+          NonNullable<MonthlyClosingPreloadedDatasets['products']>[number]
+        >(),
+        env.DB.prepare(
+          `SELECT id, member_id, credit_type, total_principal_accumulated, total_paid,
+                  remaining_balance, status, additions_json, installments_json, opened_date, closed_at
+           FROM flexible_credits`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['flexibleCredits']>[number]>(),
+        env.DB.prepare(
+          `SELECT id, fiscal_year, closing_date, shu_accrued_payable, status
+           FROM fiscal_year_closings
+           WHERE UPPER(COALESCE(status, 'CLOSED')) = 'CLOSED'`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['closedYearClosings']>[number]>(),
+        env.DB.prepare(
+          `SELECT id, transaction_date, created_at, description, category, reference_id
+           FROM cash_flow
+           WHERE category = 'KLIRING_ANGGOTA_KELUAR'`
+        ).all<NonNullable<MonthlyClosingPreloadedDatasets['clearanceCfAll']>[number]>(),
+      ]);
 
-      const nextSnap = await calculateMonthlySnapshotD1(env.DB, fiscalYear, targetMonth);
-      await persistClosingSnapshot(
-        env.DB,
-        nextSnap,
-        {
-          minutesNumber: targetArchive.minutes_number ?? null,
-          meetingDate: targetArchive.meeting_date ?? null,
-          attendees: targetArchive.attendees ?? null,
-          evaluationNotes: targetArchive.evaluation_notes ?? null,
-        },
-        data.user.id
-      );
-      cascadedMonths.push(targetMonth);
+      const preloaded: MonthlyClosingPreloadedDatasets = {
+        anggota: anggotaRes.results ?? [],
+        memberSettlements: memberSettlementsRes.results ?? [],
+        clearanceLogs: clearanceLogsRes.results ?? [],
+        depositTypes: depositTypesRes.results ?? [],
+        memberDeposits: memberDepositsRes.results ?? [],
+        loans: loansRes.results ?? [],
+        loanTypes: loanTypesRes.results ?? [],
+        products: productsRes.results ?? [],
+        flexibleCredits: flexibleCreditsRes.results ?? [],
+        closedYearClosings: closedYearClosingsRes.results ?? [],
+        clearanceCfAll: clearanceCfAllRes.results ?? [],
+      };
+
+      for (const targetArchive of subsequentTargets) {
+        const targetMonth = toIntRupiah(targetArchive.period_month, 0);
+        if (targetMonth < 1 || targetMonth > 12) continue;
+
+        const nextSnap = await calculateMonthlySnapshotD1(env.DB, fiscalYear, targetMonth, {
+          preloaded,
+        });
+        await persistClosingSnapshot(
+          env.DB,
+          nextSnap,
+          {
+            minutesNumber: targetArchive.minutes_number ?? null,
+            meetingDate: targetArchive.meeting_date ?? null,
+            attendees: targetArchive.attendees ?? null,
+            evaluationNotes: targetArchive.evaluation_notes ?? null,
+          },
+          data.user.id
+        );
+        cascadedMonths.push(targetMonth);
+      }
     }
   }
 

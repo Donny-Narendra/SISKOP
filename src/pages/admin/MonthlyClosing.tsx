@@ -603,8 +603,17 @@ function MonthlyClosingContent({
     loadMonthData(fiscalYear, periodMonth);
   }, [fiscalYear, periodMonth, loadMonthData]);
 
-  const handleSaveMonthlyClosing = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const [showCascadeConfirmModal, setShowCascadeConfirmModal] = useState(false);
+
+  const subsequentClosedMonths = useMemo(
+    () =>
+      yearlyClosings
+        .filter((c) => c.period_month > periodMonth)
+        .sort((a, b) => a.period_month - b.period_month),
+    [yearlyClosings, periodMonth]
+  );
+
+  const executeSaveMonthlyClosing = async () => {
     if (!snapshot) return;
 
     setSaving(true);
@@ -640,6 +649,16 @@ function MonthlyClosingContent({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveMonthlyClosing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!snapshot) return;
+    if (subsequentClosedMonths.length > 0) {
+      setShowCascadeConfirmModal(true);
+      return;
+    }
+    await executeSaveMonthlyClosing();
   };
 
   const handleExportExcel = async () => {
@@ -2084,6 +2103,53 @@ function MonthlyClosingContent({
                 </div>
               </form>
             </section>
+
+            {/* Modal Konfirmasi Soft Archive Cascade Refresh */}
+            {showCascadeConfirmModal && (
+              <div
+                data-testid="cascade-confirm-modal"
+                className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+              >
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-4">
+                  <h3 className="text-base font-bold text-slate-900">
+                    Konfirmasi Revisi &amp; Penyegaran Berantai (Cascade Refresh)
+                  </h3>
+                  <p className="text-sm text-slate-700 leading-relaxed">
+                    Menyimpan ulang arsip{' '}
+                    <strong>
+                      {getMonthNameId(periodMonth)} {fiscalYear}
+                    </strong>{' '}
+                    akan otomatis menyegarkan{' '}
+                    <strong>{subsequentClosedMonths.length} bulan arsip berikutnya</strong> (
+                    {subsequentClosedMonths
+                      .map((c) => getMonthNameId(c.period_month))
+                      .join(', ')}
+                    ) agar saldo roll-forward tetap konsisten. Notulensi rapat masing-masing bulan tetap dipertahankan.
+                  </p>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowCascadeConfirmModal(false)}
+                      className="px-4 py-2 rounded-xl border border-slate-200 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="cascade-confirm-proceed-btn"
+                      disabled={saving}
+                      onClick={async () => {
+                        setShowCascadeConfirmModal(false);
+                        await executeSaveMonthlyClosing();
+                      }}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Lanjutkan &amp; Segarkan ({subsequentClosedMonths.length} Bulan)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Bagian 5: Tabel Arsip 12 Bulan Tahun Buku */}
             <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
