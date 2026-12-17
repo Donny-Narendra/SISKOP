@@ -2,9 +2,14 @@ import ExcelJS from 'exceljs';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { invalidateMasterCache, registerMasterSyncCacheClearer } from '../utils/masterSyncCache';
+import { markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
 import { isValidPeriodKey, parseLoanPaymentHistoryJson } from '../shared/engines/loanScheduleEngine';
-import { buildVirtualSchedulesForLoanRow, calculateRepaymentPortions } from './loanService';
+import {
+  buildVirtualSchedulesForLoanRow,
+  calculateRepaymentPortions,
+  loanService,
+} from './loanService';
 import type { KoperasiProfile } from './settingsService';
 import { formatTanggalLahirWithAge } from '../utils/dateUtils';
 
@@ -290,18 +295,65 @@ function hasEngine1PaidOffShape(loan: any): boolean {
   return false;
 }
 
+const PAID_OFF_REPORT_CACHE_TTL_MS = 15_000;
+
+interface PaidOffReportCacheEntry {
+  summary: PaidOffLoansSummary;
+  fetchedAt: number;
+}
+
+let paidOffReportCache: PaidOffReportCacheEntry | null = null;
+let paidOffReportInFlight: Promise<PaidOffLoansSummary> | null = null;
+
+function tagRowsWithOrigin<T extends object>(rows: T[], origin: DataOrigin): T[] {
+  return rows.map((row) => markDataOrigin({ ...row }, origin, { deep: false }));
+}
+
+export function clearPaidOffLoansReportCache(): void {
+  paidOffReportCache = null;
+  paidOffReportInFlight = null;
+}
+
+registerMasterSyncCacheClearer(clearPaidOffLoansReportCache);
+
+export interface GetPaidOffLoansReportOptions {
+  fiscalYear?: number;
+  forceRefresh?: boolean;
+}
+
+function buildPaidOffLoansSummaryView(
+  allRows: PaidOffLoanReportRow[],
+  origin: DataOrigin,
+  fiscalYear?: number
+): PaidOffLoansSummary {
+  const hasFiscalYear = typeof fiscalYear === 'number' && Number.isFinite(fiscalYear);
+  const filtered = hasFiscalYear
+    ? allRows.filter((r) => r.paidOffYear === fiscalYear)
+    : allRows;
+  const taggedRows = tagRowsWithOrigin(filtered, origin);
+  const uniqueMembersCount = new Set(
+    taggedRows.map((r) => r.memberId || r.nrp).filter(Boolean)
+  ).size;
+  const totalPrincipalAmount = taggedRows.reduce((sum, r) => sum + r.principalAmount, 0);
+  const totalPaidAmount = taggedRows.reduce((sum, r) => sum + r.totalPaid, 0);
+
+  return markDataOrigin(
+    {
+      totalPaidOffLoans: taggedRows.length,
+      uniqueMembersCount,
+      totalPrincipalAmount,
+      totalPaidAmount,
+      rows: taggedRows,
+    },
+    origin,
+    { deep: false }
+  );
+}
+
 export async function getLoanTypesForFilter(): Promise<LoanTypeOption[]> {
   try {
-    const res = await apiFetch<{
-      products?: LoanTypeOption[];
-      loan_types?: LoanTypeOption[];
-    }>('/api/loans/products');
-    const list = Array.isArray(res?.loan_types)
-      ? res.loan_types
-      : Array.isArray(res?.products)
-        ? res.products
-        : [];
-    return list
+    const list = await loanService.getAllLoanTypes();
+    return (Array.isArray(list) ? list : [])
       .map((lt) => ({
         id: lt.id,
         code: lt.code,
@@ -322,15 +374,12 @@ export async function syncMissingMigrationRepaymentsForSettledSchedules(): Promi
   return;
 }
 
-export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOffLoansSummary> {
-  const hasFiscalYear = typeof fiscalYear === 'number' && Number.isFinite(fiscalYear);
-  const endpoint = hasFiscalYear
-    ? `/api/reports/paid-off-loans?fiscal_year=${encodeURIComponent(String(fiscalYear))}`
-    : '/api/reports/paid-off-loans';
-
+async function fetchFullPaidOffLoansReportFromD1(): Promise<PaidOffLoansSummary> {
   let apiRes: { loans?: any[]; loanTypes?: LoanTypeOption[] };
   try {
-    apiRes = await apiFetch<{ loans?: any[]; loanTypes?: LoanTypeOption[] }>(endpoint);
+    apiRes = await apiFetch<{ loans?: any[]; loanTypes?: LoanTypeOption[] }>(
+      '/api/reports/paid-off-loans?skip_loan_types=1'
+    );
   } catch (err) {
     console.error('Error fetching loans for paid-off report:', err);
     throw err;
@@ -364,7 +413,7 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
   }
 
   const loanTypeMap = new Map<string, LoanTypeOption>();
-  if (Array.isArray(apiRes?.loanTypes)) {
+  if (Array.isArray(apiRes?.loanTypes) && apiRes.loanTypes.length > 0) {
     apiRes.loanTypes.forEach((lt) => {
       if (lt?.id) loanTypeMap.set(lt.id, lt);
     });
@@ -685,9 +734,6 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
       statusLower === 'paid_off' ? 'paid_off' : 'completed';
 
     const paidOffYear = extractYearFromDate(paidOffDate);
-    if (hasFiscalYear && paidOffYear !== fiscalYear) {
-      continue;
-    }
 
     const resolvedClosedReason =
       typeof (loan.closed_reason ?? loan.closedReason) === 'string' &&
@@ -782,6 +828,55 @@ export async function getPaidOffLoansReport(fiscalYear?: number): Promise<PaidOf
     totalPaidAmount,
     rows,
   };
+}
+
+export async function getPaidOffLoansReport(
+  fiscalYearOrOptions?: number | GetPaidOffLoansReportOptions,
+  options?: { forceRefresh?: boolean }
+): Promise<PaidOffLoansSummary> {
+  const fiscalYear =
+    typeof fiscalYearOrOptions === 'number'
+      ? fiscalYearOrOptions
+      : fiscalYearOrOptions?.fiscalYear;
+  const forceRefresh =
+    typeof fiscalYearOrOptions === 'object' && fiscalYearOrOptions !== null
+      ? Boolean(fiscalYearOrOptions.forceRefresh)
+      : Boolean(options?.forceRefresh);
+
+  if (
+    !forceRefresh &&
+    paidOffReportCache &&
+    Date.now() - paidOffReportCache.fetchedAt < PAID_OFF_REPORT_CACHE_TTL_MS
+  ) {
+    return buildPaidOffLoansSummaryView(
+      paidOffReportCache.summary.rows,
+      'INDEXEDDB_CACHE',
+      fiscalYear
+    );
+  }
+
+  if (!forceRefresh && paidOffReportInFlight) {
+    const inflightSummary = await paidOffReportInFlight;
+    return buildPaidOffLoansSummaryView(inflightSummary.rows, 'D1_LIVE', fiscalYear);
+  }
+
+  const fetchPromise = fetchFullPaidOffLoansReportFromD1()
+    .then((fullSummary) => {
+      paidOffReportCache = {
+        summary: fullSummary,
+        fetchedAt: Date.now(),
+      };
+      return fullSummary;
+    })
+    .finally(() => {
+      if (paidOffReportInFlight === fetchPromise) {
+        paidOffReportInFlight = null;
+      }
+    });
+
+  paidOffReportInFlight = fetchPromise;
+  const fullSummary = await fetchPromise;
+  return buildPaidOffLoansSummaryView(fullSummary.rows, 'D1_LIVE', fiscalYear);
 }
 
 export async function exportPaidOffLoansExcel(

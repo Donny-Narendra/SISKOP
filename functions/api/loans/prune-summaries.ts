@@ -37,21 +37,21 @@ export const onRequestGet: AppPagesFunction = async (context) => {
        substr(COALESCE(disbursed_at, approved_at, transaction_date, created_at), 1, 4) AS yr,
        SUM(
          CASE
-           WHEN LOWER(COALESCE(status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
+           WHEN status IN ('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED')
            THEN 1
            ELSE 0
          END
        ) AS active_count,
        SUM(
          CASE
-           WHEN LOWER(COALESCE(status, '')) IN ('paid', 'paid_off', 'completed')
+           WHEN status IN ('paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')
            THEN 1
            ELSE 0
          END
        ) AS paid_count,
        SUM(
          CASE
-           WHEN LOWER(COALESCE(status, '')) IN ('paid', 'paid_off', 'completed')
+           WHEN status IN ('paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')
             AND COALESCE(monthly_summary_json, '{}') != '{}'
            THEN 1
            ELSE 0

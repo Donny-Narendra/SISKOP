@@ -641,6 +641,20 @@ function createStatefulEngine1Db(seed?: {
       return { results: Array.from(years).map((yr) => ({ yr })), success: true };
     }
 
+    // prune-summaries consolidated 1-pass read (active + paid)
+    if (
+      norm.includes('FROM loans WHERE status IN (') &&
+      norm.includes("'active', 'ACTIVE'") &&
+      norm.includes("'paid', 'PAID'") &&
+      norm.includes('monthly_summary_json')
+    ) {
+      const matched = loans.filter((l) => {
+        const st = l.status.toLowerCase();
+        return RUNNING_STATUSES.has(st) || PAID_STATUSES.has(st);
+      });
+      return { results: matched, success: true };
+    }
+
     // prune-summaries paid rows selector
     if (norm.includes("WHERE LOWER(status) IN ('paid', 'paid_off', 'completed')") && norm.includes("COALESCE(monthly_summary_json, '{}') != '{}'")) {
       const yr = String(bindings[0] ?? '');

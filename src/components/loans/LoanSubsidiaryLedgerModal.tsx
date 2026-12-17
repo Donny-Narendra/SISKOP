@@ -18,6 +18,7 @@ import {
   type PaidOffLoanReportRow,
 } from '../../services/paidOffLoansReportService';
 import { formatTanggalLahirWithAge } from '../../utils/dateUtils';
+import { DataOriginValue } from '../common/DataOriginScope';
 
 export interface LoanSubsidiaryLedgerEntry {
   id: string;
@@ -599,6 +600,7 @@ export default function LoanSubsidiaryLedgerModal({
               <div className="flex flex-wrap items-center gap-2.5">
                 <h2
                   id="loan-subsidiary-ledger-title"
+                  data-origin-static="true"
                   className="text-base sm:text-lg font-bold tracking-tight text-white"
                 >
                   Buku Pembantu Piutang &amp; Mutasi Angsuran
@@ -669,41 +671,49 @@ export default function LoanSubsidiaryLedgerModal({
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-slate-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Harga Modal Supplier
                 </p>
-                <p className="text-lg font-bold text-slate-900 mt-1 tabular-nums font-mono">
-                  {formatRp(summary.costPrice)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.costPrice)}
+                  </DataOriginValue>
                 </p>
               </div>
 
               <div className="bg-white rounded-xl border border-indigo-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-indigo-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Margin Markup
                 </p>
-                <p className="text-lg font-bold text-indigo-900 mt-1 tabular-nums font-mono">
-                  {formatRp(summary.markupAmount)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.markupAmount)}
+                  </DataOriginValue>
                 </p>
               </div>
 
               <div className="bg-white rounded-xl border border-amber-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-amber-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Total Akad Piutang
                 </p>
-                <p className="text-lg font-bold text-amber-900 mt-1 tabular-nums font-mono">
-                  {formatRp(summary.totalContractAmount)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.totalContractAmount)}
+                  </DataOriginValue>
                 </p>
               </div>
 
               <div className={`bg-white rounded-xl border ${isFullyPaid ? 'border-emerald-200' : 'border-amber-200'} p-4 shadow-xs relative overflow-hidden`}>
                 <div className={`absolute top-0 left-0 right-0 h-1 ${isFullyPaid ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                <p className={`text-[11px] font-bold uppercase tracking-wider ${isFullyPaid ? 'text-emerald-700' : 'text-amber-700'}`}>
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Total Terbayar
                 </p>
-                <p className={`text-lg font-bold ${isFullyPaid ? 'text-emerald-800' : 'text-amber-900'} mt-1 tabular-nums font-mono`}>
-                  {formatRp(summary.totalCredit)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.totalCredit)}
+                  </DataOriginValue>
                 </p>
                 {isFullyPaid ? (
                   <p className="text-[11px] text-emerald-700 font-semibold mt-0.5">
@@ -714,9 +724,13 @@ export default function LoanSubsidiaryLedgerModal({
                     <p className="text-[11px] text-amber-700 font-semibold mt-0.5">
                       Berjalan ({paidPct}% Terbayar) • {loanRecord.tenor} Bln
                     </p>
-                    <p className="text-[11px] text-slate-600 font-mono mt-0.5">
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
+                      className="text-[11px] text-violet-700 font-mono mt-0.5"
+                    >
                       Sisa Piutang: {formatRp(remainingReceivable)}
-                    </p>
+                    </DataOriginValue>
                   </>
                 )}
               </div>
@@ -725,45 +739,53 @@ export default function LoanSubsidiaryLedgerModal({
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-indigo-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Plafon Pokok
                 </p>
-                <p className="text-lg font-bold text-slate-900 mt-1 tabular-nums font-mono">
-                  {formatRp(summary.totalContractAmount)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.totalContractAmount)}
+                  </DataOriginValue>
                 </p>
               </div>
 
               <div className="bg-white rounded-xl border border-sky-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-sky-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-sky-700">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Bunga / Jasa
                 </p>
-                <p className="text-lg font-bold text-sky-900 mt-1 tabular-nums font-mono">
-                  0%
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">0%</DataOriginValue>
                 </p>
-                <p className="text-[11px] text-slate-500 mt-0.5">Pinjaman Tunai 0%</p>
+                <p data-origin-static="true" className="text-[11px] text-slate-500 mt-0.5">Pinjaman Tunai 0%</p>
               </div>
 
               <div className="bg-white rounded-xl border border-amber-200 p-4 shadow-xs relative overflow-hidden">
                 <div className="absolute top-0 left-0 right-0 h-1 bg-amber-500" />
-                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Tenor
                 </p>
-                <p className="text-lg font-bold text-amber-900 mt-1 tabular-nums">
-                  {loanRecord.tenor} Bulan
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {loanRecord.tenor} Bulan
+                  </DataOriginValue>
                 </p>
                 <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
-                  {formatRp(loanRecord.monthlyInstallment)} / bln
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-violet-700">
+                    {formatRp(loanRecord.monthlyInstallment)} / bln
+                  </DataOriginValue>
                 </p>
               </div>
 
               <div className={`bg-white rounded-xl border ${isFullyPaid ? 'border-emerald-200' : 'border-amber-200'} p-4 shadow-xs relative overflow-hidden`}>
                 <div className={`absolute top-0 left-0 right-0 h-1 ${isFullyPaid ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                <p className={`text-[11px] font-bold uppercase tracking-wider ${isFullyPaid ? 'text-emerald-700' : 'text-amber-700'}`}>
+                <p data-origin-static="true" className="text-[11px] font-bold uppercase tracking-wider text-black">
                   Total Terbayar
                 </p>
-                <p className={`text-lg font-bold ${isFullyPaid ? 'text-emerald-800' : 'text-amber-900'} mt-1 tabular-nums font-mono`}>
-                  {formatRp(summary.totalCredit)}
+                <p className="text-lg font-bold text-violet-700 mt-1 tabular-nums font-mono">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatRp(summary.totalCredit)}
+                  </DataOriginValue>
                 </p>
                 {isFullyPaid ? (
                   <p className="text-[11px] text-emerald-700 font-semibold mt-0.5">
@@ -774,9 +796,13 @@ export default function LoanSubsidiaryLedgerModal({
                     <p className="text-[11px] text-amber-700 font-semibold mt-0.5">
                       Berjalan ({paidPct}% Terbayar)
                     </p>
-                    <p className="text-[11px] text-slate-600 font-mono mt-0.5">
+                    <DataOriginValue
+                      as="p"
+                      origin="VIRTUAL_COMPUTED"
+                      className="text-[11px] text-violet-700 font-mono mt-0.5"
+                    >
                       Sisa Piutang: {formatRp(remainingReceivable)}
-                    </p>
+                    </DataOriginValue>
                   </>
                 )}
               </div>
@@ -799,25 +825,25 @@ export default function LoanSubsidiaryLedgerModal({
 
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left border-collapse">
-                <thead className="bg-slate-100 text-slate-700 uppercase text-[11px] border-b border-slate-200">
+                <thead className="bg-slate-100 text-black uppercase text-[11px] border-b border-slate-200">
                   <tr>
-                    <th className="px-3 py-2.5 font-semibold whitespace-nowrap">Tanggal</th>
-                    <th className="px-3 py-2.5 font-semibold whitespace-nowrap">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold whitespace-nowrap">Tanggal</th>
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold whitespace-nowrap">
                       No. Kwitansi / Ref
                     </th>
-                    <th className="px-3 py-2.5 font-semibold min-w-[210px]">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold min-w-[210px]">
                       Uraian &amp; Rincian Porsi
                     </th>
-                    <th className="px-3 py-2.5 font-semibold text-center whitespace-nowrap">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold text-center whitespace-nowrap">
                       Metode
                     </th>
-                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
                       Debit (+)
                     </th>
-                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
                       Kredit (-)
                     </th>
-                    <th className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
+                    <th data-origin-static="true" className="px-3 py-2.5 font-semibold text-right whitespace-nowrap">
                       Saldo Piutang
                     </th>
                   </tr>
@@ -901,24 +927,38 @@ export default function LoanSubsidiaryLedgerModal({
                             <span className="text-slate-400">-</span>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-indigo-700 tabular-nums">
-                          {entry.debit > 0 ? `+${formatRp(entry.debit)}` : '-'}
+                        <td className="px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-violet-700 tabular-nums">
+                          {entry.debit > 0 ? (
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              +{formatRp(entry.debit)}
+                            </DataOriginValue>
+                          ) : (
+                            '-'
+                          )}
                         </td>
-                        <td className="px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-emerald-700 tabular-nums">
-                          {entry.credit > 0 ? formatRp(entry.credit) : '-'}
+                        <td className="px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-violet-700 tabular-nums">
+                          {entry.credit > 0 ? (
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {formatRp(entry.credit)}
+                            </DataOriginValue>
+                          ) : (
+                            '-'
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono font-bold whitespace-nowrap tabular-nums">
                           {isZeroEnding ? (
-                            <span className="inline-flex items-center gap-1.5 text-emerald-700">
-                              <span>{formatRp(0)}</span>
+                            <span className="inline-flex items-center gap-1.5 text-violet-700">
+                              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                {formatRp(0)}
+                              </DataOriginValue>
                               <span className="px-1.5 py-0.5 rounded-full text-[10px] font-sans font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                 Lunas
                               </span>
                             </span>
                           ) : (
-                            <span className="text-slate-800">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-violet-700">
                               {formatRp(entry.runningBalance)}
-                            </span>
+                            </DataOriginValue>
                           )}
                         </td>
                       </tr>
@@ -929,19 +969,26 @@ export default function LoanSubsidiaryLedgerModal({
                   <tr>
                     <td
                       colSpan={4}
-                      className="px-3 py-2.5 text-[11px] uppercase tracking-wider text-slate-700"
+                      data-origin-static="true"
+                      className="px-3 py-2.5 text-[11px] uppercase tracking-wider text-black"
                     >
                       TOTAL MUTASI KARTU PIUTANG
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-indigo-700 whitespace-nowrap">
-                      {formatRp(summary.totalDebit)}
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-violet-700 whitespace-nowrap">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatRp(summary.totalDebit)}
+                      </DataOriginValue>
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
-                      {formatRp(summary.totalCredit)}
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-violet-700 whitespace-nowrap">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatRp(summary.totalCredit)}
+                      </DataOriginValue>
                     </td>
-                    <td className={`px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${isFullyPaid ? 'text-emerald-700' : 'text-amber-700'}`}>
-                      {formatRp(summary.endingBalance)}{' '}
-                      {summary.endingBalance === 0 ? '(Lunas)' : ''}
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-violet-700">
+                      <DataOriginValue origin="VIRTUAL_COMPUTED">
+                        {formatRp(summary.endingBalance)}{' '}
+                        {summary.endingBalance === 0 ? '(Lunas)' : ''}
+                      </DataOriginValue>
                     </td>
                   </tr>
                 </tfoot>

@@ -1,4 +1,5 @@
 import { apiFetch } from '../lib/apiClient';
+import { clearPaidOffLoansReportCache } from './paidOffLoansReportService';
 import {
   ACTIVE_LOANS_SYNC_ENDPOINT,
   extractActiveLoansPayload,
@@ -1564,7 +1565,7 @@ export async function pruneArchivedLoanSummaries(
     method: 'POST',
     body: JSON.stringify({ year }),
   });
-  await invalidateMasterCache('active_loans');
+  clearPaidOffLoansReportCache();
   clearApprovalLoansCache();
   return res;
 }

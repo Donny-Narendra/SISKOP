@@ -55,17 +55,10 @@ interface LoanTypeRow {
   is_active: number;
 }
 
-interface PruneYearAggRow {
-  yr: string;
-  active_count: number | null;
-  paid_count: number | null;
-  prunable_count: number | null;
-}
-
 const PAID_OFF_CANDIDATE_WHERE = `
-  LOWER(l.status) IN ('paid', 'paid_off', 'completed')
+  l.status IN ('paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')
   OR (
-    LOWER(l.status) IN ('active', 'approved', 'berjalan', 'disbursed')
+    l.status IN ('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED')
     AND COALESCE(l.principal_amount, l.amount, 0) > 0
     AND COALESCE(l.sisa_pinjaman, 0) <= 0
     AND COALESCE(l.remaining_principal, 0) <= 0
@@ -141,12 +134,15 @@ function resolveClosedAtYmd(row: PaidOffLoanRow, state: LoanEngineState): string
  * (menghasilkan jadwal virtual & riwayat pembayaran dari JSON tanpa menyentuh `loan_schedules` / `loan_repayments`),
  * sekaligus menyajikan `closed_reason` dan `eligiblePruneYears` untuk arsip laporan.
  */
-export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
+export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => {
   if (!data.user) {
     return jsonResponse({ error: 'Unauthorized: Sesi tidak ditemukan.' }, 401);
   }
 
-  const [loansRes, loanTypesRes, pruneAggRes] = await Promise.all([
+  const url = new URL(request.url);
+  const skipLoanTypes = url.searchParams.get('skip_loan_types') === '1';
+
+  const [loansRes, loanTypesRes] = await Promise.all([
     env.DB.prepare(
       `SELECT
          l.id, l.loan_number, l.member_id, l.loan_type_id, l.loan_type_code,
@@ -173,41 +169,13 @@ export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
        WHERE ${PAID_OFF_CANDIDATE_WHERE}
        ORDER BY COALESCE(l.closed_at, l.updated_at, l.created_at) DESC, l.created_at DESC`
     ).all<PaidOffLoanRow>(),
-    env.DB.prepare(
-      `SELECT id, code, name, financing_scheme, max_duration_months, default_markup_percent, is_active
-       FROM loan_types
-       ORDER BY name ASC, code ASC`
-    ).all<LoanTypeRow>(),
-    env.DB.prepare(
-      `SELECT
-         substr(COALESCE(disbursed_at, approved_at, transaction_date, created_at), 1, 4) AS yr,
-         SUM(
-           CASE
-             WHEN LOWER(COALESCE(status, '')) IN ('active', 'approved', 'berjalan', 'disbursed')
-             THEN 1
-             ELSE 0
-           END
-         ) AS active_count,
-         SUM(
-           CASE
-             WHEN LOWER(COALESCE(status, '')) IN ('paid', 'paid_off', 'completed')
-             THEN 1
-             ELSE 0
-           END
-         ) AS paid_count,
-         SUM(
-           CASE
-             WHEN LOWER(COALESCE(status, '')) IN ('paid', 'paid_off', 'completed')
-              AND COALESCE(monthly_summary_json, '{}') != '{}'
-             THEN 1
-             ELSE 0
-           END
-         ) AS prunable_count
-       FROM loans
-       WHERE substr(COALESCE(disbursed_at, approved_at, transaction_date, created_at), 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
-       GROUP BY yr
-       ORDER BY yr DESC`
-    ).all<PruneYearAggRow>(),
+    skipLoanTypes
+      ? Promise.resolve({ results: [] as LoanTypeRow[] })
+      : env.DB.prepare(
+          `SELECT id, code, name, financing_scheme, max_duration_months, default_markup_percent, is_active
+           FROM loan_types
+           ORDER BY name ASC, code ASC`
+        ).all<LoanTypeRow>(),
   ]);
 
   const loans = (loansRes.results ?? []).map((row) => {
@@ -379,25 +347,14 @@ export const onRequestGet: AppPagesFunction = async ({ env, data }) => {
     is_active: Number(lt.is_active) === 1,
   }));
 
-  const pruneYearSummaries = (pruneAggRes.results ?? [])
-    .map((agg) => {
-      const year = Number.parseInt(String(agg.yr || ''), 10);
-      const activeCount = Math.max(0, Math.trunc(Number(agg.active_count ?? 0) || 0));
-      const paidCount = Math.max(0, Math.trunc(Number(agg.paid_count ?? 0) || 0));
-      const prunableCount = Math.max(0, Math.trunc(Number(agg.prunable_count ?? 0) || 0));
-      return {
-        year,
-        active_count: activeCount,
-        paid_count: paidCount,
-        prunable_count: prunableCount,
-        eligible: activeCount === 0 && paidCount > 0,
-      };
-    })
-    .filter((item) => Number.isInteger(item.year) && item.year >= 2000 && item.year <= 2100);
-
-  const eligiblePruneYears = pruneYearSummaries
-    .filter((item) => item.eligible)
-    .map((item) => item.year);
+  const eligiblePruneYears: number[] = [];
+  const pruneYearSummaries: Array<{
+    year: number;
+    active_count: number;
+    paid_count: number;
+    prunable_count: number;
+    eligible: boolean;
+  }> = [];
 
   return jsonResponse({ loans, loanTypes, eligiblePruneYears, pruneYearSummaries }, 200);
 };

@@ -107,6 +107,7 @@ import LoanSubsidiaryLedgerModal, {
 } from '../../components/loans/LoanSubsidiaryLedgerModal';
 import {
   getPaidOffLoansReport,
+  clearPaidOffLoansReportCache,
   getLoanTypesForFilter,
   exportPaidOffLoansExcel,
   exportPaidOffLoansPdf,
@@ -117,6 +118,9 @@ import {
   type LoanTypeOption,
 } from '../../services/paidOffLoansReportService';
 import { apiFetch } from '../../lib/apiClient';
+import { getDataOrigin } from '../../utils/dataOrigin';
+import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
+import { loanService, pruneArchivedLoanSummaries } from '../../services/loanService';
 
 // Mock AdminLayout
 vi.mock('../../components/layout/AdminLayout', () => ({
@@ -210,6 +214,7 @@ const mockSummary: PaidOffLoansSummary = {
 describe('LaporanPinjamanLunas Page Component', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearPaidOffLoansReportCache();
   });
 
   it('renders header, active fiscal year badge (2026), action buttons, and 3 KPI summary cards scoped to active fiscal year', () => {
@@ -510,6 +515,7 @@ describe('LaporanPinjamanLunas Page Component', () => {
 describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearPaidOffLoansReportCache();
   });
 
   it('includes active loans whose loan_schedules are 100% paid (Prabowo Hadi, NRP 97109810), syncs status via PATCH /api/loans/:id, and resolves loan_types.name', async () => {
@@ -601,7 +607,7 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
     ];
 
     vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url === '/api/reports/paid-off-loans') {
+      if (url.startsWith('/api/reports/paid-off-loans')) {
         return { loans: mockLoans, loanTypes: sampleLoanTypes };
       }
       if (url === '/api/loans/products') {
@@ -724,16 +730,17 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
       loanTypes: sampleLoanTypes,
     });
 
-    // 1. Query default active year 2026 -> only loan-2026-only returned
+    // 1. Query default active year 2026 -> only loan-2026-only returned via single ?skip_loan_types=1 fetch
     const res2026 = await getPaidOffLoansReport(2026);
-    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?fiscal_year=2026');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?skip_loan_types=1');
     expect(res2026.rows).toHaveLength(1);
     expect(res2026.rows[0].loanId).toBe('loan-2026-only');
     expect(res2026.rows[0].paidOffYear).toBe(2026);
 
-    // 2. Query historical year 2025 -> loan-2026-only (which had a partial 2025 payment) is excluded because final payoff was 2026
+    // 2. Query historical year 2025 -> served 100% from 15s memory cache (0 extra HTTP calls)
     const res2025 = await getPaidOffLoansReport(2025);
-    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?fiscal_year=2025');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
     expect(res2025.rows).toHaveLength(1);
     expect(res2025.rows[0].loanId).toBe('loan-2025-only');
     expect(res2025.rows[0].paidOffYear).toBe(2025);
@@ -813,6 +820,10 @@ describe('paidOffLoansReportService - Query, Auto-Sync & Exporters', () => {
 });
 
 describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearPaidOffLoansReportCache();
+  });
   const goodsMarkupRow: PaidOffLoanReportRow = {
     id: 'loan-goods-1795083121561',
     loanId: 'loan-goods-1795083121561',
@@ -1162,7 +1173,7 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
     };
 
     vi.mocked(apiFetch).mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url === '/api/reports/paid-off-loans') {
+      if (url.startsWith('/api/reports/paid-off-loans')) {
         return { loans: [heryLoan, ln2611Loan], loanTypes: sampleLoanTypes };
       }
       if (url.startsWith('/api/loans/') && init?.method === 'PATCH') {
@@ -1395,6 +1406,7 @@ describe('Clickable LOAN-... Reference & LoanSubsidiaryLedgerModal', () => {
 describe('paidOffLoansReportService - Legacy Deduplication, Concurrency & Date Clamping', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearPaidOffLoansReportCache();
   });
 
   afterEach(() => {
@@ -1659,5 +1671,106 @@ describe('paidOffLoansReportService - Legacy Deduplication, Concurrency & Date C
       paymentMethod: 'SALDO_AWAL_MIGRASI',
       receiptNumber: null,
     });
+  });
+});
+
+describe('Optimasi Wave 2 & 3: 15s Cooldown Cache, masterSyncCache loan_types, Prune Cache, & Option B Coloring', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearPaidOffLoansReportCache();
+  });
+
+  it('caches getPaidOffLoansReport for 15s with INDEXEDDB_CACHE origin on hit, supports forceRefresh, and purges via clearAllMasterSyncCache', async () => {
+    const mockLoan = {
+      id: 'loan-cache-1',
+      loan_number: 'LN-CACHE-001',
+      member_id: 'mem-c1',
+      loan_type_id: 'lt-reg',
+      principal_amount: 1000000,
+      tenor: 1,
+      status: 'paid',
+      closed_at: '2026-05-01',
+      paid_principal: 1000000,
+      sisa_pinjaman: 0,
+      anggota: { id: 'mem-c1', nama: 'Cache User', nrp: '999001' },
+      loan_types: { id: 'lt-reg', code: 'REG', name: 'Pinjaman Reguler' },
+      loan_schedules: [
+        { id: 'sc-1', period_number: 1, due_date: '2026-05-01', target_amount: 1000000, paid_amount: 1000000, status: 'paid' },
+      ],
+      loan_repayments: [
+        { id: 'rp-1', schedule_id: 'sc-1', amount_paid: 1000000, payment_date: '2026-05-01' },
+      ],
+    };
+
+    vi.mocked(apiFetch).mockResolvedValue({ loans: [mockLoan], loanTypes: [] });
+
+    // 1. Fresh fetch -> D1_LIVE
+    const first = await getPaidOffLoansReport();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith('/api/reports/paid-off-loans?skip_loan_types=1');
+    expect(getDataOrigin(first.rows[0])).toBe('D1_LIVE');
+
+    // 2. Second call within 15s -> 0 HTTP calls, INDEXEDDB_CACHE origin
+    const second = await getPaidOffLoansReport();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(getDataOrigin(second.rows[0])).toBe('INDEXEDDB_CACHE');
+
+    // 3. forceRefresh: true -> triggers fresh fetch, D1_LIVE origin
+    const forced = await getPaidOffLoansReport({ forceRefresh: true });
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(getDataOrigin(forced.rows[0])).toBe('D1_LIVE');
+
+    // 4. Logout cleanup via clearAllMasterSyncCache() -> clears cache so next call fetches again
+    await clearAllMasterSyncCache();
+    const afterLogout = await getPaidOffLoansReport();
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+    expect(getDataOrigin(afterLogout.rows[0])).toBe('D1_LIVE');
+  });
+
+  it('delegates getLoanTypesForFilter to loanService.getAllLoanTypes without calling /api/loans/products directly', async () => {
+    const spy = vi.spyOn(loanService, 'getAllLoanTypes').mockResolvedValueOnce([
+      { id: 'lt-b', code: 'B', name: 'Pinjaman Barang', is_active: true } as never,
+      { id: 'lt-a', code: 'A', name: 'Pinjaman A', is_active: true } as never,
+    ]);
+
+    const types = await getLoanTypesForFilter();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(apiFetch).not.toHaveBeenCalledWith('/api/loans/products');
+    expect(types.map((t) => t.name)).toEqual(['Pinjaman A', 'Pinjaman Barang']);
+    spy.mockRestore();
+  });
+
+  it('pruneArchivedLoanSummaries clears paid-off report cache without triggering active_loans invalidation', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({ loans: [], loanTypes: [] });
+    await getPaidOffLoansReport();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce({ success: true, year: 2024, prunedLoansCount: 2 });
+    const res = await pruneArchivedLoanSummaries(2024);
+    expect(res.prunedLoansCount).toBe(2);
+
+    // Next call to getPaidOffLoansReport must refetch because cache was cleared
+    vi.mocked(apiFetch).mockResolvedValueOnce({ loans: [], loanTypes: [] });
+    await getPaidOffLoansReport();
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('renders Option B 3-layer coloring without global D1_LIVE wrapper, with data-origin-static on chrome/thead, VIRTUAL_COMPUTED on KPIs, and per-row DataOriginScope', () => {
+    const html = renderToStaticMarkup(
+      <LaporanPinjamanLunas
+        initialData={mockSummary}
+        initialLoanTypes={sampleLoanTypes}
+      />
+    );
+
+    // No global wrapper <div data-origin="D1_LIVE"><div class="space-y-6">
+    expect(html).not.toContain('data-origin="D1_LIVE"><div class="space-y-6">');
+    // Static chrome & thead th marked data-origin-static="true"
+    expect(html).toContain('data-origin-static="true"');
+    expect(html).toContain('<th data-origin-static="true"');
+    // KPIs marked VIRTUAL_COMPUTED
+    expect(html).toContain('data-origin-value="true" data-origin="VIRTUAL_COMPUTED"');
+    // Per-row tr has data-origin attribute
+    expect(html).toMatch(/<tr[^>]*data-origin="(D1_LIVE|INDEXEDDB_CACHE)"[^>]*data-testid="paid-loan-row-loan-prabowo-1"/);
   });
 });

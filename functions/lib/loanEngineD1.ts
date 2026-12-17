@@ -720,17 +720,64 @@ export async function pruneArchivedLoanMonthlySummaryInD1(
 
   const yearStr = String(safeYear).padStart(4, '0');
 
-  const activeCountRow = await db
+  const loansRes = await db
     .prepare(
-      `SELECT COUNT(*) AS cnt
+      `SELECT
+         id, member_id, loan_type_code, status,
+         amount, principal_amount, tenor, agreed_tenor_months,
+         start_date, transaction_date, disbursed_at, approved_at, created_at,
+         first_due_period, monthly_installment, last_installment_amount,
+         paid_terms_count, paid_principal, remaining_principal, next_unpaid_period,
+         closed_at, closed_reason,
+         payment_history_json, monthly_summary_json, yearly_summary_json
        FROM loans
-       WHERE LOWER(status) IN ('active', 'approved', 'berjalan', 'disbursed')
-         AND substr(COALESCE(disbursed_at, approved_at, transaction_date, created_at), 1, 4) = ?`
+       WHERE status IN (
+         'active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED',
+         'paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED'
+       )`
     )
-    .bind(yearStr)
-    .first<{ cnt: number }>();
+    .all<LoanD1Row>();
 
-  const activeLoansInYear = Math.max(0, Math.trunc(Number(activeCountRow?.cnt ?? 0) || 0));
+  let activeLoansInYear = 0;
+  const activeApprovalYearsSet = new Set<number>();
+  const candidates: LoanD1Row[] = [];
+
+  for (const row of loansRes.results ?? []) {
+    const statusLower = String(row.status ?? '').trim().toLowerCase();
+    const isActive =
+      statusLower === 'active' ||
+      statusLower === 'approved' ||
+      statusLower === 'berjalan' ||
+      statusLower === 'disbursed';
+    const isPaid =
+      statusLower === 'paid' || statusLower === 'paid_off' || statusLower === 'completed';
+
+    const loanYearStr = String(
+      row.disbursed_at || row.approved_at || row.transaction_date || row.created_at || ''
+    ).slice(0, 4);
+
+    if (isActive) {
+      if (loanYearStr === yearStr) {
+        activeLoansInYear += 1;
+      }
+      const approvalYr = Number(
+        String(
+          row.approved_at || row.disbursed_at || row.transaction_date || row.created_at || ''
+        ).slice(0, 4)
+      );
+      if (Number.isInteger(approvalYr) && approvalYr !== safeYear) {
+        activeApprovalYearsSet.add(approvalYr);
+      }
+    } else if (isPaid) {
+      if (
+        loanYearStr === yearStr &&
+        String(row.monthly_summary_json ?? '{}').trim() !== '{}'
+      ) {
+        candidates.push(row);
+      }
+    }
+  }
+
   if (activeLoansInYear > 0) {
     return {
       year: safeYear,
@@ -740,18 +787,6 @@ export async function pruneArchivedLoanMonthlySummaryInD1(
     };
   }
 
-  const paidRowsRes = await db
-    .prepare(
-      `SELECT *
-       FROM loans
-       WHERE LOWER(status) IN ('paid', 'paid_off', 'completed')
-         AND substr(COALESCE(disbursed_at, approved_at, transaction_date, created_at), 1, 4) = ?
-         AND COALESCE(monthly_summary_json, '{}') != '{}'`
-    )
-    .bind(yearStr)
-    .all<LoanD1Row>();
-
-  const candidates = paidRowsRes.results ?? [];
   if (candidates.length === 0) {
     return {
       year: safeYear,
@@ -759,22 +794,6 @@ export async function pruneArchivedLoanMonthlySummaryInD1(
       prunedLoansCount: 0,
       blocked: false,
     };
-  }
-
-  const activeYearsRes = await db
-    .prepare(
-      `SELECT DISTINCT substr(COALESCE(approved_at, disbursed_at, transaction_date, created_at), 1, 4) AS yr
-       FROM loans
-       WHERE LOWER(status) IN ('active', 'approved', 'berjalan', 'disbursed')`
-    )
-    .all<{ yr: string | null }>();
-
-  const activeApprovalYearsSet = new Set<number>();
-  for (const r of activeYearsRes.results ?? []) {
-    const yrNum = Number(r.yr);
-    if (Number.isInteger(yrNum) && yrNum !== safeYear) {
-      activeApprovalYearsSet.add(yrNum);
-    }
   }
 
   const now = new Date().toISOString();

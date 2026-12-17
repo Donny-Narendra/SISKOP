@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useContext, useRef } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   FileSpreadsheet,
@@ -101,10 +101,12 @@ export default function LaporanPinjamanLunas({
   } | null>(null);
 
   const fetchPaidOffLoans = useCallback(
-    async (year: number) => {
+    async (options?: { forceRefresh?: boolean }) => {
       setLoading(true);
       try {
-        const reportRes = await getPaidOffLoansReport(year);
+        const reportRes = await getPaidOffLoansReport({
+          forceRefresh: options?.forceRefresh,
+        });
         setData(reportRes);
       } catch (err: any) {
         console.error('Gagal memuat laporan pinjaman lunas:', err);
@@ -139,8 +141,8 @@ export default function LaporanPinjamanLunas({
       skipInitialFetchRef.current = false;
       return;
     }
-    fetchPaidOffLoans(selectedYear);
-  }, [selectedYear, fetchPaidOffLoans]);
+    void fetchPaidOffLoans();
+  }, [fetchPaidOffLoans]);
 
   // Gabungkan pilihan jenis pinjaman dari tabel master loan_types dan baris laporan aktual
   const loanTypeFilterOptions = useMemo(() => {
@@ -345,31 +347,31 @@ export default function LaporanPinjamanLunas({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* Header Halaman */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
-            <div className="flex items-center gap-2 text-xs text-slate-500 mb-1">
+            <div data-origin-static="true" className="flex items-center gap-2 text-xs text-slate-500 mb-1">
               <span>SIMKOP</span>
               <span className="text-slate-400">/</span>
               <span>Simpan Pinjam</span>
               <span className="text-slate-400">/</span>
-              <span className="text-emerald-700 font-semibold">Laporan Pinjaman Lunas</span>
+              <span className="text-slate-900 font-semibold">Laporan Pinjaman Lunas</span>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-2xl font-bold text-slate-800 tracking-tight">
+              <h1 data-origin-static="true" className="text-2xl font-bold text-black tracking-tight">
                 Laporan Anggota Pinjaman Lunas
               </h1>
               <span
                 data-testid="active-fiscal-year-badge"
+                data-origin-static="true"
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
               >
                 <CalendarDays className="w-3.5 h-3.5" />
                 <span>Tahun Fiskal {selectedYear}</span>
               </span>
             </div>
-            <p className="text-sm text-slate-500 mt-1">
+            <p data-origin-static="true" className="text-sm text-slate-600 mt-1">
               Daftar riwayat anggota yang telah menyelesaikan seluruh kewajiban angsuran pinjaman beserta jenis pinjamannya (Tahun Fiskal {selectedYear}).
             </p>
           </div>
@@ -379,6 +381,7 @@ export default function LaporanPinjamanLunas({
               type="button"
               onClick={() => void handleOpenPruneModal()}
               data-testid="open-prune-summaries-modal-btn"
+              data-origin-static="true"
               className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-semibold text-sm rounded-xl shadow-xs transition-colors cursor-pointer"
             >
               <Archive className="w-4 h-4" />
@@ -390,6 +393,7 @@ export default function LaporanPinjamanLunas({
               onClick={handleExportExcel}
               disabled={loading || isExportingExcel || filteredRows.length === 0}
               data-testid="export-paid-loans-excel-btn"
+              data-origin-static="true"
               className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isExportingExcel ? (
@@ -405,6 +409,7 @@ export default function LaporanPinjamanLunas({
               onClick={handleExportPdf}
               disabled={loading || isExportingPdf || filteredRows.length === 0}
               data-testid="export-paid-loans-pdf-btn"
+              data-origin-static="true"
               className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white font-semibold text-sm rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isExportingPdf ? (
@@ -421,51 +426,66 @@ export default function LaporanPinjamanLunas({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="bg-white p-5 rounded-xl border border-emerald-100 shadow-sm flex flex-col justify-between">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-bold uppercase tracking-wider text-black">
                 Total Berkas Lunas
               </span>
               <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
                 <FileCheck2 className="w-5 h-5" />
               </div>
             </div>
-            <div className="text-3xl font-bold text-slate-800" data-testid="kpi-total-loans">
+            <DataOriginValue
+              as="div"
+              origin="VIRTUAL_COMPUTED"
+              className="text-3xl font-bold text-violet-700"
+              data-testid="kpi-total-loans"
+            >
               {kpiMetrics.totalContracts}
-            </div>
-            <p className="text-xs text-slate-500 mt-1.5">
+            </DataOriginValue>
+            <p data-origin-static="true" className="text-xs text-slate-500 mt-1.5">
               Kontrak pinjaman selesai 100% • Tahun Fiskal {selectedYear}
             </p>
           </div>
 
           <div className="bg-white p-5 rounded-xl border border-sky-100 shadow-sm flex flex-col justify-between">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-bold uppercase tracking-wider text-black">
                 Jumlah Anggota Lunas
               </span>
               <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center">
                 <Users className="w-5 h-5" />
               </div>
             </div>
-            <div className="text-3xl font-bold text-slate-800" data-testid="kpi-unique-members">
+            <DataOriginValue
+              as="div"
+              origin="VIRTUAL_COMPUTED"
+              className="text-3xl font-bold text-violet-700"
+              data-testid="kpi-unique-members"
+            >
               {kpiMetrics.uniqueMembers}
-            </div>
-            <p className="text-xs text-slate-500 mt-1.5">
+            </DataOriginValue>
+            <p data-origin-static="true" className="text-xs text-slate-500 mt-1.5">
               Anggota unik melunasi pinjaman • Tahun Fiskal {selectedYear}
             </p>
           </div>
 
           <div className="bg-white p-5 rounded-xl border border-amber-100 shadow-sm flex flex-col justify-between">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              <span data-origin-static="true" className="text-xs font-bold uppercase tracking-wider text-black">
                 Total Plafon Terselesaikan
               </span>
               <div className="w-9 h-9 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
                 <Banknote className="w-5 h-5" />
               </div>
             </div>
-            <div className="text-2xl font-bold text-emerald-700" data-testid="kpi-total-principal">
+            <DataOriginValue
+              as="div"
+              origin="VIRTUAL_COMPUTED"
+              className="text-2xl font-bold text-violet-700"
+              data-testid="kpi-total-principal"
+            >
               {formatCurrency(kpiMetrics.totalPrincipal)}
-            </div>
-            <p className="text-xs text-slate-500 mt-1.5">
+            </DataOriginValue>
+            <p data-origin-static="true" className="text-xs text-slate-500 mt-1.5">
               Akumulasi plafon pokok lunas • Tahun Fiskal {selectedYear}
             </p>
           </div>
@@ -524,12 +544,14 @@ export default function LaporanPinjamanLunas({
 
           <button
             type="button"
-            onClick={() => fetchPaidOffLoans(selectedYear)}
+            onClick={() => void fetchPaidOffLoans({ forceRefresh: true })}
             disabled={loading}
+            data-testid="sync-paid-loans-btn"
+            data-origin-static="true"
             className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            <span>Muat Ulang</span>
+            <span>Sinkronkan</span>
           </button>
         </div>
 
@@ -537,17 +559,17 @@ export default function LaporanPinjamanLunas({
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
-              <thead className="text-xs text-slate-700 uppercase bg-slate-50 border-b border-slate-200">
+              <thead className="text-xs text-black uppercase bg-slate-50 border-b border-slate-200">
                 <tr>
-                  <th className="px-4 py-3.5 text-center w-12">No</th>
-                  <th className="px-4 py-3.5 min-w-[200px]">NRP &amp; Nama Anggota</th>
-                  <th className="px-4 py-3.5 min-w-[155px]">No. Pinjaman</th>
-                  <th className="px-4 py-3.5 min-w-[165px]">Nama Pinjaman</th>
-                  <th className="px-4 py-3.5 text-right min-w-[140px]">Plafon Pokok</th>
-                  <th className="px-4 py-3.5 text-center min-w-[90px]">Tenor</th>
-                  <th className="px-4 py-3.5 min-w-[175px]">Tgl Mulai &amp; Tgl Lunas</th>
-                  <th className="px-4 py-3.5 text-center min-w-[130px]">Status</th>
-                  <th className="px-4 py-3.5 text-center w-20">Aksi</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 text-center w-12">No</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 min-w-[200px]">NRP &amp; Nama Anggota</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 min-w-[155px]">No. Pinjaman</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 min-w-[165px]">Nama Pinjaman</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 text-right min-w-[140px]">Plafon Pokok</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 text-center min-w-[90px]">Tenor</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 min-w-[175px]">Tgl Mulai &amp; Tgl Lunas</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 text-center min-w-[130px]">Status</th>
+                  <th data-origin-static="true" className="px-4 py-3.5 text-center w-20">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -578,7 +600,9 @@ export default function LaporanPinjamanLunas({
                   paginatedRows.map((row, idx) => {
                     const rowNo = (currentPage - 1) * itemsPerPage + idx + 1;
                     return (
-                      <tr
+                      <DataOriginScope
+                        as="tr"
+                        source={row}
                         key={row.id || row.loanId}
                         className="hover:bg-slate-50/80 transition-colors"
                         data-testid={`paid-loan-row-${row.loanId}`}
@@ -657,7 +681,7 @@ export default function LaporanPinjamanLunas({
                             <Eye className="w-4 h-4" />
                           </button>
                         </td>
-                      </tr>
+                      </DataOriginScope>
                     );
                   })
                 )}
@@ -813,14 +837,14 @@ export default function LaporanPinjamanLunas({
                   <div className="border border-slate-200 rounded-xl overflow-hidden">
                     <div className="overflow-x-auto max-h-72">
                       <table className="w-full text-xs text-left">
-                        <thead className="bg-slate-100 text-slate-700 uppercase sticky top-0">
+                        <thead className="bg-slate-100 text-black uppercase sticky top-0">
                           <tr>
-                            <th className="px-3 py-2.5 text-center">Periode</th>
-                            <th className="px-3 py-2.5">Jatuh Tempo</th>
-                            <th className="px-3 py-2.5 text-right">Target Angsuran</th>
-                            <th className="px-3 py-2.5 text-right">Terbayar</th>
-                            <th className="px-3 py-2.5">No. Kwitansi / Metode</th>
-                            <th className="px-3 py-2.5 text-center">Status</th>
+                            <th data-origin-static="true" className="px-3 py-2.5 text-center">Periode</th>
+                            <th data-origin-static="true" className="px-3 py-2.5">Jatuh Tempo</th>
+                            <th data-origin-static="true" className="px-3 py-2.5 text-right">Target Angsuran</th>
+                            <th data-origin-static="true" className="px-3 py-2.5 text-right">Terbayar</th>
+                            <th data-origin-static="true" className="px-3 py-2.5">No. Kwitansi / Metode</th>
+                            <th data-origin-static="true" className="px-3 py-2.5 text-center">Status</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
@@ -839,11 +863,15 @@ export default function LaporanPinjamanLunas({
                                 <td className="px-3 py-2 text-slate-600">
                                   {formatReportDate(sched.dueDate)}
                                 </td>
-                                <td className="px-3 py-2 text-right font-mono text-slate-700">
-                                  {formatCurrency(sched.targetAmount)}
+                                <td className="px-3 py-2 text-right font-mono text-violet-700">
+                                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                    {formatCurrency(sched.targetAmount)}
+                                  </DataOriginValue>
                                 </td>
-                                <td className="px-3 py-2 text-right font-mono font-semibold text-emerald-700">
-                                  {formatCurrency(sched.paidAmount)}
+                                <td className="px-3 py-2 text-right font-mono font-semibold text-violet-700">
+                                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                    {formatCurrency(sched.paidAmount)}
+                                  </DataOriginValue>
                                 </td>
                                 <td className="px-3 py-2 text-slate-600">
                                   <div className="font-mono text-[11px]">
@@ -971,13 +999,13 @@ export default function LaporanPinjamanLunas({
                 ) : (
                   <div className="border border-slate-200 rounded-xl overflow-hidden">
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-slate-600">
+                      <thead className="bg-slate-50 text-black">
                         <tr>
-                          <th className="px-3.5 py-2.5 font-semibold">Tahun</th>
-                          <th className="px-3.5 py-2.5 font-semibold text-center">Lunas</th>
-                          <th className="px-3.5 py-2.5 font-semibold text-center">Aktif</th>
-                          <th className="px-3.5 py-2.5 font-semibold">Status Kelayakan</th>
-                          <th className="px-3.5 py-2.5 font-semibold text-right">Aksi</th>
+                          <th data-origin-static="true" className="px-3.5 py-2.5 font-semibold">Tahun</th>
+                          <th data-origin-static="true" className="px-3.5 py-2.5 font-semibold text-center">Lunas</th>
+                          <th data-origin-static="true" className="px-3.5 py-2.5 font-semibold text-center">Aktif</th>
+                          <th data-origin-static="true" className="px-3.5 py-2.5 font-semibold">Status Kelayakan</th>
+                          <th data-origin-static="true" className="px-3.5 py-2.5 font-semibold text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -1059,7 +1087,6 @@ export default function LaporanPinjamanLunas({
           </div>
         )}
       </div>
-          </DataOriginScope>
     </AdminLayout>
   );
 }

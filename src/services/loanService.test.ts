@@ -1413,8 +1413,8 @@ describe('loanService', () => {
         method: 'POST',
         body: JSON.stringify({ year: 2024 }),
       });
-      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
-      expect(invalidateSpy).toHaveBeenCalledTimes(5);
+      // pruneArchivedLoanSummaries only mutates paid loans, so it does NOT invalidate active_loans
+      expect(invalidateSpy).toHaveBeenCalledTimes(4);
 
       invalidateSpy.mockRestore();
     });
