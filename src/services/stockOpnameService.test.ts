@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   calculateOperatorOpnameKpis,
   calculatePostCountMutations,
+  clearStockOpnameCache,
   deferMissedOperatorTasksToNextDay,
   ensureDailyOpnameAssignments,
   getActiveCycleProgress,
   getCurrentOperatorAccess,
+  getOperatorAccessBundle,
   getOperatorAccessConfigs,
   getOperatorBlindTasks,
   getOperatorOpnameKpis,
@@ -31,9 +33,37 @@ import {
   type OpnameTaskRecord,
 } from './stockOpnameService';
 import { apiFetch } from '../lib/apiClient';
+import { getDataOrigin } from '../utils/dataOrigin';
+import {
+  clearAllMasterSyncCache,
+  invalidateMasterCache,
+  patchCachedProductRows,
+} from '../utils/masterSyncCache';
+import { loadSyncedProductsCatalog } from './productService';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
+}));
+
+vi.mock('../utils/masterSyncCache', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/masterSyncCache')>();
+  return {
+    ...actual,
+    invalidateMasterCache: vi.fn().mockResolvedValue(undefined),
+    patchCachedProductRows: vi.fn().mockResolvedValue(undefined),
+  };
+});
+
+vi.mock('./productService', () => ({
+  loadSyncedProductsCatalog: vi.fn().mockResolvedValue({
+    data: [],
+    source: 'cache',
+    version: 1,
+    syncedAt: '2026-11-25T00:00:00Z',
+    lastSyncedAt: '2026-11-25T00:00:00Z',
+    syncMode: 'cache',
+    deltaCount: 0,
+  }),
 }));
 
 vi.mock('./posSettingsService', () => ({
@@ -49,6 +79,7 @@ vi.mock('./posSettingsService', () => ({
 describe('stockOpnameService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearStockOpnameCache();
   });
 
   it('sorts active products A -> Z by category and places uncategorized products last under Tanpa Kategori', () => {
@@ -404,7 +435,9 @@ describe('stockOpnameService', () => {
     });
 
     const configs = await getOperatorAccessConfigs();
-    expect(apiFetch).toHaveBeenCalledWith('/api/stock-opname/operators?mode=access_configs');
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/stock-opname/operators?mode=access_configs&include_inactive=1'
+    );
     expect(configs).toHaveLength(1);
     expect(configs[0].id).toBe('op-1');
 
@@ -467,7 +500,10 @@ describe('stockOpnameService', () => {
     expect(cycle.cycle_number).toBe(2);
 
     const progress = await getActiveCycleProgress();
-    expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/stock-opname?action=active_cycle');
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      2,
+      '/api/stock-opname?action=progress&skip_product_count=1'
+    );
     expect(progress.totalActiveProducts).toBe(50);
 
     const blindTasks = await getOperatorBlindTasks('op-1', '2026-11-25');
@@ -577,5 +613,99 @@ describe('stockOpnameService', () => {
       '/api/stock-opname?action=operator_kpis&start_date=2026-11-01&end_date=2026-11-30'
     );
     expect(kpiRows[0].total_kpi_score).toBe(95);
+  });
+
+  it('patches cached products in-place when resolveOpnameTask returns updated_product (no full invalidation)', async () => {
+    const updatedProd = { id: 'p-1', sku: 'SKU-1', name: 'Beras', stock: 18 };
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      task: {
+        id: 't-1',
+        status: 'resolved',
+        applied_delta: -2,
+      },
+      updated_product: updatedProd,
+    });
+
+    await resolveOpnameTask({
+      taskId: 't-1',
+      choice: 'use_observed',
+      resolvedBy: 'admin-1',
+    });
+
+    expect(patchCachedProductRows).toHaveBeenCalledTimes(1);
+    expect(patchCachedProductRows).toHaveBeenCalledWith([updatedProd]);
+    expect(invalidateMasterCache).not.toHaveBeenCalled();
+  });
+
+  it('computes totalActiveProducts from IndexedDB catalog when progress returns skipped count', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      progress: {
+        cycleNumber: 3,
+        totalActiveProducts: null,
+        productCountSkipped: true,
+        assignedInCycle: 12,
+        countedOrResolvedInCycle: 10,
+        resolvedInCycle: 8,
+      },
+      product_count_skipped: true,
+    });
+    vi.mocked(loadSyncedProductsCatalog).mockResolvedValueOnce({
+      data: [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }] as any,
+      source: 'cache',
+      version: 2,
+      syncedAt: '2026-11-25T00:00:00Z',
+      lastSyncedAt: '2026-11-25T00:00:00Z',
+      syncMode: 'cache',
+      deltaCount: 0,
+    });
+
+    const progress = await getActiveCycleProgress();
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/stock-opname?action=progress&skip_product_count=1'
+    );
+    expect(progress.totalActiveProducts).toBe(3);
+  });
+
+  it('caches comparison_list & access_configs for 15s, marks origin, and clears via clearAllMasterSyncCache', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      rows: [{ id: 't-1', sku: 'SKU-1', product_name: 'Beras' }],
+    });
+
+    const first = await getOpnameComparisonList({ mode: 'active_30d', sinceDate: '2026-11-01' });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(getDataOrigin(first[0])).toBe('D1_LIVE');
+
+    const second = await getOpnameComparisonList({ mode: 'active_30d', sinceDate: '2026-11-01' });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(getDataOrigin(second[0])).toBe('INDEXEDDB_CACHE');
+
+    await clearAllMasterSyncCache();
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      rows: [{ id: 't-1', sku: 'SKU-1', product_name: 'Beras' }],
+    });
+    const third = await getOpnameComparisonList({ mode: 'active_30d', sinceDate: '2026-11-01' });
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(getDataOrigin(third[0])).toBe('D1_LIVE');
+  });
+
+  it('deduplicates operators into a single access_configs call via getOperatorAccessBundle', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      configs: [
+        { id: 'op-1', nama: 'Aktif Opname', email: 'a@k.id', role: 'operator', is_active: true, can_access_pos: true, can_access_opname: true, opname_only_login: false },
+        { id: 'op-2', nama: 'Kasir Only', email: 'b@k.id', role: 'kasir', is_active: true, can_access_pos: true, can_access_opname: false, opname_only_login: false },
+      ],
+      all_operators: [
+        { id: 'op-1', nama: 'Aktif Opname', email: 'a@k.id', role: 'operator', is_active: true, can_access_pos: true, can_access_opname: true, opname_only_login: false },
+        { id: 'op-2', nama: 'Kasir Only', email: 'b@k.id', role: 'kasir', is_active: true, can_access_pos: true, can_access_opname: false, opname_only_login: false },
+        { id: 'op-3', nama: 'Mantan', email: 'c@k.id', role: 'operator', is_active: false, can_access_pos: false, can_access_opname: false, opname_only_login: false },
+      ],
+    });
+
+    const bundle = await getOperatorAccessBundle();
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(bundle.configs).toHaveLength(2);
+    expect(bundle.operators).toHaveLength(1);
+    expect(bundle.operators[0].id).toBe('op-1');
+    expect(bundle.allOperators).toHaveLength(3);
   });
 });
