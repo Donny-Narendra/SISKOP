@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import { getTodayJakartaIso, parseJsonBody } from '../../lib/d1Helpers';
 import type { AppPagesFunction } from '../../lib/types';
@@ -116,6 +116,10 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     const adminErr = requireAdmin(context);
     if (adminErr) return adminErr;
 
+    const includeInactive =
+      url.searchParams.get('include_inactive') === 'true' ||
+      url.searchParams.get('include_inactive') === '1';
+
     const res = await env.DB.prepare(
       `SELECT
          id,
@@ -129,11 +133,11 @@ export const onRequestGet: AppPagesFunction = async (context) => {
          opname_only_login
        FROM users
        WHERE role IN ('operator', 'kasir')
-         AND is_active = 1
+         ${includeInactive ? '' : 'AND is_active = 1'}
        ORDER BY full_name ASC, id ASC`
     ).all<RawUserAccessRow>();
 
-    const configs = (res.results ?? []).map((r) => ({
+    const allMapped = (res.results ?? []).map((r) => ({
       id: String(r.id),
       nama: String(r.full_name || 'Operator'),
       email: r.email ? String(r.email) : null,
@@ -145,7 +149,14 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       opname_only_login: Number(r.opname_only_login) === 1,
     }));
 
-    return jsonResponse({ configs }, 200);
+    const configs = allMapped.filter((r) => r.is_active);
+
+    return jsonResponse(
+      includeInactive
+        ? { configs, all_operators: allMapped }
+        : { configs },
+      200
+    );
   }
 
   if (mode === 'current_access') {
@@ -269,18 +280,6 @@ const handleUpdateAccess: AppPagesFunction = async (context) => {
       getTodayJakartaIso()
     );
   }
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'users',
-    recordId: operatorId,
-    action: 'UPDATE_OPERATOR_ACCESS',
-    oldData: currentPayload,
-    newData: { ...normalized, reassignedCount },
-    notes: `Memperbarui hak akses opname/POS untuk ${existing.full_name}`,
-  });
 
   return jsonResponse(
     {

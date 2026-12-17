@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -199,6 +199,198 @@ function resolveOperatorIndexForSlot(
   if (operatorCount <= 0) return 0;
   const shift = Math.max(0, cycleNumber - 1);
   return (((slotIndex + shift) % operatorCount) + operatorCount) % operatorCount;
+}
+
+function normalizeMutationDateIso(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(trimmed)) {
+    return trimmed;
+  }
+  const sqliteMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/);
+  if (sqliteMatch) {
+    const dt = new Date(`${sqliteMatch[1]}T${sqliteMatch[2]}Z`);
+    if (!Number.isNaN(dt.getTime())) return dt.toISOString();
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T00:00:00.000Z`;
+  }
+  const dt = new Date(trimmed);
+  if (!Number.isNaN(dt.getTime())) {
+    return dt.toISOString();
+  }
+  return trimmed;
+}
+
+const SQL_IN_CHUNK_SIZE = 80;
+
+function chunkStrings(items: string[], size = SQL_IN_CHUNK_SIZE): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function fetchAdjustmentRefsByTaskIds(
+  db: D1Database,
+  taskIds: string[]
+): Promise<Map<string, string>> {
+  const taskRefMap = new Map<string, string>();
+  const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return taskRefMap;
+
+  const chunks = chunkStrings(uniqueIds);
+  const results = await Promise.all(
+    chunks.map((chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ');
+      return db
+        .prepare(
+          `SELECT task_id, reference_no
+           FROM stock_opname_adjustments
+           WHERE task_id IN (${placeholders})`
+        )
+        .bind(...chunk)
+        .all<{ task_id: string; reference_no: string }>();
+    })
+  );
+
+  for (const res of results) {
+    for (const a of res.results ?? []) {
+      taskRefMap.set(String(a.task_id), String(a.reference_no));
+    }
+  }
+  return taskRefMap;
+}
+
+async function fetchPostCountMutationsForProducts(
+  db: D1Database,
+  productIds: string[],
+  earliestIso: string
+): Promise<RawMutationLite[]> {
+  const uniqueProductIds = Array.from(new Set(productIds.filter(Boolean)));
+  if (uniqueProductIds.length === 0 || !earliestIso) return [];
+
+  const startYmd = earliestIso.slice(0, 10);
+  const chunks = chunkStrings(uniqueProductIds);
+
+  const chunkResults = await Promise.all(
+    chunks.map(async (chunk) => {
+      const placeholders = chunk.map(() => '?').join(', ');
+
+      const [salesRes, purchasesRes, returnsRes, claimsRes, opnameAdjRes] = await Promise.all([
+        db
+          .prepare(
+            `SELECT
+               si.id AS mutation_id,
+               s.created_at AS mutation_date,
+               si.product_id AS product_id,
+               'KELUAR_PENJUALAN' AS mutation_type,
+               COALESCE(s.sale_number, '-') AS reference_number,
+               0 AS qty_in,
+               COALESCE(si.qty, 0) AS qty_out
+             FROM sale_items si
+             INNER JOIN sales s ON si.sale_id = s.id
+             WHERE si.product_id IN (${placeholders})
+               AND COALESCE(s.sale_status, 'completed') = 'completed'
+               AND s.created_at >= ?`
+          )
+          .bind(...chunk, startYmd)
+          .all<RawMutationLite>(),
+        db
+          .prepare(
+            `SELECT
+               pi.id AS mutation_id,
+               COALESCE(pu.created_at, pu.purchase_date || 'T00:00:00.000Z', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AS mutation_date,
+               pi.product_id AS product_id,
+               'MASUK_PEMBELIAN' AS mutation_type,
+               COALESCE(pu.invoice_number, '-') AS reference_number,
+               COALESCE(pi.qty, 0) AS qty_in,
+               0 AS qty_out
+             FROM purchase_items pi
+             INNER JOIN purchases pu ON pi.purchase_id = pu.id
+             WHERE pi.product_id IN (${placeholders})
+               AND (pu.created_at >= ? OR pu.purchase_date >= ?)`
+          )
+          .bind(...chunk, startYmd, startYmd)
+          .all<RawMutationLite>(),
+        db
+          .prepare(
+            `SELECT
+               pri.id AS mutation_id,
+               COALESCE(pr.created_at, pr.return_date || 'T00:00:00.000Z', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AS mutation_date,
+               pri.product_id AS product_id,
+               'KELUAR_RETUR' AS mutation_type,
+               COALESCE(pr.return_number, '-') AS reference_number,
+               0 AS qty_in,
+               COALESCE(pri.qty, 0) AS qty_out
+             FROM purchase_return_items pri
+             INNER JOIN purchase_returns pr ON pri.return_id = pr.id
+             WHERE pri.product_id IN (${placeholders})
+               AND (pr.created_at >= ? OR pr.return_date >= ?)`
+          )
+          .bind(...chunk, startYmd, startYmd)
+          .all<RawMutationLite>(),
+        db
+          .prepare(
+            `SELECT
+               (pri.id || '-claim') AS mutation_id,
+               pr.replacement_received_at AS mutation_date,
+               pri.product_id AS product_id,
+               'MASUK_KLAIM_PENGGANTI' AS mutation_type,
+               COALESCE(pr.return_number, '-') AS reference_number,
+               COALESCE(pri.qty, 0) AS qty_in,
+               0 AS qty_out
+             FROM purchase_return_items pri
+             INNER JOIN purchase_returns pr ON pri.return_id = pr.id
+             WHERE pri.product_id IN (${placeholders})
+               AND pr.claim_status = 'SELESAI_DIGANTI'
+               AND pr.replacement_received_at IS NOT NULL
+               AND pr.replacement_received_at >= ?`
+          )
+          .bind(...chunk, startYmd)
+          .all<RawMutationLite>(),
+        db
+          .prepare(
+            `SELECT
+               (soa.id || '-opname') AS mutation_id,
+               soa.created_at AS mutation_date,
+               soa.product_id AS product_id,
+               'PENYESUAIAN_OPNAME' AS mutation_type,
+               COALESCE(soa.reference_no, '-') AS reference_number,
+               COALESCE(soa.qty_in, 0) AS qty_in,
+               COALESCE(soa.qty_out, 0) AS qty_out
+             FROM stock_opname_adjustments soa
+             WHERE soa.product_id IN (${placeholders})
+               AND soa.created_at >= ?`
+          )
+          .bind(...chunk, startYmd)
+          .all<RawMutationLite>(),
+      ]);
+
+      return [
+        ...(salesRes.results ?? []),
+        ...(purchasesRes.results ?? []),
+        ...(returnsRes.results ?? []),
+        ...(claimsRes.results ?? []),
+        ...(opnameAdjRes.results ?? []),
+      ];
+    })
+  );
+
+  const normalized: RawMutationLite[] = [];
+  for (const list of chunkResults) {
+    for (const row of list) {
+      const isoDate = normalizeMutationDateIso(row.mutation_date);
+      if (isoDate && isoDate > earliestIso) {
+        normalized.push({
+          ...row,
+          mutation_date: isoDate,
+        });
+      }
+    }
+  }
+  return normalized;
 }
 
 function calculatePostCountMutations(
@@ -910,11 +1102,16 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     .toLowerCase();
 
   if (action === 'active_cycle' || action === 'progress') {
+    const skipProductCount =
+      url.searchParams.get('skip_product_count') === '1' ||
+      url.searchParams.get('skip_product_count') === 'true';
     const cycle = await getOrCreateActiveCycleInDb(env.DB);
     const [prodCountRow, tasksRes] = await Promise.all([
-      env.DB.prepare('SELECT COUNT(*) AS cnt FROM products WHERE is_active = 1').first<{
-        cnt: number;
-      }>(),
+      skipProductCount
+        ? Promise.resolve(null)
+        : env.DB.prepare('SELECT COUNT(*) AS cnt FROM products WHERE is_active = 1').first<{
+            cnt: number;
+          }>(),
       env.DB.prepare('SELECT status FROM stock_opname_tasks WHERE cycle_id = ?')
         .bind(cycle.id)
         .all<{ status: string }>(),
@@ -923,13 +1120,23 @@ export const onRequestGet: AppPagesFunction = async (context) => {
     const taskRows = tasksRes.results ?? [];
     const progress = {
       cycleNumber: Number(cycle.cycle_number),
-      totalActiveProducts: Number(prodCountRow?.cnt ?? 0),
+      totalActiveProducts: skipProductCount ? null : Number(prodCountRow?.cnt ?? 0),
+      total_active_products: skipProductCount ? null : Number(prodCountRow?.cnt ?? 0),
+      productCountSkipped: skipProductCount,
+      product_count_skipped: skipProductCount,
       assignedInCycle: taskRows.length,
       countedOrResolvedInCycle: taskRows.filter((t) => t.status !== 'pending').length,
       resolvedInCycle: taskRows.filter((t) => t.status === 'resolved').length,
     };
 
-    return jsonResponse({ cycle, progress }, 200);
+    return jsonResponse(
+      {
+        cycle,
+        progress,
+        product_count_skipped: skipProductCount,
+      },
+      200
+    );
   }
 
   if (action === 'operator_blind_tasks') {
@@ -1144,41 +1351,29 @@ export const onRequestGet: AppPagesFunction = async (context) => {
       return jsonResponse({ rows: [] }, 200);
     }
 
-    const adjRes = await env.DB.prepare(
-      'SELECT task_id, reference_no FROM stock_opname_adjustments'
-    ).all<{ task_id: string; reference_no: string }>();
-
-    const taskRefMap = new Map<string, string>();
-    for (const a of adjRes.results ?? []) {
-      taskRefMap.set(String(a.task_id), String(a.reference_no));
-    }
-
-    const countTimes = tasks
-      .filter((t) => t.status !== 'resolved')
+    const taskIds = tasks.map((t) => String(t.id));
+    const unresolvedCountedTasks = tasks.filter(
+      (t) => t.status !== 'resolved' && Boolean(t.counted_at || t.recounted_at)
+    );
+    const countTimes = unresolvedCountedTasks
       .map((t) => t.counted_at || t.recounted_at)
       .filter(Boolean)
       .map((iso) => new Date(String(iso)).getTime())
       .filter((ms) => !Number.isNaN(ms));
+    const mutationProductIds = Array.from(
+      new Set(unresolvedCountedTasks.map((t) => String(t.product_id)).filter(Boolean))
+    );
 
-    let mutations: RawMutationLite[] = [];
-    if (countTimes.length > 0) {
-      const earliestIso = new Date(Math.min(...countTimes)).toISOString();
-      const mutRes = await env.DB.prepare(
-        `SELECT
-           mutation_id,
-           mutation_date,
-           product_id,
-           mutation_type,
-           reference_number,
-           qty_in,
-           qty_out
-         FROM v_inventory_mutations
-         WHERE COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', mutation_date), mutation_date) > ?`
-      )
-        .bind(earliestIso)
-        .all<RawMutationLite>();
-      mutations = mutRes.results ?? [];
-    }
+    const [taskRefMap, mutations] = await Promise.all([
+      fetchAdjustmentRefsByTaskIds(env.DB, taskIds),
+      countTimes.length > 0 && mutationProductIds.length > 0
+        ? fetchPostCountMutationsForProducts(
+            env.DB,
+            mutationProductIds,
+            new Date(Math.min(...countTimes)).toISOString()
+          )
+        : Promise.resolve([] as RawMutationLite[]),
+    ]);
 
     const rows = tasks.map((t) => {
       const currentStock = Number(t.current_system_stock ?? 0);
@@ -1699,18 +1894,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       status: 'completed',
       completed_at: completedAt,
     };
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_cycles',
-      recordId: targetCycle.id,
-      action: 'COMPLETE_OPNAME_CYCLE',
-      oldData: targetCycle,
-      newData: updatedCycle,
-      notes: `Menyelesaikan siklus stock opname #${targetCycle.cycle_number}`,
-    });
 
     return jsonResponse({ cycle: updatedCycle, completed: true }, 200);
   }

@@ -1,4 +1,4 @@
-import { requireAdmin, writeAuditLog } from '../../lib/audit';
+import { requireAdmin } from '../../lib/audit';
 import { jsonResponse } from '../../lib/auth';
 import {
   executeChunkedBatch,
@@ -6,7 +6,10 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../lib/dashboardMetrics';
+import {
+  buildCriticalStockDeltaUpdate,
+  computeCriticalStockDelta,
+} from '../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt, pickEarliestDate } from '../../lib/fiscalMonthlySummary';
 import { bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
@@ -53,6 +56,8 @@ interface ProductMiniRow {
   name: string;
   stock: number;
   buy_price: number;
+  min_stock_alert?: number | null;
+  is_active?: number | null;
 }
 
 function parseNonNegativeInt(raw: unknown): number | null {
@@ -162,7 +167,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     const prod = await env.DB.prepare(
-      'SELECT id, name, stock, buy_price FROM products WHERE id = ? LIMIT 1'
+      'SELECT id, name, stock, buy_price, min_stock_alert, is_active FROM products WHERE id = ? LIMIT 1'
     )
       .bind(task.product_id)
       .first<ProductMiniRow>();
@@ -196,23 +201,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     )
       .bind(taskId)
       .first<TaskRow>();
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_tasks',
-      recordId: taskId,
-      action: 'SUBMIT_BLIND_COUNT',
-      oldData: { status: task.status, observed_qty: task.observed_qty },
-      newData: {
-        status: 'counted',
-        observed_qty: cleanQty,
-        system_stock_snapshot: systemSnapshot,
-        counted_at: nowIso,
-      },
-      notes: `Blind count produk ${prod.name}: fisik ${cleanQty}`,
-    });
 
     return jsonResponse(
       { task: updated ? sanitizeTaskForCaller(updated, isAdmin) : null },
@@ -281,22 +269,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       .bind(taskId)
       .first<TaskRow>();
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_tasks',
-      recordId: taskId,
-      action: 'REQUEST_RECOUNT',
-      oldData: { status: task.status, recount_operator_id: task.recount_operator_id },
-      newData: {
-        status: 'recount_requested',
-        recount_operator_id: recountOperatorId,
-        notes: cleanNotes,
-      },
-      notes: `Menugaskan re-count ke ${opUser.full_name}`,
-    });
-
     return jsonResponse({ task: updated }, 200);
   }
 
@@ -338,7 +310,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     const prod = await env.DB.prepare(
-      'SELECT id, name, stock, buy_price FROM products WHERE id = ? LIMIT 1'
+      'SELECT id, name, stock, buy_price, min_stock_alert, is_active FROM products WHERE id = ? LIMIT 1'
     )
       .bind(task.product_id)
       .first<ProductMiniRow>();
@@ -383,23 +355,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       .bind(taskId)
       .first<TaskRow>();
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_tasks',
-      recordId: taskId,
-      action: 'SUBMIT_RECOUNT',
-      oldData: { status: task.status, recount_qty: task.recount_qty },
-      newData: {
-        status: 'recounted',
-        recount_qty: cleanQty,
-        recount_system_snapshot: recountSnapshot,
-        recounted_at: nowIso,
-      },
-      notes: `Re-count produk ${prod.name}: fisik ${cleanQty}`,
-    });
-
     return jsonResponse(
       { task: updated ? sanitizeTaskForCaller(updated, isAdmin) : null },
       200
@@ -443,7 +398,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     }
 
     const prod = await env.DB.prepare(
-      'SELECT id, name, stock, buy_price FROM products WHERE id = ? LIMIT 1'
+      'SELECT id, name, stock, buy_price, min_stock_alert, is_active FROM products WHERE id = ? LIMIT 1'
     )
       .bind(task.product_id)
       .first<ProductMiniRow>();
@@ -597,6 +552,23 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     );
 
     if (appliedDelta !== 0) {
+      const newStock = Math.max(0, liveStock + appliedDelta);
+      const criticalDelta = computeCriticalStockDelta(
+        {
+          isActive: prod.is_active ?? 1,
+          stock: liveStock,
+          minStockAlert: prod.min_stock_alert,
+        },
+        {
+          isActive: prod.is_active ?? 1,
+          stock: newStock,
+          minStockAlert: prod.min_stock_alert,
+        }
+      );
+      if (criticalDelta !== 0) {
+        statements.push(buildCriticalStockDeltaUpdate(env.DB, criticalDelta, nowIso));
+      }
+
       const dirtyStmt = buildMarkFiscalMonthDirtyStmt(
         env.DB,
         pickEarliestDate(nowIso.slice(0, 10), getTodayJakartaIso()),
@@ -610,36 +582,30 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     await executeChunkedBatch(env.DB, statements);
 
-    if (appliedDelta !== 0) {
-      await safeRecalculateDashboardMetrics(env.DB);
-    }
+    const [updatedTask, updatedProduct] = await Promise.all([
+      env.DB.prepare('SELECT * FROM stock_opname_tasks WHERE id = ? LIMIT 1')
+        .bind(taskId)
+        .first<TaskRow>(),
+      appliedDelta !== 0
+        ? env.DB.prepare(
+            `SELECT p.*, c.name AS category_name
+             FROM products p
+             LEFT JOIN product_categories c ON c.id = p.category_id
+             WHERE p.id = ?
+             LIMIT 1`
+          )
+            .bind(task.product_id)
+            .first<Record<string, unknown>>()
+        : Promise.resolve(null),
+    ]);
 
-    const updatedTask = await env.DB.prepare(
-      'SELECT * FROM stock_opname_tasks WHERE id = ? LIMIT 1'
-    )
-      .bind(taskId)
-      .first<TaskRow>();
-
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_tasks',
-      recordId: taskId,
-      action: 'RESOLVE_OPNAME_TASK',
-      oldData: { status: task.status, live_stock: liveStock },
-      newData: {
-        status: 'resolved',
-        choice,
-        final_approved_qty: finalApprovedQty,
-        applied_delta: appliedDelta,
-        variance_value: varianceValue,
-        adjustment_ref_no: adjustmentRefNo,
+    return jsonResponse(
+      {
+        task: updatedTask,
+        updated_product: updatedProduct ?? null,
       },
-      notes: `Pengesahan opname ${prod.name} (${choice}), delta ${appliedDelta}`,
-    });
-
-    return jsonResponse({ task: updatedTask }, 200);
+      200
+    );
   }
 
   if (action === 'resolve_bulk_zero') {
@@ -711,16 +677,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
     await executeChunkedBatch(env.DB, statements);
 
-    await writeAuditLog(env.DB, {
-      userId: data.user.id,
-      userEmail: data.user.email,
-      performerName: data.user.full_name,
-      tableName: 'stock_opname_tasks',
-      action: 'RESOLVE_BULK_ZERO_OPNAME',
-      newData: { approved_count: taskIds.length, task_ids: taskIds },
-      notes: `Pengesahan massal ${taskIds.length} item opname selisih 0`,
-    });
-
     return jsonResponse({ approvedCount: taskIds.length }, 200);
   }
 
@@ -780,34 +736,10 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         todayStr
       );
 
-      if (reassignedCount > 0) {
-        await writeAuditLog(env.DB, {
-          userId: data.user.id,
-          userEmail: data.user.email,
-          performerName: data.user.full_name,
-          tableName: 'stock_opname_tasks',
-          recordId: disabledOperatorId,
-          action: 'REASSIGN_OPERATOR_OPNAME_TASKS',
-          newData: { disabled_operator_id: disabledOperatorId, reassignedCount },
-          notes: `Mengalihkan ${reassignedCount} tugas pending dari operator ${disabledOperatorId}`,
-        });
-      }
-
       return jsonResponse({ reassignedCount, returnedToQueueCount: 0 }, 200);
     }
 
     const result = await reassignTasksFromInactiveOperatorsInDb(env.DB, todayStr);
-    if (result.reassignedCount > 0 || result.returnedToQueueCount > 0) {
-      await writeAuditLog(env.DB, {
-        userId: data.user.id,
-        userEmail: data.user.email,
-        performerName: data.user.full_name,
-        tableName: 'stock_opname_tasks',
-        action: 'REASSIGN_INACTIVE_OPNAME_TASKS',
-        newData: result,
-        notes: `Handover tugas operator nonaktif: ${result.reassignedCount} dialihkan, ${result.returnedToQueueCount} dikembalikan ke antrean`,
-      });
-    }
 
     return jsonResponse(result, 200);
   }
