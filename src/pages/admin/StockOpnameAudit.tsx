@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import { useFeedback } from '../../context/FeedbackContext';
 import { useAuth } from '../../contexts/AuthContext';
 import {
@@ -26,10 +26,9 @@ import {
   ensureDailyOpnameAssignments,
   getActiveCycleProgress,
   getLocalDateStr,
-  getOperatorAccessConfigs,
+  getOperatorAccessBundle,
   getOperatorOpnameKpis,
   getOpnameComparisonList,
-  getOpnameOperators,
   normalizeOperatorAccessUpdate,
   requestTaskRecount,
   resolveBulkZeroVarianceTasks,
@@ -141,6 +140,7 @@ export default function StockOpnameAudit() {
   const [comparisonRows, setComparisonRows] = useState<OpnameComparisonRow[]>([]);
   const [kpiRows, setKpiRows] = useState<OperatorKpiRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [kpiLoading, setKpiLoading] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [isBulkApproving, setIsBulkApproving] = useState<boolean>(false);
 
@@ -161,40 +161,59 @@ export default function StockOpnameAudit() {
   const [isSubmittingDecision, setIsSubmittingDecision] = useState<boolean>(false);
 
 
-  const fetchAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [ops, allOps, accessConfigs, progress, comparisons, kpis] = await Promise.all([
-        getOpnameOperators(),
-        getOpnameOperators({ includeDisabled: true, includeInactive: true }),
-        getOperatorAccessConfigs(),
-        getActiveCycleProgress(),
-        getOpnameComparisonList({
-          mode: viewWindow,
-          sinceDate: getDaysAgoDateStr(30),
-          startDate: viewWindow === 'custom' ? startDate : undefined,
-          endDate: viewWindow === 'custom' ? endDate : undefined,
-          status: statusFilter,
-          operatorId: operatorFilter,
-        }),
-        getOperatorOpnameKpis(startDate, endDate),
-      ]);
-      setOperators(ops);
-      setAllOperators(allOps);
-      setOperatorAccessList(accessConfigs);
-      setCycleProgress(progress);
-      setComparisonRows(comparisons);
-      setKpiRows(kpis);
-    } catch (err: any) {
-      showToast(err?.message || 'Gagal memuat data audit stock opname', 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [viewWindow, startDate, endDate, statusFilter, operatorFilter, showToast]);
+  const fetchAll = useCallback(
+    async (forceRefresh = false) => {
+      setLoading(true);
+      try {
+        const [accessBundle, progress, comparisons] = await Promise.all([
+          getOperatorAccessBundle({ forceRefresh }),
+          getActiveCycleProgress({ forceRefresh }),
+          getOpnameComparisonList({
+            mode: viewWindow,
+            sinceDate: getDaysAgoDateStr(30),
+            startDate: viewWindow === 'custom' ? startDate : undefined,
+            endDate: viewWindow === 'custom' ? endDate : undefined,
+            forceRefresh,
+          }),
+        ]);
+        setOperators(accessBundle.operators);
+        setAllOperators(accessBundle.allOperators);
+        setOperatorAccessList(accessBundle.configs);
+        setCycleProgress(progress);
+        setComparisonRows(comparisons);
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal memuat data audit stock opname', 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [viewWindow, startDate, endDate, showToast]
+  );
+
+  const fetchKpis = useCallback(
+    async (forceRefresh = false) => {
+      setKpiLoading(true);
+      try {
+        const kpis = await getOperatorOpnameKpis(startDate, endDate, { forceRefresh });
+        setKpiRows(kpis);
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal memuat data KPI operator', 'error');
+      } finally {
+        setKpiLoading(false);
+      }
+    },
+    [startDate, endDate, showToast]
+  );
 
   useEffect(() => {
-    fetchAll();
+    fetchAll(false);
   }, [fetchAll]);
+
+  useEffect(() => {
+    if (activeTab === 'kpi') {
+      fetchKpis(false);
+    }
+  }, [activeTab, fetchKpis]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -208,7 +227,10 @@ export default function StockOpnameAudit() {
         `Sinkronisasi selesai: ${res.assignedCount} tugas baru dijadwalkan & ${res.deferredCount} tugas tertunda dialihkan (Siklus #${res.cycleNumber}).`,
         'success'
       );
-      await fetchAll();
+      await fetchAll(true);
+      if (activeTab === 'kpi') {
+        await fetchKpis(true);
+      }
     } catch (err: any) {
       showToast(err?.message || 'Gagal menyinkronkan penugasan harian', 'error');
     } finally {
@@ -218,15 +240,22 @@ export default function StockOpnameAudit() {
 
   const filteredComparisonRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return comparisonRows;
-    return comparisonRows.filter(
-      (r) =>
+    return comparisonRows.filter((r) => {
+      if (statusFilter !== 'all' && r.status !== statusFilter) {
+        return false;
+      }
+      if (operatorFilter !== 'all' && r.assigned_operator_id !== operatorFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         r.sku.toLowerCase().includes(q) ||
         r.product_name.toLowerCase().includes(q) ||
         r.category_group.toLowerCase().includes(q) ||
         r.assigned_operator_name.toLowerCase().includes(q)
-    );
-  }, [comparisonRows, searchQuery]);
+      );
+    });
+  }, [comparisonRows, statusFilter, operatorFilter, searchQuery]);
 
   const totalComparisonPages = Math.ceil(filteredComparisonRows.length / itemsPerPage);
   const safeComparisonPage =
@@ -286,7 +315,7 @@ export default function StockOpnameAudit() {
         currentUserId
       );
       showToast(`${count} item dengan selisih 0 berhasil disahkan.`, 'success');
-      await fetchAll();
+      await fetchAll(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengesahkan item selisih 0', 'error');
     } finally {
@@ -341,7 +370,7 @@ export default function StockOpnameAudit() {
         showToast('Verifikasi ulang Admin disahkan sebagai angka kebenaran akhir.', 'success');
       }
       setRecountModalRow(null);
-      await fetchAll();
+      await fetchAll(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal memproses re-count', 'error');
     } finally {
@@ -367,7 +396,7 @@ export default function StockOpnameAudit() {
       );
       setConfirmDecision(null);
       setDecisionNotes('');
-      await fetchAll();
+      await fetchAll(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal mengesahkan keputusan rekonsiliasi', 'error');
     } finally {
@@ -415,7 +444,7 @@ export default function StockOpnameAudit() {
         `Hak akses "${op.nama}" berhasil diperbarui.${reassignNote}`,
         'success'
       );
-      await fetchAll();
+      await fetchAll(true);
     } catch (err: any) {
       showToast(err?.message || 'Gagal memperbarui hak akses operator', 'error');
     } finally {
@@ -433,26 +462,36 @@ export default function StockOpnameAudit() {
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="space-y-6">
         {/* Header */}
         <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-teal-50 text-teal-700 border border-teal-200">
+              <span
+                data-origin-static="true"
+                className="px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-teal-50 text-black border border-teal-200"
+              >
                 Perpetual Cycle Counting
               </span>
               {cycleProgress && (
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                  Siklus #{cycleProgress.cycleNumber} • {cycleProgress.assignedInCycle}/
-                  {cycleProgress.totalActiveProducts} SKU Tersapu ({cyclePct}%)
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-black border border-indigo-200">
+                  <span data-origin-static="true">Siklus #{cycleProgress.cycleNumber} • </span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {cycleProgress.assignedInCycle}/{cycleProgress.totalActiveProducts}
+                  </DataOriginValue>
+                  <span data-origin-static="true"> SKU Tersapu (</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">{cyclePct}%</DataOriginValue>
+                  <span data-origin-static="true">)</span>
                 </span>
               )}
             </div>
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+            <h1
+              data-origin-static="true"
+              className="text-2xl font-bold text-black tracking-tight"
+            >
               Audit Stock Opname Harian, Re-Count &amp; KPI Operator
             </h1>
-            <p className="text-sm text-slate-500 max-w-3xl">
+            <p data-origin-static="true" className="text-sm text-black max-w-3xl">
               Bandingkan hasil hitung fisik blind count operator terhadap snapshot stok sistem dan mutasi transaksi pasca-hitung, sahkan penyesuaian ke mutasi gudang &amp; SHU, serta pantau skor KPI operator otomatis.
             </p>
           </div>
@@ -469,12 +508,17 @@ export default function StockOpnameAudit() {
             </button>
             <button
               type="button"
-              onClick={fetchAll}
-              disabled={loading}
-              className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              onClick={() => {
+                fetchAll(true);
+                if (activeTab === 'kpi') {
+                  fetchKpis(true);
+                }
+              }}
+              disabled={loading || kpiLoading}
+              className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-black text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
+              <RefreshCw className={`w-4 h-4 ${loading || kpiLoading ? 'animate-spin' : ''}`} />
+              <span data-origin-static="true">Refresh</span>
             </button>
           </div>
         </div>
@@ -484,28 +528,33 @@ export default function StockOpnameAudit() {
           <div className="inline-flex p-1 rounded-xl bg-white border border-slate-200 shadow-2xs">
             <button
               type="button"
+              data-origin-static="true"
               onClick={() => setActiveTab('audit')}
               className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 activeTab === 'audit'
                   ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-50'
+                  : 'text-black hover:bg-slate-50'
               }`}
             >
               <Scale className="w-4 h-4" />
               <span>Komparasi &amp; Rekonsiliasi Selisih</span>
               {summary.awaitingVerificationCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400 text-slate-950">
+                <DataOriginValue
+                  origin="VIRTUAL_COMPUTED"
+                  className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400"
+                >
                   {summary.awaitingVerificationCount}
-                </span>
+                </DataOriginValue>
               )}
             </button>
             <button
               type="button"
+              data-origin-static="true"
               onClick={() => setActiveTab('kpi')}
               className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 activeTab === 'kpi'
                   ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-50'
+                  : 'text-black hover:bg-slate-50'
               }`}
             >
               <Award className="w-4 h-4" />
@@ -513,11 +562,12 @@ export default function StockOpnameAudit() {
             </button>
             <button
               type="button"
+              data-origin-static="true"
               onClick={() => setActiveTab('access')}
               className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 activeTab === 'access'
                   ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-50'
+                  : 'text-black hover:bg-slate-50'
               }`}
             >
               <UserCog className="w-4 h-4" />
@@ -581,49 +631,72 @@ export default function StockOpnameAudit() {
             {/* 4 Summary Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white p-5 rounded-2xl border border-slate-200 border-l-4 border-l-sky-500 shadow-2xs">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <div
+                  data-origin-static="true"
+                  className="text-xs font-semibold uppercase tracking-wider text-black"
+                >
                   Menunggu Verifikasi Admin
                 </div>
-                <div className="text-2xl font-bold text-slate-900 mt-2">
-                  {summary.awaitingVerificationCount}
+                <div className="text-2xl font-bold mt-2">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {summary.awaitingVerificationCount}
+                  </DataOriginValue>
                 </div>
-                <div className="text-xs text-slate-500 mt-1">
-                  +{summary.pendingCount} masih antre dihitung operator
+                <div className="text-xs text-black mt-1">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    +{summary.pendingCount}
+                  </DataOriginValue>{' '}
+                  <span data-origin-static="true">masih antre dihitung operator</span>
                 </div>
               </div>
 
               <div className="bg-white p-5 rounded-2xl border border-slate-200 border-l-4 border-l-emerald-500 shadow-2xs">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <div
+                  data-origin-static="true"
+                  className="text-xs font-semibold uppercase tracking-wider text-black"
+                >
                   Cocok (Selisih 0)
                 </div>
-                <div className="text-2xl font-bold text-emerald-700 mt-2">
-                  {summary.zeroVarianceCount}
+                <div className="text-2xl font-bold mt-2">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {summary.zeroVarianceCount}
+                  </DataOriginValue>
                 </div>
-                <div className="text-xs text-emerald-700/80 mt-1">
+                <div data-origin-static="true" className="text-xs text-black mt-1">
                   Siap disahkan massal tanpa ubah stok
                 </div>
               </div>
 
               <div className="bg-white p-5 rounded-2xl border border-slate-200 border-l-4 border-l-rose-500 shadow-2xs">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <div
+                  data-origin-static="true"
+                  className="text-xs font-semibold uppercase tracking-wider text-black"
+                >
                   Selisih Perlu Keputusan
                 </div>
-                <div className="text-2xl font-bold text-rose-700 mt-2">
-                  {summary.discrepancyCount}
+                <div className="text-2xl font-bold mt-2">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {summary.discrepancyCount}
+                  </DataOriginValue>
                 </div>
-                <div className="text-xs text-rose-700/80 mt-1">
+                <div data-origin-static="true" className="text-xs text-black mt-1">
                   Pilih Sistem, Pengamatan, atau Re-Count
                 </div>
               </div>
 
               <div className="bg-white p-5 rounded-2xl border border-slate-200 border-l-4 border-l-amber-500 shadow-2xs">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <div
+                  data-origin-static="true"
+                  className="text-xs font-semibold uppercase tracking-wider text-black"
+                >
                   Dalam Pemeriksaan Ulang
                 </div>
-                <div className="text-2xl font-bold text-amber-700 mt-2">
-                  {summary.recountRequestedCount}
+                <div className="text-2xl font-bold mt-2">
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {summary.recountRequestedCount}
+                  </DataOriginValue>
                 </div>
-                <div className="text-xs text-amber-700/80 mt-1">
+                <div data-origin-static="true" className="text-xs text-black mt-1">
                   Menunggu hasil hitung pengusul ulang
                 </div>
               </div>
@@ -722,18 +795,18 @@ export default function StockOpnameAudit() {
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs sm:text-sm text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-black">
                       <tr>
-                        <th className="px-4 py-3">Jadwal &amp; Jam Hitung</th>
-                        <th className="px-4 py-3">Operator</th>
-                        <th className="px-4 py-3">Produk &amp; Kategori</th>
-                        <th className="px-4 py-3 text-right">Sistem Saat Hitung</th>
-                        <th className="px-4 py-3 text-right">Pengamatan Fisik</th>
-                        <th className="px-4 py-3 text-right">Selisih Murni</th>
-                        <th className="px-4 py-3">Mutasi Pasca-Hitung</th>
-                        <th className="px-4 py-3 text-right">Stok Sekarang</th>
-                        <th className="px-4 py-3 text-right">Dampak HPP</th>
-                        <th className="px-4 py-3 text-center">Keputusan Admin</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-black">Jadwal &amp; Jam Hitung</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-black">Operator</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-black">Produk &amp; Kategori</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Sistem Saat Hitung</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Pengamatan Fisik</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Selisih Murni</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-black">Mutasi Pasca-Hitung</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Stok Sekarang</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Dampak HPP</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-center text-black">Keputusan Admin</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -752,7 +825,12 @@ export default function StockOpnameAudit() {
                           row.status === 'recount_requested';
 
                         return (
-                          <tr key={row.id} className="hover:bg-slate-50/70 align-top">
+                          <DataOriginScope
+                            as="tr"
+                            key={row.id}
+                            source={row}
+                            className="hover:bg-slate-50/70 align-top"
+                          >
                             <td className="px-4 py-3 whitespace-nowrap">
                               <div className="font-semibold text-slate-800">{row.scheduled_date}</div>
                               <div className="text-[11px] text-slate-500 mt-0.5">
@@ -827,20 +905,29 @@ export default function StockOpnameAudit() {
 
                             <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
                               {activeVariance === null ? (
-                                <span className="text-slate-400">-</span>
+                                <span data-origin-static="true" className="text-slate-400">-</span>
                               ) : activeVariance === 0 ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                                <DataOriginValue
+                                  origin="VIRTUAL_COMPUTED"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100"
+                                >
                                   0 (Cocok)
-                                </span>
+                                </DataOriginValue>
                               ) : activeVariance > 0 ? (
-                                <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-xs font-bold bg-sky-100 text-sky-800">
+                                <DataOriginValue
+                                  origin="VIRTUAL_COMPUTED"
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-xs font-bold bg-sky-100"
+                                >
                                   <TrendingUp className="w-3 h-3" />+{activeVariance}
-                                </span>
+                                </DataOriginValue>
                               ) : (
-                                <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800">
+                                <DataOriginValue
+                                  origin="VIRTUAL_COMPUTED"
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100"
+                                >
                                   <TrendingDown className="w-3 h-3" />
                                   {activeVariance}
-                                </span>
+                                </DataOriginValue>
                               )}
                             </td>
 
@@ -876,43 +963,45 @@ export default function StockOpnameAudit() {
                                       -Retur: -{mut.retur_supplier}
                                     </div>
                                   )}
-                                  <div className="font-bold text-slate-700 pt-0.5 border-t border-slate-100">
-                                    Net: {mut.netDeltaSinceCount >= 0 ? `+${mut.netDeltaSinceCount}` : mut.netDeltaSinceCount}
+                                  <div className="font-bold pt-0.5 border-t border-slate-100">
+                                    <span data-origin-static="true">Net: </span>
+                                    <DataOriginValue origin="VIRTUAL_COMPUTED">
+                                      {mut.netDeltaSinceCount >= 0 ? `+${mut.netDeltaSinceCount}` : mut.netDeltaSinceCount}
+                                    </DataOriginValue>
                                   </div>
                                 </div>
                               )}
                             </td>
 
                             <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
-                              <div className="font-bold text-slate-900">
+                              <div className="font-bold">
                                 {row.current_system_stock} {row.unit}
                               </div>
                               {row.status !== 'resolved' &&
                                 row.projected_stock_if_observed !== null && (
-                                  <div className="text-[11px] text-slate-500 mt-0.5">
-                                    Proyeksi fisik:{' '}
-                                    <strong className="text-indigo-700">
+                                  <div className="text-[11px] mt-0.5">
+                                    <span data-origin-static="true">Proyeksi fisik: </span>
+                                    <DataOriginValue origin="VIRTUAL_COMPUTED" as="strong">
                                       {row.projected_stock_if_recount ??
                                         row.projected_stock_if_observed}
-                                    </strong>
+                                    </DataOriginValue>
                                   </div>
                                 )}
                             </td>
 
                             <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
                               {row.estimated_variance_value === 0 ? (
-                                <span className="text-slate-400 text-xs">Rp 0</span>
+                                <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-xs font-semibold">
+                                  Rp 0
+                                </DataOriginValue>
                               ) : (
-                                <span
-                                  className={`font-bold text-xs ${
-                                    row.estimated_variance_value > 0
-                                      ? 'text-emerald-700'
-                                      : 'text-rose-700'
-                                  }`}
+                                <DataOriginValue
+                                  origin="VIRTUAL_COMPUTED"
+                                  className="font-bold text-xs"
                                 >
                                   {row.estimated_variance_value > 0 ? '+' : ''}
                                   {formatCurrency(row.estimated_variance_value)}
-                                </span>
+                                </DataOriginValue>
                               )}
                             </td>
 
@@ -977,7 +1066,7 @@ export default function StockOpnameAudit() {
                                 </div>
                               )}
                             </td>
-                          </tr>
+                          </DataOriginScope>
                         );
                       })}
                     </tbody>
@@ -1099,7 +1188,7 @@ export default function StockOpnameAudit() {
                 </label>
               </div>
 
-              {loading ? (
+              {kpiLoading ? (
                 <div className="py-20 text-center text-slate-500 text-sm">
                   <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mx-auto mb-2" />
                   <p>Menghitung KPI operator...</p>
@@ -1114,22 +1203,27 @@ export default function StockOpnameAudit() {
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs sm:text-sm text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-black">
                       <tr>
-                        <th className="px-4 py-3 w-14 text-center">Rank</th>
-                        <th className="px-4 py-3">Nama Operator</th>
-                        <th className="px-4 py-3 text-right">Tugas Terjadwal</th>
-                        <th className="px-4 py-3 text-right">Selesai Tepat Waktu</th>
-                        <th className="px-4 py-3 text-right">Temuan Valid / Lapor</th>
-                        <th className="px-4 py-3 text-right">Akurasi (60%)</th>
-                        <th className="px-4 py-3 text-right">Disiplin (25%)</th>
-                        <th className="px-4 py-3 text-right">Temuan (15%)</th>
-                        <th className="px-4 py-3 text-right">Skor KPI Akhir</th>
+                        <th data-origin-static="true" className="px-4 py-3 w-14 text-center text-black">Rank</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-black">Nama Operator</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Tugas Terjadwal</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Selesai Tepat Waktu</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Temuan Valid / Lapor</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Akurasi (60%)</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Disiplin (25%)</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Temuan (15%)</th>
+                        <th data-origin-static="true" className="px-4 py-3 text-right text-black">Skor KPI Akhir</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {visibleKpiRows.map((kpi, idx) => (
-                        <tr key={kpi.operator_id} className="hover:bg-slate-50/70">
+                        <DataOriginScope
+                          as="tr"
+                          key={kpi.operator_id}
+                          source={kpi}
+                          className="hover:bg-slate-50/70"
+                        >
                           <td className="px-4 py-3.5 text-center font-bold">
                             <span
                               className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs ${
@@ -1176,29 +1270,36 @@ export default function StockOpnameAudit() {
                               </div>
                             )}
                           </td>
-                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold text-slate-800">
-                            {kpi.accuracy_score.toFixed(1)}
+                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {kpi.accuracy_score.toFixed(1)}
+                            </DataOriginValue>
                           </td>
-                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold text-slate-800">
-                            {kpi.discipline_score.toFixed(1)}
+                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {kpi.discipline_score.toFixed(1)}
+                            </DataOriginValue>
                           </td>
-                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold text-slate-800">
-                            {kpi.discovery_score.toFixed(1)}
+                          <td className="px-4 py-3.5 text-right tabular-nums font-semibold">
+                            <DataOriginValue origin="VIRTUAL_COMPUTED">
+                              {kpi.discovery_score.toFixed(1)}
+                            </DataOriginValue>
                           </td>
                           <td className="px-4 py-3.5 text-right tabular-nums">
-                            <span
+                            <DataOriginValue
+                              origin="VIRTUAL_COMPUTED"
                               className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold ${
                                 kpi.total_kpi_score >= 85
-                                  ? 'bg-emerald-100 text-emerald-800'
+                                  ? 'bg-emerald-100'
                                   : kpi.total_kpi_score >= 70
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-rose-100 text-rose-800'
+                                    ? 'bg-amber-100'
+                                    : 'bg-rose-100'
                               }`}
                             >
                               {kpi.total_kpi_score.toFixed(1)}
-                            </span>
+                            </DataOriginValue>
                           </td>
-                        </tr>
+                        </DataOriginScope>
                       ))}
                     </tbody>
                   </table>
@@ -1316,13 +1417,13 @@ export default function StockOpnameAudit() {
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs sm:text-sm text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-black">
                       <tr>
-                        <th className="px-5 py-3.5">Nama &amp; Akun Operator</th>
-                        <th className="px-5 py-3.5 text-center">Akses Kasir (POS)</th>
-                        <th className="px-5 py-3.5 text-center">Akses Cek Fisik Inventory</th>
-                        <th className="px-5 py-3.5 text-center">Login Langsung Cek Fisik Saja</th>
-                        <th className="px-5 py-3.5">Ringkasan Mode Aktif</th>
+                        <th data-origin-static="true" className="px-5 py-3.5 text-black">Nama &amp; Akun Operator</th>
+                        <th data-origin-static="true" className="px-5 py-3.5 text-center text-black">Akses Kasir (POS)</th>
+                        <th data-origin-static="true" className="px-5 py-3.5 text-center text-black">Akses Cek Fisik Inventory</th>
+                        <th data-origin-static="true" className="px-5 py-3.5 text-center text-black">Login Langsung Cek Fisik Saja</th>
+                        <th data-origin-static="true" className="px-5 py-3.5 text-black">Ringkasan Mode Aktif</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1351,7 +1452,12 @@ export default function StockOpnameAudit() {
                                   };
 
                         return (
-                          <tr key={op.id} className="hover:bg-slate-50/70 align-middle">
+                          <DataOriginScope
+                            as="tr"
+                            key={op.id}
+                            source={op}
+                            className="hover:bg-slate-50/70 align-middle"
+                          >
                             <td className="px-5 py-4">
                               <div className="flex items-center gap-2">
                                 <span className="font-bold text-slate-900">{op.nama}</span>
@@ -1464,7 +1570,7 @@ export default function StockOpnameAudit() {
                                 {isSaving ? 'Menyimpan...' : modeBadge.label}
                               </span>
                             </td>
-                          </tr>
+                          </DataOriginScope>
                         );
                       })}
                     </tbody>
@@ -1775,7 +1881,6 @@ export default function StockOpnameAudit() {
           </div>
         </div>
       )}
-          </DataOriginScope>
     </AdminLayout>
   );
 }

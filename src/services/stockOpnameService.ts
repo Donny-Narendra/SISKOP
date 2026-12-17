@@ -1,5 +1,63 @@
 import { apiFetch } from '../lib/apiClient';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
+import {
+  invalidateMasterCache,
+  patchCachedProductRows,
+  registerMasterSyncCacheClearer,
+} from '../utils/masterSyncCache';
+import { loadSyncedProductsCatalog } from './productService';
+
+export const STOCK_OPNAME_CACHE_TTL_MS = 15_000;
+
+interface TimedCacheEntry<T> {
+  data: T;
+  fetchedAt: number;
+}
+
+export interface OperatorAccessBundle {
+  configs: OperatorAccessConfig[];
+  operators: OpnameOperator[];
+  allOperators: OpnameOperator[];
+}
+
+let progressCache: TimedCacheEntry<OpnameCycleProgress> | null = null;
+let progressInFlight: Promise<OpnameCycleProgress> | null = null;
+
+let accessBundleCache: TimedCacheEntry<OperatorAccessBundle> | null = null;
+let accessBundleInFlight: Promise<OperatorAccessBundle> | null = null;
+
+const comparisonCache = new Map<string, TimedCacheEntry<OpnameComparisonRow[]>>();
+const comparisonInFlight = new Map<string, Promise<OpnameComparisonRow[]>>();
+
+const kpiCache = new Map<string, TimedCacheEntry<OperatorKpiRow[]>>();
+const kpiInFlight = new Map<string, Promise<OperatorKpiRow[]>>();
+
+function isCacheFresh(entry: TimedCacheEntry<unknown> | null | undefined): boolean {
+  return Boolean(entry && Date.now() - entry.fetchedAt < STOCK_OPNAME_CACHE_TTL_MS);
+}
+
+function tagRowsWithOrigin<T extends object>(rows: T[], origin: DataOrigin): T[] {
+  const cloned = rows.map((row) => {
+    const copy = { ...row };
+    markDataOrigin(copy, origin, { deep: false });
+    return copy;
+  });
+  markDataOrigin(cloned, origin, { deep: false });
+  return cloned;
+}
+
+export function clearStockOpnameCache(): void {
+  progressCache = null;
+  progressInFlight = null;
+  accessBundleCache = null;
+  accessBundleInFlight = null;
+  comparisonCache.clear();
+  comparisonInFlight.clear();
+  kpiCache.clear();
+  kpiInFlight.clear();
+}
+
+registerMasterSyncCacheClearer(clearStockOpnameCache);
 
 export type OpnameCycleStatus = 'active' | 'completed';
 
@@ -602,24 +660,83 @@ export async function getCurrentOperatorAccess(
 
 export const getMyOperatorAccess = getCurrentOperatorAccess;
 
-export async function getOperatorAccessConfigs(): Promise<OperatorAccessConfig[]> {
-  const res = await apiFetch<{ configs?: OperatorAccessConfig[] }>(
-    '/api/stock-opname/operators?mode=access_configs'
-  );
+export async function getOperatorAccessBundle(options?: {
+  forceRefresh?: boolean;
+}): Promise<OperatorAccessBundle> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!forceRefresh && isCacheFresh(accessBundleCache) && accessBundleCache) {
+    return {
+      configs: tagRowsWithOrigin(accessBundleCache.data.configs, 'INDEXEDDB_CACHE'),
+      operators: tagRowsWithOrigin(accessBundleCache.data.operators, 'INDEXEDDB_CACHE'),
+      allOperators: tagRowsWithOrigin(accessBundleCache.data.allOperators, 'INDEXEDDB_CACHE'),
+    };
+  }
 
-  return (res?.configs || [])
-    .filter((r) => r.is_active !== false)
-    .map((r) => ({
+  if (!forceRefresh && accessBundleInFlight) {
+    return accessBundleInFlight;
+  }
+
+  const promise = (async (): Promise<OperatorAccessBundle> => {
+    const res = await apiFetch<{
+      configs?: OperatorAccessConfig[];
+      all_operators?: OpnameOperator[];
+    }>('/api/stock-opname/operators?mode=access_configs&include_inactive=1');
+
+    const rawAll = res?.all_operators ?? res?.configs ?? [];
+    const allOperators: OpnameOperator[] = rawAll.map((r) => ({
       id: String(r.id),
       nama: String(r.nama || 'Operator'),
-      email: r.email ? String(r.email) : null,
       role: String(r.role || 'operator'),
       created_at: r.created_at,
-      is_active: true,
+      email: r.email ? String(r.email) : null,
+      is_active: r.is_active !== false,
       can_access_pos: r.can_access_pos !== false,
       can_access_opname: r.can_access_opname !== false,
       opname_only_login: Boolean(r.opname_only_login),
     }));
+
+    const configs: OperatorAccessConfig[] = (res?.configs || allOperators)
+      .filter((r) => r.is_active !== false)
+      .map((r) => ({
+        id: String(r.id),
+        nama: String(r.nama || 'Operator'),
+        email: r.email ? String(r.email) : null,
+        role: String(r.role || 'operator'),
+        created_at: r.created_at,
+        is_active: true,
+        can_access_pos: r.can_access_pos !== false,
+        can_access_opname: r.can_access_opname !== false,
+        opname_only_login: Boolean(r.opname_only_login),
+      }));
+
+    const operators = allOperators.filter(
+      (op) => op.is_active !== false && op.can_access_opname !== false
+    );
+
+    const bundle: OperatorAccessBundle = { configs, operators, allOperators };
+    accessBundleCache = { data: bundle, fetchedAt: Date.now() };
+    return {
+      configs: tagRowsWithOrigin(configs, 'D1_LIVE'),
+      operators: tagRowsWithOrigin(operators, 'D1_LIVE'),
+      allOperators: tagRowsWithOrigin(allOperators, 'D1_LIVE'),
+    };
+  })();
+
+  accessBundleInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (accessBundleInFlight === promise) {
+      accessBundleInFlight = null;
+    }
+  }
+}
+
+export async function getOperatorAccessConfigs(options?: {
+  forceRefresh?: boolean;
+}): Promise<OperatorAccessConfig[]> {
+  const bundle = await getOperatorAccessBundle(options);
+  return bundle.configs;
 }
 
 export const getOperatorAccessList = getOperatorAccessConfigs;
@@ -639,6 +756,7 @@ export async function reassignPendingTasksFromOperator(
     }),
   });
 
+  clearStockOpnameCache();
   return Number(res?.reassignedCount ?? 0);
 }
 
@@ -658,6 +776,7 @@ export async function reassignTasksFromInactiveOperators(
     }),
   });
 
+  clearStockOpnameCache();
   return {
     reassignedCount: Number(res?.reassignedCount ?? 0),
     returnedToQueueCount: Number(res?.returnedToQueueCount ?? 0),
@@ -683,6 +802,7 @@ export async function updateOperatorAccessConfig(
     }),
   });
 
+  clearStockOpnameCache();
   return {
     config: res?.config ?? normalized,
     reassignedCount: Number(res?.reassignedCount ?? 0),
@@ -736,6 +856,7 @@ export async function completeOpnameCycle(cycleId?: string): Promise<OpnameCycle
       ...(cycleId ? { cycle_id: cycleId } : {}),
     }),
   });
+  clearStockOpnameCache();
   return res.cycle;
 }
 
@@ -782,7 +903,7 @@ export async function ensureDailyOpnameAssignments(options?: {
   todayStr?: string;
 }): Promise<DailyAssignmentResult> {
   const todayStr = options?.todayStr || getLocalDateStr();
-  return apiFetch<DailyAssignmentResult>('/api/stock-opname', {
+  const res = await apiFetch<DailyAssignmentResult>('/api/stock-opname', {
     method: 'POST',
     body: JSON.stringify({
       action: 'ensure_daily_tasks',
@@ -790,6 +911,8 @@ export async function ensureDailyOpnameAssignments(options?: {
       ...(options?.operatorId ? { operator_id: options.operatorId } : {}),
     }),
   });
+  clearStockOpnameCache();
+  return res;
 }
 
 /**
@@ -837,6 +960,7 @@ export async function submitOperatorBlindCount(
     }),
   });
 
+  clearStockOpnameCache();
   return res.task;
 }
 
@@ -859,6 +983,7 @@ export async function requestTaskRecount(
     }),
   });
 
+  clearStockOpnameCache();
   return res.task;
 }
 
@@ -881,14 +1006,80 @@ export async function submitRecountObservation(
     }),
   });
 
+  clearStockOpnameCache();
   return res.task;
 }
 
-export async function getActiveCycleProgress(): Promise<OpnameCycleProgress> {
-  const res = await apiFetch<{ progress: OpnameCycleProgress }>(
-    '/api/stock-opname?action=active_cycle'
-  );
-  return res.progress;
+export async function getActiveCycleProgress(options?: {
+  forceRefresh?: boolean;
+  skipProductCount?: boolean;
+}): Promise<OpnameCycleProgress> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const skipProductCount = options?.skipProductCount !== false;
+
+  if (!forceRefresh && isCacheFresh(progressCache) && progressCache) {
+    const copy = { ...progressCache.data };
+    markDataOrigin(copy, 'INDEXEDDB_CACHE', { deep: false });
+    return copy;
+  }
+
+  if (!forceRefresh && progressInFlight) {
+    return progressInFlight;
+  }
+
+  const promise = (async (): Promise<OpnameCycleProgress> => {
+    const url = skipProductCount
+      ? '/api/stock-opname?action=progress&skip_product_count=1'
+      : '/api/stock-opname?action=progress';
+
+    const [res, catalogResult] = await Promise.all([
+      apiFetch<{
+        progress: OpnameCycleProgress & {
+          totalActiveProducts: number | null;
+          productCountSkipped?: boolean;
+          product_count_skipped?: boolean;
+        };
+        product_count_skipped?: boolean;
+      }>(url),
+      skipProductCount
+        ? loadSyncedProductsCatalog({ activeOnly: true }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const rawProgress = res.progress;
+    const serverTotal =
+      rawProgress.totalActiveProducts !== null && rawProgress.totalActiveProducts !== undefined
+        ? Number(rawProgress.totalActiveProducts)
+        : null;
+    const computedTotal =
+      serverTotal !== null
+        ? serverTotal
+        : Array.isArray(catalogResult?.data)
+          ? catalogResult.data.length
+          : 0;
+
+    const progress: OpnameCycleProgress = {
+      cycleNumber: Number(rawProgress.cycleNumber ?? 1),
+      totalActiveProducts: computedTotal,
+      assignedInCycle: Number(rawProgress.assignedInCycle ?? 0),
+      countedOrResolvedInCycle: Number(rawProgress.countedOrResolvedInCycle ?? 0),
+      resolvedInCycle: Number(rawProgress.resolvedInCycle ?? 0),
+    };
+
+    progressCache = { data: progress, fetchedAt: Date.now() };
+    const copy = { ...progress };
+    markDataOrigin(copy, 'D1_LIVE', { deep: false });
+    return copy;
+  })();
+
+  progressInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (progressInFlight === promise) {
+      progressInFlight = null;
+    }
+  }
 }
 
 /**
@@ -901,22 +1092,56 @@ export async function getOpnameComparisonList(filters?: {
   endDate?: string;
   status?: string;
   operatorId?: string;
+  forceRefresh?: boolean;
 }): Promise<OpnameComparisonRow[]> {
-  const params = new URLSearchParams({ action: 'comparison_list' });
+  const forceRefresh = Boolean(filters?.forceRefresh);
+  const cacheKey = [
+    filters?.mode || 'active_30d',
+    filters?.sinceDate || '',
+    filters?.startDate || '',
+    filters?.endDate || '',
+    filters?.status || 'all',
+    filters?.operatorId || 'all',
+  ].join('|');
 
-  if (filters?.mode) params.set('mode', filters.mode);
-  if (filters?.sinceDate) params.set('since_date', filters.sinceDate);
-  if (filters?.startDate) params.set('start_date', filters.startDate);
-  if (filters?.endDate) params.set('end_date', filters.endDate);
-  if (filters?.status && filters.status !== 'all') params.set('status', filters.status);
-  if (filters?.operatorId && filters.operatorId !== 'all') {
-    params.set('operator_id', filters.operatorId);
+  const cached = comparisonCache.get(cacheKey);
+  if (!forceRefresh && isCacheFresh(cached) && cached) {
+    return tagRowsWithOrigin(cached.data, 'INDEXEDDB_CACHE');
   }
 
-  const res = await apiFetch<{ rows?: OpnameComparisonRow[] }>(
-    `/api/stock-opname?${params.toString()}`
-  );
-  return res?.rows || [];
+  const inFlight = comparisonInFlight.get(cacheKey);
+  if (!forceRefresh && inFlight) {
+    return inFlight;
+  }
+
+  const promise = (async (): Promise<OpnameComparisonRow[]> => {
+    const params = new URLSearchParams({ action: 'comparison_list' });
+
+    if (filters?.mode) params.set('mode', filters.mode);
+    if (filters?.sinceDate) params.set('since_date', filters.sinceDate);
+    if (filters?.startDate) params.set('start_date', filters.startDate);
+    if (filters?.endDate) params.set('end_date', filters.endDate);
+    if (filters?.status && filters.status !== 'all') params.set('status', filters.status);
+    if (filters?.operatorId && filters.operatorId !== 'all') {
+      params.set('operator_id', filters.operatorId);
+    }
+
+    const res = await apiFetch<{ rows?: OpnameComparisonRow[] }>(
+      `/api/stock-opname?${params.toString()}`
+    );
+    const rows = res?.rows || [];
+    comparisonCache.set(cacheKey, { data: rows, fetchedAt: Date.now() });
+    return tagRowsWithOrigin(rows, 'D1_LIVE');
+  })();
+
+  comparisonInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (comparisonInFlight.get(cacheKey) === promise) {
+      comparisonInFlight.delete(cacheKey);
+    }
+  }
 }
 
 /**
@@ -939,7 +1164,10 @@ export async function resolveOpnameTask(params: {
       ? normalizeNonNegativeInt(adminRecountQty)
       : undefined;
 
-  const res = await apiFetch<{ task: OpnameTaskRecord }>('/api/stock-opname/tasks', {
+  const res = await apiFetch<{
+    task: OpnameTaskRecord;
+    updated_product?: (Record<string, unknown> & { id: string }) | null;
+  }>('/api/stock-opname/tasks', {
     method: 'POST',
     body: JSON.stringify({
       action: 'resolve_task',
@@ -951,10 +1179,13 @@ export async function resolveOpnameTask(params: {
     }),
   });
 
-  if (res?.task && Number(res.task.applied_delta ?? 0) !== 0) {
+  if (res?.updated_product && res.updated_product.id) {
+    await patchCachedProductRows([res.updated_product]);
+  } else if (res?.task && Number(res.task.applied_delta ?? 0) !== 0) {
     await invalidateMasterCache('products');
   }
 
+  clearStockOpnameCache();
   return res.task;
 }
 
@@ -976,6 +1207,7 @@ export async function resolveBulkZeroVarianceTasks(
     }),
   });
 
+  clearStockOpnameCache();
   return Number(res?.approvedCount ?? taskIds.length);
 }
 
@@ -984,16 +1216,43 @@ export async function resolveBulkZeroVarianceTasks(
  */
 export async function getOperatorOpnameKpis(
   startDate: string,
-  endDate: string
+  endDate: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<OperatorKpiRow[]> {
-  const params = new URLSearchParams({
-    action: 'operator_kpis',
-    start_date: startDate,
-    end_date: endDate,
-  });
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cacheKey = `${startDate}|${endDate}`;
 
-  const res = await apiFetch<{ kpis?: OperatorKpiRow[] }>(
-    `/api/stock-opname?${params.toString()}`
-  );
-  return res?.kpis || [];
+  const cached = kpiCache.get(cacheKey);
+  if (!forceRefresh && isCacheFresh(cached) && cached) {
+    return tagRowsWithOrigin(cached.data, 'INDEXEDDB_CACHE');
+  }
+
+  const inFlight = kpiInFlight.get(cacheKey);
+  if (!forceRefresh && inFlight) {
+    return inFlight;
+  }
+
+  const promise = (async (): Promise<OperatorKpiRow[]> => {
+    const params = new URLSearchParams({
+      action: 'operator_kpis',
+      start_date: startDate,
+      end_date: endDate,
+    });
+
+    const res = await apiFetch<{ kpis?: OperatorKpiRow[] }>(
+      `/api/stock-opname?${params.toString()}`
+    );
+    const rows = res?.kpis || [];
+    kpiCache.set(cacheKey, { data: rows, fetchedAt: Date.now() });
+    return tagRowsWithOrigin(rows, 'D1_LIVE');
+  })();
+
+  kpiInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (kpiInFlight.get(cacheKey) === promise) {
+      kpiInFlight.delete(cacheKey);
+    }
+  }
 }
