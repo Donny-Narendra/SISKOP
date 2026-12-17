@@ -19,10 +19,12 @@ import {
   getPrunableLoanSummaryYears,
   pruneArchivedLoanSummaries,
   buildVirtualSchedulesForLoanRow,
+  clearApprovalLoansCache,
 } from './loanService';
 import { apiFetch } from '../lib/apiClient';
 import { clearTierCache } from './savingsRateService';
 import * as masterSyncCache from '../utils/masterSyncCache';
+import { getDataOrigin } from '../utils/dataOrigin';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
@@ -63,6 +65,7 @@ describe('loanService', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearTierCache();
+    clearApprovalLoansCache();
   });
 
   describe('calculateTHPEligibility helper', () => {
@@ -1354,8 +1357,17 @@ describe('loanService', () => {
       });
       expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
 
+      const patchSpy = vi
+        .spyOn(masterSyncCache, 'patchCachedMasterData')
+        .mockResolvedValue([] as any);
+
       await loanService.approveLoan('l-new', '2026-11-15');
-      expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
+      expect(patchSpy).toHaveBeenCalledWith(
+        'active_loans',
+        expect.any(Function),
+        undefined
+      );
+      patchSpy.mockRestore();
 
       const revertRes = await revertPendingLoan({
         loanId: 'l-new',
@@ -1402,9 +1414,88 @@ describe('loanService', () => {
         body: JSON.stringify({ year: 2024 }),
       });
       expect(invalidateSpy).toHaveBeenLastCalledWith('active_loans');
-      expect(invalidateSpy).toHaveBeenCalledTimes(6);
+      expect(invalidateSpy).toHaveBeenCalledTimes(5);
 
       invalidateSpy.mockRestore();
+    });
+
+    it('approveLoan patches active_loans in-place (with Top-Up settled_loan_id removal) and rejectLoan does not invalidate active_loans', async () => {
+      const invalidateSpy = vi
+        .spyOn(masterSyncCache, 'invalidateMasterCache')
+        .mockResolvedValue(undefined);
+      let capturedUpdater: ((current: any[]) => any[]) | null = null;
+      const patchSpy = vi
+        .spyOn(masterSyncCache, 'patchCachedMasterData')
+        .mockImplementation(async (_key, updater) => {
+          capturedUpdater = updater as any;
+          return [] as any;
+        });
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        loan: { id: 'loan-new', status: 'active' },
+        updated_loan: {
+          id: 'loan-new',
+          member_id: 'm-1',
+          principal_amount: 10000000,
+          status: 'active',
+        },
+        settled_loan_id: 'loan-old',
+        sync_version: 42,
+      });
+
+      await loanService.approveLoan('loan-new', '2026-04-01');
+      expect(patchSpy).toHaveBeenCalledWith('active_loans', expect.any(Function), 42);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      const patchedList = capturedUpdater!([
+        { id: 'loan-old', member_id: 'm-1', status: 'active' },
+        { id: 'loan-keep', member_id: 'm-2', status: 'active' },
+      ]);
+      expect(patchedList.map((x: any) => x.id)).toEqual(['loan-new', 'loan-keep']);
+      expect(getDataOrigin(patchedList[0])).toBe('D1_LIVE');
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({ success: true });
+      await loanService.rejectLoan('loan-pending', 'Tidak memenuhi syarat');
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      patchSpy.mockRestore();
+      invalidateSpy.mockRestore();
+    });
+
+    it('caches getLoanApplications for 15s (D1_LIVE -> INDEXEDDB_CACHE), bypasses on forceRefresh, and clears on clearAllMasterSyncCache (logout)', async () => {
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        loans: [{ id: 'p-1', status: 'pending', amount: 5000000 }],
+      });
+
+      const first = await loanService.getLoanApplications('PENDING');
+      expect(first).toHaveLength(1);
+      expect(getDataOrigin(first[0])).toBe('D1_LIVE');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      // Within 15s cooldown -> 0 HTTP requests, tagged INDEXEDDB_CACHE
+      const second = await loanService.getLoanApplications('PENDING');
+      expect(second).toHaveLength(1);
+      expect(getDataOrigin(second[0])).toBe('INDEXEDDB_CACHE');
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+
+      // forceRefresh bypasses cooldown
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        loans: [{ id: 'p-1', status: 'pending', amount: 5000000 }],
+      });
+      const forced = await loanService.getLoanApplications('PENDING', { forceRefresh: true });
+      expect(getDataOrigin(forced[0])).toBe('D1_LIVE');
+      expect(apiFetch).toHaveBeenCalledTimes(2);
+
+      // Logout purge via clearAllMasterSyncCache()
+      await masterSyncCache.clearAllMasterSyncCache();
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        loans: [{ id: 'p-2', status: 'pending', amount: 3000000 }],
+      });
+      const afterLogout = await loanService.getLoanApplications('PENDING');
+      expect(afterLogout[0].id).toBe('p-2');
+      expect(getDataOrigin(afterLogout[0])).toBe('D1_LIVE');
+      expect(apiFetch).toHaveBeenCalledTimes(3);
     });
   });
 });

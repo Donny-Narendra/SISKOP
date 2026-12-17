@@ -9,10 +9,11 @@ import {
   invalidateMasterCache,
   markMasterVersionChecked,
   patchCachedMasterData,
+  registerMasterSyncCacheClearer,
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
-import { markDataOrigin } from '../utils/dataOrigin';
+import { markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
 import {
   formatVirtualLoanScheduleId,
   generateVirtualLoanSchedule,
@@ -1464,8 +1465,42 @@ export async function batchFifoLoanRepayments(
   });
 
   await invalidateMasterCache('active_loans');
+  clearApprovalLoansCache();
   return res;
 }
+
+export interface ApprovalLoanCounts {
+  pending: number;
+  approved: number;
+  rejected: number;
+  paid: number;
+  total: number;
+}
+
+const APPROVAL_CACHE_TTL_MS = 15_000;
+const approvalLoansTabCache = new Map<
+  LoanApplicationStatusTab,
+  { data: any[]; fetchedAt: number }
+>();
+const approvalLoansInFlight = new Map<LoanApplicationStatusTab, Promise<any[]>>();
+let approvalCountsCache: { data: ApprovalLoanCounts; fetchedAt: number } | null = null;
+let approvalCountsInFlight: Promise<ApprovalLoanCounts> | null = null;
+
+function tagRowsWithOrigin<T extends Record<string, any>>(rows: T[], origin: DataOrigin): T[] {
+  const tagged = rows.map((row) =>
+    row && typeof row === 'object' ? markDataOrigin({ ...row }, origin, { deep: true }) : row
+  );
+  return markDataOrigin(tagged, origin, { deep: false });
+}
+
+export function clearApprovalLoansCache(): void {
+  approvalLoansTabCache.clear();
+  approvalLoansInFlight.clear();
+  approvalCountsCache = null;
+  approvalCountsInFlight = null;
+}
+
+registerMasterSyncCacheClearer(clearApprovalLoansCache);
 
 export interface RevertPendingLoanParams {
   loanId?: string;
@@ -1496,6 +1531,7 @@ export async function revertPendingLoan(
   });
 
   await invalidateMasterCache('active_loans');
+  clearApprovalLoansCache();
   return res;
 }
 
@@ -1529,6 +1565,7 @@ export async function pruneArchivedLoanSummaries(
     body: JSON.stringify({ year }),
   });
   await invalidateMasterCache('active_loans');
+  clearApprovalLoansCache();
   return res;
 }
 
@@ -1631,13 +1668,78 @@ export const loanService = {
     await invalidateMasterCache('loan_types');
   },
 
-  async getLoanApplications(statusTab: LoanApplicationStatusTab = 'PENDING') {
-    const res = await apiFetch<{ loans?: any[] }>(
+  async getLoanApplications(
+    statusTab: LoanApplicationStatusTab = 'PENDING',
+    options?: { forceRefresh?: boolean }
+  ) {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    if (!forceRefresh) {
+      const cached = approvalLoansTabCache.get(statusTab);
+      if (cached && Date.now() - cached.fetchedAt < APPROVAL_CACHE_TTL_MS) {
+        return tagRowsWithOrigin(cached.data, 'INDEXEDDB_CACHE');
+      }
+      const inFlight = approvalLoansInFlight.get(statusTab);
+      if (inFlight) {
+        return inFlight;
+      }
+    }
+
+    const reqPromise = apiFetch<{ loans?: any[] }>(
       `/api/loans?status=${encodeURIComponent(statusTab)}`,
       { method: 'GET' }
-    );
-    return res.loans ?? [];
+    )
+      .then((res) => {
+        const rows = Array.isArray(res.loans) ? res.loans : [];
+        approvalLoansTabCache.set(statusTab, { data: rows, fetchedAt: Date.now() });
+        return tagRowsWithOrigin(rows, 'D1_LIVE');
+      })
+      .finally(() => {
+        if (approvalLoansInFlight.get(statusTab) === reqPromise) {
+          approvalLoansInFlight.delete(statusTab);
+        }
+      });
+
+    approvalLoansInFlight.set(statusTab, reqPromise);
+    return reqPromise;
   },
+
+  async getApprovalCounts(options?: { forceRefresh?: boolean }): Promise<ApprovalLoanCounts> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    if (!forceRefresh) {
+      if (approvalCountsCache && Date.now() - approvalCountsCache.fetchedAt < APPROVAL_CACHE_TTL_MS) {
+        return { ...approvalCountsCache.data };
+      }
+      if (approvalCountsInFlight) {
+        return approvalCountsInFlight;
+      }
+    }
+
+    const reqPromise = apiFetch<Partial<ApprovalLoanCounts>>(
+      '/api/loans?mode=approval_counts',
+      { method: 'GET' }
+    )
+      .then((res) => {
+        const counts: ApprovalLoanCounts = {
+          pending: Math.max(0, Math.trunc(Number(res?.pending) || 0)),
+          approved: Math.max(0, Math.trunc(Number(res?.approved) || 0)),
+          rejected: Math.max(0, Math.trunc(Number(res?.rejected) || 0)),
+          paid: Math.max(0, Math.trunc(Number(res?.paid) || 0)),
+          total: Math.max(0, Math.trunc(Number(res?.total) || 0)),
+        };
+        approvalCountsCache = { data: counts, fetchedAt: Date.now() };
+        return { ...counts };
+      })
+      .finally(() => {
+        if (approvalCountsInFlight === reqPromise) {
+          approvalCountsInFlight = null;
+        }
+      });
+
+    approvalCountsInFlight = reqPromise;
+    return reqPromise;
+  },
+
+  clearApprovalLoansCache,
 
   async getPendingLoans() {
     return this.getLoanApplications('PENDING');
@@ -2233,6 +2335,7 @@ export const loanService = {
       body: JSON.stringify(params),
     });
     await invalidateMasterCache('active_loans');
+    clearApprovalLoansCache();
     return res.loan;
   },
 
@@ -2243,7 +2346,14 @@ export const loanService = {
   },
 
   async approveLoan(loanId: string, disbursedDate?: string): Promise<Loan> {
-    const res = await apiFetch<{ success?: boolean; loan: Loan }>(
+    const res = await apiFetch<{
+      success?: boolean;
+      loan: Loan;
+      updated_loan?: Record<string, any> | null;
+      settled_loan_id?: string | null;
+      settled_loan_ids?: string[];
+      sync_version?: number;
+    }>(
       `/api/loans/${encodeURIComponent(loanId)}/approve`,
       {
         method: 'POST',
@@ -2254,7 +2364,33 @@ export const loanService = {
         ),
       }
     );
-    await invalidateMasterCache('active_loans');
+
+    clearApprovalLoansCache();
+
+    const patchRow = res.updated_loan ?? res.loan;
+    if (patchRow && typeof patchRow === 'object' && patchRow.id) {
+      const settledIds = new Set<string>(
+        [
+          ...(Array.isArray(res.settled_loan_ids) ? res.settled_loan_ids : []),
+          ...(res.settled_loan_id ? [res.settled_loan_id] : []),
+        ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      );
+      const normalized = markDataOrigin(normalizeEngine1LoanRow(patchRow), 'D1_LIVE');
+      await patchCachedMasterData<Loan[]>(
+        'active_loans',
+        (current) => {
+          const list = Array.isArray(current) ? current : [];
+          const filtered = list.filter(
+            (item) => item.id !== normalized.id && !settledIds.has(item.id)
+          );
+          return [normalized, ...filtered];
+        },
+        res.sync_version
+      );
+    } else {
+      await invalidateMasterCache('active_loans');
+    }
+
     return res.loan;
   },
 
@@ -2270,7 +2406,7 @@ export const loanService = {
         body: JSON.stringify(reason ? { reason } : {}),
       }
     );
-    await invalidateMasterCache('active_loans');
+    clearApprovalLoansCache();
     return true;
   },
 
