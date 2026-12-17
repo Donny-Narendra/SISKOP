@@ -1497,5 +1497,42 @@ describe('loanService', () => {
       expect(getDataOrigin(afterLogout[0])).toBe('D1_LIVE');
       expect(apiFetch).toHaveBeenCalledTimes(3);
     });
+
+    it('applyLoan skips redundant getMemberTHP when prevalidatedRemainingThp is passed and does not invalidate active_loans for pending status', async () => {
+      const invalidateSpy = vi.spyOn(masterSyncCache, 'invalidateMasterCache');
+      const thpSpy = vi.spyOn(loanService, 'getMemberTHP');
+
+      vi.mocked(apiFetch).mockResolvedValueOnce({
+        success: true,
+        loan: {
+          id: 'loan-pending-new',
+          member_id: 'm-1',
+          loan_type_id: 'lt-reg',
+          status: 'pending',
+          amount: 6_000_000,
+          tenor: 6,
+        },
+      });
+
+      const created = await loanService.applyLoan(
+        'm-1',
+        'Renovasi',
+        6_000_000,
+        6,
+        'lt-reg',
+        1_000_000,
+        { prevalidatedRemainingThp: 5_000_000 },
+        undefined,
+        '2026-12-10',
+        'REGULER'
+      );
+
+      expect(created.id).toBe('loan-pending-new');
+      expect(thpSpy).not.toHaveBeenCalled();
+      expect(invalidateSpy).not.toHaveBeenCalledWith('active_loans');
+
+      thpSpy.mockRestore();
+      invalidateSpy.mockRestore();
+    });
   });
 });

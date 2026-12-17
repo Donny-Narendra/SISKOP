@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import AdminLayout from '../../components/layout/AdminLayout';
-import { DataOriginScope } from '../../components/common/DataOriginScope';
+import { DataOriginScope, DataOriginValue } from '../../components/common/DataOriginScope';
 import {
   loanService,
   getRealtimeMemberLoans,
@@ -331,19 +331,20 @@ export function SimulationPanel({
 
   return (
     <div className="bg-gray-50 rounded-xl border border-gray-200 p-6 sticky top-6">
-      <h3 className="text-lg font-semibold text-gray-900 mb-4 flex items-center gap-2">
+      <h3 data-origin-static="true" className="text-lg font-semibold text-gray-900 mb-4 flex items-center gap-2">
         <Calculator className="w-5 h-5 text-blue-600" />
         Simulasi & Kelayakan
       </h3>
 
       {!thpData ? (
-        <p className="text-sm text-gray-500 text-center py-8">
+        <p data-origin-static="true" className="text-sm text-gray-500 text-center py-8">
           Pilih anggota terlebih dahulu untuk melihat kelayakan THP.
         </p>
       ) : (
         <div className="space-y-4 text-sm">
           {selectedMember && (
-            <div
+            <DataOriginScope
+              source={selectedMember}
               data-testid="simulation-member-identity"
               className="p-3 rounded-lg bg-white border border-slate-200 space-y-1.5 text-xs"
             >
@@ -370,24 +371,26 @@ export function SimulationPanel({
                   <span className="text-slate-500">Satker: -</span>
                 )}
               </div>
-            </div>
+            </DataOriginScope>
           )}
           <div className="flex justify-between pb-2 border-b border-gray-200">
-            <span className="text-gray-600">Gaji Pokok (Master THP)</span>
-            <span className="font-semibold">{formatCurrency(thpData.master_thp)}</span>
+            <span data-origin-static="true" className="text-gray-600">Gaji Pokok (Master THP)</span>
+            <DataOriginValue origin="D1_LIVE" className="font-semibold">
+              {formatCurrency(thpData.master_thp)}
+            </DataOriginValue>
           </div>
           <div className="py-2.5 border-b border-gray-200 space-y-1.5">
             <div className="flex items-center justify-between text-sm">
-              <span className="text-rose-600 font-medium">
+              <span data-origin-static="true" className="text-rose-600 font-medium">
                 {replacedMonthlyInstallment > 0 ? 'Cicilan Berjalan (Jenis Lain)' : 'Cicilan Berjalan'}
               </span>
-              <span className="text-rose-600 font-semibold tabular-nums">
+              <DataOriginValue origin="D1_LIVE" className="text-rose-600 font-semibold tabular-nums">
                 - {formatCurrency(effectiveExistingInstallments)}
-              </span>
+              </DataOriginValue>
             </div>
 
             {activeLoanBreakdown.length > 0 && (
-              <div className="pl-2.5 border-l-2 border-rose-200 space-y-1 pt-0.5">
+              <DataOriginScope origin="D1_LIVE" className="pl-2.5 border-l-2 border-rose-200 space-y-1 pt-0.5">
                 {activeLoanBreakdown.map((item) => {
                   const isReplaced = sameTypeLoanIds.has(item.id);
                   return (
@@ -403,7 +406,7 @@ export function SimulationPanel({
                           ({item.loanNumber} • {item.tenor} Bln)
                         </span>
                         {isReplaced && (
-                          <span className="ml-1 no-underline inline-block font-semibold text-indigo-700">
+                          <span data-origin-static="true" className="ml-1 no-underline inline-block font-semibold text-indigo-700">
                             [Dilunasi Top-Up]
                           </span>
                         )}
@@ -414,78 +417,95 @@ export function SimulationPanel({
                     </div>
                   );
                 })}
-              </div>
+              </DataOriginScope>
             )}
           </div>
           <div className="flex items-center justify-between text-sm py-2 border-b border-slate-100">
-            <span className="text-rose-600 font-medium">Angsuran Lain-lain</span>
-            <span className="font-semibold text-rose-600 tabular-nums">
+            <span data-origin-static="true" className="text-rose-600 font-medium">Angsuran Lain-lain</span>
+            <DataOriginValue origin="D1_LIVE" className="font-semibold text-rose-600 tabular-nums">
               - Rp {externalInstallments.toLocaleString('id-ID')}
-            </span>
+            </DataOriginValue>
           </div>
           <div className="flex justify-between pb-2 border-b border-gray-200">
-            <span className="text-gray-600">Iuran Simpanan Rutin</span>
-            <span className="font-medium text-rose-600">- {formatCurrency(thpData.savings_deduction || 0)}</span>
+            <span data-origin-static="true" className="text-gray-600">Iuran Simpanan Rutin</span>
+            <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-medium text-rose-600">
+              - {formatCurrency(thpData.savings_deduction || 0)}
+            </DataOriginValue>
           </div>
           <div className="flex justify-between pb-2 border-b border-gray-200">
-            <span className="font-medium text-gray-700">Sisa THP Saat Ini</span>
-            <span className="font-bold text-gray-900">{formatCurrency(currentRemainingThp)}</span>
+            <span data-origin-static="true" className="font-medium text-gray-700">Sisa THP Saat Ini</span>
+            <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold text-gray-900">
+              {formatCurrency(currentRemainingThp)}
+            </DataOriginValue>
           </div>
 
           <div className="pt-4">
             {isGoodsMarkup && Number(costPrice || 0) > 0 && (
               <div className="mb-3 p-3 rounded-lg bg-teal-50/80 border border-teal-200 text-xs space-y-1">
-                <div className="font-bold text-teal-900">
+                <div data-origin-static="true" className="font-bold text-teal-900">
                   Skema Pembiayaan Barang (Markup Margin)
                 </div>
                 {itemDescription && (
                   <div className="text-teal-800 truncate">
-                    Barang: <strong>{itemDescription}</strong>
+                    <span data-origin-static="true">Barang:</span> <strong>{itemDescription}</strong>
                   </div>
                 )}
                 <div className="flex justify-between text-teal-700">
-                  <span>Harga Modal Supplier:</span>
-                  <span className="font-semibold">{formatCurrency(Number(costPrice || 0))}</span>
+                  <span data-origin-static="true">Harga Modal Supplier:</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
+                    {formatCurrency(Number(costPrice || 0))}
+                  </DataOriginValue>
                 </div>
                 <div className="flex justify-between text-teal-700">
-                  <span>Margin Keuntungan:</span>
-                  <span className="font-semibold">{formatCurrency(Number(markupAmount || 0))}</span>
+                  <span data-origin-static="true">Margin Keuntungan:</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
+                    {formatCurrency(Number(markupAmount || 0))}
+                  </DataOriginValue>
                 </div>
                 <div className="flex justify-between text-teal-900 font-bold pt-1 border-t border-teal-200">
-                  <span>Harga Jual Akad:</span>
-                  <span>{formatCurrency(Number(costPrice || 0) + Number(markupAmount || 0))}</span>
+                  <span data-origin-static="true">Harga Jual Akad:</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    {formatCurrency(Number(costPrice || 0) + Number(markupAmount || 0))}
+                  </DataOriginValue>
                 </div>
               </div>
             )}
             <div className="flex justify-between pb-2 border-b border-gray-200 text-orange-600 font-medium">
-              <span>Estimasi Cicilan Baru</span>
-              <span>- {formatCurrency(newInstallment)}</span>
+              <span data-origin-static="true">Estimasi Cicilan Baru</span>
+              <DataOriginValue origin="VIRTUAL_COMPUTED">
+                - {formatCurrency(newInstallment)}
+              </DataOriginValue>
             </div>
           </div>
 
           <div className="flex justify-between py-2 text-base">
-            <span className="font-bold text-gray-900">Sisa THP Akhir</span>
-            <span className={`font-bold font-mono ${eligibility.isEligible ? 'text-green-600' : 'text-red-600'}`}>
+            <span data-origin-static="true" className="font-bold text-gray-900">Sisa THP Akhir</span>
+            <DataOriginValue
+              origin="VIRTUAL_COMPUTED"
+              className={`font-bold font-mono ${eligibility.isEligible ? 'text-green-600' : 'text-red-600'}`}
+            >
               {formatCurrency(eligibility.finalRemainingThp)}
-            </span>
+            </DataOriginValue>
           </div>
 
           {sameTypeSettlementTotal > 0 && (
             <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 space-y-2 text-xs">
-              <div className="font-bold text-indigo-900">
+              <div data-origin-static="true" className="font-bold text-indigo-900">
                 Mode Perpanjangan / Top-Up ({selectedLoanTypeName || sameTypeActiveLoans[0]?.typeName || 'Sejenis'})
               </div>
-              <p className="text-indigo-700 leading-relaxed">
+              <p data-origin-static="true" className="text-indigo-700 leading-relaxed">
                 <strong>Pemotongan Pelunasan Pinjaman Lama Sejenis</strong> — pinjaman berjalan sejenis milik anggota akan otomatis dilunasi sampai angsuran terakhir dari pencairan pinjaman baru ini:
               </p>
               <div className="space-y-1 pt-1 border-t border-indigo-200/70">
                 <div className="flex justify-between text-slate-700">
-                  <span>Nilai Pencairan Pinjaman Baru:</span>
-                  <span className="font-semibold">Rp {grossDisbursementBase.toLocaleString('id-ID')}</span>
+                  <span data-origin-static="true">Nilai Pencairan Pinjaman Baru:</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
+                    Rp {grossDisbursementBase.toLocaleString('id-ID')}
+                  </DataOriginValue>
                 </div>
                 {sameTypeActiveLoans.map((oldLoan) => (
                   <div key={oldLoan.id} className="flex justify-between text-rose-700">
-                    <span>
+                    <span data-origin-static="true">
                       Potongan Pelunasan {oldLoan.loanNumber}:
                       {Number(oldLoan.unpaidCount || 0) > 0 && (
                         <span className="ml-1 text-[11px] font-medium opacity-85">
@@ -493,14 +513,16 @@ export function SimulationPanel({
                         </span>
                       )}
                     </span>
-                    <span className="font-semibold">
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold">
                       - Rp {Number(oldLoan.remainingPrincipal).toLocaleString('id-ID')}
-                    </span>
+                    </DataOriginValue>
                   </div>
                 ))}
                 <div className="flex justify-between text-emerald-800 font-bold pt-1 border-t border-indigo-200">
-                  <span>Sisa Uang Diterima Peminjam:</span>
-                  <span>Rp {netDisbursedToMember.toLocaleString('id-ID')}</span>
+                  <span data-origin-static="true">Sisa Uang Diterima Peminjam:</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED">
+                    Rp {netDisbursedToMember.toLocaleString('id-ID')}
+                  </DataOriginValue>
                 </div>
               </div>
               {!isTopUpValid && grossDisbursementBase > 0 && (
@@ -516,24 +538,30 @@ export function SimulationPanel({
           {loanDate && firstInstallmentMonth && (
             <div className="p-3 rounded-xl bg-slate-100/80 border border-slate-200 space-y-1.5 text-xs">
               <div className="flex justify-between text-slate-600">
-                <span>Tgl Pengajuan / Pencairan</span>
+                <span data-origin-static="true">Tgl Pengajuan / Pencairan</span>
                 <span className="font-semibold text-slate-900">{formatDisplayLoanDate(loanDate)}</span>
               </div>
               {scheduleRange ? (
                 <>
                   <div className="flex justify-between text-slate-600">
-                    <span>Mulai Angsuran Ke-1</span>
-                    <span className="font-semibold text-blue-700">{scheduleRange.firstMonthLabel}</span>
+                    <span data-origin-static="true">Mulai Angsuran Ke-1</span>
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-blue-700">
+                      {scheduleRange.firstMonthLabel}
+                    </DataOriginValue>
                   </div>
                   <div className="flex justify-between text-slate-600">
-                    <span>Angsuran Terakhir (Ke-{Number(tenor)})</span>
-                    <span className="font-semibold text-slate-800">{scheduleRange.lastMonthLabel}</span>
+                    <span data-origin-static="true">Angsuran Terakhir (Ke-{Number(tenor)})</span>
+                    <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-slate-800">
+                      {scheduleRange.lastMonthLabel}
+                    </DataOriginValue>
                   </div>
                 </>
               ) : (
                 <div className="flex justify-between text-slate-600">
-                  <span>Mulai Angsuran Ke-1</span>
-                  <span className="font-semibold text-blue-700">{firstInstallmentMonth}</span>
+                  <span data-origin-static="true">Mulai Angsuran Ke-1</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-blue-700">
+                    {firstInstallmentMonth}
+                  </DataOriginValue>
                 </div>
               )}
               {isBackdated && (
@@ -1724,10 +1752,9 @@ export default function PengajuanPinjaman({
 
   return (
     <AdminLayout>
-      <DataOriginScope origin="D1_LIVE">
       <div className="mb-6">
-        <h1 className="text-2xl font-bold text-gray-900">Pengajuan Pinjaman Baru</h1>
-        <p className="text-gray-500">Ajukan pinjaman dengan validasi sisa THP otomatis.</p>
+        <h1 data-origin-static="true" className="text-2xl font-bold text-gray-900">Pengajuan Pinjaman Baru</h1>
+        <p data-origin-static="true" className="text-gray-500">Ajukan pinjaman dengan validasi sisa THP otomatis.</p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1756,11 +1783,12 @@ export default function PengajuanPinjaman({
             <form onSubmit={handleSubmit} className="space-y-6">
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <label className="block text-sm font-semibold text-slate-700">
+                  <label data-origin-static="true" className="block text-sm font-semibold text-slate-700">
                     Anggota Pemohon <span className="text-rose-500">*</span>
                   </label>
                   <button
                     type="button"
+                    data-origin-static="true"
                     onClick={() => void loadAnggota({ forceRefresh: true })}
                     disabled={isRefreshingMembers}
                     title="Segarkan daftar anggota"
@@ -1773,14 +1801,17 @@ export default function PengajuanPinjaman({
                     <span>Segarkan</span>
                   </button>
                 </div>
-                <MemberSelectAutosuggest
-                  members={anggotaList}
-                  selectedMemberId={selectedAnggota}
-                  onSelectMember={(member) => handleSelectMember(member ? member.id : '')}
-                  placeholder="Cari No. Referensi, NRP, Nama, atau Satker Anggota..."
-                />
+                <DataOriginScope source={anggotaList}>
+                  <MemberSelectAutosuggest
+                    members={anggotaList}
+                    selectedMemberId={selectedAnggota}
+                    onSelectMember={(member) => handleSelectMember(member ? member.id : '')}
+                    placeholder="Cari No. Referensi, NRP, Nama, atau Satker Anggota..."
+                  />
+                </DataOriginScope>
                 {selectedMemberObj && (
-                  <div
+                  <DataOriginScope
+                    source={selectedMemberObj}
                     data-testid="selected-member-summary"
                     className="mt-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs"
                   >
@@ -1809,16 +1840,17 @@ export default function PengajuanPinjaman({
                         <span className="text-slate-500">Satker: -</span>
                       )}
                     </div>
-                  </div>
+                  </DataOriginScope>
                 )}
 
                 {selectedAnggota && activeLoanBreakdown.length > 0 && (
-                  <div
+                  <DataOriginScope
+                    origin="D1_LIVE"
                     data-testid="parallel-active-loans-panel"
                     className="mt-3 p-4 rounded-xl bg-sky-50/80 border border-sky-200 text-xs space-y-2.5"
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="font-bold text-sky-900">
+                      <div data-origin-static="true" className="font-bold text-sky-900">
                         Pinjaman Aktif Paralel Anggota ({activeLoanBreakdown.length} Akad Aktif)
                       </div>
                       {selectedLoanType && !isBayarSendiriMode && (
@@ -1869,10 +1901,10 @@ export default function PengajuanPinjaman({
                             </div>
                             <div className="flex items-center gap-3 text-[11px] shrink-0">
                               <span>
-                                Sisa Pokok:{' '}
-                                <strong className="text-slate-900 tabular-nums">
+                                <span data-origin-static="true">Sisa Pokok:</span>{' '}
+                                <DataOriginValue origin="D1_LIVE" as="strong" className="text-slate-900 tabular-nums">
                                   {formatCurrency(item.remainingPrincipal)}
-                                </strong>
+                                </DataOriginValue>
                               </span>
                               {Number(item.unpaidCount || 0) > 0 && (
                                 <span className="text-slate-500">
@@ -1884,13 +1916,13 @@ export default function PengajuanPinjaman({
                         );
                       })}
                     </div>
-                  </div>
+                  </DataOriginScope>
                 )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                  <label data-origin-static="true" className="block text-sm font-medium text-gray-700 mb-1">
                     Jenis Pinjaman <span className="text-red-500">*</span>
                   </label>
                   <select 
@@ -1958,6 +1990,7 @@ export default function PengajuanPinjaman({
                 <div>
                   <label
                     htmlFor="loan-effective-date"
+                    data-origin-static="true"
                     className="block text-sm font-medium text-gray-700 mb-1"
                   >
                     {isBayarSendiriMode
@@ -2044,7 +2077,8 @@ export default function PengajuanPinjaman({
                   </div>
 
                   {selectedAnggota && (
-                    <div
+                    <DataOriginScope
+                      origin="D1_LIVE"
                       data-testid="bayar-sendiri-accumulation-box"
                       className={`p-3.5 rounded-xl border text-xs space-y-2 ${
                         activeCycleDueStatus?.tone === 'overdue'
@@ -2055,7 +2089,7 @@ export default function PengajuanPinjaman({
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-bold">
+                        <span data-origin-static="true" className="font-bold">
                           {activeBayarSendiriCycle
                             ? 'Siklus Aktif Berjalan (Mode Akumulasi)'
                             : 'Belum Ada Siklus Aktif (Buka Siklus Baru)'}
@@ -2077,25 +2111,25 @@ export default function PengajuanPinjaman({
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                         <div className="bg-white/80 border border-black/5 rounded-lg p-2">
-                          <div className="text-[11px] text-slate-500">Sisa Lama</div>
-                          <div className="font-mono font-bold text-slate-900">
+                          <div data-origin-static="true" className="text-[11px] text-slate-500">Sisa Lama</div>
+                          <DataOriginValue origin="D1_LIVE" as="div" className="font-mono font-bold text-slate-900">
                             {formatCurrency(activeBayarSendiriRemaining)}
-                          </div>
+                          </DataOriginValue>
                         </div>
                         <div className="bg-white/80 border border-black/5 rounded-lg p-2">
-                          <div className="text-[11px] text-slate-500">Pencairan Baru</div>
-                          <div className="font-mono font-bold text-teal-700">
+                          <div data-origin-static="true" className="text-[11px] text-slate-500">Pencairan Baru</div>
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="font-mono font-bold text-teal-700">
                             + {formatCurrency(numericBayarSendiriAmount)}
-                          </div>
+                          </DataOriginValue>
                         </div>
                         <div className="bg-white/80 border border-black/5 rounded-lg p-2">
-                          <div className="text-[11px] text-slate-500">Total Baru</div>
-                          <div className="font-mono font-extrabold text-slate-900">
+                          <div data-origin-static="true" className="text-[11px] text-slate-500">Total Baru</div>
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" as="div" className="font-mono font-extrabold text-slate-900">
                             {formatCurrency(simulatedBayarSendiriTotal)}
-                          </div>
+                          </DataOriginValue>
                         </div>
                       </div>
-                    </div>
+                    </DataOriginScope>
                   )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -2406,43 +2440,52 @@ export default function PengajuanPinjaman({
                   {/* Kotak Ringkasan Otomatis Akad Pembiayaan Barang */}
                   <div className="bg-white rounded-xl border border-teal-200 p-4 space-y-2 text-sm">
                     <div className="flex justify-between text-slate-600">
-                      <span>Harga Beli / Modal Supplier</span>
-                      <span className="font-semibold tabular-nums">{formatCurrency(numericCostPrice)}</span>
+                      <span data-origin-static="true">Harga Beli / Modal Supplier</span>
+                      <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold tabular-nums">
+                        {formatCurrency(numericCostPrice)}
+                      </DataOriginValue>
                     </div>
                     <div className="flex justify-between text-slate-600">
-                      <span>
+                      <span data-origin-static="true">
                         Margin Markup Koperasi ({computedMarkupPercent.toFixed(1)}%)
                       </span>
-                      <span className="font-semibold text-teal-700 tabular-nums">+ {formatCurrency(computedMarkupAmount)}</span>
+                      <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold text-teal-700 tabular-nums">
+                        + {formatCurrency(computedMarkupAmount)}
+                      </DataOriginValue>
                     </div>
                     <div className="flex justify-between pt-2 border-t border-slate-200 text-slate-900 font-bold">
-                      <span>Harga Jual Kredit (Total Akad)</span>
-                      <span className="text-teal-800 tabular-nums">{formatCurrency(totalCreditPrice)}</span>
+                      <span data-origin-static="true">Harga Jual Kredit (Total Akad)</span>
+                      <DataOriginValue origin="VIRTUAL_COMPUTED" className="text-teal-800 tabular-nums">
+                        {formatCurrency(totalCreditPrice)}
+                      </DataOriginValue>
                     </div>
                     <div className="flex justify-between text-xs text-slate-600 pt-1">
-                      <span>Angsuran Tetap per Bulan {effectiveTenor > 0 ? `(${effectiveTenor} Bln)` : ''}</span>
-                      <span className="font-bold text-slate-900 tabular-nums">
+                      <span data-origin-static="true">Angsuran Tetap per Bulan {effectiveTenor > 0 ? `(${effectiveTenor} Bln)` : ''}</span>
+                      <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-bold text-slate-900 tabular-nums">
                         {effectiveTenor > 0 ? `${formatCurrency(calculateCicilan())}/bln` : '-'}
-                      </span>
+                      </DataOriginValue>
                     </div>
                     {monthlySplitPreview && (
                       <div className="text-[11px] text-slate-500 flex justify-end">
-                        Rincian bln ke-1: Pokok {formatCurrency(monthlySplitPreview.principal_portion)} + Margin {formatCurrency(monthlySplitPreview.margin_portion)}
+                        <span data-origin-static="true">Rincian bln ke-1:</span>{' '}
+                        <DataOriginValue origin="VIRTUAL_COMPUTED">
+                          Pokok {formatCurrency(monthlySplitPreview.principal_portion)} + Margin {formatCurrency(monthlySplitPreview.margin_portion)}
+                        </DataOriginValue>
                       </div>
                     )}
                     {sameTypeSettlementTotal > 0 && (
                       <div className="pt-2 border-t border-indigo-100 space-y-1.5">
                         <div className="flex justify-between text-rose-700">
-                          <span>Potongan Pelunasan Pinjaman Lama</span>
-                          <span className="font-semibold tabular-nums">
+                          <span data-origin-static="true">Potongan Pelunasan Pinjaman Lama</span>
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-semibold tabular-nums">
                             - {formatCurrency(sameTypeSettlementTotal)}
-                          </span>
+                          </DataOriginValue>
                         </div>
                         <div className="flex justify-between text-emerald-800 font-bold">
-                          <span>Sisa Bersih Pencairan / Diterima</span>
-                          <span className="tabular-nums">
+                          <span data-origin-static="true">Sisa Bersih Pencairan / Diterima</span>
+                          <DataOriginValue origin="VIRTUAL_COMPUTED" className="tabular-nums">
                             {formatCurrency(Math.max(0, numericCostPrice - sameTypeSettlementTotal))}
-                          </span>
+                          </DataOriginValue>
                         </div>
                       </div>
                     )}
@@ -2463,7 +2506,7 @@ export default function PengajuanPinjaman({
                 </div>
               ) : (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Keperluan Pinjaman (Tujuan Pembelian)</label>
+                  <label data-origin-static="true" className="block text-sm font-medium text-gray-700 mb-1">Keperluan Pinjaman (Tujuan Pembelian)</label>
                   <input 
                     type="text"
                     required
@@ -2480,7 +2523,7 @@ export default function PengajuanPinjaman({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     {!isGoodsMarkup && (
                       <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">Plafon Pinjaman (Rp)</label>
+                        <label data-origin-static="true" className="block text-sm font-medium text-gray-700 mb-1">Plafon Pinjaman (Rp)</label>
                         <input 
                           type="number"
                           min="1"
@@ -2492,7 +2535,7 @@ export default function PengajuanPinjaman({
                       </div>
                     )}
                     <div className="space-y-2">
-                      <label className="block text-sm font-semibold text-slate-700">
+                      <label data-origin-static="true" className="block text-sm font-semibold text-slate-700">
                         Tenor (Bulan) <span className="text-rose-500">*</span>
                       </label>
                       <select
@@ -2623,27 +2666,27 @@ export default function PengajuanPinjaman({
             >
               <div className="flex items-center gap-2 text-teal-900 border-b border-teal-100 pb-3">
                 <Calculator className="w-5 h-5 text-teal-600" />
-                <h2 className="font-bold text-base">Simulasi Piutang Bergulir</h2>
+                <h2 data-origin-static="true" className="font-bold text-base">Simulasi Piutang Bergulir</h2>
               </div>
 
               <div className="space-y-2.5 text-sm">
                 <div className="flex justify-between text-slate-600">
-                  <span>Sisa Lama</span>
-                  <span className="font-mono font-bold text-slate-900">
+                  <span data-origin-static="true">Sisa Lama</span>
+                  <DataOriginValue origin="D1_LIVE" className="font-mono font-bold text-slate-900">
                     {formatCurrency(activeBayarSendiriRemaining)}
-                  </span>
+                  </DataOriginValue>
                 </div>
                 <div className="flex justify-between text-slate-600">
-                  <span>Pencairan Baru</span>
-                  <span className="font-mono font-bold text-teal-700">
+                  <span data-origin-static="true">Pencairan Baru</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-mono font-bold text-teal-700">
                     + {formatCurrency(numericBayarSendiriAmount)}
-                  </span>
+                  </DataOriginValue>
                 </div>
                 <div className="flex justify-between pt-2.5 border-t border-slate-200 text-slate-900 font-bold">
-                  <span>Total Baru</span>
-                  <span className="font-mono text-base text-teal-800">
+                  <span data-origin-static="true">Total Baru</span>
+                  <DataOriginValue origin="VIRTUAL_COMPUTED" className="font-mono text-base text-teal-800">
                     {formatCurrency(simulatedBayarSendiriTotal)}
-                  </span>
+                  </DataOriginValue>
                 </div>
               </div>
 
@@ -2701,7 +2744,8 @@ export default function PengajuanPinjaman({
       </div>
 
       {isBayarSendiriMode && selectedAnggota && (
-        <div
+        <DataOriginScope
+          origin="D1_LIVE"
           data-testid="bayar-sendiri-manage-panel"
           className="mt-6 bg-white rounded-xl shadow-sm border border-teal-200 p-6 space-y-6"
         >
@@ -2711,10 +2755,10 @@ export default function PengajuanPinjaman({
                 <Banknote className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-lg font-bold text-slate-900">
+                <h2 data-origin-static="true" className="text-lg font-bold text-slate-900">
                   Kelola &amp; Angsuran ke-n Piutang Bayar Sendiri
                 </h2>
-                <p className="text-xs text-slate-500">
+                <p data-origin-static="true" className="text-xs text-slate-500">
                   Riwayat pencairan, batas waktu pelunasan, pembayaran nominal bebas, dan pembatalan angsuran Mesin 3.
                 </p>
               </div>
@@ -3046,9 +3090,8 @@ export default function PengajuanPinjaman({
               })}
             </div>
           )}
-        </div>
+        </DataOriginScope>
       )}
-          </DataOriginScope>
     </AdminLayout>
   );
 }

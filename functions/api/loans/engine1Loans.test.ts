@@ -541,6 +541,17 @@ function createStatefulEngine1Db(seed?: {
     if (norm.includes("SELECT version FROM sync_versions WHERE table_name = 'active_loans'")) {
       return { version: syncVersions.get('active_loans') ?? 0 };
     }
+    if (norm.startsWith("SELECT id, loan_number FROM loans WHERE member_id = ? AND status = 'pending' AND loan_type_code = ?")) {
+      const targetMemberId = String(bindings[0] ?? '');
+      const targetCode = String(bindings[1] ?? '').trim().toUpperCase();
+      const found = loans.find(
+        (l) =>
+          l.member_id === targetMemberId &&
+          String(l.status || '').toLowerCase() === 'pending' &&
+          String(l.loan_type_code || '').trim().toUpperCase() === targetCode
+      );
+      return found ? { id: found.id, loan_number: found.loan_number } : null;
+    }
     if (norm.includes('FROM fiscal_monthly_summaries')) {
       return null;
     }
@@ -592,6 +603,33 @@ function createStatefulEngine1Db(seed?: {
     }
     if (norm.startsWith('SELECT id, code, name, financing_scheme FROM loan_types')) {
       return { results: [...loanTypes], success: true };
+    }
+    if (norm.startsWith('SELECT loan_number FROM loans WHERE loan_number >= ? AND loan_number < ?')) {
+      const lower = String(bindings[0] ?? '');
+      const upper = String(bindings[1] ?? '');
+      const matched = loans
+        .filter((l) => {
+          const num = String(l.loan_number ?? '');
+          return num >= lower && num < upper;
+        })
+        .sort((a, b) => String(b.loan_number ?? '').localeCompare(String(a.loan_number ?? '')))
+        .slice(0, 1)
+        .map((l) => ({ loan_number: l.loan_number }));
+      return { results: matched, success: true };
+    }
+    if (norm.startsWith("SELECT id, loan_number FROM loans WHERE member_id = ? AND status = 'pending' AND loan_type_code = ?")) {
+      const targetMemberId = String(bindings[0] ?? '');
+      const targetCode = String(bindings[1] ?? '').trim().toUpperCase();
+      const matched = loans
+        .filter(
+          (l) =>
+            l.member_id === targetMemberId &&
+            String(l.status || '').toLowerCase() === 'pending' &&
+            String(l.loan_type_code || '').trim().toUpperCase() === targetCode
+        )
+        .slice(0, 1)
+        .map((l) => ({ id: l.id, loan_number: l.loan_number }));
+      return { results: matched, success: true };
     }
     if (norm.startsWith('SELECT loan_number FROM loans WHERE loan_number LIKE ?')) {
       const prefix = String(bindings[0] ?? '').replace(/%$/, '');
@@ -2648,5 +2686,102 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     );
     db.prepare = origPrepare;
     expect(rejectRaceRes.status).toBe(409);
+  });
+
+  it('uses SARGable range for generateNextLoanNumber, pushes down member_id on pending GET /api/loans, and blocks duplicate pending loans with 409', async () => {
+    const db = createStatefulEngine1Db({
+      members: [
+        makeMember('m-dup', '555555', 'Serda Guard', { master_thp: 9_000_000 }),
+      ],
+      loanTypes: [
+        {
+          id: 'lt-reg',
+          code: 'REGULER',
+          name: 'Pinjaman Reguler',
+          max_duration_months: 24,
+          financing_scheme: 'CASH_ZERO_INTEREST',
+          default_markup_percent: 0,
+          is_active: 1,
+        },
+        {
+          id: 'lt-khs',
+          code: 'KHUSUS',
+          name: 'Pinjaman Khusus',
+          max_duration_months: 12,
+          financing_scheme: 'CASH_ZERO_INTEREST',
+          default_markup_percent: 0,
+          is_active: 1,
+        },
+      ],
+      loans: [
+        makeLoanRow({
+          id: 'loan-seed-01',
+          loan_number: 'LN2612-0005',
+          member_id: 'm-other',
+          loan_type_id: 'lt-reg',
+          loan_type_code: 'REGULER',
+          status: 'active',
+        }),
+      ],
+    });
+
+    // 1. First pending submission succeeds and uses SARGable >= ? AND < ? (not LIKE)
+    const firstRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-dup',
+        loan_type_code: 'REGULER',
+        principal_amount: 6_000_000,
+        tenor: 6,
+        transaction_date: '2026-12-10',
+      })
+    );
+    expect(firstRes.status).toBe(201);
+    const firstJson = (await firstRes.json()) as { loan: { loan_number: string; status: string } };
+    expect(firstJson.loan.loan_number).toBe('LN2612-0006');
+    expect(firstJson.loan.status).toBe('pending');
+
+    const genQueries = db.executedSql.filter((q) => q.sql.includes('SELECT loan_number FROM loans'));
+    expect(genQueries.length).toBeGreaterThan(0);
+    expect(genQueries.every((q) => q.sql.includes('loan_number >= ? AND loan_number < ?'))).toBe(true);
+    expect(genQueries.some((q) => q.sql.includes('LIKE'))).toBe(false);
+
+    // 2. Duplicate pending submission for same (member_id, loan_type_code) -> 409 Conflict
+    const dupRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-dup',
+        loan_type_code: 'REGULER',
+        principal_amount: 4_000_000,
+        tenor: 4,
+        transaction_date: '2026-12-11',
+      })
+    );
+    expect(dupRes.status).toBe(409);
+    const dupJson = (await dupRes.json()) as { error: string };
+    expect(dupJson.error).toContain('LN2612-0006');
+
+    // 3. Different loan_type_code is still allowed
+    const diffTypeRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-dup',
+        loan_type_code: 'KHUSUS',
+        principal_amount: 3_000_000,
+        tenor: 3,
+        transaction_date: '2026-12-11',
+      })
+    );
+    expect(diffTypeRes.status).toBe(201);
+
+    // 4. GET /api/loans?member_id=m-dup with pending rows pushes down l.member_id = ? and avoids LOWER(l.status)
+    const beforeGetCount = db.executedSql.length;
+    const listRes = await loansListGet(
+      makeContext('https://example.com/api/loans?member_id=m-dup&realtime=1', 'GET', db)
+    );
+    expect(listRes.status).toBe(200);
+    const getQueries = db.executedSql.slice(beforeGetCount);
+    const pendingLookupQuery = getQueries.find((q) => q.sql.includes('SELECT refinanced_loan_id'));
+    expect(pendingLookupQuery).toBeDefined();
+    expect(pendingLookupQuery!.sql).toContain('WHERE l.member_id = ?');
+    expect(pendingLookupQuery!.sql).not.toContain('LOWER(l.status)');
+    expect(pendingLookupQuery!.sql).not.toContain('LOWER(status)');
   });
 });

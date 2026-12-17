@@ -21,7 +21,10 @@ import {
   MIN_REMAINING_THP,
 } from '../../services/loanService';
 import { LoanType } from '../../services/koperasiService';
-import type { FlexibleCreditRecord } from '../../services/flexibleCreditService';
+import {
+  getRealtimeMemberFlexibleCredits,
+  type FlexibleCreditRecord,
+} from '../../services/flexibleCreditService';
 import { apiFetch } from '../../lib/apiClient';
 import { clearAllMasterSyncCache } from '../../utils/masterSyncCache';
 
@@ -2048,6 +2051,65 @@ describe('PengajuanPinjaman Page & SimulationPanel Integration', () => {
       expect(html).toContain('Paralel Tetap Berjalan');
       expect(html).toContain('[Dilunasi Top-Up]');
       expect(html).not.toContain('Gagal Debet');
+    });
+
+    it('getRealtimeMemberFlexibleCredits includes status=ACTIVE when requested for BAYAR_SENDIRI', async () => {
+      const mockedApiFetch = vi.mocked(apiFetch);
+      mockedApiFetch.mockResolvedValueOnce({ credits: [] });
+
+      await getRealtimeMemberFlexibleCredits('m-bs-1', 'BAYAR_SENDIRI', { status: 'ACTIVE' });
+
+      expect(mockedApiFetch).toHaveBeenCalledWith(
+        '/api/flexible-credits?member_id=m-bs-1&realtime=1&credit_type=BAYAR_SENDIRI&status=ACTIVE',
+        { method: 'GET', cache: 'no-store' }
+      );
+    });
+
+    it('renders Option B 3-layer coloring without global D1_LIVE wrapper, with data-origin-static on headings/labels and VIRTUAL_COMPUTED on simulations', () => {
+      const html = renderToStaticMarkup(
+        <PengajuanPinjaman
+          initialSelectedAnggota="m-optb"
+          initialAnggotaList={[{ id: 'm-optb', nrp: '991122', nama: 'Kopda Opsi B', master_thp: 7000000 }]}
+          initialLoanTypes={[
+            { id: 'lt-reg', code: 'REGULER', name: 'Pinjaman Reguler', max_duration_months: 24, is_active: true },
+          ]}
+          initialSelectedLoanTypeId="lt-reg"
+          initialPurpose="Uji Opsi B"
+          initialAmount={6000000}
+          initialTenor={6}
+          initialLoanDate="2026-12-10"
+          initialActiveLoanBreakdown={[
+            {
+              id: 'l-act-1',
+              loanNumber: 'LN2610-0001',
+              loanTypeId: 'lt-khs',
+              loanTypeCode: 'KHUSUS',
+              typeName: 'Pinjaman Khusus',
+              tenor: 12,
+              monthlyInstallment: 500000,
+              remainingPrincipal: 4000000,
+              unpaidCount: 8,
+            },
+          ]}
+          initialThpData={{
+            master_thp: 7000000,
+            active_installments: 500000,
+            angsuran_lain_lain: 0,
+            savings_deduction: 200000,
+            remaining_thp: 6300000,
+          }}
+        />
+      );
+
+      // No global D1_LIVE wrapper directly inside admin-layout
+      expect(html).not.toMatch(/data-testid="admin-layout"><div data-origin="D1_LIVE"/);
+      // Static page heading & labels marked data-origin-static="true"
+      expect(html).toContain('<h1 data-origin-static="true"');
+      expect(html).toContain('data-origin-static="true"');
+      // Real-time panel scoped to D1_LIVE
+      expect(html).toMatch(/data-origin="D1_LIVE"[^>]*data-testid="parallel-active-loans-panel"/);
+      // Simulated values marked VIRTUAL_COMPUTED
+      expect(html).toContain('data-origin-value="true" data-origin="VIRTUAL_COMPUTED"');
     });
   });
 });
