@@ -39,8 +39,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import {
-  scanAllOrphanRecords,
-  ORPHAN_AUDIT_UPDATED_EVENT,
+  CONSISTENCY_AUDIT_UPDATED_EVENT,
 } from '../../services/orphanAuditService';
 
 export interface NavigationItem {
@@ -181,7 +180,7 @@ export const navigationGroups: NavigationGroup[] = [
     icon: BarChart3,
     items: [
       { label: 'Laporan Keuangan Terpadu', icon: FileSpreadsheet, href: '/admin/laporan-keuangan', adminOnly: true },
-      { label: 'Verifikasi Data Orphan', icon: ShieldAlert, href: '/admin/audit-orphan', adminOnly: true },
+      { label: 'Cek Konsistensi 3 Mesin', icon: ShieldAlert, href: '/admin/audit-orphan', adminOnly: true },
       { label: 'Rekap Akhir Bulan', icon: CalendarCheck2, href: '/admin/tutup-bulan', adminOnly: true },
       { label: 'Tutup Buku & SHU RAT', icon: Landmark, href: '/admin/tutup-buku', adminOnly: true },
     ],
@@ -235,25 +234,18 @@ export default function Sidebar({
 
   useEffect(() => {
     if (userRole !== 'admin' || orphanCount !== undefined) return;
-    let cancelled = false;
-    const loadOrphanCount = () => {
-      scanAllOrphanRecords()
-        .then((res) => {
-          if (!cancelled) {
-            setFetchedOrphanCount(res.summary.totalCount);
-          }
-        })
-        .catch(() => {});
+    const handleAuditUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ totalIssues?: number }> | undefined)?.detail;
+      if (typeof detail?.totalIssues === 'number' && Number.isFinite(detail.totalIssues)) {
+        setFetchedOrphanCount(Math.max(0, Math.trunc(detail.totalIssues)));
+      }
     };
-    loadOrphanCount();
-    const handleAuditUpdated = () => loadOrphanCount();
     if (typeof window !== 'undefined') {
-      window.addEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleAuditUpdated);
+      window.addEventListener(CONSISTENCY_AUDIT_UPDATED_EVENT, handleAuditUpdated);
     }
     return () => {
-      cancelled = true;
       if (typeof window !== 'undefined') {
-        window.removeEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleAuditUpdated);
+        window.removeEventListener(CONSISTENCY_AUDIT_UPDATED_EVENT, handleAuditUpdated);
       }
     };
   }, [userRole, orphanCount]);

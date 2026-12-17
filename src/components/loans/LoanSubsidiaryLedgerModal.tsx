@@ -12,8 +12,8 @@ import {
   Receipt,
 } from 'lucide-react';
 import { calculateRepaymentPortions } from '../../services/loanService';
-import { filterRedundantLegacySaldoAwalRepayments } from '../../services/orphanAuditService';
 import {
+  filterRedundantLegacySaldoAwalRepayments,
   formatReportDate,
   type PaidOffLoanReportRow,
 } from '../../services/paidOffLoansReportService';

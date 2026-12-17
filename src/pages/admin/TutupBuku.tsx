@@ -1393,6 +1393,30 @@ export default function TutupBuku({
                 Sinkronkan
               </button>
 
+              {inRouter ? (
+                <Link
+                  to={`/admin/audit-orphan?year=${fiscalYear}`}
+                  data-origin-ignore="true"
+                  data-testid="tutup-buku-consistency-link"
+                  title="Buka diagnostik Cek Konsistensi 3 Mesin (Pra-RAT) sebelum eksekusi tutup buku"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors whitespace-nowrap"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Cek Konsistensi 3 Mesin</span>
+                </Link>
+              ) : (
+                <a
+                  href={`/admin/audit-orphan?year=${fiscalYear}`}
+                  data-origin-ignore="true"
+                  data-testid="tutup-buku-consistency-link"
+                  title="Buka diagnostik Cek Konsistensi 3 Mesin (Pra-RAT) sebelum eksekusi tutup buku"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors whitespace-nowrap"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Cek Konsistensi 3 Mesin</span>
+                </a>
+              )}
+
               <button
                 type="button"
                 onClick={handlePrintPdf}

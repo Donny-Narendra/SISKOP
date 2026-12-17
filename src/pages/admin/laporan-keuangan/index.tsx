@@ -34,11 +34,9 @@ import {
   type FiscalYearClosingRecord,
 } from '../../../services/yearEndClosingService';
 import {
-  scanAllOrphanRecords,
-  ORPHAN_AUDIT_UPDATED_EVENT,
-  filterRedundantLegacySaldoAwalRepayments,
-  filterRedundantLegacyTopupRepayments,
-  isTopupCompensationPaymentMethod,
+  scanEngineConsistency,
+  resolveDefaultFiscalYearWib,
+  CONSISTENCY_AUDIT_UPDATED_EVENT,
 } from '../../../services/orphanAuditService';
 import { getMonthNameId } from '../../../services/monthlyClosingService';
 import {
@@ -1117,6 +1115,94 @@ export function formatOpeningBalanceSubtext(
   return `Saldo awal s/d ${formattedStartDate}: ${formatRp(openingCashBalance)}`;
 }
 
+function isTopupCompensationPaymentMethod(method?: string | null): boolean {
+  const normalized = String(method ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+  return (
+    normalized === 'TOPUP_COMPENSATION' ||
+    normalized === 'KOMPENSASI TOP-UP' ||
+    normalized === 'KOMPENSASI_TOP_UP' ||
+    normalized === 'KOMPENSASI_TOPUP'
+  );
+}
+
+function isPerPeriodTopupRepayment(rep: any): boolean {
+  if (!rep) return false;
+  const hasScheduleId = Boolean(rep.schedule_id ?? rep.scheduleId);
+  return hasScheduleId && isTopupCompensationPaymentMethod(rep.payment_method ?? rep.paymentMethod);
+}
+
+function isLegacyLumpSumTopupRepayment(rep: any): boolean {
+  if (!rep) return false;
+  const hasScheduleId = Boolean(rep.schedule_id ?? rep.scheduleId);
+  return !hasScheduleId && isTopupCompensationPaymentMethod(rep.payment_method ?? rep.paymentMethod);
+}
+
+function filterRedundantLegacyTopupRepayments<T>(
+  repayments: T[]
+): { cleaned: T[]; redundant: T[] } {
+  const list = Array.isArray(repayments) ? repayments : [];
+  if (!list.some((r) => isPerPeriodTopupRepayment(r))) {
+    return { cleaned: list, redundant: [] };
+  }
+  const cleaned: T[] = [];
+  const redundant: T[] = [];
+  for (const rep of list) {
+    if (isLegacyLumpSumTopupRepayment(rep)) {
+      redundant.push(rep);
+    } else {
+      cleaned.push(rep);
+    }
+  }
+  return { cleaned, redundant };
+}
+
+function isPerPeriodMigrationRepayment(rep: any): boolean {
+  if (!rep) return false;
+  const methodUpper = String(rep.payment_method ?? rep.paymentMethod ?? '')
+    .trim()
+    .toUpperCase();
+  const receiptUpper = String(rep.receipt_number ?? rep.receiptNumber ?? '')
+    .trim()
+    .toUpperCase();
+  return methodUpper === 'SALDO_AWAL_MIGRASI' || receiptUpper.startsWith('KW-MIGRASI/');
+}
+
+function isLegacyLumpSumSaldoAwalRepayment(rep: any): boolean {
+  if (!rep || isPerPeriodMigrationRepayment(rep)) return false;
+  const methodUpper = String(rep.payment_method ?? rep.paymentMethod ?? '')
+    .trim()
+    .toUpperCase();
+  const notesLower = String(rep.notes ?? '').trim().toLowerCase();
+  const hasScheduleId = Boolean(rep.schedule_id ?? rep.scheduleId);
+
+  if (notesLower.includes('total terangsur saldo awal')) {
+    return true;
+  }
+  return !hasScheduleId && (methodUpper === 'SALDO_AWAL' || methodUpper === 'MIGRASI_AWAL');
+}
+
+function filterRedundantLegacySaldoAwalRepayments<T>(
+  repayments: T[]
+): { cleaned: T[]; redundant: T[] } {
+  const list = Array.isArray(repayments) ? repayments : [];
+  if (!list.some((r) => isPerPeriodMigrationRepayment(r))) {
+    return { cleaned: list, redundant: [] };
+  }
+  const cleaned: T[] = [];
+  const redundant: T[] = [];
+  for (const rep of list) {
+    if (isLegacyLumpSumSaldoAwalRepayment(rep)) {
+      redundant.push(rep);
+    } else {
+      cleaned.push(rep);
+    }
+  }
+  return { cleaned, redundant };
+}
+
 export function computeOutstandingLoanReceivableAsOf(
   loans: any[],
   repayments: any[],
@@ -1982,34 +2068,43 @@ function LaporanKeuanganContent({
 
   useEffect(() => { fetchData(false); }, [fetchData]);
 
-  // On-demand orphan scan (0 automatic /api/audit-orphan/scan calls on page mount)
+  // On-demand 3-Engine consistency scan (0 automatic /api/audit-orphan/scan calls on page mount)
   const handleCheckOrphanOnDemand = useCallback(async () => {
     setCheckingOrphan(true);
     try {
-      const res = await scanAllOrphanRecords();
-      setOrphanCount(res.summary.totalCount);
+      const parsedYear = Number.parseInt(String(startDate || '').slice(0, 4), 10);
+      const targetYear =
+        Number.isInteger(parsedYear) && parsedYear >= 2000 && parsedYear <= 2100
+          ? parsedYear
+          : resolveDefaultFiscalYearWib();
+      const res = await scanEngineConsistency(targetYear);
+      setOrphanCount(res.totalIssues);
       setOrphanChecked(true);
     } catch {
       // Ignore scan errors silently
     } finally {
       setCheckingOrphan(false);
     }
-  }, []);
+  }, [startDate]);
 
   useEffect(() => {
     if (initialOrphanCount !== undefined) return;
-    const handleUpdated = () => {
-      void handleCheckOrphanOnDemand();
+    const handleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ totalIssues?: number }> | undefined)?.detail;
+      if (typeof detail?.totalIssues === 'number' && Number.isFinite(detail.totalIssues)) {
+        setOrphanCount(Math.max(0, Math.trunc(detail.totalIssues)));
+        setOrphanChecked(true);
+      }
     };
     if (typeof window !== 'undefined') {
-      window.addEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleUpdated);
+      window.addEventListener(CONSISTENCY_AUDIT_UPDATED_EVENT, handleUpdated);
     }
     return () => {
       if (typeof window !== 'undefined') {
-        window.removeEventListener(ORPHAN_AUDIT_UPDATED_EVENT, handleUpdated);
+        window.removeEventListener(CONSISTENCY_AUDIT_UPDATED_EVENT, handleUpdated);
       }
     };
-  }, [initialOrphanCount, handleCheckOrphanOnDemand]);
+  }, [initialOrphanCount]);
 
   useEffect(() => {
     setCashFlowPage(1);
@@ -3451,7 +3546,7 @@ function LaporanKeuanganContent({
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${checkingOrphan ? 'animate-spin' : ''}`} />
-                  <span>{checkingOrphan ? 'Memeriksa...' : orphanChecked ? `Cek Ulang Orphan (${orphanCount})` : 'Cek Data Orphan'}</span>
+                  <span>{checkingOrphan ? 'Memeriksa...' : orphanChecked ? `Cek Ulang Konsistensi (${orphanCount})` : 'Cek Konsistensi 3 Mesin'}</span>
                 </button>
                 {inRouter ? (
                   <Link
@@ -3465,7 +3560,7 @@ function LaporanKeuanganContent({
                     <ShieldAlert
                       className={`w-3.5 h-3.5 ${orphanCount > 0 ? 'text-rose-600' : 'text-slate-500'}`}
                     />
-                    <span>Verifikasi Data Orphan</span>
+                    <span>Cek Konsistensi 3 Mesin</span>
                     {orphanCount > 0 && (
                       <span
                         data-testid="cashflow-audit-orphan-badge"
@@ -3487,7 +3582,7 @@ function LaporanKeuanganContent({
                     <ShieldAlert
                       className={`w-3.5 h-3.5 ${orphanCount > 0 ? 'text-rose-600' : 'text-slate-500'}`}
                     />
-                    <span>Verifikasi Data Orphan</span>
+                    <span>Cek Konsistensi 3 Mesin</span>
                     {orphanCount > 0 && (
                       <span
                         data-testid="cashflow-audit-orphan-badge"

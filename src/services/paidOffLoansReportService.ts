@@ -5,7 +5,6 @@ import { apiFetch } from '../lib/apiClient';
 import { invalidateMasterCache } from '../utils/masterSyncCache';
 import { isValidPeriodKey, parseLoanPaymentHistoryJson } from '../shared/engines/loanScheduleEngine';
 import { buildVirtualSchedulesForLoanRow, calculateRepaymentPortions } from './loanService';
-import { filterRedundantLegacySaldoAwalRepayments } from './orphanAuditService';
 import type { KoperasiProfile } from './settingsService';
 import { formatTanggalLahirWithAge } from '../utils/dateUtils';
 
@@ -94,6 +93,50 @@ const INDO_MONTHS_FULL = [
 
 function formatRp(amount: number = 0): string {
   return 'Rp ' + Math.round(Number(amount) || 0).toLocaleString('id-ID');
+}
+
+function isPerPeriodMigrationRepayment(rep: any): boolean {
+  if (!rep) return false;
+  const methodUpper = String(rep.payment_method ?? rep.paymentMethod ?? '')
+    .trim()
+    .toUpperCase();
+  const receiptUpper = String(rep.receipt_number ?? rep.receiptNumber ?? '')
+    .trim()
+    .toUpperCase();
+  return methodUpper === 'SALDO_AWAL_MIGRASI' || receiptUpper.startsWith('KW-MIGRASI/');
+}
+
+function isLegacyLumpSumSaldoAwalRepayment(rep: any): boolean {
+  if (!rep || isPerPeriodMigrationRepayment(rep)) return false;
+  const methodUpper = String(rep.payment_method ?? rep.paymentMethod ?? '')
+    .trim()
+    .toUpperCase();
+  const notesLower = String(rep.notes ?? '').trim().toLowerCase();
+  const hasScheduleId = Boolean(rep.schedule_id ?? rep.scheduleId);
+
+  if (notesLower.includes('total terangsur saldo awal')) {
+    return true;
+  }
+  return !hasScheduleId && (methodUpper === 'SALDO_AWAL' || methodUpper === 'MIGRASI_AWAL');
+}
+
+export function filterRedundantLegacySaldoAwalRepayments<T>(
+  repayments: T[]
+): { cleaned: T[]; redundant: T[] } {
+  const list = Array.isArray(repayments) ? repayments : [];
+  if (!list.some((r) => isPerPeriodMigrationRepayment(r))) {
+    return { cleaned: list, redundant: [] };
+  }
+  const cleaned: T[] = [];
+  const redundant: T[] = [];
+  for (const rep of list) {
+    if (isLegacyLumpSumSaldoAwalRepayment(rep)) {
+      redundant.push(rep);
+    } else {
+      cleaned.push(rep);
+    }
+  }
+  return { cleaned, redundant };
 }
 
 export function formatReportDate(dateStr?: string | null, fullMonth = false): string {
