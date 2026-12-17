@@ -15,6 +15,13 @@ import {
 } from '../../services/monthlyClosingService';
 import { exportMonthlyClosingPdf } from '../../utils/monthlyClosingPdfExporter';
 import { getKoperasiProfile } from '../../services/settingsService';
+import { hydrateRatPreviewWithCachedMembers } from '../../utils/closingArchiveCache';
+import { markDataOrigin } from '../../utils/dataOrigin';
+import {
+  SHU_SHEET_RECIPIENTS,
+  exportMemberShuExcel,
+  exportMemberShuPdf,
+} from '../../utils/shuDistributionExporter';
 
 vi.mock('../../components/layout/AdminLayout', () => ({
   default: ({ children }: { children: React.ReactNode }) => (
@@ -863,5 +870,250 @@ describe('exportMonthlyArchiveRowPdf helper', () => {
     expect(html).toContain('data-testid="claim-accrued-shu-btn-m-ex-accrued"');
     expect(html).toContain('Serahkan Tunai');
     expect(html).toContain('Arsip monthly_summary_json pinjaman lunas yang diringkas: 4 akad');
+  });
+
+  it('RAT-1 UI: renders Sinkronkan button, cache status badge, and Option B 3-layer DataOrigin coloring (Black cached/static, Green live, Dark Purple VIRTUAL_COMPUTED)', () => {
+    const layeredPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      deferredStoreCreditMargin: 1_950,
+      unpaidStoreCreditBalance: 18_000,
+      activeStoreCreditCount: 1,
+      activeDebtorCount: 1,
+      realizedCashShu: 8_050_000,
+      memberSnapshotSource: {
+        source: 'monthly_member_summaries',
+        fiscalYear: 2026,
+        periodMonth: 12,
+        cutoffDate: '2026-12-31',
+      },
+      memberRows: [
+        {
+          ...samplePreview.memberRows[0],
+          nomor_referensi: '101',
+          satker: 'PITU',
+          memberProfileOrigin: 'INDEXEDDB_CACHE',
+          contributionOrigin: 'INDEXEDDB_CACHE',
+        },
+        {
+          memberId: 'm-ex-1',
+          nrp: '000999',
+          nama: 'Dedi Keluar',
+          satker: 'NGAWI',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-1',
+          settlementDate: '2026-10-15',
+          activeSisaKliring: 100_000,
+          totalSavingsContribution: 10_000_000,
+          totalTransactionContribution: 5_000_000,
+          jasaModalAmount: 350_000,
+          jasaUsahaAmount: 600_000,
+          totalShuReceived: 950_000,
+          memberProfileOrigin: 'D1_LIVE',
+          contributionOrigin: 'INDEXEDDB_CACHE',
+        },
+      ],
+    };
+
+    const cachedHtml = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={{
+          ...createDefaultRatSettings(2026),
+          payout_method: 'CREDIT_SAVINGS',
+        }}
+        initialPreview={layeredPreview}
+        initialActiveStoreCreditByMember={{ 'm-1': 18_000 }}
+        initialPreviewOrigin="INDEXEDDB_CACHE"
+        initialMembersOrigin="INDEXEDDB_CACHE"
+        initialSyncTimestamp="2026-12-16T08:30:00.000Z"
+      />
+    );
+
+    // Outer scope & header controls
+    expect(cachedHtml).toMatch(/<div data-origin="INDEXEDDB_CACHE"/);
+    expect(cachedHtml).toContain('data-testid="sync-year-end-button"');
+    expect(cachedHtml).toContain('Sinkronkan');
+    expect(cachedHtml).toContain('data-testid="year-end-cache-status"');
+    expect(cachedHtml).toContain('Cache Lokal • Sinkron');
+
+    // Layer 1 (Black #000000) static controls, badges, headers, Satker, TOTAL
+    expect(cachedHtml).toMatch(/<h1[^>]*data-origin-static="true"/);
+    expect(cachedHtml).toMatch(/data-origin-static="true"[^>]*data-testid="fiscal-year-status-badge"/);
+    expect(cachedHtml).toMatch(/data-origin-static="true"[^>]*data-testid="shu-ex-member-count-pill"/);
+    expect(cachedHtml).toMatch(/data-origin-static="true"[^>]*data-testid="shu-member-snapshot-badge"/);
+    expect(cachedHtml).toMatch(/data-origin-static="true"[^>]*data-testid="shu-satker-filter"/);
+    expect(cachedHtml).toMatch(/data-origin-static="true"[^>]*data-testid="shu-member-status-filter-pills"/);
+    expect(cachedHtml).toMatch(/<td data-origin-static="true"[^>]*>TOTAL \(2 Anggota\)<\/td>/);
+    expect(cachedHtml).toMatch(/<span data-origin-static="true"[^>]*>PITU<\/span>/);
+
+    // Ensure SHU table thead th has no text-slate-500 / text-amber-700 / text-rose-700 / text-emerald-700 override
+    const shuTableMatch = cachedHtml.match(/aria-label="Rincian Pembagian SHU Anggota"[\s\S]*?<thead[^>]*>([\s\S]*?)<\/thead>/);
+    expect(shuTableMatch?.[1]).toBeDefined();
+    expect(shuTableMatch?.[1]).not.toMatch(/text-(slate|amber|rose|emerald)-\d+/);
+
+    // Layer 2: Member identity cells & contribution cells
+    expect(cachedHtml).toMatch(/<td data-origin="INDEXEDDB_CACHE" class="px-4 py-3">[\s\S]*?Budi Santoso/);
+    expect(cachedHtml).toMatch(/<td data-origin="D1_LIVE" class="px-4 py-3">[\s\S]*?Dedi Keluar/);
+    expect(cachedHtml).toMatch(/<td data-origin="INDEXEDDB_CACHE" class="px-4 py-3 text-right tabular-nums font-medium">/);
+
+    // Layer 3: Browser-computed summary cards & SHU formula cells are VIRTUAL_COMPUTED without overriding color classes
+    for (const testId of [
+      'shu-accrual-amount',
+      'shu-deferred-margin-amount',
+      'shu-realized-cash-amount',
+      'net-shu-amount',
+      'reserve-fund-amount',
+      'member-shu-total',
+      'post-shu-cash-balance',
+      'bon-offset-gross-shu',
+      'bon-offset-total-deduction',
+      'bon-offset-net-payable',
+      'post-shu-member-savings',
+    ]) {
+      const nodeRegex = new RegExp(`<[^>]*data-origin-value="true"[^>]*data-origin="VIRTUAL_COMPUTED"[^>]*data-testid="${testId}"[^>]*>`);
+      expect(cachedHtml).toMatch(nodeRegex);
+    }
+    expect(cachedHtml).not.toMatch(/class="[^"]*(text-indigo-700|text-teal-700|text-emerald-800|text-purple-950)[^"]*"[^>]*data-origin="VIRTUAL_COMPUTED"/);
+    expect(cachedHtml).toMatch(/<td class="px-4 py-3 text-right tabular-nums font-semibold"><span data-origin-value="true" data-origin="VIRTUAL_COMPUTED">/);
+
+    // Live origin check: D1_LIVE contribution cells & D1 Live cache status badge
+    const livePreview: YearEndClosingPreview = {
+      ...layeredPreview,
+      memberRows: layeredPreview.memberRows.map((r) => ({
+        ...r,
+        contributionOrigin: 'D1_LIVE',
+      })),
+    };
+    const liveHtml = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={livePreview}
+        initialPreviewOrigin="D1_LIVE"
+        initialMembersOrigin="INDEXEDDB_CACHE"
+        initialSyncTimestamp="2026-12-16T08:31:00.000Z"
+      />
+    );
+    expect(liveHtml).toMatch(/<div data-origin="D1_LIVE"/);
+    expect(liveHtml).toContain('D1 Live • Sinkron');
+    expect(liveHtml).toMatch(/<td data-origin="D1_LIVE" class="px-4 py-3 text-right tabular-nums font-medium">/);
+    expect(liveHtml).toMatch(/<td data-origin="INDEXEDDB_CACHE" class="px-4 py-3">[\s\S]*?Budi Santoso/);
+  });
+
+  it('RAT-1 Exports: renders page 1 (25 rows) of 894 hydrated members while Excel and PDF exports include all 894 members', async () => {
+    const cachedActive = Array.from({ length: 892 }, (_, idx) => {
+      const n = idx + 1;
+      return {
+        id: `m-${n}`,
+        nrp: `NRP-${String(n).padStart(4, '0')}`,
+        nama: `Anggota ${String(n).padStart(3, '0')}`,
+        nomor_referensi: String(1000 + n),
+        satker: n % 2 === 0 ? 'PITU' : 'NGAWI',
+        tanggal_lahir: '1988-01-01',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+      };
+    });
+    markDataOrigin(cachedActive, 'INDEXEDDB_CACHE', { deep: true });
+
+    const compactPreview: YearEndClosingPreview = {
+      ...samplePreview,
+      memberRows: [
+        // 400 non-zero active contributors + 2 PENDING_RAT ex-members (492 zero-contrib hydrated locally)
+        ...Array.from({ length: 400 }, (_, idx) => ({
+          memberId: `m-${idx + 1}`,
+          nrp: '',
+          nama: '',
+          totalSavingsContribution: 100_000,
+          totalTransactionContribution: 50_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        })),
+        {
+          memberId: 'm-ex-1',
+          nrp: '9001',
+          nama: 'Eks Anggota Satu',
+          satker: 'PITU',
+          memberStatus: 'RESIGNED',
+          isExMember: true,
+          settlementId: 'set-1',
+          settlementDate: '2026-08-01',
+          activeSisaKliring: 0,
+          totalSavingsContribution: 200_000,
+          totalTransactionContribution: 100_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+        {
+          memberId: 'm-ex-2',
+          nrp: '9002',
+          nama: 'Eks Anggota Dua',
+          satker: 'NGAWI',
+          memberStatus: 'RESIGNED_DEBT',
+          isExMember: true,
+          settlementId: 'set-2',
+          settlementDate: '2026-09-01',
+          activeSisaKliring: 50_000,
+          totalSavingsContribution: 300_000,
+          totalTransactionContribution: 150_000,
+          jasaModalAmount: 0,
+          jasaUsahaAmount: 0,
+          totalShuReceived: 0,
+        },
+      ],
+    };
+
+    const hydrated894 = hydrateRatPreviewWithCachedMembers(compactPreview, cachedActive, {
+      previewOrigin: 'INDEXEDDB_CACHE',
+      membersOrigin: 'INDEXEDDB_CACHE',
+      settings: createDefaultRatSettings(2026),
+    });
+    expect(hydrated894.memberRows).toHaveLength(894);
+
+    const html = renderToStaticMarkup(
+      <TutupBuku
+        initialFiscalYear={2026}
+        initialSettings={createDefaultRatSettings(2026)}
+        initialPreview={hydrated894}
+        initialPreviewOrigin="INDEXEDDB_CACHE"
+        initialMembersOrigin="INDEXEDDB_CACHE"
+      />
+    );
+    expect(html).toContain('Menampilkan 1–25 dari 894 anggota (892 aktif • 2 eks-anggota)');
+    expect(html).toContain('TOTAL (894 Anggota)');
+
+    // Export full 894 rows to Excel (autoSave: false)
+    const wb = await exportMemberShuExcel({
+      rows: hydrated894.memberRows,
+      fiscalYear: 2026,
+      basisLabel: 'Akrual (Laba Buku Penuh)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      autoSave: false,
+    });
+    const sheet = wb.getWorksheet(SHU_SHEET_RECIPIENTS)!;
+    expect(sheet).toBeDefined();
+    let exportedCount = 0;
+    sheet.eachRow((row) => {
+      const nrpCell = String(row.getCell(3).value ?? '');
+      if (nrpCell.startsWith('NRP-') || nrpCell === '9001' || nrpCell === '9002') {
+        exportedCount += 1;
+      }
+    });
+    expect(exportedCount).toBe(894);
+
+    // Export full 894 rows to PDF (autoSave: false)
+    const pdf = exportMemberShuPdf({
+      rows: hydrated894.memberRows,
+      fiscalYear: 2026,
+      basisLabel: 'Akrual (Laba Buku Penuh)',
+      depositorPct: 25,
+      borrowerPct: 30,
+      autoSave: false,
+    });
+    expect(pdf.getNumberOfPages()).toBeGreaterThanOrEqual(20);
   });
 });

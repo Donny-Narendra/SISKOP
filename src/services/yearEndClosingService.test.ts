@@ -12,16 +12,30 @@ import {
   getFiscalYearClosingsHistory,
   getOrInitYearEndSettings,
   getPriorYearAdjustments,
+  getYearEndPreviewStamps,
+  loadSyncedRatPreview,
   recalculatePreviewWithSettings,
   recordPriorYearAdjustment,
   saveYearEndSettings,
   validateRatSettings,
   type YearEndClosingPreview,
 } from './yearEndClosingService';
+import { saveMonthlyClosing, type MonthlyClosingSnapshot } from './monthlyClosingService';
+import { getSyncedMembers } from './memberService';
+import {
+  clearAllClosingArchiveCache,
+  getCachedRatPreview,
+  setCachedRatPreview,
+} from '../utils/closingArchiveCache';
+import { markDataOrigin } from '../utils/dataOrigin';
 import { apiFetch } from '../lib/apiClient';
 
 vi.mock('../lib/apiClient', () => ({
   apiFetch: vi.fn(),
+}));
+
+vi.mock('./memberService', () => ({
+  getSyncedMembers: vi.fn(),
 }));
 
 describe('yearEndClosingService — Pure RAT Validation & SHU Allocation', () => {
@@ -826,5 +840,363 @@ describe('yearEndClosingService — SHU Liquidity Breakdown (Store Credit Deferr
     });
     expect(claim.payout_status).toBe('PAID');
     expect(claim.amount_paid).toBe(1_425_000);
+  });
+});
+
+describe('yearEndClosingService — RAT-1 3-Stage Cache Loader & Mutation Invalidations', () => {
+  const buildCachedMembers = () => {
+    const rows = [
+      {
+        id: 'm-1',
+        nrp: '001',
+        nama: 'Budi Santoso',
+        nomor_referensi: '101',
+        satker: 'PITU',
+        tanggal_lahir: '1988-01-01',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+      },
+      {
+        id: 'm-2',
+        nrp: '002',
+        nama: 'Ani Wijaya',
+        nomor_referensi: '102',
+        satker: 'NGAWI',
+        tanggal_lahir: '1990-05-05',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+      },
+      {
+        id: 'm-3',
+        nrp: '003',
+        nama: 'Candra Nol',
+        nomor_referensi: '103',
+        satker: 'PITU',
+        tanggal_lahir: '1992-07-07',
+        status: 'aktif',
+        membership_status: 'ACTIVE',
+      },
+    ];
+    return markDataOrigin(rows, 'INDEXEDDB_CACHE', { deep: true });
+  };
+
+  const buildCompactPreview = (previewStamp = 'stamp-v1'): YearEndClosingPreview => ({
+    fiscalYear: 2026,
+    closingDate: '2026-12-31',
+    openingNextYearDate: '2027-01-01',
+    isClosed: false,
+    closingRecord: null,
+    closingCashBalance: 50_000_000,
+    postShuCashBalance: 44_500_000,
+    closingLoanReceivable: 10_000_000,
+    closingStoreReceivable: 2_000_000,
+    closingMemberSavings: 30_000_000,
+    postShuMemberSavings: 30_000_000,
+    grossSales: 80_000_000,
+    cogs: 60_000_000,
+    grossProfit: 20_000_000,
+    goodsFinancingMargin: 2_000_000,
+    opex: 12_000_000,
+    netShuAmount: 10_000_000,
+    reserveFundAmount: 2_000_000,
+    memberBorrowerPool: 3_000_000,
+    memberDepositorPool: 2_500_000,
+    managementFundAmount: 1_000_000,
+    employeeFundAmount: 500_000,
+    socialFundAmount: 500_000,
+    educationFundAmount: 500_000,
+    otherFundAmount: 2_500_000,
+    memberShuTotal: 5_500_000,
+    jasaUsahaPool: 3_000_000,
+    jasaModalPool: 2_500_000,
+    totalDistributedToMembers: 5_500_000,
+    totalAllMembersSavings: 30_000_000,
+    totalAllMembersTransactions: 10_000_000,
+    memberRows: [
+      {
+        memberId: 'm-1',
+        nrp: '',
+        nama: '',
+        totalSavingsContribution: 20_000_000,
+        totalTransactionContribution: 6_000_000,
+        jasaModalAmount: 1_666_667,
+        jasaUsahaAmount: 1_800_000,
+        totalShuReceived: 3_466_667,
+      },
+      {
+        memberId: 'm-2',
+        nrp: '',
+        nama: '',
+        totalSavingsContribution: 10_000_000,
+        totalTransactionContribution: 4_000_000,
+        jasaModalAmount: 833_333,
+        jasaUsahaAmount: 1_200_000,
+        totalShuReceived: 2_033_333,
+      },
+    ],
+    previewStamp,
+    memberProfilesSkipped: true,
+    activeStoreCreditByMember: { 'm-1': 250_000 },
+  });
+
+  const buildStampsResponse = (overrides?: Partial<{ previewStamp: string; hasDirtyFiscalMonth: boolean }>) => ({
+    year: 2026,
+    previewStamp: overrides?.previewStamp ?? 'stamp-v1',
+    hasDirtyFiscalMonth: overrides?.hasDirtyFiscalMonth ?? false,
+    settingsUpdatedAt: '2026-12-01T00:00:00Z',
+    closingStatus: null,
+    closingUpdatedAt: null,
+    monthlyArchiveCount: 11,
+    monthlyMaxPeriodMonth: 11,
+    monthlyMaxUpdatedAt: '2026-12-01T00:00:00Z',
+    pendingSettlementCount: 0,
+    pendingSettlementMaxUpdatedAt: null,
+    settings: createDefaultRatSettings(2026),
+    closing: null,
+    syncVersions: {
+      versions: { anggota: 5, member_deposits: 3, active_loans: 2, flexible_credits: 4 },
+      updatedAt: { anggota: '2026-12-01T00:00:00Z' },
+    },
+  });
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    await clearAllClosingArchiveCache();
+    vi.mocked(getSyncedMembers).mockResolvedValue(buildCachedMembers() as any);
+  });
+
+  it('implements 3-stage RAT-1 loading: Stage 3 miss -> Stage 1 15s cooldown (0 D1 calls) -> Stage 2 stamp hit (preview-stamps only)', async () => {
+    const t0 = 1_760_000_000_000;
+    vi.mocked(apiFetch).mockResolvedValueOnce({ preview: buildCompactPreview('stamp-v1') });
+
+    // Cold miss -> Stage 3 (?skip_member_profiles=1)
+    const stage3 = await loadSyncedRatPreview(2026, { nowMs: t0 });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      1,
+      '/api/year-end/preview?year=2026&skip_member_profiles=1'
+    );
+    expect(stage3.origin).toBe('D1_LIVE');
+    expect(stage3.previewOrigin).toBe('D1_LIVE');
+    expect(stage3.membersOrigin).toBe('INDEXEDDB_CACHE');
+    expect(stage3.fromCache).toBe(false);
+    expect(stage3.stampsChecked).toBe(false);
+    expect(stage3.preview.memberRows).toHaveLength(3); // includes 0-contribution m-3!
+    expect(stage3.preview.memberRows.find((r) => r.memberId === 'm-3')?.nama).toBe('Candra Nol');
+    expect(stage3.preview.memberRows.find((r) => r.memberId === 'm-1')?.memberProfileOrigin).toBe(
+      'INDEXEDDB_CACHE'
+    );
+    expect(stage3.preview.memberRows.find((r) => r.memberId === 'm-1')?.contributionOrigin).toBe(
+      'D1_LIVE'
+    );
+
+    // Stage 1: within 15s cooldown -> 0 apiFetch calls, INDEXEDDB_CACHE
+    const stage1 = await loadSyncedRatPreview(2026, { nowMs: t0 + 5_000 });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(stage1.origin).toBe('INDEXEDDB_CACHE');
+    expect(stage1.previewOrigin).toBe('INDEXEDDB_CACHE');
+    expect(stage1.membersOrigin).toBe('INDEXEDDB_CACHE');
+    expect(stage1.fromCache).toBe(true);
+    expect(stage1.stampsChecked).toBe(false);
+    expect(stage1.preview.memberRows).toHaveLength(3);
+    expect(stage1.preview.memberRows.find((r) => r.memberId === 'm-1')?.contributionOrigin).toBe(
+      'INDEXEDDB_CACHE'
+    );
+
+    // Stage 2: past 15s cooldown -> calls ONLY ?action=preview-stamps (0 /api/year-end/preview calls!)
+    const stampsRes = buildStampsResponse({ previewStamp: 'stamp-v1', hasDirtyFiscalMonth: false });
+    vi.mocked(apiFetch).mockResolvedValueOnce(stampsRes);
+    const stage2 = await loadSyncedRatPreview(2026, { nowMs: t0 + 20_000 });
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/year-end?action=preview-stamps&year=2026');
+    expect(getSyncedMembers).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        prefetchedVersions: stampsRes.syncVersions,
+      })
+    );
+    expect(stage2.origin).toBe('INDEXEDDB_CACHE');
+    expect(stage2.fromCache).toBe(true);
+    expect(stage2.stampsChecked).toBe(true);
+  });
+
+  it('auto-refreshes via ?skip_member_profiles=1 when previewStamp changes, hasDirtyFiscalMonth=true, or forceRefresh=true', async () => {
+    const t0 = 1_760_000_000_000;
+    await setCachedRatPreview(2026, {
+      payload: buildCompactPreview('stamp-v1'),
+      previewStamp: 'stamp-v1',
+      syncedAt: new Date(t0).toISOString(),
+      lastCheckedAt: t0,
+    });
+
+    // Case A: previewStamp changed past cooldown
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(buildStampsResponse({ previewStamp: 'stamp-v2', hasDirtyFiscalMonth: false }))
+      .mockResolvedValueOnce({ preview: buildCompactPreview('stamp-v2') });
+
+    const onStampChange = await loadSyncedRatPreview(2026, { nowMs: t0 + 20_000 });
+    expect(apiFetch).toHaveBeenNthCalledWith(1, '/api/year-end?action=preview-stamps&year=2026');
+    expect(apiFetch).toHaveBeenNthCalledWith(
+      2,
+      '/api/year-end/preview?year=2026&skip_member_profiles=1'
+    );
+    expect(onStampChange.origin).toBe('D1_LIVE');
+    expect(onStampChange.fromCache).toBe(false);
+    expect(onStampChange.stampsChecked).toBe(true);
+
+    // Case B: hasDirtyFiscalMonth=true triggers refresh even if stamp matches
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(buildStampsResponse({ previewStamp: 'stamp-v2', hasDirtyFiscalMonth: true }))
+      .mockResolvedValueOnce({ preview: buildCompactPreview('stamp-v2') });
+
+    const onDirtyMonth = await loadSyncedRatPreview(2026, { nowMs: t0 + 40_000 });
+    expect(onDirtyMonth.origin).toBe('D1_LIVE');
+    expect(onDirtyMonth.fromCache).toBe(false);
+    expect(onDirtyMonth.stampsChecked).toBe(true);
+
+    // Case C: forceRefresh=true bypasses cooldown and preview-stamps directly
+    vi.mocked(apiFetch).mockResolvedValueOnce({ preview: buildCompactPreview('stamp-v3') });
+    const forced = await loadSyncedRatPreview(2026, { forceRefresh: true, nowMs: t0 + 41_000 });
+    expect(apiFetch).toHaveBeenLastCalledWith(
+      '/api/year-end/preview?year=2026&skip_member_profiles=1'
+    );
+    expect(getSyncedMembers).toHaveBeenLastCalledWith(
+      expect.objectContaining({ forceRefresh: true })
+    );
+    expect(forced.origin).toBe('D1_LIVE');
+    expect(forced.stampsChecked).toBe(false);
+  });
+
+  it('getYearEndPreviewStamps fetches /api/year-end?action=preview-stamps&year=YYYY cleanly', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce(buildStampsResponse({ previewStamp: 'stamp-direct' }));
+    const res = await getYearEndPreviewStamps(2026);
+    expect(apiFetch).toHaveBeenCalledWith('/api/year-end?action=preview-stamps&year=2026');
+    expect(res.previewStamp).toBe('stamp-direct');
+  });
+
+  it('invalidates rat_preview:${year} on saveYearEndSettings, executeYearEndClosing, claimAccruedExMemberShu, recordPriorYearAdjustment, and saveMonthlyClosing', async () => {
+    const seed = async () => {
+      await setCachedRatPreview(2026, {
+        payload: buildCompactPreview('stamp-v1'),
+        previewStamp: 'stamp-v1',
+        syncedAt: '2026-12-01T00:00:00.000Z',
+        lastCheckedAt: 1_760_000_000_000,
+      });
+      expect(await getCachedRatPreview(2026)).not.toBeNull();
+    };
+
+    // 1. saveYearEndSettings
+    await seed();
+    const settings = createDefaultRatSettings(2026);
+    vi.mocked(apiFetch).mockResolvedValueOnce({ settings });
+    await saveYearEndSettings(settings);
+    expect(await getCachedRatPreview(2026)).toBeNull();
+
+    // 2. executeYearEndClosing
+    await seed();
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      result: {
+        closingRecord: {
+          id: 'closing-2026',
+          fiscal_year: 2026,
+          status: 'CLOSED',
+          payout_method: 'CASH_PAYOUT',
+        },
+        distributionsCount: 2,
+        cashFlowInserted: true,
+        creditedSavingsCount: 0,
+        openingMarkerLogged: true,
+        preview: buildCompactPreview('stamp-v2'),
+      },
+    });
+    await executeYearEndClosing(2026, settings);
+    expect(await getCachedRatPreview(2026)).toBeNull();
+
+    // 3. claimAccruedExMemberShu
+    await seed();
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      success: true,
+      claim: {
+        fiscal_year: 2026,
+        closing_id: 'closing-2026',
+        member_id: 'm-ex-1',
+        member_nrp: '9001',
+        member_nama: 'Eks',
+        settlement_id: 'set-1',
+        amount_paid: 500_000,
+        claim_date: '2027-02-01',
+        cash_flow_id: 'cf-1',
+        payout_status: 'PAID',
+        shu_status: 'DISTRIBUTED',
+      },
+    });
+    await claimAccruedExMemberShu({ fiscalYear: 2026, memberId: 'm-ex-1' });
+    expect(await getCachedRatPreview(2026)).toBeNull();
+
+    // 4. recordPriorYearAdjustment
+    await seed();
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      adjustment: { id: 'adj-1', closed_fiscal_year: 2026, amount: 100_000 },
+    });
+    await recordPriorYearAdjustment({
+      closedFiscalYear: 2026,
+      adjustmentTarget: 'CASH_VAULT',
+      direction: 'INCREASE',
+      amount: 100_000,
+      referenceNo: 'BA-01',
+      reason: 'Koreksi pasca-RAT',
+    });
+    expect(await getCachedRatPreview(2026)).toBeNull();
+
+    // 5. saveMonthlyClosing
+    await seed();
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      closing: {
+        id: 'mc-2026-12',
+        fiscal_year: 2026,
+        period_month: 12,
+        cutoff_date: '2026-12-31',
+      },
+    });
+    await saveMonthlyClosing({
+      snapshot: {
+        fiscalYear: 2026,
+        periodMonth: 12,
+        cutoffDate: '2026-12-31',
+        openingCashBalance: 0,
+        monthlyCashIn: 0,
+        monthlyCashOut: 0,
+        closingCashBalance: 0,
+        totalSavingsBalance: 0,
+        savingsPokok: 0,
+        savingsWajib: 0,
+        savingsBelanja: 0,
+        savingsLebaran: 0,
+        activeLoanCount: 0,
+        totalLoanReceivable: 0,
+        totalStoreCreditReceivable: 0,
+        inventoryValuation: 0,
+        monthlyRevenue: 0,
+        monthlyCogs: 0,
+        monthlyGrossProfit: 0,
+        monthlyFinancingMargin: 0,
+        monthlyOpnameImpact: 0,
+        monthlyOpex: 0,
+        monthlyNetShu: 0,
+        ytdRevenue: 0,
+        ytdCogs: 0,
+        ytdGrossProfit: 0,
+        ytdFinancingMargin: 0,
+        ytdOpnameImpact: 0,
+        ytdOpex: 0,
+        ytdNetShu: 0,
+      } as MonthlyClosingSnapshot,
+    });
+    expect(await getCachedRatPreview(2026)).toBeNull();
+
+    // Verify next loadSyncedRatPreview fetches fresh from D1 after invalidation
+    vi.mocked(apiFetch).mockResolvedValueOnce({ preview: buildCompactPreview('stamp-after-mut') });
+    const afterMut = await loadSyncedRatPreview(2026);
+    expect(afterMut.origin).toBe('D1_LIVE');
+    expect(afterMut.fromCache).toBe(false);
   });
 });
