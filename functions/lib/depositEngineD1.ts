@@ -45,6 +45,7 @@ export interface UpsertConsolidatedCashFlowParams {
   createdBy?: string | null;
   nowIso?: string;
   mergeDescription?: (existingDescription: string | null, nextAmount: number) => string;
+  loanActiveGuard?: { loanId: string; updatedAt: string };
 }
 
 export interface UpsertConsolidatedCashFlowResult {
@@ -273,16 +274,36 @@ export async function prepareUpsertConsolidatedCashFlowStmt(
       ? params.mergeDescription(existing.description, nextAmount)
       : params.description || existing.description || '';
     const nextCategory = params.category || existing.category;
-    const stmt = db
-      .prepare(
-        `UPDATE cash_flow
-         SET amount = ?,
-             description = ?,
-             category = ?,
-             transaction_date = ?
-         WHERE id = ?`
-      )
-      .bind(nextAmount, nextDescription, nextCategory, txDate, existing.id);
+    const stmt = params.loanActiveGuard
+      ? db
+          .prepare(
+            `UPDATE cash_flow
+             SET amount = ?,
+                 description = ?,
+                 category = ?,
+                 transaction_date = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM loans WHERE id = ? AND status = 'active' AND updated_at = ?)`
+          )
+          .bind(
+            nextAmount,
+            nextDescription,
+            nextCategory,
+            txDate,
+            existing.id,
+            params.loanActiveGuard.loanId,
+            params.loanActiveGuard.updatedAt
+          )
+      : db
+          .prepare(
+            `UPDATE cash_flow
+             SET amount = ?,
+                 description = ?,
+                 category = ?,
+                 transaction_date = ?
+             WHERE id = ?`
+          )
+          .bind(nextAmount, nextDescription, nextCategory, txDate, existing.id);
 
     return {
       action: 'updated',
@@ -295,24 +316,47 @@ export async function prepareUpsertConsolidatedCashFlowStmt(
 
   const cashFlowId = crypto.randomUUID();
   const nowIso = params.nowIso || new Date().toISOString();
-  const stmt = db
-    .prepare(
-      `INSERT INTO cash_flow (
-         id, direction, amount, category, reference_id, description,
-         transaction_date, created_by, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      cashFlowId,
-      params.direction,
-      addAmount,
-      params.category,
-      referenceId,
-      params.description,
-      txDate,
-      params.createdBy ?? null,
-      nowIso
-    );
+  const stmt = params.loanActiveGuard
+    ? db
+        .prepare(
+          `INSERT INTO cash_flow (
+             id, direction, amount, category, reference_id, description,
+             transaction_date, created_by, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM loans WHERE id = ? AND status = 'active' AND updated_at = ?)`
+        )
+        .bind(
+          cashFlowId,
+          params.direction,
+          addAmount,
+          params.category,
+          referenceId,
+          params.description,
+          txDate,
+          params.createdBy ?? null,
+          nowIso,
+          params.loanActiveGuard.loanId,
+          params.loanActiveGuard.updatedAt
+        )
+    : db
+        .prepare(
+          `INSERT INTO cash_flow (
+             id, direction, amount, category, reference_id, description,
+             transaction_date, created_by, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          cashFlowId,
+          params.direction,
+          addAmount,
+          params.category,
+          referenceId,
+          params.description,
+          txDate,
+          params.createdBy ?? null,
+          nowIso
+        );
 
   return {
     action: 'inserted',

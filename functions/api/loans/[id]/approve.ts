@@ -14,13 +14,14 @@ import {
   parseJsonBody,
   toIntRupiah,
 } from '../../../lib/d1Helpers';
-import { safeRecalculateDashboardMetrics } from '../../../lib/dashboardMetrics';
+import { buildLoanMetricDeltaUpdate } from '../../../lib/dashboardMetrics';
 import { buildMarkFiscalMonthDirtyStmt } from '../../../lib/fiscalMonthlySummary';
 import {
   buildBumpActiveLoansSyncStmt,
   buildLoanRefPrefixSafeBatchRef,
   buildUpdateLoanEngineStmt,
   checkActiveSameTypeLoan,
+  fetchActiveLoansSyncVersion,
   hydrateLoanEngineState,
   prepareUpsertLoanConsolidatedCashFlowStmt,
   type LoanD1Row,
@@ -50,6 +51,7 @@ interface ApproveLoanRow extends LoanD1Row {
   updated_at: string | null;
   member_nrp: string;
   member_nama: string;
+  member_satker?: string | null;
   lt_code: string | null;
   lt_name: string | null;
   lt_financing_scheme: string | null;
@@ -163,7 +165,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   const loan = await context.env.DB.prepare(
     `SELECT
        l.*,
-       a.nrp AS member_nrp, a.nama AS member_nama,
+       a.nrp AS member_nrp, a.nama AS member_nama, a.satker AS member_satker,
        lt.code AS lt_code, lt.name AS lt_name, lt.financing_scheme AS lt_financing_scheme
      FROM loans l
      JOIN anggota a ON a.id = l.member_id
@@ -319,6 +321,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const statements: D1PreparedStatement[] = [];
   let totalRefinanceSettled = 0;
+  let oldRemainingPrincipalSum = 0;
   const settledOldLoanIds: string[] = [];
   const settledOldLoanNumbers: string[] = [];
   let oldLoanCashFlowStmt: D1PreparedStatement | null = null;
@@ -367,6 +370,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
       const settledAmount = toIntRupiah(settlement.settledEntry.amount, 0);
       totalRefinanceSettled = settledAmount;
+      oldRemainingPrincipalSum += Math.max(0, toIntRupiah(oldState.remaining_principal, 0));
       settledOldLoanIds.push(targetOldLoan.id);
       settledOldLoanNumbers.push(oldLoanCode);
 
@@ -404,6 +408,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
           transactionDate: effectiveDate,
           createdBy: context.data.user!.id,
           nowIso,
+          loanActiveGuard: { loanId: loan.id, updatedAt: nowIso },
         });
         oldLoanCashFlowStmt = cfInPrepared.stmt;
       }
@@ -453,6 +458,8 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   }
 
   // 2) UPDATE akad baru menjadi status = 'active' (setelah statement akad lama -> 'paid')
+  // Guard atomik `status = 'pending'` + optimistic lock `updated_at` mencegah double-approval
+  const newLoanUpdateIndex = statements.length;
   statements.push(
     buildUpdateLoanEngineStmt(
       context.env.DB,
@@ -461,6 +468,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       newEngineState,
       {
         newUpdatedAt: nowIso,
+        expectedStatus: 'pending',
         clearSettlementOnReopen: true,
         extraSetsSql: [
           'start_date = ?',
@@ -487,6 +495,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   );
 
   // 3) Arus kas kompensasi Top-Up (in) + pencairan pinjaman baru (out)
+  // Dilindungi WHERE EXISTS (loans.id = ? AND status = 'active' AND updated_at = nowIso) agar 0 duplikat pada race
   if (oldLoanCashFlowStmt) {
     statements.push(oldLoanCashFlowStmt);
   }
@@ -514,6 +523,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       transactionDate: effectiveDate,
       createdBy: context.data.user!.id,
       nowIso,
+      loanActiveGuard: { loanId: loan.id, updatedAt: nowIso },
     });
     if (cfOutPrepared.stmt) {
       statements.push(cfOutPrepared.stmt);
@@ -528,8 +538,9 @@ export const onRequestPost: AppPagesFunction = async (context) => {
   // 4) 1x bump sync_versions('active_loans')
   statements.push(buildBumpActiveLoansSyncStmt(context.env.DB));
 
+  let batchResults: D1Result[] = [];
   try {
-    await executeChunkedBatch(context.env.DB, statements, 40);
+    batchResults = await executeChunkedBatch(context.env.DB, statements, 40);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
     if (msg.includes('uq_loans_active_member_type') || msg.includes('unique constraint')) {
@@ -543,16 +554,83 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     throw err;
   }
 
-  await safeRecalculateDashboardMetrics(context.env.DB);
+  // Verifikasi atomik: jika UPDATE akad baru mengubah 0 baris, request paralel kalah lomba -> 409 Conflict
+  const newLoanUpdateChanges = Number(batchResults[newLoanUpdateIndex]?.meta?.changes ?? 0);
+  if (newLoanUpdateChanges === 0) {
+    return jsonResponse(
+      {
+        error: 'Pengajuan pinjaman sudah diproses atau berubah status oleh proses lain. Muat ulang halaman.',
+      },
+      409
+    );
+  }
 
-  const updatedLoan = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
-    .bind(loan.id)
-    .first<Record<string, unknown>>();
+  // 5) Update inkremental dashboard_metrics (0 full table scan loans)
+  const isTopUpSettlement = settledOldLoanIds.length > 0;
+  const activeLoansCountDelta = isTopUpSettlement ? 1 - settledOldLoanIds.length : 1;
+  const activeLoansBalanceDelta = isTopUpSettlement
+    ? newEngineState.remaining_principal - oldRemainingPrincipalSum
+    : newEngineState.remaining_principal;
+  const paidOffLoansYearCountDelta = isTopUpSettlement ? settledOldLoanIds.length : 0;
+
+  try {
+    await buildLoanMetricDeltaUpdate(context.env.DB, {
+      activeLoansCountDelta,
+      activeLoansBalanceDelta,
+      paidOffLoansYearCountDelta,
+      yearWib: Number.isFinite(effYear) ? effYear : undefined,
+      nowIso,
+    }).run();
+  } catch (metricErr) {
+    console.warn('[approve] incremental dashboard_metrics update failed:', metricErr);
+  }
+
+  const [updatedLoan, syncVersion] = await Promise.all([
+    context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
+      .bind(loan.id)
+      .first<Record<string, unknown>>(),
+    fetchActiveLoansSyncVersion(context.env.DB),
+  ]);
+
+  const updatedLoanPatch: Record<string, unknown> = {
+    ...(updatedLoan ?? loan),
+    id: loan.id,
+    loan_number: loan.loan_number,
+    member_id: loan.member_id,
+    member_name: loan.member_nama,
+    member_nama: loan.member_nama,
+    member_nrp: loan.member_nrp,
+    member_satker: loan.member_satker ?? null,
+    loan_type_code: loanTypeCode,
+    loan_type_name: loan.lt_name ?? null,
+    status: 'active',
+    sisa_pinjaman: newEngineState.remaining_principal,
+    remaining_principal: newEngineState.remaining_principal,
+    paid_principal: newEngineState.paid_principal,
+    paid_terms_count: newEngineState.paid_terms_count,
+    monthly_installment: newEngineState.monthly_installment,
+    last_installment_amount: newEngineState.last_installment_amount,
+    first_due_period: newEngineState.first_due_period,
+    next_unpaid_period: newEngineState.next_unpaid_period,
+    start_date: effectiveDate,
+    transaction_date: effectiveDate,
+    disbursed_at: effectiveDate,
+    approved_by: context.data.user!.id,
+    approved_at: effectiveDate,
+    refinanced_loan_id: effectiveRefinancedId,
+    topup_settlement_amount: effectiveSettlementAmt,
+    notes: updatedNewNotes,
+    updated_at: nowIso,
+  };
 
   return jsonResponse(
     {
       success: true,
       loan: updatedLoan,
+      updated_loan: updatedLoanPatch,
+      settled_loan_id: settledOldLoanIds[0] ?? null,
+      settled_loan_ids: settledOldLoanIds,
+      sync_version: syncVersion,
       schedulesCount: 0,
       virtualSchedulesCount: tenorInt,
       refinancedSettlement: {

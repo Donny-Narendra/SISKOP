@@ -76,6 +76,7 @@ export interface BuildUpdateLoanEngineOptions {
   newUpdatedAt?: string;
   clearSettlementOnReopen?: boolean;
   settledDate?: string | null;
+  expectedStatus?: string;
   extraSetsSql?: string[];
   extraBindings?: unknown[];
 }
@@ -94,6 +95,7 @@ export interface UpsertLoanConsolidatedCashFlowParams {
   createdBy?: string | null;
   nowIso?: string;
   mergeDescription?: (existingDescription: string | null, nextAmount: number) => string;
+  loanActiveGuard?: { loanId: string; updatedAt: string };
 }
 
 export interface DecrementLoanConsolidatedCashFlowParams {
@@ -322,6 +324,11 @@ export function buildUpdateLoanEngineStmt(
     ...extraSets,
   ];
 
+  const expectedStatus =
+    typeof options.expectedStatus === 'string' && options.expectedStatus.trim()
+      ? options.expectedStatus.trim()
+      : null;
+
   const baseBindings: unknown[] = [
     loanTypeCode,
     firstDuePeriod,
@@ -343,20 +350,23 @@ export function buildUpdateLoanEngineStmt(
     newUpdatedAt,
     ...extraBindings,
     loanId,
+    ...(expectedStatus ? [expectedStatus] : []),
     prevUpdatedAt ?? null,
   ];
+
+  const statusGuardSql = expectedStatus ? '\n  AND status = ?' : '';
 
   if (extraSets.length > 0) {
     const sql = `UPDATE loans
 SET ${setClauses.join(',\n    ')}
-WHERE id = ?
+WHERE id = ?${statusGuardSql}
   AND COALESCE(updated_at, '') = COALESCE(?, '')`;
     return db.prepare(sql).bind(...baseBindings);
   }
 
   const sql = `UPDATE loans
 SET ${setClauses.join(',\n    ')}
-WHERE id = ?
+WHERE id = ?${statusGuardSql}
   AND COALESCE(updated_at, '') = COALESCE(?, '')
   AND (
     COALESCE(loan_type_code, '') != COALESCE(?, '')
@@ -434,6 +444,7 @@ export async function prepareUpsertLoanConsolidatedCashFlowStmt(
     createdBy: params.createdBy ?? null,
     nowIso: params.nowIso,
     mergeDescription: params.mergeDescription,
+    loanActiveGuard: params.loanActiveGuard,
   });
 }
 
@@ -483,7 +494,7 @@ export async function checkActiveSameTypeLoan(
        FROM loans l
        LEFT JOIN loan_types lt ON l.loan_type_id = lt.id
        WHERE l.member_id = ?
-         AND LOWER(l.status) = 'active'
+         AND l.status IN ('active', 'ACTIVE')
          AND UPPER(COALESCE(NULLIF(l.loan_type_code, ''), lt.code, '')) = ?
          ${whereExclude}
        ORDER BY COALESCE(l.disbursed_at, l.approved_at, l.transaction_date, l.created_at) ASC
@@ -808,4 +819,19 @@ export async function pruneArchivedLoanMonthlySummaryInD1(
     prunedLoansCount: updateStmts.length,
     blocked: false,
   };
+}
+
+/**
+ * Mengambil versi sinkronisasi terbaru untuk `active_loans` (untuk in-place patch IndexedDB).
+ */
+export async function fetchActiveLoansSyncVersion(db: D1Database): Promise<number | undefined> {
+  try {
+    const row = await db
+      .prepare("SELECT version FROM sync_versions WHERE table_name = 'active_loans' LIMIT 1")
+      .first<{ version?: number | string | null }>();
+    const parsed = Number(row?.version);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
+  } catch {
+    return undefined;
+  }
 }

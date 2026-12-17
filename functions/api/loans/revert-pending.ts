@@ -18,7 +18,8 @@ interface TargetLoanRow {
   payment_history_json: string | null;
 }
 
-const NON_REVERTABLE_STATUSES_SQL = "('pending', 'draft', 'rejected')";
+const REVERTABLE_STATUSES_SQL =
+  "('active', 'ACTIVE', 'approved', 'APPROVED', 'berjalan', 'BERJALAN', 'disbursed', 'DISBURSED', 'paid', 'PAID', 'paid_off', 'PAID_OFF', 'completed', 'COMPLETED')";
 const NON_REVERTABLE_STATUS_SET = new Set(['pending', 'draft', 'rejected']);
 
 function hasRecordedLoanPayments(loan: TargetLoanRow): boolean {
@@ -98,7 +99,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
       `SELECT id, loan_number, status, principal_amount, amount,
               paid_terms_count, paid_principal, payment_history_json
        FROM loans
-       WHERE LOWER(COALESCE(status, '')) NOT IN ${NON_REVERTABLE_STATUSES_SQL}`
+       WHERE status IN ${REVERTABLE_STATUSES_SQL}`
     ).all<TargetLoanRow>();
 
     targetLoans = targetLoansRes.results ?? [];
@@ -142,7 +143,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
         `DELETE FROM cash_flow
          WHERE reference_id IN (
            SELECT id FROM loans
-           WHERE LOWER(COALESCE(status, '')) NOT IN ${NON_REVERTABLE_STATUSES_SQL}
+           WHERE status IN ${REVERTABLE_STATUSES_SQL}
          )`
       );
 
@@ -185,7 +186,7 @@ export const onRequestPost: AppPagesFunction = async (context) => {
              approved_at = NULL,
              disbursed_at = NULL,
              updated_at = ?
-         WHERE LOWER(COALESCE(status, '')) NOT IN ${NON_REVERTABLE_STATUSES_SQL}`
+         WHERE status IN ${REVERTABLE_STATUSES_SQL}`
       ).bind(nowIso);
 
   const batchStmts: D1PreparedStatement[] = [

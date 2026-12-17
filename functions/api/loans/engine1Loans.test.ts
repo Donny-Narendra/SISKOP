@@ -415,7 +415,7 @@ function createStatefulEngine1Db(seed?: {
     // checkActiveSameTypeLoan
     if (
       norm.includes('FROM loans l') &&
-      norm.includes("LOWER(l.status) = 'active'") &&
+      (norm.includes("LOWER(l.status) = 'active'") || norm.includes("l.status IN ('active', 'ACTIVE')")) &&
       norm.includes("UPPER(COALESCE(NULLIF(l.loan_type_code, ''), lt.code, '')) = ?")
     ) {
       const memberId = String(bindings[0] ?? '');
@@ -538,6 +538,9 @@ function createStatefulEngine1Db(seed?: {
     if (norm.includes('FROM cashier_shifts') && norm.includes("status = 'open'")) {
       return { id: 'shift-1' };
     }
+    if (norm.includes("SELECT version FROM sync_versions WHERE table_name = 'active_loans'")) {
+      return { version: syncVersions.get('active_loans') ?? 0 };
+    }
     if (norm.includes('FROM fiscal_monthly_summaries')) {
       return null;
     }
@@ -555,6 +558,17 @@ function createStatefulEngine1Db(seed?: {
     executedSql.push({ sql, bindings });
     const norm = sql.replace(/\s+/g, ' ').trim();
 
+    if (norm === 'SELECT status, COUNT(*) AS cnt FROM loans GROUP BY status') {
+      const countsMap = new Map<string, number>();
+      for (const l of loans) {
+        const key = String(l.status ?? '');
+        countsMap.set(key, (countsMap.get(key) ?? 0) + 1);
+      }
+      return {
+        results: Array.from(countsMap.entries()).map(([status, cnt]) => ({ status, cnt })),
+        success: true,
+      };
+    }
     if (norm.startsWith('SELECT id, nrp, nama, satker FROM anggota')) {
       return {
         results: members.map((m) => ({ id: m.id, nrp: m.nrp, nama: m.nama, satker: m.satker })),
@@ -914,9 +928,12 @@ function createStatefulEngine1Db(seed?: {
 
     // 3. buildUpdateLoanEngineStmt
     if (norm.startsWith('UPDATE loans SET loan_type_code = ?, first_due_period = ?')) {
-      const setMatch = norm.match(/^UPDATE loans SET (.+?) WHERE id = \? AND COALESCE\(updated_at, ''\) = COALESCE\(\?, ''\)/);
+      const setMatch = norm.match(
+        /^UPDATE loans SET (.+?) WHERE id = \? (AND status = \? )?AND COALESCE\(updated_at, ''\) = COALESCE\(\?, ''\)/
+      );
       if (setMatch) {
         const assignments = extractSetAssignments(setMatch[1]!);
+        const hasStatusGuard = Boolean(setMatch[2]);
         let bindIdx = 0;
         const patch: Record<string, unknown> = {};
         for (const assign of assignments) {
@@ -929,9 +946,13 @@ function createStatefulEngine1Db(seed?: {
           }
         }
         const targetId = String(bindings[bindIdx] ?? '');
-        const prevUpdatedAt = bindings[bindIdx + 1] ?? null;
+        const expectedStatus = hasStatusGuard ? String(bindings[bindIdx + 1] ?? '') : null;
+        const prevUpdatedAt = hasStatusGuard ? bindings[bindIdx + 2] ?? null : bindings[bindIdx + 1] ?? null;
         const target = loans.find((l) => l.id === targetId);
         if (!target || (target.updated_at ?? '') !== String(prevUpdatedAt ?? '')) {
+          return { success: true, meta: { changes: 0 } };
+        }
+        if (expectedStatus !== null && target.status !== expectedStatus) {
           return { success: true, meta: { changes: 0 } };
         }
         const nextRow: LoanRow = {
@@ -949,6 +970,9 @@ function createStatefulEngine1Db(seed?: {
       const [notes, updatedAt, id] = bindings;
       const target = loans.find((l) => l.id === String(id));
       if (!target) return { success: true, meta: { changes: 0 } };
+      if (norm.includes("AND status = 'pending'") && target.status !== 'pending') {
+        return { success: true, meta: { changes: 0 } };
+      }
       target.status = 'rejected';
       target.notes = notes === null ? null : String(notes);
       target.updated_at = String(updatedAt);
@@ -1041,6 +1065,16 @@ function createStatefulEngine1Db(seed?: {
           created_at: String(createdAt),
         });
       } else {
+        if (norm.includes("WHERE EXISTS (SELECT 1 FROM loans WHERE id = ? AND status = 'active' AND updated_at = ?)")) {
+          const guardLoanId = String(bindings[9] ?? '');
+          const guardUpdatedAt = String(bindings[10] ?? '');
+          const matchedLoan = loans.find(
+            (l) => l.id === guardLoanId && l.status === 'active' && l.updated_at === guardUpdatedAt
+          );
+          if (!matchedLoan) {
+            return { success: true, meta: { changes: 0 } };
+          }
+        }
         const [id, direction, amount, category, referenceId, description, txDate, createdBy, createdAt] =
           bindings;
         cashFlows.push({
@@ -1059,6 +1093,16 @@ function createStatefulEngine1Db(seed?: {
     }
     if (norm.startsWith('UPDATE cash_flow SET amount = ?, description = ?, category = ?, transaction_date = ? WHERE id = ?')) {
       const [amount, description, category, txDate, id] = bindings;
+      if (norm.includes("AND EXISTS (SELECT 1 FROM loans WHERE id = ? AND status = 'active' AND updated_at = ?)")) {
+        const guardLoanId = String(bindings[5] ?? '');
+        const guardUpdatedAt = String(bindings[6] ?? '');
+        const matchedLoan = loans.find(
+          (l) => l.id === guardLoanId && l.status === 'active' && l.updated_at === guardUpdatedAt
+        );
+        if (!matchedLoan) {
+          return { success: true, meta: { changes: 0 } };
+        }
+      }
       const target = cashFlows.find((cf) => cf.id === String(id));
       if (!target) return { success: true, meta: { changes: 0 } };
       target.amount = Number(amount);
@@ -2441,5 +2485,154 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     });
 
     assertCleanEngine1Invariants(db, bodies);
+  });
+
+  it('hardens approve.ts & reject.ts against race conditions (409 Conflict + 0 duplicate cash_flow), uses incremental dashboard_metrics, returns patch payload, and serves lightweight approval_counts', async () => {
+    const db = createStatefulEngine1Db({
+      members: [
+        makeMember('m-1', '90090001', 'Budi Santoso'),
+        makeMember('m-2', '90090002', 'Siti Aminah'),
+        makeMember('m-3', '90090003', 'Agus Wijaya'),
+      ],
+    });
+    const pendingRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-1',
+        loan_type_code: 'REGULER',
+        principal_amount: 12_000_000,
+        tenor: 12,
+        transaction_date: '2026-04-01',
+      })
+    );
+    expect(pendingRes.status).toBe(201);
+    const pendingLoan = ((await pendingRes.json()) as { loan: { id: string } }).loan;
+
+    // 1. Lightweight ?mode=approval_counts (0 JOIN anggota/loan_types)
+    const beforeCountsSqlLen = db.executedSql.length;
+    const countsRes = await loansListGet(
+      makeContext('https://example.com/api/loans?mode=approval_counts', 'GET', db)
+    );
+    expect(countsRes.status).toBe(200);
+    const countsBody = (await countsRes.json()) as {
+      pending: number;
+      approved: number;
+      rejected: number;
+      paid: number;
+      total: number;
+    };
+    expect(countsBody).toEqual({ pending: 1, approved: 0, rejected: 0, paid: 0, total: 1 });
+    const countsQueries = db.executedSql.slice(beforeCountsSqlLen).map((q) => q.sql);
+    expect(countsQueries.some((s) => s.includes('GROUP BY status'))).toBe(true);
+    expect(countsQueries.some((s) => s.includes('JOIN anggota'))).toBe(false);
+
+    // 2. Normal approve: incremental dashboard_metrics + updated_loan + sync_version
+    const beforeApproveSqlLen = db.executedSql.length;
+    const approveRes = await loanApprovePost(
+      makeContext(
+        `https://example.com/api/loans/${pendingLoan.id}/approve`,
+        'POST',
+        db,
+        { disbursed_date: '2026-04-01' },
+        { id: pendingLoan.id }
+      )
+    );
+    expect(approveRes.status).toBe(200);
+    const approveBody = (await approveRes.json()) as {
+      success: boolean;
+      updated_loan?: Record<string, unknown>;
+      settled_loan_id?: string | null;
+      sync_version?: number;
+    };
+    expect(approveBody.success).toBe(true);
+    expect(approveBody.updated_loan?.id).toBe(pendingLoan.id);
+    expect(approveBody.updated_loan?.status).toBe('active');
+    expect(approveBody.settled_loan_id).toBeNull();
+    expect(typeof approveBody.sync_version).toBe('number');
+
+    const approveQueries = db.executedSql.slice(beforeApproveSqlLen);
+    expect(
+      approveQueries.some((q) => q.sql.includes('UPDATE dashboard_metrics') && q.sql.includes('active_loans_count + ?'))
+    ).toBe(true);
+    // 0 full table scan recalculation queries (INSERT OR REPLACE INTO dashboard_metrics)
+    expect(approveQueries.some((q) => q.sql.includes('INSERT OR REPLACE INTO dashboard_metrics'))).toBe(false);
+    expect(approveQueries.some((q) => q.sql.includes("AND status = 'pending'"))).toBe(false);
+    expect(approveQueries.some((q) => q.sql.includes('AND status = ?'))).toBe(true);
+    expect(approveQueries.some((q) => q.sql.includes("WHERE EXISTS (SELECT 1 FROM loans WHERE id = ? AND status = 'active' AND updated_at = ?)"))).toBe(true);
+
+    // 3. Simulate race condition on approve.ts where UPDATE loans returns meta.changes = 0 -> 409 Conflict + 0 duplicate cash_flow
+    const raceLoanRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-2',
+        loan_type_code: 'REGULER',
+        principal_amount: 6_000_000,
+        tenor: 6,
+        transaction_date: '2026-04-02',
+      })
+    );
+    const raceLoan = ((await raceLoanRes.json()) as { loan: { id: string } }).loan;
+    const cashFlowCountBeforeRace = db.state.cashFlows.length;
+
+    const origBatch = db.batch.bind(db);
+    db.batch = async (stmts: Parameters<typeof origBatch>[0]) => {
+      // Simulate concurrent winner already transitioning loan to 'active' with a different updated_at before batch runs
+      const row = db.state.loans.find((l) => l.id === raceLoan.id);
+      if (row) {
+        row.status = 'active';
+        row.updated_at = '2026-04-02T00:00:00.001Z';
+      }
+      return origBatch(stmts);
+    };
+
+    const raceApproveRes = await loanApprovePost(
+      makeContext(
+        `https://example.com/api/loans/${raceLoan.id}/approve`,
+        'POST',
+        db,
+        { disbursed_date: '2026-04-02' },
+        { id: raceLoan.id }
+      )
+    );
+    db.batch = origBatch;
+    expect(raceApproveRes.status).toBe(409);
+    expect(db.state.cashFlows.length).toBe(cashFlowCountBeforeRace);
+
+    // 4. Simulate race condition on reject.ts where status changed before UPDATE -> 409 Conflict
+    const rejectRaceLoanRes = await loansCreatePost(
+      makeContext('https://example.com/api/loans', 'POST', db, {
+        member_id: 'm-3',
+        loan_type_code: 'REGULER',
+        principal_amount: 5_000_000,
+        tenor: 5,
+        transaction_date: '2026-04-03',
+      })
+    );
+    const rejectRaceLoan = ((await rejectRaceLoanRes.json()) as { loan: { id: string } }).loan;
+
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes("SET status = 'rejected'") && sql.includes("AND status = 'pending'")) {
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args: unknown[]) => {
+          const bound = origBind(...args);
+          const target = db.state.loans.find((l) => l.id === rejectRaceLoan.id);
+          if (target) target.status = 'rejected';
+          return bound;
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const rejectRaceRes = await loanRejectPost(
+      makeContext(
+        `https://example.com/api/loans/${rejectRaceLoan.id}/reject`,
+        'POST',
+        db,
+        { reason: 'Double reject race' },
+        { id: rejectRaceLoan.id }
+      )
+    );
+    db.prepare = origPrepare;
+    expect(rejectRaceRes.status).toBe(409);
   });
 });

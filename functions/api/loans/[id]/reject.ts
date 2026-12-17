@@ -44,13 +44,22 @@ export const onRequestPost: AppPagesFunction = async (context) => {
 
   const nowIso = new Date().toISOString();
 
-  await context.env.DB.prepare(
+  const updateRes = await context.env.DB.prepare(
     `UPDATE loans
      SET status = 'rejected', notes = ?, updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND status = 'pending'`
   )
     .bind(nextNotes, nowIso, id)
     .run();
+
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    return jsonResponse(
+      {
+        error: 'Pengajuan pinjaman sudah diproses atau tidak lagi berstatus pending.',
+      },
+      409
+    );
+  }
 
   const updated = await context.env.DB.prepare('SELECT * FROM loans WHERE id = ? LIMIT 1')
     .bind(id)

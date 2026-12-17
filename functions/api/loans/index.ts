@@ -373,6 +373,38 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   }
 
   const url = new URL(request.url);
+  const mode = (url.searchParams.get('mode') || '').trim().toLowerCase();
+
+  // Mode ringan khusus badge tab /admin/approval: 1 query agregasi tanpa JOIN anggota/loan_types
+  if (mode === 'approval_counts') {
+    const res = await env.DB.prepare(
+      'SELECT status, COUNT(*) AS cnt FROM loans GROUP BY status'
+    ).all<{ status: string | null; cnt: number | string }>();
+
+    let pending = 0;
+    let approved = 0;
+    let rejected = 0;
+    let paid = 0;
+    let total = 0;
+
+    for (const row of res.results ?? []) {
+      const cnt = Math.max(0, Math.trunc(Number(row.cnt) || 0));
+      const normalized = String(row.status || '').trim().toLowerCase();
+      total += cnt;
+      if (normalized === 'pending') {
+        pending += cnt;
+      } else if (RUNNING_STATUS_SET.has(normalized)) {
+        approved += cnt;
+      } else if (normalized === 'rejected') {
+        rejected += cnt;
+      } else if (CLOSED_STATUS_SET.has(normalized)) {
+        paid += cnt;
+      }
+    }
+
+    return jsonResponse({ pending, approved, rejected, paid, total }, 200);
+  }
+
   const scope = (url.searchParams.get('scope') || '').trim().toLowerCase();
   const realtimeParam = (url.searchParams.get('realtime') || '').trim().toLowerCase();
   const isRealtime = realtimeParam === '1' || realtimeParam === 'true';
