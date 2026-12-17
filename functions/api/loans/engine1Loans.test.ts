@@ -732,11 +732,19 @@ function createStatefulEngine1Db(seed?: {
       return { results: rows, success: true };
     }
 
-    // audit-orphan/scan.ts 9-table selectors
+    // audit-orphan/scan.ts selectors
+    if (norm.includes('FROM cash_flow') && norm.includes('WHERE transaction_date >= ? AND transaction_date <= ?')) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: cashFlows.filter((cf) => cf.transaction_date >= start && cf.transaction_date <= end),
+        success: true,
+      };
+    }
     if (norm.startsWith('SELECT id, direction, amount, category, reference_id, description, transaction_date, created_at FROM cash_flow')) {
       return { results: [...cashFlows], success: true };
     }
-    if (norm.includes('FROM loans') && norm.includes('yearly_summary_json FROM loans') && !norm.includes('WHERE')) {
+    if (norm.includes('FROM loans') && !norm.includes('WHERE')) {
       return { results: [...loans], success: true };
     }
     if (norm.includes('FROM loan_schedules')) {
@@ -750,6 +758,22 @@ function createStatefulEngine1Db(seed?: {
     }
     if (norm.includes('FROM deposit_transactions')) {
       return { results: [], success: true };
+    }
+    if (
+      norm.includes('FROM sales') &&
+      norm.includes("sale_status = 'completed' AND transaction_date >= ? AND transaction_date <= ?")
+    ) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: sales.filter(
+          (s) =>
+            String((s as unknown as { sale_status?: string }).sale_status || 'completed') === 'completed' &&
+            String((s as unknown as { transaction_date?: string }).transaction_date || '2026-01-15') >= start &&
+            String((s as unknown as { transaction_date?: string }).transaction_date || '2026-01-15') <= end
+        ),
+        success: true,
+      };
     }
     if (norm.includes('FROM sales') && !norm.includes('WHERE')) {
       return { results: [...sales], success: true };
@@ -2200,6 +2224,17 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     blkLoan.paid_principal = 1_000_000;
     blkLoan.paid_terms_count = 1;
     blkLoan.next_unpaid_period = null;
+    blkLoan.payment_history_json = JSON.stringify([
+      {
+        ref: 'PINJ-BATCH-2024-07-POLRES',
+        date: '2024-07-10',
+        period: '2024-07',
+        kind: 'REGULAR',
+        from_term: 1,
+        to_term: 1,
+        amount: 1_000_000,
+      },
+    ]);
 
     const pruneSuccess = await pruneSummariesPost(
       makeContext('https://example.com/api/loans/prune-summaries', 'POST', db, { year: 2024 })
@@ -2378,19 +2413,28 @@ describe('Engine 1 Backend D1 Integration Contract — 1 Baris + Virtual Schedul
     );
 
     const scanRes = await auditOrphanScanGet(
-      makeContext('https://example.com/api/audit-orphan/scan', 'GET', db)
+      makeContext('https://example.com/api/audit-orphan/scan?year=2026', 'GET', db)
     );
     expect(scanRes.status).toBe(200);
     const scanBody = (await scanRes.json()) as {
-      items: Array<unknown>;
-      summary: { totalCount: number; cashFlowOrphanCount: number; missingSyncCount: number };
+      year: number;
+      totalIssues: number;
+      summaryByCategory: Record<string, number>;
+      issues: Array<unknown>;
+      summary: { totalCount: number };
     };
     bodies.push(scanBody);
-    expect(scanBody.items).toHaveLength(0);
+    expect(scanBody.year).toBe(2026);
+    expect(scanBody.issues).toHaveLength(0);
+    expect(scanBody.totalIssues).toBe(0);
     expect(scanBody.summary.totalCount).toBe(0);
-    expect(scanBody.summary.cashFlowOrphanCount).toBe(0);
-    expect(scanBody.summary.missingSyncCount).toBe(0);
+    expect(scanBody.summaryByCategory).toEqual({
+      engine1_loans: 0,
+      engine2_deposits: 0,
+      engine3_flexible_credits: 0,
+      cash_flow_integrity: 0,
+    });
 
-    assertCleanEngine1Invariants(db, bodies, { allowLegacyReadOnlySelects: true });
+    assertCleanEngine1Invariants(db, bodies);
   });
 });

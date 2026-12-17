@@ -353,7 +353,15 @@ function createStatefulEngine3Db(seed?: {
       return { results: [], success: true };
     }
 
-    // audit-orphan/scan.ts table readers
+    // audit-orphan/scan.ts selectors
+    if (norm.includes('FROM cash_flow') && norm.includes('WHERE transaction_date >= ? AND transaction_date <= ?')) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: cashFlows.filter((cf) => cf.transaction_date >= start && cf.transaction_date <= end),
+        success: true,
+      };
+    }
     if (norm.includes('FROM cash_flow') && !norm.includes('WHERE')) {
       return { results: [...cashFlows], success: true };
     }
@@ -374,6 +382,22 @@ function createStatefulEngine3Db(seed?: {
     }
     if (norm.includes('FROM deposit_transactions') && !norm.includes('WHERE')) {
       return { results: [], success: true };
+    }
+    if (
+      norm.includes('FROM sales') &&
+      norm.includes("sale_status = 'completed' AND transaction_date >= ? AND transaction_date <= ?")
+    ) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: sales.filter(
+          (s) =>
+            s.sale_status === 'completed' &&
+            String((s as unknown as { transaction_date?: string }).transaction_date || '2026-03-11') >= start &&
+            String((s as unknown as { transaction_date?: string }).transaction_date || '2026-03-11') <= end
+        ),
+        success: true,
+      };
     }
     if (norm.includes('FROM sales') && !norm.includes('WHERE')) {
       return { results: [...sales], success: true };
@@ -1558,21 +1582,30 @@ describe('Engine 3 Backend D1 Contract — flexible_credits (Piutang Bergulir)',
     // Pastikan belum ada query legacy sama sekali sebelum audit-orphan/scan
     assertCleanEngine3D1Invariants(db);
 
-    // 4. GET /api/audit-orphan/scan -> 0 false-positive
+    // 4. GET /api/audit-orphan/scan?year=2026 -> 0 false-positive & 0 legacy reads
     const scanRes = await auditOrphanScanGet(
-      makeContext('https://example.com/api/audit-orphan/scan', 'GET', db)
+      makeContext('https://example.com/api/audit-orphan/scan?year=2026', 'GET', db)
     );
     expect(scanRes.status).toBe(200);
     const scanBody = (await scanRes.json()) as {
-      items: unknown[];
-      summary: { totalCount: number; cashFlowOrphanCount: number; missingSyncCount: number };
+      year: number;
+      totalIssues: number;
+      summaryByCategory: Record<string, number>;
+      issues: unknown[];
+      summary: { totalCount: number };
     };
-    expect(scanBody.items).toHaveLength(0);
+    expect(scanBody.year).toBe(2026);
+    expect(scanBody.issues).toHaveLength(0);
+    expect(scanBody.totalIssues).toBe(0);
     expect(scanBody.summary.totalCount).toBe(0);
-    expect(scanBody.summary.cashFlowOrphanCount).toBe(0);
-    expect(scanBody.summary.missingSyncCount).toBe(0);
+    expect(scanBody.summaryByCategory).toEqual({
+      engine1_loans: 0,
+      engine2_deposits: 0,
+      engine3_flexible_credits: 0,
+      cash_flow_integrity: 0,
+    });
 
-    assertCleanEngine3D1Invariants(db, { allowAuditScanLegacyReads: true });
+    assertCleanEngine3D1Invariants(db);
   });
 
   it('requires manual due_date, supports parallel active cycles per credit_type, enforces Admin overdue_override and rejects inactive admin credentials (403)', async () => {

@@ -86,6 +86,7 @@ interface MemberDepositRow {
   deposit_type_code: string | null;
   balance: number;
   total_in_all_time: number;
+  total_out_all_time?: number;
   last_paid_period: string | null;
   status: string;
   is_terminated: number;
@@ -403,6 +404,14 @@ function createSisaKliringTestDb(seed?: {
     }
 
     // audit-orphan/scan.ts selectors
+    if (norm.includes('FROM cash_flow') && norm.includes('WHERE transaction_date >= ? AND transaction_date <= ?')) {
+      const start = String(bindings[0] ?? '');
+      const end = String(bindings[1] ?? '');
+      return {
+        results: cashFlows.filter((cf) => cf.transaction_date >= start && cf.transaction_date <= end),
+        success: true,
+      };
+    }
     if (norm.includes('FROM cash_flow') && !norm.includes('WHERE')) {
       return { results: [...cashFlows], success: true };
     }
@@ -941,6 +950,7 @@ describe('Phase 119.4 SISA_KLIRING Auto-Transitions, Orphan Audit & Dashboard Me
           deposit_type_code: 'WAJIB',
           balance: 0,
           total_in_all_time: 500_000,
+          total_out_all_time: 500_000,
           last_paid_period: '2026-02',
           status: 'CLOSED',
           is_terminated: 1,
@@ -1000,17 +1010,26 @@ describe('Phase 119.4 SISA_KLIRING Auto-Transitions, Orphan Audit & Dashboard Me
     });
 
     const scanRes = await auditOrphanScanGet(
-      makeContext('https://example.com/api/audit-orphan/scan', 'GET', db)
+      makeContext('https://example.com/api/audit-orphan/scan?year=2026', 'GET', db)
     );
     expect(scanRes.status).toBe(200);
     const scanBody = (await scanRes.json()) as {
-      items: unknown[];
-      summary: { totalCount: number; cashFlowOrphanCount: number; missingSyncCount: number };
+      year: number;
+      totalIssues: number;
+      summaryByCategory: Record<string, number>;
+      issues: unknown[];
+      summary: { totalCount: number };
     };
-    expect(scanBody.items).toHaveLength(0);
+    expect(scanBody.year).toBe(2026);
+    expect(scanBody.issues).toHaveLength(0);
+    expect(scanBody.totalIssues).toBe(0);
     expect(scanBody.summary.totalCount).toBe(0);
-    expect(scanBody.summary.cashFlowOrphanCount).toBe(0);
-    expect(scanBody.summary.missingSyncCount).toBe(0);
+    expect(scanBody.summaryByCategory).toEqual({
+      engine1_loans: 0,
+      engine2_deposits: 0,
+      engine3_flexible_credits: 0,
+      cash_flow_integrity: 0,
+    });
     expect(db.getAuditLogTouches()).toHaveLength(0);
   });
 
