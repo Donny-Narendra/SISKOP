@@ -6,18 +6,24 @@ import { apiFetch } from '../lib/apiClient';
 import type { ParsedMonthlyDeposit } from '../utils/savingsMatrixImporter';
 import { getEffectivePeriodDateIso } from '../utils/depositCashFlowFormat';
 import { generateNextCompactRegister } from '../utils/receiptGenerator';
-import { invalidateMasterCache } from '../utils/masterSyncCache';
+import { getServerSyncVersions, invalidateMasterCache } from '../utils/masterSyncCache';
+import { getDataOrigin, markDataOrigin, type DataOrigin } from '../utils/dataOrigin';
 import {
   getDepositTypes,
+  getRealtimeMemberDeposits,
   getSyncedMemberDeposits,
+  patchMemberDepositsCacheInPlace,
   parseMonthlySummary,
   parseYearlySummary,
+  type MemberDeposit,
 } from './depositManagementService';
+import { getSyncedMembers } from './memberService';
 import {
   SavingsRateTier,
   MemberLebaranRate,
   getRateTiers,
   getMemberLebaranRates,
+  loadSavingsRateConfig,
   resolveMemberSavingsRate,
   getApplicableTierRate,
   getActivePokokTariff,
@@ -202,17 +208,27 @@ export async function getSavingsComplianceAvailableYears(
   const candidateYears: number[] = [currentYear];
 
   try {
-    // 1. Fetch deposit types & synced member_deposits from Engine 2 cache (fallback to /api/deposits?view=all if needed)
+    // 1. Fetch deposit types, member_deposits, & anggota using 1 batched sync version check
     let dTypes: any[] = [];
     let memberAccounts: any[] = [];
     let txList: any[] = [];
+    let members: any[] = [];
+    const prefetchedVersions = await getServerSyncVersions([
+      'anggota',
+      'member_deposits',
+      'deposit_types',
+      'savings_rate_tiers',
+    ]).catch(() => null);
+
     try {
-      const [syncedTypes, syncedAccounts] = await Promise.all([
-        getDepositTypes().catch(() => [] as any[]),
-        getSyncedMemberDeposits().catch(() => [] as any[]),
+      const [syncedTypes, syncedAccounts, syncedMembers] = await Promise.all([
+        getDepositTypes({ prefetchedVersions }).catch(() => [] as any[]),
+        getSyncedMemberDeposits({ prefetchedVersions }).catch(() => [] as any[]),
+        getSyncedMembers({ prefetchedVersions }).catch(() => [] as any[]),
       ]);
       dTypes = Array.isArray(syncedTypes) ? syncedTypes : [];
       memberAccounts = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+      members = Array.isArray(syncedMembers) ? syncedMembers : [];
 
       if (
         dTypes.length === 0 ||
@@ -257,16 +273,6 @@ export async function getSavingsComplianceAvailableYears(
     const pokokType = matchDepositType(dTypes, ['POKOK', 'SP'], ['pokok']);
     const wajibType = matchDepositType(dTypes, ['WAJIB', 'SW'], ['wajib']);
     const lebaranType = matchDepositType(dTypes, ['LEBARAN', 'SL'], ['lebaran', 'hari raya']);
-
-    // 2. Fetch all members from /api/members
-    let members: any[] = [];
-    try {
-      const membersResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
-      members = Array.isArray(membersResp?.members) ? membersResp.members : [];
-    } catch (membersError) {
-      console.error('Error fetching active members for available years:', membersError);
-      return [currentYear];
-    }
 
     if (!members || members.length === 0) {
       return [currentYear];
@@ -771,17 +777,44 @@ export async function getComplianceMatrixData(
     (typeof yearOrRolling === 'string' && yearOrRolling.toLowerCase() === 'rolling') ||
     refMonth !== undefined;
 
-  // 1 & 2. Ambil tipe simpanan dan rekening simpanan Engine 2 dari cache lokal (fallback ke /api/deposits?view=all jika perlu)
+  // 1 & 2. Ambil seluruh master cache dalam 1 pengecekan versi gabungan
+  const prefetchedVersions = await getServerSyncVersions([
+    'anggota',
+    'member_deposits',
+    'deposit_types',
+    'savings_rate_tiers',
+  ]).catch(() => null);
+
   let typeList: any[] = [];
   let memberDepositsList: any[] = [];
   let transactions: any[] = [];
+  let rawMembers: any[] = [];
+  let memberErr: any = null;
+  let rateTiers: SavingsRateTier[] = [];
+  let memberLebaranRates: MemberLebaranRate[] = [];
+
   try {
-    const [syncedTypes, syncedAccounts] = await Promise.all([
-      getDepositTypes().catch(() => [] as any[]),
-      getSyncedMemberDeposits().catch(() => [] as any[]),
+    const [syncedTypes, syncedAccounts, syncedMembersRes, rateConfigRes] = await Promise.all([
+      getDepositTypes({ prefetchedVersions }).catch(() => [] as any[]),
+      getSyncedMemberDeposits({ prefetchedVersions }).catch(() => [] as any[]),
+      getSyncedMembers({ prefetchedVersions })
+        .then((data) => ({ data, error: null }))
+        .catch((error) => ({ data: [] as any[], error })),
+      loadSavingsRateConfig(false, {
+        useSyncedDepositTypes: true,
+        prefetchedVersions,
+      }).catch(() => null),
     ]);
     typeList = Array.isArray(syncedTypes) ? syncedTypes : [];
     memberDepositsList = Array.isArray(syncedAccounts) ? syncedAccounts : [];
+    rawMembers = Array.isArray(syncedMembersRes.data) ? syncedMembersRes.data : [];
+    memberErr = syncedMembersRes.error;
+    if (rateConfigRes) {
+      rateTiers = Array.isArray(rateConfigRes.tiers) ? rateConfigRes.tiers : [];
+      memberLebaranRates = Array.isArray(rateConfigRes.memberLebaranRates)
+        ? rateConfigRes.memberLebaranRates
+        : [];
+    }
 
     if (
       typeList.length === 0 ||
@@ -962,21 +995,10 @@ export async function getComplianceMatrixData(
   const cutoffIndex = periods[0].periodIndex;
   const windowStartIndex = cutoffIndex;
 
-  // 4. Ambil seluruh anggota dari /api/members (termasuk anggota SUSPENDED agar saldo tetap terlihat di neraca)
+  // 4. Anggota sudah dimuat dari cache tersinkronisasi (termasuk SUSPENDED agar saldo tetap terlihat di neraca)
   const endPeriod = periods[11];
   const lastDayOfMonth = new Date(endPeriod.year, endPeriod.month, 0).getDate();
   const windowEndIso = `${endPeriod.year}-${String(endPeriod.month).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}T23:59:59.999Z`;
-
-  let rawMembers: any[] = [];
-  let memberErr: any = null;
-
-  try {
-    const membersResp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
-    rawMembers = Array.isArray(membersResp?.members) ? membersResp.members : [];
-  } catch (err: any) {
-    console.error('Error fetching members from /api/members for compliance matrix:', err);
-    memberErr = err;
-  }
 
   if (memberErr) {
     console.error('Error fetching members from anggota for compliance matrix:', memberErr);
@@ -1006,26 +1028,30 @@ export async function getComplianceMatrixData(
     return isNaN(joinDate.getTime()) || joinDate <= windowEndDate;
   });
 
-  // Ambil data master tarif berjenjang & komitmen tarif Lebaran personal dari /api/deposits/rates
-  let rateTiers: SavingsRateTier[] = [];
-  let memberLebaranRates: MemberLebaranRate[] = [];
-  try {
-    const ratesRes = await apiFetch<{
-      tiers?: SavingsRateTier[];
-      memberRates?: MemberLebaranRate[];
-    }>('/api/deposits/rates', { method: 'GET' });
-    rateTiers = Array.isArray(ratesRes?.tiers) ? ratesRes.tiers : [];
-    memberLebaranRates = Array.isArray(ratesRes?.memberRates) ? ratesRes.memberRates : [];
-  } catch {
+  // Fallback jika loadSavingsRateConfig gagal di awal
+  if (rateTiers.length === 0 && memberLebaranRates.length === 0) {
     try {
-      rateTiers = await getRateTiers(undefined, false);
+      rateTiers = await getRateTiers(undefined, false, { prefetchedVersions });
     } catch {
       rateTiers = [];
     }
-    memberLebaranRates = await getMemberLebaranRates(undefined, true).catch(
+    memberLebaranRates = await getMemberLebaranRates(undefined, false, { prefetchedVersions }).catch(
       () => [] as MemberLebaranRate[]
     );
   }
+
+  // Petakan DataOrigin per anggota dari member_deposits sumber agar baris yang baru diubah menyala Hijau (D1_LIVE)
+  const memberDepositOriginByMember = new Map<string, DataOrigin>();
+  (memberDepositsList || []).forEach((acc: any) => {
+    const mId = acc?.member_id;
+    if (!mId) return;
+    const accOrigin = getDataOrigin(acc);
+    if (accOrigin === 'D1_LIVE') {
+      memberDepositOriginByMember.set(mId, 'D1_LIVE');
+    } else if (accOrigin && !memberDepositOriginByMember.has(mId)) {
+      memberDepositOriginByMember.set(mId, accOrigin);
+    }
+  });
 
   // 5. Hitung pelunasan simpanan pokok dari Engine 2 member_deposits & fallback transaksi legacy
   const pokokTxs = transactions;
@@ -1840,33 +1866,41 @@ export async function getComplianceMatrixData(
       }
     }
 
-    return {
-      member_id: m.id,
-      nomor_referensi: m.nomor_referensi ?? null,
-      nrp: m.nrp,
-      nama: m.nama,
-      satker: m.satker ?? null,
-      status: m.status,
-      membership_status: m.membership_status,
-      suspended_at: m.suspended_at ?? null,
-      suspension_reason: m.suspension_reason ?? null,
-      pokokLunas: pokokPaidByMember.has(m.id),
-      pokokBalance: openingPokokByMember[m.id] || 0,
-      compliance,
-      balances: { w: 0, b: 0, l: 0 },
-      openingBalance: openBal,
-      priorSummary,
-      cutoffDate: cutoffInfo?.dateStr || null,
-      cutoffYear: cutoffInfo?.year || null,
-      cutoffMonth: cutoffInfo?.month || null,
-      cutoffPeriodIndex: cutoffInfo?.periodIndex || null,
-      periods,
-      months: monthsData,
-      created_at: m.created_at,
-      tgl_awal_anggota: m.tgl_awal_anggota || m.created_at,
-      netSavings,
-      additionalSavingsBalance,
-    };
+    const rowOrigin: DataOrigin =
+      memberDepositOriginByMember.get(m.id) === 'D1_LIVE' || getDataOrigin(m) === 'D1_LIVE'
+        ? 'D1_LIVE'
+        : 'INDEXEDDB_CACHE';
+
+    return markDataOrigin(
+      {
+        member_id: m.id,
+        nomor_referensi: m.nomor_referensi ?? null,
+        nrp: m.nrp,
+        nama: m.nama,
+        satker: m.satker ?? null,
+        status: m.status,
+        membership_status: m.membership_status,
+        suspended_at: m.suspended_at ?? null,
+        suspension_reason: m.suspension_reason ?? null,
+        pokokLunas: pokokPaidByMember.has(m.id),
+        pokokBalance: openingPokokByMember[m.id] || 0,
+        compliance,
+        balances: { w: 0, b: 0, l: 0 },
+        openingBalance: openBal,
+        priorSummary,
+        cutoffDate: cutoffInfo?.dateStr || null,
+        cutoffYear: cutoffInfo?.year || null,
+        cutoffMonth: cutoffInfo?.month || null,
+        cutoffPeriodIndex: cutoffInfo?.periodIndex || null,
+        periods,
+        months: monthsData,
+        created_at: m.created_at,
+        tgl_awal_anggota: m.tgl_awal_anggota || m.created_at,
+        netSavings,
+        additionalSavingsBalance,
+      },
+      rowOrigin
+    );
   });
 
   return {
@@ -2301,11 +2335,8 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
       throw new Error('Nominal setoran simpanan pokok harus lebih dari 0');
     }
 
-    // 1. Ambil master deposit_types & akun simpanan anggota dari /api/deposits?view=all
-    const depositsResp = await apiFetch<{ types?: any[]; accounts?: any[] }>(
-      `/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}`,
-      { method: 'GET' }
-    );
+    // 1. Ambil master deposit_types tersinkronisasi & akun simpanan realtime anggota (0 deposit_transactions read)
+    const depositsResp = await getRealtimeMemberDeposits(memberId);
     const dTypes = Array.isArray(depositsResp?.types) ? depositsResp.types : [];
     const memberAccounts = Array.isArray(depositsResp?.accounts) ? depositsResp.accounts : [];
 
@@ -2337,7 +2368,12 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
     });
 
     // 3. Catat setoran (auto-provisioning member_deposits ditangani atomik oleh backend)
-    const txRes = await apiFetch<{ success?: boolean; transaction?: any }>(
+    const txRes = await apiFetch<{
+      success?: boolean;
+      transaction?: any;
+      updated_deposits?: MemberDeposit[];
+      sync_version?: number;
+    }>(
       '/api/deposits/transactions',
       {
         method: 'POST',
@@ -2359,7 +2395,7 @@ export async function payMemberPrincipalSavings(payload: PayPrincipalSavingsPayl
       }
     );
 
-    await invalidateMasterCache('member_deposits');
+    await patchMemberDepositsCacheInPlace(txRes?.updated_deposits, txRes?.sync_version);
 
     return {
       success: true,

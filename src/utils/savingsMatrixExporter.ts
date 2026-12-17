@@ -7,10 +7,17 @@
 
 import ExcelJS from 'exceljs';
 import type ExcelJSType from 'exceljs';
-import { apiFetch } from '../lib/apiClient';
+import { getServerSyncVersions } from '../utils/masterSyncCache';
 import {
-  getRateTiers,
+  getDepositTypes,
+  getSyncedMemberDeposits,
+  parseMonthlySummary,
+} from '../services/depositManagementService';
+import { getSyncedMembers } from '../services/memberService';
+import {
   getApplicableRate,
+  loadSavingsRateConfig,
+  normalizeDepositTypeCode,
   SavingsRateTier
 } from '../services/savingsRateService';
 import {
@@ -157,10 +164,23 @@ export async function generateSavingsMatrixWorkbook(
 
   // 1. Ambil data anggota aktif (atau gunakan opsi override)
   let members: any[] = options.members || [];
+  const needAnySyncedData =
+    !options.members ||
+    !options.memberDeposits ||
+    !options.rateTiers ||
+    options.rateTiers.length === 0;
+  const prefetchedVersions = needAnySyncedData
+    ? await getServerSyncVersions([
+        'anggota',
+        'member_deposits',
+        'deposit_types',
+        'savings_rate_tiers',
+      ]).catch(() => null)
+    : null;
+
   if (!options.members) {
     try {
-      const resp = await apiFetch<{ members?: any[] }>('/api/members', { method: 'GET' });
-      const allMembers = Array.isArray(resp?.members) ? resp.members : [];
+      const allMembers = await getSyncedMembers({ prefetchedVersions });
       const filtered = allMembers.filter((m: any) => {
         return (
           m.status?.toLowerCase() === 'aktif' ||
@@ -175,7 +195,7 @@ export async function generateSavingsMatrixWorkbook(
     }
   }
 
-  // 2. Ambil master deposit_types
+  // 2. Ambil master deposit_types dari cache tersinkronisasi
   const findMatchingDepositTypeId = (dtList: any[]): string | undefined => {
     const match = dtList.find((dt: any) => {
       const c = (dt.code || '').toUpperCase();
@@ -190,73 +210,38 @@ export async function generateSavingsMatrixWorkbook(
 
   let targetDepTypeId: string | undefined;
   try {
-    const typesResp = await apiFetch<{ types?: any[] }>('/api/deposits/types', { method: 'GET' });
-    const dtList = Array.isArray(typesResp?.types) ? typesResp.types : [];
-    targetDepTypeId = findMatchingDepositTypeId(dtList);
+    const dtList = await getDepositTypes({ prefetchedVersions });
+    targetDepTypeId = findMatchingDepositTypeId(Array.isArray(dtList) ? dtList : []);
   } catch (err) {
     console.warn('Gagal memuat deposit_types:', err);
   }
 
-  // 3. Ambil savings_rate_tiers
+  // 3. Ambil savings_rate_tiers dari cache tersinkronisasi
   let rateTiers: SavingsRateTier[] = options.rateTiers || [];
   if (!options.rateTiers || options.rateTiers.length === 0) {
     try {
-      rateTiers = await getRateTiers(depositTypeCode, false);
+      const rateConfig = await loadSavingsRateConfig(false, {
+        useSyncedDepositTypes: true,
+        prefetchedVersions,
+      });
+      const allTiers = Array.isArray(rateConfig?.tiers) ? rateConfig.tiers : [];
+      const targetNorm = normalizeDepositTypeCode(depositTypeCode);
+      rateTiers = allTiers.filter(
+        (t) => normalizeDepositTypeCode(t.deposit_type_code) === targetNorm
+      );
     } catch (err) {
-      console.warn('Gagal getRateTiers:', err);
-    }
-
-    if (!rateTiers || rateTiers.length === 0) {
-      try {
-        const ratesResp = await apiFetch<{ tiers?: SavingsRateTier[] }>(
-          `/api/deposits/rates?scope=tiers&deposit_type_code=${encodeURIComponent(depositTypeCode)}`,
-          { method: 'GET' }
-        );
-        if (Array.isArray(ratesResp?.tiers) && ratesResp.tiers.length > 0) {
-          rateTiers = ratesResp.tiers;
-        }
-      } catch (err) {
-        console.warn('Gagal query savings_rate_tiers:', err);
-      }
-    }
-
-    if (!rateTiers) {
+      console.warn('Gagal memuat savings_rate_tiers tersinkronisasi:', err);
       rateTiers = [];
     }
   }
 
-  // 4. Ambil member_deposits & deposit_transactions dari D1 (/api/deposits?view=all)
+  // 4. Ambil member_deposits Engine 2 dari cache IndexedDB tersinkronisasi (0 deposit_transactions read)
   let memberDeposits: any[] = options.memberDeposits || [];
   if (!options.memberDeposits) {
     try {
-      const depResp = await apiFetch<{
-        accounts?: any[];
-        transactions?: any[];
-        types?: any[];
-      }>('/api/deposits?view=all', { method: 'GET' });
-      const accounts = Array.isArray(depResp?.accounts) ? depResp.accounts : [];
-      const transactions = Array.isArray(depResp?.transactions) ? depResp.transactions : [];
-
-      if (!targetDepTypeId && Array.isArray(depResp?.types)) {
-        targetDepTypeId = findMatchingDepositTypeId(depResp.types);
-      }
-
-      const txByAccountId = new Map<string, any[]>();
-      for (const tx of transactions) {
-        if (!tx?.member_deposit_id) continue;
-        const list = txByAccountId.get(tx.member_deposit_id) || [];
-        list.push(tx);
-        txByAccountId.set(tx.member_deposit_id, list);
-      }
-
-      memberDeposits = accounts.map((acc: any) => ({
-        ...acc,
-        deposit_transactions: Array.isArray(acc.deposit_transactions)
-          ? acc.deposit_transactions
-          : txByAccountId.get(acc.id) || []
-      }));
+      memberDeposits = await getSyncedMemberDeposits({ prefetchedVersions });
     } catch (err) {
-      console.warn('Gagal memuat member_deposits:', err);
+      console.warn('Gagal memuat member_deposits tersinkronisasi:', err);
       memberDeposits = [];
     }
   }
@@ -370,28 +355,49 @@ export async function generateSavingsMatrixWorkbook(
       return resCode === depositTypeCode;
     });
 
+    const monthlySummary = parseMonthlySummary(md?.monthly_summary ?? md?.monthly_summary_json);
+    const hasEngine2Summary =
+      Object.keys(monthlySummary).length > 0 ||
+      Number(md?.total_in_all_time || 0) > 0 ||
+      Number(md?.balance || 0) > 0;
     const txs: any[] = Array.isArray(md?.deposit_transactions) ? md.deposit_transactions : [];
 
-    // Hitung total saldo riil jenis simpanan di database
+    // Hitung total saldo riil jenis simpanan di database (prioritas Engine 2, fallback legacy txs untuk mock uji)
     let totalSaldoRiilDatabase = 0;
-    for (const t of txs) {
-      const amt = Number(t.amount || 0);
-      if (t.transaction_type === 'withdrawal') totalSaldoRiilDatabase -= amt;
-      else totalSaldoRiilDatabase += amt;
-    }
-    totalSaldoRiilDatabase = Math.max(0, totalSaldoRiilDatabase);
-
-    // Kumpulkan mutasi bulanan hanya untuk periode Mar-26 ke atas (>= CUTOFF_PERIOD_INDEX)
     const monthlyTxMap = new Map<string, number>();
     let sumMutasiSetelahMaret = 0;
-    for (const t of txs) {
-      if (t.transaction_type === 'deposit' && t.for_year && t.for_month) {
-        const periodIndex = Number(t.for_year) * 12 + Number(t.for_month);
-        if (periodIndex >= CUTOFF_PERIOD_INDEX) {
-          const amt = Number(t.amount || 0);
-          const k = `${t.for_year}-${String(t.for_month).padStart(2, '0')}`;
-          monthlyTxMap.set(k, (monthlyTxMap.get(k) || 0) + amt);
+
+    if (hasEngine2Summary) {
+      totalSaldoRiilDatabase = Math.max(0, Number(md?.balance ?? 0));
+      for (const [pKey, bucket] of Object.entries(monthlySummary)) {
+        const match = String(pKey || '').match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+        if (!match) continue;
+        const pYear = Number(match[1]);
+        const pMonth = Number(match[2]);
+        const periodIndex = pYear * 12 + pMonth;
+        const amt = Number(bucket?.in ?? 0);
+        if (periodIndex >= CUTOFF_PERIOD_INDEX && amt > 0) {
+          monthlyTxMap.set(pKey, (monthlyTxMap.get(pKey) || 0) + amt);
           sumMutasiSetelahMaret += amt;
+        }
+      }
+    } else {
+      for (const t of txs) {
+        const amt = Number(t.amount || 0);
+        if (t.transaction_type === 'withdrawal') totalSaldoRiilDatabase -= amt;
+        else totalSaldoRiilDatabase += amt;
+      }
+      totalSaldoRiilDatabase = Math.max(0, totalSaldoRiilDatabase);
+
+      for (const t of txs) {
+        if (t.transaction_type === 'deposit' && t.for_year && t.for_month) {
+          const periodIndex = Number(t.for_year) * 12 + Number(t.for_month);
+          if (periodIndex >= CUTOFF_PERIOD_INDEX) {
+            const amt = Number(t.amount || 0);
+            const k = `${t.for_year}-${String(t.for_month).padStart(2, '0')}`;
+            monthlyTxMap.set(k, (monthlyTxMap.get(k) || 0) + amt);
+            sumMutasiSetelahMaret += amt;
+          }
         }
       }
     }

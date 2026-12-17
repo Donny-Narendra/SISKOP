@@ -5,9 +5,11 @@ import { apiFetch } from '../lib/apiClient';
 import {
   loadSyncedMasterData,
   invalidateMasterCache,
+  patchCachedMasterData,
   type SyncMetadata,
   type SyncVersionsResponse,
 } from '../utils/masterSyncCache';
+import { markDataOrigin } from '../utils/dataOrigin';
 import {
   getRateTiers,
   buildSavingsRateResolver,
@@ -273,6 +275,66 @@ export async function bulkImportDepositTypes(
   };
 }
 
+const recentlyPatchedMemberDepositIds = new Set<string>();
+
+export async function patchMemberDepositsCacheInPlace(
+  updatedDeposits: MemberDeposit[] | undefined,
+  syncVersion?: number
+): Promise<boolean> {
+  if (!Array.isArray(updatedDeposits) || updatedDeposits.length === 0) {
+    await invalidateMasterCache('member_deposits');
+    return false;
+  }
+
+  const byId = new Map<string, MemberDeposit>();
+  for (const dep of updatedDeposits) {
+    if (dep && dep.id) {
+      byId.set(dep.id, dep);
+      recentlyPatchedMemberDepositIds.add(dep.id);
+    }
+  }
+
+  if (byId.size === 0) {
+    await invalidateMasterCache('member_deposits');
+    return false;
+  }
+
+  const patched = await patchCachedMasterData<MemberDeposit[]>(
+    'member_deposits',
+    (currentData) => {
+      const list = Array.isArray(currentData) ? currentData : [];
+      const seen = new Set<string>();
+      const next: MemberDeposit[] = list.map((item) => {
+        const replacement = byId.get(item.id);
+        if (replacement) {
+          seen.add(item.id);
+          return markDataOrigin({ ...replacement }, 'D1_LIVE');
+        }
+        return item;
+      });
+      for (const [id, replacement] of byId.entries()) {
+        if (!seen.has(id)) {
+          next.push(markDataOrigin({ ...replacement }, 'D1_LIVE'));
+        }
+      }
+      return next;
+    },
+    syncVersion
+  );
+
+  if (!patched) {
+    await invalidateMasterCache('member_deposits');
+    return false;
+  }
+
+  for (const item of patched.data) {
+    if (byId.has(item.id)) {
+      markDataOrigin(item, 'D1_LIVE');
+    }
+  }
+  return true;
+}
+
 export async function getSyncedMemberDeposits(options?: {
   forceRefresh?: boolean;
   prefetchedVersions?: SyncVersionsResponse | null;
@@ -290,6 +352,16 @@ export async function getSyncedMemberDeposits(options?: {
       return (res?.accounts || []) as MemberDeposit[];
     },
   });
+
+  if (syncRes.source === 'network') {
+    recentlyPatchedMemberDepositIds.clear();
+  } else if (recentlyPatchedMemberDepositIds.size > 0 && Array.isArray(syncRes.data)) {
+    for (const item of syncRes.data) {
+      if (item && recentlyPatchedMemberDepositIds.has(item.id)) {
+        markDataOrigin(item, 'D1_LIVE');
+      }
+    }
+  }
 
   options?.onSyncMeta?.({
     version: syncRes.version,
@@ -309,17 +381,18 @@ export interface RealtimeMemberDepositsResponse {
 export async function getRealtimeMemberDeposits(
   memberId: string
 ): Promise<RealtimeMemberDepositsResponse> {
-  const res = await apiFetch<{
-    accounts?: MemberDeposit[];
-    transactions?: DepositTransaction[];
-    types?: DepositType[];
-  }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}&realtime=1`, {
-    method: 'GET',
-  });
+  const [res, syncedTypes] = await Promise.all([
+    apiFetch<{
+      accounts?: MemberDeposit[];
+    }>(`/api/deposits?view=accounts&member_id=${encodeURIComponent(memberId)}&realtime=1`, {
+      method: 'GET',
+    }),
+    getDepositTypes().catch(() => [] as DepositType[]),
+  ]);
   return {
     accounts: (res?.accounts || []) as MemberDeposit[],
-    transactions: (res?.transactions || []) as DepositTransaction[],
-    types: (res?.types || []) as DepositType[],
+    transactions: [],
+    types: syncedTypes,
   };
 }
 

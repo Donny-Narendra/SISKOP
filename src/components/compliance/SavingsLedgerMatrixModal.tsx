@@ -18,7 +18,10 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/apiClient';
 import { invalidateMasterCache } from '../../utils/masterSyncCache';
-import { parseMonthlySummary } from '../../services/depositManagementService';
+import {
+  getRealtimeMemberDeposits,
+  parseMonthlySummary,
+} from '../../services/depositManagementService';
 import FeedbackContext from '../../context/FeedbackContext';
 import {
   getRateTiers,
@@ -769,48 +772,15 @@ export default function SavingsLedgerMatrixModal({
           }
         }
 
-        // 3. Ambil data deposit types dari /api/deposits/types
+        // 3 & 4. Ambil deposit_types dari cache tersinkronisasi & member_deposits realtime dari D1 (view=accounts, 0 deposit_transactions)
         let dTypes: DepositTypeRateRef[] = [];
-        try {
-          const typesResp = await apiFetch<{ types?: DepositTypeRateRef[] }>(
-            '/api/deposits/types',
-            { method: 'GET' }
-          );
-          dTypes = Array.isArray(typesResp?.types) ? typesResp.types : [];
-        } catch (err) {
-          console.warn('Gagal memuat deposit_types:', err);
-        }
-
-        // 4. Ambil member_deposits realtime dari D1 (/api/deposits?view=all&member_id=...&realtime=1)
         let memberDepositsData: any[] = [];
         try {
-          const depResp = await apiFetch<{
-            accounts?: any[];
-            transactions?: any[];
-            types?: DepositTypeRateRef[];
-          }>(`/api/deposits?view=all&member_id=${encodeURIComponent(memberId)}&realtime=1`, {
-            method: 'GET',
-          });
-          if (dTypes.length === 0 && Array.isArray(depResp?.types) && depResp.types.length > 0) {
-            dTypes = depResp.types;
-          }
-          const accounts = Array.isArray(depResp?.accounts) ? depResp.accounts : [];
-          const transactions = Array.isArray(depResp?.transactions) ? depResp.transactions : [];
-          const txByAccountId = new Map<string, any[]>();
-          for (const tx of transactions) {
-            if (!tx?.member_deposit_id) continue;
-            const list = txByAccountId.get(tx.member_deposit_id) || [];
-            list.push(tx);
-            txByAccountId.set(tx.member_deposit_id, list);
-          }
-          memberDepositsData = accounts.map((acc: any) => ({
-            ...acc,
-            deposit_transactions: Array.isArray(acc.deposit_transactions)
-              ? acc.deposit_transactions
-              : txByAccountId.get(acc.id) || [],
-          }));
+          const realtimeRes = await getRealtimeMemberDeposits(memberId);
+          dTypes = Array.isArray(realtimeRes?.types) ? (realtimeRes.types as DepositTypeRateRef[]) : [];
+          memberDepositsData = Array.isArray(realtimeRes?.accounts) ? realtimeRes.accounts : [];
         } catch (mdError) {
-          console.warn('Gagal memuat member_deposits:', mdError);
+          console.warn('Gagal memuat member_deposits realtime:', mdError);
         }
 
         if (isMounted) {
@@ -957,7 +927,6 @@ export default function SavingsLedgerMatrixModal({
 
       setEvidenceModalOpen(false);
       setSelectedCellForEvidence(null);
-      await invalidateMasterCache('member_deposits');
       onSuccess?.();
     } catch (err: any) {
       const msg = err?.message || 'Gagal menyimpan bukti setoran dan mencatat ke Arus Kas.';
@@ -1026,7 +995,6 @@ export default function SavingsLedgerMatrixModal({
       setUncheckModalOpen(false);
       setSelectedCellForUncheck(null);
       setUncheckReason('');
-      await invalidateMasterCache('member_deposits');
       onSuccess?.();
     } catch (err: any) {
       const msg = err?.message || 'Gagal membatalkan centang setoran.';

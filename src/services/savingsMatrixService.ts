@@ -3,8 +3,10 @@ import { invalidateMasterCache } from '../utils/masterSyncCache';
 import {
   getDepositTypes,
   getSyncedMemberDeposits,
+  patchMemberDepositsCacheInPlace,
   parseMonthlySummary,
   parseYearlySummary,
+  type MemberDeposit,
 } from './depositManagementService';
 import {
   getRateTiers,
@@ -1797,7 +1799,12 @@ export async function insertMatrixDepositCashFlowRow(params: {
  */
 export async function saveMonthDepositWithEvidence(
   payload: CheckMonthPayload
-): Promise<{ success: boolean; data?: any }> {
+): Promise<{
+  success: boolean;
+  data?: any;
+  updated_deposits?: MemberDeposit[];
+  sync_version?: number;
+}> {
   if (!payload.memberDepositId || !payload.month || !payload.year) {
     throw new Error('memberDepositId, month, dan year wajib diisi');
   }
@@ -1819,7 +1826,12 @@ export async function saveMonthDepositWithEvidence(
       })
     : undefined;
 
-  const resp = await apiFetch<{ success?: boolean; transaction?: any }>(
+  const resp = await apiFetch<{
+    success?: boolean;
+    transaction?: any;
+    updated_deposits?: MemberDeposit[];
+    sync_version?: number;
+  }>(
     '/api/deposits/transactions',
     {
       method: 'POST',
@@ -1844,9 +1856,14 @@ export async function saveMonthDepositWithEvidence(
     }
   );
 
-  await invalidateMasterCache('member_deposits');
+  await patchMemberDepositsCacheInPlace(resp?.updated_deposits, resp?.sync_version);
 
-  return { success: true, data: resp?.transaction ?? null };
+  return {
+    success: true,
+    data: resp?.transaction ?? null,
+    updated_deposits: resp?.updated_deposits,
+    sync_version: resp?.sync_version,
+  };
 }
 
 /**
@@ -1865,7 +1882,13 @@ export async function cancelMonthDepositWithReason(
     depositTypeName?: string;
     adminName?: string;
   }
-): Promise<{ success: boolean; cancelledCount: number; reversedAmount?: number }> {
+): Promise<{
+  success: boolean;
+  cancelledCount: number;
+  reversedAmount?: number;
+  updated_deposits?: MemberDeposit[];
+  sync_version?: number;
+}> {
   if (!memberDepositId || !year || !month) {
     throw new Error('memberDepositId, year, dan month wajib diisi');
   }
@@ -1883,6 +1906,8 @@ export async function cancelMonthDepositWithReason(
       cancelledCount?: number;
       deletedCount?: number;
       reversedAmount?: number;
+      updated_deposits?: MemberDeposit[];
+      sync_version?: number;
     }>('/api/deposits/transactions', {
       method: 'DELETE',
       body: JSON.stringify({
@@ -1898,11 +1923,17 @@ export async function cancelMonthDepositWithReason(
       }),
     });
 
-    await invalidateMasterCache('member_deposits');
+    await patchMemberDepositsCacheInPlace(res?.updated_deposits, res?.sync_version);
 
     const cancelledCount = Number(res?.cancelledCount ?? res?.deletedCount ?? 0);
     const reversedAmount = Number(res?.reversedAmount ?? 0);
-    return { success: true, cancelledCount, reversedAmount };
+    return {
+      success: true,
+      cancelledCount,
+      reversedAmount,
+      updated_deposits: res?.updated_deposits,
+      sync_version: res?.sync_version,
+    };
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
       return { success: true, cancelledCount: 0, reversedAmount: 0 };
