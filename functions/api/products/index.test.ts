@@ -763,6 +763,34 @@ describe('Phase 120 GET /api/products (?updated_after= delta sync & full catalog
       expect(db.getStockMovementWrites()).toHaveLength(0);
     });
 
+    it('POST /api/products rejects operator with pos restriction with 403 and performs 0 writes', async () => {
+      const posRestrictedOp: AuthUser = {
+        ...makeAdminUser(),
+        id: 'op-3',
+        email: 'nopos@siskop.test',
+        full_name: 'Operator Non-POS',
+        role: 'operator',
+        can_access_pos: true,
+        restrictions: ['pos'],
+      };
+      const db = makeProductsMockDb({ syncVersion: 20 });
+      const res = await productsPost(
+        makeContext('https://example.com/api/products', 'POST', db, {
+          user: posRestrictedOp,
+          body: {
+            sku: 'SKU-BLOCK-POS',
+            name: 'Produk Terlarang POS',
+            sell_price: 5000,
+          },
+        })
+      );
+      expect(res.status).toBe(403);
+      expect(db.batchedStatements).toHaveLength(0);
+      expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getStockMovementWrites()).toHaveLength(0);
+    });
+
     it('POST /api/products returns 409 with existing_product metadata on duplicate SKU', async () => {
       const db = makeProductsMockDb({ syncVersion: 7 });
       const res = await productsPost(
