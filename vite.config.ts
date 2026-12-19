@@ -15,6 +15,7 @@ export default defineConfig({
   // @ts-expect-error vitest configuration in vite config
   test: {
     testTimeout: 10000,
+    exclude: ['**/node_modules/**', '**/dist/**', 'e2e/**'],
   },
 })
 

@@ -1,0 +1,1070 @@
+{
+  "fiscalYear": 2026,
+  "generatedAt": "2026-12-19T04:07:51.798Z",
+  "products": {
+    "SKU_UJI_A": {
+      "sku": "SKU-UJI-A",
+      "name": "Beras Premium Uji 5Kg",
+      "buy_price": 60000,
+      "sell_price": 80000
+    },
+    "SKU_UJI_B": {
+      "sku": "SKU-UJI-B",
+      "name": "Minyak Goreng Uji 2L",
+      "buy_price": 30000,
+      "sell_price": 40000
+    }
+  },
+  "personas": [
+    {
+      "code": "P01",
+      "id": "9f9d301b-b1f1-45f2-8c82-1ed3d2c2dd02",
+      "nomor_referensi": "1893",
+      "nrp": "78020830",
+      "nama": "TOTOK SUSANTO, S.E.",
+      "satker": "BA SAT LANTAS",
+      "master_thp": 5779000,
+      "angsuran_lain_lain": 0,
+      "roleSummary": "Kontrol normal (setor Jan-Des, cair Lebaran Mar)"
+    },
+    {
+      "code": "P02",
+      "id": "ef7d66fe-aeec-4132-9831-0ee480678db4",
+      "nomor_referensi": "1249",
+      "nrp": "78030091",
+      "nama": "ANDRIES PARJOKO PUTRO",
+      "satker": "BA SAT LANTAS",
+      "master_thp": 6369000,
+      "angsuran_lain_lain": 200000,
+      "roleSummary": "Cancel pembayaran simpanan Mei (-300rb, kosong 1 bln), cair Lebaran Mar"
+    },
+    {
+      "code": "P03",
+      "id": "38ec2d14-0390-4047-9b26-a42dc8ad773f",
+      "nomor_referensi": "1058",
+      "nrp": "78050597",
+      "nama": "SUMARLAN",
+      "satker": "BA SAT LANTAS",
+      "master_thp": 5756200,
+      "angsuran_lain_lain": 200000,
+      "roleSummary": "Pinjaman Reguler Feb 2.4jt (12x200rb), cancel angsuran Jul lalu bayar 2 termin FIFO Ags"
+    },
+    {
+      "code": "P04",
+      "id": "cffd2416-80cc-4b6e-9604-cb087c3a32d2",
+      "nomor_referensi": "589",
+      "nrp": "79071340",
+      "nama": "SUPADMONO",
+      "satker": "BA SAT LANTAS",
+      "master_thp": 6243200,
+      "angsuran_lain_lain": 1063400,
+      "roleSummary": "Reject Reguler Feb 5jt; cair Reguler #1 Mar 1.2jt; Top-Up #2 Jun 2jt + paralel Barang 1jt (5x200rb)"
+    },
+    {
+      "code": "P05",
+      "id": "7b04e03b-0acb-4378-9344-c05d61b7e2cf",
+      "nomor_referensi": "1387",
+      "nrp": "83110131",
+      "nama": "ERVAN DEDY SETYAWAN, S.H.",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 6123600,
+      "angsuran_lain_lain": 200000,
+      "roleSummary": "Cair Lebaran Mar (300rb); mulai Jun Tarif Lebaran Personal -> 300rb/bln"
+    },
+    {
+      "code": "P06",
+      "id": "1390680d-4630-4498-afce-15e613ef3732",
+      "nomor_referensi": "1246",
+      "nrp": "84030456",
+      "nama": "TRIYANA ANDI KHRISNAWAN, S.H.",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 5755300,
+      "angsuran_lain_lain": 330000,
+      "roleSummary": "Cancel pencairan Lebaran Mar (saldo utuh 1.2jt); uji negatif blokir tarik Simpanan Belanja Ags"
+    },
+    {
+      "code": "P07",
+      "id": "4d9d958a-b973-4267-9434-8ebd540d8c1e",
+      "nomor_referensi": "1216",
+      "nrp": "84041176",
+      "nama": "GATOT SUSILO, S.H.",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 5891500,
+      "angsuran_lain_lain": 200000,
+      "roleSummary": "Freeze Apr-Jun (0 setor); Unfreeze Jul + lunasi kekurangan 3 bln (900rb) + Jul (300rb)"
+    },
+    {
+      "code": "P08",
+      "id": "5292a1e8-567e-4e64-b9d9-ea18c1907a41",
+      "nomor_referensi": "785",
+      "nrp": "84050474",
+      "nama": "FENDI PRASTYAWAN",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 5889200,
+      "angsuran_lain_lain": 230000,
+      "roleSummary": "Dana Talangan #1 Mei 600rb; bayar & cancel Jun 200rb; lunas Jul 200rb + Ags 400rb; #2 Nov 300rb"
+    },
+    {
+      "code": "P09",
+      "id": "f728976d-7dda-475e-87c4-d46629b5d6d2",
+      "nomor_referensi": "1777",
+      "nrp": "01120304",
+      "nama": "EDOREZA WAHYU HIDAYAT",
+      "satker": "BA POLSEK NGRAMBE",
+      "master_thp": 4632200,
+      "angsuran_lain_lain": 0,
+      "roleSummary": "Pinjaman Bayar Sendiri Apr 1.5jt; bayar Mei 500rb; tambah Jun 1jt; lunas Sep 1jt + Okt 1jt"
+    },
+    {
+      "code": "P10",
+      "id": "4984059d-25ea-4045-99df-36ef5da78e02",
+      "nomor_referensi": "1420",
+      "nrp": "78041014",
+      "nama": "BUDI HARTONO",
+      "satker": "BA POLSEK NGRAMBE",
+      "master_thp": 5991500,
+      "angsuran_lain_lain": 300000,
+      "roleSummary": "POS Tunai 4x (Feb,Mei,Ags,Nov @400rb) + POS Simpanan Belanja 4x (Mar,Jun,Sep,Des @200rb)"
+    },
+    {
+      "code": "P11",
+      "id": "4757d068-81e9-4b5f-875d-5587be20f4d1",
+      "nomor_referensi": "1359",
+      "nrp": "78120061",
+      "nama": "SUNARTO, S.H.",
+      "satker": "BA POLSEK NGRAMBE",
+      "master_thp": 6776000,
+      "angsuran_lain_lain": 300000,
+      "roleSummary": "POS Bon Toko Apr 400rb; Overdue Override Jun 80rb; lunas Jul 480rb; Bon Des 400rb (SHU Tertahan 100rb)"
+    },
+    {
+      "code": "P12",
+      "id": "778ab09c-ce36-40f0-a700-af575d9a34f1",
+      "nomor_referensi": "1698",
+      "nrp": "81061368",
+      "nama": "SUPARDI, S.SOS",
+      "satker": "BA POLSEK NGRAMBE",
+      "master_thp": 5991500,
+      "angsuran_lain_lain": 300000,
+      "roleSummary": "Setor Jan-Ags; POS Tunai Mei 520rb; POS Belanja Ags 200rb; Kliring Resign Surplus Sep 2jt (PENDING_RAT)"
+    }
+  ],
+  "months": [
+    {
+      "month": 1,
+      "period": "2026-01",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-01-10",
+          "periodYear": 2026,
+          "periodMonth": 1,
+          "includePokok": true,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ],
+          "note": "Setoran perdana Jan 2026 (Pokok 100rb + Wajib 100rb + Belanja 100rb + Lebaran 100rb) x 12 persona = Rp 4.800.000"
+        },
+        {
+          "type": "STOCK_PURCHASE",
+          "date": "2026-01-12",
+          "supplierName": "Supplier Sembako Uji",
+          "paymentMethod": "tunai",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 50,
+              "unitCost": 60000
+            },
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 40,
+              "unitCost": 30000
+            }
+          ],
+          "totalAmount": 4200000
+        }
+      ]
+    },
+    {
+      "month": 2,
+      "period": "2026-02",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-02-10",
+          "periodYear": 2026,
+          "periodMonth": 2,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-02-12",
+          "persona": "P03",
+          "loanTypeCode": "REGULER",
+          "amount": 2400000,
+          "tenor": 12,
+          "purpose": "Pinjaman Reguler P03 Simulasi",
+          "refKey": "P03_REG_1"
+        },
+        {
+          "type": "LOAN_APPLY_REJECT",
+          "date": "2026-02-14",
+          "persona": "P04",
+          "loanTypeCode": "REGULER",
+          "amount": 5000000,
+          "tenor": 12,
+          "purpose": "Pengajuan Reguler P04 (Uji Tolak)",
+          "rejectReason": "Plafon melebihi batas kebijakan uji"
+        },
+        {
+          "type": "POS_CASH",
+          "date": "2026-02-18",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000
+        }
+      ]
+    },
+    {
+      "month": 3,
+      "period": "2026-03",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-03-10",
+          "periodYear": 2026,
+          "periodMonth": 3,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-03-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-03-14",
+          "persona": "P04",
+          "loanTypeCode": "REGULER",
+          "amount": 1200000,
+          "tenor": 6,
+          "purpose": "Pinjaman Reguler #1 P04",
+          "refKey": "P04_REG_1"
+        },
+        {
+          "type": "POS_BELANJA",
+          "date": "2026-03-16",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 5,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 200000
+        },
+        {
+          "type": "LEBARAN_DISBURSE",
+          "date": "2026-03-20",
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ],
+          "expectedPerMember": 300000,
+          "cancelPersonaAfter": "P06"
+        }
+      ]
+    },
+    {
+      "month": 4,
+      "period": "2026-04",
+      "events": [
+        {
+          "type": "MEMBER_FREEZE",
+          "date": "2026-04-02",
+          "persona": "P07",
+          "reason": "Cuti / Tugas Khusus Uji Apr-Jun"
+        },
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-04-10",
+          "periodYear": 2026,
+          "periodMonth": 4,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-04-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-04-12",
+          "persona": "P04",
+          "refKey": "P04_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "BAYAR_SENDIRI_ADD",
+          "date": "2026-04-15",
+          "persona": "P09",
+          "amount": 1500000,
+          "dueDate": "2026-10-31",
+          "notes": "Pencairan awal Bayar Sendiri P09"
+        },
+        {
+          "type": "POS_BON_TOKO",
+          "date": "2026-04-18",
+          "persona": "P11",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000,
+          "dueDate": "2026-05-15",
+          "overdueOverride": false
+        }
+      ]
+    },
+    {
+      "month": 5,
+      "period": "2026-05",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-05-10",
+          "periodYear": 2026,
+          "periodMonth": 5,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "SAVINGS_CANCEL",
+          "date": "2026-05-11",
+          "persona": "P02",
+          "periodYear": 2026,
+          "periodMonth": 5,
+          "expectedAmount": 300000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-05-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-05-12",
+          "persona": "P04",
+          "refKey": "P04_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "DANA_TALANGAN_RECORD",
+          "date": "2026-05-15",
+          "persona": "P08",
+          "amount": 600000,
+          "dueDate": "2026-08-31",
+          "notes": "Dana Talangan #1 P08"
+        },
+        {
+          "type": "BAYAR_SENDIRI_PAY",
+          "date": "2026-05-16",
+          "persona": "P09",
+          "amount": 500000,
+          "method": "tunai"
+        },
+        {
+          "type": "POS_CASH",
+          "date": "2026-05-18",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000
+        },
+        {
+          "type": "POS_CASH",
+          "date": "2026-05-20",
+          "persona": "P12",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            },
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 3,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 520000
+        }
+      ]
+    },
+    {
+      "month": 6,
+      "period": "2026-06",
+      "events": [
+        {
+          "type": "PERSONAL_LEBARAN_RATE",
+          "date": "2026-06-02",
+          "persona": "P05",
+          "effectiveYear": 2026,
+          "effectiveMonth": 6,
+          "amount": 300000
+        },
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-06-10",
+          "periodYear": 2026,
+          "periodMonth": 6,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-06-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_TOPUP_APPROVE",
+          "date": "2026-06-14",
+          "persona": "P04",
+          "loanTypeCode": "REGULER",
+          "amount": 2000000,
+          "tenor": 10,
+          "settlementAmount": 800000,
+          "purpose": "Top-Up Reguler #2 P04",
+          "refKey": "P04_REG_2"
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-06-15",
+          "persona": "P04",
+          "loanTypeCode": "PEMBIAYAAN_BARANG",
+          "amount": 1000000,
+          "costPrice": 1000000,
+          "markupAmount": 0,
+          "itemDescription": "Barang Elektronik Uji P04",
+          "tenor": 5,
+          "purpose": "Pembiayaan Barang Paralel P04",
+          "refKey": "P04_BRG_1"
+        },
+        {
+          "type": "DANA_TALANGAN_PAY",
+          "date": "2026-06-16",
+          "persona": "P08",
+          "amount": 200000,
+          "method": "tunai"
+        },
+        {
+          "type": "DANA_TALANGAN_CANCEL_PAY",
+          "date": "2026-06-17",
+          "persona": "P08",
+          "installmentNumber": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "BAYAR_SENDIRI_ADD",
+          "date": "2026-06-18",
+          "persona": "P09",
+          "amount": 1000000,
+          "dueDate": "2026-10-31",
+          "notes": "Penambahan plafon Bayar Sendiri P09"
+        },
+        {
+          "type": "POS_BELANJA",
+          "date": "2026-06-19",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 5,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 200000
+        },
+        {
+          "type": "POS_BON_TOKO",
+          "date": "2026-06-20",
+          "persona": "P11",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 2,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 80000,
+          "dueDate": "2026-07-20",
+          "overdueOverride": true,
+          "overdueReason": "Disetujui Admin untuk uji Overdue Override Jun 2026"
+        }
+      ]
+    },
+    {
+      "month": 7,
+      "period": "2026-07",
+      "events": [
+        {
+          "type": "MEMBER_UNFREEZE_PAY_ARREARS",
+          "date": "2026-07-05",
+          "persona": "P07",
+          "arrearsMonths": [
+            4,
+            5,
+            6
+          ],
+          "expectedArrearsTotal": 900000
+        },
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-07-10",
+          "periodYear": 2026,
+          "periodMonth": 7,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY_CANCEL",
+          "date": "2026-07-13",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-14",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-14",
+          "persona": "P04",
+          "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "DANA_TALANGAN_PAY",
+          "date": "2026-07-16",
+          "persona": "P08",
+          "amount": 200000,
+          "method": "tunai"
+        },
+        {
+          "type": "BON_TOKO_PAY",
+          "date": "2026-07-18",
+          "persona": "P11",
+          "amount": 480000,
+          "method": "tunai"
+        }
+      ]
+    },
+    {
+      "month": 8,
+      "period": "2026-08",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-08-10",
+          "periodYear": 2026,
+          "periodMonth": 8,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11",
+            "P12"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-08-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 2,
+          "expectedAmount": 400000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-08-12",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-08-12",
+          "persona": "P04",
+          "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "DANA_TALANGAN_PAY",
+          "date": "2026-08-15",
+          "persona": "P08",
+          "amount": 400000,
+          "method": "tunai"
+        },
+        {
+          "type": "POS_CASH",
+          "date": "2026-08-18",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000
+        },
+        {
+          "type": "POS_BELANJA",
+          "date": "2026-08-19",
+          "persona": "P12",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 5,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 200000
+        },
+        {
+          "type": "NEGATIVE_BELANJA_WITHDRAW",
+          "date": "2026-08-22",
+          "persona": "P06",
+          "attemptAmount": 100000
+        }
+      ]
+    },
+    {
+      "month": 9,
+      "period": "2026-09",
+      "events": [
+        {
+          "type": "MEMBER_RESIGN_CLEARANCE",
+          "date": "2026-09-05",
+          "persona": "P12",
+          "expectedSurplus": 2000000
+        },
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-09-10",
+          "periodYear": 2026,
+          "periodMonth": 9,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P04",
+          "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "BAYAR_SENDIRI_PAY",
+          "date": "2026-09-15",
+          "persona": "P09",
+          "amount": 1000000,
+          "method": "tunai"
+        },
+        {
+          "type": "POS_BELANJA",
+          "date": "2026-09-18",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 5,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 200000
+        }
+      ]
+    },
+    {
+      "month": 10,
+      "period": "2026-10",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-10-10",
+          "periodYear": 2026,
+          "periodMonth": 10,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P04",
+          "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "BAYAR_SENDIRI_PAY",
+          "date": "2026-10-15",
+          "persona": "P09",
+          "amount": 1000000,
+          "method": "tunai"
+        }
+      ]
+    },
+    {
+      "month": 11,
+      "period": "2026-11",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-11-10",
+          "periodYear": 2026,
+          "periodMonth": 11,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-11-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-11-12",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-11-12",
+          "persona": "P04",
+          "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "POS_CASH",
+          "date": "2026-11-15",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000
+        },
+        {
+          "type": "DANA_TALANGAN_RECORD",
+          "date": "2026-11-18",
+          "persona": "P08",
+          "amount": 300000,
+          "dueDate": "2027-01-31",
+          "notes": "Dana Talangan #2 P08 (sisa akhir tahun)"
+        }
+      ]
+    },
+    {
+      "month": 12,
+      "period": "2026-12",
+      "events": [
+        {
+          "type": "SAVINGS_BATCH",
+          "date": "2026-12-10",
+          "periodYear": 2026,
+          "periodMonth": 12,
+          "includePokok": false,
+          "personas": [
+            "P01",
+            "P02",
+            "P03",
+            "P04",
+            "P05",
+            "P06",
+            "P07",
+            "P08",
+            "P09",
+            "P10",
+            "P11"
+          ]
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-12-12",
+          "persona": "P03",
+          "refKey": "P03_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-12-12",
+          "persona": "P04",
+          "refKey": "P04_REG_2",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "POS_BELANJA",
+          "date": "2026-12-15",
+          "persona": "P10",
+          "items": [
+            {
+              "sku": "SKU-UJI-B",
+              "qty": 5,
+              "sellPrice": 40000
+            }
+          ],
+          "totalAmount": 200000
+        },
+        {
+          "type": "POS_BON_TOKO",
+          "date": "2026-12-18",
+          "persona": "P11",
+          "items": [
+            {
+              "sku": "SKU-UJI-A",
+              "qty": 5,
+              "sellPrice": 80000
+            }
+          ],
+          "totalAmount": 400000,
+          "dueDate": "2027-01-18",
+          "overdueOverride": false
+        }
+      ]
+    }
+  ]
+}

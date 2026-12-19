@@ -14,7 +14,13 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "typecheck:functions": "tsc -p functions/tsconfig.json --noEmit"
+    "typecheck:functions": "tsc -p functions/tsconfig.json --noEmit",
+    "sim:backup-d1": "node e2e/scripts/d1-sim-env.mjs backup",
+    "sim:reset-tx": "node e2e/scripts/d1-sim-env.mjs reset-tx",
+    "sim:restore-d1": "node e2e/scripts/d1-sim-env.mjs restore",
+    "sim:generate": "node e2e/fixtures/generate-simulasi-2026.mjs",
+    "test:simulasi-1thn": "playwright test e2e/simulasi-12-bulan.spec.ts --headed --slow-mo=350",
+    "test:simulasi-1thn:headless": "playwright test e2e/simulasi-12-bulan.spec.ts"
   },
   "repository": {
     "type": "git",
@@ -42,6 +48,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/node": "^26.6.3",
     "@types/react": "^19.3.0",
