@@ -1,12 +1,17 @@
 ## Current Position
-- **Phase**: 124 — Refactor `/admin/audit-orphan` Menjadi Alat Diagnostik On-Demand "Cek Konsistensi 3 Mesin (Pra-RAT)" (0 Legacy Scans, 0 Auto-Scan, SARGable per Tahun Fiskal)
-- **Task**: All `2/2` plans executed & verified (`124-1`..`124-2` complete)
-- **Status**: ✅ Complete & Verified (`10/10` must-haves PASS — `.gsd/phases/124/VERIFICATION.md`; 0 migrasi D1 baru; `--remote` migrations `0014`–`0020` awaiting explicit user approval)
+- **Phase**: 125 — Quick-Add Barang Cepat (`QuickAddProductModal`) di `/admin/kasir`, Atomic Delta Sync `products`, & Verifikasi `Perlu Cek Modal` di `/admin/produk`
+- **Task**: Planning complete (`3` plans across `3` waves: `125-1`..`125-3`)
+- **Status**: Ready for execution (`/execute 125`)
 
 ## Last Session Summary
-Phase 124 selesai penuh across `2` plans (`2` waves, `6/6` atomic tasks) dan lulus verifikasi independen `10/10` must-haves PASS (`.gsd/phases/124/VERIFICATION.md`):
-- **Wave 1 (`124-1`, commits `83e67a2f`, `cabb3804`, `8de7ee43`, `a9b7cbcb`)**: Refactor backend `functions/api/audit-orphan/*` menjadi scanner konsistensi 3 Mesin SARGable per tahun fiskal (`engine1_loans`, `engine2_deposits`, `engine3_flexible_credits`, `cash_flow_integrity`), 0 referensi tabel legacy & `audit_logs`, verifikasi `EXPLAIN QUERY PLAN` `--local` (`SEARCH ... USING INDEX`), & backend Vitest suite.
-- **Wave 2 (`124-2`, commits `f1ef74fc`, `8e21fb79`, `bb0d6d42`, `b017d81a`)**: Upgrade `src/services/orphanAuditService.ts`, UI on-demand `src/pages/admin/AuditDataOrphan.tsx` ("Cek Konsistensi 3 Mesin (Pra-RAT)", 0 auto-scan saat mount, pewarnaan 3 lapisan Opsi B, 0 `window.alert`/`window.confirm`), penyelarasan label sidebar + shortcut di `/admin/laporan-keuangan` & `/admin/tutup-buku`, unit test frontend, & 5 gerbang verifikasi empiris penuh lulus 100%.
+Phase 125 direncanakan berdasarkan audit *Search-First* kode aktual (`QuickAddProductModal.tsx`, `ProductSearchInput.tsx`, `src/pages/pos/index.tsx`, dan `ManajemenProduk.tsx` sudah ada sebagian besar):
+- **Gap utama yang ditemukan**:
+  1. `functions/api/products/index.ts` masih memanggil `writeAuditLog` pada single `POST` dan belum menyertakan `bumpSyncVersionStmt(env.DB, 'products')` di dalam `env.DB.batch([...])`.
+  2. `409 Conflict` duplicate SKU belum mengembalikan `existing_product`, dan `GET /api/products` baru mengenal `missing_buy_price=1` (belum ada alias `need_cost_check=1`).
+  3. `QuickAddProductModal.tsx` belum memiliki listener `Escape`, dropdown opsional `Kategori`, atribut Opsi B `data-origin-static="true"`, dan ekstraksi `quickCreateProduct` ke `src/services/productService.ts`.
+  4. `src/components/pos/QuickAddProductModal.test.tsx` belum tersedia.
+
+Phase 124 sebelumnya selesai penuh (`10/10` must-haves PASS — `.gsd/phases/124/VERIFICATION.md`; 0 migrasi D1 baru; `--remote` migrations `0014`–`0020` awaiting explicit user approval).
 
 ## Next Steps
 1. **Review & Persetujuan Migrasi `--remote`**: Migrasi `0014`–`0020` saat ini baru diterapkan pada `siskop-db --local` dan **DILARANG** dijalankan ke `--remote` sebelum ada persetujuan eksplisit user.
