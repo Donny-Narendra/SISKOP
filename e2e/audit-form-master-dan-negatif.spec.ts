@@ -168,7 +168,7 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
           period_year: 2026,
           period_month: 6,
           transaction_date: '2026-06-15',
-          entries: [
+          items: [
             {
               member_id: p20Id,
               deposit_type_id: pokokId,
@@ -203,7 +203,7 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
             frequency_type: 'voluntary',
             default_amount: 75000,
             can_be_withdrawn: true,
-            usage_mode: 'BEBAS',
+            usage_mode: 'PENCAIRAN_MASSAL',
             is_active: true,
           },
         ],
@@ -219,7 +219,7 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
             frequency_type: 'voluntary',
             default_amount: 85000,
             can_be_withdrawn: true,
-            usage_mode: 'BEBAS',
+            usage_mode: 'PENCAIRAN_MASSAL',
             is_active: false,
           },
         ],

@@ -1124,6 +1124,7 @@ export async function runPurchaseReturn(
       items: event.items.map((it) => ({
         product_id: ctx.productIdBySku.get(it.sku.toUpperCase()),
         qty: it.qty,
+        cost_per_unit: it.unitCost,
         unit_cost: it.unitCost,
       })),
     },
@@ -1298,7 +1299,7 @@ export async function runPosShiftParkAndSplit(
   const shiftId = shiftOpen.data?.shift?.id || shiftOpen.data?.id || null;
 
   // Create parked note for Non-Anggota
-  const parkedRes = await apiCallInPage<{ note?: { id: string }; id?: string }>(ctx.page, '/api/pos/parked-notes', {
+  const parkedRes = await apiCallInPage<{ parkedNote?: { id: string }; note?: { id: string }; id?: string }>(ctx.page, '/api/pos/parked-notes', {
     method: 'POST',
     body: {
       customer_label: 'Pembeli Umum (Non-Anggota)',
@@ -1311,7 +1312,7 @@ export async function runPosShiftParkAndSplit(
       total_amount: event.parkedSale.totalAmount,
     },
   });
-  const parkedId = parkedRes.data?.note?.id || parkedRes.data?.id;
+  const parkedId = parkedRes.data?.parkedNote?.id || parkedRes.data?.note?.id || parkedRes.data?.id;
 
   // Serve P13 Split POS 3 Metode (Tunai 60rb + Simpanan Belanja 100rb + Bon Toko 50rb)
   const sp = event.splitSale;
@@ -1336,9 +1337,9 @@ export async function runPosShiftParkAndSplit(
     },
   });
 
-  // Recall parked note & pay cash
+  // Recall parked note (restores reserved stock) & pay cash
   if (parkedId) {
-    await apiCallInPage(ctx.page, `/api/pos/parked-notes?id=${parkedId}`, { method: 'DELETE' });
+    await apiCallInPage(ctx.page, `/api/pos/parked-notes?id=${parkedId}&action=resume`, { method: 'DELETE' });
   }
   const nonAnggotaSale = await apiCallInPage(ctx.page, '/api/pos/checkout', {
     method: 'POST',
@@ -1399,9 +1400,16 @@ export async function runBonTokoPartialCancelSettle(
       body: { amount: event.firstAmount, payment_date: event.date, transaction_date: event.date, payment_method: 'tunai' },
     }
   );
-  // Cancel installment #1
+  // Cancel installment #1 via POST action='cancel_installment'
   const instNo = pay1.data?.installment?.installment_number || 1;
-  await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments/${instNo}`, { method: 'DELETE' });
+  await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments`, {
+    method: 'POST',
+    body: {
+      action: 'cancel_installment',
+      installment_number: instNo,
+      transaction_date: event.date,
+    },
+  });
 
   // Re-pay partial #1
   await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments`, {
@@ -1463,7 +1471,14 @@ export async function runSetoranGabunganCancelBon(
       }
     );
     const instNo = pay1.data?.installment?.installment_number || 1;
-    await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments/${instNo}`, { method: 'DELETE' });
+    await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments`, {
+      method: 'POST',
+      body: {
+        action: 'cancel_installment',
+        installment_number: instNo,
+        transaction_date: event.date,
+      },
+    });
     await apiCallInPage(ctx.page, `/api/flexible-credits/${credit.id}/installments`, {
       method: 'POST',
       body: { amount: event.bonAmount, payment_date: event.date, transaction_date: event.date, payment_method: 'tunai' },
@@ -1522,6 +1537,7 @@ export async function runMemberResignDeficitClearance(
       member_id: p.id,
       settlement_date: event.date,
       deficit_mode: 'INSTALLMENT',
+      due_date: '2026-10-31',
       reason: 'Pengunduran diri defisit (Uji Kliring Defisit Suite 1)',
       payment_method: 'tunai',
     },

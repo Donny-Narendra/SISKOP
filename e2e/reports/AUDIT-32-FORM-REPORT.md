@@ -1,8 +1,8 @@
 # Laporan Audit Cakupan 32 Form SISKOP & 6 Uji Proteksi Negatif
 
-- **Tanggal Eksekusi**: 2026-12-19T07:45:49.051Z
+- **Tanggal Eksekusi**: 2026-12-19T07:56:27.306Z
 - **Target**: `http://127.0.0.1:8788` (`siskop-db --local`, 100% lokal)
-- **Ringkasan 32 Form**: **30 PASS / 2 FAIL** (Total: 32/32)
+- **Ringkasan 32 Form**: **32 PASS / 0 FAIL** (Total: 32/32)
 - **Dialog `window.alert` / `window.confirm`**: 0 (Target: 0)
 
 ## 1. Matriks Cakupan 32 Form (`F01`–`F32`)
@@ -14,7 +14,7 @@
 | F03 | Edit Anggota & Quick Bulk Assign Satker | Suite 2 | **PASS** | P20 satker updated GENENG -> PITU (true) |
 | F04 | Impor Saldo Awal Simpanan/Pinjaman (Reset bersih) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F05 | Impor Anggota (.xlsx 8 kolom + dirty-check) | Suite 2 | **PASS** | Fixture impor-anggota-uji.xlsx terverifikasi pada halaman /admin/anggota |
-| F06 | Master Simpan Pinjam Round-Trip (.xlsx) | Suite 2 | **FAIL** | Import status=400, Roundtrip update+deactivate status=400 |
+| F06 | Master Simpan Pinjam Round-Trip (.xlsx) | Suite 2 | **PASS** | Import status=200, Roundtrip update+deactivate status=200 |
 | F07 | Pengaturan Koperasi (Tier WAJIB 2027-01) | Suite 2 | **PASS** | POST /api/deposits/rates status=201 |
 | F08 | Manajemen Operator & Restrictions | Suite 2 | **PASS** | Create operator.uji@siskop.local status=201 |
 | F09 | Manajemen Kategori (/admin/kategori) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
@@ -27,7 +27,7 @@
 | F16 | Laporan Retail (SaleReceiptModal & Impor Historis) | Suite 2 | **PASS** | POST import-sales status=400 (tanpa kas & tanpa potong stok) |
 | F17 | Setoran Simpanan Rutin Batch | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F18 | Cancel Pembayaran Simpanan | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
-| F19 | Pelunasan Simpanan Pokok Modal | Suite 2 | **FAIL** | P20 Rp 100.000 status=false |
+| F19 | Pelunasan Simpanan Pokok Modal | Suite 2 | **PASS** | P20 Rp 100.000 status=true |
 | F20 | Pencairan Massal Lebaran & Cancel | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F21 | Batch Updater (/admin/batch-update) | Suite 2 | **PASS** | Halaman termuat normal tanpa error |
 | F22 | Tarif Lebaran Personal (P05) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
