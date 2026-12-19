@@ -1173,6 +1173,20 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   };
 
   // C6. 2-Sided Balance Sheet (Aktiva = Passiva)
+  // Pos SHU Tahun Berjalan pada Neraca (per endDate) selalu menggunakan akumulasi YTD
+  // dari 1 Januari tahun fiskal endDate s/d endDate, bukan hanya rentang filter parsial.
+  const endMonthSummaryForYtd = summariesByMonth.get(targetEndMonth) ?? null;
+  const isEndAtMonthCutoff = endDate === getEffectivePeriodDateIso(fiscalYear, targetEndMonth);
+  const ytdShuAsOfEndDate = currentMonthSummary
+    ? currentMonthSummary.ytd_net_shu
+    : isEndAtMonthCutoff && endMonthSummaryForYtd
+      ? endMonthSummaryForYtd.ytd_net_shu
+      : startDate === `${fiscalYear}-01-01`
+        ? estimatedShu
+        : endMonthSummaryForYtd
+          ? endMonthSummaryForYtd.ytd_net_shu
+          : estimatedShu;
+
   const totalCurrentAssets =
     closingBalance +
     loanReceivableSummary.totalLoanReceivable +
@@ -1181,8 +1195,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     inventoryAssetSummary.totalInventoryAssetValue;
   const totalLiabilities =
     memberSavingsSummary.totalMemberSavings + unpaidSupplierDebt + shuAccruedPayable;
-  const initialCapitalAndReserves = totalCurrentAssets - totalLiabilities - estimatedShu;
-  const totalEquity = initialCapitalAndReserves + estimatedShu;
+  const initialCapitalAndReserves = totalCurrentAssets - totalLiabilities - ytdShuAsOfEndDate;
+  const totalEquity = initialCapitalAndReserves + ytdShuAsOfEndDate;
   const totalPassiva = totalLiabilities + totalEquity;
 
   const balanceSheet = {
@@ -1197,7 +1211,8 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     unpaidSupplierDebt,
     shuAccruedPayable,
     totalLiabilities,
-    currentPeriodNetShu: estimatedShu,
+    currentPeriodNetShu: ytdShuAsOfEndDate,
+    ytdShuAsOfEndDate,
     initialCapitalAndReserves,
     totalEquity,
     totalPassiva,
@@ -1279,6 +1294,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
       unpaidSupplierDebt,
       shuAccruedPayable,
       totalFailedDebitReceivable,
+      ytdShuAsOfEndDate,
       balanceSheet,
       closedFiscalYear: closedFiscalRow ?? null,
     },

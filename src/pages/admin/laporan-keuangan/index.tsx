@@ -128,6 +128,7 @@ export interface CompactBalanceSheetSummary {
   netCashBalance: number;
   totalLoanReceivable: number;
   totalStoreCreditReceivable: number;
+  totalFailedDebitReceivable?: number;
   totalInventoryAssetValue: number;
   totalCurrentAssets: number;
   totalMemberSavings: number;
@@ -801,6 +802,10 @@ export function buildCashFlowExportSheetRows(params: {
     const totalStoreCreditReceivable = Math.round(
       Number(params.balanceSummary.totalStoreCreditReceivable) || 0
     );
+    const totalFailedDebitReceivable = Math.max(
+      0,
+      Math.round(Number(params.balanceSummary.totalFailedDebitReceivable) || 0)
+    );
     const inventoryAssetValue = Math.max(
       0,
       Math.round(Number(params.balanceSummary.totalInventoryAssetValue) || 0)
@@ -809,6 +814,7 @@ export function buildCashFlowExportSheetRows(params: {
       netCashBalance +
       totalLoanReceivable +
       totalStoreCreditReceivable +
+      totalFailedDebitReceivable +
       inventoryAssetValue;
     const totalMemberSavings = Math.max(
       0,
@@ -841,6 +847,9 @@ export function buildCashFlowExportSheetRows(params: {
     rows.push(['Kas Bersih Brankas', netCashBalance]);
     rows.push(['Piutang Pinjaman Anggota', totalLoanReceivable]);
     rows.push(['Piutang Bon Toko', totalStoreCreditReceivable]);
+    if (totalFailedDebitReceivable > 0) {
+      rows.push(['Piutang Gagal Debet / Talangan', totalFailedDebitReceivable]);
+    }
     rows.push(['Persediaan Stok Barang (Stok × Harga Beli)', inventoryAssetValue]);
     rows.push(['TOTAL AKTIVA', totalCurrentAssets]);
     rows.push([]);
@@ -1458,6 +1467,7 @@ export function computeCompactBalanceSummary(params: {
   netCashBalance: number;
   totalLoanReceivable: number;
   totalStoreCreditReceivable: number;
+  totalFailedDebitReceivable?: number;
   totalInventoryAssetValue?: number;
   totalMemberSavings: number;
   unpaidSupplierDebt?: number;
@@ -1467,6 +1477,10 @@ export function computeCompactBalanceSummary(params: {
   const netCashBalance = Math.round(Number(params.netCashBalance) || 0);
   const totalLoanReceivable = Math.round(Number(params.totalLoanReceivable) || 0);
   const totalStoreCreditReceivable = Math.round(Number(params.totalStoreCreditReceivable) || 0);
+  const totalFailedDebitReceivable = Math.max(
+    0,
+    Math.round(Number(params.totalFailedDebitReceivable) || 0)
+  );
   const totalInventoryAssetValue = Math.max(
     0,
     Math.round(Number(params.totalInventoryAssetValue) || 0)
@@ -1475,6 +1489,7 @@ export function computeCompactBalanceSummary(params: {
     netCashBalance +
     totalLoanReceivable +
     totalStoreCreditReceivable +
+    totalFailedDebitReceivable +
     totalInventoryAssetValue;
   const totalMemberSavings = Math.max(0, Math.round(Number(params.totalMemberSavings) || 0));
   const unpaidSupplierDebt = Math.max(0, Math.round(Number(params.unpaidSupplierDebt) || 0));
@@ -1492,6 +1507,7 @@ export function computeCompactBalanceSummary(params: {
     netCashBalance,
     totalLoanReceivable,
     totalStoreCreditReceivable,
+    totalFailedDebitReceivable,
     totalInventoryAssetValue,
     totalCurrentAssets,
     totalMemberSavings,
@@ -1508,12 +1524,21 @@ export function computeCompactBalanceSummary(params: {
 }
 
 export function extractReportThreeEngineBalanceFields(
-  report: Partial<FinancialReportApiResponse>
+  report: Partial<FinancialReportApiResponse> & {
+    ytdShuAsOfEndDate?: number;
+    balanceSheet?: Partial<CompactBalanceSheetSummary> & { ytdShuAsOfEndDate?: number };
+  }
 ): {
   unpaidSupplierDebt: number;
   shuAccruedPayable: number;
   sisaKliringReceivable: number;
+  totalFailedDebitReceivable: number;
+  ytdShuAsOfEndDate: number | null;
 } {
+  const rawYtdShu =
+    report.balanceSheet?.ytdShuAsOfEndDate ??
+    report.ytdShuAsOfEndDate ??
+    report.balanceSheet?.currentPeriodNetShu;
   return {
     unpaidSupplierDebt: Math.max(
       0,
@@ -1531,6 +1556,21 @@ export function extractReportThreeEngineBalanceFields(
       0,
       Math.round(Number(report.flexibleCreditSummary?.sisaKliringReceivable ?? 0) || 0)
     ),
+    totalFailedDebitReceivable: Math.max(
+      0,
+      Math.round(
+        Number(
+          report.totalFailedDebitReceivable ??
+            report.balanceSheet?.totalFailedDebitReceivable ??
+            report.flexibleCreditSummary?.danaTalanganReceivable ??
+            0
+        ) || 0
+      )
+    ),
+    ytdShuAsOfEndDate:
+      rawYtdShu !== undefined && rawYtdShu !== null && Number.isFinite(Number(rawYtdShu))
+        ? Math.round(Number(rawYtdShu))
+        : null,
   };
 }
 
@@ -1843,6 +1883,8 @@ function LaporanKeuanganContent({
   const [sisaKliringReceivable, setSisaKliringReceivable] = useState<number>(
     initialSisaKliringReceivable
   );
+  const [totalFailedDebitReceivable, setTotalFailedDebitReceivable] = useState<number>(0);
+  const [ytdShuAsOfEndDate, setYtdShuAsOfEndDate] = useState<number | null>(null);
   const [cashFlowSearchQuery, setCashFlowSearchQuery] = useState<string>(
     (urlTab === 'cashflow' || (!urlTab && initialSearchValue)) && initialSearchValue
       ? initialSearchValue
@@ -2058,6 +2100,8 @@ function LaporanKeuanganContent({
       setUnpaidSupplierDebt(extraBalanceFields.unpaidSupplierDebt);
       setShuAccruedPayable(extraBalanceFields.shuAccruedPayable);
       setSisaKliringReceivable(extraBalanceFields.sisaKliringReceivable);
+      setTotalFailedDebitReceivable(extraBalanceFields.totalFailedDebitReceivable);
+      setYtdShuAsOfEndDate(extraBalanceFields.ytdShuAsOfEndDate);
       setClosedFiscalYear(result.yearClosing ?? report.closedFiscalYear ?? null);
     } catch (e) {
       console.error('fetchData error:', e);
@@ -2268,11 +2312,12 @@ function LaporanKeuanganContent({
     netCashBalance: endingVaultBalance,
     totalLoanReceivable: loanReceivableSummary.totalLoanReceivable,
     totalStoreCreditReceivable: storeCreditSummary.totalOutstandingReceivable,
+    totalFailedDebitReceivable,
     totalInventoryAssetValue: inventoryAssetSummary.totalInventoryAssetValue,
     totalMemberSavings: memberSavingsSummary.totalMemberSavings,
     unpaidSupplierDebt,
     shuAccruedPayable,
-    currentPeriodNetShu: shuData?.estimatedShu ?? 0,
+    currentPeriodNetShu: ytdShuAsOfEndDate ?? shuData?.estimatedShu ?? 0,
   });
   const formattedEndDate = formatDateDdMmYyyy(endDate);
   const displayedCashFlowInflow = hasActiveCashFlowFilter
@@ -3073,6 +3118,18 @@ function LaporanKeuanganContent({
                       </span>
                     </div>
 
+                    {(compactBalanceSummary.totalFailedDebitReceivable ?? 0) > 0 && (
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-slate-600">Piutang Gagal Debet / Talangan</span>
+                        <span
+                          data-testid="balance-total-failed-debit-receivable"
+                          className="font-semibold text-slate-900"
+                        >
+                          {formatRp(compactBalanceSummary.totalFailedDebitReceivable ?? 0)}
+                        </span>
+                      </div>
+                    )}
+
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex flex-col gap-1">
                         <span className="text-slate-600">Persediaan Stok Barang</span>
@@ -3239,7 +3296,9 @@ function LaporanKeuanganContent({
                         <div>
                           <p className="text-slate-700 font-medium">SHU Tahun Berjalan</p>
                           <p className="text-[11px] text-slate-400">
-                            Sinkron tab Estimasi SHU Berjalan
+                            {ytdShuAsOfEndDate !== null
+                              ? `Akumulasi YTD s/d ${formattedEndDate}`
+                              : 'Sinkron tab Estimasi SHU Berjalan'}
                           </p>
                         </div>
                         <span

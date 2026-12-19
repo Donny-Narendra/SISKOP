@@ -61,9 +61,8 @@ export function resolveServerDbEnv(
   }
 
   const hasCfRay = Boolean(request.headers.get('cf-ray'));
-  const isCfPages = String(env?.CF_PAGES ?? '') === '1';
 
-  if (hostname && isLocalHostname(hostname) && !hasCfRay && !isCfPages) {
+  if (hostname && isLocalHostname(hostname) && !hasCfRay) {
     return 'local';
   }
 

@@ -5732,11 +5732,15 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
       unpaidSupplierDebt: 250000,
       shuAccruedPayable: 450000,
       sisaKliringReceivable: 1500000,
+      totalFailedDebitReceivable: 0,
+      ytdShuAsOfEndDate: 300000,
     });
     expect(extractReportThreeEngineBalanceFields({})).toEqual({
       unpaidSupplierDebt: 0,
       shuAccruedPayable: 0,
       sisaKliringReceivable: 0,
+      totalFailedDebitReceivable: 0,
+      ytdShuAsOfEndDate: null,
     });
 
     const summary = computeCompactBalanceSummary({
@@ -5753,6 +5757,25 @@ describe('Pasangan Ayat Jurnal Umum (Debet / Kredit) pada Mutasi Arus Kas Terper
     expect(summary.totalLiabilities).toBe(15700000);
     expect(summary.initialCapitalAndReserves).toBe(6100000);
     expect(summary.totalEquity).toBe(6400000);
+
+    // Regression: DANA_TALANGAN (totalFailedDebitReceivable) is included in totalCurrentAssets
+    // and YTD SHU keeps initialCapitalAndReserves at Rp 0 when assets = liabilities + YTD SHU
+    const simDecSummary = computeCompactBalanceSummary({
+      netCashBalance: 35000000,
+      totalLoanReceivable: 1200000,
+      totalStoreCreditReceivable: 400000,
+      totalFailedDebitReceivable: 300000,
+      totalInventoryAssetValue: 1200000,
+      totalMemberSavings: 37100000,
+      unpaidSupplierDebt: 0,
+      shuAccruedPayable: 0,
+      currentPeriodNetShu: 1000000,
+    });
+    expect(simDecSummary.totalFailedDebitReceivable).toBe(300000);
+    expect(simDecSummary.totalCurrentAssets).toBe(38100000);
+    expect(simDecSummary.initialCapitalAndReserves).toBe(0);
+    expect(simDecSummary.totalPassiva).toBe(38100000);
+    expect(simDecSummary.isBalanced).toBe(true);
     expect(summary.totalCurrentAssets).toBe(22100000);
     expect(summary.totalPassiva).toBe(22100000);
     expect(summary.isBalanced).toBe(true);
