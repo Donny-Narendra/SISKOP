@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import POSHeader from '../../components/pos/POSHeader';
 import { DataOriginScope } from '../../components/common/DataOriginScope';
@@ -415,6 +415,20 @@ export default function POSPage() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const isCatalogSyncingRef = useRef(false);
+
+  const availableCategories = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of products) {
+      const catId = p.category_id ?? p.product_categories?.id;
+      const catName = p.category_name ?? p.product_categories?.name;
+      if (catId && catName && !map.has(catId)) {
+        map.set(catId, catName);
+      }
+    }
+    return Array.from(map.entries())
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'id'));
+  }, [products]);
 
   const loadProductCatalog = useCallback(
     async (options?: LoadProductCatalogOptions) => {
@@ -1246,18 +1260,16 @@ export default function POSPage() {
       <QuickAddProductModal
         isOpen={modals.quickAdd}
         initialQuery={quickAddInitialQuery}
+        categories={availableCategories}
         onClose={() => {
           setModals(m => ({ ...m, quickAdd: false }));
           setTimeout(() => searchInputRef.current?.focus(), 100);
         }}
-        onCreated={(createdProduct, qtyToCart, syncVersion) => {
+        onCreated={(createdProduct, qtyToCart) => {
+          // IndexedDB 'products' sudah di-patch 1x oleh quickCreateProduct / reuse handler.
           setProducts((prev) =>
             applyQuickAddProductToCatalog(prev, createdProduct, { activeInStockOnly: true })
           );
-          void patchCachedProductRows<Produk>([createdProduct], {
-            prependNew: true,
-            overrideVersion: syncVersion,
-          });
 
           setCart((prev) => {
             const existingIdx = prev.findIndex(
