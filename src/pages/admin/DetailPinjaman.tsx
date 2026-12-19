@@ -532,6 +532,8 @@ function PaymentModal({
   );
 }
 
+const EMPTY_SCHEDULES: any[] = [];
+
 export interface DetailPinjamanProps {
   /** Optional preloaded loan for deterministic SSR unit testing */
   initialPinjaman?: any;
@@ -541,7 +543,7 @@ export interface DetailPinjamanProps {
 
 export default function DetailPinjaman({
   initialPinjaman = null,
-  initialSchedules = [],
+  initialSchedules = EMPTY_SCHEDULES,
 }: DetailPinjamanProps = {}) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();

@@ -332,4 +332,26 @@ describe('DetailPinjaman Bulk Audit Settlement Helpers & Modal', () => {
     expect(regularPaidHtml).toContain('Lunas Reguler');
     expect(regularPaidHtml).not.toContain('Gagal Debet');
   });
+
+  it('renders cleanly when initialSchedules is omitted (uses stable EMPTY_SCHEDULES default)', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <DetailPinjaman
+          initialPinjaman={{
+            id: 'loan-default-schedules',
+            member_id: 'm-1',
+            loan_type_code: 'REGULER',
+            status: 'active',
+            principal_amount: 1000000,
+            tenor: 10,
+            first_due_period: '2026-02',
+            monthly_installment: 100000,
+            last_installment_amount: 100000,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('1.000.000');
+    expect(DetailPinjaman.toString()).not.toContain('initialSchedules = []');
+  });
 });
