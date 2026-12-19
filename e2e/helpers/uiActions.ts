@@ -44,25 +44,46 @@ export async function apiCallInPage<T = any>(
   url: string,
   init?: { method?: string; body?: unknown }
 ): Promise<{ status: number; ok: boolean; data: T }> {
-  return page.evaluate(
-    async ({ reqUrl, reqInit }) => {
-      const res = await fetch(reqUrl, {
-        method: reqInit?.method || 'GET',
-        credentials: 'include',
-        headers: reqInit?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-        body: reqInit?.body !== undefined ? JSON.stringify(reqInit.body) : undefined,
-      });
-      const text = await res.text();
-      let data: any = null;
-      try {
-        data = text ? JSON.parse(text) : null;
-      } catch {
-        data = { raw: text };
+  const method = (init?.method || 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 2 : 1;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await page.evaluate(
+        async ({ reqUrl, reqInit }) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 25_000);
+          try {
+            const res = await fetch(reqUrl, {
+              method: reqInit?.method || 'GET',
+              credentials: 'include',
+              signal: controller.signal,
+              headers: reqInit?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+              body: reqInit?.body !== undefined ? JSON.stringify(reqInit.body) : undefined,
+            });
+            const text = await res.text();
+            let data: any = null;
+            try {
+              data = text ? JSON.parse(text) : null;
+            } catch {
+              data = { raw: text };
+            }
+            return { status: res.status, ok: res.ok, data };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        { reqUrl: url, reqInit: init }
+      );
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await page.waitForTimeout(500);
+        continue;
       }
-      return { status: res.status, ok: res.ok, data };
-    },
-    { reqUrl: url, reqInit: init }
-  );
+    }
+  }
+  throw lastErr;
 }
 
 export async function installSimulationClockAndDateStamper(ctx: SimContext, initialYmd: string) {

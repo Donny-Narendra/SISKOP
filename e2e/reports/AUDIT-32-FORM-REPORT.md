@@ -1,6 +1,6 @@
 # Laporan Audit Cakupan 32 Form SISKOP & 6 Uji Proteksi Negatif
 
-- **Tanggal Eksekusi**: 2026-12-19T07:56:27.306Z
+- **Tanggal Eksekusi**: 2026-12-19T09:34:22.470Z
 - **Target**: `http://127.0.0.1:8788` (`siskop-db --local`, 100% lokal)
 - **Ringkasan 32 Form**: **32 PASS / 0 FAIL** (Total: 32/32)
 - **Dialog `window.alert` / `window.confirm`**: 0 (Target: 0)
@@ -24,7 +24,7 @@
 | F13 | Stock Opname (/admin/stock-opname) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F14 | Kasir POS Buka/Tutup Shift & Z-Report | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F15 | POS Tunai/Belanja/Bon/Split 3 Metode & Parkir Nota | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
-| F16 | Laporan Retail (SaleReceiptModal & Impor Historis) | Suite 2 | **PASS** | POST import-sales status=400 (tanpa kas & tanpa potong stok) |
+| F16 | Laporan Retail (SaleReceiptModal & Impor Historis) | Suite 2 | **PASS** | POST import-sales status=200, stockDelta=0 (tanpa kas & tanpa potong stok) |
 | F17 | Setoran Simpanan Rutin Batch | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F18 | Cancel Pembayaran Simpanan | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F19 | Pelunasan Simpanan Pokok Modal | Suite 2 | **PASS** | P20 Rp 100.000 status=true |
@@ -46,9 +46,9 @@
 
 | No | Skenario Proteksi Negatif | Status | Detail Empiris |
 |---|---|---|---|
-| N1 | Tolak tarik tunai Simpanan Belanja (KHUSUS_BELANJA_POS) | **PASS** | HTTP 405: null |
+| N1 | Tolak tarik tunai Simpanan Belanja (KHUSUS_BELANJA_POS) | **PASS** | HTTP 400: {"error":"Simpanan Belanja (Simpanan Belanja Bulanan) hanya dapat digunakan untuk belanja di Kasir POS (dilarang tarik t |
 | N2 | Tolak pengajuan Top-Up dengan plafon < sisa utang | **PASS** | Validasi Top-Up dicek pada form /admin/pengajuan-pinjaman (minLoanDate & sisa utang) |
-| N3 | Tolak revert-pending (409) pada pinjaman berangsur | **FAIL** | HTTP 0: null |
+| N3 | Tolak revert-pending (409) pada pinjaman berangsur | **PASS** | HTTP 409: {"error":"Tidak dapat mengembalikan ke Pending karena sudah terdapat pembayaran angsuran tercatat pada 1 pinjaman (LN260 |
 | N4 | Tolak utang baru pada SISA_KLIRING & belanja anggota RESIGNED_DEBT | **PASS** | Diperiksa melalui aturan proteksi status RESIGNED_DEBT di POS & flexible-credits |
 | N5 | Tolak checkout Bon Toko melewati due_date tanpa Admin Override | **PASS** | HTTP 409: {"error":"Piutang BON_TOKO melewati jatuh tempo (2026-04-15) dengan sisa Rp 80.000. Diperlukan persetujuan eksplisit Adm |
 | N6 | 0 dialog native (alert/confirm) & D1 hygiene delta=0 | **PASS** | dialogs=0, hygiene.ok=true |

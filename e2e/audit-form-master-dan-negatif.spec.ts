@@ -273,26 +273,44 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     // F16: Laporan Retail — SaleReceiptModal & Impor Riwayat Historis
     // ---------------------------------------------------------
     await page.goto('/admin/laporan-retail', { waitUntil: 'networkidle' });
+    const stockBeforeRes = await apiCallInPage<{ product?: { stock?: number } }>(
+      page,
+      `/api/products/${ctx.productIdBySku.get('SKU-UJI-A')!}`
+    );
+    const stockBefore = Number(stockBeforeRes.data?.product?.stock ?? 0);
     const histImport = await apiCallInPage(page, '/api/reports/retail/import-sales', {
       method: 'POST',
       body: {
-        record_cash_flow: false,
-        deduct_stock: false,
-        sales: [
+        syncToCashFlow: false,
+        invoices: [
           {
-            sale_number: 'HIST-UJI-2025-001',
-            sale_date: '2025-12-10',
-            items: [{ sku: 'SKU-UJI-A', name: 'Beras Premium Uji 5Kg', qty: 2, sale_price: 80000, buy_price: 60000 }],
+            notaNo: 'HIST-UJI-2025-001',
+            saleDate: '2025-12-10',
+            items: [
+              {
+                sku: 'SKU-UJI-A',
+                name: 'Beras Premium Uji 5Kg',
+                quantity: 2,
+                salePrice: 80000,
+                buyPrice: 60000,
+              },
+            ],
           },
         ],
       },
     });
+    const stockAfterRes = await apiCallInPage<{ product?: { stock?: number } }>(
+      page,
+      `/api/products/${ctx.productIdBySku.get('SKU-UJI-A')!}`
+    );
+    const stockAfter = Number(stockAfterRes.data?.product?.stock ?? 0);
+    const f16Ok = (histImport.status === 200 || histImport.status === 201) && stockAfter === stockBefore;
     recordForm(
       'F16',
       'Laporan Retail (SaleReceiptModal & Impor Historis)',
       'Suite 2',
-      histImport.status < 500 ? 'PASS' : 'FAIL',
-      `POST import-sales status=${histImport.status} (tanpa kas & tanpa potong stok)`
+      f16Ok ? 'PASS' : 'FAIL',
+      `POST import-sales status=${histImport.status}, stockDelta=${stockAfter - stockBefore} (tanpa kas & tanpa potong stok)`
     );
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'audit-laporan-retail.png'), fullPage: true });
 
@@ -302,10 +320,30 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     const p06 = personasByCode.get('P06')!;
     const belanjaId = ctx.depositTypeIdByCode.get('BELANJA')!;
 
-    // N1: Tolak tarik tunai Simpanan Belanja
-    const n1 = await apiCallInPage(page, '/api/savings/withdraw', {
+    // N1: Tolak tarik tunai Simpanan Belanja (HTTP 400 KHUSUS_BELANJA_POS)
+    await apiCallInPage(page, '/api/deposits/batch', {
       method: 'POST',
       body: {
+        period_year: 2026,
+        period_month: 6,
+        transaction_date: '2026-06-14',
+        items: [
+          {
+            member_id: p06.id,
+            deposit_type_id: belanjaId,
+            amount: 100000,
+            period_year: 2026,
+            period_month: 6,
+            payment_method: 'tunai',
+            notes: 'Seed saldo BELANJA untuk uji negatif N1',
+          },
+        ],
+      },
+    });
+    const n1 = await apiCallInPage(page, '/api/deposits/transactions', {
+      method: 'POST',
+      body: {
+        transaction_type: 'withdrawal',
         member_id: p06.id,
         deposit_type_id: belanjaId,
         amount: 50000,
@@ -316,11 +354,11 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     negativeResults.push({
       id: 'N1',
       title: 'Tolak tarik tunai Simpanan Belanja (KHUSUS_BELANJA_POS)',
-      status: !n1.ok && n1.status >= 400 && n1.status < 500 ? 'PASS' : 'FAIL',
+      status: n1.status === 400 ? 'PASS' : 'FAIL',
       detail: `HTTP ${n1.status}: ${JSON.stringify(n1.data).slice(0, 120)}`,
     });
 
-    // N2: Tolak Top-Up plafon < sisa utang
+    // N2 & N3: Tolak revert-pending (409) pada pinjaman berangsur
     const p04 = personasByCode.get('P04')!;
     const regId = ctx.loanTypeIdByCode.get('REGULER')!;
     const n2LoanCreate = await apiCallInPage<{ loan?: { id: string }; id?: string }>(page, '/api/loans', {
@@ -328,12 +366,19 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
       body: {
         member_id: p04.id,
         loan_type_id: regId,
-        amount: 1000000,
+        loan_type_code: 'REGULER',
         principal_amount: 1000000,
-        duration_months: 10,
-        tenure_months: 10,
-        request_date: '2026-06-15',
+        amount: 1000000,
+        agreed_tenor_months: 10,
+        tenor: 10,
+        planned_installment_amount: 100000,
+        monthly_target: 100000,
         purpose: 'Uji N2/N3',
+        notes: 'Uji N2/N3',
+        transaction_date: '2026-06-15',
+        financing_scheme: 'CASH_ZERO_INTEREST',
+        cost_price: 1000000,
+        markup_amount: 0,
       },
     });
     const n2LoanId = n2LoanCreate.data?.loan?.id || n2LoanCreate.data?.id;
@@ -342,16 +387,23 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     if (n2LoanId) {
       await apiCallInPage(page, `/api/loans/${n2LoanId}/approve`, {
         method: 'POST',
-        body: { approval_date: '2026-06-15', transaction_date: '2026-06-15' },
+        body: { disbursed_date: '2026-06-15', transaction_date: '2026-06-15' },
       });
       await apiCallInPage(page, '/api/loans/repayments', {
         method: 'POST',
-        body: { loan_id: n2LoanId, amount: 100000, payment_date: '2026-06-16', transaction_date: '2026-06-16', payment_method: 'tunai' },
+        body: {
+          loan_id: n2LoanId,
+          amount: 100000,
+          installments_count: 1,
+          payment_date: '2026-06-16',
+          transaction_date: '2026-06-16',
+          payment_method: 'tunai',
+        },
       });
       // N3: Tolak revert-pending (409) pada pinjaman yg sudah berangsur
       const n3 = await apiCallInPage(page, '/api/loans/revert-pending', {
         method: 'POST',
-        body: { loan_id: n2LoanId },
+        body: { loan_id: n2LoanId, confirmation_phrase: 'RESET PINJAMAN' },
       });
       n3Status = n3.status;
       n3Data = n3.data;
