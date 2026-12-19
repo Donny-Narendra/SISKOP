@@ -15,5 +15,8 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     actionTimeout: 15_000,
+    launchOptions: {
+      slowMo: Number(process.env.PLAYWRIGHT_SLOW_MO || 0),
+    },
   },
 });
