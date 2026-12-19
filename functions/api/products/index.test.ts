@@ -98,8 +98,9 @@ function makeProductsMockDb(options?: {
     productMap.set(row.id, { ...row });
   }
 
-  const syncVersion =
+  let syncVersion =
     options?.syncVersion === undefined ? 7 : options.syncVersion;
+  const batchedStatements: RecordedStatement[][] = [];
   // Intentionally distinct datetime('now') string (space separator, future timestamp)
   // to prove server_max_updated_at never leaks sync_versions.updated_at.
   const syncVersionUpdatedAt =
@@ -107,6 +108,57 @@ function makeProductsMockDb(options?: {
 
   const applyMutation = (sql: string, bindings: unknown[]) => {
     const normalizedSql = sql.replace(/\s+/g, ' ').trim();
+
+    if (normalizedSql.startsWith('INSERT INTO sync_versions')) {
+      syncVersion = syncVersion === null ? 1 : syncVersion + 1;
+      return 1;
+    }
+
+    if (normalizedSql.startsWith('INSERT INTO products (')) {
+      const [
+        id,
+        sku,
+        name,
+        categoryId,
+        unit,
+        buyPrice,
+        sellPrice,
+        stock,
+        minStockAlert,
+        isActive,
+        createdAt,
+        updatedAt,
+      ] = bindings as [
+        string,
+        string,
+        string,
+        string | null,
+        string,
+        number,
+        number,
+        number,
+        number,
+        number,
+        string,
+        string,
+      ];
+      productMap.set(id, {
+        id,
+        sku,
+        name,
+        category_id: categoryId,
+        category_name: categoryId ? categoryMap.get(categoryId) ?? null : null,
+        unit,
+        buy_price: buyPrice,
+        sell_price: sellPrice,
+        stock,
+        min_stock_alert: minStockAlert,
+        is_active: isActive,
+        created_at: createdAt,
+        updated_at: updatedAt,
+      });
+      return 1;
+    }
 
     if (
       normalizedSql.startsWith('UPDATE products SET sku = ?, name = ?, category_id = ?, unit = ?')
@@ -332,6 +384,13 @@ function makeProductsMockDb(options?: {
         const id = String(bindings[0] ?? '');
         return (categoryMap.has(id) ? { id } : null) as T;
       }
+      if (sql.includes('LOWER(TRIM(p.sku)) = LOWER(?)')) {
+        const needle = String(bindings[0] ?? '').trim().toLowerCase();
+        const found = Array.from(productMap.values()).find(
+          (p) => p.sku.trim().toLowerCase() === needle
+        );
+        return (found ? { ...found } : null) as T;
+      }
       if (sql.includes('FROM products p') && sql.includes('WHERE p.id = ?')) {
         const id = String(bindings[0] ?? '');
         const found = productMap.get(id);
@@ -365,6 +424,9 @@ function makeProductsMockDb(options?: {
       };
     },
     async batch(statements: Array<ReturnType<typeof createStatement>>) {
+      batchedStatements.push(
+        statements.map((s) => ({ sql: s.sql, bindings: s.bindings }))
+      );
       return statements.map((s) => {
         executedSql.push({ sql: s.sql, bindings: s.bindings });
         const changes = applyMutation(s.sql, s.bindings);
@@ -372,11 +434,15 @@ function makeProductsMockDb(options?: {
       });
     },
     executedSql,
+    batchedStatements,
     getSyncBumps() {
       return executedSql.filter((q) => q.sql.includes('INSERT INTO sync_versions'));
     },
     getAuditLogWrites() {
       return executedSql.filter((q) => q.sql.toLowerCase().includes('audit_logs'));
+    },
+    getStockMovementWrites() {
+      return executedSql.filter((q) => q.sql.toLowerCase().includes('stock_movements'));
     },
   };
 }
@@ -583,8 +649,8 @@ describe('Phase 120 GET /api/products (?updated_after= delta sync & full catalog
     });
   });
 
-  describe('Routine product/stock mutations return updated payloads with 0 sync_versions bumps and 0 audit_logs writes', () => {
-    it('POST /api/products (single) returns { product, sync_version } with category_name, stock, ISO updated_at', async () => {
+  describe('Routine product/stock mutations return updated payloads with atomic sync_versions on single POST and 0 audit_logs writes', () => {
+    it('POST /api/products (single) batches product insert + atomic sync_versions bump with 0 audit_logs and 0 stock_movements', async () => {
       const db = makeProductsMockDb({ syncVersion: 11 });
       const res = await productsPost(
         makeContext('https://example.com/api/products', 'POST', db, {
@@ -613,9 +679,206 @@ describe('Phase 120 GET /api/products (?updated_after= delta sync & full catalog
       expect(body.product.stock).toBe(24);
       expect(body.product.category_name).toBe('MINUMAN');
       expect(body.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
-      expect(body.sync_version).toBe(11);
+      expect(body.sync_version).toBe(12);
+      expect(db.batchedStatements).toHaveLength(1);
+      expect(db.batchedStatements[0]).toHaveLength(2);
+      expect(db.batchedStatements[0]?.[0]?.sql).toContain('INSERT INTO products');
+      expect(db.batchedStatements[0]?.[1]?.sql).toContain('INSERT INTO sync_versions');
+      expect(db.batchedStatements[0]?.[1]?.bindings).toEqual(['products']);
+      expect(db.getSyncBumps()).toHaveLength(1);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getStockMovementWrites()).toHaveLength(0);
+    });
+
+    it('operator POS POST /api/products returns 201, bumps sync_versions + critical_stock delta atomically, with 0 audit_logs and 0 stock_movements', async () => {
+      const operatorUser: AuthUser = {
+        ...makeAdminUser(),
+        id: 'op-1',
+        email: 'kasir@siskop.test',
+        full_name: 'Kasir Toko',
+        role: 'operator',
+        can_access_pos: true,
+        restrictions: [],
+      };
+      const db = makeProductsMockDb({ syncVersion: 20 });
+      const res = await productsPost(
+        makeContext('https://example.com/api/products', 'POST', db, {
+          user: operatorUser,
+          body: {
+            sku: 'SKU-OP-1',
+            name: 'Teh Botol',
+            buy_price: 0,
+            sell_price: 4500,
+            stock: 1,
+            min_stock_alert: 5,
+            unit: 'botol',
+          },
+        })
+      );
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        product: { id: string; sku: string; buy_price: number; sell_price: number };
+        sync_version: number | null;
+      };
+      expect(body.product.sku).toBe('SKU-OP-1');
+      expect(body.product.buy_price).toBe(0);
+      expect(body.product.sell_price).toBe(4500);
+      expect(body.sync_version).toBe(21);
+      expect(db.batchedStatements).toHaveLength(1);
+      expect(db.batchedStatements[0]).toHaveLength(3);
+      expect(db.batchedStatements[0]?.[0]?.sql).toContain('INSERT INTO products');
+      expect(db.batchedStatements[0]?.[1]?.sql).toContain('INSERT INTO sync_versions');
+      expect(db.batchedStatements[0]?.[1]?.bindings).toEqual(['products']);
+      expect(db.batchedStatements[0]?.[2]?.sql).toContain('UPDATE dashboard_metrics');
+      expect(db.getSyncBumps()).toHaveLength(1);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getStockMovementWrites()).toHaveLength(0);
+    });
+
+    it('POST /api/products rejects restricted operator with 403 and performs 0 writes', async () => {
+      const restrictedOp: AuthUser = {
+        ...makeAdminUser(),
+        id: 'op-2',
+        email: 'restricted@siskop.test',
+        full_name: 'Operator Terbatas',
+        role: 'operator',
+        can_access_pos: true,
+        restrictions: ['quick_add_product'],
+      };
+      const db = makeProductsMockDb({ syncVersion: 20 });
+      const res = await productsPost(
+        makeContext('https://example.com/api/products', 'POST', db, {
+          user: restrictedOp,
+          body: {
+            sku: 'SKU-BLOCK',
+            name: 'Produk Terlarang',
+            sell_price: 5000,
+          },
+        })
+      );
+      expect(res.status).toBe(403);
+      expect(db.batchedStatements).toHaveLength(0);
       expect(db.getSyncBumps()).toHaveLength(0);
       expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getStockMovementWrites()).toHaveLength(0);
+    });
+
+    it('POST /api/products returns 409 with existing_product metadata on duplicate SKU', async () => {
+      const db = makeProductsMockDb({ syncVersion: 7 });
+      const res = await productsPost(
+        makeContext('https://example.com/api/products', 'POST', db, {
+          body: {
+            sku: 'sku-1',
+            name: 'Kopi Duplikat',
+            sell_price: 9000,
+          },
+        })
+      );
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as {
+        error: string;
+        existing_product?: {
+          id: string;
+          sku: string;
+          name: string;
+          category_id: string | null;
+          category_name: string | null;
+          sell_price: number;
+          buy_price: number;
+          stock: number;
+          unit: string;
+          is_active: boolean;
+        };
+      };
+      expect(body.error).toContain('sku-1');
+      expect(body.existing_product).toMatchObject({
+        id: 'prod-1',
+        sku: 'SKU-1',
+        name: 'Kopi Tubruk',
+        category_id: 'cat-1',
+        category_name: 'MINUMAN',
+        sell_price: 5000,
+        buy_price: 3000,
+        stock: 10,
+        unit: 'pcs',
+        is_active: true,
+      });
+      expect(db.batchedStatements).toHaveLength(0);
+      expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getAuditLogWrites()).toHaveLength(0);
+      expect(db.getStockMovementWrites()).toHaveLength(0);
+    });
+
+    it('GET /api/products?need_cost_check=1 aliases missing_buy_price=1 and filters buy_price <= 0', async () => {
+      const db = makeProductsMockDb({
+        products: [
+          {
+            id: 'prod-priced',
+            sku: 'SKU-P1',
+            name: 'Kopi Hitam',
+            category_id: 'cat-1',
+            category_name: 'MINUMAN',
+            unit: 'pcs',
+            buy_price: 3000,
+            sell_price: 5000,
+            stock: 10,
+            min_stock_alert: 2,
+            is_active: 1,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-05-01T08:00:00.000Z',
+          },
+          {
+            id: 'prod-zero',
+            sku: 'SKU-Z1',
+            name: 'Roti Cepat',
+            category_id: 'cat-2',
+            category_name: 'SNACK',
+            unit: 'pcs',
+            buy_price: 0,
+            sell_price: 4000,
+            stock: 1,
+            min_stock_alert: 0,
+            is_active: 1,
+            created_at: '2026-01-02T00:00:00.000Z',
+            updated_at: '2026-05-02T08:00:00.000Z',
+          },
+        ],
+      });
+
+      const res = await productsGet(
+        makeContext('https://example.com/api/products?page=1&limit=10&need_cost_check=1', 'GET', db)
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        products: Array<{ id: string; buy_price: number }>;
+        total: number;
+        missing_buy_price_count: number;
+      };
+      expect(body.total).toBe(1);
+      expect(body.missing_buy_price_count).toBe(1);
+      expect(body.products.map((p) => p.id)).toEqual(['prod-zero']);
+
+      const resTrue = await productsGet(
+        makeContext('https://example.com/api/products?need_cost_check=true', 'GET', db)
+      );
+      expect(resTrue.status).toBe(200);
+      const bodyTrue = (await resTrue.json()) as {
+        products: Array<{ id: string; buy_price: number }>;
+        total: number;
+      };
+      expect(bodyTrue.total).toBe(1);
+      expect(bodyTrue.products.map((p) => p.id)).toEqual(['prod-zero']);
+
+      const resMissing = await productsGet(
+        makeContext('https://example.com/api/products?missing_buy_price=1', 'GET', db)
+      );
+      expect(resMissing.status).toBe(200);
+      const bodyMissing = (await resMissing.json()) as {
+        products: Array<{ id: string }>;
+        total: number;
+      };
+      expect(bodyMissing.total).toBe(1);
+      expect(bodyMissing.products.map((p) => p.id)).toEqual(['prod-zero']);
     });
 
     it('PUT and PATCH /api/products/:id return { product, sync_version } with 0 sync bumps and 0 audit_logs writes', async () => {

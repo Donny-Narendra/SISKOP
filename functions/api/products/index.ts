@@ -6,7 +6,7 @@ import {
   isProductCritical,
   safeRecalculateDashboardMetrics,
 } from '../../lib/dashboardMetrics';
-import { bumpSyncVersion } from '../../lib/syncVersion';
+import { bumpSyncVersion, bumpSyncVersionStmt } from '../../lib/syncVersion';
 import type { AppPagesFunction } from '../../lib/types';
 
 export interface ProductJoinedRow {
@@ -84,6 +84,12 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
   const inStock = (url.searchParams.get('in_stock') || '').trim().toLowerCase();
   const lowStock = (url.searchParams.get('low_stock') || '').trim().toLowerCase();
   const missingBuyPrice = (url.searchParams.get('missing_buy_price') || '').trim().toLowerCase();
+  const needCostCheck = (url.searchParams.get('need_cost_check') || '').trim().toLowerCase();
+  const filterMissingBuyPrice =
+    missingBuyPrice === 'true' ||
+    missingBuyPrice === '1' ||
+    needCostCheck === 'true' ||
+    needCostCheck === '1';
   const limitParam = Number(url.searchParams.get('limit') || 0);
   const pageParam = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
   const offsetParam = url.searchParams.has('offset')
@@ -130,7 +136,7 @@ export const onRequestGet: AppPagesFunction = async ({ request, env, data }) => 
     whereClauses.push('p.stock <= p.min_stock_alert');
   }
 
-  if (missingBuyPrice === 'true' || missingBuyPrice === '1') {
+  if (filterMissingBuyPrice) {
     whereClauses.push('COALESCE(p.buy_price, 0) <= 0');
   }
 
@@ -658,13 +664,36 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     sku = candidate;
   } else {
     const duplicateSku = await env.DB.prepare(
-      'SELECT id FROM products WHERE LOWER(TRIM(sku)) = LOWER(?) LIMIT 1'
+      `SELECT
+         p.id,
+         p.sku,
+         p.name,
+         p.category_id,
+         pc.name AS category_name,
+         p.unit,
+         p.buy_price,
+         p.sell_price,
+         p.stock,
+         p.min_stock_alert,
+         p.is_active,
+         p.created_at,
+         p.updated_at
+       FROM products p
+       LEFT JOIN product_categories pc ON pc.id = p.category_id
+       WHERE LOWER(TRIM(p.sku)) = LOWER(?)
+       LIMIT 1`
     )
       .bind(sku)
-      .first<{ id: string }>();
+      .first<ProductJoinedRow>();
 
     if (duplicateSku) {
-      return jsonResponse({ error: `SKU "${sku}" sudah terdaftar pada produk lain.` }, 409);
+      return jsonResponse(
+        {
+          error: `SKU "${sku}" sudah terdaftar pada produk lain.`,
+          existing_product: serializeProduct(duplicateSku),
+        },
+        409
+      );
     }
   }
 
@@ -702,14 +731,14 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     nowIso
   );
 
+  const batchStmts: D1PreparedStatement[] = [
+    insertStmt,
+    bumpSyncVersionStmt(env.DB, 'products'),
+  ];
   if (isProductCritical(isActive, stock, minStockAlert)) {
-    await env.DB.batch([
-      insertStmt,
-      buildCriticalStockDeltaUpdate(env.DB, 1, nowIso),
-    ]);
-  } else {
-    await insertStmt.run();
+    batchStmts.push(buildCriticalStockDeltaUpdate(env.DB, 1, nowIso));
   }
+  await env.DB.batch(batchStmts);
 
   const syncVersion = await readProductsSyncVersion(env.DB);
 
@@ -727,17 +756,6 @@ export const onRequestPost: AppPagesFunction = async (context) => {
     is_active: isActive,
     created_at: nowIso,
     updated_at: nowIso,
-  });
-
-  await writeAuditLog(env.DB, {
-    userId: data.user.id,
-    userEmail: data.user.email,
-    performerName: data.user.full_name,
-    tableName: 'products',
-    recordId: id,
-    action: 'CREATE',
-    newData: product,
-    notes: `Tambah produk baru: ${sku} - ${name}`,
   });
 
   return jsonResponse({ product, sync_version: syncVersion }, 201);
