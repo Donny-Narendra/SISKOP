@@ -680,7 +680,6 @@ function buildScenario(personas) {
           { type: 'LOAN_REPAY', date: '2026-10-12', persona: 'P04', refKey: 'P04_BRG_1', terms: 1, expectedAmount: 200000 },
           { type: 'LOAN_REPAY', date: '2026-10-12', persona: 'P14', refKey: 'P14_REG_2', terms: 1, expectedAmount: 100000 },
           { type: 'LOAN_REPAY', date: '2026-10-12', persona: 'P15', refKey: 'P15_REG_1', terms: 1, expectedAmount: 200000 },
-          { type: 'LOAN_REPAY', date: '2026-10-12', persona: 'P16', refKey: 'P16_BRG_1', terms: 1, expectedAmount: 100000 },
           { type: 'BAYAR_SENDIRI_PAY', date: '2026-10-15', persona: 'P09', amount: 1000000, method: 'tunai' },
         ],
       },

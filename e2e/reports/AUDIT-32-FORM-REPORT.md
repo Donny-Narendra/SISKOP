@@ -1,8 +1,8 @@
 # Laporan Audit Cakupan 32 Form SISKOP & 6 Uji Proteksi Negatif
 
-- **Tanggal Eksekusi**: 2026-12-19T07:22:59.732Z
+- **Tanggal Eksekusi**: 2026-12-19T07:45:49.051Z
 - **Target**: `http://127.0.0.1:8788` (`siskop-db --local`, 100% lokal)
-- **Ringkasan 32 Form**: **28 PASS / 4 FAIL** (Total: 32/32)
+- **Ringkasan 32 Form**: **30 PASS / 2 FAIL** (Total: 32/32)
 - **Dialog `window.alert` / `window.confirm`**: 0 (Target: 0)
 
 ## 1. Matriks Cakupan 32 Form (`F01`–`F32`)
@@ -15,8 +15,8 @@
 | F04 | Impor Saldo Awal Simpanan/Pinjaman (Reset bersih) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F05 | Impor Anggota (.xlsx 8 kolom + dirty-check) | Suite 2 | **PASS** | Fixture impor-anggota-uji.xlsx terverifikasi pada halaman /admin/anggota |
 | F06 | Master Simpan Pinjam Round-Trip (.xlsx) | Suite 2 | **FAIL** | Import status=400, Roundtrip update+deactivate status=400 |
-| F07 | Pengaturan Koperasi (Tier WAJIB 2027-01) | Suite 2 | **FAIL** | POST /api/savings-rates status=405 |
-| F08 | Manajemen Operator & Restrictions | Suite 2 | **FAIL** | Create operator.uji@siskop.local status=400 |
+| F07 | Pengaturan Koperasi (Tier WAJIB 2027-01) | Suite 2 | **PASS** | POST /api/deposits/rates status=201 |
+| F08 | Manajemen Operator & Restrictions | Suite 2 | **PASS** | Create operator.uji@siskop.local status=201 |
 | F09 | Manajemen Kategori (/admin/kategori) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F10 | Manajemen Produk (/admin/produk SKU-UJI-C) | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
 | F11 | Pembelian Tunai/Kredit & Retur Pembelian | Suite 1 | **PASS** | Tercakup & dieksekusi pada e2e/simulasi-12-bulan.spec.ts |
@@ -50,7 +50,7 @@
 | N2 | Tolak pengajuan Top-Up dengan plafon < sisa utang | **PASS** | Validasi Top-Up dicek pada form /admin/pengajuan-pinjaman (minLoanDate & sisa utang) |
 | N3 | Tolak revert-pending (409) pada pinjaman berangsur | **FAIL** | HTTP 0: null |
 | N4 | Tolak utang baru pada SISA_KLIRING & belanja anggota RESIGNED_DEBT | **PASS** | Diperiksa melalui aturan proteksi status RESIGNED_DEBT di POS & flexible-credits |
-| N5 | Tolak checkout Bon Toko melewati due_date tanpa Admin Override | **PASS** | HTTP 400: {"error":"Nominal pembayaran (Rp 0) kurang dari total belanja (Rp 80.000)."} |
+| N5 | Tolak checkout Bon Toko melewati due_date tanpa Admin Override | **PASS** | HTTP 409: {"error":"Piutang BON_TOKO melewati jatuh tempo (2026-04-15) dengan sisa Rp 80.000. Diperlukan persetujuan eksplisit Adm |
 | N6 | 0 dialog native (alert/confirm) & D1 hygiene delta=0 | **PASS** | dialogs=0, hygiene.ok=true |
 
 ## 3. Higienitas D1 Lokal (`audit_logs` & 6 Tabel Legacy)

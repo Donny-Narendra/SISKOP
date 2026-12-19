@@ -162,17 +162,23 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     const pokokId = ctx.depositTypeIdByCode.get('POKOK');
     let pokokOk = false;
     if (p20Id && pokokId) {
-      const pokokRes = await apiCallInPage(page, '/api/savings/transactions', {
+      const pokokRes = await apiCallInPage(page, '/api/deposits/batch', {
         method: 'POST',
         body: {
-          member_id: p20Id,
-          deposit_type_id: pokokId,
-          amount: 100000,
           period_year: 2026,
           period_month: 6,
           transaction_date: '2026-06-15',
-          payment_method: 'tunai',
-          notes: 'Pelunasan Simpanan Pokok P20 Suite 2',
+          entries: [
+            {
+              member_id: p20Id,
+              deposit_type_id: pokokId,
+              amount: 100000,
+              period_year: 2026,
+              period_month: 6,
+              payment_method: 'tunai',
+              notes: 'Pelunasan Simpanan Pokok P20 Suite 2',
+            },
+          ],
         },
       });
       pokokOk = pokokRes.ok;
@@ -190,7 +196,7 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     const rtImport = await apiCallInPage(page, '/api/deposit-types/bulk-import', {
       method: 'POST',
       body: {
-        rows: [
+        items: [
           {
             code: 'SUKARELA_UJI',
             name: 'Simpanan Sukarela Uji Roundtrip',
@@ -206,7 +212,7 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     const rtUpdate = await apiCallInPage(page, '/api/deposit-types/bulk-import', {
       method: 'POST',
       body: {
-        rows: [
+        items: [
           {
             code: 'SUKARELA_UJI',
             name: 'Simpanan Sukarela Uji Roundtrip',
@@ -231,18 +237,19 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     // F07: Pengaturan Koperasi — Tier WAJIB 2027-01 (Open-Ended)
     // ---------------------------------------------------------
     await page.goto('/admin/pengaturan', { waitUntil: 'networkidle' });
-    const tierRes = await apiCallInPage(page, '/api/savings-rates', {
+    const tierRes = await apiCallInPage(page, '/api/deposits/rates', {
       method: 'POST',
       body: {
+        target: 'tier',
         deposit_type_code: 'WAJIB',
-        amount: 150000,
+        monthly_rate: 150000,
         start_year: 2027,
         start_month: 1,
         end_year: null,
         end_month: null,
       },
     });
-    recordForm('F07', 'Pengaturan Koperasi (Tier WAJIB 2027-01)', 'Suite 2', tierRes.ok ? 'PASS' : 'FAIL', `POST /api/savings-rates status=${tierRes.status}`);
+    recordForm('F07', 'Pengaturan Koperasi (Tier WAJIB 2027-01)', 'Suite 2', tierRes.ok ? 'PASS' : 'FAIL', `POST /api/deposits/rates status=${tierRes.status}`);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'audit-pengaturan.png'), fullPage: true });
 
     // ---------------------------------------------------------
@@ -252,10 +259,9 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     const opRes = await apiCallInPage(page, '/api/manage-users', {
       method: 'POST',
       body: {
-        action: 'create',
         email: 'operator.uji@siskop.local',
         password: 'OperatorUji2026!',
-        name: 'Operator Uji Audit',
+        full_name: 'Operator Uji Audit',
         role: 'operator',
         can_access_pos: true,
       },
@@ -381,22 +387,22 @@ test('Suite 2: Audit Form Master, Pengaturan, Operator & 6 Uji Proteksi Negatif'
     await apiCallInPage(page, '/api/pos/checkout', {
       method: 'POST',
       body: {
-        sale_date: '2026-04-02',
+        transaction_date: '2026-04-02',
         member_id: p11.id,
-        payment_method: 'bon_toko',
-        due_date: '2026-04-15',
-        items: [{ product_id: prodA, qty: 1, unit_price: 80000, price: 80000 }],
+        paid_credit: 80000,
+        credit_due_date: '2026-04-15',
+        items: [{ product_id: prodA, qty: 1, price: 80000 }],
       },
     });
     const n5 = await apiCallInPage(page, '/api/pos/checkout', {
       method: 'POST',
       body: {
-        sale_date: '2026-06-20',
+        transaction_date: '2026-06-20',
         member_id: p11.id,
-        payment_method: 'bon_toko',
-        due_date: '2026-07-20',
+        paid_credit: 80000,
+        credit_due_date: '2026-07-20',
         overdue_override: false,
-        items: [{ product_id: prodA, qty: 1, unit_price: 80000, price: 80000 }],
+        items: [{ product_id: prodA, qty: 1, price: 80000 }],
       },
     });
     negativeResults.push({

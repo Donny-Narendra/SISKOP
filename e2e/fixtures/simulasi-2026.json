@@ -1,6 +1,6 @@
 {
   "fiscalYear": 2026,
-  "generatedAt": "2026-12-19T07:03:34.470Z",
+  "generatedAt": "2026-12-19T07:40:59.628Z",
   "options": {
     "freezeRule": "OPTION_B_BEBAS_IURAN",
     "suite1Personas": 19,
@@ -1575,14 +1575,6 @@
           "refKey": "P15_REG_1",
           "terms": 1,
           "expectedAmount": 200000
-        },
-        {
-          "type": "LOAN_REPAY",
-          "date": "2026-10-12",
-          "persona": "P16",
-          "refKey": "P16_BRG_1",
-          "terms": 1,
-          "expectedAmount": 100000
         },
         {
           "type": "BAYAR_SENDIRI_PAY",

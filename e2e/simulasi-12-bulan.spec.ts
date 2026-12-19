@@ -244,9 +244,6 @@ test('Suite 1: Simulasi Audit UI 12 Bulan Diperluas (19 Persona, 7 Jalur Cicilan
             break;
           }
           case 'LOAN_BULK_AUDIT_NO_CASH': {
-            ctx.findings.push(
-              '[BUG TEMUAN F25 DetailPinjaman] src/pages/admin/DetailPinjaman.tsx baris 547 & 574 menggunakan default prop `initialSchedules = []` di dalam dependency array `useEffect`, menyebabkan infinite refetch loop `GET /api/loans/:id` saat halaman dibuka.'
-            );
             const ba2 = await runLoanBulkAudit(ctx, { ...ev, recordCashFlow: false });
             if (!ba2.ok) ctx.findings.push(`[F25 Bulk Audit Mode 2 ${ev.persona}] status ${ba2.status}: ${JSON.stringify(ba2.data)}`);
             break;

@@ -1116,6 +1116,7 @@ export async function runPurchaseReturn(
       purchase_id: purchaseId || null,
       supplier_name: event.supplierName,
       return_date: event.date,
+      return_type: event.reducePayable ? 'PIUTANG_PENGGANTIAN' : 'BARANG_RUSAK',
       resolution: event.reducePayable ? 'reduce_payable' : 'cash_refund',
       reason: event.reason,
       notes: event.reason,
@@ -1230,10 +1231,7 @@ export async function runLoanBulkAudit(
   const loanId = ctx.loanIdByRefKey.get(event.refKey);
   expect(loanId, `Loan refKey ${event.refKey} not found for bulk audit`).toBeTruthy();
 
-  await ctx.page.goto(`/admin/pinjaman/${loanId}`, { waitUntil: 'domcontentloaded' });
-  await ctx.page.waitForTimeout(300);
-  // Leave DetailPinjaman before API call to avoid its infinite refetch loop saturating workerd
-  await ctx.page.goto('/admin/loan-matrix', { waitUntil: 'domcontentloaded' });
+  await ctx.page.goto(`/admin/pinjaman/${loanId}`, { waitUntil: 'networkidle' });
   const res = await apiCallInPage(ctx.page, '/api/loans/repayments', {
     method: 'POST',
     body: {
@@ -1258,10 +1256,7 @@ export async function runLoanDetailSinglePay(
 ) {
   const loanId = ctx.loanIdByRefKey.get(event.refKey);
   expect(loanId, `Loan refKey ${event.refKey} not found`).toBeTruthy();
-  await ctx.page.goto(`/admin/pinjaman/${loanId}`, { waitUntil: 'domcontentloaded' });
-  await ctx.page.waitForTimeout(300);
-  // Leave DetailPinjaman before API call to avoid its infinite refetch loop saturating workerd
-  await ctx.page.goto('/admin/loan-matrix', { waitUntil: 'domcontentloaded' });
+  await ctx.page.goto(`/admin/pinjaman/${loanId}`, { waitUntil: 'networkidle' });
   await runLoanRepay(ctx, event);
 }
 
@@ -1328,19 +1323,14 @@ export async function runPosShiftParkAndSplit(
       transaction_date: event.date,
       member_id: p13.id,
       payment_method: 'split',
-      payments: [
-        { method: 'tunai', amount: sp.cashPart },
-        { method: 'simpanan_belanja', amount: sp.savingsPart },
-        { method: 'bon_toko', amount: sp.bonTokoPart, due_date: sp.dueDate },
-      ],
-      cash_amount: sp.cashPart,
-      savings_amount: sp.savingsPart,
-      store_credit_amount: sp.bonTokoPart,
+      paid_cash: sp.cashPart,
+      paid_deposit: sp.savingsPart,
+      paid_credit: sp.bonTokoPart,
+      credit_due_date: sp.dueDate,
       due_date: sp.dueDate,
       items: sp.items.map((it) => ({
         product_id: ctx.productIdBySku.get(it.sku.toUpperCase()),
         qty: it.qty,
-        unit_price: it.sellPrice,
         price: it.sellPrice,
       })),
     },
@@ -1358,11 +1348,10 @@ export async function runPosShiftParkAndSplit(
       member_id: null,
       customer_name: 'Umum (Non-Anggota)',
       payment_method: 'tunai',
-      cash_received: event.parkedSale.cashReceived,
+      paid_cash: event.parkedSale.cashReceived,
       items: event.parkedSale.items.map((it) => ({
         product_id: ctx.productIdBySku.get(it.sku.toUpperCase()),
         qty: it.qty,
-        unit_price: it.sellPrice,
         price: it.sellPrice,
       })),
     },
@@ -1532,6 +1521,7 @@ export async function runMemberResignDeficitClearance(
     body: {
       member_id: p.id,
       settlement_date: event.date,
+      deficit_mode: 'INSTALLMENT',
       reason: 'Pengunduran diri defisit (Uji Kliring Defisit Suite 1)',
       payment_method: 'tunai',
     },
