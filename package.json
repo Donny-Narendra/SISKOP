@@ -20,7 +20,11 @@
     "sim:restore-d1": "node e2e/scripts/d1-sim-env.mjs restore",
     "sim:generate": "node e2e/fixtures/generate-simulasi-2026.mjs",
     "test:simulasi-1thn": "node -e \"const { execSync } = require('child_process'); execSync('npx playwright test e2e/simulasi-12-bulan.spec.ts --headed', { stdio: 'inherit', env: { ...process.env, PLAYWRIGHT_SLOW_MO: '350' } })\"",
-    "test:simulasi-1thn:headless": "playwright test e2e/simulasi-12-bulan.spec.ts"
+    "test:simulasi-1thn:headless": "playwright test e2e/simulasi-12-bulan.spec.ts",
+    "test:audit-forms": "node -e \"const { execSync } = require('child_process'); execSync('npx playwright test e2e/audit-form-master-dan-negatif.spec.ts --headed', { stdio: 'inherit', env: { ...process.env, PLAYWRIGHT_SLOW_MO: '350' } })\"",
+    "test:audit-forms:headless": "playwright test e2e/audit-form-master-dan-negatif.spec.ts",
+    "test:e2e:all": "node e2e/scripts/d1-sim-env.mjs reset-tx && npm run test:simulasi-1thn && node e2e/scripts/d1-sim-env.mjs reset-tx && npm run test:audit-forms",
+    "test:e2e:all:headless": "node e2e/scripts/d1-sim-env.mjs reset-tx && npm run test:simulasi-1thn:headless && node e2e/scripts/d1-sim-env.mjs reset-tx && npm run test:audit-forms:headless"
   },
   "repository": {
     "type": "git",

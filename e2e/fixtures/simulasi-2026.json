@@ -1,152 +1,289 @@
 {
   "fiscalYear": 2026,
-  "generatedAt": "2026-12-19T05:50:47.062Z",
+  "generatedAt": "2026-12-19T07:03:34.470Z",
+  "options": {
+    "freezeRule": "OPTION_B_BEBAS_IURAN",
+    "suite1Personas": 19,
+    "coversForms": [
+      "F01",
+      "F02",
+      "F03",
+      "F04",
+      "F05",
+      "F06",
+      "F07",
+      "F08",
+      "F09",
+      "F10",
+      "F11",
+      "F12",
+      "F13",
+      "F14",
+      "F15",
+      "F16",
+      "F17",
+      "F18",
+      "F19",
+      "F20",
+      "F21",
+      "F22",
+      "F23",
+      "F24",
+      "F25",
+      "F26",
+      "F27",
+      "F28",
+      "F29",
+      "F30",
+      "F31",
+      "F32"
+    ]
+  },
+  "suppliers": [
+    {
+      "id": "sup-sim-s1",
+      "name": "Supplier Uji S1 (Tunai)",
+      "paymentMode": "tunai"
+    },
+    {
+      "id": "sup-sim-s2",
+      "name": "Supplier Uji S2 (Kredit)",
+      "paymentMode": "kredit"
+    }
+  ],
   "products": {
     "SKU_UJI_A": {
       "sku": "SKU-UJI-A",
       "name": "Beras Premium Uji 5Kg",
       "buy_price": 60000,
-      "sell_price": 80000
+      "sell_price": 80000,
+      "createdVia": "seed"
     },
     "SKU_UJI_B": {
       "sku": "SKU-UJI-B",
       "name": "Minyak Goreng Uji 2L",
       "buy_price": 30000,
-      "sell_price": 40000
+      "sell_price": 40000,
+      "createdVia": "seed"
+    },
+    "SKU_UJI_C": {
+      "sku": "SKU-UJI-C",
+      "name": "Gula Pasir Uji 4Kg",
+      "buy_price": 50000,
+      "sell_price": 70000,
+      "category": "SEMBAKO-UJI",
+      "createdVia": "ui"
     }
   },
   "personas": [
     {
       "code": "P01",
-      "id": "9f9d301b-b1f1-45f2-8c82-1ed3d2c2dd02",
-      "nomor_referensi": "1893",
-      "nrp": "78020830",
-      "nama": "TOTOK SUSANTO, S.E.",
-      "satker": "BA SAT LANTAS",
-      "master_thp": 5779000,
+      "id": "d52fd4e8-8c97-4b99-b4f6-d38c3007367f",
+      "nomor_referensi": "1619",
+      "nrp": "00010062",
+      "nama": "MOCH. ALIF NURSYARIFUDDIN",
+      "satker": "BA SATSAMAPTA",
+      "master_thp": 4308500,
       "angsuran_lain_lain": 0,
       "roleSummary": "Kontrol normal (setor Jan-Des, cair Lebaran Mar)"
     },
     {
       "code": "P02",
-      "id": "ef7d66fe-aeec-4132-9831-0ee480678db4",
-      "nomor_referensi": "1249",
-      "nrp": "78030091",
-      "nama": "ANDRIES PARJOKO PUTRO",
-      "satker": "BA SAT LANTAS",
-      "master_thp": 6369000,
+      "id": "a3b93de8-5208-4cdb-a692-960661ea29d1",
+      "nomor_referensi": "1780",
+      "nrp": "00050543",
+      "nama": "BAGUS BUDI PRASETYO",
+      "satker": "BA SATSAMAPTA",
+      "master_thp": 4607800,
       "angsuran_lain_lain": 200000,
       "roleSummary": "Cancel pembayaran simpanan Mei (-300rb, kosong 1 bln), cair Lebaran Mar"
     },
     {
       "code": "P03",
-      "id": "38ec2d14-0390-4047-9b26-a42dc8ad773f",
-      "nomor_referensi": "1058",
-      "nrp": "78050597",
-      "nama": "SUMARLAN",
+      "id": "508c1352-fd75-4bbb-908c-7172de24fc40",
+      "nomor_referensi": "1648",
+      "nrp": "00060019",
+      "nama": "DONNY ILHAM PAMBUDI",
       "satker": "BA SAT LANTAS",
-      "master_thp": 5756200,
-      "angsuran_lain_lain": 200000,
+      "master_thp": 4308500,
+      "angsuran_lain_lain": 0,
       "roleSummary": "Pinjaman Reguler Feb 2.4jt (12x200rb), cancel angsuran Jul lalu bayar 2 termin FIFO Ags"
     },
     {
       "code": "P04",
-      "id": "cffd2416-80cc-4b6e-9604-cb087c3a32d2",
-      "nomor_referensi": "589",
-      "nrp": "79071340",
-      "nama": "SUPADMONO",
-      "satker": "BA SAT LANTAS",
-      "master_thp": 6243200,
-      "angsuran_lain_lain": 1063400,
+      "id": "e26e2eaf-084c-4fef-90f4-d79c15c09f84",
+      "nomor_referensi": "1745",
+      "nrp": "00060767",
+      "nama": "UGRASENA WIGA FRADANA",
+      "satker": "BA HUMAS",
+      "master_thp": 4239700,
+      "angsuran_lain_lain": 2836300,
       "roleSummary": "Reject Reguler Feb 5jt; cair Reguler #1 Mar 1.2jt; Top-Up #2 Jun 2jt + paralel Barang 1jt (5x200rb)"
     },
     {
       "code": "P05",
-      "id": "7b04e03b-0acb-4378-9344-c05d61b7e2cf",
-      "nomor_referensi": "1387",
-      "nrp": "83110131",
-      "nama": "ERVAN DEDY SETYAWAN, S.H.",
-      "satker": "BA SAT RESKRIM",
-      "master_thp": 6123600,
+      "id": "f1b15ce3-6148-46b8-bec9-27345b8eb38c",
+      "nomor_referensi": "1649",
+      "nrp": "00080118",
+      "nama": "KUNCAHYO WICAKSONO",
+      "satker": "BA BAG REN",
+      "master_thp": 4380100,
       "angsuran_lain_lain": 200000,
       "roleSummary": "Cair Lebaran Mar (300rb); mulai Jun Tarif Lebaran Personal -> 300rb/bln"
     },
     {
       "code": "P06",
-      "id": "1390680d-4630-4498-afce-15e613ef3732",
-      "nomor_referensi": "1246",
-      "nrp": "84030456",
-      "nama": "TRIYANA ANDI KHRISNAWAN, S.H.",
-      "satker": "BA SAT RESKRIM",
-      "master_thp": 5755300,
-      "angsuran_lain_lain": 330000,
+      "id": "e9ba6f7e-05b1-4ed2-857e-c42ed1b81bf1",
+      "nomor_referensi": "1781",
+      "nrp": "00081028",
+      "nama": "DIMAS WISANGGENI",
+      "satker": "BA HUMAS",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 2388900,
       "roleSummary": "Cancel pencairan Lebaran Mar (saldo utuh 1.2jt); uji negatif blokir tarik Simpanan Belanja Ags"
     },
     {
       "code": "P07",
-      "id": "4d9d958a-b973-4267-9434-8ebd540d8c1e",
-      "nomor_referensi": "1216",
-      "nrp": "84041176",
-      "nama": "GATOT SUSILO, S.H.",
-      "satker": "BA SAT RESKRIM",
-      "master_thp": 5891500,
+      "id": "0470d0cc-983c-46d5-8fc9-717dfd32f8fd",
+      "nomor_referensi": "1782",
+      "nrp": "00081071",
+      "nama": "ANDHI SASONGKO KUSUMA PUTRA",
+      "satker": "BA SATSAMAPTA",
+      "master_thp": 4172500,
       "angsuran_lain_lain": 200000,
       "roleSummary": "Freeze Apr-Jun (bebas iuran, 0 setor); Unfreeze Jul (lanjut rutin 300rb/bln tanpa rapel)"
     },
     {
       "code": "P08",
-      "id": "5292a1e8-567e-4e64-b9d9-ea18c1907a41",
-      "nomor_referensi": "785",
-      "nrp": "84050474",
-      "nama": "FENDI PRASTYAWAN",
-      "satker": "BA SAT RESKRIM",
-      "master_thp": 5889200,
-      "angsuran_lain_lain": 230000,
+      "id": "2a5ef559-2fbd-4e1a-8fe0-e7c55ebb9d86",
+      "nomor_referensi": "1650",
+      "nrp": "00090122",
+      "nama": "STEVANI AGAM SYAH IRAWAN",
+      "satker": "BRIG BAG SDM",
+      "master_thp": 4380100,
+      "angsuran_lain_lain": 2395700,
       "roleSummary": "Dana Talangan #1 Mei 600rb; bayar & cancel Jun 200rb; lunas Jul 200rb + Ags 400rb; #2 Nov 300rb"
     },
     {
       "code": "P09",
-      "id": "f728976d-7dda-475e-87c4-d46629b5d6d2",
-      "nomor_referensi": "1777",
-      "nrp": "01120304",
-      "nama": "EDOREZA WAHYU HIDAYAT",
-      "satker": "BA POLSEK NGRAMBE",
-      "master_thp": 4632200,
-      "angsuran_lain_lain": 0,
+      "id": "063aae5c-fe8c-4d3e-ac84-9c9597c8ac47",
+      "nomor_referensi": "1688",
+      "nrp": "00090353",
+      "nama": "FICKY NABAWI AKBAR",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 4607800,
+      "angsuran_lain_lain": 200000,
       "roleSummary": "Pinjaman Bayar Sendiri Apr 1.5jt; bayar Mei 500rb; tambah Jun 1jt; lunas Sep 1jt + Okt 1jt"
     },
     {
       "code": "P10",
-      "id": "4984059d-25ea-4045-99df-36ef5da78e02",
-      "nomor_referensi": "1420",
-      "nrp": "78041014",
-      "nama": "BUDI HARTONO",
-      "satker": "BA POLSEK NGRAMBE",
-      "master_thp": 5991500,
-      "angsuran_lain_lain": 300000,
+      "id": "bb37eed8-ea97-4459-b98e-1e85e2e1d8f5",
+      "nomor_referensi": "1843",
+      "nrp": "00091023",
+      "nama": "AGUS SUMBODO",
+      "satker": "BA SAT RESNARKOBA",
+      "master_thp": 4107300,
+      "angsuran_lain_lain": 0,
       "roleSummary": "POS Tunai 4x (Feb,Mei,Ags,Nov @400rb) + POS Simpanan Belanja 4x (Mar,Jun,Sep,Des @200rb)"
     },
     {
       "code": "P11",
-      "id": "4757d068-81e9-4b5f-875d-5587be20f4d1",
-      "nomor_referensi": "1359",
-      "nrp": "78120061",
-      "nama": "SUNARTO, S.H.",
-      "satker": "BA POLSEK NGRAMBE",
-      "master_thp": 6776000,
-      "angsuran_lain_lain": 300000,
+      "id": "3b34ba76-1d28-4fd3-9ca6-28fe55de4c02",
+      "nomor_referensi": "1895",
+      "nrp": "00100517",
+      "nama": "ANDRI BASKORO GUMELAR",
+      "satker": "BA SAT INTELKAM",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 0,
       "roleSummary": "POS Bon Toko Apr 400rb; Overdue Override Jun 80rb; lunas Jul 480rb; Bon Des 400rb (SHU Tertahan 100rb)"
     },
     {
       "code": "P12",
-      "id": "778ab09c-ce36-40f0-a700-af575d9a34f1",
-      "nomor_referensi": "1698",
-      "nrp": "81061368",
-      "nama": "SUPARDI, S.SOS",
-      "satker": "BA POLSEK NGRAMBE",
-      "master_thp": 5991500,
-      "angsuran_lain_lain": 300000,
+      "id": "7def5be6-91dd-46c7-a540-49f0b0adbc22",
+      "nomor_referensi": "1783",
+      "nrp": "00100749",
+      "nama": "RIZAL BUDI UTOMO",
+      "satker": "BRIG SI KEU",
+      "master_thp": 4239700,
+      "angsuran_lain_lain": 400000,
       "roleSummary": "Setor Jan-Ags; POS Tunai Mei 520rb; POS Belanja Ags 200rb; Kliring Resign Surplus Sep 2jt (PENDING_RAT)"
+    },
+    {
+      "code": "P13",
+      "id": "d7e58351-5d0d-42cb-a070-609bb05f2d1f",
+      "nomor_referensi": "1784",
+      "nrp": "00101124",
+      "nama": "AFI BAYU KRISNAWAN",
+      "satker": "BA SAT INTELKAM",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 400000,
+      "roleSummary": "Split POS 3 Metode Mei (210rb: Tunai 60rb + Belanja 100rb + Bon 50rb); BayarBonModal parsial+cancel+lunas Jun"
+    },
+    {
+      "code": "P14",
+      "id": "abfc70fa-3dfc-4c2a-b392-e9e55f81ae25",
+      "nomor_referensi": "1785",
+      "nrp": "01020935",
+      "nama": "RIDO ARYA DEWANTARA",
+      "satker": "BA SATSAMAPTA",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 400000,
+      "roleSummary": "Reguler #1 Jan 1jt (10x100rb); Bulk Audit Mode 1 (Catat Kas) Mei 300rb; tunggal Jun 100rb; Top-Up #2 Jun 1.2jt"
+    },
+    {
+      "code": "P15",
+      "id": "b0108d24-1a20-4fb4-a842-109a96e61bda",
+      "nomor_referensi": "1786",
+      "nrp": "01031049",
+      "nama": "IKBAR ALIF TRISANTYO",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 300000,
+      "roleSummary": "Setoran Gabungan /admin/setoran Jul 550rb (Simp 300rb + Reg 200rb + Bon 50rb) + Cancel Bon; Impor Potong Gaji Ags"
+    },
+    {
+      "code": "P16",
+      "id": "e9562d7d-f419-4ad8-975d-2628662bd358",
+      "nomor_referensi": "1930",
+      "nrp": "01031258",
+      "nama": "DIMAS AJI PRATAMA, S.Tr.P.",
+      "satker": "BA SAT BINMAS",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 0,
+      "roleSummary": "Matriks Pinjaman (PITU): Barang Mar 600rb (6x100rb); Batch FIFO + Cancel; Impor Potong Gaji Ags"
+    },
+    {
+      "code": "P17",
+      "id": "afc6867f-53fe-4cee-abfb-21fffab53914",
+      "nomor_referensi": "1845",
+      "nrp": "01050076",
+      "nama": "TAUFIK FAHRUZ ZEIN, S.H.",
+      "satker": "BA SAT LANTAS",
+      "master_thp": 4308500,
+      "angsuran_lain_lain": 0,
+      "roleSummary": "Satker GENENG: Simpanan rutin + peserta Impor Potong Gaji Ags + target Impor Gagal Debet 250rb"
+    },
+    {
+      "code": "P18",
+      "id": "9de544e2-357f-46cf-b177-034155fa4a59",
+      "nomor_referensi": "1723",
+      "nrp": "01050156",
+      "nama": "YUDHI TAUFIQ HIDAYAT",
+      "satker": "BA HUMAS",
+      "master_thp": 4308500,
+      "angsuran_lain_lain": 200000,
+      "roleSummary": "Kliring Defisit: Setor Jan-Jun (1.6jt), Reguler Apr 2.4jt, Jul Defisit -> RESIGNED_DEBT 400rb; cicil Ags 150rb; lunas Sep 250rb -> RESIGNED"
+    },
+    {
+      "code": "P19",
+      "id": "8e6bfc76-95b6-4f44-a289-1d4a1ad3c72d",
+      "nomor_referensi": "1787",
+      "nrp": "01060992",
+      "nama": "MUHAMMAD BAYU AJI SAPUTRA",
+      "satker": "BA SAT RESKRIM",
+      "master_thp": 4172500,
+      "angsuran_lain_lain": 2002900,
+      "roleSummary": "Reguler Jan 600rb (6x100rb); Bulk Audit Mode 2 (Histori Tanpa Kas) Apr 200rb; angsur rutin Mei-Ags"
     }
   ],
   "months": [
@@ -154,6 +291,22 @@
       "month": 1,
       "period": "2026-01",
       "events": [
+        {
+          "type": "CATEGORY_CREATE",
+          "date": "2026-01-02",
+          "name": "SEMBAKO-UJI",
+          "description": "Kategori uji otomatis Suite 1"
+        },
+        {
+          "type": "PRODUCT_CREATE",
+          "date": "2026-01-02",
+          "sku": "SKU-UJI-C",
+          "name": "Gula Pasir Uji 4Kg",
+          "category": "SEMBAKO-UJI",
+          "unit": "pak",
+          "buyPrice": 50000,
+          "sellPrice": 70000
+        },
         {
           "type": "SAVINGS_BATCH",
           "date": "2026-01-10",
@@ -172,14 +325,22 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ],
-          "note": "Setoran perdana Jan 2026 (Pokok 100rb + Wajib 100rb + Belanja 100rb + Lebaran 100rb) x 12 persona = Rp 4.800.000"
+          "note": "Setoran perdana Jan 2026 (Pokok+Wajib+Belanja+Lebaran @100rb) x 19 persona"
         },
         {
           "type": "STOCK_PURCHASE",
           "date": "2026-01-12",
-          "supplierName": "Supplier Sembako Uji",
+          "invoiceNumber": "INV-SUP-001",
+          "supplierName": "Supplier Uji S1 (Tunai)",
           "paymentMethod": "tunai",
           "items": [
             {
@@ -194,6 +355,26 @@
             }
           ],
           "totalAmount": 4200000
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-01-15",
+          "persona": "P14",
+          "loanTypeCode": "REGULER",
+          "amount": 1000000,
+          "tenor": 10,
+          "purpose": "Pinjaman Reguler #1 P14 (Uji Bulk Audit Mode 1)",
+          "refKey": "P14_REG_1"
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-01-15",
+          "persona": "P19",
+          "loanTypeCode": "REGULER",
+          "amount": 600000,
+          "tenor": 6,
+          "purpose": "Pinjaman Reguler P19 (Uji Bulk Audit Mode 2)",
+          "refKey": "P19_REG_1"
         }
       ]
     },
@@ -219,8 +400,47 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ]
+        },
+        {
+          "type": "STOCK_PURCHASE",
+          "date": "2026-02-05",
+          "invoiceNumber": "INV-SUP-002",
+          "supplierName": "Supplier Uji S2 (Kredit)",
+          "paymentMethod": "kredit",
+          "dueDate": "2026-03-31",
+          "items": [
+            {
+              "sku": "SKU-UJI-C",
+              "qty": 10,
+              "unitCost": 50000
+            }
+          ],
+          "totalAmount": 500000
+        },
+        {
+          "type": "PURCHASE_RETURN",
+          "date": "2026-02-08",
+          "invoiceNumber": "INV-SUP-002",
+          "supplierName": "Supplier Uji S2 (Kredit)",
+          "items": [
+            {
+              "sku": "SKU-UJI-C",
+              "qty": 2,
+              "unitCost": 50000
+            }
+          ],
+          "totalAmount": 100000,
+          "reducePayable": true,
+          "reason": "Kemasan rusak 2 pak SKU-UJI-C"
         },
         {
           "type": "LOAN_APPLY_APPROVE",
@@ -279,8 +499,22 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ]
+        },
+        {
+          "type": "SUPPLIER_PAYABLE_SETTLE",
+          "date": "2026-03-04",
+          "invoiceNumber": "INV-SUP-002",
+          "supplierName": "Supplier Uji S2 (Kredit)",
+          "amount": 400000
         },
         {
           "type": "LOAN_REPAY",
@@ -299,6 +533,19 @@
           "tenor": 6,
           "purpose": "Pinjaman Reguler #1 P04",
           "refKey": "P04_REG_1"
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-03-14",
+          "persona": "P16",
+          "loanTypeCode": "PEMBIAYAAN_BARANG",
+          "amount": 600000,
+          "costPrice": 600000,
+          "markupAmount": 0,
+          "itemDescription": "Pembiayaan Barang Uji P16 (PITU)",
+          "tenor": 6,
+          "purpose": "Uji Filter Satker PITU + Batch FIFO + Cancel",
+          "refKey": "P16_BRG_1"
         },
         {
           "type": "POS_BELANJA",
@@ -328,7 +575,14 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ],
           "expectedPerMember": 300000,
           "cancelPersonaAfter": "P06"
@@ -344,6 +598,17 @@
           "date": "2026-04-02",
           "persona": "P07",
           "reason": "Cuti / Tugas Khusus Uji Apr-Jun"
+        },
+        {
+          "type": "STOCK_OPNAME",
+          "date": "2026-04-04",
+          "sku": "SKU-UJI-C",
+          "systemQty": 8,
+          "physicalQty": 7,
+          "unitCost": 50000,
+          "varianceQty": -1,
+          "varianceAmount": -50000,
+          "note": "Selisih opname 1 pak SKU-UJI-C susut gudang"
         },
         {
           "type": "SAVINGS_BATCH",
@@ -362,7 +627,14 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ]
         },
         {
@@ -380,6 +652,36 @@
           "refKey": "P04_REG_1",
           "terms": 1,
           "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_MATRIX_BATCH_CANCEL_REPAY",
+          "date": "2026-04-12",
+          "persona": "P16",
+          "satker": "PITU",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000,
+          "note": "F24 Matriks Pinjaman: Filter Satker PITU -> Batch FIFO -> Cancel -> Bayar Ulang"
+        },
+        {
+          "type": "LOAN_BULK_AUDIT_NO_CASH",
+          "date": "2026-04-13",
+          "persona": "P19",
+          "refKey": "P19_REG_1",
+          "terms": 2,
+          "expectedAmount": 200000,
+          "mode": "MODE_2_HISTORI_TANPA_KAS",
+          "note": "F25 Bulk Audit Mode 2: 2 termin Feb-Mar (0 baris cash_flow baru)"
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-04-14",
+          "persona": "P18",
+          "loanTypeCode": "REGULER",
+          "amount": 2400000,
+          "tenor": 12,
+          "purpose": "Pinjaman Reguler P18 (Skenario Kliring Defisit)",
+          "refKey": "P18_REG_1"
         },
         {
           "type": "BAYAR_SENDIRI_ADD",
@@ -427,7 +729,14 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ]
         },
         {
@@ -455,12 +764,64 @@
           "expectedAmount": 200000
         },
         {
+          "type": "LOAN_REPAY",
+          "date": "2026-05-12",
+          "persona": "P16",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-05-12",
+          "persona": "P18",
+          "refKey": "P18_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-05-12",
+          "persona": "P19",
+          "refKey": "P19_REG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_BULK_AUDIT_CASH",
+          "date": "2026-05-13",
+          "persona": "P14",
+          "refKey": "P14_REG_1",
+          "terms": 3,
+          "expectedAmount": 300000,
+          "mode": "MODE_1_CATAT_KAS",
+          "note": "F25 Bulk Audit Mode 1: 3 termin Feb-Apr (Catat Kas +300rb)"
+        },
+        {
           "type": "DANA_TALANGAN_RECORD",
           "date": "2026-05-15",
           "persona": "P08",
           "amount": 600000,
           "dueDate": "2026-08-31",
           "notes": "Dana Talangan #1 P08"
+        },
+        {
+          "type": "DANA_TALANGAN_EXCEL_IMPORT",
+          "date": "2026-05-15",
+          "file": "e2e/fixtures/excel/impor-gagal-debet-2026.xlsx",
+          "rows": [
+            {
+              "persona": "P17",
+              "amount": 250000,
+              "dueDate": "2026-08-31"
+            },
+            {
+              "persona": "P13",
+              "amount": 250000,
+              "dueDate": "2026-08-31"
+            }
+          ],
+          "totalAmount": 500000
         },
         {
           "type": "BAYAR_SENDIRI_PAY",
@@ -499,6 +860,42 @@
             }
           ],
           "totalAmount": 520000
+        },
+        {
+          "type": "POS_SHIFT_PARK_AND_SPLIT",
+          "date": "2026-05-22",
+          "openingCash": 100000,
+          "parkedSale": {
+            "customerType": "UMUM",
+            "items": [
+              {
+                "sku": "SKU-UJI-C",
+                "qty": 2,
+                "sellPrice": 70000
+              }
+            ],
+            "totalAmount": 140000,
+            "cashReceived": 150000,
+            "change": 10000
+          },
+          "splitSale": {
+            "persona": "P13",
+            "items": [
+              {
+                "sku": "SKU-UJI-C",
+                "qty": 3,
+                "sellPrice": 70000
+              }
+            ],
+            "totalAmount": 210000,
+            "cashPart": 60000,
+            "savingsPart": 100000,
+            "bonTokoPart": 50000,
+            "dueDate": "2026-07-15"
+          },
+          "expectedShiftCashTotal": 200000,
+          "expectedShiftNonCashTotal": 150000,
+          "expectedShiftOmzet": 350000
         }
       ]
     },
@@ -531,7 +928,14 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P18",
+            "P19"
           ]
         },
         {
@@ -543,6 +947,38 @@
           "expectedAmount": 200000
         },
         {
+          "type": "LOAN_REPAY",
+          "date": "2026-06-12",
+          "persona": "P16",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-06-12",
+          "persona": "P18",
+          "refKey": "P18_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-06-12",
+          "persona": "P19",
+          "refKey": "P19_REG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_DETAIL_SINGLE_PAY",
+          "date": "2026-06-12",
+          "persona": "P14",
+          "refKey": "P14_REG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
           "type": "LOAN_TOPUP_APPROVE",
           "date": "2026-06-14",
           "persona": "P04",
@@ -552,6 +988,17 @@
           "settlementAmount": 800000,
           "purpose": "Top-Up Reguler #2 P04",
           "refKey": "P04_REG_2"
+        },
+        {
+          "type": "LOAN_TOPUP_APPROVE",
+          "date": "2026-06-14",
+          "persona": "P14",
+          "loanTypeCode": "REGULER",
+          "amount": 1200000,
+          "tenor": 12,
+          "settlementAmount": 600000,
+          "purpose": "Top-Up Reguler #2 P14 (kompensasi sisa 600rb)",
+          "refKey": "P14_REG_2"
         },
         {
           "type": "LOAN_APPLY_APPROVE",
@@ -616,6 +1063,15 @@
           "dueDate": "2026-07-20",
           "overdueOverride": true,
           "overdueReason": "Disetujui Admin untuk uji Overdue Override Jun 2026"
+        },
+        {
+          "type": "BON_TOKO_PARTIAL_CANCEL_SETTLE",
+          "date": "2026-06-22",
+          "persona": "P13",
+          "firstAmount": 20000,
+          "secondAmount": 30000,
+          "totalAmount": 50000,
+          "note": "F27 BayarBonModal: parsial 20rb -> cancel -> bayar ulang 20rb -> lunasi 30rb (PAID)"
         }
       ]
     },
@@ -629,6 +1085,52 @@
           "persona": "P07",
           "arrearsMonths": [],
           "expectedArrearsTotal": 0
+        },
+        {
+          "type": "MEMBER_RESIGN_DEFICIT_CLEARANCE",
+          "date": "2026-07-06",
+          "persona": "P18",
+          "savingsOffset": 1600000,
+          "loanBalance": 2000000,
+          "expectedDeficit": 400000,
+          "resultingStatus": "RESIGNED_DEBT"
+        },
+        {
+          "type": "LOAN_APPLY_APPROVE",
+          "date": "2026-07-08",
+          "persona": "P15",
+          "loanTypeCode": "REGULER",
+          "amount": 1000000,
+          "tenor": 5,
+          "purpose": "Pinjaman Reguler P15 (Uji Setoran Gabungan)",
+          "refKey": "P15_REG_1"
+        },
+        {
+          "type": "POS_BON_TOKO",
+          "date": "2026-07-09",
+          "persona": "P15",
+          "items": [
+            {
+              "sku": "SKU-UJI-C",
+              "qty": 1,
+              "sellPrice": 70000
+            }
+          ],
+          "totalAmount": 70000,
+          "dueDate": "2026-09-15",
+          "overdueOverride": false
+        },
+        {
+          "type": "SETORAN_GABUNGAN_CANCEL_BON",
+          "date": "2026-07-10",
+          "persona": "P15",
+          "periodYear": 2026,
+          "periodMonth": 7,
+          "savingsAmount": 300000,
+          "loanRefKey": "P15_REG_1",
+          "loanAmount": 200000,
+          "bonAmount": 50000,
+          "totalAmount": 550000
         },
         {
           "type": "SAVINGS_BATCH",
@@ -648,7 +1150,12 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P16",
+            "P17",
+            "P19"
           ]
         },
         {
@@ -681,6 +1188,30 @@
           "refKey": "P04_BRG_1",
           "terms": 1,
           "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-14",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-14",
+          "persona": "P16",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-07-14",
+          "persona": "P19",
+          "refKey": "P19_REG_1",
+          "terms": 1,
+          "expectedAmount": 100000
         },
         {
           "type": "DANA_TALANGAN_PAY",
@@ -720,8 +1251,58 @@
             "P09",
             "P10",
             "P11",
-            "P12"
+            "P12",
+            "P13",
+            "P14",
+            "P19"
           ]
+        },
+        {
+          "type": "SALARY_IMPORT_BATCH",
+          "date": "2026-08-10",
+          "satker": "GENENG",
+          "file": "e2e/fixtures/excel/impor-potong-gaji-geneng-2026-08.xlsx",
+          "entries": [
+            {
+              "persona": "P15",
+              "wajib": 100000,
+              "belanja": 100000,
+              "lebaran": 100000,
+              "loanRefKey": "P15_REG_1",
+              "loan": 200000,
+              "bon": 20000,
+              "failedDebit": 0
+            },
+            {
+              "persona": "P16",
+              "wajib": 100000,
+              "belanja": 100000,
+              "lebaran": 100000,
+              "loanRefKey": "P16_BRG_1",
+              "loan": 100000,
+              "bon": 0,
+              "failedDebit": 0
+            },
+            {
+              "persona": "P17",
+              "wajib": 100000,
+              "belanja": 100000,
+              "lebaran": 100000,
+              "loanRefKey": null,
+              "loan": 0,
+              "bon": 0,
+              "failedDebit": 250000
+            }
+          ],
+          "note": "F29 Impor Potong Gaji Satker GENENG (Simpanan + Pinjaman + Bon Toko + Gagal Debet)"
+        },
+        {
+          "type": "SISA_KLIRING_PAY",
+          "date": "2026-08-11",
+          "persona": "P18",
+          "amount": 150000,
+          "method": "tunai",
+          "expectedStatusAfter": "RESIGNED_DEBT"
         },
         {
           "type": "LOAN_REPAY",
@@ -748,10 +1329,33 @@
           "expectedAmount": 200000
         },
         {
+          "type": "LOAN_REPAY",
+          "date": "2026-08-12",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-08-12",
+          "persona": "P19",
+          "refKey": "P19_REG_1",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
           "type": "DANA_TALANGAN_PAY",
           "date": "2026-08-15",
           "persona": "P08",
           "amount": 400000,
+          "method": "tunai"
+        },
+        {
+          "type": "DANA_TALANGAN_PAY",
+          "date": "2026-08-15",
+          "persona": "P13",
+          "amount": 250000,
           "method": "tunai"
         },
         {
@@ -799,6 +1403,14 @@
           "expectedSurplus": 2000000
         },
         {
+          "type": "SISA_KLIRING_PAY",
+          "date": "2026-09-08",
+          "persona": "P18",
+          "amount": 250000,
+          "method": "tunai",
+          "expectedStatusAfter": "RESIGNED"
+        },
+        {
           "type": "SAVINGS_BATCH",
           "date": "2026-09-10",
           "periodYear": 2026,
@@ -815,7 +1427,13 @@
             "P08",
             "P09",
             "P10",
-            "P11"
+            "P11",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P19"
           ]
         },
         {
@@ -841,6 +1459,30 @@
           "refKey": "P04_BRG_1",
           "terms": 1,
           "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P15",
+          "refKey": "P15_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-09-12",
+          "persona": "P16",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000
         },
         {
           "type": "BAYAR_SENDIRI_PAY",
@@ -885,7 +1527,13 @@
             "P08",
             "P09",
             "P10",
-            "P11"
+            "P11",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P19"
           ]
         },
         {
@@ -911,6 +1559,30 @@
           "refKey": "P04_BRG_1",
           "terms": 1,
           "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P15",
+          "refKey": "P15_REG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-10-12",
+          "persona": "P16",
+          "refKey": "P16_BRG_1",
+          "terms": 1,
+          "expectedAmount": 100000
         },
         {
           "type": "BAYAR_SENDIRI_PAY",
@@ -942,7 +1614,13 @@
             "P08",
             "P09",
             "P10",
-            "P11"
+            "P11",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P19"
           ]
         },
         {
@@ -966,6 +1644,22 @@
           "date": "2026-11-12",
           "persona": "P04",
           "refKey": "P04_BRG_1",
+          "terms": 1,
+          "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-11-12",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-11-12",
+          "persona": "P15",
+          "refKey": "P15_REG_1",
           "terms": 1,
           "expectedAmount": 200000
         },
@@ -1013,7 +1707,13 @@
             "P08",
             "P09",
             "P10",
-            "P11"
+            "P11",
+            "P13",
+            "P14",
+            "P15",
+            "P16",
+            "P17",
+            "P19"
           ]
         },
         {
@@ -1031,6 +1731,14 @@
           "refKey": "P04_REG_2",
           "terms": 1,
           "expectedAmount": 200000
+        },
+        {
+          "type": "LOAN_REPAY",
+          "date": "2026-12-12",
+          "persona": "P14",
+          "refKey": "P14_REG_2",
+          "terms": 1,
+          "expectedAmount": 100000
         },
         {
           "type": "POS_BELANJA",

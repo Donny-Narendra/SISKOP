@@ -172,17 +172,74 @@ function cmdResetTx() {
     }
   }
 
+  // Clean Suite 1 & Suite 2 test artifacts so repeated runs stay strictly idempotent
+  if (existingTables.has('user_restrictions')) {
+    sqlLines.push(`
+      DELETE FROM user_restrictions
+      WHERE user_id IN (SELECT id FROM users WHERE LOWER(email) = 'operator.uji@siskop.local');
+    `);
+  }
+  sqlLines.push(`DELETE FROM users WHERE LOWER(email) = 'operator.uji@siskop.local';`);
+  sqlLines.push(`DELETE FROM anggota WHERE nrp IN ('99010020', '99010021', '99010022') OR nomor_referensi IN ('9920', '9921', '9922');`);
+  sqlLines.push(`DELETE FROM deposit_types WHERE UPPER(code) = 'SUKARELA_UJI';`);
+  sqlLines.push(`DELETE FROM products WHERE sku IN ('SKU-UJI-A', 'SKU-UJI-B', 'SKU-UJI-C');`);
+  if (existingTables.has('product_categories')) {
+    sqlLines.push(`DELETE FROM product_categories WHERE UPPER(name) = 'SEMBAKO-UJI' OR id = 'cat-sim-sembako-uji';`);
+  }
+  if (existingTables.has('suppliers')) {
+    sqlLines.push(`DELETE FROM suppliers WHERE id IN ('sup-sim-s1', 'sup-sim-s2') OR name LIKE 'Supplier Uji%';`);
+  }
+
   // Zero out existing product stock so ending inventory in Neraca is purely from simulation
   sqlLines.push(`UPDATE products SET stock = 0, updated_at = '${nowIso}';`);
 
-  // Upsert 2 simulation test products: SKU-UJI-A & SKU-UJI-B
+  // Upsert 2 simulation test products: SKU-UJI-A & SKU-UJI-B (SKU-UJI-C is created via UI in Suite 1)
   sqlLines.push(`
-    DELETE FROM products WHERE sku IN ('SKU-UJI-A', 'SKU-UJI-B');
     INSERT INTO products (id, sku, name, category_id, unit, buy_price, sell_price, stock, min_stock_alert, is_active, created_at, updated_at)
     VALUES
       ('prod-sim-sku-uji-a', 'SKU-UJI-A', 'Beras Premium Uji 5Kg', NULL, 'sak', 60000, 80000, 0, 5, 1, '${nowIso}', '${nowIso}'),
       ('prod-sim-sku-uji-b', 'SKU-UJI-B', 'Minyak Goreng Uji 2L', NULL, 'pch', 30000, 40000, 0, 5, 1, '${nowIso}', '${nowIso}');
   `);
+
+  // Seed 2 deterministic test suppliers: S1 (Tunai) and S2 (Kredit)
+  if (existingTables.has('suppliers')) {
+    sqlLines.push(`
+      INSERT INTO suppliers (id, name, phone, address, created_at)
+      VALUES
+        ('sup-sim-s1', 'Supplier Uji S1 (Tunai)', '081200000001', 'Jl. Uji Tunai No. 1', '${nowIso}'),
+        ('sup-sim-s2', 'Supplier Uji S2 (Kredit)', '081200000002', 'Jl. Uji Kredit No. 2', '${nowIso}');
+    `);
+  }
+
+  // Seed deterministic P01-P19 simulation personas when not already present in local D1
+  const simPersonas = [
+    { id: '9f9d301b-b1f1-45f2-8c82-1ed3d2c2dd02', ref: '1893', nrp: '78020830', nama: 'TOTOK SUSANTO, S.E.', satker: 'BA SAT LANTAS', thp: 5779000, lain: 0 },
+    { id: 'ef7d66fe-aeec-4132-9831-0ee480678db4', ref: '1249', nrp: '78030091', nama: 'ANDRIES PARJOKO PUTRO', satker: 'BA SAT LANTAS', thp: 6369000, lain: 200000 },
+    { id: '38ec2d14-0390-4047-9b26-a42dc8ad773f', ref: '1058', nrp: '78050597', nama: 'SUMARLAN', satker: 'BA SAT LANTAS', thp: 5756200, lain: 200000 },
+    { id: 'cffd2416-80cc-4b6e-9604-cb087c3a32d2', ref: '589', nrp: '79071340', nama: 'SUPADMONO', satker: 'BA SAT LANTAS', thp: 6243200, lain: 1063400 },
+    { id: '7b04e03b-0acb-4378-9344-c05d61b7e2cf', ref: '1387', nrp: '83110131', nama: 'ERVAN DEDY SETYAWAN, S.H.', satker: 'BA SAT RESKRIM', thp: 6123600, lain: 200000 },
+    { id: '1390680d-4630-4498-afce-15e613ef3732', ref: '1246', nrp: '84030456', nama: 'TRIYANA ANDI KHRISNAWAN, S.H.', satker: 'BA SAT RESKRIM', thp: 5755300, lain: 330000 },
+    { id: '4d9d958a-b973-4267-9434-8ebd540d8c1e', ref: '1216', nrp: '84041176', nama: 'GATOT SUSILO, S.H.', satker: 'BA SAT RESKRIM', thp: 5600000, lain: 0 },
+    { id: 'sim-p08-id-000000000008', ref: '1908', nrp: '85010008', nama: 'BUDI SANTOSO UJI P08', satker: 'BA SAT RESKRIM', thp: 5800000, lain: 0 },
+    { id: 'sim-p09-id-000000000009', ref: '1909', nrp: '85010009', nama: 'AGUS PRASETYO UJI P09', satker: 'BA POLSEK NGRAMBE', thp: 5800000, lain: 0 },
+    { id: 'sim-p10-id-000000000010', ref: '1910', nrp: '85010010', nama: 'HENDRA WIJAYA UJI P10', satker: 'BA POLSEK NGRAMBE', thp: 5800000, lain: 0 },
+    { id: 'sim-p11-id-000000000011', ref: '1911', nrp: '85010011', nama: 'DEDI KURNIAWAN UJI P11', satker: 'BA POLSEK NGRAMBE', thp: 5800000, lain: 0 },
+    { id: 'sim-p12-id-000000000012', ref: '1912', nrp: '85010012', nama: 'EKO SAPUTRO UJI P12', satker: 'BA POLSEK NGRAMBE', thp: 5800000, lain: 0 },
+    { id: 'sim-p13-id-000000000013', ref: '1913', nrp: '86010013', nama: 'RUDI HARTONO UJI P13', satker: 'GENENG', thp: 6000000, lain: 0 },
+    { id: 'sim-p14-id-000000000014', ref: '1914', nrp: '86010014', nama: 'WAHYU HIDAYAT UJI P14', satker: 'GENENG', thp: 6000000, lain: 0 },
+    { id: 'sim-p15-id-000000000015', ref: '1915', nrp: '86010015', nama: 'SLAMET RIYADI UJI P15', satker: 'GENENG', thp: 6000000, lain: 0 },
+    { id: 'sim-p16-id-000000000016', ref: '1916', nrp: '86010016', nama: 'JOKO SUSENO UJI P16', satker: 'PITU', thp: 6000000, lain: 0 },
+    { id: 'sim-p17-id-000000000017', ref: '1917', nrp: '86010017', nama: 'TEGUH WIBOWO UJI P17', satker: 'GENENG', thp: 6000000, lain: 0 },
+    { id: 'sim-p18-id-000000000018', ref: '1918', nrp: '86010018', nama: 'ARIS MUNANDAR UJI P18', satker: 'GENENG', thp: 6000000, lain: 0 },
+    { id: 'sim-p19-id-000000000019', ref: '1919', nrp: '86010019', nama: 'FERRY IRAWAN UJI P19', satker: 'PITU', thp: 6000000, lain: 0 },
+  ];
+  for (const p of simPersonas) {
+    sqlLines.push(`
+      INSERT INTO anggota (id, nomor_referensi, nrp, nama, satker, tanggal_lahir, status, membership_status, tgl_awal_anggota, master_thp, take_home_pay, angsuran_lain_lain, created_at, updated_at)
+      SELECT '${p.id}', '${p.ref}', '${p.nrp}', '${p.nama.replace(/'/g, "''")}', '${p.satker}', '1986-05-15', 'aktif', 'ACTIVE', '2025-01-01', ${p.thp}, ${p.thp}, ${p.lain}, '${nowIso}', '${nowIso}'
+      WHERE NOT EXISTS (SELECT 1 FROM anggota WHERE id = '${p.id}' OR nrp = '${p.nrp}');
+    `);
+  }
 
   // Ensure 4 simulation deposit types (POKOK, WAJIB, BELANJA, LEBARAN @ Rp 100.000)
   const simDepositTypes = [
@@ -266,7 +323,7 @@ function cmdResetTx() {
     JSON.stringify({ recordedAt: new Date().toISOString(), counts: baselineCounts }, null, 2),
     'utf8'
   );
-  console.log('[OK] Local D1 transaction tables reset, SKU-UJI-A/B & simulation master configured.');
+  console.log('[OK] Local D1 transaction tables reset, artifacts cleaned, P01-P19, SKU-UJI-A/B & suppliers configured.');
   console.log(`[OK] Baseline hygiene counts saved to ${HYGIENE_FILE}:`, baselineCounts);
 }
 
