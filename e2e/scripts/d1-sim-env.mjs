@@ -163,14 +163,6 @@ function cmdResetTx() {
   cmdRestore();
 
   const existingTables = getExistingTables();
-  const baselineCounts = readHygieneCounts(existingTables);
-  fs.mkdirSync(path.dirname(HYGIENE_FILE), { recursive: true });
-  fs.writeFileSync(
-    HYGIENE_FILE,
-    JSON.stringify({ recordedAt: new Date().toISOString(), counts: baselineCounts }, null, 2),
-    'utf8'
-  );
-
   const nowIso = new Date().toISOString();
   const sqlLines = ['PRAGMA foreign_keys = OFF;'];
 
@@ -264,6 +256,16 @@ function cmdResetTx() {
   sqlLines.push('PRAGMA foreign_keys = ON;');
 
   execLocalD1Json(sqlLines.join('\n'));
+
+  // Record hygiene baseline AFTER reset-tx completes so verify-hygiene strictly
+  // measures new rows written by the app during the 12-month simulation.
+  const baselineCounts = readHygieneCounts(existingTables);
+  fs.mkdirSync(path.dirname(HYGIENE_FILE), { recursive: true });
+  fs.writeFileSync(
+    HYGIENE_FILE,
+    JSON.stringify({ recordedAt: new Date().toISOString(), counts: baselineCounts }, null, 2),
+    'utf8'
+  );
   console.log('[OK] Local D1 transaction tables reset, SKU-UJI-A/B & simulation master configured.');
   console.log(`[OK] Baseline hygiene counts saved to ${HYGIENE_FILE}:`, baselineCounts);
 }

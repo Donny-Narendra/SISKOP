@@ -79,7 +79,7 @@ function writeAuditReport(data: {
     '## 3. Laporan Keuangan & Tutup Buku RAT 2026',
     '',
     data.laporanKeuangan
-      ? `- Laporan Keuangan 2026: Kas 35.900.000=${data.laporanKeuangan.hasCash35900}, Total 39.000.000=${data.laporanKeuangan.hasTotal39000}\n- Screenshot: \`${path.relative(ROOT_DIR, data.laporanKeuangan.screenshotPath)}\``
+      ? `- Laporan Keuangan 2026 (Des filter, Neraca YTD): Kas 35.000.000=${data.laporanKeuangan.hasCash35000}, Total 38.100.000=${data.laporanKeuangan.hasTotal38100}, Talangan=${data.laporanKeuangan.totalTalangan}, Simpanan=${data.laporanKeuangan.totalSavings}, SHU YTD=${data.laporanKeuangan.shuYtd}, Modal Awal 0=${data.laporanKeuangan.hasModalAwalZero}\n- Screenshot: \`${path.relative(ROOT_DIR, data.laporanKeuangan.screenshotPath)}\``
       : '- Laporan Keuangan belum tereksekusi.',
     data.tutupBuku
       ? `- Tutup Buku RAT 2026: Toggle ACCRUAL/REALIZED_CASH=${data.tutupBuku.hasToggle}, Ex-Member PENDING_RAT Pill=${data.tutupBuku.hasExMemberPill}, Bon Toko Offset Toggle=${data.tutupBuku.hasBonOffsetToggle}\n- Screenshot: \`${path.relative(ROOT_DIR, data.tutupBuku.screenshotPath)}\``
@@ -261,6 +261,13 @@ test('Simulasi Audit UI 12 Bulan Data-Driven (Jan–Des 2026) pada D1 Lokal', as
       cash_flow_integrity: 0,
     });
     expect(hygieneResult.ok).toBe(true);
+    expect(laporanKeuangan.hasCash35000, 'Laporan Keuangan Kas must be Rp 35.000.000').toBe(true);
+    expect(laporanKeuangan.totalTalangan, 'Laporan Keuangan Dana Talangan must be Rp 300.000').toBe(300000);
+    expect(laporanKeuangan.totalAssets, 'Laporan Keuangan Total Aktiva must be Rp 38.100.000').toBe(38100000);
+    expect(laporanKeuangan.totalSavings, 'Laporan Keuangan Simpanan must be Rp 37.100.000').toBe(37100000);
+    expect(laporanKeuangan.shuYtd, 'Laporan Keuangan SHU YTD must be Rp 1.000.000').toBe(1000000);
+    expect(laporanKeuangan.initialCapital, 'Laporan Keuangan Modal Awal must be Rp 0').toBe(0);
+    expect(laporanKeuangan.totalPassiva, 'Laporan Keuangan Total Passiva must be Rp 38.100.000').toBe(38100000);
   } catch (err: any) {
     runError = err?.message || String(err);
     throw err;

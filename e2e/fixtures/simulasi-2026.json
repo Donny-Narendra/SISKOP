@@ -1,6 +1,6 @@
 {
   "fiscalYear": 2026,
-  "generatedAt": "2026-12-19T04:07:51.798Z",
+  "generatedAt": "2026-12-19T05:50:47.062Z",
   "products": {
     "SKU_UJI_A": {
       "sku": "SKU-UJI-A",
@@ -91,7 +91,7 @@
       "satker": "BA SAT RESKRIM",
       "master_thp": 5891500,
       "angsuran_lain_lain": 200000,
-      "roleSummary": "Freeze Apr-Jun (0 setor); Unfreeze Jul + lunasi kekurangan 3 bln (900rb) + Jul (300rb)"
+      "roleSummary": "Freeze Apr-Jun (bebas iuran, 0 setor); Unfreeze Jul (lanjut rutin 300rb/bln tanpa rapel)"
     },
     {
       "code": "P08",
@@ -627,12 +627,8 @@
           "type": "MEMBER_UNFREEZE_PAY_ARREARS",
           "date": "2026-07-05",
           "persona": "P07",
-          "arrearsMonths": [
-            4,
-            5,
-            6
-          ],
-          "expectedArrearsTotal": 900000
+          "arrearsMonths": [],
+          "expectedArrearsTotal": 0
         },
         {
           "type": "SAVINGS_BATCH",

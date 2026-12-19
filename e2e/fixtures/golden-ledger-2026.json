@@ -112,19 +112,19 @@
     {
       "month": 7,
       "period": "2026-07",
-      "cashIn": 5780000,
+      "cashIn": 4880000,
       "cashOut": 0,
-      "endingCash": 14200000,
+      "endingCash": 13300000,
       "endingInventory": 2550000,
       "endingLoans": 4200000,
       "endingDanaTalangan": 400000,
       "endingBayarSendiri": 2000000,
       "endingBonToko": 0,
-      "endingSavings": 22800000,
+      "endingSavings": 21900000,
       "ytdShuAccrual": 550000,
       "totalReceivables": 6600000,
-      "totalAktiva": 23350000,
-      "totalPassiva": 23350000,
+      "totalAktiva": 22450000,
+      "totalPassiva": 22450000,
       "variance": 0
     },
     {
@@ -132,17 +132,17 @@
       "period": "2026-08",
       "cashIn": 5400000,
       "cashOut": 0,
-      "endingCash": 19600000,
+      "endingCash": 18700000,
       "endingInventory": 2100000,
       "endingLoans": 3400000,
       "endingDanaTalangan": 0,
       "endingBayarSendiri": 2000000,
       "endingBonToko": 0,
-      "endingSavings": 26400000,
+      "endingSavings": 25500000,
       "ytdShuAccrual": 700000,
       "totalReceivables": 5400000,
-      "totalAktiva": 27100000,
-      "totalPassiva": 27100000,
+      "totalAktiva": 26200000,
+      "totalPassiva": 26200000,
       "variance": 0
     },
     {
@@ -150,17 +150,17 @@
       "period": "2026-09",
       "cashIn": 5100000,
       "cashOut": 2000000,
-      "endingCash": 22700000,
+      "endingCash": 21800000,
       "endingInventory": 1950000,
       "endingLoans": 2800000,
       "endingDanaTalangan": 0,
       "endingBayarSendiri": 1000000,
       "endingBonToko": 0,
-      "endingSavings": 27700000,
+      "endingSavings": 26800000,
       "ytdShuAccrual": 750000,
       "totalReceivables": 3800000,
-      "totalAktiva": 28450000,
-      "totalPassiva": 28450000,
+      "totalAktiva": 27550000,
+      "totalPassiva": 27550000,
       "variance": 0
     },
     {
@@ -168,17 +168,17 @@
       "period": "2026-10",
       "cashIn": 5100000,
       "cashOut": 0,
-      "endingCash": 27800000,
+      "endingCash": 26900000,
       "endingInventory": 1950000,
       "endingLoans": 2200000,
       "endingDanaTalangan": 0,
       "endingBayarSendiri": 0,
       "endingBonToko": 0,
-      "endingSavings": 31200000,
+      "endingSavings": 30300000,
       "ytdShuAccrual": 750000,
       "totalReceivables": 2200000,
-      "totalAktiva": 31950000,
-      "totalPassiva": 31950000,
+      "totalAktiva": 31050000,
+      "totalPassiva": 31050000,
       "variance": 0
     },
     {
@@ -186,17 +186,17 @@
       "period": "2026-11",
       "cashIn": 4500000,
       "cashOut": 300000,
-      "endingCash": 32000000,
+      "endingCash": 31100000,
       "endingInventory": 1650000,
       "endingLoans": 1600000,
       "endingDanaTalangan": 300000,
       "endingBayarSendiri": 0,
       "endingBonToko": 0,
-      "endingSavings": 34700000,
+      "endingSavings": 33800000,
       "ytdShuAccrual": 850000,
       "totalReceivables": 1900000,
-      "totalAktiva": 35550000,
-      "totalPassiva": 35550000,
+      "totalAktiva": 34650000,
+      "totalPassiva": 34650000,
       "variance": 0
     },
     {
@@ -204,31 +204,31 @@
       "period": "2026-12",
       "cashIn": 3900000,
       "cashOut": 0,
-      "endingCash": 35900000,
+      "endingCash": 35000000,
       "endingInventory": 1200000,
       "endingLoans": 1200000,
       "endingDanaTalangan": 300000,
       "endingBayarSendiri": 0,
       "endingBonToko": 400000,
-      "endingSavings": 38000000,
+      "endingSavings": 37100000,
       "ytdShuAccrual": 1000000,
       "totalReceivables": 1900000,
-      "totalAktiva": 39000000,
-      "totalPassiva": 39000000,
+      "totalAktiva": 38100000,
+      "totalPassiva": 38100000,
       "variance": 0
     }
   ],
   "yearEnd": {
-    "endingCash": 35900000,
+    "endingCash": 35000000,
     "endingInventory": 1200000,
     "endingLoans": 1200000,
     "endingDanaTalangan": 300000,
     "endingBayarSendiri": 0,
     "endingBonToko": 400000,
-    "totalAktiva": 39000000,
-    "endingSavings": 38000000,
+    "totalAktiva": 38100000,
+    "endingSavings": 37100000,
     "shuAccrual": 1000000,
-    "totalPassiva": 39000000,
+    "totalPassiva": 38100000,
     "variance": 0,
     "retail": {
       "omzet": 4000000,
@@ -258,12 +258,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 21739,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 21739
       },
       {
         "code": "P02",
@@ -274,12 +274,12 @@
         "savingsEnding": 3100000,
         "shuSavingsBasis": 3100000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19375,
+        "jasaModal": 19821,
         "jasaUsaha": 0,
-        "totalShu": 19375,
+        "totalShu": 19821,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19375
+        "netCashShu": 19821
       },
       {
         "code": "P03",
@@ -290,12 +290,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 21739,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 21739
       },
       {
         "code": "P04",
@@ -306,12 +306,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 21739,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 21739
       },
       {
         "code": "P05",
@@ -322,12 +322,12 @@
         "savingsEnding": 4800000,
         "shuSavingsBasis": 4800000,
         "shuUsahaBasis": 0,
-        "jasaModal": 30000,
+        "jasaModal": 30691,
         "jasaUsaha": 0,
-        "totalShu": 30000,
+        "totalShu": 30691,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 30000
+        "netCashShu": 30691
       },
       {
         "code": "P06",
@@ -338,12 +338,12 @@
         "savingsEnding": 3700000,
         "shuSavingsBasis": 3700000,
         "shuUsahaBasis": 0,
-        "jasaModal": 23125,
+        "jasaModal": 23657,
         "jasaUsaha": 0,
-        "totalShu": 23125,
+        "totalShu": 23657,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 23125
+        "netCashShu": 23657
       },
       {
         "code": "P07",
@@ -351,15 +351,15 @@
         "nrp": "84041176",
         "nama": "GATOT SUSILO, S.H.",
         "status": "ACTIVE",
-        "savingsEnding": 3400000,
-        "shuSavingsBasis": 3400000,
+        "savingsEnding": 2500000,
+        "shuSavingsBasis": 2500000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 15985,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 15985,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 15985
       },
       {
         "code": "P08",
@@ -370,12 +370,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 21739,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 21739
       },
       {
         "code": "P09",
@@ -386,12 +386,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 0,
-        "totalShu": 21250,
+        "totalShu": 21739,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 21250
+        "netCashShu": 21739
       },
       {
         "code": "P10",
@@ -402,12 +402,12 @@
         "savingsEnding": 2600000,
         "shuSavingsBasis": 2600000,
         "shuUsahaBasis": 2400000,
-        "jasaModal": 16250,
+        "jasaModal": 16624,
         "jasaUsaha": 180000,
-        "totalShu": 196250,
+        "totalShu": 196624,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 196250
+        "netCashShu": 196624
       },
       {
         "code": "P11",
@@ -418,11 +418,11 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 880000,
-        "jasaModal": 21250,
+        "jasaModal": 21739,
         "jasaUsaha": 66000,
-        "totalShu": 87250,
+        "totalShu": 87739,
         "activeBonToko": 400000,
-        "bonTokoOffset": 87250,
+        "bonTokoOffset": 87739,
         "netCashShu": 0
       },
       {
@@ -434,12 +434,12 @@
         "savingsEnding": 0,
         "shuSavingsBasis": 2000000,
         "shuUsahaBasis": 720000,
-        "jasaModal": 12500,
+        "jasaModal": 12788,
         "jasaUsaha": 54000,
-        "totalShu": 66500,
+        "totalShu": 66788,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 66500
+        "netCashShu": 66788
       }
     ],
     "shuDistributionRealizedCash": [
@@ -452,12 +452,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 19565,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 19565
       },
       {
         "code": "P02",
@@ -468,12 +468,12 @@
         "savingsEnding": 3100000,
         "shuSavingsBasis": 3100000,
         "shuUsahaBasis": 0,
-        "jasaModal": 17438,
+        "jasaModal": 17839,
         "jasaUsaha": 0,
-        "totalShu": 17438,
+        "totalShu": 17839,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 17438
+        "netCashShu": 17839
       },
       {
         "code": "P03",
@@ -484,12 +484,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 19565,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 19565
       },
       {
         "code": "P04",
@@ -500,12 +500,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 19565,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 19565
       },
       {
         "code": "P05",
@@ -516,12 +516,12 @@
         "savingsEnding": 4800000,
         "shuSavingsBasis": 4800000,
         "shuUsahaBasis": 0,
-        "jasaModal": 27000,
+        "jasaModal": 27621,
         "jasaUsaha": 0,
-        "totalShu": 27000,
+        "totalShu": 27621,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 27000
+        "netCashShu": 27621
       },
       {
         "code": "P06",
@@ -532,12 +532,12 @@
         "savingsEnding": 3700000,
         "shuSavingsBasis": 3700000,
         "shuUsahaBasis": 0,
-        "jasaModal": 20813,
+        "jasaModal": 21292,
         "jasaUsaha": 0,
-        "totalShu": 20813,
+        "totalShu": 21292,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 20813
+        "netCashShu": 21292
       },
       {
         "code": "P07",
@@ -545,15 +545,15 @@
         "nrp": "84041176",
         "nama": "GATOT SUSILO, S.H.",
         "status": "ACTIVE",
-        "savingsEnding": 3400000,
-        "shuSavingsBasis": 3400000,
+        "savingsEnding": 2500000,
+        "shuSavingsBasis": 2500000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 14386,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 14386,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 14386
       },
       {
         "code": "P08",
@@ -564,12 +564,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 19565,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 19565
       },
       {
         "code": "P09",
@@ -580,12 +580,12 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 0,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 0,
-        "totalShu": 19125,
+        "totalShu": 19565,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 19125
+        "netCashShu": 19565
       },
       {
         "code": "P10",
@@ -596,12 +596,12 @@
         "savingsEnding": 2600000,
         "shuSavingsBasis": 2600000,
         "shuUsahaBasis": 2400000,
-        "jasaModal": 14625,
+        "jasaModal": 14962,
         "jasaUsaha": 162000,
-        "totalShu": 176625,
+        "totalShu": 176962,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 176625
+        "netCashShu": 176962
       },
       {
         "code": "P11",
@@ -612,11 +612,11 @@
         "savingsEnding": 3400000,
         "shuSavingsBasis": 3400000,
         "shuUsahaBasis": 880000,
-        "jasaModal": 19125,
+        "jasaModal": 19565,
         "jasaUsaha": 59400,
-        "totalShu": 78525,
+        "totalShu": 78965,
         "activeBonToko": 400000,
-        "bonTokoOffset": 78525,
+        "bonTokoOffset": 78965,
         "netCashShu": 0
       },
       {
@@ -628,12 +628,12 @@
         "savingsEnding": 0,
         "shuSavingsBasis": 2000000,
         "shuUsahaBasis": 720000,
-        "jasaModal": 11250,
+        "jasaModal": 11509,
         "jasaUsaha": 48600,
-        "totalShu": 59850,
+        "totalShu": 60109,
         "activeBonToko": 0,
         "bonTokoOffset": 0,
-        "netCashShu": 59850
+        "netCashShu": 60109
       }
     ]
   }

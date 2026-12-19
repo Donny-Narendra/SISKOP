@@ -122,10 +122,14 @@ export async function loginAsAdmin(ctx: SimContext) {
   await passInput.fill(adminPassword);
 
   const submitBtn = page.locator('button[type="submit"]').first();
-  await Promise.all([
-    page.waitForResponse((r) => r.url().includes('/api/auth/login') && r.status() === 200),
+  const [loginRes] = await Promise.all([
+    page.waitForResponse((r) => r.url().includes('/api/auth/login')),
     submitBtn.click(),
   ]);
+  expect(
+    loginRes.status(),
+    `Login gagal (HTTP ${loginRes.status()}). Pastikan Anda sudah menjalankan "npm run sim:reset-tx" sebelum "npm run test:simulasi-1thn".`
+  ).toBe(200);
 
   await page.waitForURL(/\/admin/, { timeout: 20_000 });
   await hydrateMasterLookups(ctx);
@@ -931,14 +935,36 @@ export async function runAuditOrphanAndVerify(ctx: SimContext) {
 }
 
 export async function runLaporanKeuanganAndVerify(ctx: SimContext) {
-  await ctx.page.goto('/admin/laporan-keuangan?startDate=2026-01-01&endDate=2026-12-31', {
+  // Verify on 1-month December filter to prove Balance Sheet uses YTD SHU (Rp 1.000.000),
+  // includes DANA_TALANGAN (Rp 300.000), and keeps Modal Awal & Cadangan = Rp 0.
+  await ctx.page.goto('/admin/laporan-keuangan?startDate=2026-12-01&endDate=2026-12-31', {
     waitUntil: 'networkidle',
   });
   await ctx.page.waitForTimeout(800);
   const screenshotPath = path.join(ctx.screenshotsDir, 'laporan-keuangan-2026.png');
   await ctx.page.screenshot({ path: screenshotPath, fullPage: true });
+
+  const totalAssets = parseRupiahText(await ctx.page.getByTestId('balance-total-current-assets').textContent());
+  const totalPassiva = parseRupiahText(await ctx.page.getByTestId('balance-total-passiva').textContent());
+  const totalSavings = parseRupiahText(await ctx.page.getByTestId('balance-total-member-savings').textContent());
+  const initialCapital = parseRupiahText(await ctx.page.getByTestId('balance-initial-capital-reserves').textContent());
+  const shuYtd = parseRupiahText(await ctx.page.getByTestId('balance-current-period-shu').textContent());
+  const talanganEl = ctx.page.getByTestId('balance-total-failed-debit-receivable');
+  const totalTalangan = (await talanganEl.count()) > 0 ? parseRupiahText(await talanganEl.textContent()) : 0;
   const bodyText = (await ctx.page.locator('body').textContent()) || '';
-  return { screenshotPath, hasCash35900: bodyText.includes('35.900.000'), hasTotal39000: bodyText.includes('39.000.000') };
+
+  return {
+    screenshotPath,
+    hasCash35000: bodyText.includes('35.000.000'),
+    totalAssets,
+    totalPassiva,
+    totalSavings,
+    totalTalangan,
+    shuYtd,
+    initialCapital,
+    hasTotal38100: totalAssets === 38100000 && totalPassiva === 38100000,
+    hasModalAwalZero: initialCapital === 0,
+  };
 }
 
 export async function runTutupBukuAndVerify(ctx: SimContext) {
