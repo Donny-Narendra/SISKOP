@@ -339,6 +339,74 @@ export async function createProduct(
   };
 }
 
+export interface QuickCreateProductPayload {
+  sku?: string;
+  name: string;
+  sell_price: number;
+  buy_price?: number;
+  stock?: number;
+  unit?: string;
+  category_id?: string | null;
+  min_stock_alert?: number;
+  is_active?: boolean;
+}
+
+/**
+ * Tambah barang cepat dari kasir POS: kirim 1 POST /api/products,
+ * tandai baris baru sebagai D1_LIVE, dan patch cache IndexedDB 'products'
+ * secara in-place beserta sync_version terbaru tanpa full catalog reload.
+ */
+export async function quickCreateProduct(
+  payload: QuickCreateProductPayload
+): Promise<{ product: Produk; syncVersion?: number }> {
+  const trimmedSku = payload.sku?.trim();
+  const trimmedCategoryId =
+    typeof payload.category_id === 'string' ? payload.category_id.trim() : '';
+
+  const res = await apiFetch<{ product?: Produk; sync_version?: number | null }>(
+    '/api/products',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        sku: trimmedSku || undefined,
+        name: payload.name.trim(),
+        sell_price: Math.max(0, Math.round(Number(payload.sell_price) || 0)),
+        buy_price: Math.max(0, Math.round(Number(payload.buy_price ?? 0) || 0)),
+        stock: Math.max(0, Math.round(Number(payload.stock ?? 0) || 0)),
+        unit: payload.unit?.trim() || 'buah',
+        ...(trimmedCategoryId ? { category_id: trimmedCategoryId } : {}),
+        min_stock_alert: Math.max(0, Math.round(Number(payload.min_stock_alert ?? 0) || 0)),
+        is_active: payload.is_active ?? true,
+      }),
+    }
+  );
+
+  if (!res?.product) {
+    throw new Error('Respons server tidak mengembalikan data produk.');
+  }
+
+  const normalized = normalizeProductRow(res.product);
+  markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+
+  const syncVersion =
+    typeof res.sync_version === 'number' && Number.isFinite(res.sync_version)
+      ? res.sync_version
+      : undefined;
+
+  await patchCachedProductRows<Produk>([normalized], {
+    prependNew: true,
+    overrideVersion: syncVersion,
+  });
+
+  // Pertahankan tag D1_LIVE pada objek hasil yang dikembalikan ke pemanggil UI.
+  markDataOrigin(normalized, 'D1_LIVE', { deep: true });
+
+  return {
+    product: normalized,
+    ...(syncVersion !== undefined ? { syncVersion } : {}),
+  };
+}
+
 /**
  * Memperbarui satu produk di D1 dan melakukan patching baris ke IndexedDB tanpa menghapus cache.
  */
