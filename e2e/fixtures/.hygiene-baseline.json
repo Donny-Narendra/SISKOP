@@ -1,0 +1,12 @@
+{
+  "recordedAt": "2026-12-19T06:38:29.847Z",
+  "counts": {
+    "audit_logs": 0,
+    "deposit_transactions": 0,
+    "loan_schedules": 0,
+    "loan_repayments": 0,
+    "store_credit_payments": 0,
+    "failed_debits": 0,
+    "failed_debit_transactions": 0
+  }
+}
